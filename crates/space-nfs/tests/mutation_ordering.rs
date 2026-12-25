@@ -526,6 +526,29 @@ async fn a_file_published_while_its_content_is_on_the_way_is_not_changed() {
 }
 
 #[tokio::test]
+async fn a_directory_that_replaces_another_is_counted_once() {
+    let space = Fixture::new();
+    let links = |path: &str| space.vfs.getattr(space.ino(path)).unwrap().nlink;
+    let make = |parent: &str, name: &str| {
+        let parent = space.ino(parent);
+        space.vfs.mkdir(parent, name, SAttr3::default()).unwrap();
+    };
+    let empty = links("ws/dev");
+    for name in ["a", "b", "c"] {
+        make("ws/dev", name);
+    }
+    make("ws/dev/a", "below");
+    assert_eq!((links("ws/dev"), links("ws/dev/a")), (empty + 3, 3));
+
+    let dev = space.ino("ws/dev");
+    space.vfs.rename(dev, "b", dev, "c").unwrap();
+    assert_eq!(links("ws/dev"), empty + 2);
+    let a = space.ino("ws/dev/a");
+    space.vfs.rename(dev, "c", a, "below").unwrap();
+    assert_eq!((links("ws/dev"), links("ws/dev/a")), (empty + 1, 3));
+}
+
+#[tokio::test]
 async fn a_guarded_setattr_looks_at_the_ctime_again_after_it_has_waited() {
     let space = Fixture::new();
     let ino = space.seed(1);

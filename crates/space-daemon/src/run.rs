@@ -29,6 +29,7 @@ pub struct RunningDaemon {
     heartbeat_task: JoinHandle<()>,
     flush_task: Option<JoinHandle<()>>,
     follow_task: Option<JoinHandle<()>>,
+    share_task: Option<JoinHandle<()>>,
     reclaim_task: JoinHandle<()>,
     claims_task: JoinHandle<()>,
     instance_lock: Flock<File>,
@@ -77,6 +78,9 @@ impl RunningDaemon {
         }
         if let Some(follow_task) = self.follow_task {
             let _ = follow_task.await;
+        }
+        if let Some(share_task) = self.share_task {
+            let _ = share_task.await;
         }
         let _ = self.reclaim_task.await;
         let _ = self.claims_task.await;
@@ -185,6 +189,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let flushes_in_background = options.flushes_in_background;
     let follows_contributions = options.follows_contributions;
     let daemon = SpaceDaemon::new(options, control_socket.clone())?;
+    daemon.remove_scratch();
     let registration_task = daemon.mesh().spawn_registration(shutdown.clone());
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
     let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());
@@ -203,6 +208,9 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let following = follows_contributions.then(|| Arc::clone(&daemon));
     let following = following.map(|daemon| daemon.follow_contributions(shutdown.clone()));
     let follow_task = following.map(tokio::spawn);
+    let sharing = follows_contributions.then(|| Arc::clone(&daemon));
+    let sharing = sharing.map(|daemon| daemon.follow_shared(shutdown.clone()));
+    let share_task = sharing.map(tokio::spawn);
     let reclaiming = Arc::clone(&daemon).reclaim_in_background(shutdown.clone());
     let reclaim_task = tokio::spawn(reclaiming);
     Ok(RunningDaemon {
@@ -216,6 +224,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         heartbeat_task,
         flush_task,
         follow_task,
+        share_task,
         reclaim_task,
         claims_task,
         instance_lock,

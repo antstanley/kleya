@@ -8,6 +8,8 @@ pub mod identifiers;
 pub mod ipc;
 pub mod lease_mark;
 pub mod records;
+pub mod root_mark;
+pub mod root_repair;
 pub mod worker;
 
 pub use access::{
@@ -41,3 +43,5 @@ pub use records::{
     SealedCredentials, SealedEnvelope, SliceRoot, SnapshotHeader, SpaceConfig, SpaceGrant,
     SpaceManifest, StoreCopyWindow, WorkspaceLease, HYBRID_ALG_MLDSA65_ED25519,
 };
+pub use root_mark::{NamedRootMark, RootMark, RootMarks, SharedSlice};
+pub use root_repair::{root_plans_digest, NewerRoot, RootFailureReason, RootPlan};

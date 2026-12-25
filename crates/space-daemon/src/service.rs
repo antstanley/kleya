@@ -52,7 +52,7 @@ use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{atomic::AtomicBool, Arc, PoisonError},
+    sync::{atomic::AtomicBool, Arc, PoisonError, Weak},
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -93,7 +93,8 @@ pub const fn error_code(err: &SpaceError) -> SpaceIpcErrorCode {
         | SpaceError::KeysNotDelivered { .. }
         | SpaceError::SignatureInvalid { .. }
         | SpaceError::RecordTimeRejected { .. }
-        | SpaceError::LeaseRolledBack { .. } => SpaceIpcErrorCode::Unauthorized,
+        | SpaceError::LeaseRolledBack { .. }
+        | SpaceError::RootRolledBack { .. } => SpaceIpcErrorCode::Unauthorized,
         SpaceError::NotFound { .. } => SpaceIpcErrorCode::NotFound,
         SpaceError::InvalidIdentifier { .. }
         | SpaceError::Validation { .. }
@@ -107,6 +108,7 @@ pub const fn error_code(err: &SpaceError) -> SpaceIpcErrorCode {
         | SpaceError::Compression { .. }
         | SpaceError::IntegrityMismatch { .. }
         | SpaceError::FlushIncomplete { .. }
+        | SpaceError::PublicationIncomplete { .. }
         | SpaceError::GcStopped { .. }
         | SpaceError::UnknownKeyId { .. }
         | SpaceError::AccessChanged
@@ -143,6 +145,11 @@ pub(crate) async fn build_object_store(
     Ok(Arc::new(store))
 }
 
+/// Why something has ended that nobody waits for any more.
+fn stopped(what: &str) -> SpaceError {
+    SpaceError::Io(std::io::Error::other(format!("{what} was stopped")))
+}
+
 mod access;
 mod attach;
 mod contribute;
@@ -150,8 +157,9 @@ mod durable;
 mod flush;
 mod flusher;
 mod heartbeat;
-mod keep;
+mod names;
 mod narrow;
+mod publish;
 mod release;
 mod state;
 mod takeover;
@@ -161,6 +169,8 @@ mod turns;
 use access::AccessAttempts;
 use attach::AttachRequest;
 use contribute::Contributions;
+use names::NameCalls;
+use publish::Publications;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
 use teardown::Teardown;
 use turns::Flushes;
@@ -193,8 +203,9 @@ pub struct DaemonOptions {
     /// Whether workspaces are flushed without being asked to. A test that decides about each flush
     /// itself turns this off.
     pub flushes_in_background: bool,
-    /// Whether contributions of other hosts are looked for without being asked to. A test that
-    /// decides about each look calls [`SpaceDaemon::apply_contributions`].
+    /// Whether shared data and contributions of other hosts are looked for without being asked to,
+    /// and shared data is published. A test that decides about each look calls
+    /// [`SpaceDaemon::publish_shared`] and [`SpaceDaemon::apply_contributions`].
     pub follows_contributions: bool,
 }
 
@@ -346,6 +357,10 @@ pub struct SpaceDaemon {
     repo_reader: Arc<RepoReader>,
     /// What other hosts contribute. A pass over it comes before `state`, but not before a turn.
     contributions: Contributions,
+    /// The shared slices. A pass over them comes after a turn and before `state`.
+    publications: Publications,
+    /// Requests about names in `shared/`. They never lock `state`.
+    names: Arc<NameCalls>,
     /// Where the local store is or will be.
     store_dir: StoreDir,
     /// Flushes under way. Their turns come before `state`.
@@ -396,7 +411,8 @@ impl SpaceDaemon {
             Arc::clone(&access),
             Arc::clone(&leases),
         );
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|this| Self {
+            names: NameCalls::new(Weak::clone(this)),
             claims,
             leases,
             store_dir,
@@ -412,6 +428,7 @@ impl SpaceDaemon {
             store_clock,
             repo_reader: Arc::default(),
             contributions: Contributions::default(),
+            publications: Publications::default(),
             flushes: Flushes::default(),
             teardown: Mutex::new(()),
             attaching: Mutex::new(()),
@@ -798,8 +815,7 @@ impl SpaceDaemon {
         };
         let mut durability = match &state.space {
             SpaceState::Attached(space) => {
-                let applied = self.contributions.report().clone();
-                Some(space.durability(&self.flushes.flushing(), &applied)?)
+                Some(space.durability(&self.flushes.flushing(), &self.shared_reports())?)
             }
             SpaceState::Suspended(space) => space.durability.clone(),
             SpaceState::Detached => None,

@@ -3,9 +3,32 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use space_core::model::{IrohEndpointId, LeaseMark, RemovedMember, SiteLabel};
-use std::{path::PathBuf, str::FromStr as _};
+use space_core::model::{IrohEndpointId, LeaseMark, NamedRootMark, RemovedMember, SiteLabel};
+use std::{path::PathBuf, str::FromStr};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+/// A value of `kleya space recover --mark`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverMark {
+    /// Of a lease, for `--ws`.
+    Lease(LeaseMark),
+    /// Of the root of a shared slice, for `--shared`.
+    Root(NamedRootMark),
+}
+
+impl FromStr for RecoverMark {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        // Only the name of a slice begins with a letter.
+        if raw.starts_with(|first: char| first.is_ascii_digit()) {
+            let mark = LeaseMark::from_str(raw).map(Self::Lease);
+            return mark.map_err(|err| err.to_string());
+        }
+        let mark = NamedRootMark::from_str(raw).map(Self::Root);
+        mark.map_err(|err| err.to_string())
+    }
+}
 
 /// Parse `ENDPOINT_ID@TIME`, with the time in Unix seconds or as in `2026-12-23T08:00:00Z`.
 fn parse_removed(raw: &str) -> Result<RemovedMember, String> {
@@ -207,7 +230,8 @@ pub struct LaunchArgs {
     /// Workspace to attach when --space is specified [default: main]
     #[arg(long, requires = "space")]
     pub ws: Option<String>,
-    /// Give the Node access to the whole Space and not only to workspaces that you name
+    /// Let the Node change the whole Space, including the branches, artifacts and shared/ of all
+    /// hosts, and not only workspaces that you name
     #[arg(long, requires = "space")]
     pub shared_write: bool,
     /// What happens to the workspace while the Node cannot check its lease [default: strict]
@@ -333,7 +357,8 @@ pub enum NodeCommand {
         /// Workspace inside --space [default: main]
         #[arg(long, requires = "space")]
         ws: Option<String>,
-        /// Give the Node access to the whole Space and not only to workspaces that you name
+        /// Let the Node change the whole Space, including the branches, artifacts and shared/ of all
+        /// hosts, and not only workspaces that you name
         #[arg(long, requires = "space")]
         shared_write: bool,
         /// Network location of the Node, for the hydration rules of the Space
@@ -542,7 +567,8 @@ pub enum SpaceCommand {
         /// Workspace that the Node may change. Repeat it for more; the first one is attached
         #[arg(long)]
         ws: Vec<String>,
-        /// Give the Node access to the whole Space and not only to workspaces that you name
+        /// Let the Node change the whole Space, including the branches, artifacts and shared/ of all
+        /// hosts, and not only workspaces that you name
         #[arg(long)]
         shared_write: bool,
         /// Remote mountpoint override
@@ -605,32 +631,37 @@ pub enum SpaceCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Check stored Space records, and repair a copied bucket or a refused lease
+    /// Check stored Space records, and repair a copied bucket, a refused lease or shared data
     Recover {
         /// Space handle
         name: String,
         /// Accept a bucket whose objects were copied from another bucket
-        #[arg(long, conflicts_with_all = ["ws", "lost_record"])]
+        #[arg(long, conflicts_with_all = ["ws", "shared", "lost_record"])]
         copied: bool,
         /// Publish a new lease for this workspace if the stored one is refused
-        #[arg(long)]
+        #[arg(long, group = "repaired")]
         ws: Option<String>,
-        /// Lease mark, copied from the message of the host that refused the lease
+        /// Publish new roots for repo/, artifacts/ and shared/ if a stored one is refused
+        #[arg(long, group = "repaired")]
+        shared: bool,
+        /// Mark, copied from the message of the host that refused the lease or the root. With
+        /// --ws it is EPOCH:UPDATED_AT:ROOT_SNAPSHOT. With --shared the name of the slice comes
+        /// first, and it can be given for each one
         #[arg(
             long,
-            requires = "ws",
+            requires = "repaired",
             conflicts_with = "copied",
-            value_name = "EPOCH:UPDATED_AT:ROOT_SNAPSHOT",
-            value_parser = LeaseMark::from_str
+            value_name = "[SLICE:]NUMBER:UPDATED_AT:ROOT_SNAPSHOT",
+            value_parser = RecoverMark::from_str
         )]
-        mark: Option<LeaseMark>,
-        /// Restore the first readable snapshot without the files it has lost, or an empty
-        /// workspace if none can be read
-        #[arg(long, requires = "ws", conflicts_with = "copied")]
+        mark: Vec<RecoverMark>,
+        /// Restore the first readable snapshot without the files it has lost, or nothing if none
+        /// can be read
+        #[arg(long, requires = "repaired", conflicts_with = "copied")]
         accept_loss: bool,
         /// Replace an access record that the bucket and every machine and host have lost. Ends
         /// the access of every host
-        #[arg(long, conflicts_with = "ws")]
+        #[arg(long, conflicts_with = "repaired")]
         lost_record: bool,
         /// Report what is lost without changing anything
         #[arg(long, requires = "lost_record")]

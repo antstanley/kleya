@@ -11,6 +11,7 @@ use crate::{
         EXPORT_PATH_BYTES_MAX, EXPORT_TOKEN_BYTES, NFS_ACCEPT_RETRY_DELAY_MS, NFS_CONNECTIONS_MAX,
     },
     listener::{listen, Incoming, NfsAddress, NfsEndpoint, Stream},
+    names::{NameAt, NameCall},
     peer::may_connect,
     proto::{
         encode_post_op_attr, encode_post_op_fh, mount_proc, nfs_proc, CreateHow3, FileHandles,
@@ -710,7 +711,13 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res {
-                Ok(dir_ino) => match vfs.create(dir_ino, &name, how).await {
+                Ok(dir) => match vfs
+                    .create_name(NameCall::Create {
+                        at: NameAt { dir, name },
+                        how,
+                    })
+                    .await
+                {
                     Ok(created) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         encode_post_op_fh(&mut w, &ctx.handles, created.ino);
@@ -738,7 +745,13 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res {
-                Ok(dir_ino) => match vfs.mkdir(dir_ino, &name, sattr) {
+                Ok(dir) => match vfs
+                    .create_name(NameCall::MakeDir {
+                        at: NameAt { dir, name },
+                        sattr,
+                    })
+                    .await
+                {
                     Ok(created) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         encode_post_op_fh(&mut w, &ctx.handles, created.ino);
@@ -770,7 +783,14 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res {
-                Ok(dir_ino) => match vfs.symlink(dir_ino, &name, &target, sattr) {
+                Ok(dir) => match vfs
+                    .create_name(NameCall::Symlink {
+                        at: NameAt { dir, name },
+                        target,
+                        sattr,
+                    })
+                    .await
+                {
                     Ok(created) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         encode_post_op_fh(&mut w, &ctx.handles, created.ino);
@@ -804,7 +824,10 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res {
-                Ok(dir_ino) => match vfs.remove(dir_ino, &name).await {
+                Ok(dir) => match vfs
+                    .remove_name(NameCall::Remove(NameAt { dir, name }))
+                    .await
+                {
                     Ok(wcc) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         wcc.encode(&mut w, ctx.fsid);
@@ -830,7 +853,10 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res {
-                Ok(dir_ino) => match vfs.rmdir(dir_ino, &name) {
+                Ok(dir) => match vfs
+                    .remove_name(NameCall::RemoveDir(NameAt { dir, name }))
+                    .await
+                {
                     Ok(wcc) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         wcc.encode(&mut w, ctx.fsid);
@@ -858,7 +884,19 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match (from_fh, to_fh) {
-                (Ok(f_ino), Ok(t_ino)) => match vfs.rename(f_ino, &from_name, t_ino, &to_name) {
+                (Ok(from), Ok(to)) => match vfs
+                    .rename_name(
+                        NameAt {
+                            dir: from,
+                            name: from_name,
+                        },
+                        NameAt {
+                            dir: to,
+                            name: to_name,
+                        },
+                    )
+                    .await
+                {
                     Ok((from_wcc, to_wcc)) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         from_wcc.encode(&mut w, ctx.fsid);
@@ -889,7 +927,7 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match (file_fh, dir_fh) {
-                (Ok(f_ino), Ok(d_ino)) => match vfs.link(f_ino, d_ino, &name) {
+                (Ok(file), Ok(dir)) => match vfs.link_name(file, NameAt { dir, name }).await {
                     Ok((file_attr, dir_wcc)) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         encode_post_op_attr(&mut w, ctx.fsid, Some(&file_attr));

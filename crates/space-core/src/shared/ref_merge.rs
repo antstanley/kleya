@@ -67,6 +67,27 @@ pub struct RefBases {
 }
 
 impl RefBases {
+    /// Whether the store holds just `value` for `name`, as far as this host knows.
+    #[must_use]
+    pub fn holds(&self, name: &RefName, value: &RefValue) -> bool {
+        self.values.holds(name, value)
+    }
+
+    /// The commits of the shared branches.
+    #[must_use]
+    pub fn branch_tips(&self) -> BTreeSet<Oid> {
+        let known = self.values.known().iter();
+        let branches = known.filter(|(name, _)| name.branch().is_some());
+        branches.filter_map(|(_, value)| value.oid()).collect()
+    }
+
+    /// Whether this host and the store have agreed on any ref but `HEAD`, which every repository
+    /// has.
+    #[must_use]
+    pub fn has_refs(&self) -> bool {
+        self.values.names().any(|name| name.as_str() != "HEAD")
+    }
+
     /// Note what the publication of `root_snapshot` with the result of `merge` is about to store.
     /// Save this before the write is sent.
     pub fn sending(&mut self, root_snapshot: Blake3Digest, merge: &RefMerge) {
@@ -1022,6 +1043,34 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_takes_no_name_that_has_another_commit_here() {
+        let (main, copied) = ("refs/heads/main", copy("main"));
+        let second = format!("{copied}-2");
+        for (base, here, there, expected) in [
+            (None, 12, None, &second),
+            (None, 3, None, &copied),
+            // Another host has removed the copy, and it is still here.
+            (Some(12), 12, None, &second),
+            (Some(3), 3, None, &copied),
+            // The store has an ancestor there, which the copy could replace.
+            (None, 12, Some(2), &second),
+            (None, 3, Some(2), &copied),
+        ] {
+            let mut stored = vec![(main, 11)];
+            stored.extend(there.map(|there| (copied.as_str(), there)));
+            let local = [(main, 3), (copied.as_str(), here)];
+            let base: Vec<_> = base
+                .map(|base| (copied.as_str(), base))
+                .into_iter()
+                .collect();
+            let merge = Case::new(&base, &local, &stored).merged();
+            let taken = merge.diverged[&name(main)].as_ref().unwrap();
+            assert_eq!(taken.as_str(), expected, "{base:?} {here} {there:?}");
+            assert_eq!(merge.stored[taken], RefValue::Oid(oid(3)));
+        }
+    }
+
+    #[test]
     fn a_copy_does_not_go_below_another_ref() {
         let (branch, other) = ("refs/heads/feat/x", format!("{MINE}/feat"));
         for (local, stored) in [
@@ -1089,6 +1138,25 @@ mod tests {
         let merge = Case::new(&[], &[(tag, 1)], &[(tag, 2)]).with(&ancestry, merge_refs);
         let kept = "refs/space-diverged/tags/v1-a1a1a1a1";
         assert_eq!(merge.stored, refs(&[(tag, 2), (kept, 1)]));
+    }
+
+    #[test]
+    fn bases_tell_what_the_store_holds() {
+        let mut bases = RefBases::default();
+        assert!(!bases.has_refs() && bases.branch_tips().is_empty());
+        let head = RefValue::Symbolic(name("refs/heads/main"));
+        bases.values.applied(&name("HEAD"), Some(&head));
+        assert!(!bases.has_refs(), "every repository has a HEAD");
+
+        let shared = refs(&[("refs/heads/main", 1), ("refs/tags/v1", 2)]);
+        for (name, value) in &shared {
+            bases.values.applied(name, Some(value));
+        }
+        assert!(bases.has_refs());
+        assert_eq!(bases.branch_tips(), [oid(1)].into());
+        let main = name("refs/heads/main");
+        assert!(bases.holds(&main, &RefValue::Oid(oid(1))));
+        assert!(!bases.holds(&main, &RefValue::Oid(oid(2))));
     }
 
     #[test]

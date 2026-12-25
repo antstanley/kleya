@@ -6,6 +6,7 @@ use crate::{
     storage::{ExtentList, ExtentPin, Room, StoreView, StoredInode},
 };
 use space_core::{model::WorkspaceName, Result};
+use std::collections::BTreeSet;
 
 /// The beginning of a snapshot.
 ///
@@ -52,6 +53,44 @@ impl SpaceVfs {
             view,
             pin,
         })
+    }
+
+    /// Begin snapshots of the shared slices, and note that they contain every change of the shared
+    /// areas so far.
+    pub fn begin_shared_capture(&self) -> Result<Capture> {
+        let _guard = self.no_mutation()?;
+        let mut tx = self.store.begin(Room::Reserve)?;
+        let until_ns = self.store.next_monotonic_ns();
+        tx.update_edits(|edits| edits.capture_for_roots(until_ns))?;
+        // As above: the daemon makes this durable before it sends a root.
+        tx.commit_unsynced()?;
+        let (view, pin) = self.store.pinned_view()?;
+        self.edit_clock.forget_areas();
+        Ok(Capture {
+            until_ns,
+            view,
+            pin,
+        })
+    }
+
+    /// Note that the shared slices have every change of the shared areas until `until_ns`, except
+    /// for what `left_out` names.
+    pub fn confirm_shared(&self, until_ns: u64, left_out: BTreeSet<String>) -> Result<()> {
+        let _guard = self.no_mutation()?;
+        let mut tx = self.store.begin(Room::Reserve)?;
+        tx.update_edits(|edits| edits.confirm_for_roots(until_ns, left_out))?;
+        tx.commit()
+    }
+
+    /// Note whether operations of `jj` wait for the workspaces to be flushed.
+    pub fn set_operations_wait(&self, waits: bool) -> Result<()> {
+        if self.store.edits()?.operations_wait() == waits {
+            return Ok(());
+        }
+        let _guard = self.no_mutation()?;
+        let mut tx = self.store.begin(Room::Reserve)?;
+        tx.update_edits(|edits| edits.set_operations_wait(waits))?;
+        tx.commit()
     }
 
     /// Keep a file as it is, for a snapshot whose extents had to be given up. Returns `None` if it

@@ -5,7 +5,17 @@
 //! base and are gone locally, so no list of everything that was ever removed is necessary.
 
 use super::{since, Agreed, Bases, Since};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// The value of a head, which is there or not. It has a name of its own, because a stored `()`
+/// cannot be told from no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Head {
+    /// The head is there.
+    Here,
+}
 
 /// Result of [`merge_heads`].
 ///
@@ -23,7 +33,7 @@ pub struct HeadMerge<K: Ord> {
     /// Local heads that another host replaced.
     pub remove: BTreeSet<K>,
     /// What to pass to [`Bases::sending`] and [`Bases::record`].
-    pub agreed: Agreed<K, ()>,
+    pub agreed: Agreed<K, Head>,
 }
 
 impl<K: Ord> HeadMerge<K> {
@@ -37,18 +47,20 @@ impl<K: Ord> HeadMerge<K> {
 /// Merge the heads of this host with the stored ones.
 ///
 /// If each side has removed what the other one kept, both sets are kept: a head too many costs
-/// `jj` a merge, and none at all leaves a repository that it cannot open.
+/// `jj` a merge, and none at all leaves a repository that it cannot open. For the same reason a
+/// side without any head has lost them, and has not replaced those of the other.
 #[must_use]
 pub fn merge_heads<K: Ord + Clone>(
-    bases: &Bases<K, ()>,
+    bases: &Bases<K, Head>,
     local: &BTreeSet<K>,
     stored: &BTreeSet<K>,
 ) -> HeadMerge<K> {
-    let present = |set: &BTreeSet<K>, name: &K| set.contains(name).then_some(());
+    let present = |set: &BTreeSet<K>, name: &K| set.contains(name).then_some(Head::Here);
     let mut merged = BTreeSet::new();
+    let has_both = !local.is_empty() && !stored.is_empty();
     for name in local.union(stored) {
         let (here, there) = (present(local, name), present(stored, name));
-        let base = bases.get(name, there.as_ref());
+        let base = bases.get(name, there.as_ref()).filter(|_| has_both);
         let kept = match since(base, here.as_ref(), there.as_ref()) {
             Since::Same | Since::Here => here.is_some(),
             Since::There => there.is_some(),
@@ -60,6 +72,7 @@ pub fn merge_heads<K: Ord + Clone>(
         }
     }
     if merged.is_empty() {
+        // Each has replaced those of the other.
         merged = local.union(stored).cloned().collect();
     }
     let minus = |a: &BTreeSet<K>, b: &BTreeSet<K>| a.difference(b).cloned().collect();
@@ -80,11 +93,11 @@ pub fn merge_heads<K: Ord + Clone>(
 }
 
 fn agreed<K: Ord + Clone>(
-    bases: &Bases<K, ()>,
+    bases: &Bases<K, Head>,
     local: &BTreeSet<K>,
     stored: &BTreeSet<K>,
     merged: &BTreeSet<K>,
-) -> Agreed<K, ()> {
+) -> Agreed<K, Head> {
     let known = bases.names().chain(local).chain(stored);
     let names: BTreeSet<&K> = known.collect();
     let same = names
@@ -94,7 +107,7 @@ fn agreed<K: Ord + Clone>(
         let is_stored = stored.contains(name) == merged.contains(name);
         (
             name.clone(),
-            (merged.contains(name).then_some(()), is_stored),
+            (merged.contains(name).then_some(Head::Here), is_stored),
         )
     })
     .collect()
@@ -107,10 +120,10 @@ mod tests {
 
     type Heads = BTreeSet<u8>;
 
-    fn known(heads: &[u8]) -> Bases<u8, ()> {
+    fn known(heads: &[u8]) -> Bases<u8, Head> {
         let mut bases = Bases::default();
         for head in heads {
-            bases.applied(head, Some(&()));
+            bases.applied(head, Some(&Head::Here));
         }
         bases
     }
@@ -118,6 +131,18 @@ mod tests {
     fn merge(base: &[u8], local: &[u8], stored: &[u8]) -> HeadMerge<u8> {
         let set = |heads: &[u8]| heads.iter().copied().collect::<Heads>();
         merge_heads(&known(base), &set(local), &set(stored))
+    }
+
+    #[test]
+    fn a_side_without_heads_has_replaced_none() {
+        // The repository was deleted here, and another host has added head 2 meanwhile.
+        let merged = merge(&[1], &[], &[1, 2]);
+        assert!(!merged.publishes(), "{merged:?}");
+        assert_eq!(merged.add, [1, 2].into());
+        // All records are gone, and this host has added head 2.
+        let merged = merge(&[1], &[1, 2], &[]);
+        assert_eq!(merged.publish, [1, 2].into());
+        assert_eq!((merged.add, merged.remove), ([].into(), [].into()));
     }
 
     #[test]
@@ -162,7 +187,7 @@ mod tests {
         let mut bases = known(&[1]);
         let merged = merge_heads(&bases, &[2].into(), &[1, 3].into());
         assert_eq!(merged.merged, [2, 3].into());
-        let agreed = [(1, (None, false)), (2, (Some(()), false))];
+        let agreed = [(1, (None, false)), (2, (Some(Head::Here), false))];
         assert_eq!(merged.agreed, agreed.into());
         bases.sending(Blake3Digest::hash(b"root"), &merged.agreed);
         bases.record(&merged.agreed, true);
@@ -181,5 +206,16 @@ mod tests {
         let next = merge_heads(&bases, &[4].into(), &sent.merged);
         assert_eq!(next.merged, [4].into());
         assert!(next.add.is_empty());
+    }
+
+    #[test]
+    fn a_stored_removal_is_no_stored_head() {
+        let mut bases = known(&[1]);
+        let sent = merge_heads(&bases, &[2].into(), &[1].into());
+        bases.sending(Blake3Digest::hash(b"sent"), &sent.agreed);
+        let mut stored = Vec::new();
+        ciborium::into_writer(&bases, &mut stored).unwrap();
+        let read: Bases<u8, Head> = ciborium::from_reader(stored.as_slice()).unwrap();
+        assert_eq!(read, bases);
     }
 }

@@ -1,5 +1,5 @@
-//! Programs that claim files in `shared/claims/` through mounts of several daemons, each with the
-//! operating system's own client and all with one store.
+//! Programs that claim files in `shared/claims/`, or names elsewhere in `shared/`, through mounts
+//! of several daemons, each with the operating system's own client and all with one store.
 //!
 //! `space-nfs/tests/support/kernel.rs` says what they need, and `python3` beside it.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -124,26 +124,73 @@ fn claim_by_open(path: &Path, name: &str) -> Said {
     }
 }
 
+/// Make a name in this process that nobody else can have made. On macOS another error says that
+/// somebody has, because its client takes the usual one for success.
+fn claim_by(made: std::io::Result<()>) -> Said {
+    let lost = if cfg!(target_os = "macos") {
+        ErrorKind::PermissionDenied
+    } else {
+        ErrorKind::AlreadyExists
+    };
+    match made {
+        Ok(()) => Said::Won,
+        // The client itself has found the name.
+        Err(err) if err.kind() == lost || err.kind() == ErrorKind::AlreadyExists => Said::Lost,
+        Err(err) => Said::Failed(err.to_string()),
+    }
+}
+
 enum Way {
     Program(Program),
     Open,
+    MakeDir,
+    /// `link` of a file of its own.
+    Link(PathBuf),
+}
+
+/// What the programs ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Contest {
+    /// Files in `shared/claims`.
+    Claims,
+    /// Files, links and directories in `shared`.
+    Names,
+}
+
+impl Contest {
+    const fn dir(self) -> &'static str {
+        match self {
+            Self::Claims => "shared/claims",
+            Self::Names => "shared",
+        }
+    }
 }
 
 struct Claimant {
     name: String,
-    /// `shared/claims` in the mount that it uses.
+    /// The directory of the names, in the mount that it uses.
     dir: PathBuf,
     way: Way,
 }
 
 impl Claimant {
-    fn new(number: usize, dir: PathBuf) -> Self {
+    fn new(contest: Contest, number: usize, dir: PathBuf) -> Self {
         let name = format!("claimant-{number}");
         let looks = number.is_multiple_of(2);
-        let way = match number % 3 {
+        let ways = match contest {
+            Contest::Claims => 3,
+            Contest::Names => 5,
+        };
+        let way = match number % ways {
             0 => Way::Program(Program::start("bash", SHELL_CLAIMANT, &name, looks)),
             1 => Way::Program(Program::start("python3", PYTHON_CLAIMANT, &name, looks)),
-            _ => Way::Open,
+            2 => Way::Open,
+            3 => Way::MakeDir,
+            _ => {
+                let own = dir.join(format!("own-{name}"));
+                fs::write(&own, &name).unwrap();
+                Way::Link(own)
+            }
         };
         Self { name, dir, way }
     }
@@ -153,7 +200,21 @@ impl Claimant {
         match &mut self.way {
             Way::Program(program) => program.claim(&path),
             Way::Open => claim_by_open(&path, &self.name),
+            Way::MakeDir => claim_by(fs::create_dir(&path)),
+            Way::Link(own) => claim_by(fs::hard_link(own, &path)),
         }
+    }
+
+    /// Check that it has `task`, and give it up.
+    fn release(&self, task: &str) {
+        let path = self.dir.join(task);
+        if matches!(self.way, Way::MakeDir) {
+            fs::remove_dir(&path).unwrap();
+            return;
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content.trim(), self.name);
+        fs::remove_file(&path).unwrap();
     }
 }
 
@@ -235,12 +296,7 @@ impl Tally {
         }
         match winners.as_slice() {
             [] => self.without_winner.push(task.to_owned()),
-            [winner] => {
-                let path = winner.dir.join(task);
-                let content = fs::read_to_string(&path).unwrap();
-                assert_eq!(content.trim(), winner.name);
-                fs::remove_file(&path).unwrap();
-            }
+            [winner] => winner.release(task),
             _ => self.with_more_winners.push(task.to_owned()),
         }
     }
@@ -265,6 +321,7 @@ fn quantile(times: &mut [Duration], share: f64) -> f64 {
 /// that every second one asks for a name that was released a moment ago.
 async fn contend(
     store: Arc<dyn ObjectStore>,
+    contest: Contest,
     (mounts, programs, rounds): (usize, usize, usize),
     limit: Duration,
 ) -> Tally {
@@ -275,11 +332,11 @@ async fn contend(
     }
     let dirs: Vec<PathBuf> = mounted
         .iter()
-        .map(|mounted| mounted.mountpoint.join("shared/claims"))
+        .map(|mounted| mounted.mountpoint.join(contest.dir()))
         .collect();
     let contending = tokio::task::spawn_blocking(move || {
         let mut claimants: Vec<Claimant> = (0..programs)
-            .map(|number| Claimant::new(number, dirs[number % dirs.len()].clone()))
+            .map(|number| Claimant::new(contest, number, dirs[number % dirs.len()].clone()))
             .collect();
         let mut tally = Tally::default();
         for round in 0..rounds {
@@ -329,7 +386,88 @@ async fn one_of_several_programs_on_several_mounts_wins_each_time() {
     }
     let store = InMemoryObjectStore::new(Arc::new(SystemClock));
     let limit = Duration::from_secs(240);
-    contend(Arc::new(store), (3, 6, 20), limit).await.check();
+    let store = Arc::new(store);
+    let contest = Contest::Claims;
+    contend(store, contest, (3, 6, 20), limit).await.check();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_of_several_programs_gets_a_name_in_shared_each_time() {
+    if !can_mount() {
+        return;
+    }
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let limit = Duration::from_secs(240);
+    let contest = Contest::Names;
+    contend(store, contest, (3, 6, 20), limit).await.check();
+}
+
+/// Of the programs that move one file away, or remove it, each through its own mount, one succeeds
+/// and the others hear that they did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_of_several_programs_takes_a_file_in_shared_each_time() {
+    if !can_mount() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let auth = SpaceAuthority::new("alpha", 0x7E);
+    let mut mounted = Vec::new();
+    for _ in 0..3 {
+        let limit = Duration::from_secs(240);
+        mounted.push(Box::pin(mount(&store, &auth, limit)).await);
+    }
+    let dirs = mounted.iter().map(|it| it.mountpoint.join("shared"));
+    let dirs: Vec<PathBuf> = dirs.collect();
+    blocking(move || {
+        for round in 0..12 {
+            take_round(&dirs, round);
+        }
+    })
+    .await;
+    for mounted in mounted {
+        let ended = tokio::time::timeout(STEP_LIMIT, mounted.daemon.shutdown()).await;
+        ended.unwrap().unwrap();
+        drop(mounted.guard);
+        mounted.node.kleyad.stop().await;
+    }
+}
+
+/// Offer one file or directory in `dirs`, the mounts of `shared`, and let everyone take it.
+fn take_round(dirs: &[PathBuf], round: usize) {
+    let job = format!("job-{round}");
+    let is_dir = round % 3 == 2;
+    if is_dir {
+        fs::create_dir(dirs[0].join(&job)).unwrap();
+    } else {
+        File::create_new(dirs[0].join(&job)).unwrap();
+    }
+    for (host, dir) in dirs.iter().enumerate() {
+        // A change by the store shows a host what the others have changed.
+        fs::create_dir(dir.join(format!("seen-{round}-{host}"))).unwrap();
+        let begun = Instant::now();
+        while !dir.join(&job).exists() {
+            assert!(begun.elapsed() < STEP_LIMIT, "{host} does not see {job}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let take = |host: usize, dir: &PathBuf| match round % 3 {
+        0 => fs::rename(dir.join(&job), dir.join(format!("taken-{round}-{host}"))),
+        1 => fs::remove_file(dir.join(&job)),
+        _ => fs::remove_dir(dir.join(&job)),
+    };
+    let taken: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
+        let programs = dirs.iter().enumerate();
+        let programs: Vec<_> = programs
+            .map(|(host, dir)| scope.spawn(move || take(host, dir)))
+            .collect();
+        programs.into_iter().map(|it| it.join().unwrap()).collect()
+    });
+    let winners = taken.iter().filter(|it| it.is_ok()).count();
+    assert_eq!(winners, 1, "round {round}: {taken:?}");
+    for lost in taken.iter().filter_map(|it| it.as_ref().err()) {
+        let kinds = [ErrorKind::NotFound, ErrorKind::PermissionDenied];
+        assert!(kinds.contains(&lost.kind()), "round {round}: {lost}");
+    }
 }
 
 /// A program that looks for the file sees that it is there or gone, and what it cannot do.
@@ -390,7 +528,8 @@ async fn programs_read_release_and_cannot_misuse_claims() {
     mounted.node.kleyad.stop().await;
 }
 
-/// Exclusive creation over a real store, as many rounds as `KLEYA_CLAIM_ROUNDS` says or 1,000:
+/// Exclusive creation over a real store, in `shared/claims` or, with `KLEYA_CLAIM_NAMES`, in
+/// `shared`, as many rounds as `KLEYA_CLAIM_ROUNDS` says or 1,000:
 ///
 /// ```text
 /// KLEYA_S3_CONTRACT_BUCKET=<bucket> KLEYA_S3_CONTRACT_REGION=<region> \
@@ -415,7 +554,13 @@ async fn one_of_ten_programs_on_five_mounts_wins_over_a_real_store() {
     let rounds = env::var("KLEYA_CLAIM_ROUNDS").map_or(1_000, |rounds| rounds.parse().unwrap());
     let limit = Duration::from_secs(3_600);
     let begun = Instant::now();
-    let mut tally = contend(store, (5, 10, rounds), limit).await;
+    let names = env::var_os("KLEYA_CLAIM_NAMES").is_some();
+    let contest = if names {
+        Contest::Names
+    } else {
+        Contest::Claims
+    };
+    let mut tally = contend(store, contest, (5, 10, rounds), limit).await;
     println!(
         "{} rounds in {:?}: {} without a winner, {} with more than one, failures {:?}",
         tally.rounds,

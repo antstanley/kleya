@@ -1,4 +1,5 @@
-//! `lease-marks.json`: the newest lease this host has accepted for each workspace.
+//! `lease-marks.json`: the newest lease this host has accepted for each workspace, and the newest
+//! root of each shared slice.
 //!
 //! The file lives beside the local store, and stays when that is deleted. Only the
 //! daemon that holds `<state_dir>/<space>/lock` writes it; the worker reads it.
@@ -8,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
     limits::{LEASE_MARKS_BYTES_MAX, LEASE_MARKS_MAX},
-    model::{AccessLease, LeaseMark, SpaceId, SpaceName, WorkspaceName},
-    ports::LeaseMarkStore,
+    model::{
+        AccessLease, LeaseMark, RootMark, RootMarks, SharedSlice, SpaceId, SpaceName, WorkspaceName,
+    },
+    ports::{LeaseMarkStore, RootMarkStore},
     Result, SpaceError,
 };
 use std::{
@@ -32,6 +35,15 @@ struct MarksDocument {
     version: u32,
     space_id: SpaceId,
     marks: BTreeMap<String, LeaseMark>,
+    #[serde(default, skip_serializing_if = "RootMarks::is_empty")]
+    roots: RootMarks,
+}
+
+/// What the file holds, in memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Marks {
+    leases: BTreeMap<String, LeaseMark>,
+    roots: RootMarks,
 }
 
 /// Marks of one Space on this host.
@@ -40,7 +52,7 @@ pub struct LeaseMarksFile {
     space_id: SpaceId,
     keys: SpaceDomainKeys,
     writable: bool,
-    marks: Mutex<BTreeMap<String, LeaseMark>>,
+    marks: Mutex<Marks>,
 }
 
 impl LeaseMarksFile {
@@ -73,7 +85,7 @@ impl LeaseMarksFile {
     ) -> Result<Self> {
         let path = state_dir.join(space.as_str()).join(LEASE_MARKS_FILE);
         let marks = read_marks(&path, space_id)?;
-        assert!(marks.len() <= LEASE_MARKS_MAX);
+        assert!(marks.leases.len() <= LEASE_MARKS_MAX);
         Ok(Self {
             path,
             space_id,
@@ -88,6 +100,7 @@ impl LeaseMarksFile {
     pub fn lease_keys(&self) -> Vec<String> {
         let marks = self.lock();
         marks
+            .leases
             .keys()
             .map(|mac| format!("leases/ws-{mac}.sealed"))
             .collect()
@@ -107,11 +120,15 @@ impl LeaseMarksFile {
         let held = previous.lock().clone();
         let mut current = self.lock();
         let mut marks = current.clone();
-        for (mac, mark) in held {
-            if marks.get(&mac).is_none_or(|old| mark.is_newer_than(old)) {
+        for (mac, mark) in held.leases {
+            let old = marks.leases.get(&mac);
+            if old.is_none_or(|old| mark.is_newer_than(old)) {
                 self.check_room(&marks, &mac)?;
-                marks.insert(mac, mark);
+                marks.leases.insert(mac, mark);
             }
+        }
+        for root in held.roots.named() {
+            marks.roots.raise(root.slice, root.mark);
         }
         if marks == *current {
             return Ok(());
@@ -121,18 +138,28 @@ impl LeaseMarksFile {
     }
 
     /// Write `marks` to disk and return them. They count in memory only once they are there.
-    fn write(&self, marks: BTreeMap<String, LeaseMark>) -> Result<BTreeMap<String, LeaseMark>> {
-        assert!(self.writable && marks.len() <= LEASE_MARKS_MAX);
+    fn write(&self, marks: Marks) -> Result<Marks> {
+        assert!(self.writable && marks.leases.len() <= LEASE_MARKS_MAX);
         let document = MarksDocument {
             version: 1,
             space_id: self.space_id,
-            marks,
+            marks: marks.leases,
+            roots: marks.roots,
         };
         write_marks(&self.path, &document)?;
-        Ok(document.marks)
+        Ok(Marks {
+            leases: document.marks,
+            roots: document.roots,
+        })
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, LeaseMark>> {
+    /// The marks of both roots.
+    #[must_use]
+    pub fn roots(&self) -> RootMarks {
+        self.lock().roots
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -140,8 +167,8 @@ impl LeaseMarksFile {
         self.keys.anonymize_token(workspace.as_str())
     }
 
-    fn check_room(&self, marks: &BTreeMap<String, LeaseMark>, mac: &str) -> Result<()> {
-        if marks.len() >= LEASE_MARKS_MAX && !marks.contains_key(mac) {
+    fn check_room(&self, marks: &Marks, mac: &str) -> Result<()> {
+        if marks.leases.len() >= LEASE_MARKS_MAX && !marks.leases.contains_key(mac) {
             return Err(SpaceError::Validation {
                 reason: format!(
                     "'{}' already remembers {LEASE_MARKS_MAX} workspaces; \
@@ -154,9 +181,25 @@ impl LeaseMarksFile {
     }
 }
 
+impl RootMarkStore for LeaseMarksFile {
+    fn root_mark(&self, slice: SharedSlice) -> Result<Option<RootMark>> {
+        Ok(self.lock().roots.get(slice))
+    }
+
+    fn save_root(&self, slice: SharedSlice, mark: RootMark) -> Result<()> {
+        mark.validate()?;
+        let mut current = self.lock();
+        let mut marks = current.clone();
+        if self.writable && marks.roots.raise(slice, mark) {
+            *current = self.write(marks)?;
+        }
+        Ok(())
+    }
+}
+
 impl LeaseMarkStore for LeaseMarksFile {
     fn mark(&self, workspace: &WorkspaceName) -> Result<Option<LeaseMark>> {
-        Ok(self.lock().get(&self.mac(workspace)).copied())
+        Ok(self.lock().leases.get(&self.mac(workspace)).copied())
     }
 
     fn ensure_room(&self, workspace: &WorkspaceName) -> Result<()> {
@@ -170,6 +213,7 @@ impl LeaseMarkStore for LeaseMarksFile {
         let mac = self.mac(workspace);
         let mut current = self.lock();
         if current
+            .leases
             .get(&mac)
             .is_some_and(|old| !mark.is_newer_than(old))
         {
@@ -177,7 +221,7 @@ impl LeaseMarkStore for LeaseMarksFile {
         }
         self.check_room(&current, &mac)?;
         let mut marks = current.clone();
-        marks.insert(mac, mark);
+        marks.leases.insert(mac, mark);
         *current = self.write(marks)?;
         Ok(())
     }
@@ -224,12 +268,28 @@ impl JointMarks {
         &self.kept
     }
 
+    /// Marks that this host has for the roots of the shared slices.
+    #[must_use]
+    pub fn roots(&self) -> RootMarks {
+        self.host.roots()
+    }
+
     /// Both marks of `workspace`: this host's and the kept one.
     pub fn both(&self, workspace: &WorkspaceName) -> Result<[Option<LeaseMark>; 2]> {
         Ok([
             self.host.mark(workspace)?,
             self.kept.get(workspace).copied(),
         ])
+    }
+}
+
+impl RootMarkStore for JointMarks {
+    fn root_mark(&self, slice: SharedSlice) -> Result<Option<RootMark>> {
+        self.host.root_mark(slice)
+    }
+
+    fn save_root(&self, _slice: SharedSlice, _mark: RootMark) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -267,7 +327,7 @@ fn damaged(path: &Path, reason: &str) -> SpaceError {
 }
 
 /// Read and check the file. A missing file means that this host has no history.
-fn read_marks(path: &Path, space_id: SpaceId) -> Result<BTreeMap<String, LeaseMark>> {
+fn read_marks(path: &Path, space_id: SpaceId) -> Result<Marks> {
     // Without `O_NONBLOCK`, opening a named pipe would wait for a writer.
     let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
     let file = match OpenOptions::new()
@@ -276,7 +336,7 @@ fn read_marks(path: &Path, space_id: SpaceId) -> Result<BTreeMap<String, LeaseMa
         .open(path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Marks::default()),
         Err(e) => return Err(damaged(path, &format!("cannot be opened: {e}"))),
     };
     if !file.metadata()?.is_file() {
@@ -306,7 +366,13 @@ fn read_marks(path: &Path, space_id: SpaceId) -> Result<BTreeMap<String, LeaseMa
             return Err(damaged(path, "is damaged: invalid entry"));
         }
     }
-    Ok(document.marks)
+    if document.roots.validate().is_err() {
+        return Err(damaged(path, "is damaged: invalid entry"));
+    }
+    Ok(Marks {
+        leases: document.marks,
+        roots: document.roots,
+    })
 }
 
 fn write_marks(path: &Path, document: &MarksDocument) -> Result<()> {
@@ -384,6 +450,7 @@ mod tests {
                 version: 1,
                 space_id: self.space_id,
                 marks: marks.collect(),
+                roots: RootMarks::default(),
             };
             fs::write(self.path(), serde_json::to_vec(&document).unwrap()).unwrap();
         }
@@ -429,6 +496,40 @@ mod tests {
         worker.save(&ws("agent-1"), mark(9)).unwrap();
         assert_eq!(worker.mark(&ws("agent-1")).unwrap(), Some(mark(4)));
         assert_eq!(fs::read_to_string(host.path()).unwrap(), text);
+    }
+
+    #[test]
+    fn root_marks_survive_a_restart_and_only_go_up() {
+        let host = Host::new();
+        let marks = host.open().unwrap();
+        let at = |seq| RootMark {
+            seq,
+            updated_at: 7,
+            root_snapshot: Blake3Digest::hash(b"snapshot"),
+        };
+        let slice = SharedSlice::Coord;
+        assert!(marks.roots().is_empty());
+        marks.save_root(slice, at(4)).unwrap();
+        marks.save_root(slice, at(3)).unwrap();
+        assert!(marks.save_root(slice, at(0)).is_err());
+        let reopened = host.open().unwrap();
+        assert_eq!(reopened.root_mark(slice).unwrap(), Some(at(4)));
+        assert_eq!(reopened.root_mark(SharedSlice::UnionCas).unwrap(), None);
+        assert_eq!(reopened.lease_keys(), [""; 0]);
+
+        // Marks that were saved since the file was read are taken over with it.
+        marks.save_root(SharedSlice::UnionCas, at(9)).unwrap();
+        reopened.keep_newer(&marks).unwrap();
+        assert_eq!(reopened.roots(), marks.roots());
+
+        let (dir, id) = (host.dir.path(), host.space_id);
+        let worker = LeaseMarksFile::open_read_only(dir, &host.space, id, &host.keys).unwrap();
+        worker.save_root(slice, at(5)).unwrap();
+        assert_eq!(worker.root_mark(slice).unwrap(), Some(at(4)));
+
+        let text = fs::read_to_string(host.path()).unwrap();
+        fs::write(host.path(), text.replace("\"seq\":4", "\"seq\":0")).unwrap();
+        assert!(host.refusal().contains("invalid entry"));
     }
 
     #[test]

@@ -60,14 +60,19 @@ impl SpaceDaemon {
     /// says so.
     pub(super) async fn store_left_out(&self, grant: &SpaceGrant) -> Result<()> {
         let now = self.options.clock.now_unix();
-        let (left_out, mounted_at) = match &mut self.state.lock().await.space {
+        let (left_out, loses_shared, mounted_at) = match &mut self.state.lock().await.space {
             SpaceState::Attached(attached) if attached.grant_end(now).is_none() => {
                 attached.next_grant = Some(grant.clone());
-                (attached.left_out(grant), attached.mounted_at())
+                let loses_shared = attached.writes_shared() && !grant.allows_shared_write();
+                (
+                    attached.left_out(grant),
+                    loses_shared,
+                    attached.mounted_at(),
+                )
             }
             _ => return Ok(()),
         };
-        if left_out.is_empty() {
+        if left_out.is_empty() && !loses_shared {
             return Ok(());
         }
         // Later the kernel would have it refused, and drop it.
@@ -79,8 +84,16 @@ impl SpaceDaemon {
                 attached.vfs.release_workspace_lease(workspace);
             }
         }
-        let flushed = timeout(LEFT_OUT_FLUSH_TIMEOUT, self.flush_each(&left_out));
-        if flushed.await.is_err() {
+        let stored = async {
+            if loses_shared {
+                // What is changed after this goes with a workspace, or stays on this host.
+                if let Err(err) = self.publish_all_shared().await {
+                    warn!(error = %err, "not all shared data is stored before the new grant");
+                }
+            }
+            self.flush_each(&left_out).await;
+        };
+        if timeout(LEFT_OUT_FLUSH_TIMEOUT, stored).await.is_err() {
             warn!("the new grant takes effect before every edit of the old one is stored");
         }
         Ok(())

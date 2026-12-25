@@ -34,6 +34,7 @@ use space_daemon::{ipc::ipc_request, run::RunningDaemon, worker::execute_worker}
 use space_nfs::{
     crash::{steps_taken, CRASH_AT_VAR},
     proto::{CreateHow3, FType3, NfsStat3, SAttr3},
+    NameAt, NameCall,
 };
 use std::{
     collections::BTreeMap,
@@ -88,6 +89,8 @@ struct Machine {
     kleyad: TestKleyad,
     daemon: RunningDaemon,
     mountpoint: String,
+    /// Workspaces that its grants name. If there are none, they are for everything.
+    limited_to: Vec<WorkspaceName>,
 }
 
 impl Machine {
@@ -118,6 +121,7 @@ impl Machine {
             kleyad,
             daemon,
             mountpoint: home.join("mnt").display().to_string(),
+            limited_to: Vec::from_iter(is_marked(root, "limited").then(workspace)),
         }
     }
 
@@ -133,8 +137,8 @@ impl Machine {
         let enroll = self.ask(SpaceIpcRequest::EnrollInfo { ipc_version }).await;
         let now = self.clock.now_unix();
         let (role, until) = (GrantRole::Writer, now + DAY);
-        let mut request =
-            build_custom_attach_request(&self.auth, &enroll, role, vec![], now, until);
+        let named = self.limited_to.clone();
+        let mut request = build_custom_attach_request(&self.auth, &enroll, role, named, now, until);
         if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut request {
             *mountpoint = Some(self.mountpoint.clone());
         }
@@ -194,9 +198,13 @@ impl Machine {
             .find(|status| status.workspace == workspace())
     }
 
+    /// Write a file. An artifact is renamed into place, which publishes it.
     async fn write(&self, path: &str, bytes: &[u8]) {
         let vfs = self.daemon.daemon().vfs().await.unwrap();
-        let (dir, name) = path.rsplit_once('/').unwrap();
+        let (dir, last) = path.rsplit_once('/').unwrap();
+        let staged = format!("{last}.new");
+        let is_artifact = path.starts_with("artifacts/");
+        let name = if is_artifact { &staged } else { last };
         let dir = vfs.lookup_rel_path(dir).unwrap().unwrap();
         let how = CreateHow3::Unchecked(SAttr3 {
             mode: Some(0o644),
@@ -205,6 +213,9 @@ impl Machine {
         });
         let file = vfs.create(dir, name, how).await.unwrap();
         vfs.write(file.ino, 0, bytes).await.unwrap();
+        if is_artifact {
+            vfs.rename(dir, name, dir, last).unwrap();
+        }
         self.answer().await;
     }
 
@@ -212,15 +223,6 @@ impl Machine {
     async fn answer(&self) {
         let vfs = self.daemon.daemon().vfs().await.unwrap();
         vfs.store().synced().await.unwrap();
-    }
-
-    /// Write an artifact, and publish it by renaming it.
-    async fn publish(&self, name: &str, bytes: &[u8]) {
-        self.write("artifacts/.part", bytes).await;
-        let vfs = self.daemon.daemon().vfs().await.unwrap();
-        let dir = vfs.lookup_rel_path("artifacts").unwrap().unwrap();
-        vfs.rename(dir, ".part", dir, name).unwrap();
-        self.answer().await;
     }
 
     /// Every file below `path`, or `None` if there is no such directory.
@@ -241,6 +243,34 @@ impl Machine {
             }
         }
         Some(found)
+    }
+
+    /// A tree without the names of hosts in the names of copies.
+    async fn shared_tree(&self, path: &str) -> Files {
+        let tree = self.tree(path).await.unwrap().into_iter();
+        let named = tree.map(|(name, bytes)| {
+            let short = name.split_once(".conflict-");
+            let plain = short.map(|(name, _)| format!("{name}.conflict"));
+            (plain.unwrap_or(name), bytes)
+        });
+        let all: Vec<_> = named.collect();
+        let files: Files = all.iter().cloned().collect();
+        assert_eq!(files.len(), all.len(), "a file is there twice");
+        files
+    }
+
+    async fn remove(&self, path: &str) {
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        let (dir, name) = path.rsplit_once('/').unwrap();
+        let dir = vfs.lookup_rel_path(dir).unwrap().unwrap();
+        vfs.remove(dir, name).await.unwrap();
+    }
+
+    /// Publish what this host has changed in the shared areas, and apply what others have.
+    async fn exchange(&self) {
+        Box::pin(self.daemon.daemon().publish_shared())
+            .await
+            .unwrap();
     }
 
     async fn stored_lease(&self) -> Option<WorkspaceLease> {
@@ -382,16 +412,68 @@ async fn take_over(root: &Path) {
     assert_eq!(other.committed().await, taken());
 }
 
-/// Store a workspace and two artifacts from another host.
+/// Store a workspace and two artifacts from another host. All grants name the workspace from now
+/// on.
 async fn contribute(root: &Path) {
+    mark(root, "limited");
     let other = Machine::start(root, "b").await;
     assert_ok(&other.mount().await);
     assert_ok(&other.attach(false).await);
     other.write("ws/dev/a", b"theirs").await;
     for (name, bytes) in contributed() {
-        other.publish(&name, &bytes).await;
+        other.write(&format!("artifacts/{name}"), &bytes).await;
     }
     other.stop().await;
+}
+
+/// Two hosts have the same files in the shared areas, and both have changed them. The one that is
+/// killed has published nothing of that yet, the other one has.
+async fn share(root: &Path) {
+    let other = Machine::start(root, "b").await;
+    assert_ok(&other.mount().await);
+    for name in ["plan", "gone", "deleted here", "deleted there"] {
+        other.write(&format!("shared/{name}"), b"base").await;
+    }
+    other.write("artifacts/base", &chunk(3)).await;
+    other.exchange().await;
+    let host = Machine::start(root, "a").await;
+    assert_ok(&host.mount().await);
+    host.exchange().await;
+    assert_eq!(host.tree("shared").await.unwrap().len(), 4);
+
+    other.write("shared/plan", b"theirs").await;
+    other.write("shared/deleted here", b"theirs").await;
+    other.remove("shared/deleted there").await;
+    other.write("artifacts/report", b"theirs").await;
+    other.exchange().await;
+    other.stop().await;
+
+    host.write("shared/plan", b"ours").await;
+    host.write("shared/deleted there", b"ours").await;
+    host.write("shared/new", &chunk(4)).await;
+    host.remove("shared/gone").await;
+    host.remove("shared/deleted here").await;
+    host.write("artifacts/report", b"ours").await;
+    host.write("artifacts/big", &chunk(5)).await;
+}
+
+/// What all hosts have in the end, if nothing is lost and nothing is there twice.
+fn shared_by_all() -> (Files, Files) {
+    (
+        files(&[
+            ("deleted here", b"theirs"),
+            ("deleted there", b"ours"),
+            ("new", &chunk(4)),
+            ("plan", b"theirs"),
+            ("plan.conflict", b"ours"),
+        ]),
+        files(&[
+            ("base", &chunk(3)),
+            ("big", &chunk(5)),
+            ("report", b"theirs"),
+            ("report.conflict", b"ours"),
+        ]),
+    )
 }
 
 fn contributed() -> Files {
@@ -457,6 +539,7 @@ async fn act(what: &str, root: &Path) {
         "take over" => return take_over(root).await,
         "seed" => return seed(root).await,
         "contribute" => return contribute(root).await,
+        "share" => return share(root).await,
         _ => {}
     }
     let host = Machine::start(root, "a").await;
@@ -528,11 +611,15 @@ async fn act(what: &str, root: &Path) {
             assert_eq!(host.daemon.daemon().heartbeat().await, 1);
             mark(root, "noticed");
         }
-        "write a report" => host.publish("report", b"ours").await,
+        "write a report" => host.write("artifacts/report", b"ours").await,
         "show" => {
             host.daemon.daemon().apply_contributions().await;
             host.answer().await;
             mark(root, "shown");
+        }
+        "publish" => {
+            host.exchange().await;
+            mark(root, "published");
         }
         "attach and flush" => {
             assert_ok(&host.attach(false).await);
@@ -543,6 +630,7 @@ async fn act(what: &str, root: &Path) {
             write_late(&host, root).await;
         }
         "claim" => claim_and_release(&host, root).await,
+        "change names" => change_names(&host, root).await,
         other => panic!("nothing to do for '{other}'"),
     }
 }
@@ -571,6 +659,46 @@ async fn claim_and_release(host: &Machine, root: &Path) {
     mark(root, "released");
 }
 
+impl Machine {
+    /// Where `path` is or would be.
+    async fn place(&self, path: &str) -> NameAt {
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        let (dir, name) = path.rsplit_once('/').unwrap();
+        NameAt {
+            dir: vfs.lookup_rel_path(dir).unwrap().unwrap(),
+            name: name.into(),
+        }
+    }
+
+    /// Ask for a change of names in `shared/`, as a program does.
+    async fn ask_for(&self, call: NameCall) -> Result<(), NfsStat3> {
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        let reply = vfs.change_names(call).await;
+        self.answer().await;
+        reply.refusal().map_or(Ok(()), Err)
+    }
+
+    async fn make_dir(&self, path: &str) -> Result<(), NfsStat3> {
+        let (at, sattr) = (self.place(path).await, SAttr3::default());
+        self.ask_for(NameCall::MakeDir { at, sattr }).await
+    }
+}
+
+/// Take a name that others want, and move and remove files whose changes nobody else has.
+async fn change_names(host: &Machine, root: &Path) {
+    host.write("shared/new", &chunk(6)).await;
+    mark(root, "edited");
+    host.make_dir("shared/lock").await.unwrap();
+    mark(root, "locked");
+    let from = host.place("shared/new").await;
+    let to = host.place("shared/lock/moved").await;
+    host.ask_for(NameCall::Rename { from, to }).await.unwrap();
+    mark(root, "moved");
+    let gone = host.place("shared/plan").await;
+    host.ask_for(NameCall::Remove(gone)).await.unwrap();
+    mark(root, "removed");
+}
+
 const CHILD_VAR: &str = "KLEYA_TEST_CRASH_CHILD";
 
 /// Runs in a process of its own. Does nothing in an ordinary test run.
@@ -594,9 +722,17 @@ async fn crash_child() {
 
 /// Let a child do `what`, and kill it at a step. Returns whether it got to the end.
 fn run_child(what: &str, root: &Path, crash_at: u64) -> bool {
-    let ended = Command::new(std::env::current_exe().unwrap())
+    let (work, has_git) = match what.strip_suffix(" without git") {
+        Some(work) => (work, false),
+        None => (what, true),
+    };
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    if !has_git {
+        child.env("PATH", root);
+    }
+    let ended = child
         .args(["--exact", "crashes::crash_child", "--nocapture"])
-        .env(CHILD_VAR, format!("{}:{what}", root.display()))
+        .env(CHILD_VAR, format!("{}:{work}", root.display()))
         .env(CRASH_AT_VAR, crash_at.to_string())
         .stdin(Stdio::null())
         .output()
@@ -688,7 +824,7 @@ async fn check_kept(root: PathBuf) {
         let key = s3_keys::commit_sig(&host.auth.keys, &Blake3Digest::hash(COMMIT));
         assert!(host.bucket.get(&key).await.unwrap().is_some());
     }
-    let ended = host.unmount(false, false).await;
+    let ended = super::without_times(host.unmount(false, false).await);
     assert_eq!(ended, super::unmounted_clean());
     assert!(!root.join("a/state/alpha/store").exists());
     host.stop().await;
@@ -949,6 +1085,86 @@ fn a_crash_while_a_contribution_is_taken_over_loses_and_repeats_nothing() {
         assert_ok(&next.mount().await);
         assert_ok(&next.attach(false).await);
         assert_eq!(next.tree("artifacts").await, Some(shown));
+        next.stop().await;
+    });
+}
+
+/// Both hosts keep what they have changed, however often one of them has to begin again, and all
+/// of it reaches a third one.
+#[test]
+fn a_crash_while_shared_files_are_published_loses_and_repeats_nothing() {
+    at_every_step(&["share"], "publish", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        assert_ok(&host.mount().await);
+        host.exchange().await;
+        let next = Machine::start(&root, "c").await;
+        assert_ok(&next.mount().await);
+        next.exchange().await;
+        for host in [&host, &next] {
+            let trees = (
+                host.shared_tree("shared").await,
+                host.shared_tree("artifacts").await,
+            );
+            assert_eq!(trees, shared_by_all());
+        }
+        let ended = host.unmount(false, false).await;
+        assert!(!is_retained(&ended), "{ended:?}");
+        let SpaceIpcResponse::Unmounted { durability, .. } = ended else {
+            unreachable!("it was looked at");
+        };
+        let shared = durability.unwrap().shared;
+        assert_eq!(shared.conflict_paths.len(), 2, "{shared:?}");
+        host.stop().await;
+        next.stop().await;
+    });
+}
+
+/// A change of names is made on all hosts or on none, and an edit goes with its file. What a
+/// program was told is there. A file with an edit that no host has seen is never removed by a
+/// change of which nobody was told, so it can have both names then.
+#[test]
+fn a_crash_while_names_are_changed_leaves_all_hosts_with_the_same() {
+    at_every_step(&["share", "publish"], "change names", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        assert_ok(&host.mount().await);
+        let other = Machine::start(&root, "b").await;
+        assert_ok(&other.mount().await);
+        let taken = other.make_dir("shared/lock").await;
+        let is_locked = is_marked(&root, "locked");
+        assert!(taken == Err(NfsStat3::Exist) || (taken.is_ok() && !is_locked));
+        for host in [&host, &other, &host] {
+            host.exchange().await;
+        }
+        let tree = host.shared_tree("shared").await;
+        assert_eq!(tree, other.shared_tree("shared").await);
+        let has = |name: &str| tree.contains_key(name);
+        let names = ["new", "lock/moved"].map(|name| tree.get(name));
+        assert_ne!(names, [None, None], "{:?}", tree.keys());
+        if is_marked(&root, "edited") {
+            assert!(names.iter().flatten().all(|content| **content == chunk(6)));
+        }
+        if is_marked(&root, "moved") {
+            assert!(names[0].is_none() && names[1].is_some());
+        }
+        assert!(has("lock/moved") || has("plan"), "{:?}", tree.keys());
+        assert!(!has("plan") || !is_marked(&root, "removed"));
+        host.stop().await;
+        other.stop().await;
+    });
+}
+
+/// Files are shared by hosts on which no Git is installed.
+#[test]
+fn a_host_without_git_shares_its_files() {
+    let root = short_tmp();
+    assert!(run_child("share", root.path(), 0));
+    assert!(run_child("publish without git", root.path(), 0));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let next = Machine::start(root.path(), "c").await;
+        assert_ok(&next.mount().await);
+        next.exchange().await;
+        assert_eq!(next.shared_tree("shared").await, shared_by_all().0);
         next.stop().await;
     });
 }

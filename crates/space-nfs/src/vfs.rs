@@ -11,7 +11,9 @@ mod keep;
 mod links;
 mod marks;
 mod meta_lock;
+mod names;
 mod reclaim;
+mod rename;
 
 pub use {
     capture::{Capture, HeldFile},
@@ -19,7 +21,7 @@ pub use {
     edit_times::EditTimes,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
-    reclaim::{FlushedFile, Reclaimed},
+    reclaim::{Carrier, FlushedFile, Reclaimed},
 };
 
 use crate::{
@@ -28,11 +30,13 @@ use crate::{
     gate::{LeaseGate, Writes},
     inode_locks::{ExclusiveInodeLock, InodeLocks},
     limits::CREATE_ATTEMPTS_MAX,
+    names::{dir_mode, link_mode, NameStore},
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     readahead::ReadAhead,
     siblings::Siblings,
     storage::{
-        EncryptedLocalStore, Room, StoreTx, StoredInode, ROOT_INO, VIRTUAL_ALLOWED_SIGNERS_INO,
+        Contributed, EncryptedLocalStore, Room, StoreTx, StoredInode, ROOT_INO,
+        VIRTUAL_ALLOWED_SIGNERS_INO,
     },
     volume::is_out_of_space,
 };
@@ -52,23 +56,23 @@ use space_core::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError, RwLock,
     },
 };
 use tokio::sync::watch;
+use tracing::warn;
 
 mod staging;
 
 use claims::Place;
+use names::Step;
 
 pub use staging::Staged;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteKind {
     CreateOrMutate,
-    /// A change to a directory that succeeds for one program only, such as an exclusive creation.
-    Exclusive,
     ModifyInPlace,
     /// No change yet. The answer is not to depend on what the [`LeaseGate`] says at the moment.
     Permission,
@@ -93,11 +97,21 @@ fn check_not_workspace_root(rel_path: &str) -> std::result::Result<(), NfsStat3>
     }
 }
 
+/// Refuse to take away `artifacts/`, which would take its files from all hosts, and leave no place
+/// for those of others.
+fn check_not_artifacts_root(rel_path: &str) -> std::result::Result<(), NfsStat3> {
+    if rel_path == "artifacts" {
+        return Err(NfsStat3::Perm);
+    }
+    Ok(())
+}
+
 /// Status for a change that the local store has not made.
 fn change_failed(err: &SpaceError) -> NfsStat3 {
     if is_out_of_space(err) {
         NfsStat3::NoSpc
     } else {
+        warn!(error = %err, "the local store has not made a change");
         NfsStat3::Io
     }
 }
@@ -137,6 +151,19 @@ fn load_or_wcc(
     tx.inode(ino)
         .map_err(|_| (NfsStat3::Io, empty))?
         .ok_or((NfsStat3::Stale, empty))
+}
+
+/// The entries of a directory, and the object that has `name` in it.
+fn find_child(
+    tx: &StoreTx<'_>,
+    dir_ino: u64,
+    name: &str,
+) -> std::result::Result<(BTreeMap<String, u64>, StoredInode), NfsStat3> {
+    let failed = |err| change_failed(&err);
+    let entries = tx.dirents(dir_ino).map_err(failed)?;
+    let ino = *entries.get(name).ok_or(NfsStat3::NoEnt)?;
+    let child = tx.inode(ino).map_err(failed)?.ok_or(NfsStat3::NoEnt)?;
+    Ok((entries, child))
 }
 
 /// Directory listing entry returned by [`SpaceVfs::readdir`].
@@ -227,8 +254,12 @@ pub struct SpaceVfs {
     gate: Option<Arc<dyn LeaseGate>>,
     /// The files in `shared/claims/`.
     claims: Option<Arc<dyn SharedClaims>>,
+    /// Decides what happens to other names in `shared/`.
+    names: Option<Arc<dyn NameStore>>,
     holds_replies: bool,
     online: AtomicBool,
+    /// Whether the grant lets this host change what all hosts share.
+    writes_shared: AtomicBool,
     allowed_signers: RwLock<(Vec<u8>, u64)>,
     parent_map: RwLock<ParentMap>,
     extra_links: RwLock<BTreeMap<u64, Vec<(u64, String)>>>,
@@ -239,6 +270,7 @@ pub struct SpaceVfs {
     inode_locks: InodeLocks,
     meta_lock: MetaLock,
     edit_clock: edit_times::EditClock,
+    repository_changes: AtomicU64,
     reclaim: reclaim::Reclaim,
     /// Git packs that come from other hosts, so that writing them is no edit.
     foreign_packs: Mutex<BTreeSet<String>>,
@@ -264,8 +296,10 @@ impl SpaceVfs {
             fenced_workspaces: RwLock::new(BTreeSet::new()),
             gate: None,
             claims: None,
+            names: None,
             holds_replies: cold_policy.holds_replies(),
             online: AtomicBool::new(true),
+            writes_shared: AtomicBool::new(true),
             allowed_signers: RwLock::new((Vec::new(), now_ns)),
             parent_map: RwLock::new(BTreeMap::new()),
             extra_links: RwLock::new(BTreeMap::new()),
@@ -275,6 +309,7 @@ impl SpaceVfs {
             inode_locks: InodeLocks::default(),
             meta_lock,
             edit_clock: edit_times::EditClock::default(),
+            repository_changes: AtomicU64::new(0),
             reclaim: reclaim::Reclaim::default(),
             foreign_packs: Mutex::default(),
         };
@@ -382,8 +417,8 @@ impl SpaceVfs {
         self.forbid_writes(workspace);
     }
 
-    /// Note whether the object store can be reached. While it cannot, what is to succeed on one
-    /// host only fails in `shared/`.
+    /// Note whether the object store can be reached. While it cannot, the daemon refuses what the
+    /// store has to decide.
     pub fn set_online(&self, online: bool) {
         self.online.store(online, Ordering::SeqCst);
     }
@@ -722,24 +757,60 @@ impl SpaceVfs {
             SliceRoute::QuarantineReadOnly
             | SliceRoute::ContributionReadOnly
             | SliceRoute::RootVirtual
-            | SliceRoute::Coord {
-                read_only_virtual: true,
-                ..
-            } => Err(NfsStat3::RoFs),
-            SliceRoute::Coord {
-                is_shared: true, ..
-            } => {
-                if kind == WriteKind::Exclusive && !self.is_online() {
-                    Err(NfsStat3::Io)
-                } else {
-                    Ok(())
-                }
+            | SliceRoute::VirtualReadOnly => Err(NfsStat3::RoFs),
+            SliceRoute::Coord { is_shared: true } if !self.writes_shared() => Err(NfsStat3::RoFs),
+            SliceRoute::Coord { .. } | SliceRoute::UnionCas { .. } | SliceRoute::HostLocal => {
+                Ok(())
             }
-            SliceRoute::Coord { .. } | SliceRoute::UnionCas { .. } => Ok(()),
             SliceRoute::LeasedWorkspace(ws) | SliceRoute::LocalScratch(ws) => {
                 self.check_workspace_writable(&ws, kind)
             }
         }
+    }
+
+    /// Say whether the grant of this host is not limited to workspaces. If it is, `shared/` and
+    /// the artifacts of all hosts are read-only.
+    pub fn set_writes_shared(&self, writes_shared: bool) {
+        self.writes_shared.store(writes_shared, Ordering::Release);
+    }
+
+    fn writes_shared(&self) -> bool {
+        self.writes_shared.load(Ordering::Acquire)
+    }
+
+    /// Whether the name of `inode` may be taken away. Only its content is protected if it is an
+    /// artifact, but an artifact of all hosts belongs to nobody who cannot publish.
+    fn may_give_up(&self, inode: &StoredInode) -> bool {
+        let is_shared = inode.contributed == Some(Contributed::Shared);
+        !(inode.artifact_published && is_shared) || self.writes_shared()
+    }
+
+    /// Whether the file at `path` may be removed. Of the artifacts, a host that does not publish
+    /// can only remove the copies that it keeps of its own, and the names that a client keeps for a
+    /// program until that closes the file.
+    fn may_remove(&self, inode: &StoredInode, path: &str) -> bool {
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        let is_copy = contributed::is_in_conflict_copy(path) && self.may_give_up(inode);
+        !inode.artifact_published || self.writes_shared() || is_removed(name) || is_copy
+    }
+
+    /// Whether the names of everything in `inode` may be taken away as well.
+    fn may_give_up_tree(&self, tx: &StoreTx<'_>, inode: &StoredInode) -> Result<bool> {
+        if self.writes_shared() {
+            return Ok(true);
+        }
+        let mut waiting = vec![inode.clone()];
+        while let Some(inode) = waiting.pop() {
+            if !self.may_give_up(&inode) {
+                return Ok(false);
+            }
+            if inode.ftype == FType3::Dir {
+                for child in tx.dirents(inode.ino)?.into_values() {
+                    waiting.extend(tx.inode(child)?);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn virtual_allowed_signers_attr(&self) -> FAttr3 {
@@ -1158,8 +1229,12 @@ impl SpaceVfs {
         dir: &StoredInode,
         mut entries: BTreeMap<String, u64>,
         name: &str,
+        step: Step<'_>,
     ) -> std::result::Result<(), NfsStat3> {
         assert_ne!(new.ino, dir.ino);
+        if step.is_check() {
+            return Ok(());
+        }
         let replaced = entries.insert(name.to_owned(), new.ino);
         assert_eq!(replaced, None);
         // A program can ask for the new object as soon as it is stored.
@@ -1172,7 +1247,8 @@ impl SpaceVfs {
                 tx.put_dirents(new.ino, &BTreeMap::new())?;
             }
             tx.put_dirents(dir.ino, &entries)?;
-            tx.put_inode(dir)
+            tx.put_inode(dir)?;
+            step.note(&mut tx)
         };
         let rel = self.rel_path_for(dir.ino, Some(name));
         let stored = store().and_then(|()| self.commit_edit(tx, &[&rel]));
@@ -1431,11 +1507,7 @@ impl SpaceVfs {
             return Err(refused(NfsStat3::NotDir));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        let wkind = match how {
-            CreateHow3::Exclusive(_) | CreateHow3::Guarded(_) => WriteKind::Exclusive,
-            CreateHow3::Unchecked(_) => WriteKind::CreateOrMutate,
-        };
-        self.check_write_allowed(&target_rel, wkind)
+        self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate)
             .map_err(refused)?;
         let entries = self.store.get_dirents(dir_ino);
         let entries = entries.map_err(|_| refused(NfsStat3::Io))?;
@@ -1512,9 +1584,45 @@ impl SpaceVfs {
         if let (CreateHow3::Unchecked(sattr), Some(size)) = (how, asked_size) {
             return self.create_with_size(dir_ino, name, sattr, size).await;
         }
-        let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, none))?;
+        self.create_now(dir_ino, name, how, Step::HERE)
+    }
+
+    /// `CREATE3` of a file that is not to be cut off or filled up if it exists.
+    fn create_now(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        how: CreateHow3,
+        step: Step<'_>,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        let locked = self.meta_lock.lock();
+        let _guard = locked.map_err(|_| (NfsStat3::Io, WccData::NONE))?;
         let target = self.check_create(dir_ino, name, how)?;
-        self.commit_create(target, name, how, None)
+        self.commit_create(target, name, how, None, step)
+    }
+
+    /// Whether an exclusive creation is possible. Returns the file if an earlier request that was
+    /// the same has created it.
+    fn check_new_file(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        how: CreateHow3,
+    ) -> std::result::Result<Option<CreatedEntry>, (NfsStat3, WccData)> {
+        assert!(!matches!(how, CreateHow3::Unchecked(_)));
+        let refused = |stat| (stat, WccData::NONE);
+        validate_entry_name(name).map_err(refused)?;
+        if let CreateHow3::Guarded(sattr) = how {
+            checked_file_size(Some(sattr.size.unwrap_or(0))).map_err(refused)?;
+        }
+        let _guard = self.meta_lock.lock().map_err(|_| refused(NfsStat3::Io))?;
+        let target = self.check_create(dir_ino, name, how)?;
+        if target.existing.is_none() {
+            self.begin_or_wcc(Room::Free)?;
+            return Ok(None);
+        }
+        self.commit_create(target, name, how, None, Step::Check)
+            .map(Some)
     }
 
     /// `UNCHECKED` `CREATE3` with a size, which changes the content of a file that exists.
@@ -1537,7 +1645,7 @@ impl SpaceVfs {
                 let target = self.check_create(dir_ino, name, how)?;
                 match &target.existing {
                     Some(existing) => (existing.ino, unchanged(&target.dir)),
-                    None => return self.commit_create(target, name, how, None),
+                    None => return self.commit_create(target, name, how, None, Step::HERE),
                 }
             };
             let lock = self.inode_locks.exclusive(existing_ino).await;
@@ -1553,7 +1661,8 @@ impl SpaceVfs {
             let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, none))?;
             let target = self.check_create(dir_ino, name, how)?;
             if target.existing.as_ref().map(|inode| inode.ino) == Some(lock.ino()) {
-                return self.commit_create(target, name, how, content.as_deref());
+                let content = content.as_deref();
+                return self.commit_create(target, name, how, content, Step::HERE);
             }
             // The name stands for another file, or for none. That one is what the caller wants.
         }
@@ -1568,6 +1677,7 @@ impl SpaceVfs {
         name: &str,
         how: CreateHow3,
         content: Option<&[u8]>,
+        step: Step<'_>,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
         let dir_wcc = unchanged(&target.dir);
         match (target.existing, how) {
@@ -1587,7 +1697,7 @@ impl SpaceVfs {
                     dir_wcc,
                 })
             }
-            (None, _) => self.insert_new_file(target.dir, target.entries, name, how),
+            (None, _) => self.insert_new_file(target.dir, target.entries, name, how, step),
         }
     }
 
@@ -1631,6 +1741,7 @@ impl SpaceVfs {
         entries: BTreeMap<String, u64>,
         name: &str,
         how: CreateHow3,
+        step: Step<'_>,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
         assert_eq!(dir.ftype, FType3::Dir);
         assert!(!entries.contains_key(name));
@@ -1644,19 +1755,20 @@ impl SpaceVfs {
         let new_ino = tx
             .alloc_ino()
             .map_err(|err| (change_failed(&err), err_wcc))?;
-        let (mode, size, verf) = match how {
-            CreateHow3::Unchecked(s) | CreateHow3::Guarded(s) => {
-                (s.mode.unwrap_or(0o644), s.size.unwrap_or(0), None)
+        let (size, verf) = match how {
+            CreateHow3::Unchecked(sattr) | CreateHow3::Guarded(sattr) => {
+                (sattr.size.unwrap_or(0), None)
             }
-            CreateHow3::Exclusive(v) => (0o644, 0, Some(v)),
+            CreateHow3::Exclusive(verifier) => (0, Some(verifier)),
         };
-        let mut new_inode = self.new_inode(new_ino, FType3::Reg, mode, now);
+        let mut new_inode = self.new_inode(new_ino, FType3::Reg, how.mode(), now);
+        new_inode.mtime_ns = step.mtime(now);
         new_inode.size = size;
         new_inode.createverf = verf;
         new_inode.change_content(now);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        self.commit_new(tx, &new_inode, &dir, entries, name)
+        self.commit_new(tx, &new_inode, &dir, entries, name, step)
             .map_err(|stat| (stat, err_wcc))?;
         Ok(CreatedEntry {
             ino: new_ino,
@@ -1675,9 +1787,9 @@ impl SpaceVfs {
         name: &str,
         sattr: SAttr3,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
-        match self.mkdir_once(dir_ino, name, sattr) {
+        match self.mkdir_once(dir_ino, name, sattr, Step::HERE) {
             Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(1, None) => {
-                self.mkdir_once(dir_ino, name, sattr)
+                self.mkdir_once(dir_ino, name, sattr, Step::HERE)
             }
             done => done,
         }
@@ -1689,6 +1801,7 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
         sattr: SAttr3,
+        step: Step<'_>,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
         if let Err(stat) = validate_entry_name(name) {
             return Err((
@@ -1721,7 +1834,7 @@ impl SpaceVfs {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
             return Err((stat, err_wcc));
         }
         let entries = tx
@@ -1734,12 +1847,12 @@ impl SpaceVfs {
         let new_ino = tx
             .alloc_ino()
             .map_err(|err| (change_failed(&err), err_wcc))?;
-        let mode = sattr.mode.unwrap_or(0o755);
+        let mode = dir_mode(&sattr);
         let new_dir = self.new_inode(new_ino, FType3::Dir, mode, now);
         dir.nlink = dir.nlink.saturating_add(1);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        self.commit_new(tx, &new_dir, &dir, entries, name)
+        self.commit_new(tx, &new_dir, &dir, entries, name, step)
             .map_err(|stat| (stat, err_wcc))?;
         Ok(CreatedEntry {
             ino: new_ino,
@@ -1759,9 +1872,9 @@ impl SpaceVfs {
         target: &str,
         sattr: SAttr3,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
-        match self.symlink_once(dir_ino, name, target, sattr) {
+        match self.symlink_once(dir_ino, name, target, sattr, Step::HERE) {
             Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(1, None) => {
-                self.symlink_once(dir_ino, name, target, sattr)
+                self.symlink_once(dir_ino, name, target, sattr, Step::HERE)
             }
             done => done,
         }
@@ -1774,6 +1887,7 @@ impl SpaceVfs {
         name: &str,
         target: &str,
         sattr: SAttr3,
+        step: Step<'_>,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
         if let Err(stat) = validate_entry_name(name) {
             return Err((
@@ -1815,7 +1929,7 @@ impl SpaceVfs {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
             return Err((stat, err_wcc));
         }
         let entries = tx
@@ -1829,13 +1943,14 @@ impl SpaceVfs {
         let new_ino = tx
             .alloc_ino()
             .map_err(|err| (change_failed(&err), err_wcc))?;
-        let mode = sattr.mode.unwrap_or(0o777);
+        let mode = link_mode(&sattr);
         let mut lnk = self.new_inode(new_ino, FType3::Lnk, mode, now);
+        lnk.mtime_ns = step.mtime(now);
         lnk.size = target.len() as u64;
         lnk.symlink_target = Some(target.to_owned());
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        self.commit_new(tx, &lnk, &dir, entries, name)
+        self.commit_new(tx, &lnk, &dir, entries, name, step)
             .map_err(|stat| (stat, err_wcc))?;
         Ok(CreatedEntry {
             ino: new_ino,
@@ -1853,57 +1968,39 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
     ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
-        if let Err(stat) = validate_entry_name(name) {
-            return Err((
-                stat,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ));
-        }
+        validate_entry_name(name).map_err(|stat| (stat, WccData::NONE))?;
         if let Place::ClaimsDir | Place::Claim = self.claims_place(dir_ino, name) {
             return self.claims_remove(dir_ino, name).await;
         }
-        let _guard = self.meta_lock.lock().map_err(|_| {
-            (
-                NfsStat3::Io,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            )
-        })?;
+        self.remove_now(dir_ino, name, Step::HERE)
+    }
+
+    /// `REMOVE` of a name that is no claim.
+    fn remove_now(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        step: Step<'_>,
+    ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
+        validate_entry_name(name).map_err(|stat| (stat, WccData::NONE))?;
+        let guard = self.meta_lock.lock();
+        let _guard = guard.map_err(|_| (NfsStat3::Io, WccData::NONE))?;
         let mut tx = self.begin_or_wcc(Room::Reserve)?;
         let mut dir = load_or_wcc(&tx, dir_ino)?;
-        let pre_dir = dir.to_fattr3();
-        let err_wcc = WccData {
-            before: Some(pre_dir.to_wcc_attr()),
-            after: Some(pre_dir),
-        };
+        let (pre_dir, err_wcc) = (dir.to_fattr3(), unchanged(&dir));
         if dir.ftype != FType3::Dir {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
             return Err((stat, err_wcc));
         }
-        let mut entries = tx
-            .dirents(dir_ino)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        let Some(&child_ino) = entries.get(name) else {
-            return Err((NfsStat3::NoEnt, err_wcc));
-        };
-        let mut child = tx
-            .inode(child_ino)
-            .map_err(|err| (change_failed(&err), err_wcc))?
-            .ok_or((NfsStat3::NoEnt, err_wcc))?;
+        let (mut entries, mut child) =
+            find_child(&tx, dir_ino, name).map_err(|stat| (stat, err_wcc))?;
         if child.ftype == FType3::Dir {
             return Err((NfsStat3::IsDir, err_wcc));
         }
-        // The name that a client keeps for a program goes when the program closes the file.
-        let is_kept = !is_removed(name) && !contributed::is_in_conflict_copy(&target_rel);
-        if child.artifact_published && is_kept {
+        if !self.may_remove(&child, &target_rel) {
             return Err((NfsStat3::RoFs, err_wcc));
         }
         entries.remove(name);
@@ -1912,7 +2009,7 @@ impl SpaceVfs {
         let now = self.store.next_monotonic_ns();
         child.nlink = child.nlink.saturating_sub(1);
         if child.nlink == 0 {
-            tx.delete_inode(child_ino)
+            tx.delete_inode(child.ino)
                 .map_err(|err| (change_failed(&err), err_wcc))?;
         } else {
             child.ctime_ns = now;
@@ -1921,14 +2018,19 @@ impl SpaceVfs {
         }
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        tx.put_inode(&dir)
-            .and_then(|()| self.commit_edit(tx, &[&target_rel]))
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        self.unlink_parent_ref(child_ino, dir_ino, name, child.nlink == 0);
-        Ok(WccData {
+        let done = WccData {
             before: Some(pre_dir.to_wcc_attr()),
             after: Some(dir.to_fattr3()),
-        })
+        };
+        if step.is_check() {
+            return Ok(done);
+        }
+        tx.put_inode(&dir)
+            .and_then(|()| step.note(&mut tx))
+            .and_then(|()| self.commit_edit(tx, &[&target_rel]))
+            .map_err(|err| (change_failed(&err), err_wcc))?;
+        self.unlink_parent_ref(child.ino, dir_ino, name, child.nlink == 0);
+        Ok(done)
     }
 
     /// `NFSPROC3_RMDIR`
@@ -1937,59 +2039,42 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
     ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
-        if let Err(stat) = validate_entry_name(name) {
-            return Err((
-                stat,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ));
-        }
+        self.rmdir_now(dir_ino, name, Step::HERE)
+    }
+
+    fn rmdir_now(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        step: Step<'_>,
+    ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
+        validate_entry_name(name).map_err(|stat| (stat, WccData::NONE))?;
         match self.claims_place(dir_ino, name) {
             Place::Elsewhere => {}
             Place::Shared => return Err((NfsStat3::NotEmpty, WccData::NONE)),
             Place::ClaimsDir => return Err((NfsStat3::Perm, WccData::NONE)),
             Place::Claim => return Err((NfsStat3::NotDir, WccData::NONE)),
         }
-        let _guard = self.meta_lock.lock().map_err(|_| {
-            (
-                NfsStat3::Io,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            )
-        })?;
+        let guard = self.meta_lock.lock();
+        let _guard = guard.map_err(|_| (NfsStat3::Io, WccData::NONE))?;
         let mut tx = self.begin_or_wcc(Room::Reserve)?;
         let mut dir = load_or_wcc(&tx, dir_ino)?;
-        let pre_dir = dir.to_fattr3();
-        let err_wcc = WccData {
-            before: Some(pre_dir.to_wcc_attr()),
-            after: Some(pre_dir),
-        };
+        let (pre_dir, err_wcc) = (dir.to_fattr3(), unchanged(&dir));
         if dir.ftype != FType3::Dir {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
+        check_not_artifacts_root(&target_rel).map_err(|stat| (stat, err_wcc))?;
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
             return Err((stat, err_wcc));
         }
-        let mut entries = tx
-            .dirents(dir_ino)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        let Some(&child_ino) = entries.get(name) else {
-            return Err((NfsStat3::NoEnt, err_wcc));
-        };
-        let child = tx
-            .inode(child_ino)
-            .map_err(|err| (change_failed(&err), err_wcc))?
-            .ok_or((NfsStat3::NoEnt, err_wcc))?;
+        let (mut entries, child) =
+            find_child(&tx, dir_ino, name).map_err(|stat| (stat, err_wcc))?;
         if child.ftype != FType3::Dir {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let child_entries = tx
-            .dirents(child_ino)
+            .dirents(child.ino)
             .map_err(|err| (change_failed(&err), err_wcc))?;
         if !child_entries.is_empty() {
             return Err((NfsStat3::NotEmpty, err_wcc));
@@ -1997,26 +2082,31 @@ impl SpaceVfs {
         entries.remove(name);
         tx.put_dirents(dir_ino, &entries)
             .map_err(|err| (change_failed(&err), err_wcc))?;
-        tx.delete_inode(child_ino)
+        tx.delete_inode(child.ino)
             .map_err(|err| (change_failed(&err), err_wcc))?;
         let now = self.store.next_monotonic_ns();
         dir.nlink = dir.nlink.saturating_sub(1).max(2);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
+        let done = WccData {
+            before: Some(pre_dir.to_wcc_attr()),
+            after: Some(dir.to_fattr3()),
+        };
+        if step.is_check() {
+            return Ok(done);
+        }
         tx.put_inode(&dir)
+            .and_then(|()| step.note(&mut tx))
             .and_then(|()| self.commit_edit(tx, &[&target_rel]))
             .map_err(|err| (change_failed(&err), err_wcc))?;
         if let Ok(mut pm) = self.parent_map.write() {
-            pm.remove(&child_ino);
+            pm.remove(&child.ino);
         }
-        Ok(WccData {
-            before: Some(pre_dir.to_wcc_attr()),
-            after: Some(dir.to_fattr3()),
-        })
+        Ok(done)
     }
 
     /// `NFSPROC3_RENAME` returning exact `(fromdir_wcc, todir_wcc)` for cache invalidation.
-    #[allow(clippy::too_many_lines, clippy::result_large_err)]
+    #[allow(clippy::result_large_err)]
     pub fn rename(
         &self,
         from_dir_ino: u64,
@@ -2024,184 +2114,7 @@ impl SpaceVfs {
         to_dir_ino: u64,
         to_name: &str,
     ) -> std::result::Result<(WccData, WccData), (NfsStat3, WccData, WccData)> {
-        let empty_wcc = WccData {
-            before: None,
-            after: None,
-        };
-        if let Err(stat) = validate_entry_name(from_name) {
-            return Err((stat, empty_wcc, empty_wcc));
-        }
-        if let Err(stat) = validate_entry_name(to_name) {
-            return Err((stat, empty_wcc, empty_wcc));
-        }
-        for (dir_ino, name) in [(from_dir_ino, from_name), (to_dir_ino, to_name)] {
-            if self.claims_place(dir_ino, name) != Place::Elsewhere {
-                return Err((NfsStat3::Perm, empty_wcc, empty_wcc));
-            }
-        }
-        let _guard = self
-            .meta_lock
-            .lock()
-            .map_err(|_| (NfsStat3::Io, empty_wcc, empty_wcc))?;
-        let mut tx = self
-            .store
-            .begin(Room::Reserve)
-            .map_err(|err| (change_failed(&err), empty_wcc, empty_wcc))?;
-        let mut from_dir = tx
-            .inode(from_dir_ino)
-            .map_err(|err| (change_failed(&err), empty_wcc, empty_wcc))?
-            .ok_or((NfsStat3::Stale, empty_wcc, empty_wcc))?;
-        let mut to_dir = tx
-            .inode(to_dir_ino)
-            .map_err(|err| (change_failed(&err), empty_wcc, empty_wcc))?
-            .ok_or((NfsStat3::Stale, empty_wcc, empty_wcc))?;
-        let pre_from = from_dir.to_fattr3();
-        let pre_to = to_dir.to_fattr3();
-        let err_from = WccData {
-            before: Some(pre_from.to_wcc_attr()),
-            after: Some(pre_from),
-        };
-        let err_to = WccData {
-            before: Some(pre_to.to_wcc_attr()),
-            after: Some(pre_to),
-        };
-
-        let from_rel = self.rel_path_for(from_dir_ino, Some(from_name));
-        let to_rel = self.rel_path_for(to_dir_ino, Some(to_name));
-        if let Err(stat) = self.check_write_allowed(&from_rel, WriteKind::Exclusive) {
-            return Err((stat, err_from, err_to));
-        }
-        if let Err(stat) = self.check_write_allowed(&to_rel, WriteKind::Exclusive) {
-            return Err((stat, err_from, err_to));
-        }
-
-        let mut from_entries = tx
-            .dirents(from_dir_ino)
-            .map_err(|err| (change_failed(&err), err_from, err_to))?;
-        let Some(&moved_ino) = from_entries.get(from_name) else {
-            return Err((NfsStat3::NoEnt, err_from, err_to));
-        };
-        let mut moved_inode = tx
-            .inode(moved_ino)
-            .map_err(|err| (change_failed(&err), err_from, err_to))?
-            .ok_or((NfsStat3::NoEnt, err_from, err_to))?;
-
-        if moved_inode.ftype == FType3::Dir && self.is_same_or_descendant(moved_ino, to_dir_ino) {
-            return Err((NfsStat3::Inval, err_from, err_to));
-        }
-
-        let mut to_entries = if from_dir_ino == to_dir_ino {
-            from_entries.clone()
-        } else {
-            tx.dirents(to_dir_ino)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?
-        };
-        // Two names of one file, or the same name twice: both stay (RFC 1813, section 3.3.14).
-        if to_entries.get(to_name) == Some(&moved_ino) {
-            return Ok((err_from, err_to));
-        }
-        if moved_inode.artifact_published {
-            if from_dir_ino != to_dir_ino || !is_removed(to_name) {
-                return Err((NfsStat3::RoFs, err_from, err_to));
-            }
-            return self
-                .keep_for_reader(tx, from_dir, from_entries, moved_inode, to_name)
-                .map(|dir_wcc| (dir_wcc, dir_wcc))
-                .map_err(|stat| (stat, err_from, err_to));
-        }
-        if moved_inode.ftype != FType3::Dir {
-            check_not_workspace_root(&to_rel).map_err(|stat| (stat, err_from, err_to))?;
-        }
-
-        // Handle overwriting an existing destination entry.
-        let mut overwritten = None;
-        if let Some(&existing_ino) = to_entries.get(to_name) {
-            assert_ne!(existing_ino, moved_ino);
-            if let Some(mut existing) = tx
-                .inode(existing_ino)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?
-            {
-                if existing.ftype == FType3::Dir {
-                    if moved_inode.ftype != FType3::Dir {
-                        return Err((NfsStat3::IsDir, err_from, err_to));
-                    }
-                    let sub = tx
-                        .dirents(existing_ino)
-                        .map_err(|err| (change_failed(&err), err_from, err_to))?;
-                    if !sub.is_empty() {
-                        return Err((NfsStat3::NotEmpty, err_from, err_to));
-                    }
-                    existing.nlink = 0;
-                } else {
-                    if moved_inode.ftype == FType3::Dir {
-                        return Err((NfsStat3::NotDir, err_from, err_to));
-                    }
-                    existing.nlink = existing.nlink.saturating_sub(1);
-                }
-                let stored = if existing.nlink == 0 {
-                    tx.delete_inode(existing_ino)
-                } else {
-                    tx.put_inode(&existing)
-                };
-                stored.map_err(|err| (change_failed(&err), err_from, err_to))?;
-                overwritten = Some((existing_ino, existing.nlink == 0));
-            }
-        }
-
-        let now = self.store.next_monotonic_ns();
-        if from_dir_ino == to_dir_ino {
-            from_entries.remove(from_name);
-            from_entries.insert(to_name.to_owned(), moved_ino);
-            tx.put_dirents(from_dir_ino, &from_entries)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            from_dir.mtime_ns = now;
-            from_dir.ctime_ns = now;
-            tx.put_inode(&from_dir)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            to_dir = from_dir.clone();
-        } else {
-            from_entries.remove(from_name);
-            to_entries.insert(to_name.to_owned(), moved_ino);
-            tx.put_dirents(from_dir_ino, &from_entries)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            tx.put_dirents(to_dir_ino, &to_entries)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            if moved_inode.ftype == FType3::Dir {
-                from_dir.nlink = from_dir.nlink.saturating_sub(1).max(2);
-                to_dir.nlink = to_dir.nlink.saturating_add(1);
-            }
-            from_dir.mtime_ns = now;
-            from_dir.ctime_ns = now;
-            to_dir.mtime_ns = now;
-            to_dir.ctime_ns = now;
-            tx.put_inode(&from_dir)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            tx.put_inode(&to_dir)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-        }
-
-        moved_inode.ctime_ns = now;
-        tx.put_inode(&moved_inode)
-            .and_then(|()| self.publish_moved(&mut tx, &moved_inode, &from_rel, &to_rel))
-            .and_then(|()| self.note_moved_content(&mut tx, &moved_inode, &from_rel, &to_rel))
-            .and_then(|()| self.commit_edit(tx, &[&from_rel, &to_rel]))
-            .map_err(|err| (change_failed(&err), err_from, err_to))?;
-        if let Some((ino, is_gone)) = overwritten {
-            self.unlink_parent_ref(ino, to_dir_ino, to_name, is_gone);
-        }
-        let (from, to) = ((from_dir_ino, from_name), (to_dir_ino, to_name));
-        self.move_parent_ref(moved_ino, from, to);
-
-        Ok((
-            WccData {
-                before: Some(pre_from.to_wcc_attr()),
-                after: Some(from_dir.to_fattr3()),
-            },
-            WccData {
-                before: Some(pre_to.to_wcc_attr()),
-                after: Some(to_dir.to_fattr3()),
-            },
-        ))
+        self.rename_now((from_dir_ino, from_name), (to_dir_ino, to_name), Step::HERE)
     }
 
     /// `NFSPROC3_LINK` (hard links used natively by `git`).
@@ -2212,9 +2125,9 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
     ) -> std::result::Result<(FAttr3, WccData), (NfsStat3, Option<FAttr3>, WccData)> {
-        match self.link_once(file_ino, dir_ino, name) {
+        match self.link_once(file_ino, dir_ino, name, Step::HERE) {
             Err((NfsStat3::NoSpc, _, _)) if self.reclaim_at_once(1, None) => {
-                self.link_once(file_ino, dir_ino, name)
+                self.link_once(file_ino, dir_ino, name, Step::HERE)
             }
             done => done,
         }
@@ -2226,6 +2139,7 @@ impl SpaceVfs {
         file_ino: u64,
         dir_ino: u64,
         name: &str,
+        step: Step<'_>,
     ) -> std::result::Result<(FAttr3, WccData), (NfsStat3, Option<FAttr3>, WccData)> {
         let empty_wcc = WccData {
             before: None,
@@ -2282,13 +2196,14 @@ impl SpaceVfs {
             .ignore
             .read()
             .map_or_else(|_| SpaceIgnore::with_defaults(), |g| g.clone());
-        if route_path(&src_rel, &ignore) != route_path(&dest_rel, &ignore) {
+        let from = route_path(&src_rel, &ignore);
+        if !from.allows_link_to(&route_path(&dest_rel, &ignore)) {
             return Err((NfsStat3::XDev, Some(target.to_fattr3()), err_wcc));
         }
-        if let Err(stat) = self.check_write_allowed(&src_rel, WriteKind::Exclusive) {
+        if let Err(stat) = self.check_write_allowed(&src_rel, WriteKind::CreateOrMutate) {
             return Err((stat, Some(target.to_fattr3()), err_wcc));
         }
-        if let Err(stat) = self.check_write_allowed(&dest_rel, WriteKind::Exclusive) {
+        if let Err(stat) = self.check_write_allowed(&dest_rel, WriteKind::CreateOrMutate) {
             return Err((stat, Some(target.to_fattr3()), err_wcc));
         }
         let mut entries = tx
@@ -2305,21 +2220,23 @@ impl SpaceVfs {
         entries.insert(name.to_owned(), file_ino);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
+        let done = WccData {
+            before: Some(pre_dir.to_wcc_attr()),
+            after: Some(dir.to_fattr3()),
+        };
+        if step.is_check() {
+            return Ok((target.to_fattr3(), done));
+        }
         tx.put_inode(&target)
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         tx.put_dirents(dir_ino, &entries)
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         tx.put_inode(&dir)
+            .and_then(|()| step.note(&mut tx))
             .and_then(|()| self.commit_edit(tx, &[&dest_rel]))
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         self.add_link(file_ino, dir_ino, name);
-        Ok((
-            target.to_fattr3(),
-            WccData {
-                before: Some(pre_dir.to_wcc_attr()),
-                after: Some(dir.to_fattr3()),
-            },
-        ))
+        Ok((target.to_fattr3(), done))
     }
 
     /// `NFSPROC3_READDIR` / `NFSPROC3_READDIRPLUS` listing with `.` and `..` and virtual `allowed_signers`.

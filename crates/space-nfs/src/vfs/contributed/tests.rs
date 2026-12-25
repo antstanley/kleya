@@ -3,10 +3,11 @@ use crate::{
     flights::{ColdReadPolicy, OfflineChunkHydrator},
     proto::{CreateHow3, NfsStat3, SAttr3},
     storage::EncryptedLocalStore,
+    FlushedFile,
 };
 use space_core::{
     merkle::build_file_entry,
-    model::{SpaceName, UnpublishedArea, WorkspaceName},
+    model::{Blake3Digest, SpaceName, UnpublishedArea, WorkspaceName},
 };
 use std::{path::Path, sync::Arc};
 
@@ -38,6 +39,222 @@ fn stored(data: &[u8]) -> Staged {
 
 fn file(data: &str) -> Staged {
     Staged::local(0o644, data.into())
+}
+
+/// A file as the shared slices hold it.
+fn shared(data: &[u8]) -> Staged {
+    let entry = build_file_entry("file", 0o644, 0, data).unwrap();
+    let stored = Staged::file(0o644, data.len() as u64, entry.entry.payload, None);
+    stored.unwrap().with_mtime(7).shared()
+}
+
+async fn remove(vfs: &SpaceVfs, path: &str) -> std::result::Result<(), NfsStat3> {
+    let (dir, name) = path.rsplit_once('/').unwrap();
+    let removed = vfs.remove(ino(vfs, dir), name).await;
+    removed.map(drop).map_err(|(status, _)| status)
+}
+
+fn rename(vfs: &SpaceVfs, from: &str, to: &str) -> std::result::Result<(), NfsStat3> {
+    let ((from_dir, from), (to_dir, to)) =
+        (from.rsplit_once('/').unwrap(), to.rsplit_once('/').unwrap());
+    let renamed = vfs.rename(ino(vfs, from_dir), from, ino(vfs, to_dir), to);
+    renamed.map(drop).map_err(|(status, _, _)| status)
+}
+
+#[tokio::test]
+async fn shared_files_belong_to_whoever_can_publish_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let add = |path: &str| {
+        vfs.change_shared(|change| change.put(path, shared(b"theirs")).map(Some))
+            .unwrap();
+    };
+    for path in ["artifacts/a", "artifacts/b", "artifacts/dir/c", "shared/d"] {
+        add(path);
+    }
+    vfs.set_writes_shared(false);
+    create(&vfs, "artifacts/own").await.unwrap();
+    assert_eq!(remove(&vfs, "artifacts/a").await, Err(NfsStat3::RoFs));
+    for (from, to) in [
+        ("artifacts/a", "artifacts/x"),
+        ("artifacts/own", "artifacts/a"),
+        ("artifacts/dir", "artifacts/other"),
+    ] {
+        assert_eq!(rename(&vfs, from, to), Err(NfsStat3::RoFs), "{from} {to}");
+    }
+    assert_eq!(remove(&vfs, "shared/d").await, Err(NfsStat3::RoFs));
+    assert_eq!(create(&vfs, "shared/e").await, Err(NfsStat3::RoFs));
+    // What this host has published itself stays as well.
+    rename(&vfs, "artifacts/own", "artifacts/renamed").unwrap();
+    let again = rename(&vfs, "artifacts/renamed", "artifacts/again");
+    assert_eq!(again, Err(NfsStat3::RoFs));
+    let removed = remove(&vfs, "artifacts/renamed").await;
+    assert_eq!(removed, Err(NfsStat3::RoFs));
+    create(&vfs, "artifacts/unfinished").await.unwrap();
+    remove(&vfs, "artifacts/unfinished").await.unwrap();
+
+    vfs.set_writes_shared(true);
+    assert_eq!(
+        create(&vfs, "artifacts/a").await,
+        Err(NfsStat3::RoFs),
+        "its content stays"
+    );
+    let moved = rename(&vfs, "artifacts/a", "artifacts/c");
+    assert_eq!(moved, Err(NfsStat3::RoFs), "it keeps its key");
+    create(&vfs, "artifacts/new").await.unwrap();
+    rename(&vfs, "artifacts/new", "artifacts/b").unwrap();
+    for name in ["a", "b", "renamed"] {
+        remove(&vfs, &format!("artifacts/{name}")).await.unwrap();
+    }
+    remove(&vfs, "shared/d").await.unwrap();
+}
+
+#[tokio::test]
+async fn an_applied_file_keeps_its_time_and_can_be_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    create(&vfs, "shared/mine").await.unwrap();
+    vfs.link(ino(&vfs, "shared/mine"), ino(&vfs, "shared"), "link")
+        .unwrap();
+    let mine = ino(&vfs, "shared/mine");
+    let changed = vfs.change_shared(|change| {
+        change.put("shared/dir", Staged::dir(0o755, BTreeMap::new()))?;
+        change.rename("shared/mine", "shared/dir/mine")?;
+        change.put("shared/mine", shared(b"theirs"))?;
+        change.set_mode("shared/dir", 0o700)?;
+        assert!(change.rename("shared/none", "shared/x").is_err());
+        assert!(change.rename("shared/link", "shared/mine").is_err());
+        assert!(change.rename("shared/dir", "shared/dir/below").is_err());
+        Ok(Some(()))
+    });
+    assert_eq!(changed.unwrap(), Some(()));
+    let inode = |path: &str| vfs.store.get_inode(ino(&vfs, path)).unwrap().unwrap();
+    assert_eq!(inode("shared/mine").mtime_ns, 7);
+    assert_eq!(
+        (inode("shared/dir").mode, inode("shared").nlink),
+        (0o700, 3)
+    );
+    assert_eq!(ino(&vfs, "shared/dir/mine"), mine);
+    assert_eq!(vfs.names_of(mine).len(), 2);
+    // One name goes, and the file is still found by the other.
+    vfs.change_shared(|change| change.remove("shared/dir").map(Some))
+        .unwrap();
+    assert_eq!(vfs.names_of(mine), ["shared/link"]);
+    assert_eq!(vfs.store.get_inode(mine).unwrap().unwrap().nlink, 1);
+}
+
+#[tokio::test]
+async fn a_listed_file_is_added_or_found_to_be_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let inode = |path: &str| vfs.store.get_inode(ino(&vfs, path)).unwrap().unwrap();
+    let adopt = |path: &str, data: &[u8]| {
+        let adopted = vfs.change_shared(|change| change.adopt(path, shared(data)).map(Some));
+        adopted.unwrap().unwrap()
+    };
+    let new = "repo/.git/objects/aa/00000000000000000000000000000000000000";
+    assert!(adopt(new, b"stored"));
+    assert!(!adopt(new, b"stored"));
+    assert_eq!(inode(new).contributed, Some(Contributed::Shared));
+    assert!(!inode(new).has_extents);
+
+    // The one that is here keeps its bytes, and stays because nothing else has just these.
+    create(&vfs, "repo/.git/own").await.unwrap();
+    let own = ino(&vfs, "repo/.git/own");
+    vfs.write(own, 0, b"here").await.unwrap();
+    let file = FlushedFile {
+        ino: own,
+        content_ns: inode("repo/.git/own").content_ns,
+        payload: InodePayload::SingleChunk {
+            blake3: Blake3Digest::hash(b"here"),
+        },
+        manifest: None,
+    };
+    vfs.record_flushed(&[file]).unwrap();
+    assert!(!adopt("repo/.git/own", b"stored"));
+    let kept = inode("repo/.git/own");
+    assert!(kept.has_extents && kept.remote_payload.is_none());
+    assert_eq!(
+        (kept.size, kept.contributed),
+        (4, Some(Contributed::Shared))
+    );
+    assert!(!adopt("repo/.git/own", b"stored"));
+
+    // Content that another snapshot stores is taken from the listing from now on.
+    let elsewhere = Staged::file(
+        0o444,
+        9,
+        InodePayload::SingleChunk {
+            blake3: Blake3Digest::hash(b"elsewhere"),
+        },
+        None,
+    );
+    vfs.change_shared(|change| change.put("repo/.git/remote", elsewhere.unwrap()).map(Some))
+        .unwrap();
+    assert!(!adopt("repo/.git/remote", b"stored"));
+    assert_eq!(inode("repo/.git/remote").size, 6);
+    vfs.set_contributed(&[own], None).unwrap();
+    assert_eq!(inode("repo/.git/own").contributed, None);
+
+    let refused = vfs.change_shared(|change| change.adopt("repo/.git", shared(b"x")).map(Some));
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn a_change_can_ask_what_is_there_and_note_what_is_to_be_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let main = WorkspaceName::new("main").unwrap();
+    let small = InodePayload::Inline {
+        data_b64: B64.encode(b"small"),
+    };
+    let inline = |size| Staged::file(0o644, size, small.clone(), None).unwrap();
+    let remote = InodePayload::SingleChunk {
+        blake3: Blake3Digest::hash(b"remote"),
+    };
+    let remote = Staged::file(0o644, 6, remote, None).unwrap();
+    let limit = SHARED_REFS_BYTES_MAX as u64;
+    vfs.change_shared(|change| {
+        change.put("shared/small", inline(5))?;
+        change.put("shared/at-limit", inline(limit))?;
+        change.put("shared/over-limit", inline(limit + 1))?;
+        change.put("shared/remote", remote)?;
+        change.put("shared/own", file("own"))?;
+        Ok(Some(()))
+    })
+    .unwrap();
+    let small_ino = ino(&vfs, "shared/small");
+    vfs.change_shared(|change| {
+        assert_eq!(change.ino("shared/small")?, Some(small_ino));
+        assert_eq!(change.ino("shared/none")?, None);
+        assert_eq!(change.stored_as("shared/small")?, Some(small.clone()));
+        assert_eq!(change.stored_as("shared/own")?, None);
+        assert_eq!(change.read("shared/small")?, Some(b"small".to_vec()));
+        assert_eq!(change.read("shared/own")?, Some(b"own".to_vec()));
+        assert_eq!(change.read("shared/at-limit")?, Some(b"small".to_vec()));
+        let too_large = change.read("shared/over-limit").unwrap_err();
+        assert!(matches!(too_large, SpaceError::PayloadTooLarge { .. }));
+        assert!(change.read("shared/remote").is_err(), "it is not here");
+        assert_eq!(change.read("shared")?, None);
+        let names = ["at-limit", "over-limit", "own", "remote", "small"];
+        let found = change.entries("shared")?;
+        assert_eq!(found, Some(names.map(String::from).into()));
+        assert_eq!(change.entries("shared/own")?, None);
+
+        change.set_attributes("shared/small", 0o100_600, 7)?;
+        assert_eq!(change.meta("note")?, None);
+        change.put_meta("note", b"kept")?;
+        assert_eq!(change.meta("note")?, Some(b"kept".to_vec()));
+        change.mark(&[])?;
+        change.mark(&[EditMark::Area(UnpublishedArea::Shared)])?;
+        change.mark_behind(&main)?;
+        Ok(Some(()))
+    })
+    .unwrap();
+    let changed = vfs.store.get_inode(small_ino).unwrap().unwrap();
+    assert_eq!((changed.mode, changed.mtime_ns), (0o600, 7));
+    assert_eq!(unpublished(&vfs), [UnpublishedArea::Shared]);
+    assert!(vfs.store.edits().unwrap().is_behind(&main));
 }
 
 fn ino(vfs: &SpaceVfs, path: &str) -> u64 {
@@ -153,7 +370,7 @@ async fn contributed_objects_can_be_read_and_are_no_edits() {
     let first = ino(&vfs, &object_path(&oid(1)));
     let state = |vfs: &SpaceVfs| vfs.store.get_inode(first).unwrap().unwrap().contributed;
     assert_eq!(state(&vfs), Some(Contributed::Unneeded));
-    vfs.set_contributed(&[first, 1 << 40], Contributed::Needed)
+    vfs.set_contributed(&[first, 1 << 40], Some(Contributed::Needed))
         .unwrap();
     assert_eq!(state(&vfs), Some(Contributed::Needed));
     drop(vfs);
@@ -276,6 +493,7 @@ async fn a_pack_from_another_host_is_no_edit() {
 async fn an_artifact_that_was_taken_over_is_published_and_its_copies_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let vfs = open(dir.path());
+    vfs.set_writes_shared(false);
     let names = [
         "plan.md",
         "plan.md.conflict-0123abcd",

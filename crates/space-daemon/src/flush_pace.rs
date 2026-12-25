@@ -65,6 +65,11 @@ impl FlushPace {
         };
     }
 
+    /// Whether the last flush has failed.
+    pub const fn is_failing(&self) -> bool {
+        self.failures > 0
+    }
+
     /// Forget the failures, because what made the flushes fail may have changed.
     pub fn try_again(&mut self) {
         self.failures = 0;

@@ -18,10 +18,11 @@ use space_core::{
     merkle::{decode_snapshot, SnapshotBundle},
     model::{
         worker::{WorkerLockAuthority, WorkerResponse},
-        Blake3Digest, GrantRole,
+        Blake3Digest, SharedSlice,
     },
     ports::{LeaseMarkStore, ObjectMeta, ObjectStore, StoredRecord},
     record_time::StoreTime,
+    slice_roots::{SliceRootManager, StoredRoot},
     Result, SpaceError,
 };
 use std::{
@@ -33,6 +34,31 @@ mod claims;
 
 /// Snapshots named by accepted records, each with everything the records say about it.
 type NamedSnapshots = BTreeMap<Blake3Digest, Vec<NamedSnapshot>>;
+
+/// What has to stay.
+#[derive(Default)]
+struct Live {
+    snapshots: BTreeSet<Blake3Digest>,
+    chunks: BTreeSet<Blake3Digest>,
+    /// Parts of the snapshots, each with what the records that need it say about it.
+    parts: NamedSnapshots,
+}
+
+impl Live {
+    fn add(&mut self, digest: Blake3Digest, bundle: &SnapshotBundle, named_by: &[NamedSnapshot]) {
+        self.snapshots.insert(digest);
+        self.chunks.append(&mut bundle.chunk_digests());
+        for part in &bundle.header.parts {
+            self.parts.entry(*part).or_default();
+        }
+        for part in named_by
+            .iter()
+            .flat_map(|named| named.parts(&bundle.header))
+        {
+            self.parts.entry(*part.digest()).or_default().push(part);
+        }
+    }
+}
 
 /// What one scan found.
 #[derive(Default)]
@@ -73,7 +99,7 @@ pub async fn run_gc(
     let lock = lock.ok_or_else(|| SpaceError::Validation {
         reason: "gc without --dry-run requires WorkerLockAuthority".into(),
     })?;
-    if lock.grant.role != GrantRole::Writer || !lock.grant.workspaces.is_empty() {
+    if !lock.grant.allows_shared_write() {
         return Err(SpaceError::Unauthorized {
             reason: "gc requires an unscoped writer SpaceGrant".into(),
         });
@@ -108,7 +134,8 @@ fn stopped(
         | SpaceError::Conflict { .. }
         | SpaceError::AccessChanged
         | SpaceError::Io(_)
-        | SpaceError::LeaseRolledBack { .. } => String::new(),
+        | SpaceError::LeaseRolledBack { .. }
+        | SpaceError::RootRolledBack { .. } => String::new(),
         _ => format!(
             ". Check the Space with `kleya space recover {}`",
             authority.space_name
@@ -148,8 +175,7 @@ impl Scan<'_> {
         // The order matters: whatever is committed after the records were read is recent.
         let named = self.collect_named_snapshots().await?;
         let mut garbage = Garbage::default();
-        let mut chunks = self.keep_live_snapshots(&named, &mut garbage).await?;
-        self.add_git_refs(&mut chunks).await?;
+        let chunks = self.keep_live_snapshots(&named, &mut garbage).await?;
 
         let listed = self.list_digests("packlets/", ".spack").await?;
         let listed_count = listed.len();
@@ -237,13 +263,7 @@ impl Scan<'_> {
             let err = SpaceError::NotFound { key: key.clone() };
             return Err(self.stop(key, &err));
         }
-        for key in self.list_sealed("roots/").await? {
-            let accept = |stored: &StoredRecord| {
-                let root = authority.slice_root(&key, stored)?;
-                Ok(Some(NamedSnapshot::from(&root)))
-            };
-            named.extend(self.read_named(&key, accept).await?);
-        }
+        named.extend(self.collect_roots().await?);
         for key in self.list_sealed("quarantine/").await? {
             let accept = |stored: &StoredRecord| {
                 let record = authority.quarantine(&key, stored)?;
@@ -259,6 +279,36 @@ impl Scan<'_> {
         // The empty workspace has a digest but no object.
         by_digest.remove(&empty_workspace_digest());
         Ok(by_digest)
+    }
+
+    /// Read the roots of the shared slices, and stop if one is missing, refused or older than
+    /// this host's mark.
+    async fn collect_roots(&self) -> Result<Vec<NamedSnapshot>> {
+        let roots = SliceRootManager::new(self.authority, self.store, self.marks);
+        let found = roots.read_both().await;
+        let found = found.map_err(|e| self.stop("roots/", &e))?;
+        let lacks_objects = found.lacks_objects();
+        let mut named = Vec::new();
+        for (slice, stored) in [
+            (SharedSlice::Coord, found.coord),
+            (SharedSlice::UnionCas, found.union_cas),
+        ] {
+            let key = slice.root_key();
+            let is_lost = self.marks.roots().get(slice).is_some()
+                || slice == SharedSlice::UnionCas && lacks_objects;
+            match stored {
+                StoredRoot::Accepted(root) => named.push(root.snapshot()),
+                StoredRoot::Refused(refused) => return Err(self.stop(key, &refused.error)),
+                StoredRoot::Missing if is_lost => {
+                    let err = SpaceError::NotFound {
+                        key: key.to_owned(),
+                    };
+                    return Err(self.stop(key, &err));
+                }
+                StoredRoot::Missing => {}
+            }
+        }
+        Ok(named)
     }
 
     async fn list_sealed(&self, prefix: &str) -> Result<Vec<String>> {
@@ -297,25 +347,46 @@ impl Scan<'_> {
         let recent: BTreeSet<Blake3Digest> = recent.copied().collect();
         garbage.retained_recent += u64::try_from(recent.len()).unwrap_or(u64::MAX);
 
-        let mut chunks = BTreeSet::new();
+        let mut live = Live::default();
         let mut parents = BTreeSet::new();
         let first: BTreeSet<Blake3Digest> = named.keys().chain(&recent).copied().collect();
         for digest in &first {
             let named_by = named.get(digest).map_or(&[][..], Vec::as_slice);
             let bundle = self.read_snapshot(digest, named_by).await?;
-            chunks.append(&mut bundle.chunk_digests());
             if recent.contains(digest) {
                 parents.extend(bundle.header.parent_snapshot);
             }
+            live.add(*digest, &bundle, named_by);
         }
         parents.retain(|digest| listed.contains_key(digest) && !first.contains(digest));
         for digest in &parents {
             let bundle = self.read_snapshot(digest, &[]).await?;
-            chunks.append(&mut bundle.chunk_digests());
+            live.add(*digest, &bundle, &[]);
         }
-        let live = |digest: &&Blake3Digest| first.contains(*digest) || parents.contains(*digest);
-        garbage.snapshots = listed.keys().filter(|d| !live(d)).copied().collect();
-        Ok(chunks)
+        self.keep_parts(&listed, &mut live).await?;
+        let is_live = |digest: &&Blake3Digest| live.snapshots.contains(*digest);
+        garbage.snapshots = listed.keys().filter(|d| !is_live(d)).copied().collect();
+        Ok(live.chunks)
+    }
+
+    /// Read the snapshots that live ones list as their parts. One that a record needs has to be
+    /// there.
+    async fn keep_parts(
+        &self,
+        listed: &BTreeMap<Blake3Digest, ObjectMeta>,
+        live: &mut Live,
+    ) -> Result<()> {
+        for (digest, named_by) in std::mem::take(&mut live.parts) {
+            let is_known = live.snapshots.contains(&digest) && named_by.is_empty();
+            if is_known || named_by.is_empty() && !listed.contains_key(&digest) {
+                continue;
+            }
+            let bundle = self.read_snapshot(&digest, &named_by).await?;
+            live.add(digest, &bundle, &[]);
+        }
+        // A part has no parts, and one that claims to have some keeps nothing alive.
+        live.parts.clear();
+        Ok(())
     }
 
     /// Read a live snapshot. Its header is checked against each record that names it; without
@@ -344,19 +415,6 @@ impl Scan<'_> {
             decode_snapshot(self.authority.keys, &bytes)
         };
         read.await.map_err(|e| self.stop(&key, &e))
-    }
-
-    async fn add_git_refs(&self, chunks: &mut BTreeSet<Blake3Digest>) -> Result<()> {
-        let key = s3_keys::git_refs_snap();
-        let stored = self.store.get_record(key).await;
-        let bundle = stored.and_then(|stored| {
-            let stored = stored.as_ref();
-            stored.map(|s| self.authority.git_refs(s)).transpose()
-        });
-        if let Some(bundle) = bundle.map_err(|e| self.stop(key, &e))? {
-            chunks.append(&mut bundle.chunk_digests());
-        }
-        Ok(())
     }
 }
 

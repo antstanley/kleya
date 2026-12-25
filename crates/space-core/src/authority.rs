@@ -9,18 +9,17 @@ use crate::{
     access::{KnownAccess, Revocations},
     crypto::{
         open_envelope, s3_keys, seal_envelope, verify_claim_record, verify_commit_attestation,
-        verify_commit_signing_cert, verify_git_ref_lock, verify_git_refs_header,
-        verify_op_head_record, verify_peer_presence, verify_quarantine_record, verify_slice_root,
-        verify_workspace_lease, SpaceDomainKeys,
+        verify_commit_signing_cert, verify_git_ref_lock, verify_op_head_record,
+        verify_peer_presence, verify_quarantine_record, verify_slice_root, verify_workspace_lease,
+        SpaceDomainKeys,
     },
     error::{Result, SpaceError},
     limits::RECORD_PUT_TIMEOUT_SECONDS,
-    merkle::decode_snapshot,
     model::{
         Blake3Digest, ClaimRecord, CommitAttestation, CommitSigningCert, GitRefLock,
-        HybridSigningPublicKey, LeaseMark, OpHeadRecord, PeerPresence, QuarantineRecord,
-        SealedEnvelope, SliceKind, SliceRoot, SnapshotHeader, SpaceId, SpaceName, StoreCopyWindow,
-        WorkspaceLease, WorkspaceName,
+        HybridSigningPublicKey, LeaseMark, NamedRootMark, OpHeadRecord, PeerPresence,
+        QuarantineRecord, RootMark, SealedEnvelope, SharedSlice, SliceKind, SliceRoot,
+        SnapshotHeader, SpaceId, SpaceName, StoreCopyWindow, WorkspaceLease, WorkspaceName,
     },
     ports::{ObjectStore, PutCondition, StoredRecord},
     record_time::RecordTime,
@@ -110,6 +109,42 @@ impl AcceptedLease {
     }
 }
 
+/// A [`SliceRoot`] that passed the rules for stored records and this host's mark, or that this
+/// host has just written. A shared slice can be loaded only from this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedRoot(Accepted<SliceRoot>);
+
+impl AcceptedRoot {
+    /// The root this host has just stored at `etag`.
+    pub(crate) const fn written(root: SliceRoot, etag: String) -> Self {
+        Self(Accepted { record: root, etag })
+    }
+
+    /// Borrow the root record.
+    #[must_use]
+    pub const fn root(&self) -> &SliceRoot {
+        &self.0.record
+    }
+
+    /// `ETag` of the stored root.
+    #[must_use]
+    pub fn etag(&self) -> &str {
+        &self.0.etag
+    }
+
+    /// Mark of this root.
+    #[must_use]
+    pub const fn mark(&self) -> RootMark {
+        RootMark::of(&self.0.record)
+    }
+
+    /// Snapshot named by this root.
+    #[must_use]
+    pub fn snapshot(&self) -> NamedSnapshot {
+        NamedSnapshot::from(&self.0)
+    }
+}
+
 /// Digest of a snapshot together with what the record that names it says about the header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedSnapshot {
@@ -119,6 +154,8 @@ pub struct NamedSnapshot {
     epoch_max: u64,
     /// Whether an accepted record names it, and not only a mark.
     has_record: bool,
+    /// Whether it is a part of the listing of another snapshot.
+    is_part: bool,
 }
 
 impl NamedSnapshot {
@@ -131,7 +168,42 @@ impl NamedSnapshot {
             workspace: Some(workspace.clone()),
             epoch_max: mark.epoch,
             has_record: false,
+            is_part: false,
         }
+    }
+
+    /// Snapshot of `slice` that is named only by a mark, or was found without a record.
+    #[must_use]
+    pub const fn of_slice(slice: SharedSlice, digest: Blake3Digest) -> Self {
+        // Headers of shared slices always have epoch 0.
+        Self {
+            digest,
+            slice: slice.kind(),
+            workspace: None,
+            epoch_max: 0,
+            has_record: false,
+            is_part: false,
+        }
+    }
+
+    /// This snapshot as a part of the listing of another one, whose own name is not known.
+    #[must_use]
+    pub const fn as_part(mut self) -> Self {
+        self.is_part = true;
+        self
+    }
+
+    /// The snapshots that `hdr`, the header of this one, lists as its parts. They count as much
+    /// as this one.
+    #[must_use]
+    pub fn parts(&self, hdr: &SnapshotHeader) -> Vec<Self> {
+        let parts = hdr.parts.iter();
+        let part = |digest: &Blake3Digest| Self {
+            digest: *digest,
+            is_part: true,
+            ..self.clone()
+        };
+        parts.map(part).collect()
     }
 
     /// Whether an accepted record names the snapshot.
@@ -160,6 +232,15 @@ impl NamedSnapshot {
                 reason: format!(
                     "snapshot {} belongs to another slice or workspace than the record naming it",
                     self.digest
+                ),
+            });
+        }
+        if hdr.is_part != self.is_part {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "snapshot {} is {}a part of another one's listing",
+                    self.digest,
+                    if hdr.is_part { "" } else { "not " }
                 ),
             });
         }
@@ -193,6 +274,7 @@ impl From<&Accepted<QuarantineRecord>> for NamedSnapshot {
             workspace: Some(accepted.record.workspace.clone()),
             epoch_max: accepted.record.fenced_epoch,
             has_record: true,
+            is_part: false,
         }
     }
 }
@@ -206,6 +288,7 @@ impl From<&Accepted<SliceRoot>> for NamedSnapshot {
             workspace: None,
             epoch_max: 0,
             has_record: true,
+            is_part: false,
         }
     }
 }
@@ -396,6 +479,28 @@ impl<'a> RecordAuthority<'a> {
         )
     }
 
+    /// Compare the stored root of `slice` with `mark`.
+    ///
+    /// A root that does not pass the mark, and a missing one where a mark exists, are refused.
+    pub fn check_root_mark(
+        &self,
+        slice: SharedSlice,
+        found: Option<Accepted<SliceRoot>>,
+        mark: Option<RootMark>,
+    ) -> Result<Option<AcceptedRoot>> {
+        let found_mark = found.as_ref().map(|root| RootMark::of(&root.record));
+        if let Some(mark) = mark {
+            if !found_mark.is_some_and(|found| found.passes(&mark)) {
+                return Err(SpaceError::RootRolledBack {
+                    space: self.space_name.clone(),
+                    found: found_mark.map(Box::new),
+                    mark: Box::new(NamedRootMark { slice, mark }),
+                });
+            }
+        }
+        Ok(found.map(AcceptedRoot))
+    }
+
     /// Accept a commit-signing certificate.
     pub fn commit_cert(
         &self,
@@ -451,17 +556,6 @@ impl<'a> RecordAuthority<'a> {
             |r, (id, root, access, time)| verify_git_ref_lock(r, id, root, access, time),
             |_| Some(s3_keys::git_lock().to_owned()),
         )
-    }
-
-    /// Accept `refs/git_refs.snap`, returning its decoded bundle.
-    pub fn git_refs(&self, stored: &StoredRecord) -> Result<crate::merkle::SnapshotBundle> {
-        let key = s3_keys::git_refs_snap();
-        let bundle = decode_snapshot(self.keys, &stored.bytes)?;
-        let time = RecordTime::stored(key, stored, self.store_copies);
-        let (root, access) = (self.root_public_key, self.revocations());
-        verify_git_refs_header(&bundle.header, &self.space_id, root, access, &time)
-            .map_err(|e| name_refused_record(key, e))?;
-        Ok(bundle)
     }
 }
 

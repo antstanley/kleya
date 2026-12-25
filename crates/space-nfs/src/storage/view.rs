@@ -42,6 +42,12 @@ impl StoreView {
             .transpose()
     }
 
+    /// The inode that a directory names. A name without one is damage, and never a file that a
+    /// user has deleted.
+    pub fn named_inode(&self, ino: u64) -> Result<StoredInode> {
+        self.inode(ino)?.ok_or_else(|| lacks_inode(ino))
+    }
+
     /// Entries of a directory.
     pub fn dirents(&self, dir_ino: u64) -> Result<BTreeMap<String, u64>> {
         let key = self.store.key()?;
@@ -60,6 +66,13 @@ impl StoreView {
             Ok((key.value().1, version.value()))
         });
         rows.collect()
+    }
+}
+
+/// The error about a name of an inode that the store does not have.
+pub(crate) fn lacks_inode(ino: u64) -> SpaceError {
+    SpaceError::NotFound {
+        key: format!("inode {ino} of the local store"),
     }
 }
 

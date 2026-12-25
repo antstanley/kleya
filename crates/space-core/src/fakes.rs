@@ -4,10 +4,12 @@ use crate::{
     access::{AccessState, StoredAccess},
     crypto::SpaceDomainKeys,
     error::{Result, SpaceError},
-    model::{ControlFrame, IrohEndpointId, LeaseMark, WorkspaceName},
+    model::{
+        ControlFrame, IrohEndpointId, LeaseMark, RootMark, RootMarks, SharedSlice, WorkspaceName,
+    },
     ports::{
         Clock, Conditional, ConditionalObject, LeaseMarkStore, Moment, ObjectData, ObjectMeta,
-        ObjectStore, PutCondition, StoredRecord,
+        ObjectStore, PutCondition, RootMarkStore, StoredRecord,
     },
     RecordTimeReason,
 };
@@ -304,6 +306,7 @@ impl ObjectStore for InMemoryObjectStore {
 #[derive(Debug, Default)]
 pub struct InMemoryLeaseMarks {
     marks: RwLock<BTreeMap<WorkspaceName, LeaseMark>>,
+    roots: RwLock<RootMarks>,
     fail_saves: AtomicBool,
 }
 
@@ -317,6 +320,25 @@ impl InMemoryLeaseMarks {
     /// Make every later save fail (`true`) or succeed (`false`).
     pub fn set_fail_saves(&self, fail: bool) {
         self.fail_saves.store(fail, Ordering::SeqCst);
+    }
+}
+
+impl RootMarkStore for InMemoryLeaseMarks {
+    fn root_mark(&self, slice: SharedSlice) -> Result<Option<RootMark>> {
+        let guard = self.roots.read();
+        let guard = guard.map_err(|_| SpaceError::Io(std::io::Error::other("lock poisoned")))?;
+        Ok(guard.get(slice))
+    }
+
+    fn save_root(&self, slice: SharedSlice, mark: RootMark) -> Result<()> {
+        if self.fail_saves.load(Ordering::SeqCst) {
+            return Err(SpaceError::Io(std::io::Error::other("simulated full disk")));
+        }
+        let guard = self.roots.write();
+        let mut guard =
+            guard.map_err(|_| SpaceError::Io(std::io::Error::other("lock poisoned")))?;
+        guard.raise(slice, mark);
+        Ok(())
     }
 }
 

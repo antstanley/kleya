@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::splice_gpgsig;
-use space_core::{limits::GC_RETENTION_SECONDS, model::CommitVcs};
+use space_core::{
+    limits::GC_RETENTION_SECONDS,
+    model::{root_plans_digest, CommitVcs, RootFailureReason, RootMarks},
+};
 
 /// One object as it is in the store.
 type Object = (ObjectMeta, Vec<u8>);
@@ -18,6 +21,21 @@ impl Lab {
         let any = PutCondition::Unconditional;
         let bytes = bytes.clone();
         self.disk.put(&meta.key, bytes, any).await.unwrap();
+    }
+}
+
+impl Machine {
+    /// Plan new roots for the shared slices, or write those that were confirmed.
+    async fn recover_roots(&mut self, apply: Option<Blake3Digest>) -> Result<WorkerResponse> {
+        let build = |machine: &Self, state: &AccessState| WorkerRequest::RecoverRoots {
+            config: Box::new(machine.lab.auth.config.clone()),
+            subkeys: machine.subkeys(state.key_id()),
+            authority: machine.lab.lock_of(state, vec![]),
+            marks: RootMarks::default(),
+            accept_loss: false,
+            apply,
+        };
+        self.ask_current(build).await
     }
 }
 
@@ -129,6 +147,77 @@ async fn a_snapshot_that_a_former_member_stores_late_is_never_offered() {
             Ok(files(&[("file", &content(1))]))
         );
         revoked.stop().await;
+    }
+}
+
+/// What a former member stores in the shared slices reaches no host, whether another host goes on
+/// with them or the operator repairs them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_root_that_a_former_member_stores_late_does_not_count() {
+    let lab = Lab::new(0xEE).await;
+    let (host, revoked) = (lab.host().await, lab.host().await);
+    let mut machine = Machine::new(&lab);
+    revoked.put("shared/early", &content(1)).await;
+    revoked.exchange().await;
+    host.exchange().await;
+    let first = lab.root(SharedSlice::Coord).await;
+    let before = lab.backup().await;
+    let known = lab.keys("").await;
+    lab.clock.advance(1);
+    revoked.put("shared/late", &content(2)).await;
+    revoked.exchange().await;
+    let mut late = vec![lab.object(SharedSlice::Coord.root_key()).await];
+    for key in lab.keys("").await {
+        let is_content = key.starts_with("packlets/") || key.starts_with("snapshots/");
+        if is_content && !known.contains(&key) {
+            late.push(lab.object(&key).await);
+        }
+    }
+
+    lab.restore(&before).await;
+    machine.revoke(&revoked).await;
+    assert!(host.poll().await);
+    lab.clock.advance(1);
+    for object in &late {
+        lab.store_now(object).await;
+    }
+    let refused = (
+        SharedSlice::Coord.root_key().to_owned(),
+        RecordFailureReason::Revoked,
+    );
+    assert_eq!(machine.check().await, [refused]);
+    let damaged = lab.backup().await;
+
+    let plans = machine.recover_roots(None).await.unwrap();
+    let WorkerResponse::RecoverRootsPlan { roots: plans } = plans else {
+        panic!("expected a plan, got {plans:?}");
+    };
+    let [plan] = plans.as_slice() else {
+        panic!("only one root is damaged: {plans:?}");
+    };
+    assert_eq!(plan.reason, RootFailureReason::Revoked);
+    assert_eq!(plan.base_snapshot, Some(first.root_snapshot));
+    let confirmed = root_plans_digest(&plans).unwrap();
+    let repaired = machine.recover_roots(Some(confirmed)).await.unwrap();
+    assert!(matches!(repaired, WorkerResponse::RootsRecovered { .. }));
+    assert_eq!(machine.check().await, []);
+
+    lab.restore(&damaged).await;
+    host.put("shared/ours", &content(3)).await;
+    host.exchange().await;
+    assert_eq!(machine.check().await, []);
+    let mut next = lab.idle_host().await;
+    next.spawn();
+    let attached = machine.attach(&next).await.unwrap();
+    assert_eq!(attached, SpaceIpcResponse::Ok);
+    next.exchange().await;
+    for (path, expected) in [("shared/early", content(1)), ("shared/ours", content(3))] {
+        assert_eq!(next.content_at(path).await, Some(expected), "{path}");
+    }
+    let vfs = next.daemon().daemon().vfs().await.unwrap();
+    assert_eq!(vfs.lookup_rel_path("shared/late").unwrap(), None);
+    for host in [host, revoked, next] {
+        host.stop().await;
     }
 }
 

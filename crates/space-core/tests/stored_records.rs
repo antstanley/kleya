@@ -18,33 +18,32 @@ use space_core::{
         open_credentials, s3_keys, seal_credentials, sign_claim_record, sign_commit_attestation,
         sign_commit_signing_cert, sign_git_ref_lock, sign_op_head_record, sign_peer_presence,
         sign_quarantine_record, sign_slice_root, sign_snapshot_header, sign_space_grant,
-        sign_workspace_lease, verify_git_refs_header, verify_snapshot_header, HybridSigningKeyPair,
-        MlKem768KeyPair, SpaceDomainKeys,
+        sign_workspace_lease, verify_snapshot_header, HybridSigningKeyPair, MlKem768KeyPair,
+        SnapshotContent, SpaceDomainKeys,
     },
     fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore},
     leases::{
         CurrentLease, FlushOutcome, FlushStart, GitRefLockManager, HeldLease, WorkspaceLeaseManager,
     },
-    merkle::{encode_snapshot, hash_directory, SnapshotBundle},
+    limits::LISTING_PARTS_MAX,
+    merkle::hash_directory,
     model::{
         AuthorIdentity, Blake3Digest, ClaimName, ClaimState, CommitSigningCert, CommitVcs,
         GrantRole, IrohEndpointId, KeyId, LeaseMark, LeaseMode, OpId, PeerPresence,
-        SealedCredentials, SliceKind, SnapshotHeader, SpaceGrant, SpaceName, StoreCopyWindow,
-        UndeliveredReason, VcsMode, WorkspaceLease, WorkspaceName,
+        SealedCredentials, SharedSlice, SliceKind, SnapshotHeader, SpaceGrant, SpaceName,
+        StoreCopyWindow, UndeliveredReason, VcsMode, WorkspaceLease, WorkspaceName,
     },
     ports::{
         Clock, Conditional, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition,
         StoredRecord,
     },
     record_time::RecordTime,
+    shared::RootPosition,
     RecordTimeReason, Result, SpaceError,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
 const DAY: u64 = 86_400;
@@ -166,6 +165,90 @@ impl Fixture {
     }
 }
 
+#[test]
+fn only_a_root_snapshot_has_parts_and_no_record_names_one() {
+    let f = Fixture::new();
+    let digest = |n: usize| Blake3Digest::hash(&n.to_be_bytes());
+    let digests = |count: usize| {
+        let mut all: Vec<_> = (0..count).map(digest).collect();
+        all.sort_unstable();
+        all
+    };
+    let sign = |slice: SliceKind, parts: Vec<Blake3Digest>, is_part: bool| {
+        let roots = hash_directory(&[]).unwrap().into();
+        let content = SnapshotContent {
+            roots,
+            parts,
+            is_part,
+        };
+        let (id, grant) = (f.root.space_id(), f.grant(GrantRole::Writer, &[]));
+        let ws = (slice == SliceKind::LeasedWorkspace).then(|| f.ws.clone());
+        let epoch = u64::from(ws.is_some());
+        let (by, at) = (f.endpoint, ISSUED);
+        sign_snapshot_header(
+            &f.member,
+            id,
+            slice,
+            ws,
+            epoch,
+            1,
+            None,
+            content,
+            at,
+            by,
+            Some(grant),
+        )
+    };
+    let union = SliceKind::UnionCas;
+    for count in [0, 1, LISTING_PARTS_MAX - 1, LISTING_PARTS_MAX] {
+        sign(union, digests(count), false).unwrap();
+    }
+    let mut twice = digests(1);
+    twice.push(twice[0]);
+    let mut unordered = digests(2);
+    unordered.reverse();
+    for (slice, parts, is_part) in [
+        (union, digests(LISTING_PARTS_MAX + 1), false),
+        (union, twice, false),
+        (union, unordered, false),
+        (union, digests(1), true),
+        (SliceKind::Coord, digests(1), false),
+        (SliceKind::Coord, digests(0), true),
+        (SliceKind::LeasedWorkspace, digests(1), false),
+        (SliceKind::LeasedWorkspace, digests(0), true),
+    ] {
+        assert!(sign(slice, parts, is_part).is_err(), "{slice:?}");
+    }
+
+    let whole = sign(union, digests(2), false).unwrap();
+    let part = sign(union, vec![], true).unwrap();
+    let named = NamedSnapshot::of_slice(SharedSlice::UnionCas, digest(9));
+    let parts = named.parts(&whole);
+    assert_eq!(
+        parts.iter().map(|p| *p.digest()).collect::<Vec<_>>(),
+        digests(2)
+    );
+    named.check_header(&whole).unwrap();
+    parts[0].check_header(&part).unwrap();
+    assert!(named.check_header(&part).is_err());
+    assert!(parts[0].check_header(&whole).is_err());
+
+    // The signature covers both.
+    let (id, key) = (f.root.space_id(), f.root.public_key());
+    let time = RecordTime::stored("snapshots/x", &stored(vec![], ISSUED), &[]);
+    let revoked = f.known.revocations();
+    let verify = |hdr: &SnapshotHeader, named: &NamedSnapshot| {
+        verify_snapshot_header(hdr, named, &id, key, Some((revoked, &time)))
+    };
+    verify(&whole, &named).unwrap();
+    let mut changed = whole.clone();
+    changed.parts.pop();
+    assert!(verify(&changed, &named).is_err());
+    let mut changed = part;
+    changed.is_part = false;
+    assert!(verify(&changed, &named).is_err());
+}
+
 fn stored(bytes: Vec<u8>, stored_at_unix: u64) -> StoredRecord {
     StoredRecord {
         bytes,
@@ -214,13 +297,12 @@ fn sealed_records(f: &Fixture, at: u64, grant: &SpaceGrant) -> Vec<(&'static str
         at,
         some.clone(),
     );
-    let op_head = sign_op_head_record(&f.member, id, op, f.ws.clone(), at, some.clone());
+    let op_head = sign_op_head_record(&f.member, id, op, Some(f.ws.clone()), at, some.clone());
     let slice = sign_slice_root(
         &f.member,
         id,
         coord,
-        1,
-        digest,
+        RootPosition::new(1, digest),
         at,
         f.endpoint,
         some.clone(),
@@ -252,11 +334,6 @@ fn sealed_records(f: &Fixture, at: u64, grant: &SpaceGrant) -> Vec<(&'static str
             seal_record(keys, PEER_PRESENCE_AAD, &peer).unwrap(),
             Box::new(move |a, r| a.peer_presence(&peer_key, r).map(drop)),
         ),
-        (
-            "git-refs",
-            git_refs(f, at, grant.clone()),
-            Box::new(|a, r| a.git_refs(r).map(drop)),
-        ),
     ];
     out.push(sealed_claim(f, at, grant));
     // A certificate cannot even be made outside its own validity.
@@ -286,17 +363,6 @@ fn sealed_cert(f: &Fixture, at: u64, grant: &SpaceGrant) -> (&'static str, Vec<u
         seal_record(&f.keys, COMMIT_CERT_AAD, &cert).unwrap(),
         Box::new(move |a, r| a.commit_cert(&cert_key, r).map(drop)),
     )
-}
-
-fn git_refs(f: &Fixture, at: u64, grant: SpaceGrant) -> Vec<u8> {
-    let header = f.header(SliceKind::Coord, None, 0, at, grant);
-    let directories = BTreeMap::from([(header.root_tree, Vec::new())]);
-    let bundle = SnapshotBundle {
-        header,
-        directories,
-        manifests: BTreeMap::new(),
-    };
-    encode_snapshot(&f.keys, &bundle).unwrap()
 }
 
 #[test]
@@ -447,7 +513,7 @@ fn a_record_counts_only_if_the_store_had_it_when_its_grant_was_revoked() {
     ] {
         // Every timestamp is earlier than both revocations.
         let records = sealed_records(&f, MID - 10, grant);
-        assert_eq!(records.len(), 8);
+        assert_eq!(records.len(), 7);
         for (kind, bytes, judge) in records {
             for at in [MID - 1, MID, MID + 1, MID + 49, MID + 50, MID + 51] {
                 let result = judge(&authority, &stored(bytes.clone(), at));
@@ -642,7 +708,7 @@ fn shared_slices_need_a_writer_grant_without_workspaces() {
     let (id, root_pk) = (f.root.space_id(), f.root.public_key());
     for (grant, accepted) in [(&scoped, false), (&reader, false), (&writer, true)] {
         for (kind, bytes, judge) in sealed_records(&f, MID, grant) {
-            if kind == "slice-root" || kind == "git-refs" {
+            if kind == "slice-root" || kind == "op-head" {
                 let result = judge(&authority, &stored(bytes, MID));
                 assert_eq!(result.is_ok(), accepted, "{kind}: {result:?}");
                 if let Err(err) = result {
@@ -655,7 +721,8 @@ fn shared_slices_need_a_writer_grant_without_workspaces() {
             let digest = Blake3Digest::hash(b"snapshot");
             let some = Some(writer.clone());
             let kind = SliceKind::UnionCas;
-            let root = sign_slice_root(&f.member, id, kind, 1, digest, MID, f.endpoint, some);
+            let first = RootPosition::new(1, digest);
+            let root = sign_slice_root(&f.member, id, kind, first, MID, f.endpoint, some);
             seal_record(&f.keys, SLICE_ROOT_AAD, &root.unwrap()).unwrap()
         };
         let root = authority
@@ -668,12 +735,6 @@ fn shared_slices_need_a_writer_grant_without_workspaces() {
         let coord = f.header(SliceKind::Coord, None, 0, MID, writer.clone());
         assert!(verify_snapshot_header(&coord, &named, &id, root_pk, None).is_err());
     }
-    let record = stored(Vec::new(), MID);
-    let time = RecordTime::stored("refs/git_refs.snap", &record, &[]);
-    let not_coord = f.header(SliceKind::UnionCas, None, 0, MID, writer);
-    assert!(
-        verify_git_refs_header(&not_coord, &id, root_pk, f.known.revocations(), &time).is_err()
-    );
 }
 
 #[test]

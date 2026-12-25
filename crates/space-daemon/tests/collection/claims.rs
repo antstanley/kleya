@@ -136,7 +136,7 @@ async fn stop_all(hosts: impl IntoIterator<Item = Host>) {
 }
 
 /// Await every one of `claims` side by side.
-async fn all_at_once<F: Future>(claims: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+pub(super) async fn all_at_once<F: Future>(claims: impl IntoIterator<Item = F>) -> Vec<F::Output> {
     let mut open: Vec<_> = claims
         .into_iter()
         .map(|claim| Some(Box::pin(claim)))

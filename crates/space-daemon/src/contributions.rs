@@ -2,10 +2,13 @@
 //! shows of the contributions of others.
 
 pub mod apply;
+pub mod carried;
 pub mod objects;
 pub mod reader;
+pub(crate) mod repository;
 pub mod restore;
 pub mod tools;
+pub(crate) mod trial;
 
 use serde::{Deserialize, Serialize};
 use space_core::{limits::LEFT_OUT_NAMES_MAX, model::WorkspaceName, Result, SpaceError};
@@ -32,6 +35,9 @@ pub enum Unrestored {
     All,
     /// There is none, but what an earlier holder contributed may still be shown.
     Shown,
+    /// The files of the workspace are this host's own, but what the last holder contributed is
+    /// carried only. The grant of this host has become limited to workspaces since.
+    Areas,
 }
 
 impl Unrestored {
@@ -47,6 +53,7 @@ impl Unrestored {
         match self {
             Self::All => b"all",
             Self::Shown => b"shown",
+            Self::Areas => b"areas",
         }
     }
 
@@ -57,6 +64,7 @@ impl Unrestored {
         // Whatever is not understood is kept.
         Ok(mark.map(|mark| match mark.as_slice() {
             b"shown" => Self::Shown,
+            b"areas" => Self::Areas,
             _ => Self::All,
         }))
     }
@@ -119,7 +127,11 @@ impl Copies {
     }
 
     /// Store the copies that exist and `new` ones, as many as a status may list.
-    fn add(change: &mut SharedChange<'_>, store: &EncryptedLocalStore, new: Self) -> Result<()> {
+    pub(crate) fn add(
+        change: &mut SharedChange<'_>,
+        store: &EncryptedLocalStore,
+        new: Self,
+    ) -> Result<()> {
         if new == Self::default() {
             return Ok(());
         }

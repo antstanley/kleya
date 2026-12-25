@@ -326,12 +326,6 @@ pub mod s3_keys {
         "refs/git_lock.sealed"
     }
 
-    /// `refs/git_refs.snap`
-    #[must_use]
-    pub const fn git_refs_snap() -> &'static str {
-        "refs/git_refs.snap"
-    }
-
     /// `grants/current.sealed`
     #[must_use]
     pub const fn grants_current() -> &'static str {

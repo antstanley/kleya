@@ -6,7 +6,7 @@
 //! plan that was confirmed is carried out.
 
 use crate::{
-    complete::{missing_chunks, read_snapshot_object},
+    complete::{read_snapshot_object, ChunkTable},
     git_lock::LockedStore,
     lease_marks::newer_mark,
     packlets::parse_digest_key,
@@ -37,7 +37,7 @@ use space_core::{
     record_time::{RecordTime, StoreTime},
     Result, SpaceError,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// What the operator asked for.
 pub struct RepairRequest<'a> {
@@ -89,7 +89,7 @@ pub async fn repair_lease(
     })
 }
 
-fn unsettled(reason: &str) -> SpaceError {
+pub(crate) fn unsettled(reason: &str) -> SpaceError {
     SpaceError::Io(std::io::Error::other(escape_control(reason)))
 }
 
@@ -120,49 +120,6 @@ struct Candidate {
     /// Numbers of its chunks in the [`ChunkTable`].
     chunks: Vec<u32>,
     complete: bool,
-}
-
-/// Every chunk of the candidates once, under a number.
-///
-/// The snapshots of a workspace share most of their chunks, and there may be thousands of
-/// snapshots with a hundred thousand chunks each.
-#[derive(Default)]
-struct ChunkTable(BTreeMap<Blake3Digest, u32>);
-
-impl ChunkTable {
-    fn numbers(&mut self, chunks: &BTreeSet<Blake3Digest>) -> Result<Vec<u32>> {
-        let mut numbers = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let count = self.0.len();
-            let next = u32::try_from(count).map_err(|_| SpaceError::PayloadTooLarge {
-                kind: "chunks of a workspace",
-                bytes: count,
-                max: u32::MAX as usize,
-            })?;
-            numbers.push(*self.0.entry(*chunk).or_insert(next));
-        }
-        assert_eq!(numbers.len(), chunks.len());
-        Ok(numbers)
-    }
-
-    /// Return the chunks that no packlet holds, and mark the candidates that need none of them
-    /// as complete.
-    async fn find_missing(
-        self,
-        store: &dyn ObjectStore,
-        keys: &SpaceDomainKeys,
-        candidates: &mut [Candidate],
-    ) -> Result<BTreeSet<Blake3Digest>> {
-        let wanted = self.0.keys().copied().collect();
-        let missing = missing_chunks(store, keys, wanted).await?;
-        let numbers = missing.iter().filter_map(|chunk| self.0.get(chunk));
-        let numbers: BTreeSet<u32> = numbers.copied().collect();
-        assert_eq!(numbers.len(), missing.len());
-        for candidate in candidates {
-            candidate.complete = !candidate.chunks.iter().any(|n| numbers.contains(n));
-        }
-        Ok(missing)
-    }
 }
 
 impl Candidate {
@@ -266,8 +223,7 @@ impl Planner<'_> {
         let mut chunks = ChunkTable::default();
         let mut candidates = self.find_candidates(&evidence, &mut chunks).await?;
         let keys = self.context.authority.keys;
-        let missing = chunks.find_missing(self.store, keys, &mut candidates);
-        let missing = missing.await?;
+        let missing = find_missing(chunks, self.store, keys, &mut candidates).await?;
         let stored = candidates
             .iter()
             .find(|c| c.source == RecoveredSource::Store);
@@ -643,14 +599,28 @@ impl Planner<'_> {
             unsettled(&format!("'{key}' is missing or cannot be read"))
         })?;
         let candidate = std::slice::from_mut(&mut candidate);
-        let missing = chunks.find_missing(self.store, authority.keys, candidate);
-        let missing = missing.await?;
+        let missing = find_missing(chunks, self.store, authority.keys, candidate).await?;
         if !missing.is_empty() {
             let count = missing.len();
             return Err(unsettled(&format!("{count} chunks are in no packlet")));
         }
         Ok(())
     }
+}
+
+/// Return the chunks that no packlet holds, and mark the candidates that need none of them as
+/// complete.
+async fn find_missing(
+    chunks: ChunkTable,
+    store: &dyn ObjectStore,
+    keys: &SpaceDomainKeys,
+    candidates: &mut [Candidate],
+) -> Result<BTreeSet<Blake3Digest>> {
+    let missing = chunks.find_missing(store, keys).await?;
+    for candidate in candidates {
+        candidate.complete = !missing.is_needed_by(&candidate.chunks);
+    }
+    Ok(missing.chunks)
 }
 
 fn candidate(
@@ -670,7 +640,7 @@ fn candidate(
 
 /// Whether a flush that dated its snapshot `created_at` can have stored it at `stored_at`. A
 /// copied bucket gives its objects new storage times.
-const fn stored_by_a_flush(created_at: u64, stored_at: u64, copied: bool) -> bool {
+pub(crate) const fn stored_by_a_flush(created_at: u64, stored_at: u64, copied: bool) -> bool {
     let latest = created_at.saturating_add(FLUSH_COMMIT_SECONDS_MAX + RECORD_TIME_SKEW_SECONDS);
     let early = stored_at.saturating_add(RECORD_TIME_SKEW_SECONDS) < created_at;
     !early && (copied || stored_at <= latest)
@@ -686,7 +656,19 @@ fn list_lost_files(
     let Some(damaged) = damaged.filter(|_| !paths.is_empty()) else {
         return Ok(());
     };
-    let mut listed_bytes = 0;
+    reply.lost_files = list_paths(paths)?;
+    reply.lost_from = Some(damaged.digest);
+    reply.lost_epoch = damaged.origin.map(|o| o.epoch);
+    reply.lost_created_at = damaged.origin.map(|o| o.created_at);
+    reply.lost_files_total = u64::try_from(paths.len()).unwrap_or(u64::MAX);
+    reply.lost_digest = Some(Blake3Digest::hash(&canonical_cbor(&paths)?));
+    assert!(reply.lost_files.len() <= paths.len());
+    Ok(())
+}
+
+/// As many of `paths` as fit into a reply.
+pub(crate) fn list_paths(paths: &[String]) -> Result<Vec<String>> {
+    let (mut listed, mut listed_bytes) = (Vec::new(), 0);
     for path in paths.iter().take(RECOVER_LOST_FILES_MAX) {
         // Counted as the reply holds them, where a control character takes six bytes.
         let encoded = serde_json::to_string(path).map_err(|e| SpaceError::Serialization {
@@ -696,15 +678,10 @@ fn list_lost_files(
         if listed_bytes > RECOVER_LOST_BYTES_MAX {
             break;
         }
-        reply.lost_files.push(path.clone());
+        listed.push(path.clone());
     }
-    reply.lost_from = Some(damaged.digest);
-    reply.lost_epoch = damaged.origin.map(|o| o.epoch);
-    reply.lost_created_at = damaged.origin.map(|o| o.created_at);
-    reply.lost_files_total = u64::try_from(paths.len()).unwrap_or(u64::MAX);
-    reply.lost_digest = Some(Blake3Digest::hash(&canonical_cbor(&paths)?));
-    assert!(reply.lost_files.len() <= paths.len());
-    Ok(())
+    assert!(listed.len() <= RECOVER_LOST_FILES_MAX);
+    Ok(listed)
 }
 
 fn plan_changed(confirmed: &ConfirmedPlan, now: &ConfirmedPlan) -> SpaceError {
@@ -730,7 +707,7 @@ fn plan_changed(confirmed: &ConfirmedPlan, now: &ConfirmedPlan) -> SpaceError {
     changed(&parts)
 }
 
-fn changed(parts: &[&str]) -> SpaceError {
+pub(crate) fn changed(parts: &[&str]) -> SpaceError {
     assert_ne!(parts, [""; 0]);
     unsettled(&format!(
         "nothing was changed, because the bucket has changed since the question was asked: {}. \
@@ -742,16 +719,6 @@ fn changed(parts: &[&str]) -> SpaceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_chunk_has_the_same_number_in_every_snapshot() {
-        let digest = |n: u8| Blake3Digest::from_bytes([n; 32]);
-        let mut table = ChunkTable::default();
-        let first = table.numbers(&[digest(5), digest(7)].into()).unwrap();
-        let second = table.numbers(&[digest(1), digest(7)].into()).unwrap();
-        assert_eq!((first, second), (vec![0, 1], vec![2, 1]));
-        assert_eq!(table.0.len(), 3);
-    }
 
     #[test]
     fn a_snapshot_counts_if_a_flush_can_have_stored_it() {

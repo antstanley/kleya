@@ -100,6 +100,14 @@ async fn commits_without_a_bookmark_keep_a_name_when_operations_are_set_aside() 
         .replace("agent-1", "agent-2")
         .replace("topic", "mine"))
         .await;
+    // There are as many concurrent operations as `jj` is asked to merge at most.
+    b.sh(
+        "cd ws/agent-2; op=$(jj op log --no-graph -n 1 -T 'id.short(64)')
+          for n in $(seq 16); do
+            jj --quiet --at-operation $op bookmark create -r @ other-$n || exit 1
+          done",
+    )
+    .await;
     b.attach("agent-1", false).await;
     let problem = b
         .shared()

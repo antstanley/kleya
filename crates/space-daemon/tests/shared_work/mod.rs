@@ -4,9 +4,12 @@
 //! `space-nfs/tests/support/kernel.rs` says what they need.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod conflicts;
 mod following;
 mod moves;
 mod narrow;
+mod publication;
+mod replaced;
 mod unmounts;
 
 use super::{
@@ -23,8 +26,8 @@ use space_core::{
     },
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        GrantRole, IrohEndpointId, LeaseMode, SharedPublicationState, SharedPublicationStatus,
-        SpaceIpcRequest, SpaceIpcResponse, UnpublishedArea, WorkspaceName,
+        GrantRole, IrohEndpointId, LeaseMode, SharedPublicationScope, SharedPublicationState,
+        SharedPublicationStatus, SpaceIpcRequest, SpaceIpcResponse, UnpublishedArea, WorkspaceName,
     },
     ports::{Clock, ObjectStore},
 };
@@ -49,6 +52,8 @@ struct Lab {
     auth: SpaceAuthority,
     clock: Arc<FakeClock>,
     store: Arc<InMemoryObjectStore>,
+    /// How long the mounts of its hosts may last.
+    limit: Duration,
 }
 
 /// A host with a mounted Space.
@@ -59,6 +64,8 @@ struct Host {
     node: Node,
     mount: PathBuf,
     daemon: RunningDaemon,
+    /// How long a script may take.
+    step_limit: Duration,
 }
 
 fn name(workspace: &str) -> WorkspaceName {
@@ -73,11 +80,17 @@ impl Lab {
             auth: SpaceAuthority::new("alpha", seed),
             clock,
             store: Arc::new(InMemoryObjectStore::new(time)),
+            limit: 4 * STEP_LIMIT,
         }
     }
 
-    /// A host whose grant is for every workspace.
+    /// A host that contributes its work, because its grant names workspaces.
     async fn host(&self) -> Host {
+        self.host_for(&["agent-1", "agent-2"]).await
+    }
+
+    /// A host that publishes its work for all hosts.
+    async fn publisher(&self) -> Host {
         self.host_for(&[]).await
     }
 
@@ -90,7 +103,7 @@ impl Lab {
     async fn host_with(&self, workspaces: &[&str], follows: bool) -> Host {
         let node = Node::new().await;
         let mount = node.tmp.path().join("mnt");
-        let guard = MountGuard::new(&mount);
+        let guard = MountGuard::with_limit(&mount, self.limit);
         let (run_dir, state) = (&node.kleyad.run_dir, node.state_dir());
         let mut options = daemon_options(
             "alpha",
@@ -101,21 +114,21 @@ impl Lab {
         );
         options.follows_contributions = follows;
         let daemon = run::start(options, CancellationToken::new()).unwrap();
-        let attach = self.grant_for(&daemon, &mount, workspaces).await;
-        let attached = ipc_request(daemon.control_socket(), &attach).await;
-        assert_eq!(attached.unwrap(), SpaceIpcResponse::Ok);
         let script =
             "mkdir -p home && printf '[user]\\nname = \"Kleya\"\\nemail = \"k@example.com\"\
                       \\n[signing]\\nbehavior = \"drop\"\\n' > home/jj.toml";
         let mut made = Command::new("bash");
         made.args(["-ec", script]).current_dir(node.tmp.path());
         assert!(made.status().await.unwrap().success());
-        Host {
+        let host = Host {
             node,
             mount,
             daemon,
+            step_limit: self.limit / 4,
             _guard: guard,
-        }
+        };
+        host.grant(self, workspaces).await;
+        host
     }
 }
 
@@ -180,6 +193,12 @@ impl Lab {
 }
 
 impl Host {
+    /// Mount the Space, or go on with a new grant.
+    async fn grant(&self, lab: &Lab, workspaces: &[&str]) {
+        let attach = lab.grant_for(&self.daemon, &self.mount, workspaces).await;
+        assert_eq!(self.ipc(attach).await, SpaceIpcResponse::Ok);
+    }
+
     async fn ipc(&self, request: SpaceIpcRequest) -> SpaceIpcResponse {
         let asked = ipc_request(self.daemon.control_socket(), &request);
         asked.await.unwrap()
@@ -279,7 +298,7 @@ impl Host {
             .env("GIT_COMMITTER_EMAIL", "k@example.com")
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        let ended = tokio::time::timeout(STEP_LIMIT, command.output()).await;
+        let ended = tokio::time::timeout(self.step_limit, command.output()).await;
         let output = ended.expect("the script does not end").unwrap();
         let printed = format!("{}{}", text(&output.stdout), text(&output.stderr));
         (output.status.success(), printed.trim().to_owned())

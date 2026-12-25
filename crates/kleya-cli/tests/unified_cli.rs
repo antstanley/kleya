@@ -12,11 +12,13 @@ use space_core::{
     access::AccessReading,
     crypto::verify_space_manifest,
     model::{
+        root_plans_digest,
         worker::{
             LeaseFailureReason, NewerSnapshot, PlanSource, RecordFailure, RecordFailureReason,
             RecoverPlan, RecoveredSource, WorkerRequest, WorkerResponse,
         },
-        Blake3Digest as SpaceDigest, DurabilityStatus, IrohEndpointId as SpaceEndpoint, SpaceId,
+        Blake3Digest as SpaceDigest, DurabilityStatus, IrohEndpointId as SpaceEndpoint,
+        NamedRootMark, RootFailureReason, RootMarks, RootPlan, SharedSlice, SpaceId,
         SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceManifest, SpaceName,
         StoreCopyWindow, WorkspaceName,
     },
@@ -1114,8 +1116,8 @@ case "$request" in
   '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
   '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
   '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
-  '{{"kind":"recover-lease"'*'"apply":null}}') cat '{dir}/plan' ;;
-  '{{"kind":"recover-lease"'*) cat '{dir}/lease' ;;
+  '{{"kind":"recover-'[lr]*'"apply":null}}') cat '{dir}/plan' ;;
+  '{{"kind":"recover-'[lr]*) cat '{dir}/lease' ;;
 esac"#
             ),
         );
@@ -1516,7 +1518,7 @@ fn space_recover_ws_prints_a_mark_that_can_be_used_as_printed() {
 #[test]
 fn space_recover_refuses_bad_arguments_without_starting_the_worker() {
     let host = RecoverHost::new();
-    let upper = MARK.to_uppercase();
+    let (upper, root) = (MARK.to_uppercase(), format!("coord:{MARK}"));
     for args in [
         &["--copied", "--ws", "agent-1"][..],
         &["--mark", MARK][..],
@@ -1527,10 +1529,121 @@ fn space_recover_refuses_bad_arguments_without_starting_the_worker() {
         &["--ws", "agent-1", "--mark", &MARK[..MARK.len() - 1]][..],
         &["--ws", "agent-1", "--mark", &upper][..],
         &["--ws", "Not A Name"][..],
+        &["--ws", "agent-1", "--mark", MARK, "--mark", MARK][..],
+        &["--ws", "agent-1", "--mark", &root][..],
+        &["--shared", "--ws", "agent-1"][..],
+        &["--shared", "--copied"][..],
+        &["--shared", "--lost-record"][..],
+        &["--shared", "--mark", MARK][..],
+        &["--shared", "--mark", &root, "--mark", &root][..],
+        &["--shared", "--mark", &format!("other:{MARK}")][..],
+        &["--shared", "--mark", &format!("coord:{upper}")][..],
     ] {
         let (code, _, err, requests) = host.recover(args, Some("y\n"));
         assert_eq!((code, requests.len()), (2, 0), "{args:?}: {err}");
     }
+}
+
+fn root_plan(slice: SharedSlice, source: PlanSource) -> RootPlan {
+    let is_restored = source == PlanSource::Other;
+    let base = SpaceDigest::from_bytes([1; 32]);
+    RootPlan {
+        slice,
+        reason: RootFailureReason::Missing,
+        source,
+        mark: None,
+        base_snapshot: is_restored.then_some(base),
+        base_seq: is_restored.then_some(6),
+        base_created_at: is_restored.then_some(1_760_000_000),
+        base_author: is_restored.then(|| SpaceEndpoint::from_bytes([0x3f; 32])),
+        newer: None,
+        lost_from: Some(SpaceDigest::from_bytes([2; 32])),
+        lost_files: vec!["shared/plan.txt".into()],
+        lost_files_total: 2,
+        lost_parts: 0,
+        lost_digest: Some(SpaceDigest::from_bytes([9; 32])),
+        root_etag: None,
+    }
+}
+
+#[test]
+fn space_recover_shared_carries_out_the_plans_that_were_confirmed() {
+    let host = RecoverHost::new();
+    let plans = SharedSlice::ALL.map(|slice| root_plan(slice, PlanSource::Other));
+    let reply = WorkerResponse::RecoverRootsPlan {
+        roots: plans.to_vec(),
+    };
+    host.reply("plan", &reply);
+    let given: NamedRootMark = format!("coord:{MARK}").parse().unwrap();
+    let mut written = RootMarks::default();
+    written.set(SharedSlice::UnionCas, Some(given.mark));
+    written.set(SharedSlice::Coord, Some(given.mark));
+    host.reply("lease", &WorkerResponse::RootsRecovered { roots: written });
+    let mark = given.to_string();
+    let args = ["--shared", "--accept-loss", "--mark", &mark];
+    let (code, _, err, requests) = host.recover(&args, Some("n\n"));
+    assert_eq!((code, requests.len()), (10, 1), "{err}");
+    let (code, out, err, requests) = host.recover(&args, Some("y\n"));
+    assert_eq!(code, 0, "{err}");
+    for slice in ["union-cas", "coord"] {
+        let line = format!(
+            "recovered root '{slice}' of Space 'alpha' seq={}",
+            given.mark.seq
+        );
+        assert!(out.contains(&line), "{out}");
+        assert!(
+            err.contains(&format!("root '{slice}' fails: missing")),
+            "{err}"
+        );
+    }
+    assert!(err.contains("  shared/plan.txt\n  and 1 more\n"), "{err}");
+    let mut confirmed = Vec::new();
+    for request in requests {
+        let WorkerRequest::RecoverRoots {
+            authority,
+            marks,
+            accept_loss,
+            apply,
+            ..
+        } = request
+        else {
+            panic!("expected recover-roots");
+        };
+        assert!(accept_loss && marks.get(SharedSlice::UnionCas).is_none());
+        assert_eq!(marks.get(SharedSlice::Coord), Some(given.mark));
+        // Whoever writes a root may write everything.
+        assert_eq!(authority.grant.workspaces, []);
+        confirmed.push(apply);
+    }
+    assert_eq!(confirmed, [None, Some(root_plans_digest(&plans).unwrap())]);
+}
+
+#[test]
+fn space_recover_shared_exits_0_if_the_roots_pass_and_1_if_nothing_is_left() {
+    let host = RecoverHost::new();
+    host.reply("plan", &WorkerResponse::Ok);
+    let (code, out, err, requests) = host.recover(&["--shared"], None);
+    assert_eq!((code, requests.len()), (0, 1), "{err}");
+    assert!(out.contains("nothing changed"), "{out}");
+
+    let restored = root_plan(SharedSlice::UnionCas, PlanSource::Other);
+    let lost = root_plan(SharedSlice::Coord, PlanSource::None);
+    let roots = vec![restored, lost.clone()];
+    host.reply("plan", &WorkerResponse::RecoverRootsPlan { roots });
+    let (code, out, err, requests) = host.recover(&["--shared"], Some("y\n"));
+    assert_eq!((code, requests.len()), (1, 1), "{err}");
+    assert!(out.contains("  shared/plan.txt\n"), "{out}");
+    assert!(
+        err.contains("--accept-loss") && !err.contains("[y/N]"),
+        "{err}"
+    );
+
+    // An answer about something else is not shown to the operator.
+    let roots = vec![lost.clone(), lost];
+    host.reply("plan", &WorkerResponse::RecoverRootsPlan { roots });
+    let (code, _, err, requests) = host.recover(&["--shared"], Some("y\n"));
+    assert_eq!(requests.len(), 1);
+    assert!(code != 0 && !err.contains("[y/N]"), "{err}");
 }
 
 #[test]

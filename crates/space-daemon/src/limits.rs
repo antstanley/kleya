@@ -199,6 +199,14 @@ pub const CLAIM_RETRY_PAUSE: Duration = Duration::from_millis(200);
 /// it again. It is released afterwards.
 pub const CLAIM_REPEAT_LIMIT: Duration = Duration::from_secs(120);
 
+/// Requests about names in `shared/` that go on at the same time, whether or not a program still
+/// waits for them.
+pub const NAME_CALLS_MAX: u32 = 128;
+
+/// Requests about names in `shared/` that were carried out and whose client has gone without the
+/// answer. A repeated request gets it within [`CLAIM_REPEAT_LIMIT`].
+pub const NAME_CALLS_UNTOLD_MAX: usize = 64;
+
 /// Objects below `refs/claims/` that this host keeps in view: those that it shows already, and
 /// then the ones stored last.
 pub const CLAIM_RECORDS_MAX: usize = 16_384;
@@ -230,6 +238,13 @@ pub const CONTRIBUTION_PASS_GAP: Duration = Duration::from_secs(1);
 
 /// Longest wait before a contribution that could not be applied is tried again.
 pub const CONTRIBUTION_RETRY_MAX: Duration = Duration::from_secs(600);
+
+/// Least time between two passes over the shared slices, however many peers announce one.
+pub const SHARED_PASS_GAP: Duration = Duration::from_secs(1);
+
+/// How long the flush of a workspace waits for the shared data that it may refer to. The shared
+/// data follows in the background if that takes longer.
+pub const SHARED_FIRST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a client that attaches a workspace waits for its branches, index and operations. They
 /// follow in the background if that takes longer.
@@ -301,6 +316,8 @@ const _: () = assert!(
 );
 const _: () = assert!(EARLY_WRITE_BACK_PAUSE.as_secs() < EARLY_WRITE_BACK_LEAD_SECONDS);
 const _: () = assert!(CONTRIBUTION_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
+const _: () = assert!(SHARED_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
+const _: () = assert!(2 * SHARED_FIRST_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(SHARED_POLL_SECONDS < CONTRIBUTION_RETRY_MAX.as_secs());
 const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * TEARDOWN_PUBLISH_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
@@ -312,5 +329,8 @@ const _: () = assert!(10 * CLAIM_RETRY_PAUSE.as_millis() < CLAIM_TIMEOUT_SECONDS
 // A client repeats a request on a new connection long before that.
 const _: () = assert!(CLAIM_TIMEOUT_SECONDS < CLAIM_REPEAT_LIMIT.as_secs());
 const _: () = assert!(CLAIMS_PER_WORKSPACE_MAX < CLAIMS_SHOWN_MAX);
+// As many as programs can wait for, and some that nobody waits for any more.
+const _: () = assert!(space_nfs::limits::NFS_COLD_RPCS_MAX < NAME_CALLS_MAX as usize);
+const _: () = assert!(NAME_CALLS_UNTOLD_MAX > 0);
 const _: () = assert!(CLAIMS_SHOWN_MAX < CLAIM_RECORDS_MAX);
 const _: () = assert!(DAEMON_REVISION.len() <= 64);

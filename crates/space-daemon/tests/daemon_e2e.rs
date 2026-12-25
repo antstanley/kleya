@@ -32,8 +32,9 @@ use space_core::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, DurabilityStatus,
         GitRefLock, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind,
-        LeaseMode, OpId, SiteLabel, SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, VcsMode, WorkspaceLease, WorkspaceName,
+        LeaseMode, OpId, SharedPublicationScope, SharedPublicationStatus, SiteLabel, SliceKind,
+        SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode,
+        WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
@@ -2217,10 +2218,34 @@ impl Node {
 fn unmounted_clean() -> SpaceIpcResponse {
     SpaceIpcResponse::Unmounted {
         store_retained: false,
-        durability: Some(DurabilityStatus::default()),
+        durability: Some(published_clean()),
         stuck_mount: None,
         lost_writes: None,
     }
+}
+
+/// Status of a host that shares its work with all hosts and has nothing to store or to publish.
+fn published_clean() -> DurabilityStatus {
+    DurabilityStatus {
+        shared: SharedPublicationStatus {
+            scope: SharedPublicationScope::Shared,
+            ..SharedPublicationStatus::default()
+        },
+        ..DurabilityStatus::default()
+    }
+}
+
+/// The same answer without the times at which this host has looked at the shared slices.
+fn without_times(mut answer: SpaceIpcResponse) -> SpaceIpcResponse {
+    if let SpaceIpcResponse::Unmounted {
+        durability: Some(status),
+        ..
+    } = &mut answer
+    {
+        status.shared.last_published_at = None;
+        status.shared.last_applied_at = None;
+    }
+    answer
 }
 
 const T0: u64 = 1_760_000_000;

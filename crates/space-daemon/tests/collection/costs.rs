@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 const MBIT: f64 = 125_000.0;
 
-fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
+pub(super) fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
     let given = std::env::var(format!("COST_{name}")).ok();
     given
         .and_then(|value| value.parse().ok())
@@ -67,10 +67,10 @@ impl Direction {
 
 /// A request that has ended.
 #[derive(Clone)]
-struct Ended {
-    op: Op,
-    key: String,
-    bytes: usize,
+pub(super) struct Ended {
+    pub(super) op: Op,
+    pub(super) key: String,
+    pub(super) bytes: usize,
     began: Instant,
     done: Instant,
 }
@@ -98,7 +98,7 @@ impl RangeParts for Arriving {
 }
 
 /// A bucket behind a slow connection.
-struct Slow {
+pub(super) struct Slow {
     disk: Arc<InMemoryObjectStore>,
     delays: AtomicBool,
     round_trip: Duration,
@@ -135,7 +135,7 @@ impl Slow {
         answer
     }
 
-    fn take_log(&self) -> Vec<Ended> {
+    pub(super) fn take_log(&self) -> Vec<Ended> {
         std::mem::take(&mut self.log.lock().unwrap())
     }
 }
@@ -226,15 +226,15 @@ fn sources(count: usize) -> Vec<(String, Vec<u8>)> {
     files
 }
 
-struct Bench {
-    lab: Arc<Lab>,
-    link: Arc<Slow>,
+pub(super) struct Bench {
+    pub(super) lab: Arc<Lab>,
+    pub(super) link: Arc<Slow>,
     ticking: tokio::task::JoinHandle<()>,
 }
 
 impl Bench {
     /// A bucket that is reached at once until [`Self::slow_down`].
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let lab = Lab::new(0xE7).await;
         let link = Slow {
             disk: Arc::clone(&lab.disk),
@@ -258,12 +258,17 @@ impl Bench {
         }
     }
 
-    fn slow_down(&self) {
+    /// Let the clock of the Space stand still.
+    pub(super) fn stop(&self) {
+        self.ticking.abort();
+    }
+
+    pub(super) fn slow_down(&self) {
         self.link.take_log();
         self.link.delays.store(true, Ordering::SeqCst);
     }
 
-    async fn host(&self, mounts: Option<&Path>) -> Host {
+    pub(super) async fn host(&self, mounts: Option<&Path>) -> Host {
         let mut host = self.lab.idle_host().await;
         let run_dir = host.node.kleyad.run_dir.clone();
         let os_mounts: Arc<dyn OsMounts> = match mounts {
@@ -335,7 +340,7 @@ impl Host {
     }
 }
 
-fn describe(name: &str, mut values: Vec<f64>) {
+pub(super) fn describe(name: &str, mut values: Vec<f64>) {
     values.sort_by(f64::total_cmp);
     let at = |percent: usize| values[(values.len() - 1) * percent / 100];
     println!(

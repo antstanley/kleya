@@ -60,8 +60,7 @@ pub(super) async fn unproven(
         newest,
         hosts: BTreeMap::new(),
     });
-    let mut keys: Vec<String> = generations.record_keys().cloned().collect();
-    keys.push(s3_keys::git_refs_snap().to_owned());
+    let keys: Vec<String> = generations.record_keys().cloned().collect();
     let unread = Mutex::new(keys);
     let read_next = || async {
         loop {
@@ -153,13 +152,12 @@ fn judge(
         }
         "commits/certs" => authority.commit_cert(&key, stored)?.into_record().grant,
         "peers" => authority.peer_presence(&key, stored)?.into_record().grant,
-        _ if key == s3_keys::git_refs_snap() => authority.git_refs(stored)?.header.grant,
         _ => None,
     };
     let Some(grant) = grant else {
         return Ok(None);
     };
-    let key_id = key_id_of(&key, &stored.bytes)?;
+    let key_id = key_id_of(&stored.bytes)?;
     Ok(Some(Written {
         key,
         grant,

@@ -8,6 +8,7 @@ use crate::{
     contributions::{
         applied_name,
         apply::{needs_tools, Applier, HeldPacks, Large, Shown},
+        restore::Takeover,
         tools::{MountUse, RepoTools},
         Unrestored,
     },
@@ -30,9 +31,11 @@ use space_core::{
     shared::LinkedFiles,
     Result, SpaceError,
 };
-use space_nfs::crash_point;
+use space_nfs::{crash_point, SpaceVfs};
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -41,7 +44,7 @@ use tokio::{
     time::{sleep_until, timeout, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const DIGEST_BYTES: usize = 32;
 const POLL: Duration = Duration::from_secs(SHARED_POLL_SECONDS);
@@ -55,7 +58,7 @@ pub(super) struct Contributions {
     pub(super) in_use: Arc<MountUse>,
     /// Held for a whole pass.
     seen: AsyncMutex<BTreeMap<String, Seen>>,
-    held_packs: Arc<HeldPacks>,
+    pub(super) held_packs: Arc<HeldPacks>,
     large: Mutex<LargeQueue>,
     /// Notified when there are large objects to fetch.
     large_wanted: Notify,
@@ -110,6 +113,18 @@ impl ApplyReport {
 }
 
 impl Contributions {
+    /// What changes the shared areas. Its commands work on `mountpoint`.
+    pub(super) fn applier(
+        &self,
+        mountpoint: PathBuf,
+        vfs: Arc<SpaceVfs>,
+        guard: Arc<dyn Any + Send + Sync>,
+        scratch: PathBuf,
+    ) -> Applier {
+        let tools = RepoTools::new(mountpoint, REPO_TOOL_TIMEOUT, Arc::clone(&self.in_use));
+        Applier::new(tools, Arc::clone(&self.held_packs), vfs, guard, scratch)
+    }
+
     pub(super) fn report(&self) -> MutexGuard<'_, ApplyReport> {
         self.report.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -148,6 +163,8 @@ struct ApplyJob {
     marks: Arc<LeaseMarksFile>,
     store: Arc<dyn ObjectStore>,
     applier: Applier,
+    /// Whether contributions become those of this host.
+    takes_over: bool,
     /// Workspaces of this host, with the snapshot that was confirmed last.
     held: BTreeMap<WorkspaceName, Blake3Digest>,
 }
@@ -172,15 +189,15 @@ impl ApplyJob {
 
     /// Held workspaces whose contribution is still that of the last holder, and that the grant
     /// permits. This host could not store again what it takes over of another one.
-    fn unrestored(&self) -> Result<Vec<(WorkspaceName, Blake3Digest)>> {
+    fn unrestored(&self) -> Result<Vec<(WorkspaceName, Blake3Digest, Unrestored)>> {
         let store = self.applier.vfs().store();
         let mut found = Vec::new();
         for (workspace, confirmed) in &self.held {
             if !self.grant.allows_workspace_write(workspace) {
                 continue;
             }
-            if Unrestored::read(store, workspace)?.is_some() {
-                found.push((workspace.clone(), *confirmed));
+            if let Some(left) = Unrestored::read(store, workspace)? {
+                found.push((workspace.clone(), *confirmed, left));
             }
         }
         Ok(found)
@@ -212,10 +229,13 @@ fn applied_record(snapshot: &Blake3Digest, linked: Option<&Blake3Digest>) -> Vec
 }
 
 impl AttachedSpace {
-    fn apply_job(&self, shared: &Contributions, keys: &HasKeys) -> Option<ApplyJob> {
-        let in_use = Arc::clone(&shared.in_use);
-        let tools = RepoTools::new(self.mounted_at()?, REPO_TOOL_TIMEOUT, in_use);
-        let packs = Arc::clone(&shared.held_packs);
+    fn apply_job(
+        &self,
+        shared: &Contributions,
+        keys: &HasKeys,
+        scratch: PathBuf,
+    ) -> Option<ApplyJob> {
+        self.mounted_at()?;
         let held = self.leases.iter();
         let held = held.map(|(workspace, active)| (workspace.clone(), active.confirmed));
         Some(ApplyJob {
@@ -227,7 +247,8 @@ impl AttachedSpace {
             store_copies: self.store_copies.clone(),
             marks: Arc::clone(&self.marks),
             store: Arc::clone(&self.store),
-            applier: Applier::new(tools, packs, Arc::clone(&self.vfs), Arc::clone(keys) as _),
+            applier: self.applier(shared, keys, scratch),
+            takes_over: !self.writes_shared(),
             held: held.collect(),
         })
     }
@@ -265,7 +286,7 @@ impl SpaceDaemon {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = self.contributions.wanted.notified() => {}
-                () = self.content.announced().notified() => {}
+                () = self.content.announced().notified() => self.publications.ask(),
                 () = sleep_until(next) => {}
             }
             // Many hosts can announce something at the same time.
@@ -347,7 +368,8 @@ impl SpaceDaemon {
     /// `None` if the Space is not mounted.
     async fn apply_job(&self, keys: &HasKeys) -> Option<ApplyJob> {
         let attached = self.lock_attached().await.ok()?;
-        attached.apply_job(&self.contributions, keys)
+        let scratch = self.scratch_dir("contributions");
+        attached.apply_job(&self.contributions, keys, scratch)
     }
 
     async fn apply_all(&self, job: &ApplyJob, seen: &mut BTreeMap<String, Seen>) -> Result<()> {
@@ -450,8 +472,17 @@ impl SpaceDaemon {
 
     /// Take over the contribution of each held workspace that still has that of its last holder.
     async fn restore_all(&self, job: &ApplyJob) -> Result<()> {
-        for (workspace, confirmed) in job.unrestored()? {
-            let restored = Box::pin(self.restore_workspace(job, &workspace, &confirmed)).await;
+        let unrestored = job.unrestored()?;
+        if unrestored.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.publish_shared().await {
+            // A branch that is not here yet then counts as one of another value.
+            debug!(%error, "a workspace is taken over without the newest shared data");
+        }
+        for (workspace, confirmed, left) in unrestored {
+            let restored = self.restore_workspace(job, &workspace, &confirmed, left);
+            let restored = Box::pin(restored).await;
             if restored.is_ok() {
                 info!(%workspace, "took over the branches and operations of the workspace");
             }
@@ -466,12 +497,20 @@ impl SpaceDaemon {
         job: &ApplyJob,
         workspace: &WorkspaceName,
         confirmed: &Blake3Digest,
+        left: Unrestored,
     ) -> Result<Option<String>> {
         // While it is not taken over, every snapshot of the workspace has the same linked tree.
         let bundle = Arc::new(job.own_snapshot(confirmed).await?);
         let linked = bundle.linked_files()?;
-        let held = job.held.keys().cloned().collect();
-        let restored = job.applier.restore(workspace, held, &bundle, &linked).await;
+        let mut held: BTreeSet<WorkspaceName> = job.held.keys().cloned().collect();
+        held.remove(workspace);
+        let takeover = Takeover {
+            workspace,
+            others: held,
+            becomes_own: job.takes_over,
+            has_worktree: left != Unrestored::Areas,
+        };
+        let restored = job.applier.restore(takeover, &bundle, &linked).await;
         if restored.is_ok() {
             crash_point();
             self.flushes.wanted.notify_one();
@@ -514,7 +553,10 @@ impl SpaceDaemon {
     ) -> Result<()> {
         let attached = self.lock_attached().await?;
         let store = attached.local.store();
-        let is_kept = Unrestored::read(store, workspace)? == Some(Unrestored::All);
+        let is_kept = matches!(
+            Unrestored::read(store, workspace)?,
+            Some(Unrestored::All | Unrestored::Areas)
+        );
         if !attached.wants_to_contribute(workspace)? || (is_kept && others_may_follow) {
             return Ok(());
         }
@@ -528,9 +570,10 @@ impl SpaceDaemon {
         })
     }
 
-    /// Store contributions while Git and `jj` can still read the repository, which they do through
-    /// the mount. Fails if one is not stored, because that cannot be made up for without the mount.
-    /// If there is no repository, everything is left to the flush that follows the unmount.
+    /// Store contributions and shared data while Git and `jj` can still read the repository, which
+    /// they do through the mount. Fails if something is not stored, because that cannot be made up
+    /// for without the mount. If there is no repository, everything is left to the flush that
+    /// follows the unmount.
     pub(super) async fn publish_before_unmount(&self) -> Result<()> {
         let (mounted_at, vfs, waiting) = {
             let Ok(attached) = self.lock_attached().await else {
@@ -544,10 +587,11 @@ impl SpaceDaemon {
         };
         let published = async {
             let asked = tokio::task::spawn_blocking(move || needs_tools(&vfs)).await;
-            if !asked.map_err(std::io::Error::other)?? {
+            if !asked.map_err(std::io::Error::other)?? && !self.wants_to_publish().await? {
                 return Ok(());
             }
             self.try_write_back(&mounted_at).await?;
+            self.publish_all_shared().await?;
             for workspace in waiting {
                 let is_wanted = {
                     let attached = self.lock_attached().await?;
@@ -563,7 +607,8 @@ impl SpaceDaemon {
         };
         let in_time = timeout(TEARDOWN_PUBLISH_TIMEOUT, published).await;
         in_time.unwrap_or_else(|_| {
-            let reason = "branches, commits and artifacts are still being stored; try again soon";
+            let reason =
+                "branches, commits and shared files are still being stored; try again soon";
             Err(SpaceError::Io(std::io::Error::other(reason)))
         })
     }

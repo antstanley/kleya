@@ -29,6 +29,7 @@ use space_core::{
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
     ports::{Clock, ObjectStore, PutCondition, StoredRecord},
     record_time::RecordTime,
+    shared::RootPosition,
     slices::DEFAULT_SPACEIGNORE_PATTERNS,
     SpaceError,
 };
@@ -170,7 +171,6 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
     let member_signer = HybridSigningKeyPair::generate().unwrap();
     let member_endpoint = IrohEndpointId::from_bytes([0x11; 32]);
     let ws_a = WorkspaceName::new("ws-a").unwrap();
-    let ws_b = WorkspaceName::new("ws-b").unwrap();
 
     let writer_grant = sign_space_grant(
         &root,
@@ -213,13 +213,26 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
     .unwrap();
 
     let op_id = OpId::new("a".repeat(64)).unwrap();
+    let member_key = member_signer.public_key().clone();
+    let writer = GrantRole::Writer;
+    let full_grant = sign_space_grant(
+        &root,
+        &access,
+        member_endpoint,
+        member_key,
+        writer,
+        vec![],
+        1_000,
+        2_000,
+    )
+    .unwrap();
     let ok_op = sign_op_head_record(
         &member_signer,
         root.space_id(),
         op_id.clone(),
-        ws_a.clone(),
+        None,
         1_500,
-        Some(writer_grant.clone()),
+        Some(full_grant),
     )
     .unwrap();
     verify_op_head_record(
@@ -235,7 +248,7 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         &member_signer,
         root.space_id(),
         op_id,
-        ws_b,
+        Some(ws_a.clone()),
         1_500,
         Some(writer_grant.clone()),
     )
@@ -266,8 +279,7 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         &member_signer,
         root.space_id(),
         SliceKind::Coord,
-        1,
-        Blake3Digest::hash(b"snap"),
+        RootPosition::new(1, Blake3Digest::hash(b"snap")),
         1_500,
         member_endpoint,
         Some(reader_grant),
@@ -1191,11 +1203,7 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
     );
     assert_eq!(
         route_path("repo/.git/kleya-space", &ignore),
-        SliceRoute::Coord {
-            read_only_virtual: true,
-            requires_git_ref_lock: false,
-            is_shared: false,
-        }
+        SliceRoute::VirtualReadOnly
     );
 
     let tricky_cfg =

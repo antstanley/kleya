@@ -18,6 +18,8 @@ use crate::{
         ipc::SpaceIpcErrorCode,
         lease_mark::LeaseMark,
         records::{validate_store_copies, SpaceConfig, SpaceGrant, SpaceManifest, StoreCopyWindow},
+        root_mark::RootMarks,
+        root_repair::RootPlan,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -154,6 +156,23 @@ pub enum WorkerRequest {
         #[serde(deserialize_with = "Option::deserialize")]
         apply: Option<ConfirmedPlan>,
     },
+    /// Plan, or carry out, new roots of the shared slices when a stored one fails.
+    RecoverRoots {
+        /// Public Space configuration.
+        config: Box<SpaceConfig>,
+        /// Derived domain subkeys, root verifying key, and optional scoped S3 credentials.
+        subkeys: Box<AttachSubkeys>,
+        /// Writer authority that is not limited to workspaces.
+        authority: Box<WorkerLockAuthority>,
+        /// Marks given by the operator, in addition to this host's.
+        marks: RootMarks,
+        /// Take the first snapshots that can be read, without the files they have lost.
+        accept_loss: bool,
+        /// `None` to make a plan and change nothing, else the digest of the confirmed plans,
+        /// see [`root_plans_digest`](crate::model::root_plans_digest).
+        #[serde(deserialize_with = "Option::deserialize")]
+        apply: Option<Blake3Digest>,
+    },
     /// Read the access record, and with `with_members` everything the next one depends on.
     AccessRead {
         /// Public Space configuration.
@@ -249,6 +268,9 @@ impl WorkerRequest {
             | Self::RecoverLease {
                 config, subkeys, ..
             }
+            | Self::RecoverRoots {
+                config, subkeys, ..
+            }
             | Self::AccessRead {
                 config, subkeys, ..
             }
@@ -315,6 +337,16 @@ impl WorkerRequest {
                 mark.as_ref().map_or(Ok(()), LeaseMark::validate)?;
                 validate_recover_lease(authority, apply.as_ref())?;
             }
+            Self::RecoverRoots {
+                config,
+                authority,
+                marks,
+                ..
+            } => {
+                config.validate()?;
+                marks.validate()?;
+                validate_unlimited(authority, "recover-roots")?;
+            }
             Self::AccessRead {
                 config, branches, ..
             } => {
@@ -359,13 +391,18 @@ fn validate_gc_lock(lock: Option<&WorkerLockAuthority>, dry_run: bool) -> Result
     }
 }
 
-fn validate_access_replace(authority: &WorkerLockAuthority, etag: Option<&str>) -> Result<()> {
+fn validate_unlimited(authority: &WorkerLockAuthority, request: &str) -> Result<()> {
     authority.validate()?;
     if !authority.grant.workspaces.is_empty() {
         return Err(SpaceError::Validation {
-            reason: "access-replace requires a grant for all workspaces".into(),
+            reason: format!("{request} requires a grant for all workspaces"),
         });
     }
+    Ok(())
+}
+
+fn validate_access_replace(authority: &WorkerLockAuthority, etag: Option<&str>) -> Result<()> {
+    validate_unlimited(authority, "access-replace")?;
     if etag.is_some_and(str::is_empty) {
         return Err(SpaceError::Validation {
             reason: "access-replace requires an ETag that is not empty".into(),
@@ -738,6 +775,16 @@ pub enum WorkerResponse {
         source: RecoveredSource,
         /// Lost files that the new lease leaves out.
         files_left_out: u64,
+    },
+    /// Reply to `recover-roots` without `apply`: one plan for each root that is replaced.
+    RecoverRootsPlan {
+        /// The plans, `union-cas` first.
+        roots: Vec<RootPlan>,
+    },
+    /// Reply to `recover-roots` once the roots were written and their snapshots found complete.
+    RootsRecovered {
+        /// Marks of the new roots.
+        roots: RootMarks,
     },
     /// Reply to `access-read` when the keys cover exactly the records that are left.
     AccessState(Box<AccessReading>),

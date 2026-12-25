@@ -25,11 +25,13 @@ pub mod limits;
 pub mod lost_files;
 pub mod merkle;
 pub mod model;
+pub mod op_heads;
 pub mod packlet;
 pub mod ports;
 pub mod progress;
 pub mod record_time;
 pub mod shared;
+pub mod slice_roots;
 pub mod slices;
 pub mod vcs;
 

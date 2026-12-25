@@ -266,6 +266,7 @@ pub async fn run_space(
             name,
             copied,
             ws,
+            shared,
             mark,
             accept_loss,
             lost_record,
@@ -274,8 +275,14 @@ pub async fn run_space(
             keep,
         } => match ws {
             Some(ws) => {
+                let mark = recover::lease_mark(&mark)?;
                 let options = recover::LeaseOptions { mark, accept_loss };
                 recover::run_recover_lease(cfg, &name, &ws, options, cancel).await
+            }
+            None if shared => {
+                let marks = recover::root_marks(&mark)?;
+                let options = recover::shared::RootOptions::new(&marks, accept_loss)?;
+                recover::shared::run_recover_shared(cfg, &name, options, cancel).await
             }
             None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
             None if lost_record => {

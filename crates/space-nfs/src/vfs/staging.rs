@@ -8,7 +8,7 @@
 use super::{ParentMap, SpaceVfs};
 use crate::{
     proto::FType3,
-    storage::{Contributed, Room, StoreTx, StoredInode, ROOT_INO},
+    storage::{lacks_inode, Contributed, Room, StoreTx, StoredInode, ROOT_INO},
 };
 use space_core::{
     limits::{FILE_BYTES_MAX, MODE_MASK},
@@ -28,6 +28,10 @@ const QUARANTINE_DIR: [&str; 2] = ["ws", ".quarantine"];
 #[derive(Debug)]
 pub struct Staged {
     pub(super) mode: u32,
+    /// Modification time of a file or symbolic link, or `None` for the time of the change.
+    mtime_ns: Option<u64>,
+    /// Which host it comes from.
+    contributed: Option<Contributed>,
     pub(super) content: Content,
 }
 
@@ -38,7 +42,6 @@ pub(super) enum Content {
         data: Vec<u8>,
         /// How a snapshot stores the content, if that is known.
         stored: Option<(InodePayload, Option<Vec<ChunkRef>>)>,
-        contributed: Option<Contributed>,
     },
     File {
         size: u64,
@@ -50,15 +53,35 @@ pub(super) enum Content {
 }
 
 impl Staged {
+    const fn new(mode: u32, content: Content) -> Self {
+        Self {
+            mode,
+            mtime_ns: None,
+            contributed: None,
+            content,
+        }
+    }
+
+    /// The same file or symbolic link with this modification time. The time of a directory always
+    /// says when its entries changed here.
+    #[must_use]
+    pub const fn with_mtime(mut self, mtime_ns: u64) -> Self {
+        self.mtime_ns = Some(mtime_ns);
+        self
+    }
+
+    /// The same file as one that the shared slices hold.
+    #[must_use]
+    pub const fn shared(mut self) -> Self {
+        self.contributed = Some(Contributed::Shared);
+        self
+    }
+
     /// A file with this content.
     #[must_use]
     pub const fn local(mode: u32, data: Vec<u8>) -> Self {
-        let content = Content::Local {
-            data,
-            stored: None,
-            contributed: None,
-        };
-        Self { mode, content }
+        let content = Content::Local { data, stored: None };
+        Self::new(mode, content)
     }
 
     /// A Git object with this content, which another host has contributed. `stored` says how its
@@ -72,9 +95,10 @@ impl Staged {
         let content = Content::Local {
             data,
             stored: Some(stored),
-            contributed: Some(Contributed::Unneeded),
         };
-        Self { mode, content }
+        let mut object = Self::new(mode, content);
+        object.contributed = Some(Contributed::Unneeded);
+        object
     }
 
     /// A file whose content is read from its remote `payload` when it is needed.
@@ -94,7 +118,7 @@ impl Staged {
             payload,
             manifest,
         };
-        Ok(Self { mode, content })
+        Ok(Self::new(mode, content))
     }
 
     /// A symbolic link.
@@ -105,14 +129,14 @@ impl Staged {
             });
         }
         let content = Content::Symlink(target);
-        Ok(Self { mode, content })
+        Ok(Self::new(mode, content))
     }
 
     /// A directory that holds `children`.
     #[must_use]
     pub const fn dir(mode: u32, children: BTreeMap<String, Self>) -> Self {
         let content = Content::Dir(children);
-        Self { mode, content }
+        Self::new(mode, content)
     }
 
     /// Number of objects in this tree.
@@ -149,18 +173,16 @@ impl TreeChange<'_> {
 
     /// Add a new object, which `place` names, and return its number.
     pub(super) fn add(&mut self, staged: Staged, place: (u64, String)) -> Result<u64> {
+        let mtime_ns = staged.mtime_ns.unwrap_or(self.now);
         let ino = match staged.content {
-            Content::Local {
-                data,
-                stored,
-                contributed,
-            } => {
+            Content::Local { data, stored } => {
                 let mut inode = self.new_inode(FType3::Reg, staged.mode)?;
                 inode.size = data.len() as u64;
                 inode.has_extents = true;
                 inode.content_ns = self.now;
-                inode.contributed = contributed;
+                inode.contributed = staged.contributed;
                 inode.artifact_published = self.publishes;
+                inode.mtime_ns = mtime_ns;
                 if let Some((payload, manifest)) = stored {
                     inode.remote_payload = Some(payload);
                     inode.remote_manifest = manifest.map(Arc::new);
@@ -176,6 +198,8 @@ impl TreeChange<'_> {
             } => {
                 let mut inode = self.new_inode(FType3::Reg, staged.mode)?;
                 inode.size = size;
+                inode.contributed = staged.contributed;
+                inode.mtime_ns = mtime_ns;
                 inode.remote_payload = Some(payload);
                 inode.remote_manifest = manifest.map(Arc::new);
                 inode.artifact_published = self.publishes;
@@ -186,6 +210,7 @@ impl TreeChange<'_> {
                 let mut inode = self.new_inode(FType3::Lnk, staged.mode)?;
                 inode.size = target.len() as u64;
                 inode.symlink_target = Some(target);
+                inode.mtime_ns = mtime_ns;
                 self.tx.put_inode(&inode)?;
                 inode.ino
             }
@@ -230,10 +255,7 @@ impl TreeChange<'_> {
     }
 
     pub(super) fn stored_inode(&self, ino: u64) -> Result<StoredInode> {
-        let inode = self.tx.inode(ino)?;
-        inode.ok_or_else(|| SpaceError::NotFound {
-            key: format!("inode {ino} of the local store"),
-        })
+        self.tx.inode(ino)?.ok_or_else(|| lacks_inode(ino))
     }
 
     fn workspaces(&self, ws_ino: u64) -> Result<Workspaces> {

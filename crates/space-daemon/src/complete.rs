@@ -16,7 +16,7 @@ use space_core::{
     Result, SpaceError,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Mutex, PoisonError},
 };
 
@@ -68,6 +68,57 @@ pub async fn missing_chunks(
     let missing = missing.unwrap_or_else(PoisonError::into_inner);
     assert!(missing.len() <= wanted_count);
     Ok(missing)
+}
+
+/// The chunks of many snapshots, each once and under a number.
+///
+/// The snapshots of a workspace or a slice share most of their chunks, and there may be thousands
+/// of snapshots with a hundred thousand chunks each.
+#[derive(Default)]
+pub(crate) struct ChunkTable(BTreeMap<Blake3Digest, u32>);
+
+/// Those chunks of a [`ChunkTable`] that no packlet holds.
+#[derive(Debug, Default)]
+pub(crate) struct MissingChunks {
+    pub(crate) chunks: BTreeSet<Blake3Digest>,
+    numbers: BTreeSet<u32>,
+}
+
+impl ChunkTable {
+    pub(crate) fn numbers(&mut self, chunks: &BTreeSet<Blake3Digest>) -> Result<Vec<u32>> {
+        let mut numbers = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let count = self.0.len();
+            let next = u32::try_from(count).map_err(|_| SpaceError::PayloadTooLarge {
+                kind: "chunks of a repair",
+                bytes: count,
+                max: u32::MAX as usize,
+            })?;
+            numbers.push(*self.0.entry(*chunk).or_insert(next));
+        }
+        assert_eq!(numbers.len(), chunks.len());
+        Ok(numbers)
+    }
+
+    pub(crate) async fn find_missing(
+        self,
+        store: &dyn ObjectStore,
+        keys: &SpaceDomainKeys,
+    ) -> Result<MissingChunks> {
+        let wanted = self.0.keys().copied().collect();
+        let chunks = missing_chunks(store, keys, wanted).await?;
+        let numbers = chunks.iter().filter_map(|chunk| self.0.get(chunk));
+        let numbers: BTreeSet<u32> = numbers.copied().collect();
+        assert_eq!(numbers.len(), chunks.len());
+        Ok(MissingChunks { chunks, numbers })
+    }
+}
+
+impl MissingChunks {
+    /// Whether one of the chunks with these numbers is missing.
+    pub(crate) fn is_needed_by(&self, numbers: &[u32]) -> bool {
+        numbers.iter().any(|number| self.numbers.contains(number))
+    }
 }
 
 struct Search<'a> {
@@ -128,4 +179,19 @@ impl Search<'_> {
 fn vanished(key: &str) -> SpaceError {
     let reason = format!("the store lists '{key}' but does not find it; run the command again");
     SpaceError::Io(std::io::Error::other(escape_control(&reason)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chunk_has_the_same_number_in_every_snapshot() {
+        let digest = |n: u8| Blake3Digest::from_bytes([n; 32]);
+        let mut table = ChunkTable::default();
+        let first = table.numbers(&[digest(5), digest(7)].into()).unwrap();
+        let second = table.numbers(&[digest(1), digest(7)].into()).unwrap();
+        assert_eq!((first, second), (vec![0, 1], vec![2, 1]));
+        assert_eq!(table.0.len(), 3);
+    }
 }

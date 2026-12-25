@@ -6,14 +6,17 @@
 
 use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
 use space_core::{
-    limits::REPO_TOOL_OUTPUT_BYTES_MAX, model::WorkspaceName, shared::Oid, Result, SpaceError,
+    limits::REPO_TOOL_OUTPUT_BYTES_MAX,
+    model::WorkspaceName,
+    shared::{ConfigKey, Oid},
+    Result, SpaceError,
 };
 use space_nfs::beside_tasks;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -29,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 /// What `jj` prints for its root commit.
 const ROOT_COMMIT: &[u8] = &[b'0'; 40];
+/// Exit code of `git config --unset-all` for a key that is not there.
+const CONFIG_KEY_MISSING: i32 = 5;
 /// How many objects of a pack are looked for before the others.
 const SAMPLE_OBJECTS: usize = 1_024;
 /// Longest part of an error message of a tool that is passed on.
@@ -346,6 +351,46 @@ pub async fn config_entries(content: &[u8]) -> Result<Vec<(String, String)>> {
     Ok(entries.collect())
 }
 
+/// Set each key of `changes` in the config file with this `content` to all of its values, or
+/// remove it. Git does that in a copy in the directory `scratch`, so that everything else in the
+/// file stays as it is.
+pub async fn edit_config(
+    scratch: &Path,
+    content: &[u8],
+    changes: &BTreeMap<ConfigKey, Option<Vec<String>>>,
+) -> Result<Vec<u8>> {
+    tokio::fs::create_dir_all(scratch).await?;
+    let file = scratch.join("config");
+    tokio::fs::write(&file, content).await?;
+    let edited = edit_file(&file, changes).await;
+    tokio::fs::remove_file(&file).await?;
+    edited
+}
+
+async fn edit_file(
+    file: &Path,
+    changes: &BTreeMap<ConfigKey, Option<Vec<String>>>,
+) -> Result<Vec<u8>> {
+    let git = |option: &str, key: &ConfigKey| {
+        let mut command = git_command();
+        command.arg("config").arg("--file").arg(file);
+        command.args([option, key.as_str()]);
+        command
+    };
+    for (key, values) in changes {
+        let removed = run_elsewhere(git("--unset-all", key), b"").await?;
+        if removed.status.code() != Some(CONFIG_KEY_MISSING) {
+            removed.checked("git config --unset-all")?;
+        }
+        for value in values.iter().flatten() {
+            let mut add = git("--add", key);
+            add.arg(value);
+            run_elsewhere(add, b"").await?.checked("git config --add")?;
+        }
+    }
+    Ok(tokio::fs::read(file).await?)
+}
+
 /// Whether the installed `jj` is recent enough. The inner error says why it cannot be used, and the
 /// outer one why that is not known now.
 ///
@@ -436,6 +481,36 @@ impl RepoTools {
         run(command, Some(user), (limit, &stop), feed).await
     }
 
+    /// Where the Space is mounted.
+    #[must_use]
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+
+    /// Whether `jj` can open the repository in the directory `dir`, which is not in the mount but
+    /// has links into it. If it cannot, the inner error is what it says.
+    pub async fn opens_in_jj(&self, dir: &Path) -> Result<std::result::Result<(), String>> {
+        let mut command = plain_command("jj");
+        command
+            .arg("--repository")
+            .arg(dir)
+            .args(["--ignore-working-copy", "--no-pager", "--color", "never"])
+            .args(["log", "--no-graph", "-r", "none()", "-T", "commit_id"])
+            .env("JJ_CONFIG", "/dev/null");
+        let finished = self.run_with(command, b"").await?;
+        if finished.status.success() {
+            return Ok(Ok(()));
+        }
+        if !is_about_input(&finished) {
+            finished.checked("jj log")?;
+            return Ok(Ok(()));
+        }
+        let said = finished.stderr.lines().find(|line| !line.trim().is_empty());
+        Ok(Err(said
+            .unwrap_or("it stopped without a message")
+            .to_owned()))
+    }
+
     /// Run a `command` in the mount with `input` as its standard input.
     async fn run_with(&self, command: Command, input: &[u8]) -> Result<Finished> {
         self.run_fed(command, |stdin| write_input(stdin, input))
@@ -511,17 +586,29 @@ impl RepoTools {
         finished.checked("git rev-list").map(|_| true)
     }
 
-    /// Whether `ancestor` is `descendant` or leads to it. `None` if Git cannot tell.
+    /// Whether `ancestor` is `descendant` or leads to it. `None` if Git cannot tell, because it
+    /// has not got all the commits.
     pub async fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<Option<bool>> {
         let mut command = self.git();
         command.args(["merge-base", "--is-ancestor"]);
         command.args([ancestor.to_string(), descendant.to_string()]);
         let finished = self.run_with(command, b"").await?;
-        Ok(match finished.status.code() {
-            Some(0) => Some(true),
-            Some(1) => Some(false),
-            _ => None,
-        })
+        match finished.status.code() {
+            Some(0) => Ok(Some(true)),
+            Some(1) => Ok(Some(false)),
+            _ if is_about_input(&finished) => Ok(None),
+            _ => finished.checked("git merge-base").map(|_| None),
+        }
+    }
+
+    /// Whether one of `tips` is the commit `oid` or leads to it. Fails if Git cannot tell.
+    pub async fn is_contained(&self, oid: &Oid, tips: &BTreeSet<Oid>) -> Result<bool> {
+        let mut command = self.git();
+        command.args(["rev-list", "--max-count=1", "--stdin"]);
+        let input = format!("{oid}\n{}", lines_of("^", tips));
+        let finished = self.run_with(command, input.as_bytes()).await?;
+        let first = finished.checked("git rev-list")?;
+        Ok(first.trim_ascii().is_empty())
     }
 
     /// Which of `objects` this repository does not have.
@@ -634,6 +721,7 @@ impl RepoTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use space_core::shared::encode_config;
 
     #[test]
     fn versions_and_bookmarks_are_read_as_jj_prints_them() {
@@ -659,6 +747,31 @@ mod tests {
         for bad in ["main", "main 12", "\"main\" 12"] {
             assert!(parse_bookmarks(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    /// The stored config is written by [`encode_config`] and read by Git. Whatever is in a name or
+    /// value, nothing else comes out, and no other section can be opened by it.
+    #[tokio::test]
+    async fn git_reads_a_stored_config_as_it_was_written() {
+        let places = ["up", "a.b", "with \"quotes\"", "back\\slash", "x]\n"];
+        let values = ["", " two  words ", "a;b#c", "say \"hi\"", "c:\\dir\\", "é"];
+        let mut written = BTreeMap::new();
+        for place in places {
+            let keys = ["url", "fetch"].map(|name| format!("remote.{place}.{name}"));
+            for key in keys.iter().filter_map(|key| ConfigKey::new(key)) {
+                written.insert(key, values.map(str::to_owned).to_vec());
+            }
+        }
+        assert_eq!(written.len(), 8, "a line break is in no key");
+        let config = encode_config(&written);
+        let mut read: BTreeMap<ConfigKey, Vec<String>> = BTreeMap::new();
+        for (key, value) in config_entries(config.as_bytes()).await.unwrap() {
+            let key = ConfigKey::new(&key).unwrap();
+            read.entry(key).or_default().push(value);
+        }
+        assert_eq!(read, written);
+        assert_eq!(encode_config(&read), config);
+        assert_eq!(encode_config(&BTreeMap::new()), "");
     }
 
     #[tokio::test]
@@ -687,7 +800,14 @@ mod tests {
         let refused = tools.is_ancestor(&oid, &oid).await.unwrap_err();
         assert!(refused.to_string().contains("not mounted"), "{refused}");
         in_use.open();
-        // Git runs again, and finds no repository.
+        // Git runs again, and finds no repository, which says nothing about the commits.
+        let failed = tools.is_ancestor(&oid, &oid).await.unwrap_err();
+        assert!(failed.to_string().contains("not a git"), "{failed}");
+        let made = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(tools.mountpoint().join("repo/.git"))
+            .status();
+        assert!(made.unwrap().success());
         assert_eq!(tools.is_ancestor(&oid, &oid).await.unwrap(), None);
     }
 

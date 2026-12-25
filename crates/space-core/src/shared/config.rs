@@ -120,6 +120,38 @@ pub fn shareable_config<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)
     config
 }
 
+/// Write shared keys as a Git config. Equal keys give equal bytes.
+#[must_use]
+pub fn encode_config(values: &BTreeMap<ConfigKey, Vec<String>>) -> String {
+    let mut content = String::new();
+    for (key, values) in values {
+        // Every shared key has three parts, of which only the middle one can contain dots.
+        let (section, rest) = key.as_str().split_once('.').unwrap_or_default();
+        let (name, variable) = rest.rsplit_once('.').unwrap_or_default();
+        assert!(!section.is_empty() && !name.is_empty() && !variable.is_empty());
+        let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+        content.extend(["[", section, " \"", &name, "\"]\n"]);
+        for value in values {
+            content.extend(["\t", variable, " = \"", &escaped(value), "\"\n"]);
+        }
+    }
+    content
+}
+
+fn escaped(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => text.push_str("\\\\"),
+            '"' => text.push_str("\\\""),
+            '\n' => text.push_str("\\n"),
+            '\t' => text.push_str("\\t"),
+            _ => text.push(c),
+        }
+    }
+    text
+}
+
 /// Result of [`merge_config`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigMerge {

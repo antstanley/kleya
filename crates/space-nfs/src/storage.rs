@@ -13,6 +13,7 @@ pub use edits::{EditLedger, EditMark, EditState};
 pub use pins::ExtentPin;
 pub use stable::{Change, SyncStats};
 pub use tx::StoreTx;
+pub(crate) use view::lacks_inode;
 pub use view::{ExtentList, StoreView};
 
 use crate::{
@@ -82,13 +83,15 @@ pub const VIRTUAL_CLAIMS_DIR_INO: u64 = 3;
 /// First dynamically allocated inode number.
 pub const FIRST_DYNAMIC_INO: u64 = 16;
 
-/// Whether snapshots of this host have to hold an object that another host has contributed.
+/// Whether snapshots of a workspace of this host have to hold a file that is stored elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Contributed {
     /// Nothing that this host contributes itself is known to need it.
     Unneeded,
     /// Something needs it. The other host can drop it at any time, so this one stores it as well.
     Needed,
+    /// The slices that all hosts share hold it.
+    Shared,
 }
 
 /// Persisted inode metadata (always AEAD-sealed under `k_local` inside `redb`).
@@ -136,8 +139,8 @@ pub struct StoredInode {
     pub content_ns: u64,
     /// `true` once a file under `artifacts/` has been published (becomes read-only).
     pub artifact_published: bool,
-    /// Set for a Git object that the daemon has taken from another host, and says whether this
-    /// host has to store it as well.
+    /// Set for a file that is stored elsewhere, and says whether this host has to store it as
+    /// well.
     pub contributed: Option<Contributed>,
 }
 
@@ -176,6 +179,8 @@ impl StoredInode {
         self.content_ns = now_ns;
         self.remote_payload = None;
         self.remote_manifest = None;
+        // The shared slices hold what it was before.
+        self.contributed = self.contributed.filter(|it| *it != Contributed::Shared);
     }
 
     /// Set the mode and times that `sattr` names, at `now_ns`.

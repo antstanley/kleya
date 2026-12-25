@@ -1,10 +1,13 @@
 //! What programs have written before the end of a grant, while the kernel still has it.
 //! [`FakeMounts`](super::mounts::FakeMounts) stands in for the kernel.
 
-use super::{daemon_options, refusal, unmounted_clean, wait_until, Node, Timed};
+use super::{
+    daemon_options, nfs_client::RpcClient, refusal, unmounted_clean, wait_until, Node, Timed,
+};
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName},
+    ports::ObjectStore,
     SpaceError,
 };
 use space_daemon::{
@@ -352,6 +355,76 @@ async fn the_kernel_is_asked_to_write_back_shortly_before_the_grant_ends() {
             daemon.daemon().write_back_before_expiry().await;
             assert_eq!(node.mounts.take_log(), ["write back", "unmount"]);
         }
+        daemon.shutdown().await.unwrap();
+        node.kleyad.stop().await;
+    }
+}
+
+/// Write a file in `shared/`, whose content is stored in the background.
+async fn write_shared(client: &mut RpcClient, root: &[u8], name: &str, bytes: &[u8]) {
+    let shared = client.lookup(root, "shared").await.1.unwrap();
+    let (created, file) = client.create_unchecked(&shared, name).await;
+    assert_eq!(created, 0, "{name}");
+    assert_eq!(client.write_file(&file.unwrap(), 0, bytes).await.0, 0);
+}
+
+/// Nothing is published without a grant. A name that only the bucket can give is refused then, and
+/// what is written to files is kept for the next grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_files_that_are_written_after_the_grant_are_published_with_the_next() {
+    let (node, other) = (Node::new().await, Node::new().await);
+    let limit = Duration::from_secs(60);
+    let (mut t, daemon) = with_late_file(0xF4, &node, limit).await;
+    let (mut client, root) = node.mounts.client().await;
+    write_shared(&mut client, &root, "file", b"before").await;
+    Box::pin(daemon.daemon().publish_shared()).await.unwrap();
+    let roots = t.store.list("roots/").await.unwrap();
+    assert_ne!(roots.len(), 0);
+
+    let slow = node.mounts.writing_back.lock().await;
+    end_grant(&mut t);
+    wait_until(PATIENCE, || async {
+        !daemon.daemon().has_live_subkeys().await
+    })
+    .await;
+    write_shared(&mut client, &root, "file", b"after!").await;
+    write_shared(&mut client, &root, "late", b"late").await;
+    let shared = client.lookup(&root, "shared").await.1.unwrap();
+    let exclusive = client.create_exclusive(&shared, "lock", [7; 8]).await.0;
+    let made = client.mkdir(&shared, "dir").await.0;
+    let renamed = client.rename(&shared, "file", &shared, "moved").await.0;
+    let removed = client.remove(&shared, "file").await;
+    let refused = NfsStat3::Io as u32;
+    assert_eq!((exclusive, made), (refused, refused));
+    assert_eq!((renamed, removed), (refused, refused));
+    Box::pin(daemon.daemon().publish_shared())
+        .await
+        .unwrap_err();
+    assert_eq!(t.store.list("roots/").await.unwrap(), roots);
+    drop(slow);
+    until_unmounted(&daemon).await;
+
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    Box::pin(daemon.daemon().publish_shared()).await.unwrap();
+    t.mountpoint = None;
+    let reader = t.start(&other).await;
+    Box::pin(reader.daemon().publish_shared()).await.unwrap();
+    let vfs = reader.daemon().vfs().await.unwrap();
+    for (path, expected) in [
+        ("shared/file", Some("after!")),
+        ("shared/late", Some("late")),
+        ("shared/lock", None),
+        ("shared/dir", None),
+        ("shared/moved", None),
+    ] {
+        let found = match vfs.lookup_rel_path(path).unwrap() {
+            Some(file) => Some(vfs.read(file, 0, 64).await.unwrap().data),
+            None => None,
+        };
+        assert_eq!(found.as_deref(), expected.map(str::as_bytes), "{path}");
+    }
+    drop(vfs);
+    for (daemon, node) in [(daemon, node), (reader, other)] {
         daemon.shutdown().await.unwrap();
         node.kleyad.stop().await;
     }

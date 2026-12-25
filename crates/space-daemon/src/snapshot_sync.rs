@@ -153,11 +153,20 @@ pub async fn fetch_bundle(
     lease: &AcceptedLease,
 ) -> Result<Option<SnapshotBundle>> {
     let named = lease.snapshot();
-    let snap_digest = named.digest();
-    if *snap_digest == empty_workspace_digest() {
+    if *named.digest() == empty_workspace_digest() {
         return Ok(None);
     }
+    fetch_named(mesh, store, authority, &named).await.map(Some)
+}
 
+/// Fetch, decrypt and verify a snapshot that an accepted record names, from a peer or the store.
+pub async fn fetch_named(
+    mesh: &Mesh,
+    store: &dyn ObjectStore,
+    authority: &RecordAuthority<'_>,
+    named: &NamedSnapshot,
+) -> Result<SnapshotBundle> {
+    let snap_digest = named.digest();
     let mut snap_bytes = None;
     for peer in mesh.peers().await {
         if let Ok(Some(bytes)) = peer.fetch_snapshot(snap_digest).await {
@@ -174,7 +183,7 @@ pub async fn fetch_bundle(
             key: s3_keys::snapshot(snap_digest),
         });
     };
-    open_named_snapshot(authority, &named, None, &bytes).map(Some)
+    open_named_snapshot(authority, named, None, &bytes)
 }
 
 /// Decode a snapshot after checking its digest and its header against the record that names it.

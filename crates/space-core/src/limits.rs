@@ -160,6 +160,15 @@ pub const SLICE_CAS_ATTEMPTS_MAX: usize = 8;
 /// Maximum number of earlier roots that a `SliceRoot` names. A host uses them to find out whether a
 /// publication took effect, and whether a root continues the one that it saw last.
 pub const ROOT_HISTORY_MAX: usize = 64;
+/// Encoded size of the files that a root snapshot of `union-cas` lists itself, from which on the
+/// next publication moves them into a part of the listing, in bytes (4 MiB).
+pub const LISTING_PART_BYTES: usize = 4_194_304;
+/// Largest number of parts of one listing, enough for some 800,000 commits.
+pub const LISTING_PARTS_MAX: usize = 1_024;
+/// Largest number of files and directories that one snapshot of a shared slice lists itself.
+pub const LISTED_FILES_MAX: usize = 1_000_000;
+/// Directory levels in such a snapshot.
+pub const SHARED_DEPTH_MAX: usize = 64;
 /// Lowercase hex length of a Git object name (SHA-1).
 pub const GIT_OID_HEX_LEN: usize = 40;
 /// Lowercase hex length of the names that `jj` gives to operations, views and commit tables.
@@ -467,6 +476,7 @@ const _: () = assert!(KEY_GENERATIONS_MAX + 4 * (ACCESS_REMOVED_MAX + 1) <= ACCE
 const _: () = assert!(REF_COMPONENT_BYTES_MAX + ".lock".len() == FILE_NAME_BYTES_MAX);
 const _: () = assert!(REF_COMPONENT_BYTES_MAX < REF_NAME_BYTES_MAX);
 const _: () = assert!(SLICE_CAS_ATTEMPTS_MAX < ROOT_HISTORY_MAX);
+const _: () = assert!(4 * LISTING_PART_BYTES <= SNAPSHOT_DECOMPRESSED_BYTES_MAX);
 const _: () = assert!(GIT_OID_HEX_LEN == 2 * 20 && JJ_ID_HEX_LEN == 2 * 64);
 // A few objects with invented generations do not hide the real ones.
 const _: () = assert!(4 * KEY_GENERATIONS_MAX <= ACCESS_UNLISTED_MAX);
