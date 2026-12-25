@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     snapshot_build::{store_snapshot, LinkedSource, UploadProgress, UploadedSnapshot},
-    snapshot_sync::load_snapshot,
+    snapshot_sync::{load_snapshot, SnapshotSource},
 };
 use space_core::{
     authority::{AcceptedLease, RecordAuthority},
@@ -435,7 +435,8 @@ impl SpaceDaemon {
         authority: &RecordAuthority<'_>,
         lease: &AcceptedLease,
     ) -> Result<Staged> {
-        let loaded = load_snapshot(&self.mesh, store, authority, lease).await;
+        let source = SnapshotSource::with_peers(&self.mesh, &self.content, store).await;
+        let loaded = load_snapshot(&source, authority, lease).await;
         loaded.map(|loaded| loaded.tree)
     }
 }

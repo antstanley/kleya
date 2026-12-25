@@ -13,6 +13,7 @@ use crate::{
         SNAPSHOT_DECOMPRESSED_BYTES_MAX,
     },
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, KeyId, SnapshotHeader},
+    snapshot_parts::chunks_in,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -52,13 +53,7 @@ impl SnapshotBundle {
     /// parts name others.
     #[must_use]
     pub fn chunk_digests(&self) -> BTreeSet<Blake3Digest> {
-        let entries = self.directories.values().flatten();
-        let single = entries.filter_map(|entry| match &entry.payload {
-            InodePayload::SingleChunk { blake3 } => Some(*blake3),
-            _ => None,
-        });
-        let chunked = self.manifests.values().flatten().map(|chunk| chunk.blake3);
-        single.chain(chunked).collect()
+        chunks_in((&self.directories, &self.manifests))
     }
 
     /// Verify full Merkle integrity of header, directory tables, and chunk manifests.

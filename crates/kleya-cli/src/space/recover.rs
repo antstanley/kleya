@@ -351,6 +351,24 @@ fn count_files(count: u64) -> String {
     format!("{count} {noun}")
 }
 
+fn count_parts(count: u64) -> String {
+    let noun = if count == 1 { "part" } else { "parts" };
+    format!("{count} {noun}")
+}
+
+/// What a snapshot is restored without: files, and parts `of` a list.
+fn without_lost(files: u64, parts: u64, of: &str) -> String {
+    match (files, parts) {
+        (0, 0) => String::new(),
+        (files, 0) => format!(" without {}", count_files(files)),
+        (0, parts) => format!(" without {} of {of}", count_parts(parts)),
+        (files, parts) => {
+            let (files, parts) = (count_files(files), count_parts(parts));
+            format!(" without {files} and {parts} of {of}")
+        }
+    }
+}
+
 /// Say how many files are lost `from` a snapshot, and name those that are `listed`.
 fn list_lost_files(total: u64, listed: &[String], from: &str) -> Vec<String> {
     let verb = if total == 1 { "is" } else { "are" };
@@ -370,7 +388,7 @@ fn describe_findings(plan: &RecoverPlan) -> Vec<String> {
         plan.workspace,
         plan.reason.as_str()
     )];
-    if plan.lost_files_total > 0 {
+    if plan.lost_files_total > 0 || plan.lost_parts > 0 {
         let (at, epoch) = (utc_minute(plan.lost_created_at), plan.lost_epoch);
         let from = format!("its snapshot of {at} (epoch {})", epoch.unwrap_or_default());
         lines.extend(list_lost_files(
@@ -378,6 +396,12 @@ fn describe_findings(plan: &RecoverPlan) -> Vec<String> {
             &plan.lost_files,
             &from,
         ));
+        if plan.lost_parts > 0 {
+            lines.push(format!(
+                "  and all branches, commits and artifacts that {} of its contribution named",
+                count_parts(plan.lost_parts)
+            ));
+        }
     }
     if let Some(newer) = &plan.newer {
         lines.push(format!(
@@ -404,7 +428,7 @@ fn describe_question(plan: &RecoverPlan, space: &str) -> String {
     let author = short_endpoint(author);
     let loses = plan.lost_from.is_some() && plan.lost_from == plan.base_snapshot;
     let without = if loses {
-        format!(" without {}", count_files(plan.lost_files_total))
+        without_lost(plan.lost_files_total, plan.lost_parts, "its contribution")
     } else {
         String::new()
     };
@@ -441,6 +465,7 @@ mod tests {
             lost_created_at: Some(1_760_003_600),
             lost_files: vec!["repo/a.rs".into(), "repo/\u{1b}[2J".into()],
             lost_files_total: 2,
+            lost_parts: 0,
             lost_digest: Some(digest(9)),
             lease_etag: Some("\"e\"".into()),
         }
@@ -490,6 +515,22 @@ mod tests {
         plan.lost_from = plan.base_snapshot;
         let question = describe_question(&plan, "work");
         assert!(question.contains(" without 2 files?"), "{question}");
+        plan.lost_parts = 1;
+        let question = describe_question(&plan, "work");
+        let without = " without 2 files and 1 part of its contribution?";
+        assert!(question.contains(without), "{question}");
+        (plan.lost_files, plan.lost_files_total) = (Vec::new(), 0);
+        let question = describe_question(&plan, "work");
+        let without = " without 1 part of its contribution?";
+        assert!(question.contains(without), "{question}");
+        let findings = describe_findings(&plan);
+        assert_eq!(
+            findings[1..],
+            [
+                "0 files are lost from its snapshot of 2025-10-09 09:53 UTC (epoch 7):",
+                "  and all branches, commits and artifacts that 1 part of its contribution named",
+            ]
+        );
         // Neither the empty-workspace digest nor an empty plan has an epoch.
         (plan.base_epoch, plan.base_created_at, plan.base_author) = (None, None, None);
         let question = describe_question(&plan, "work");

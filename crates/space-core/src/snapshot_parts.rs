@@ -208,6 +208,25 @@ pub struct SnapshotTables {
     pub manifests: BTreeMap<Blake3Digest, Vec<ChunkRef>>,
 }
 
+impl SnapshotTables {
+    /// Digests of all chunks that the files need.
+    #[must_use]
+    pub fn chunk_digests(&self) -> BTreeSet<Blake3Digest> {
+        chunks_in((&self.directories, &self.manifests))
+    }
+}
+
+/// Digests of all chunks that files in these directories need.
+pub(crate) fn chunks_in((directories, manifests): Tables<'_>) -> BTreeSet<Blake3Digest> {
+    let entries = directories.values().flatten();
+    let single = entries.filter_map(|entry| match &entry.payload {
+        InodePayload::SingleChunk { blake3 } => Some(*blake3),
+        _ => None,
+    });
+    let chunked = manifests.values().flatten().map(|chunk| chunk.blake3);
+    single.chain(chunked).collect()
+}
+
 /// What the header of a part says that lists the files of a workspace.
 #[must_use]
 pub const fn files_content(roots: SnapshotRoots) -> SnapshotContent {

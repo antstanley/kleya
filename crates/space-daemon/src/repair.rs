@@ -24,7 +24,7 @@ use space_core::{
         FLUSH_COMMIT_SECONDS_MAX, RECORD_TIME_SKEW_SECONDS, RECOVER_LOST_BYTES_MAX,
         RECOVER_LOST_FILES_MAX,
     },
-    merkle::{encode_snapshot, SnapshotBundle},
+    merkle::SnapshotBundle,
     model::{
         worker::{
             ConfirmedPlan, LeaseFailureReason, NewerSnapshot, PlanSource, RecoverPlan,
@@ -35,9 +35,10 @@ use space_core::{
     },
     ports::{LeaseMarkStore, ObjectMeta, ObjectStore, PutCondition},
     record_time::{RecordTime, StoreTime},
+    snapshot_parts::{seal_snapshot, StoredSnapshot},
     Result, SpaceError,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the operator asked for.
 pub struct RepairRequest<'a> {
@@ -111,15 +112,32 @@ impl From<&SnapshotHeader> for Origin {
     }
 }
 
-/// Snapshot that the new lease could name. Its `.snap` object can be read and verified.
+/// Snapshot that the new lease could name. It can be read and verified, and so can the list of the
+/// files of its workspace.
 struct Candidate {
     digest: Blake3Digest,
     source: RecoveredSource,
     /// `None` for the empty workspace, which has no header.
     origin: Option<Origin>,
-    /// Numbers of its chunks in the [`ChunkTable`].
+    /// How it was found. Its parts count as much as itself.
+    named: NamedSnapshot,
+    /// Numbers of its chunks and those of its parts in the [`ChunkTable`].
     chunks: Vec<u32>,
+    /// Parts of its contribution that are gone or do not count.
+    lost_parts: u64,
+    /// Whether every part and chunk is stored.
     complete: bool,
+}
+
+/// What the bucket has.
+#[derive(Default)]
+struct Stored {
+    /// Objects below `snapshots/`, by their keys.
+    listed: BTreeMap<String, ObjectMeta>,
+    chunks: ChunkTable,
+    /// Numbers of the chunks of parts of snapshots that no record or mark names, and `None` for one
+    /// that is gone or does not count. Many snapshots share a part.
+    parts: BTreeMap<Blake3Digest, Option<Vec<u32>>>,
 }
 
 impl Candidate {
@@ -201,9 +219,11 @@ struct Plan {
     reply: RecoverPlan,
     epoch: u64,
     evidence: Evidence,
-    /// Snapshot to restore, and whether all its chunks are stored.
-    base: Option<(Blake3Digest, RecoveredSource, bool)>,
+    /// Snapshot to restore, and whether all of it is stored.
+    base: Option<(NamedSnapshot, RecoveredSource, bool)>,
     missing: BTreeSet<Blake3Digest>,
+    /// Objects below `snapshots/`, by their keys.
+    listed: BTreeMap<String, ObjectMeta>,
 }
 
 struct Planner<'a> {
@@ -220,43 +240,91 @@ impl Planner<'_> {
     /// cannot leave out a case.
     async fn make_plan(&self) -> Result<Option<Plan>> {
         let evidence = self.gather_evidence().await?;
-        let mut chunks = ChunkTable::default();
-        let mut candidates = self.find_candidates(&evidence, &mut chunks).await?;
+        let mut stored = self.list_snapshots().await?;
+        let mut candidates = self.find_candidates(&evidence, &mut stored).await?;
         let keys = self.context.authority.keys;
-        let missing = find_missing(chunks, self.store, keys, &mut candidates).await?;
-        let stored = candidates
-            .iter()
-            .find(|c| c.source == RecoveredSource::Store);
-        if evidence.passes_marks && stored.is_some_and(|lease| lease.complete) {
+        let missing = find_missing(stored.chunks, self.store, keys, &mut candidates).await?;
+        let listed = &stored.listed;
+        let is_whole_lease = |c: &Candidate| c.source == RecoveredSource::Store && c.complete;
+        let lease = self.choose(&mut candidates, listed, |all| {
+            all.iter().position(is_whole_lease)
+        });
+        if lease.await?.is_some() && evidence.passes_marks {
             return Ok(None);
         }
 
         let accept_loss = self.request.accept_loss;
-        let base = candidates.iter().find(|c| c.complete || accept_loss);
-        let base_order = base.and_then(Candidate::age_order);
-        let after_base = |c: &&Candidate| base.is_none() || c.age_order() > base_order;
-        let newer = candidates.iter().filter(|c| c.complete).filter(after_base);
-        let newer = newer.max_by_key(|c| c.age_order());
+        let base = self.choose(&mut candidates, listed, |all| {
+            all.iter().position(|c| c.complete || accept_loss)
+        });
+        let base = base.await?;
+        let is_after = |all: &[Candidate], c: &Candidate| {
+            base.is_none_or(|base| c.age_order() > all[base].age_order())
+        };
+        let newer = self.choose(&mut candidates, listed, |all| {
+            let later = all.iter().enumerate();
+            let later = later.filter(|(_, c)| c.complete && is_after(all, c));
+            later.max_by_key(|(_, c)| c.age_order()).map(|(at, _)| at)
+        });
+        let newer = newer.await?.map(|at| &candidates[at]);
+        let base = base.map(|at| &candidates[at]);
         let damaged = base.filter(|c| !c.complete).or_else(|| {
-            let mut later = candidates.iter().filter(after_base);
+            let mut later = candidates.iter().filter(|c| is_after(&candidates, c));
             later.find(|c| !c.complete)
         });
         let lost_paths = match damaged {
-            Some(candidate) => self.lost_paths(&candidate.digest, &missing).await?,
+            Some(candidate) => self.lost_paths(candidate, listed, &missing).await?,
             None => Vec::new(),
         };
         let epochs = [base, newer].map(|c| c.and_then(|c| c.origin).map(|o| o.epoch));
         let epoch = evidence.next_epoch(epochs)?;
         let mut reply = self.describe(&evidence, base, newer, epoch);
         list_lost_files(&mut reply, damaged, &lost_paths)?;
-        let base = base.map(|c| (c.digest, c.source, c.complete));
+        let base = base.map(|c| (c.named.clone(), c.source, c.complete));
         Ok(Some(Plan {
             reply,
             epoch,
             evidence,
             base,
             missing,
+            listed: stored.listed,
         }))
+    }
+
+    /// The candidate that `pick` chooses. A complete one has to be what its header says as well.
+    /// If it is not, something of its contribution is lost, and `pick` chooses again.
+    async fn choose(
+        &self,
+        candidates: &mut [Candidate],
+        listed: &BTreeMap<String, ObjectMeta>,
+        pick: impl Fn(&[Candidate]) -> Option<usize>,
+    ) -> Result<Option<usize>> {
+        while let Some(at) = pick(candidates) {
+            let chosen = &mut candidates[at];
+            if !chosen.complete || chosen.origin.is_none() {
+                return Ok(Some(at));
+            }
+            if self
+                .read_stored(&chosen.named, listed)
+                .await?
+                .whole()
+                .is_ok()
+            {
+                return Ok(Some(at));
+            }
+            chosen.complete = false;
+            chosen.lost_parts = 1;
+        }
+        Ok(None)
+    }
+
+    async fn list_snapshots(&self) -> Result<Stored> {
+        let listed = self.store.list("snapshots/").await?;
+        let listed = listed.into_iter().map(|meta| (meta.key.clone(), meta));
+        Ok(Stored {
+            listed: listed.collect(),
+            ..Stored::default()
+        })
     }
 
     async fn gather_evidence(&self) -> Result<Evidence> {
@@ -292,25 +360,26 @@ impl Planner<'_> {
     async fn find_candidates(
         &self,
         evidence: &Evidence,
-        chunks: &mut ChunkTable,
+        stored: &mut Stored,
     ) -> Result<Vec<Candidate>> {
         let mut candidates = Vec::new();
         // If the lease passes all of them, an old mark must not lead back past newer work.
         if !evidence.passes_marks {
             for mark in evidence.marks_to_try() {
                 let named = NamedSnapshot::from_mark(self.request.workspace, &mark);
-                let marked = self.open_named(&named, RecoveredSource::Mark, chunks);
+                let marked = self.open_named(&named, RecoveredSource::Mark, stored);
                 candidates.extend(marked.await?);
             }
         }
         if let Ok(found) = &evidence.lease.found {
             let named = NamedSnapshot::from(found);
-            let stored = self.open_named(&named, RecoveredSource::Store, chunks);
-            candidates.extend(stored.await?);
+            let leased = self.open_named(&named, RecoveredSource::Store, stored);
+            candidates.extend(leased.await?);
         }
         let mut others = Vec::new();
-        for meta in self.store.list("snapshots/").await? {
-            others.extend(self.open_other(&meta, chunks).await?);
+        let listed: Vec<ObjectMeta> = stored.listed.values().cloned().collect();
+        for meta in listed {
+            others.extend(self.open_other(&meta, stored).await?);
         }
         others.sort_by_key(|c| std::cmp::Reverse(c.age_order()));
         candidates.append(&mut others);
@@ -321,7 +390,7 @@ impl Planner<'_> {
         &self,
         named: &NamedSnapshot,
         source: RecoveredSource,
-        chunks: &mut ChunkTable,
+        stored: &mut Stored,
     ) -> Result<Option<Candidate>> {
         let digest = *named.digest();
         if digest == empty_workspace_digest() {
@@ -329,31 +398,84 @@ impl Planner<'_> {
                 digest,
                 source,
                 origin: None,
+                named: named.clone(),
                 chunks: Vec::new(),
+                lost_parts: 0,
                 complete: true,
             }));
         }
-        let Some(bytes) = read_snapshot_object(self.store, &digest).await? else {
-            return Ok(None);
-        };
-        let time = self.snapshot_time(named).await?;
-        let opened = open_named_snapshot(&self.context.authority, named, time.as_ref(), &bytes);
-        let bundle = opened.ok();
-        let found = bundle.map(|bundle| candidate(digest, source, &bundle, chunks));
-        found.transpose()
+        match self.read_object(named, &stored.listed).await? {
+            Some(top) => self.candidate(named, source, &top, stored).await,
+            None => Ok(None),
+        }
     }
 
-    /// The store's time for a snapshot that only a mark names. An accepted record vouches for
-    /// the others.
-    async fn snapshot_time(&self, named: &NamedSnapshot) -> Result<Option<RecordTime>> {
-        if named.has_record() {
+    /// Read a snapshot, or a part of one, or return `None` if it is gone or does not count.
+    ///
+    /// An accepted record vouches for the time at which it was stored. Of others that is the one
+    /// that the store says, of a part as well: its writer may have been removed since then.
+    async fn read_object(
+        &self,
+        named: &NamedSnapshot,
+        listed: &BTreeMap<String, ObjectMeta>,
+    ) -> Result<Option<SnapshotBundle>> {
+        let authority = &self.context.authority;
+        let meta = listed.get(&s3_keys::snapshot(named.digest()));
+        let time = meta.map(|meta| RecordTime::listed(meta, authority.store_copies));
+        let time = time.filter(|_| !named.has_record());
+        if time.is_none() && !named.has_record() {
             return Ok(None);
         }
-        let key = s3_keys::snapshot(named.digest());
-        let listed = self.store.list(&key).await?;
-        let object = listed.into_iter().find(|meta| meta.key == key);
-        let windows = self.context.authority.store_copies;
-        Ok(object.map(|object| RecordTime::listed(&object, windows)))
+        let bytes = read_snapshot_object(self.store, named.digest()).await?;
+        let open = |bytes: Vec<u8>| {
+            let opened = open_named_snapshot(authority, named, time.as_ref(), &bytes);
+            opened.ok()
+        };
+        Ok(bytes.and_then(open))
+    }
+
+    /// What `top` and its parts have, or `None` if nothing says which files its workspace has.
+    async fn candidate(
+        &self,
+        named: &NamedSnapshot,
+        source: RecoveredSource,
+        top: &SnapshotBundle,
+        stored: &mut Stored,
+    ) -> Result<Option<Candidate>> {
+        let mut chunks = stored.chunks.numbers(&top.chunk_digests())?;
+        let mut lost_parts = 0;
+        for part in named.parts(&top.header) {
+            let digest = *part.digest();
+            let known = stored.parts.get(&digest);
+            let known = known.filter(|_| source == RecoveredSource::Other).cloned();
+            let numbers = if let Some(known) = known {
+                known
+            } else {
+                let part = self.read_object(&part, &stored.listed).await?;
+                let numbers = part.map(|part| stored.chunks.numbers(&part.chunk_digests()));
+                let numbers = numbers.transpose()?;
+                if source == RecoveredSource::Other {
+                    stored.parts.insert(digest, numbers.clone());
+                }
+                numbers
+            };
+            match numbers {
+                Some(numbers) => chunks.extend(numbers),
+                None if top.header.files_part == Some(digest) => return Ok(None),
+                None => lost_parts += 1,
+            }
+        }
+        chunks.sort_unstable();
+        chunks.dedup();
+        Ok(Some(Candidate {
+            digest: *named.digest(),
+            source,
+            origin: Some(Origin::from(&top.header)),
+            named: named.clone(),
+            chunks,
+            lost_parts,
+            complete: false,
+        }))
     }
 
     /// Open a listed snapshot that no accepted lease or mark vouches for. It counts if its
@@ -361,7 +483,7 @@ impl Planner<'_> {
     async fn open_other(
         &self,
         meta: &ObjectMeta,
-        chunks: &mut ChunkTable,
+        stored: &mut Stored,
     ) -> Result<Option<Candidate>> {
         let Some(digest) = parse_digest_key(&meta.key, "snapshots/", ".snap") else {
             return Ok(None);
@@ -386,28 +508,42 @@ impl Planner<'_> {
             let copied = windows.iter().any(|w| w.covers(meta.stored_at_unix));
             stored_by_a_flush(bundle.header.created_at, meta.stored_at_unix, copied)
         };
-        let bundle = opened.ok().filter(in_time);
-        let source = RecoveredSource::Other;
-        let found = bundle.map(|bundle| candidate(digest, source, &bundle, chunks));
-        found.transpose()
+        match opened.ok().filter(in_time) {
+            Some(top) => {
+                let source = RecoveredSource::Other;
+                self.candidate(&named, source, &top, stored).await
+            }
+            None => Ok(None),
+        }
     }
 
-    async fn read_bundle(&self, digest: &Blake3Digest) -> Result<SnapshotBundle> {
-        let key = s3_keys::snapshot(digest);
-        let bytes = read_snapshot_object(self.store, digest).await?;
-        let bytes = bytes.ok_or_else(|| unsettled(&format!("'{key}' was deleted just now")))?;
-        if Blake3Digest::hash(&bytes) != *digest {
-            return Err(unsettled(&format!("'{key}' changed while it was read")));
+    /// Read a candidate again, with those of its parts that count.
+    async fn read_stored(
+        &self,
+        named: &NamedSnapshot,
+        listed: &BTreeMap<String, ObjectMeta>,
+    ) -> Result<StoredSnapshot> {
+        let top = self.read_object(named, listed).await?;
+        let top = top.ok_or_else(|| {
+            let key = s3_keys::snapshot(named.digest());
+            unsettled(&format!("'{key}' was deleted or changed just now"))
+        })?;
+        let mut parts = BTreeMap::new();
+        for part in named.parts(&top.header) {
+            let read = self.read_object(&part, listed).await?;
+            parts.extend(read.map(|read| (*part.digest(), read)));
         }
-        space_core::merkle::decode_snapshot(self.context.authority.keys, &bytes)
+        Ok(StoredSnapshot { top, parts })
     }
 
     async fn lost_paths(
         &self,
-        digest: &Blake3Digest,
+        candidate: &Candidate,
+        listed: &BTreeMap<String, ObjectMeta>,
         missing: &BTreeSet<Blake3Digest>,
     ) -> Result<Vec<String>> {
-        self.read_bundle(digest).await?.files_needing(missing)
+        let stored = self.read_stored(&candidate.named, listed).await?;
+        stored.rest()?.0.files_needing(missing)
     }
 
     fn describe(
@@ -451,6 +587,7 @@ impl Planner<'_> {
             lost_created_at: None,
             lost_files: Vec::new(),
             lost_files_total: 0,
+            lost_parts: 0,
             lost_digest: None,
             lease_etag: evidence.lease.etag.clone(),
         }
@@ -469,11 +606,11 @@ impl Planner<'_> {
         if now != *confirmed {
             return Err(plan_changed(confirmed, &now));
         }
-        let (root_snapshot, source, files_left_out) = match plan.base {
-            Some((digest, source, true)) => (digest, source, 0),
-            Some((digest, source, false)) => {
-                let rest = self.upload_rest(signer, lock, &plan, &digest).await?;
-                (rest, source, plan.reply.lost_files_total)
+        let (root_snapshot, source, files_left_out) = match &plan.base {
+            Some((base, source, true)) => (*base.digest(), *source, 0),
+            Some((base, source, false)) => {
+                let rest = self.upload_rest(signer, lock, &plan, base).await?;
+                (rest, *source, plan.reply.lost_files_total)
             }
             None if self.request.accept_loss => {
                 (empty_workspace_digest(), RecoveredSource::Empty, 0)
@@ -502,44 +639,47 @@ impl Planner<'_> {
         })
     }
 
-    /// Store the tree of `base` without its lost files as a new snapshot. Its chunks are
-    /// already in packlets.
+    /// Store the trees of `base` without what is lost as a new snapshot, whose parts come first.
+    /// The chunks are already in packlets.
     async fn upload_rest(
         &self,
         signer: &HybridSigningKeyPair,
         lock: &WorkerLockAuthority,
         plan: &Plan,
-        base: &Blake3Digest,
+        base: &NamedSnapshot,
     ) -> Result<Blake3Digest> {
         let authority = &self.context.authority;
-        let tree = self.read_bundle(base).await?.tree_without(&plan.missing)?;
+        let stored = self.read_stored(base, &plan.listed).await?;
+        let (rest, lost_parts) = stored.rest()?;
+        if lost_parts != plan.reply.lost_parts {
+            return Err(changed(&["the parts of the snapshot"]));
+        }
+        let tree = rest.tree_without(&plan.missing)?;
         let time = StoreTime::sample(self.store, authority.access).await?;
         let created_at = time.date_record("snapshots/", Some(&lock.grant), None)?;
-        let header = sign_snapshot_header(
-            signer,
-            authority.space_id,
-            SliceKind::LeasedWorkspace,
-            Some(self.request.workspace.clone()),
-            plan.epoch,
-            1,
-            Some(*base),
-            tree.roots,
-            created_at,
-            lock.member,
-            Some(lock.grant.clone()),
-        )?;
-        let bundle = SnapshotBundle {
-            header,
-            directories: tree.directories,
-            manifests: tree.manifests,
-        };
-        assert!(bundle.chunk_digests().is_disjoint(&plan.missing));
-        let bytes = encode_snapshot(authority.keys, &bundle)?;
-        let digest = Blake3Digest::hash(&bytes);
-        let key = s3_keys::snapshot(&digest);
-        let any = PutCondition::Unconditional;
-        self.store.put(&key, bytes, any).await?;
-        Ok(digest)
+        let sealed = seal_snapshot(authority.keys, &tree, |content| {
+            let is_part = content.is_part;
+            sign_snapshot_header(
+                signer,
+                authority.space_id,
+                SliceKind::LeasedWorkspace,
+                Some(self.request.workspace.clone()),
+                plan.epoch,
+                1,
+                Some(*base.digest()).filter(|_| !is_part),
+                content,
+                created_at,
+                lock.member,
+                Some(lock.grant.clone()),
+            )
+        })?;
+        let top = (sealed.digest, sealed.top);
+        for (digest, bytes) in sealed.parts.into_iter().chain([top]) {
+            let any = PutCondition::Unconditional;
+            let key = s3_keys::snapshot(&digest);
+            self.store.put(&key, bytes, any).await?;
+        }
+        Ok(sealed.digest)
     }
 
     async fn write_lease(
@@ -592,24 +732,35 @@ impl Planner<'_> {
         let named = accepted
             .as_ref()
             .map_or_else(|| written.snapshot(), AcceptedLease::snapshot);
-        let mut chunks = ChunkTable::default();
-        let candidate = self.open_named(&named, RecoveredSource::Store, &mut chunks);
+        let mut stored = Stored::default();
+        let candidate = self.open_named(&named, RecoveredSource::Store, &mut stored);
         let mut candidate = candidate.await?.ok_or_else(|| {
             let key = s3_keys::snapshot(named.digest());
-            unsettled(&format!("'{key}' is missing or cannot be read"))
+            unsettled(&format!(
+                "'{key}' or a part of it is missing or cannot be read"
+            ))
         })?;
-        let candidate = std::slice::from_mut(&mut candidate);
-        let missing = find_missing(chunks, self.store, authority.keys, candidate).await?;
+        let candidates = std::slice::from_mut(&mut candidate);
+        let missing = find_missing(stored.chunks, self.store, authority.keys, candidates).await?;
         if !missing.is_empty() {
             let count = missing.len();
             return Err(unsettled(&format!("{count} chunks are in no packlet")));
+        }
+        let is_whole = candidate.origin.is_none()
+            || self
+                .read_stored(&named, &stored.listed)
+                .await?
+                .whole()
+                .is_ok();
+        if !candidate.complete || !is_whole {
+            return Err(unsettled("parts of it are missing or cannot be read"));
         }
         Ok(())
     }
 }
 
-/// Return the chunks that no packlet holds, and mark the candidates that need none of them as
-/// complete.
+/// Return the chunks that no packlet holds, and mark the candidates that need none of them and have
+/// all their parts as complete.
 async fn find_missing(
     chunks: ChunkTable,
     store: &dyn ObjectStore,
@@ -618,24 +769,9 @@ async fn find_missing(
 ) -> Result<BTreeSet<Blake3Digest>> {
     let missing = chunks.find_missing(store, keys).await?;
     for candidate in candidates {
-        candidate.complete = !missing.is_needed_by(&candidate.chunks);
+        candidate.complete = candidate.lost_parts == 0 && !missing.is_needed_by(&candidate.chunks);
     }
     Ok(missing.chunks)
-}
-
-fn candidate(
-    digest: Blake3Digest,
-    source: RecoveredSource,
-    bundle: &SnapshotBundle,
-    chunks: &mut ChunkTable,
-) -> Result<Candidate> {
-    Ok(Candidate {
-        digest,
-        source,
-        origin: Some(Origin::from(&bundle.header)),
-        chunks: chunks.numbers(&bundle.chunk_digests())?,
-        complete: false,
-    })
 }
 
 /// Whether a flush that dated its snapshot `created_at` can have stored it at `stored_at`. A
@@ -646,14 +782,15 @@ pub(crate) const fn stored_by_a_flush(created_at: u64, stored_at: u64, copied: b
     !early && (copied || stored_at <= latest)
 }
 
-/// Add the files that `damaged` has lost to the plan: all in the count and the digest, and as
-/// many as fit in the list.
+/// Add the files and parts that `damaged` has lost to the plan: all in the counts and the digest,
+/// and as many files as fit in the list.
 fn list_lost_files(
     reply: &mut RecoverPlan,
     damaged: Option<&Candidate>,
     paths: &[String],
 ) -> Result<()> {
-    let Some(damaged) = damaged.filter(|_| !paths.is_empty()) else {
+    let has_lost = |damaged: &&Candidate| !paths.is_empty() || damaged.lost_parts > 0;
+    let Some(damaged) = damaged.filter(has_lost) else {
         return Ok(());
     };
     reply.lost_files = list_paths(paths)?;
@@ -661,7 +798,9 @@ fn list_lost_files(
     reply.lost_epoch = damaged.origin.map(|o| o.epoch);
     reply.lost_created_at = damaged.origin.map(|o| o.created_at);
     reply.lost_files_total = u64::try_from(paths.len()).unwrap_or(u64::MAX);
-    reply.lost_digest = Some(Blake3Digest::hash(&canonical_cbor(&paths)?));
+    reply.lost_parts = damaged.lost_parts;
+    let lost = (paths, damaged.lost_parts);
+    reply.lost_digest = Some(Blake3Digest::hash(&canonical_cbor(&lost)?));
     assert!(reply.lost_files.len() <= paths.len());
     Ok(())
 }
@@ -695,10 +834,7 @@ fn plan_changed(confirmed: &ConfirmedPlan, now: &ConfirmedPlan) -> SpaceError {
             confirmed.newer_snapshot != now.newer_snapshot,
             "the newer complete snapshot",
         ),
-        (
-            confirmed.lost_digest != now.lost_digest,
-            "the list of lost files",
-        ),
+        (confirmed.lost_digest != now.lost_digest, "what is lost"),
     ];
     let parts: Vec<&str> = compared
         .iter()

@@ -695,7 +695,9 @@ pub struct RecoverPlan {
     pub lost_files: Vec<String>,
     /// Number of lost files, including those not listed.
     pub lost_files_total: u64,
-    /// Digest over the paths of all lost files.
+    /// Number of lost parts of its contribution. Nothing tells which files they listed.
+    pub lost_parts: u64,
+    /// Digest over the paths of all lost files and the number of lost parts.
     #[serde(deserialize_with = "Option::deserialize")]
     pub lost_digest: Option<Blake3Digest>,
     /// `ETag` of the stored lease.
@@ -838,6 +840,7 @@ mod tests {
             lost_created_at: None,
             lost_files: Vec::new(),
             lost_files_total: 0,
+            lost_parts: 0,
             lost_digest: None,
             lease_etag: None,
         };
@@ -846,7 +849,7 @@ mod tests {
         assert_eq!(json["kind"], "recover-plan");
         assert_eq!(json["reason"], "rolled-back");
         assert_eq!(json["source"], "none");
-        assert_eq!(json.as_object().unwrap().len(), 16);
+        assert_eq!(json.as_object().unwrap().len(), 17);
         let read: WorkerResponse = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(read, response);
         // A value that is unknown is null, never left out.

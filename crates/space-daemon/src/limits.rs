@@ -139,6 +139,9 @@ pub const STREAM_REPLAY_WINDOW_MAX: usize = 4_096;
 /// Maximum unsolicited `BusResponse` frames discarded while awaiting an `OpenStream` reply.
 pub const UNSOLICITED_BUS_FRAMES_MAX: usize = 64;
 
+/// Parts of a snapshot that are read or stored at the same time.
+pub const SNAPSHOT_PARTS_AT_ONCE: usize = 8;
+
 /// Maximum directory nesting depth traversed during workspace snapshot build/hydration.
 pub const SNAPSHOT_TREE_DEPTH_MAX: usize = 64;
 

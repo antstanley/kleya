@@ -325,7 +325,7 @@ async fn the_list_of_lost_files_is_limited_and_its_digest_is_not() {
     lab.put_back(meta, bytes).await;
     let err = lab.ask(ACCEPT_LOSS, Some(plan.confirmed())).await;
     let reason = worker_io(&err.unwrap_err());
-    assert!(reason.contains("the list of lost files"), "{reason}");
+    assert!(reason.contains("what is lost"), "{reason}");
     lab.clock.advance(1);
     lab.repair(ACCEPT_LOSS).await.unwrap();
     let expected = files(&[("last", &last)]);
@@ -412,7 +412,7 @@ async fn recover_compares_the_list_of_lost_files() {
         }
         let applied = lab.ask(options, Some(plan.confirmed())).await;
         let reason = worker_io(&applied.unwrap_err());
-        assert!(reason.contains("the list of lost files"), "{reason}");
+        assert!(reason.contains("what is lost"), "{reason}");
         lab.clock.advance(1);
     }
     d.host.stop().await;

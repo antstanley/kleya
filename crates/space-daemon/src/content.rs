@@ -11,7 +11,7 @@ use space_core::{
 use space_nfs::{ChunkOrigin, EncryptedLocalStore};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
 };
 use tokio::sync::Notify;
 use zeroize::Zeroize;
@@ -35,13 +35,25 @@ impl Drop for ActiveCreds {
     }
 }
 
+/// Sealed objects of the newest snapshot of a workspace, in the order in which they are needed.
+struct KeptSnapshot {
+    workspace: WorkspaceName,
+    objects: Vec<(Blake3Digest, Vec<u8>)>,
+}
+
+impl KeptSnapshot {
+    fn size(&self) -> usize {
+        self.objects.iter().map(|(_, bytes)| bytes.len()).sum()
+    }
+}
+
 /// Content-addressed chunks (encrypted `NVMe` cache), sealed snapshots, zeroizing credentials,
 /// and peer control-frame state.
 #[derive(Default)]
 pub struct ContentStore {
     local: RwLock<Option<Arc<EncryptedLocalStore>>>,
-    /// The newest sealed snapshot of each workspace that was flushed here.
-    snapshots: Mutex<BTreeMap<WorkspaceName, (Blake3Digest, Vec<u8>)>>,
+    /// The newest snapshots that were stored or read here, the one that came last at the end.
+    snapshots: Mutex<VecDeque<KeptSnapshot>>,
     creds: Mutex<Option<ActiveCreds>>,
     control_log: Mutex<VecDeque<(IrohEndpointId, ControlFrame)>>,
     revoked_generation: Mutex<Option<u64>>,
@@ -85,21 +97,61 @@ impl ContentStore {
         Ok(digest)
     }
 
-    /// Retain the newest sealed `.snap` of a workspace for peer `FETCH_SNAPSHOT` streams, in place
-    /// of the one before. Peers that find none here read it from the bucket, so one that takes too
-    /// much memory with the others is not kept.
+    /// Retain a sealed `.snap` of a workspace that has no other parts. See
+    /// [`Self::keep_snapshot`].
     pub fn publish_snapshot(&self, workspace: &WorkspaceName, bytes: Vec<u8>) -> Blake3Digest {
         let digest = Blake3Digest::hash(&bytes);
-        let mut newest = self
-            .snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        newest.remove(workspace);
-        let others: usize = newest.values().map(|(_, bytes)| bytes.len()).sum();
-        if others.saturating_add(bytes.len()) <= SNAPSHOT_DECOMPRESSED_BYTES_MAX {
-            newest.insert(workspace.clone(), (digest, bytes));
-        }
+        self.keep_snapshot(workspace, &[digest], BTreeMap::from([(digest, bytes)]));
         digest
+    }
+
+    /// Retain the newest snapshot of a workspace in place of the one before, for peer
+    /// `FETCH_SNAPSHOT` streams and because the next one has most of its parts.
+    ///
+    /// `objects` are the digests of the snapshot and its parts, what is needed most first. They are
+    /// taken from `new`, or from what is kept of the workspace. Whoever finds one missing reads it
+    /// from the bucket. So if all of them take too much memory, the last ones are not kept, and
+    /// then the snapshots of other workspaces that were not used for longest.
+    pub fn keep_snapshot(
+        &self,
+        workspace: &WorkspaceName,
+        objects: &[Blake3Digest],
+        mut new: BTreeMap<Blake3Digest, Vec<u8>>,
+    ) {
+        let mut kept = self.lock_snapshots();
+        let before = kept.iter().position(|it| it.workspace == *workspace);
+        let before = before.and_then(|at| kept.remove(at));
+        for (digest, bytes) in before.into_iter().flat_map(|before| before.objects) {
+            new.entry(digest).or_insert(bytes);
+        }
+        let objects = objects.iter();
+        let objects = objects.filter_map(|digest| new.remove_entry(digest));
+        let mut newest = KeptSnapshot {
+            workspace: workspace.clone(),
+            objects: objects.collect(),
+        };
+        while newest.size() > SNAPSHOT_DECOMPRESSED_BYTES_MAX {
+            newest.objects.pop();
+        }
+        kept.push_back(newest);
+        while kept.iter().map(KeptSnapshot::size).sum::<usize>() > SNAPSHOT_DECOMPRESSED_BYTES_MAX {
+            kept.pop_front();
+        }
+        assert!(kept.back().is_some_and(|it| it.workspace == *workspace));
+    }
+
+    /// A sealed `.snap` that is kept in memory.
+    #[must_use]
+    pub fn kept_snapshot(&self, digest: &Blake3Digest) -> Option<Vec<u8>> {
+        let kept = self.lock_snapshots();
+        let mut objects = kept.iter().flat_map(|it| &it.objects);
+        let found = objects.find(|(of, _)| of == digest);
+        found.map(|(_, bytes)| bytes.clone())
+    }
+
+    fn lock_snapshots(&self) -> MutexGuard<'_, VecDeque<KeptSnapshot>> {
+        let kept = self.snapshots.lock();
+        kept.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Install decrypted session credentials into memory unless `generation` was already revoked.
@@ -185,10 +237,7 @@ impl ContentStore {
     /// Drop every retained snapshot, detach the local store, and zeroize active credentials.
     pub fn clear(&self) {
         self.set_local(None);
-        self.snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.lock_snapshots().clear();
         let _ = self
             .creds
             .lock()
@@ -299,9 +348,6 @@ impl ContentSource for ContentStore {
     }
 
     async fn snapshot(&self, digest: &Blake3Digest) -> Option<Vec<u8>> {
-        let newest = self.snapshots.lock();
-        let newest = newest.unwrap_or_else(PoisonError::into_inner);
-        let mut found = newest.values().filter(|(of, _)| of == digest);
-        found.next().map(|(_, bytes)| bytes.clone())
+        self.kept_snapshot(digest)
     }
 }

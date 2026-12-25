@@ -1,6 +1,6 @@
 //! `kleya space recover <name> --shared`: replace the roots of the shared slices that fail.
 
-use super::{count_files, list_lost_files, short_endpoint, utc_minute};
+use super::{count_parts, list_lost_files, short_endpoint, utc_minute, without_lost};
 use crate::{
     output,
     space::{
@@ -204,11 +204,6 @@ fn describe_base(plan: &RootPlan) -> Option<String> {
     }
 }
 
-fn count_parts(count: u64) -> String {
-    let noun = if count == 1 { "part" } else { "parts" };
-    format!("{count} {noun}")
-}
-
 /// The question to which only a clear yes lets the worker write.
 fn describe_question(plans: &[RootPlan], space: &str) -> String {
     // Files that only a snapshot lacks which is not restored are lost in any case.
@@ -220,16 +215,7 @@ fn describe_question(plans: &[RootPlan], space: &str) -> String {
             parts.saturating_add(plan.lost_parts),
         )
     });
-    let without = match (files, parts) {
-        (0, 0) => String::new(),
-        (files, 0) => format!(" without {}", count_files(files)),
-        (0, parts) => format!(" without {} of a listing", count_parts(parts)),
-        (files, parts) => format!(
-            " without {} and {} of a listing",
-            count_files(files),
-            count_parts(parts)
-        ),
-    };
+    let without = without_lost(files, parts, "a listing");
     format!(
         "recover the shared data of Space '{space}'{without}? \
          Changes that these snapshots lack are not kept."

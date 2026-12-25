@@ -48,7 +48,7 @@ impl Live {
     fn add(&mut self, digest: Blake3Digest, bundle: &SnapshotBundle, named_by: &[NamedSnapshot]) {
         self.snapshots.insert(digest);
         self.chunks.append(&mut bundle.chunk_digests());
-        for part in &bundle.header.parts {
+        for part in bundle.header.all_parts() {
             self.parts.entry(*part).or_default();
         }
         for part in named_by

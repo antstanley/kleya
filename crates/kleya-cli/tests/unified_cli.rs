@@ -1323,6 +1323,7 @@ fn lease_plan(source: PlanSource) -> RecoverPlan {
         lost_created_at: Some(1_760_003_600),
         lost_files: vec!["repo/src/main.rs".into()],
         lost_files_total: 2,
+        lost_parts: 0,
         lost_digest: Some(SpaceDigest::hash(b"paths")),
         lease_etag: Some("\"etag-7\"".into()),
     }

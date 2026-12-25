@@ -4,7 +4,8 @@
 //! only get names of commits and operations from it, whose content never changes.
 
 use super::{
-    fetch_previous, joined,
+    joined,
+    listings::read_previous,
     tree::{Slot, Walk, WalkedTree},
     Contribution, LinkedJob, SnapshotJob,
 };
@@ -17,6 +18,7 @@ use crate::{
     },
     limits::JJ_HEADS_MAX,
     publication::SharedNames,
+    snapshot_sync::Wanted,
 };
 use space_core::{
     limits::LEFT_OUT_NAMES_MAX,
@@ -24,7 +26,7 @@ use space_core::{
     shared::{
         classify_repo_path, contributed_branches, encode_branches, repository_blocker, resolve,
         shareable_config, shown_refs, Branches, ContributedBranches, Oid, RepoPath, SharedConfig,
-        LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO, LINKED_WORKTREE,
+        LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO,
     },
     Result, SpaceError,
 };
@@ -34,6 +36,10 @@ use std::{
     sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Directory for the state of the worktree in the tree that is stored. It has a tree of its own in
+/// the snapshot.
+pub(super) const WORKTREE: &str = "worktree";
 
 /// What a snapshot contributes.
 pub(super) struct Found {
@@ -340,7 +346,8 @@ async fn find_carried<G>(
     let carried = if let Some(known) = linked.reader.carried(workspace, epoch) {
         known
     } else {
-        let previous = fetch_previous(job).await?;
+        let previous = read_previous(job, Wanted::Contribution).await?;
+        let previous = previous.map(|stored| stored.contribution()).transpose()?;
         let carried = previous.as_ref().map(Carried::read).transpose()?;
         let carried = Arc::new(carried.unwrap_or_default());
         let known = Arc::clone(&carried);
@@ -397,7 +404,7 @@ fn root_of(
         Ok(())
     };
     if is_shared {
-        add_dir(walk, LINKED_WORKTREE, &worktree)?;
+        add_dir(walk, WORKTREE, &worktree)?;
     }
     if with_areas {
         add_dir(walk, LINKED_ARTIFACTS, "artifacts")?;
