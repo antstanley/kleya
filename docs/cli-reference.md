@@ -23,7 +23,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stdout:** Result payloads only (tables, lines, child stdout, or versioned JSON envelopes).
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
-  - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
+  - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
@@ -416,7 +416,7 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 | `flushing` | Edits are being uploaded |
 | `failing` | Edits wait, and the last flush failed or the lease in the bucket was refused. A flush is repeated by itself. If another host has taken the workspace, you cannot change it any more. Also shown if [the disk of the local store has failed](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error) |
 | `paused` | A `strict` workspace could not check its lease for 120 seconds. It is read-only until it can, and keeps its edits |
-| `fenced` | Another host has taken the workspace. Edits that were not stored are in quarantine |
+| `fenced` | Another host has taken the workspace. Edits that were not stored are in [quarantine](#kleya-space-quarantine) |
 | `suspended` | Edits wait for a new grant. Mount the Space again |
 
 A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: `repo/`, `artifacts/`, `shared/` or `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else or are in quarantine.
@@ -479,6 +479,50 @@ kleya space scratch clean <NAME>
 ```
 
 Prints or empties `<mountpoint>/scratch` for a mounted Space.
+
+### `kleya space quarantine`
+
+```text
+kleya space quarantine list <NAME> [--json]
+kleya space quarantine restore <NAME> <QUARANTINE> [--host <HOST>] [--ws <WS>] [--dry-run] [--json]
+kleya space quarantine delete <NAME> <QUARANTINE> [--host <HOST>] [--yes]
+```
+
+Works on edits that a host made to a workspace which another one had taken over. See [quarantine recovery](spaces.md#getting-edits-back-from-a-quarantine). `<QUARANTINE>` is `<ws>@epoch-<N>`, as `list` prints it. The Space has to be mounted or attached on this host.
+
+`list` prints the quarantines of all hosts, one row each, with tabs between the columns: name, host (`this-host`, or the first 8 characters of its ID), time, `files=`, `edited=`, `bytes=`, place and content.
+
+| Place | Meaning |
+|---|---|
+| `here+bucket` | The tree is in `ws/.quarantine/` on this host, and the bucket has it too |
+| `bucket` | It is of another host, or this host has lost its local store |
+| `here` | The bucket has no record of it. `restore` cannot be used. Copy the files, or finish an interrupted `delete` |
+
+| Content | Meaning |
+|---|---|
+| `complete` | Every file can be read |
+| `edits` | Every edited file can be read. A file that was not edited is gone |
+| `incomplete` | An edited file is gone, or it is not known which files were edited |
+| `unknown` | This could not be found out. stderr says why |
+
+`restore` brings the edited files back to a workspace that this host holds. `--ws` names another one than that of the quarantine. It prints an outcome, the path and, for `beside`, the name of the copy for each file, and then a summary:
+
+| Outcome | Meaning |
+|---|---|
+| `written` | The file is at its path |
+| `beside` | The workspace has a newer version, which stays. The restored file is beside it as `<file>.conflict-<host>` |
+| `kept` | The file was deleted in the quarantine. It stays in the workspace |
+| `missing` | The content of the file is gone |
+
+- `--dry-run` prints the same and changes no file.
+- Exits `74`, after printing the result, if a file is `missing` or if the restored files are not stored in the bucket yet. Keep the quarantine until `kleya space ws flush` succeeds.
+- Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
+
+`delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. That of another host needs `--host` and a grant for the whole Space.
+
+`--host` takes the ID of a host or its first 8 or more characters. `list --json` prints whole IDs. Ctrl-C ends the wait with status `130`, but the daemon can still finish.
+
+`list --json` emits `JsonList` with `quarantine`, `workspace`, `epoch`, `host`, `this_host`, `local`, `stored` (`snapshot`, `winning_epoch` and `created_at`, or `null` without a record), `files`, `bytes`, `edited`, `has_commits`, `content` and `problem`. `restore --json` emits `JsonData` with the number of each outcome and of `unchanged` files, `files` (`path`, `outcome`, `copy`), `knows_base`, `snapshot`, `not_stored` and `commits`.
 
 ### `kleya space artifact`
 

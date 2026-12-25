@@ -172,7 +172,7 @@ A next holder with an unlimited grant takes only the state in the worktree direc
 
 `status` lists the kept branches and artifacts until they are deleted. `kleya space ws attach` waits up to 8 seconds for the takeover, which otherwise ends in the background. Until it has ended, snapshots of the workspace repeat the contribution unchanged, so nothing is lost if this host stops or gives the workspace back.
 
-A host that lost a workspace keeps its refs and objects, and contributes them through the next one that it leases. The [quarantine](01-domain-model.md#lifecycle-workspace-lease-and-partition-fencing) has them as well.
+A host that lost a workspace keeps its refs and objects, and contributes them through the next one that it leases. The [quarantine](01-domain-model.md#lifecycle-workspace-lease-and-partition-fencing) has them as well, and [a restore](05-loopback-nfs-and-recovery.md#restoring-and-deleting-a-quarantine) shows them at `refs/remotes/space/<ws>@epoch-<E>/` and `artifacts/.ws/<ws>@epoch-<E>/`. No later contribution changes what is there. It goes when the quarantine is deleted.
 
 ---
 

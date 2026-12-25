@@ -824,6 +824,9 @@ pub enum SpaceQuarantineCommand {
         json: bool,
     },
     /// Delete one quarantine, here and in the bucket
+    #[command(
+        override_usage = "kleya space quarantine delete [OPTIONS] <NAME>\n       <QUARANTINE>"
+    )]
     Delete {
         /// Space handle
         name: String,

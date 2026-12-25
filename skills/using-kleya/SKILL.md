@@ -161,6 +161,12 @@ rm ~/space/work/shared/claims/issue-42   # when it is done or given up
 # Hand a file over to agents on other hosts: complete once it has its name (not for hosts limited with --ws)
 mv ~/space/work/shared/result.tmp ~/space/work/shared/result
 
+# Get edits back that went to quarantine because another host took the workspace. Newer files stay;
+# the lost version is put beside them as <file>.conflict-<host>. Restoring deletes nothing.
+kleya space quarantine list work --json
+kleya space quarantine restore work main@epoch-3 --dry-run --json
+kleya space quarantine restore work main@epoch-3
+
 # Reclaim S3 objects that nothing has referenced for 24 hours, and cleanly unmount
 kleya space gc work --dry-run
 kleya space unmount work
@@ -273,7 +279,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
 | `74` | I/O, IPC, an invalid reply of a plugin, daemon or Node, output that cannot be written, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, a pushed binary the Node refused or rolled back, `garbage collection stopped`, or `flush of workspace ... is incomplete` | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying, above all a service that is not running on the Node, and do not add sudo rules or change services on the Node without asking. For the two Space messages, report the object or path they name; edits are kept, so retry. `space unmount --force` and `--offline` keep them on the host too; mounting the Space again goes on with them. **Never use `space unmount --discard` unless the user accepts the loss of those edits in this turn** |
-| `75` | Space workspace `LeaseFenced` | Run `kleya space status <space> --json` and read `state`. `paused`: a `strict` workspace had no S3 for 120 seconds; it is writable again by itself once S3 answers, so restore the connection, do not take over, and then repeat the command. `fenced`: another host took over; inspect `ws/.quarantine/` before reattaching. The quarantine stays on the host until `space unmount --discard`, which also deletes commits that this host has not stored yet (`durability.shared.state` is not `clean`) and what `durability.shared.unpublished` names: ask the user first |
+| `75` | Space workspace `LeaseFenced` | Run `kleya space status <space> --json` and read `state`. `paused`: a `strict` workspace had no S3 for 120 seconds; it is writable again by itself once S3 answers, so restore the connection, do not take over, and then repeat the command. `fenced`: another host took over; look at `kleya space quarantine list <space>` before reattaching, and bring edits back with `quarantine restore`. Ask the user before `quarantine delete`, which deletes the edits here and in the bucket, and before `space unmount --discard`, which deletes the whole local store, with commits that this host has not stored yet (`durability.shared.state` is not `clean`) and what `durability.shared.unpublished` names |
 | `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired. With `--spaces`, also check what stderr or `spaces` says about each Space |
 | `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |
 
@@ -301,7 +307,7 @@ kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
 kleya node revoke <handle> [--spaces] [--json]   # works when the Node is offline
 
 # Spaces
-kleya space init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon ...
+kleya space init|mount|unmount|status|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon ...
 
 # Config, completions, updates
 kleya config show|path

@@ -624,9 +624,40 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
    ```
    This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there may be no quarantine. `ws/<ws>/` then shows the other host's version.
-3. To recover, inspect your quarantined files, and copy or diff what you want into a freshly attached workspace. The quarantine stays on this host, also after an unmount or a restart, until you [delete the local store](#what-stays-on-a-host).
+3. The quarantine stays, on this host and in the bucket, also after an unmount or a restart, until you delete it.
 
 The quarantine always has every edit that was not stored in the workspace before the other host took it. Files without such edits can be only references to the last snapshot that your host stored, which the other host started from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
+
+#### Getting edits back from a quarantine
+
+```bash
+# Quarantines of all hosts, also of one that is gone
+kleya space quarantine list work
+
+# Take the workspace back, or attach another one
+kleya space ws attach work main --takeover
+
+# See what would happen to each file, then restore
+kleya space quarantine restore work main@epoch-3 --dry-run
+kleya space quarantine restore work main@epoch-3
+
+# Delete it once you have what you need (asks first)
+kleya space quarantine delete work main@epoch-3
+```
+
+`restore` brings back only the files that were edited, and never replaces newer work:
+
+- A file goes to its path if the workspace has nothing there, or still has the version that the edit started from.
+- Otherwise the present file stays, and yours is put beside it as `<file>.conflict-<host>`. Compare the two and delete the copy.
+- Files that you had deleted are named, and stay.
+
+Restore into another workspace with `--ws <WS>` if you want to look at the edits on their own. A workspace without the other files then gets only those that were edited.
+
+**Commits:** The branch, the index and `HEAD` of the workspace stay as they are. If the quarantine has commits, you find them in `repo/` below `space/main@epoch-3/`, for example `git log space/main@epoch-3/head`. Merge or cherry-pick what you need. Artifacts of another host are in `artifacts/.ws/main@epoch-3/`.
+
+To restore the edits of another host, give its first characters from the list with `--host`. Any host that holds a workspace can do this. To delete the quarantine of another host, your grant has to be [for the whole Space](#what-a-node-may-change). The other host may still have its own copy, but files there that it did not edit can become unreadable.
+
+Deleting a quarantine also deletes the refs and artifacts below its name. Files and branches that you have made from them stay.
 
 See [Troubleshooting — Exit code 75 (`LeaseFenced`) recovery](troubleshooting.md#exit-code-75-leasefenced-recovery) for step-by-step recovery commands.
 
@@ -737,7 +768,7 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 
 ### What stays on a host
 
-Edits are [stored in the bucket](#when-edits-are-stored) soon after you make them. Until then they are only in an encrypted **local store** on the host. Kleya deletes that store when everything in it is in the bucket, and keeps it otherwise: after `--force` or `--offline`, when `kleya-spaced` is stopped or killed, and when the host restarts. It also keeps a store with edits in [quarantine](#epoch-fencing-exitcode75--wsquarantine), because only this host can show them. `kleya space unmount` then says on stderr what is kept.
+Edits are [stored in the bucket](#when-edits-are-stored) soon after you make them. Until then they are only in an encrypted **local store** on the host. Kleya deletes that store when everything in it is in the bucket, and keeps it otherwise: after `--force` or `--offline`, when `kleya-spaced` is stopped or killed, and when the host restarts. It also keeps a store with edits in [quarantine](#epoch-fencing-exitcode75--wsquarantine), until you have [deleted](#getting-edits-back-from-a-quarantine) the last one. `kleya space unmount` then says on stderr what is kept.
 
 **Mount the Space again to go on**, with the same command as before. Your edits are there again, and each workspace continues where it was. If another host has taken a workspace meanwhile, your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). On a launched Node, use `kleya space attach work --node dev` with the `--ws` of each workspace that it had.
 
@@ -745,7 +776,7 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 **Commits, artifacts and `shared/` are stored too**, by a host [with access to the whole Space](#branches-that-all-hosts-share) even if it holds no workspace. A host that is limited to workspaces stores its commits, branches and artifacts with the next flush of a workspace that it holds, and [other hosts see them](#commits-of-other-hosts). Its tags stay on it. Stashes and Git settings stay on every host. If something is on this host only, the local store is kept after every unmount, `status` lists the directory as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names it, because it is lost with the Node.
 
-**To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes the quarantine and whatever else is on this host only, so rescue that first. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
+**To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes whatever is on this host only, so rescue that first. Apart from terminating a Node and [`kleya space quarantine delete`](#getting-edits-back-from-a-quarantine), nothing else deletes edits that are stored nowhere else.
 
 **After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. This was tested with ext4 and XFS on Linux, and not on macOS. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
 

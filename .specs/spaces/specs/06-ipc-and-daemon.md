@@ -29,6 +29,9 @@ kleya space scratch <path|clean> <name>
 kleya space artifact publish <name> <file> [--key <relpath>]
 kleya space artifact list <name> [--json]
 kleya space artifact get <name> <key> <dest>
+kleya space quarantine list <name> [--json]
+kleya space quarantine restore <name> <ws>@epoch-<E> [--host <endpoint_id>] [--ws <ws>] [--dry-run] [--json]
+kleya space quarantine delete <name> <ws>@epoch-<E> [--host <endpoint_id>] [--yes]
 kleya space creds sync <name> --preset <preset>... [--persist-s3] [--node <handle>]
 kleya space creds revoke <name> [--node <handle>]
 kleya space verify-commit <name> <rev> [--json]
@@ -55,7 +58,7 @@ kleya space daemon stop <name> [--force]
 
 **What an unmount keeps.** `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a local store is [retained](05-loopback-nfs-and-recovery.md#retained-local-store), `unmount` says so on stderr, names the unflushed workspaces, unpublished areas and edits in quarantine, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
 
-**`--discard`** deletes the store even if something in it is not stored. An attached Space goes through the usual teardown first: the flush is tried unless `--offline` is given, a failed flush does not stop the command, and a busy mountpoint still does without `--force`. The command first asks for confirmation, naming the Space and what would be lost, or saying that the contents cannot be listed if the daemon does not run or has no key for the store. The question defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing. `--discard` also deletes a store left by an earlier run, for which `kleya` starts the daemon if necessary. Without a running daemon and a store it exits `3`. It is the only option that deletes a store, and `kleya terminate` never sends it.
+**`--discard`** deletes the store even if something in it is not stored. An attached Space goes through the usual teardown first: the flush is tried unless `--offline` is given, a failed flush does not stop the command, and a busy mountpoint still does without `--force`. The command first asks for confirmation, naming the Space and what would be lost, or saying that the contents cannot be listed if the daemon does not run or has no key for the store. The question defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing. `--discard` also deletes a store left by an earlier run, for which `kleya` starts the daemon if necessary. Without a running daemon and a store it exits `3`. It is the only option that deletes a store with something in it that is not stored, and `kleya terminate` never sends it. A store that is kept only for its quarantines needs no `--discard`: once the last one is [deleted](#single-quarantines), a plain unmount deletes the store.
 
 **`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
 
@@ -89,7 +92,53 @@ Then it prints one line for each source of chunks with its site, strategy, runni
 
 **`artifact list`** prints the keys of all published files, including those in directories. It asks the daemon with `list-artifacts`, because an NFS client may go on for some time by what it knew of a file. Each answer has at most `ARTIFACT_PAGE_BYTES_MAX` (32 KiB) of entries, and the next request names the last key. Files that were written directly to their path are not published. They are not on stdout. stderr says how many there are, names one, and shows how to publish them.
 
+**`quarantine`** lists, restores and deletes [single quarantines](#single-quarantines).
+
 **`--site`** sets the [signed label](04-mesh-and-credentials.md) that `hydration.rules` match. `mount` defaults to `hydration.local_site`. The rules of the `SpaceConfig` take effect at the next mount or attach.
+
+---
+
+## Single quarantines
+
+A quarantine is named `<ws>@epoch-<E>`, after the workspace and the epoch of the lease that the host had lost, together with the host (`QuarantineId`). `--host` takes the endpoint identifier or its first 8 or more characters. Without it, the quarantine of this host is meant. If this host has none of that name, `restore` takes the only one that there is, and `delete` asks for `--host`. If more than one fits, both commands name the hosts and exit `2`. All three commands ask the daemon of an attached Space. What they do to files is in [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md#restoring-and-deleting-a-quarantine).
+
+**`quarantine list`** has the trees on this host and the records of all hosts in the bucket, because a host that has edits in quarantine may be gone. Each row has:
+
+| Column | Meaning |
+|---|---|
+| Name | `<ws>@epoch-<E>` |
+| Host | `this-host`, or the first 8 characters of the identifier of another one |
+| Time | When the record was signed, or `-` without one |
+| `files`, `bytes` | Files and symbolic links in it, and their size |
+| `edited` | Files that were changed, created or deleted since the last snapshot that the host had confirmed, or `-` if that snapshot is gone |
+| Place | `here+bucket`, `here` or `bucket`. Only trees of this host are `here` |
+| Content | `complete`: the bucket has every file. `edits`: it has every edited file and lacks another one. `incomplete`: it lacks an edited file, or it cannot be told whether it does. `unknown`: there is no record, or this could not be found out |
+
+`complete` and `edits` are certain for as long as the record exists. The daemon finds the packlet of each chunk in its index, and then lists `packlets/` to see that each of these is there. It does not read the chunks. stderr names what is wrong with an entry, and up to `REFUSED_QUARANTINES_MAX` records that the daemon does not accept, with the reason and the number of all. If a record cannot be reached, the command fails, because the list would not be whole. `--json` emits `JsonList`.
+
+The answer to `list-quarantines` has at most `QUARANTINE_PAGE_BYTES_MAX` of entries, in the order of their identifiers. The next request names the last one. Snapshots are read only for the entries of one answer. `list-quarantines` can name one quarantine, which is how the other two commands find theirs.
+
+**`quarantine restore`** brings edits back to a workspace that this host holds, by default the one that the quarantine is of. It prints one row for each edited file, up to `RESTORED_PATHS_BYTES_MAX` of them, those that need a look first, and then the numbers of all:
+
+| Outcome | Meaning |
+|---|---|
+| `missing` | The content is neither in the bucket nor on a host that is online |
+| `beside` | The workspace has something else there, which stays. The file is beside it, under the name in the third column |
+| `kept` | The host had deleted the file, and the workspace keeps it |
+| `written` | The file is at its path |
+
+`--dry-run` flushes the workspace, decides in the same way and changes no file. `--json` emits `JsonData`. The command exits `74`, after printing the result, if the restored files could not be stored in the bucket, or if a file is `missing`, so that a script does not go on to delete the quarantine. It exits `75` if this host has found that another one took the workspace, and `3` if it does not hold it.
+
+**`quarantine delete`** deletes one quarantine, here and in the bucket. It asks first. The question names the quarantine, the Space, the workspace, the epoch, the host, and the number of files, edits and bytes that are lost. It defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing.
+
+`restore-quarantine` and `delete-quarantine` name the snapshot that the list has shown. If the record names another one by now, they change nothing. An interrupt ends only the wait of a command with exit `130`, and says that the daemon can still finish.
+
+| Request | Grant |
+|---|---|
+| `list-quarantines` | Any |
+| `restore-quarantine` | One that may write the workspace that gets the files. It may read every quarantine, as it may read every snapshot |
+| `delete-quarantine` of this host | One that may write the workspace |
+| `delete-quarantine` of another host | One for the whole Space |
 
 ---
 

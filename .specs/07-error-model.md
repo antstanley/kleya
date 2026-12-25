@@ -62,7 +62,7 @@ The logging call records `error = %e` on stderr. The error may quote a Node, plu
 - *Classification.* **Group related causes under stable numeric exit codes and remove retired SSH-only codes (`5`, `7`).** Scripts and coding agents rely on stable categories without parsing error text.
 - *Received text in errors.* **`Error` and the received types keep the original text.** `--json` and later processing need the real value, and escaping twice would garble it.
 - *Session provider replies.* **A broken reply is 74, a refused grant is 2.** A plugin that does not follow the protocol needs repair. A refused grant needs another sign-in or configuration.
-- *Dedicated exit code `75` (`LeaseFenced`).* **Distinguish Space workspace epoch fencing from generic I/O failures.** Lets agent supervisors detect split-brain takeover and inspect `ws/.quarantine/` cleanly.
+- *Dedicated exit code `75` (`LeaseFenced`).* **Distinguish Space workspace epoch fencing from generic I/O failures.** Lets agent supervisors detect split-brain takeover and inspect `ws/.quarantine/` or `kleya space quarantine list` cleanly.
 - *Dedicated exit code `76` (`RevokeNotAcknowledged`).* **Distinguish a revocation the Node does not know about from one that may not have happened.** See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 - *`1` for Spaces left after `kleya node revoke`.* **Reuse the code that `kleya space revoke` has for a change with steps left.** The Node's own result comes first, so a script that knows `74` and `76` needs no change, and `0` after consent leaves no Space in which the Node was found and still has access.
 

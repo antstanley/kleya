@@ -1249,6 +1249,107 @@
         }
       }
     },
+    "QuarantineName": {
+      "description": "<ws>@epoch-<E>: the workspace, and the epoch of the lease by which the fenced host had it. Name of the tree in ws/.quarantine/.",
+      "type": "string",
+      "pattern": "^(?!(repo|artifacts|shared)@)[a-z0-9][a-z0-9_-]{0,62}@epoch-[1-9][0-9]{0,19}$",
+      "maxLength": 90
+    },
+    "QuarantineId": {
+      "description": "One quarantine: its name and the host that made the edits.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "host"],
+      "properties": {
+        "name": { "$ref": "#/$defs/QuarantineName" },
+        "host": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+      }
+    },
+    "QuarantineInfo": {
+      "description": "One quarantine, as kleya space quarantine list shows it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "is_own", "is_local", "stored", "files", "bytes", "edited", "has_contribution", "content", "problem"],
+      "properties": {
+        "id": { "$ref": "#/$defs/QuarantineId" },
+        "is_own": { "type": "boolean", "description": "Whether the host that answers made the edits." },
+        "is_local": { "type": "boolean", "description": "Whether its tree is in ws/.quarantine/ of that host." },
+        "stored": {
+          "description": "What the QuarantineRecord says. Null if the bucket has none: the edits are in the local tree only.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["snapshot", "winning_epoch", "created_at"],
+              "properties": {
+                "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+                "winning_epoch": { "type": "integer", "minimum": 2 },
+                "created_at": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        "files": { "type": ["integer", "null"], "minimum": 0, "description": "Files and symbolic links. Null if they cannot be listed." },
+        "bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "edited": { "type": ["integer", "null"], "minimum": 0, "description": "Files changed, created or deleted since the last snapshot that the host had confirmed. Null if that cannot be read." },
+        "has_contribution": { "type": "boolean", "description": "Whether it has commits, branches or artifacts of the host." },
+        "content": {
+          "enum": ["complete", "edits", "incomplete", "unknown"],
+          "description": "Whether the bucket has every file, every edited file, or not even these. unknown: this could not be found out."
+        },
+        "problem": { "type": ["string", "null"], "maxLength": 256, "description": "Why something above is not known." }
+      }
+    },
+    "RestoreReport": {
+      "description": "What kleya space quarantine restore has done with the edited files, or would do.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missing", "written", "beside", "kept", "unchanged", "files", "knows_base", "snapshot", "not_stored", "commits"],
+      "properties": {
+        "missing": { "type": "integer", "minimum": 0, "description": "Files whose content is gone." },
+        "written": { "type": "integer", "minimum": 0, "description": "Files that have their path." },
+        "beside": { "type": "integer", "minimum": 0, "description": "Files beside another version, which stays." },
+        "kept": { "type": "integer", "minimum": 0, "description": "Files that the fenced host had deleted and the workspace keeps." },
+        "unchanged": { "type": "integer", "minimum": 0, "description": "Files that the workspace has already." },
+        "files": {
+          "type": "array",
+          "description": "The files that are not unchanged, as many as fit in 32768 bytes of JSON, sorted by outcome and path.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["result", "path"],
+            "properties": {
+              "result": {
+                "oneOf": [
+                  { "type": "object", "additionalProperties": false, "required": ["outcome"], "properties": { "outcome": { "enum": ["missing", "kept", "written"] } } },
+                  { "type": "object", "additionalProperties": false, "required": ["outcome", "copy"], "properties": { "outcome": { "const": "beside" }, "copy": { "type": "string", "minLength": 1, "description": "Path of the restored file in the workspace." } } }
+                ]
+              },
+              "path": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "knows_base": { "type": "boolean", "description": "Whether the snapshot could be read from which the edits started. Without it, every file counts as edited." },
+        "snapshot": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }], "description": "The stored snapshot of the workspace that has the files. Null if nothing was to be stored, or that has failed." },
+        "not_stored": { "type": ["string", "null"], "description": "Why the restored files are on this host only." },
+        "commits": {
+          "description": "Null if the quarantine has no contribution.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["refs", "problem"],
+              "properties": {
+                "refs": { "type": "string", "minLength": 1, "description": "Beginning of the names of their refs." },
+                "problem": { "type": ["string", "null"], "description": "Why some or all of them are not there." }
+              }
+            }
+          ]
+        }
+      }
+    },
     "SpaceIpcRequest": {
       "description": "Local 0600 Unix-socket control requests from kleya CLI (or forwarded via kleyad CoreFrame::CapabilityControl) to kleya-spaced.",
       "oneOf": [
@@ -1276,6 +1377,9 @@
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-flush" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "list-artifacts" }, "after": { "$ref": "#/$defs/ArtifactKey", "description": "Key of the last file that the client knows. Without it, the listing begins." } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "list-quarantines" }, "name": { "$ref": "#/$defs/QuarantineName", "description": "Only those with this name." }, "after": { "$ref": "#/$defs/QuarantineId", "description": "The last one that the client knows. Without it, the listing begins." } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id", "snapshot", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "restore-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "dry_run": { "type": "boolean", "default": false } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "delete-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest", "description": "The snapshot that its record names, as the user was told. Absent if there was no record." } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "rev"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "verify-commit" }, "rev": { "type": "string", "minLength": 1 } } },
@@ -1471,6 +1575,30 @@
             }
           }
         },
+        {
+          "type": "object",
+          "description": "Answer to list-quarantines: the next ones in the order of their ids, in at most 32768 bytes of JSON.",
+          "additionalProperties": false,
+          "required": ["kind", "quarantines", "more", "refused", "refused_count"],
+          "properties": {
+            "kind": { "const": "quarantines" },
+            "quarantines": { "type": "array", "items": { "$ref": "#/$defs/QuarantineInfo" } },
+            "more": { "type": "boolean", "description": "Whether there are more after the last one." },
+            "refused": {
+              "type": "array",
+              "maxItems": 16,
+              "description": "Records that the host does not accept. With the last answer only.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key", "reason"],
+                "properties": { "key": { "type": "string" }, "reason": { "type": "string", "maxLength": 256 } }
+              }
+            },
+            "refused_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "report"], "properties": { "kind": { "const": "quarantine-restored" }, "report": { "$ref": "#/$defs/RestoreReport" } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "sshsig_pem", "cert_id", "payload_blake3"], "properties": { "kind": { "const": "commit-signed" }, "sshsig_pem": { "type": "string", "minLength": 1 }, "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "payload_blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" } } },
         {
           "type": "object",

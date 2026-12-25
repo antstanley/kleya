@@ -53,6 +53,26 @@ const LOST_WORK: &str = "
 
 const REFS: &str = "git -C repo/.git for-each-ref --format='%(refname)' 'refs/remotes/space/*@*'";
 
+/// Delete `listed` on a host that shows its commits. A Git command that has locked the refs puts
+/// that off, and the record is gone by then.
+async fn delete_beside_git(host: &Host, listed: QuarantineInfo) {
+    // The name of a ref with `@` is one that Git takes, also once they are packed.
+    host.sh("git -C repo/.git pack-refs --all").await;
+    let lock = "repo/.git/packed-refs.lock";
+    host.sh(&format!(": > {lock}")).await;
+    let refused = host.delete(&listed).await;
+    let SpaceIpcResponse::Error { reason, .. } = refused else {
+        panic!("deleted beside a Git command: {refused:?}");
+    };
+    assert!(reason.contains("repeat the command"), "{reason}");
+    host.sh(&format!("rm {lock}")).await;
+    let again = QuarantineInfo {
+        stored: None,
+        ..listed
+    };
+    assert_eq!(host.delete(&again).await, SpaceIpcResponse::Ok);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn programs_find_the_files_and_commits_of_a_quarantine() {
     if !can_mount() {
@@ -110,21 +130,7 @@ async fn programs_find_the_files_and_commits_of_a_quarantine() {
     b.prints("cat repo/.git/worktrees/agent-1/HEAD", &head)
         .await;
 
-    // The name of a ref with `@` is one that Git takes, also once they are packed.
-    b.sh("git -C repo/.git pack-refs --all").await;
-    let lock = "repo/.git/packed-refs.lock";
-    b.sh(&format!(": > {lock}")).await;
-    let refused = b.delete(&listed).await;
-    let SpaceIpcResponse::Error { reason, .. } = refused else {
-        panic!("deleted beside a Git command: {refused:?}");
-    };
-    assert!(reason.contains("repeat the command"), "{reason}");
-    b.sh(&format!("rm {lock}")).await;
-    let again = QuarantineInfo {
-        stored: None,
-        ..listed
-    };
-    assert_eq!(b.delete(&again).await, SpaceIpcResponse::Ok);
+    delete_beside_git(&b, listed).await;
     b.prints(REFS, "").await;
     b.prints("ls artifacts/.ws", "").await;
     b.prints("cat ws/agent-1/one.txt.conflict-*", "mine").await;
