@@ -233,6 +233,7 @@ pub const fn files_content(roots: SnapshotRoots) -> SnapshotContent {
     SnapshotContent {
         roots: SnapshotRoots {
             linked_tree: None,
+            lacks_contribution: false,
             ..roots
         },
         listed_tree: None,

@@ -3,8 +3,8 @@
 //! All parts are stored before the snapshot that names them, and that before the lease names it.
 //! Whoever stops in between leaves objects that nothing names.
 
+use super::UploadedSnapshot;
 use super::{joined, linked::WORKTREE, tree::BuiltTree, SnapshotJob, UploadProgress};
-use super::{stopped, UploadedSnapshot};
 use crate::{
     limits::SNAPSHOT_PARTS_AT_ONCE,
     packlets::{all_done, lock, Reader},
@@ -35,9 +35,19 @@ pub(super) struct Linked {
     /// State of the worktree.
     worktree: Option<(Blake3Digest, SnapshotTables)>,
     contribution: ContributionListing,
+    /// Whether it is empty only because what this host has could not be stored.
+    is_lost: bool,
 }
 
 impl Linked {
+    /// What a snapshot has for which neither a new contribution nor the last one can be used.
+    pub(super) fn lost() -> Self {
+        Self {
+            is_lost: true,
+            ..Self::default()
+        }
+    }
+
     /// Divide a tree that has the worktree in one directory and the contribution in the others.
     pub(super) fn of(tree: &BuiltTree) -> Result<Self> {
         let tables = (&tree.directories, &tree.manifests);
@@ -54,6 +64,7 @@ impl Linked {
                 .map(|root| subtree(tables, [root]).map(|tables| (root, tables)))
                 .transpose()?,
             contribution: contribution.without_dir(WORKTREE).without_times(),
+            is_lost: false,
         })
     }
 
@@ -68,6 +79,7 @@ impl Linked {
         Ok(Self {
             worktree: worktree.transpose()?,
             contribution: contribution.transpose()?.unwrap_or_default(),
+            is_lost: bundle.header.lacks_contribution,
         })
     }
 
@@ -92,6 +104,7 @@ impl Linked {
             root_tree,
             linked_tree: root_of(&self.contribution)?,
             worktree_tree: self.worktree.as_ref().map(|(root, _)| *root),
+            lacks_contribution: self.is_lost,
         })
     }
 }
@@ -257,6 +270,56 @@ async fn put_all(store: &dyn ObjectStore, objects: &[Sealed]) -> Result<()> {
     all_done(writers.collect()).await
 }
 
+/// Say which listings of `tree` and `linked` have to be stored, away from the threads that serve.
+async fn make_plan<G: Clone + Send + 'static>(
+    job: &SnapshotJob<G>,
+    tree: &Arc<BuiltTree>,
+    linked: &Arc<Linked>,
+    known: Known,
+) -> Result<Plan> {
+    let (tree, linked) = (Arc::clone(tree), Arc::clone(linked));
+    let guard = job.files.guard.clone();
+    let planned = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        Plan::make(&tree, &linked, &known)
+    });
+    joined(planned).await
+}
+
+/// Sign and seal the parts that have to be stored. Returns them, and what the snapshot that names
+/// them says. `files_part` is the last list of the files, if that has not changed.
+async fn seal_parts<G: Clone + Send + 'static>(
+    job: &SnapshotJob<G>,
+    plan: &mut Plan,
+    roots: SnapshotRoots,
+    mut files_part: Option<Blake3Digest>,
+) -> Result<(Vec<Sealed>, SnapshotContent)> {
+    assert_eq!(files_part.is_none(), plan.files.is_some());
+    let (mut names, mut parts) = (std::mem::take(&mut plan.kept), Vec::new());
+    if plan.files.is_some() || !plan.new.is_empty() {
+        let created_at = now(job).await?;
+        for tree in std::mem::take(&mut plan.new) {
+            let part = seal(job, part_content(&tree), tree.into(), created_at).await?;
+            names.insert(part.digest);
+            parts.push(part);
+        }
+        if let Some(files) = plan.files.take() {
+            let part = seal(job, files_content(roots), files, created_at).await?;
+            files_part = Some(part.digest);
+            parts.push(part);
+        }
+    }
+    let content = SnapshotContent {
+        roots,
+        listed_tree: plan.listed.as_ref().map(|tree| tree.root),
+        files_part,
+        parts: names.into_iter().collect(),
+        is_part: false,
+    };
+    assert!(content.files_part.is_some());
+    Ok((parts, content))
+}
+
 /// Sign, seal and store the listings of `tree` and `linked`, and last the snapshot that names
 /// them. Every packlet that it needs is stored.
 ///
@@ -270,41 +333,15 @@ pub(super) async fn upload_listings<G: Clone + Send + 'static>(
 ) -> Result<UploadedSnapshot> {
     let known = Known::read(job, &roots).await;
     let known_files = known.files_part;
-    let (guard, of) = (
-        job.files.guard.clone(),
-        (Arc::clone(tree), Arc::clone(linked)),
-    );
-    let planned = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        Plan::make(&of.0, &of.1, &known)
-    });
-    let plan = joined(planned).await?;
-    let (mut names, mut parts) = (plan.kept, Vec::new());
-    let mut files_part = known_files;
-    if plan.files.is_some() || !plan.new.is_empty() {
-        let created_at = now(job).await?;
-        for tree in plan.new {
-            let part = seal(job, part_content(&tree), tree.into(), created_at).await?;
-            names.insert(part.digest);
-            parts.push(part);
-        }
-        if let Some(files) = plan.files {
-            let part = seal(job, files_content(roots), files, created_at).await?;
-            files_part = Some(part.digest);
-            parts.push(part);
-        }
-    }
-    let content = SnapshotContent {
-        roots,
-        listed_tree: plan.listed.as_ref().map(|tree| tree.root),
-        files_part: Some(files_part.ok_or_else(stopped)?),
-        parts: names.into_iter().collect(),
-        is_part: false,
-    };
-    let named = content.parts.clone();
+    let mut plan = make_plan(job, tree, linked, known).await?;
+    let (mut objects, content) = seal_parts(job, &mut plan, roots, known_files).await?;
+    // What a host needs that shows the contribution comes first.
+    let named = content.parts.iter().chain(&content.files_part);
+    let named: Vec<Blake3Digest> = named.copied().collect();
+
     let began = Instant::now();
     let store = job.files.store.as_ref();
-    put_all(store, &parts).await?;
+    put_all(store, &objects).await?;
     // The header is dated only now, after uploads that may have taken a long time.
     let created_at = now(job).await?;
     let listed = plan.listed.map_or_else(SnapshotTables::default, Into::into);
@@ -313,22 +350,18 @@ pub(super) async fn upload_listings<G: Clone + Send + 'static>(
     let snap_upload = began.elapsed();
 
     let digest = top.digest;
-    parts.push(top);
-    let mut objects = progress.objects.clone();
-    objects.extend(parts.iter().map(|it| s3_keys::snapshot(&it.digest)));
-    let order: Vec<_> = [digest]
-        .into_iter()
-        .chain(named)
-        .chain(files_part)
-        .collect();
-    let parts = parts.into_iter().map(|it| (it.digest, it.bytes));
+    objects.push(top);
+    let mut keys = progress.objects.clone();
+    keys.extend(objects.iter().map(|it| s3_keys::snapshot(&it.digest)));
+    let order: Vec<Blake3Digest> = [digest].into_iter().chain(named).collect();
+    let sealed = objects.into_iter().map(|it| (it.digest, it.bytes));
     let workspace = &job.held.workspace;
     job.content
-        .keep_snapshot(workspace, &order, parts.collect());
+        .keep_snapshot(workspace, &order, sealed.collect());
     Ok(UploadedSnapshot {
         digest,
         chunks: plan.chunks,
-        objects,
+        objects: keys,
         snap_upload,
     })
 }

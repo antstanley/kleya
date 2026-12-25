@@ -8,6 +8,7 @@ mod conflicts;
 mod following;
 mod moves;
 mod narrow;
+mod parts;
 mod publication;
 mod replaced;
 mod unmounts;

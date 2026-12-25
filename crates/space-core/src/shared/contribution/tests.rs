@@ -77,6 +77,7 @@ fn bundle(files: Option<&[(&str, &str)]>) -> SnapshotBundle {
         root_tree: directory(&mut directories, &[]),
         linked_tree: files.map(|_| directory(&mut directories, &linked)),
         worktree_tree: (!state.is_empty()).then(|| directory(&mut directories, &state)),
+        lacks_contribution: false,
     };
     let content = SnapshotContent {
         roots,

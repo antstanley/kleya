@@ -438,6 +438,18 @@ impl SpaceDaemon {
         } else {
             None
         };
+        if top
+            .as_ref()
+            .is_some_and(|top| top.header.lacks_contribution)
+        {
+            // What is shown may be all that is left of it.
+            return Err(SpaceError::Conflict {
+                reason: format!(
+                    "the host that has workspace '{workspace}' could not store its contribution, \
+                     and the one before is lost"
+                ),
+            });
+        }
         let linked_root = top.as_ref().and_then(|top| top.header.linked_tree);
         let record = applied_record(snapshot, linked_root.as_ref());
         if shown.is_some_and(|(_, linked)| linked == &record[DIGEST_BYTES..]) {

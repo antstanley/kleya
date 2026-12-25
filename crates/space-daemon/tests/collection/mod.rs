@@ -16,9 +16,8 @@ use space_core::{
     },
     fakes::{FakeClock, InMemoryObjectStore},
     limits::{GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECORD_TIME_SKEW_SECONDS},
-    merkle::{
-        decode_snapshot, empty_workspace_digest, encode_snapshot, hash_directory, SnapshotBundle,
-    },
+    lost_files::SnapshotTree,
+    merkle::{decode_snapshot, empty_workspace_digest, hash_directory, SnapshotBundle},
     model::{
         worker::{
             ConfirmedPlan, RecordFailureReason, RecoverPlan, RecoveredSource, WorkerLockAuthority,
@@ -30,6 +29,7 @@ use space_core::{
     },
     packlet::{decode_full_packlet, PackletBuilder},
     ports::{Clock, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    snapshot_parts::seal_snapshot,
     Result, SpaceError,
 };
 use space_daemon::{
@@ -65,6 +65,7 @@ mod kept;
 mod names;
 mod narrow;
 mod orders;
+mod parts;
 mod publishing;
 mod recover;
 mod recover_shared;
@@ -361,6 +362,7 @@ impl Lab {
             daemon: None,
             beats_by_itself: false,
             limited_to: Vec::new(),
+            mountpoint: None,
         }
     }
 
@@ -465,29 +467,27 @@ impl Lab {
         let role = GrantRole::Writer;
         let grant =
             sign_space_grant(root, access, author, public, role, vec![], from, until).unwrap();
-        let header = sign_snapshot_header(
-            &signer,
-            self.auth.config.space_id,
-            SliceKind::LeasedWorkspace,
-            Some(draft.ws.clone()),
-            draft.epoch,
-            1,
-            None,
-            root_tree,
-            draft.created_at,
-            author,
-            Some(grant),
-        );
-        let bundle = SnapshotBundle {
-            header: header.unwrap(),
+        let tree = SnapshotTree {
+            roots: root_tree.into(),
             directories: BTreeMap::from([(root_tree, entries)]),
             manifests: BTreeMap::new(),
         };
-        let bytes = encode_snapshot(&self.auth.keys, &bundle).unwrap();
-        let digest = Blake3Digest::hash(&bytes);
-        let (key, any) = (s3_keys::snapshot(&digest), PutCondition::Unconditional);
-        self.disk.put(&key, bytes, any).await.unwrap();
-        digest
+        let sealed = seal_snapshot(&self.auth.keys, &tree, |content| {
+            sign_snapshot_header(
+                &signer,
+                self.auth.config.space_id,
+                SliceKind::LeasedWorkspace,
+                Some(draft.ws.clone()),
+                draft.epoch,
+                1,
+                None,
+                content,
+                draft.created_at,
+                author,
+                Some(grant.clone()),
+            )
+        });
+        super::put_sealed_snapshot(self.disk.as_ref(), sealed.unwrap()).await
     }
 
     /// Draft of a snapshot of the lab's workspace that passes every rule now.
@@ -648,11 +648,53 @@ pub async fn files_of(
     if *digest == empty_workspace_digest() {
         return Ok(Files::new());
     }
+    let top = listing_of(store, keys, digest).await?;
+    let part = top.header.files_part.ok_or("no list of the files")?;
+    let files = listing_of(store, keys, &part).await?;
+    if files.header.root_tree != top.header.root_tree {
+        return Err("the list of the files is another one".into());
+    }
+    let chunks = chunks_in(store, keys).await;
+    // The others have to be there as well.
+    linked_files_of(store, keys, digest).await?;
+    read_files(&files, &files.header.root_tree, &chunks)
+}
+
+/// Read every file that a stored snapshot contributes, or say what is missing.
+pub async fn linked_files_of(
+    store: &dyn ObjectStore,
+    keys: &SpaceDomainKeys,
+    digest: &Blake3Digest,
+) -> std::result::Result<Files, String> {
+    let top = listing_of(store, keys, digest).await?;
+    let chunks = chunks_in(store, keys).await;
+    let mut files = Files::new();
+    if let Some(listed) = &top.header.listed_tree {
+        files = read_files(&top, listed, &chunks)?;
+    }
+    for part in &top.header.parts {
+        let part = listing_of(store, keys, part).await?;
+        assert!(part.header.is_part);
+        for (path, content) in read_files(&part, &part.header.root_tree, &chunks)? {
+            assert_eq!(files.insert(path, content), None, "one file in two parts");
+        }
+    }
+    Ok(files)
+}
+
+/// Objects of a snapshot without a contribution: itself, and the list of the files.
+pub const SNAPSHOT_OBJECTS: usize = 2;
+
+/// One object of a stored snapshot.
+pub async fn listing_of(
+    store: &dyn ObjectStore,
+    keys: &SpaceDomainKeys,
+    digest: &Blake3Digest,
+) -> std::result::Result<SnapshotBundle, String> {
     let key = s3_keys::snapshot(digest);
     let object = store.get(&key).await.unwrap();
     let bytes = object.ok_or_else(|| format!("{key} is gone"))?.bytes;
-    let bundle = decode_snapshot(keys, &bytes).map_err(|e| e.to_string())?;
-    read_files(&bundle, &chunks_in(store, keys).await)
+    decode_snapshot(keys, &bytes).map_err(|e| e.to_string())
 }
 
 async fn chunks_in(
@@ -721,10 +763,11 @@ impl From<WorkerResponse> for Collected {
 
 fn read_files(
     bundle: &SnapshotBundle,
+    root: &Blake3Digest,
     chunks: &BTreeMap<Blake3Digest, Vec<u8>>,
 ) -> std::result::Result<Files, String> {
     let mut files = Files::new();
-    let mut open = vec![(bundle.header.root_tree, String::new())];
+    let mut open = vec![(*root, String::new())];
     while let Some((directory, prefix)) = open.pop() {
         for entry in &bundle.directories[&directory] {
             let path = format!("{prefix}{}", entry.name);
@@ -765,6 +808,8 @@ struct Host {
     beats_by_itself: bool,
     /// Workspaces that its grants name. If there are none, they are for everything.
     limited_to: Vec<WorkspaceName>,
+    /// Where it says that the Space is mounted. Without that it shows no contributions.
+    mountpoint: Option<String>,
 }
 
 impl Host {
@@ -797,7 +842,10 @@ impl Host {
         let (role, until) = (GrantRole::Writer, now + 400 * DAY);
         let auth = &self.lab.auth;
         let named = self.limited_to.clone();
-        let attach = build_custom_attach_request(auth, &enroll, role, named, now, until);
+        let mut attach = build_custom_attach_request(auth, &enroll, role, named, now, until);
+        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
+            *mountpoint = mountpoint.take().or_else(|| self.mountpoint.clone());
+        }
         self.ipc(attach).await
     }
 

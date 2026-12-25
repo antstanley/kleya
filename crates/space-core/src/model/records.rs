@@ -885,6 +885,10 @@ pub struct SnapshotHeader {
     /// next holder. `files_part` lists it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_tree: Option<Blake3Digest>,
+    /// Whether the writer has a contribution that it could neither store nor take from the snapshot
+    /// before. Nobody may take that for a contribution without branches and files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lacks_contribution: bool,
     /// Digest of the directory with that part of the contribution which this snapshot lists itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listed_tree: Option<Blake3Digest>,
@@ -953,10 +957,10 @@ impl SnapshotHeader {
                     self.listed_tree,
                     self.files_part,
                 ];
-                if only_of_workspaces.iter().any(Option::is_some) {
+                if self.lacks_contribution || only_of_workspaces.iter().any(Option::is_some) {
                     return Err(SpaceError::Validation {
                         reason: "only a leased-workspace snapshot can have a linked_tree, \
-                                 worktree_tree, listed_tree or files_part"
+                                 worktree_tree, listed_tree or files_part, or lack a contribution"
                             .into(),
                     });
                 }
@@ -982,9 +986,12 @@ impl SnapshotHeader {
                 reason: reason.into(),
             })
         };
+        if self.lacks_contribution && self.linked_tree.or(self.worktree_tree).is_some() {
+            return invalid("a snapshot that lacks its contribution names none");
+        }
         if self.is_part {
-            let is_plain = self.linked_tree.or(self.listed_tree).or(self.files_part);
-            return if is_plain.is_none() {
+            let others = self.linked_tree.or(self.listed_tree).or(self.files_part);
+            return if others.is_none() && !self.lacks_contribution {
                 Ok(())
             } else {
                 invalid("a part of a leased-workspace snapshot names only its own directories")

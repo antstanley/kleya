@@ -112,7 +112,7 @@ impl ContentStore {
     /// taken from `new`, or from what is kept of the workspace. Whoever finds one missing reads it
     /// from the bucket. So if all of them take too much memory, the last ones are not kept, and
     /// then the snapshots of other workspaces that were not used for longest.
-    pub fn keep_snapshot(
+    pub(crate) fn keep_snapshot(
         &self,
         workspace: &WorkspaceName,
         objects: &[Blake3Digest],
@@ -147,6 +147,11 @@ impl ContentStore {
         let mut objects = kept.iter().flat_map(|it| &it.objects);
         let found = objects.find(|(of, _)| of == digest);
         found.map(|(_, bytes)| bytes.clone())
+    }
+
+    /// Drop every retained snapshot, as if none had fitted into the memory.
+    pub fn forget_snapshots(&self) {
+        self.lock_snapshots().clear();
     }
 
     fn lock_snapshots(&self) -> MutexGuard<'_, VecDeque<KeptSnapshot>> {
@@ -349,5 +354,83 @@ impl ContentSource for ContentStore {
 
     async fn snapshot(&self, digest: &Blake3Digest) -> Option<Vec<u8>> {
         self.kept_snapshot(digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: usize = SNAPSHOT_DECOMPRESSED_BYTES_MAX;
+
+    fn name(workspace: &str) -> WorkspaceName {
+        WorkspaceName::new(workspace).unwrap()
+    }
+
+    /// Objects of these sizes. The digests are made up.
+    fn objects(first: u8, sizes: &[usize]) -> Vec<(Blake3Digest, Vec<u8>)> {
+        let objects = (first..).zip(sizes);
+        objects
+            .map(|(n, size)| (Blake3Digest::from_bytes([n; 32]), vec![n; *size]))
+            .collect()
+    }
+
+    fn keep(store: &ContentStore, workspace: &str, objects: &[(Blake3Digest, Vec<u8>)]) {
+        let digests: Vec<_> = objects.iter().map(|(digest, _)| *digest).collect();
+        let new = objects.iter().cloned().collect();
+        store.keep_snapshot(&name(workspace), &digests, new);
+    }
+
+    fn kept(store: &ContentStore, objects: &[(Blake3Digest, Vec<u8>)]) -> Vec<bool> {
+        let is_kept = |(digest, bytes): &(Blake3Digest, Vec<u8>)| {
+            let found = store.kept_snapshot(digest);
+            assert!(found.is_none() || found.as_ref() == Some(bytes));
+            found.is_some()
+        };
+        objects.iter().map(is_kept).collect()
+    }
+
+    #[test]
+    fn the_next_snapshot_keeps_the_parts_that_it_has_as_well() {
+        let store = ContentStore::new();
+        let all = objects(1, &[10, 20, 30, 40]);
+        keep(&store, "a", &all[..3]);
+        assert_eq!(kept(&store, &all), [true, true, true, false]);
+        // The new one has a new top and the second of the parts. It is not told their bytes.
+        let next = [all[3].0, all[2].0, Blake3Digest::from_bytes([9; 32])];
+        store.keep_snapshot(&name("a"), &next, all[3..].iter().cloned().collect());
+        assert_eq!(kept(&store, &all), [false, false, true, true]);
+        store.clear();
+        assert_eq!(kept(&store, &all), [false; 4]);
+    }
+
+    #[test]
+    fn what_is_needed_least_is_not_kept_if_a_snapshot_is_too_large() {
+        for (last, is_kept) in [(MAX - 101, true), (MAX - 100, true), (MAX - 99, false)] {
+            let store = ContentStore::new();
+            let all = objects(1, &[60, 40, last]);
+            keep(&store, "a", &all);
+            assert_eq!(kept(&store, &all), [true, true, is_kept], "{last}");
+        }
+    }
+
+    #[test]
+    fn the_workspace_that_was_not_used_for_longest_gives_way() {
+        let store = ContentStore::new();
+        let (a, b, c) = (
+            objects(1, &[MAX / 2]),
+            objects(2, &[MAX / 4]),
+            objects(3, &[MAX / 4]),
+        );
+        keep(&store, "a", &a);
+        keep(&store, "b", &b);
+        keep(&store, "c", &c);
+        assert!([&a, &b, &c].iter().all(|it| kept(&store, it) == [true]));
+        // Used again, so another one is the oldest.
+        keep(&store, "a", &a);
+        let d = objects(4, &[1]);
+        keep(&store, "d", &d);
+        assert_eq!(kept(&store, &b), [false]);
+        assert!([&a, &c, &d].iter().all(|it| kept(&store, it) == [true]));
     }
 }

@@ -982,6 +982,7 @@ struct SnapshotHeaderBody<'a> {
     root_tree: &'a Blake3Digest,
     linked_tree: &'a Option<Blake3Digest>,
     worktree_tree: &'a Option<Blake3Digest>,
+    lacks_contribution: bool,
     listed_tree: &'a Option<Blake3Digest>,
     files_part: &'a Option<Blake3Digest>,
     parts: &'a [Blake3Digest],
@@ -1003,6 +1004,9 @@ pub struct SnapshotRoots {
     pub linked_tree: Option<Blake3Digest>,
     /// [`SnapshotHeader::worktree_tree`]
     pub worktree_tree: Option<Blake3Digest>,
+    /// [`SnapshotHeader::lacks_contribution`]
+    #[serde(default)]
+    pub lacks_contribution: bool,
 }
 
 impl SnapshotRoots {
@@ -1020,6 +1024,7 @@ impl From<&SnapshotHeader> for SnapshotRoots {
             root_tree: header.root_tree,
             linked_tree: header.linked_tree,
             worktree_tree: header.worktree_tree,
+            lacks_contribution: header.lacks_contribution,
         }
     }
 }
@@ -1030,6 +1035,7 @@ impl From<Blake3Digest> for SnapshotRoots {
             root_tree,
             linked_tree: None,
             worktree_tree: None,
+            lacks_contribution: false,
         }
     }
 }
@@ -1076,18 +1082,8 @@ pub fn sign_snapshot_header(
     author_endpoint: IrohEndpointId,
     grant: Option<SpaceGrant>,
 ) -> Result<SnapshotHeader> {
-    let SnapshotContent {
-        roots,
-        listed_tree,
-        files_part,
-        parts,
-        is_part,
-    } = content.into();
-    let SnapshotRoots {
-        root_tree,
-        linked_tree,
-        worktree_tree,
-    } = roots;
+    let content = content.into();
+    let roots = content.roots;
     let signer_public_key = signer.public_key().clone();
     let payload = canonical_cbor(&SnapshotHeaderBody {
         space_id: &space_id,
@@ -1096,13 +1092,14 @@ pub fn sign_snapshot_header(
         epoch,
         seq,
         parent_snapshot: &parent_snapshot,
-        root_tree: &root_tree,
-        linked_tree: &linked_tree,
-        worktree_tree: &worktree_tree,
-        listed_tree: &listed_tree,
-        files_part: &files_part,
-        parts: &parts,
-        is_part,
+        root_tree: &roots.root_tree,
+        linked_tree: &roots.linked_tree,
+        worktree_tree: &roots.worktree_tree,
+        lacks_contribution: roots.lacks_contribution,
+        listed_tree: &content.listed_tree,
+        files_part: &content.files_part,
+        parts: &content.parts,
+        is_part: content.is_part,
         created_at,
         author_endpoint: &author_endpoint,
         signer_public_key: &signer_public_key,
@@ -1116,13 +1113,14 @@ pub fn sign_snapshot_header(
         epoch,
         seq,
         parent_snapshot,
-        root_tree,
-        linked_tree,
-        worktree_tree,
-        listed_tree,
-        files_part,
-        parts,
-        is_part,
+        root_tree: roots.root_tree,
+        linked_tree: roots.linked_tree,
+        worktree_tree: roots.worktree_tree,
+        lacks_contribution: roots.lacks_contribution,
+        listed_tree: content.listed_tree,
+        files_part: content.files_part,
+        parts: content.parts,
+        is_part: content.is_part,
         created_at,
         author_endpoint,
         signer_public_key,
@@ -1203,6 +1201,7 @@ fn verify_header_authority(
         root_tree: &hdr.root_tree,
         linked_tree: &hdr.linked_tree,
         worktree_tree: &hdr.worktree_tree,
+        lacks_contribution: hdr.lacks_contribution,
         listed_tree: &hdr.listed_tree,
         files_part: &hdr.files_part,
         parts: &hdr.parts,

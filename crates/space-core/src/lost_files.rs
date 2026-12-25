@@ -104,6 +104,7 @@ impl SnapshotBundle {
             root_tree: find(self.header.root_tree)?,
             linked_tree: self.header.linked_tree.map(find).transpose()?,
             worktree_tree: self.header.worktree_tree.map(find).transpose()?,
+            lacks_contribution: self.header.lacks_contribution,
         };
         assert!(directories.contains_key(&roots.root_tree));
         Ok(SnapshotTree {
@@ -227,6 +228,7 @@ mod tests {
                 root_tree: add(entries),
                 linked_tree: linked.map(&mut add),
                 worktree_tree: worktree.map(&mut add),
+                lacks_contribution: false,
             };
             let content = SnapshotContent {
                 roots,

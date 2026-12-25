@@ -194,7 +194,7 @@ pub async fn store_snapshot<G: Clone + Send + 'static>(
                     // Without the contribution, the files of the workspace may still fit.
                     let is_newest = contributed.is_ok();
                     contributed = contributed.and(Err(error.to_string()));
-                    linked = Arc::default();
+                    linked = Arc::new(Linked::lost());
                     if is_newest {
                         linked = Arc::new(older_linked(job, progress).await?);
                     }
@@ -236,7 +236,7 @@ async fn store_linked<G: Clone + Send + 'static>(
 /// The linked tree of a snapshot that cannot have the newest one.
 ///
 /// The files of the workspace do not wait for a contribution of this host. So if the previous one
-/// is no longer there either, there is none until the next snapshot. If it only cannot be reached,
+/// is no longer there either, the snapshot says that it lacks one. If it only cannot be reached,
 /// the snapshot has to wait: it would replace the last one that has the branches.
 async fn older_linked<G>(job: &SnapshotJob<G>, progress: &mut UploadProgress) -> Result<Linked> {
     if job.linked.source == LinkedSource::Nowhere {
@@ -244,8 +244,8 @@ async fn older_linked<G>(job: &SnapshotJob<G>, progress: &mut UploadProgress) ->
     }
     match find_previous(job, progress).await {
         Err(error) if job.linked.source == LinkedSource::Host && is_lost(&error) => {
-            warn!(workspace = %job.held.workspace, %error, "the snapshot has no contribution");
-            Ok(Linked::default())
+            warn!(workspace = %job.held.workspace, %error, "the snapshot lacks its contribution");
+            Ok(Linked::lost())
         }
         found => found,
     }
@@ -265,8 +265,8 @@ const fn is_lost(error: &SpaceError) -> bool {
     )
 }
 
-/// Read what the snapshot that the lease names has beside the files, and store what the bucket would
-/// lose of it.
+/// Read what the snapshot that the lease names has beside the files, and store what the bucket
+/// would lose of it.
 async fn find_previous<G>(job: &SnapshotJob<G>, progress: &mut UploadProgress) -> Result<Linked> {
     let Some(linked) = previous_linked(job).await? else {
         return Ok(Linked::default());

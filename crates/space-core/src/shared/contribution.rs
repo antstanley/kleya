@@ -131,8 +131,8 @@ impl SnapshotBundle {
         files_below(&self.directories, root)
     }
 
-    /// The entries of the root of the contribution. If it has one that was not put together, that is
-    /// an error: nothing may look as if it had no branches or files because they were not read.
+    /// The entries of the root of the contribution. If it has one that was not put together, that
+    /// is an error: nothing may look as if it had no branches or files because they were not read.
     pub fn linked_entries(&self) -> Result<&[InodeEntry]> {
         let Some(root) = &self.header.linked_tree else {
             return Ok(&[]);
@@ -156,8 +156,8 @@ impl SnapshotBundle {
         Ok(files)
     }
 
-    /// The files below `root`, the root of the worktree state, that the next holder of `workspace` may
-    /// have. Git follows links and runs programs that it finds in some others.
+    /// The files below `root`, the root of the worktree state, that the next holder of `workspace`
+    /// may have. Git follows links and runs programs that it finds in some others.
     pub fn worktree_files(
         &self,
         workspace: &WorkspaceName,

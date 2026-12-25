@@ -870,12 +870,14 @@ impl AttachedSpace {
         let workspace = &lease.lease().workspace.clone();
         // A workspace without a snapshot was never shown to anybody.
         let unrestored = loaded.roots.map_or(b"".as_slice(), |roots| {
-            let left = if roots.has_linked() {
-                Unrestored::All
+            if roots.has_linked() {
+                Unrestored::All.mark()
+            } else if roots.lacks_contribution {
+                // What this host has shown may be all that is left of it, so it stays.
+                b""
             } else {
-                Unrestored::Shown
-            };
-            left.mark()
+                Unrestored::Shown.mark()
+            }
         });
         let active = ActiveLease {
             confirmed: lease.lease().root_snapshot,

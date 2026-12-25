@@ -476,8 +476,14 @@ fn shared_by_all() -> (Files, Files) {
     )
 }
 
+/// Small files that are contributed, so many that they are a part of their own.
+const SMALL_FILES: usize = 30;
+
 fn contributed() -> Files {
-    files(&[("report", b"theirs"), ("big", &chunk(1))])
+    let mut all = files(&[("report", b"theirs"), ("big", &chunk(1))]);
+    let small = (0..SMALL_FILES).map(|n| (format!("small-{n:02}"), vec![b'a'; 1_000 - n]));
+    all.extend(small);
+    all
 }
 
 /// Whether an unmount that was completed has kept the local store.
@@ -1077,7 +1083,8 @@ fn a_crash_while_a_contribution_is_taken_over_loses_and_repeats_nothing() {
             .iter()
             .filter(|(name, _)| name.starts_with("report.conflict-"));
         let copies: Vec<_> = copies.map(|(_, bytes)| bytes.as_slice()).collect();
-        assert_eq!((copies, shown.len()), (vec![b"theirs".as_slice()], 3));
+        let expected = (vec![b"theirs".as_slice()], 3 + SMALL_FILES);
+        assert_eq!((copies, shown.len()), expected);
         assert_ok(&host.release().await);
         host.stop().await;
 

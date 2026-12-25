@@ -124,6 +124,7 @@ fn tree_with(artifacts: usize, objects: usize) -> SnapshotTree {
             root_tree,
             linked_tree,
             worktree_tree,
+            lacks_contribution: false,
         },
         directories: tables.0.directories,
         manifests: tables.0.manifests,

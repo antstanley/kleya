@@ -623,7 +623,7 @@ recover workspace 'agent-1' in Space 'work' from the snapshot of 2026-12-20 09:1
 
 - **It restores only a snapshot whose data is all there.** Changes made after that snapshot are lost, so first copy what you still need from any host that has the workspace mounted, then unmount it there.
 - **If the question names a newer complete snapshot**, a later flush was stored but never became current, or the mark is out of date. To use it, answer no and run the command again with the `--mark` that is printed, exactly as printed.
-- **If no complete snapshot is left**, the command lists the lost files, changes nothing and exits `1`. With `--accept-loss` it takes the marked or current snapshot if that can be read, otherwise the newest one that can, and restores it without the lost files. It still asks first. Use this too if the newer changes matter more to you than the lost files.
+- **If no complete snapshot is left**, the command lists the lost files, changes nothing and exits `1`. With `--accept-loss` it takes the marked or current snapshot if that can be read, otherwise the newest one that can, and restores it without the lost files. It still asks first. Use this too if the newer changes matter more to you than the lost files. If the list of a workspace's branches, commits and artifacts is damaged, nobody can name all that is lost with it. The command then says so and gives the number of missing parts.
 - **If the bucket changes while the question is open**, the repair is not made and the command exits `74`. Run it again.
 
 The next `kleya space gc` may delete the snapshot that was replaced. Copy out what you still want before you run it.

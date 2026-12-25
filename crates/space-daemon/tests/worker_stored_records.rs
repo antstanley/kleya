@@ -16,9 +16,10 @@ use space_core::{
         s3_keys, sign_commit_signing_cert, sign_commit_sshsig_and_attest, sign_op_head_record,
         sign_peer_presence, sign_quarantine_record, sign_slice_root, sign_snapshot_header,
         sign_space_grant, sign_space_manifest, sign_space_manifest_with_copy, sign_workspace_lease,
-        AttachSubkeys, HybridSigningKeyPair, MlKem768KeyPair, SpaceDomainKeys,
+        AttachSubkeys, HybridSigningKeyPair, MlKem768KeyPair, SnapshotContent, SpaceDomainKeys,
     },
     fakes::{first_access, FakeClock, InMemoryObjectStore},
+    lost_files::SnapshotTree,
     merkle::{empty_workspace_digest, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{
@@ -34,11 +35,12 @@ use space_core::{
         StoredRecord,
     },
     shared::RootPosition,
+    snapshot_parts::{seal_snapshot, SealedSnapshot},
     Result, SpaceError,
 };
 use space_daemon::{lease_marks::LeaseMarksFile, records::put_sealed, worker::execute_worker};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write as _,
     path::Path,
     process::{Command, Stdio},
@@ -262,40 +264,65 @@ impl Fixture {
         self.put(&key, PEER_PRESENCE_AAD, &presence.unwrap()).await;
     }
 
-    /// Encode a snapshot without files; `salt` makes its digest differ from others.
-    fn snapshot(&self, slice: SliceKind, epoch: u64, salt: &str) -> Vec<u8> {
+    /// Seal a snapshot without files; `salt` makes its digest differ from others.
+    fn snapshot(&self, slice: SliceKind, epoch: u64, salt: &str) -> SealedSnapshot {
         let workspace = (slice == SliceKind::LeasedWorkspace).then(|| self.ws.clone());
-        let tree = hash_directory(&[]).unwrap();
-        let parent = Some(Blake3Digest::hash(salt.as_bytes()));
-        let header = sign_snapshot_header(
-            &self.member,
-            self.root.space_id(),
-            slice,
-            workspace,
-            epoch,
-            1,
-            parent,
-            tree,
-            T0,
-            self.endpoint,
-            Some(self.grant()),
-        )
-        .unwrap();
-        let bundle = SnapshotBundle {
-            header,
-            directories: BTreeMap::from([(tree, Vec::new())]),
-            manifests: BTreeMap::new(),
+        let root_tree = hash_directory(&[]).unwrap();
+        let sign = |content: SnapshotContent| {
+            let parent = Some(Blake3Digest::hash(salt.as_bytes()));
+            let parent = parent.filter(|_| !content.is_part);
+            let (id, grant) = (self.root.space_id(), Some(self.grant()));
+            let (ws, by) = (workspace.clone(), self.endpoint);
+            sign_snapshot_header(
+                &self.member,
+                id,
+                slice,
+                ws,
+                epoch,
+                1,
+                parent,
+                content,
+                T0,
+                by,
+                grant,
+            )
         };
-        encode_snapshot(&self.keys, &bundle).unwrap()
+        let directories = BTreeMap::from([(root_tree, Vec::new())]);
+        let manifests = BTreeMap::new();
+        if workspace.is_some() {
+            let tree = SnapshotTree {
+                roots: root_tree.into(),
+                directories,
+                manifests,
+            };
+            return seal_snapshot(&self.keys, &tree, sign).unwrap();
+        }
+        let bundle = SnapshotBundle {
+            header: sign(root_tree.into()).unwrap(),
+            directories,
+            manifests,
+        };
+        let top = encode_snapshot(&self.keys, &bundle).unwrap();
+        SealedSnapshot {
+            parts: BTreeMap::new(),
+            digest: Blake3Digest::hash(&top),
+            top,
+        }
     }
 
     async fn put_snapshot(&self, slice: SliceKind, epoch: u64, salt: &str) -> Blake3Digest {
-        let bytes = self.snapshot(slice, epoch, salt);
-        let digest = Blake3Digest::hash(&bytes);
-        let any = PutCondition::Unconditional;
-        let key = s3_keys::snapshot(&digest);
-        self.bucket.put(&key, bytes, any).await.unwrap();
-        digest
+        let sealed = self.snapshot(slice, epoch, salt);
+        self.put_sealed_snapshot(&sealed).await;
+        sealed.digest
+    }
+
+    async fn put_sealed_snapshot(&self, sealed: &SealedSnapshot) {
+        let top = (&sealed.digest, &sealed.top);
+        for (digest, bytes) in sealed.parts.iter().chain([top]) {
+            let any = PutCondition::Unconditional;
+            let key = s3_keys::snapshot(digest);
+            self.bucket.put(&key, bytes.clone(), any).await.unwrap();
+        }
     }
 
     fn lease_key(&self) -> String {
@@ -491,9 +518,9 @@ fn mark(epoch: u64, updated_at: u64, root_snapshot: Blake3Digest) -> LeaseMark {
 #[tokio::test]
 async fn one_refused_record_of_any_kind_stops_gc_before_it_deletes_anything() {
     let f = Fixture::filled().await;
-    let garbage = f
-        .put_snapshot(SliceKind::LeasedWorkspace, 1, "garbage")
-        .await;
+    let garbage = f.snapshot(SliceKind::LeasedWorkspace, 1, "garbage");
+    f.put_sealed_snapshot(&garbage).await;
+    let garbage: BTreeSet<_> = garbage.parts.into_keys().chain([garbage.digest]).collect();
     f.clock.advance(2 * DAY);
     let any = PutCondition::Unconditional;
     let quarantine = f.bucket.list("quarantine/").await.unwrap()[0].key.clone();
@@ -532,8 +559,12 @@ async fn one_refused_record_of_any_kind_stops_gc_before_it_deletes_anything() {
     else {
         panic!("expected a gc-report");
     };
-    assert_eq!((unreferenced_snapshots, deleted), (vec![garbage], 1));
-    assert_eq!(f.bucket.take_changes(), [s3_keys::snapshot(&garbage)]);
+    assert_eq!((unreferenced_snapshots.len(), deleted), (2, 2));
+    assert_eq!(BTreeSet::from_iter(unreferenced_snapshots), garbage);
+    let changes = f.bucket.take_changes();
+    assert_eq!(changes.len(), garbage.len());
+    let keys = garbage.iter().map(s3_keys::snapshot).collect();
+    assert_eq!(BTreeSet::from_iter(changes), keys);
 }
 
 #[tokio::test]

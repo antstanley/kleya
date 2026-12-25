@@ -666,7 +666,7 @@ impl Planner<'_> {
                 Some(self.request.workspace.clone()),
                 plan.epoch,
                 1,
-                Some(*base.digest()).filter(|_| !is_part),
+                (!is_part).then_some(*base.digest()),
                 content,
                 created_at,
                 lock.member,

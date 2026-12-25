@@ -724,7 +724,7 @@
           "minimum": 0
         },
         "lost_digest": {
-          "description": "Computed as in recover-plan.",
+          "description": "BLAKE3 digest of the canonical CBOR array of all lost paths in byte order, including those over the limit of lost_files, or null when nothing is lost.",
           "anyOf": [
             { "type": "null" },
             { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
@@ -915,11 +915,27 @@
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
         },
         "linked_tree": {
-          "description": "Digest of a directory that belongs to the workspace but lies outside ws/<ws>/. Only a leased-workspace snapshot has one.",
+          "description": "Digest of the whole contribution of the writer of a workspace, in whichever parts it is listed. Only a leased-workspace snapshot that is no part has one, exactly if it has a listed_tree or parts.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "worktree_tree": {
+          "description": "Digest of the directory with the Git worktree state of the workspace, which files_part lists. Only a leased-workspace snapshot has one.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "lacks_contribution": {
+          "description": "Present if the writer of a workspace has a contribution that it could neither store nor take from the snapshot before. Such a snapshot has no linked_tree or worktree_tree. Readers must not take that for an empty contribution.",
+          "const": true
+        },
+        "listed_tree": {
+          "description": "Digest of the directory with those files of the contribution that this snapshot lists itself. Only a leased-workspace snapshot that is no part has one.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "files_part": {
+          "description": "Snapshot that lists root_tree and worktree_tree. It is none of the parts. Every leased-workspace snapshot that is no part has one, and no other snapshot.",
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
         },
         "parts": {
-          "description": "Snapshots, in ascending order, whose files belong to this one as well. Only a union-cas snapshot that is no part itself has any.",
+          "description": "Snapshots, in ascending order, whose files belong to this one as well: to the slice for union-cas, to the contribution for leased-workspace. A coord snapshot and a part have none.",
           "type": "array",
           "minItems": 1,
           "maxItems": 1024,
@@ -927,7 +943,7 @@
           "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
         },
         "is_part": {
-          "description": "Present on a union-cas snapshot that only other ones name in parts, and no root.",
+          "description": "Present on a union-cas or leased-workspace snapshot that only other ones name, in parts or files_part, and no record.",
           "const": true
         },
         "created_at": { "type": "integer", "minimum": 0 },
@@ -1868,9 +1884,9 @@
         },
         {
           "type": "object",
-          "description": "Reply to recover-lease with apply null. base_snapshot is the snapshot to restore, or null when none can be restored under the request, or when source is empty. base_epoch, base_created_at and base_author are null when base_snapshot is null or the empty-workspace digest. lost_files belong to lost_from, whose header has lost_epoch and lost_created_at; all three are null when nothing is lost. lost_digest is the BLAKE3 digest of the canonical CBOR array of all lost paths in byte order, including those over the limit of lost_files, or null when nothing is lost. newer is the first complete snapshot that comes before base_snapshot in the order of epoch, created_at and digest, and null if there is none; the question must show it, with mark as the --mark value that selects it. lease_etag is null when no lease is stored.",
+          "description": "Reply to recover-lease with apply null. base_snapshot is the snapshot to restore, or null when none can be restored under the request, or when source is empty. base_epoch, base_created_at and base_author are null when base_snapshot is null or the empty-workspace digest. lost_files belong to lost_from, whose header has lost_epoch and lost_created_at; all three are null when nothing is lost. lost_digest is the BLAKE3 digest of a canonical CBOR array of two items, or null when nothing is lost: the array of all lost paths in byte order, including those over the limit of lost_files, and lost_parts. newer is the first complete snapshot that comes before base_snapshot in the order of epoch, created_at and digest, and null if there is none; the question must show it, with mark as the --mark value that selects it. lease_etag is null when no lease is stored.",
           "additionalProperties": false,
-          "required": ["kind", "workspace", "reason", "source", "base_snapshot", "base_epoch", "base_created_at", "base_author", "newer", "lost_from", "lost_epoch", "lost_created_at", "lost_files", "lost_files_total", "lost_digest", "lease_etag"],
+          "required": ["kind", "workspace", "reason", "source", "base_snapshot", "base_epoch", "base_created_at", "base_author", "newer", "lost_from", "lost_epoch", "lost_created_at", "lost_files", "lost_files_total", "lost_parts", "lost_digest", "lease_etag"],
           "properties": {
             "kind": { "const": "recover-plan" },
             "workspace": { "$ref": "#/$defs/WorkspaceName" },
@@ -1922,6 +1938,11 @@
               "items": { "type": "string", "minLength": 1 }
             },
             "lost_files_total": { "type": "integer", "minimum": 0 },
+            "lost_parts": {
+              "description": "Parts of the contribution that are gone. The files that they listed are not known.",
+              "type": "integer",
+              "minimum": 0
+            },
             "lost_digest": {
               "anyOf": [
                 { "type": "null" },

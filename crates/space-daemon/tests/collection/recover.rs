@@ -633,10 +633,6 @@ async fn a_repair_keeps_contributions_and_lists_their_lost_files() {
     assert_eq!(plan.lost_files, ["artifacts/lost.bin"]);
 
     let done = into_recovered(lab.repair(ACCEPT_LOSS).await.unwrap());
-    let key = s3_keys::snapshot(&done.1);
-    let stored = lab.disk.get(&key).await.unwrap().unwrap();
-    let mut bundle = decode_snapshot(&lab.seen(), &stored.bytes).unwrap();
-    bundle.header.root_tree = bundle.header.linked_tree.expect("a linked tree");
-    let rest = read_files(&bundle, &lab.chunks().await).unwrap();
-    assert_eq!(rest, files(&[("artifacts/kept.bin", &content(2))]));
+    let rest = linked_files_of(lab.disk.as_ref(), &lab.seen(), &done.1).await;
+    assert_eq!(rest.unwrap(), files(&[("artifacts/kept.bin", &content(2))]));
 }

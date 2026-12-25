@@ -291,7 +291,7 @@ impl<'a> SnapshotSource<'a> {
 
     /// Fetch, decrypt and verify the parts of the snapshot `top` of a workspace. One that cannot be
     /// read is an error.
-    pub async fn read_parts(
+    pub(crate) async fn read_parts(
         &self,
         trust: &Trust<'_>,
         top: SnapshotBundle,

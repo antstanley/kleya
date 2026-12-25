@@ -259,96 +259,142 @@ fn snapshots_have_parts_and_no_record_names_one() {
 
 type Change<'a> = &'a dyn Fn(&mut SnapshotContent);
 
-/// Every way in which the snapshot of a workspace can name its listings, and the ones that say that
-/// something is missing or would be read twice.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn the_listings_of_a_workspace_snapshot_fit_together() {
-    let f = Fixture::new();
-    let digest = |n: u8| Blake3Digest::hash(&[n]);
-    let sign = |slice: SliceKind, content: SnapshotContent| {
-        let (id, grant) = (f.root.space_id(), f.grant(GrantRole::Writer, &[]));
-        let ws = (slice == SliceKind::LeasedWorkspace).then(|| f.ws.clone());
-        let (epoch, by, at) = (u64::from(ws.is_some()), f.endpoint, ISSUED);
-        let (by_member, grant) = (&f.member, Some(grant));
+fn digest_of(n: u8) -> Blake3Digest {
+    Blake3Digest::hash(&[n])
+}
+
+impl Fixture {
+    fn sign_snapshot(&self, slice: SliceKind, content: SnapshotContent) -> Result<SnapshotHeader> {
+        let (id, grant) = (self.root.space_id(), self.grant(GrantRole::Writer, &[]));
+        let ws = (slice == SliceKind::LeasedWorkspace).then(|| self.ws.clone());
+        let (epoch, by, at) = (u64::from(ws.is_some()), self.endpoint, ISSUED);
+        let (signer, grant) = (&self.member, Some(grant));
         sign_snapshot_header(
-            by_member, id, slice, ws, epoch, 1, None, content, at, by, grant,
+            signer, id, slice, ws, epoch, 1, None, content, at, by, grant,
         )
-    };
-    let workspace = |change: Change<'_>| {
-        let mut content = SnapshotContent::from(digest(1));
-        content.files_part = Some(digest(2));
+    }
+
+    /// Sign the snapshot of a workspace without a contribution, after `change`.
+    fn sign_workspace(&self, change: Change<'_>) -> Result<SnapshotHeader> {
+        let mut content = SnapshotContent::from(digest_of(1));
+        content.files_part = Some(digest_of(2));
         change(&mut content);
-        sign(SliceKind::LeasedWorkspace, content)
-    };
-    let linked = |content: &mut SnapshotContent| content.roots.linked_tree = Some(digest(3));
-    workspace(&|_| {}).unwrap();
-    workspace(&|it| it.roots.worktree_tree = Some(digest(4))).unwrap();
-    let listed = workspace(&|it| {
-        linked(it);
-        it.listed_tree = Some(digest(5));
-    });
-    let listed = listed.unwrap();
-    let divided = workspace(&|it| {
-        linked(it);
-        it.parts = vec![digest(6)];
+        self.sign_snapshot(SliceKind::LeasedWorkspace, content)
+    }
+}
+
+/// Name a contribution, without saying where it is listed.
+fn link(content: &mut SnapshotContent) {
+    content.roots.linked_tree = Some(digest_of(3));
+}
+
+fn link_and_list(content: &mut SnapshotContent) {
+    link(content);
+    content.listed_tree = Some(digest_of(5));
+}
+
+fn make_part(content: &mut SnapshotContent) {
+    (content.is_part, content.files_part) = (true, None);
+}
+
+/// Every way in which the snapshot of a workspace can name its listings.
+#[test]
+fn a_workspace_snapshot_names_where_its_files_are_listed() {
+    let f = Fixture::new();
+    let plain = f.sign_workspace(&|_| {}).unwrap();
+    f.sign_workspace(&|it| it.roots.worktree_tree = Some(digest_of(4)))
+        .unwrap();
+    let listed = f.sign_workspace(&link_and_list).unwrap();
+    let divided = f.sign_workspace(&|it| {
+        link(it);
+        it.parts = vec![digest_of(6)];
     });
     let divided = divided.unwrap();
-    let part = workspace(&|it| (it.is_part, it.files_part) = (true, None)).unwrap();
+    let part = f.sign_workspace(&make_part).unwrap();
     let of = |header: &SnapshotHeader| header.own_trees().copied().collect::<Vec<_>>();
-    assert_eq!((of(&listed), of(&divided)), (vec![digest(5)], vec![]));
-    assert_eq!(of(&part), [digest(1)]);
+    assert_eq!((of(&listed), of(&divided)), (vec![digest_of(5)], vec![]));
+    assert_eq!(of(&part), [digest_of(1)]);
     let all: Vec<Blake3Digest> = divided.all_parts().copied().collect();
-    assert_eq!(all, [digest(6), digest(2)]);
+    assert_eq!(all, [digest_of(6), digest_of(2)]);
 
-    let refused: [(&str, Change<'_>); 9] = [
+    // It does not hold the same as one whose writer has nothing to contribute.
+    let lacking = f.sign_workspace(&|it| it.roots.lacks_contribution = true);
+    let lacking = lacking.unwrap();
+    assert!(lacking.lacks_contribution && !plain.lacks_contribution);
+    assert_ne!(SnapshotRoots::from(&lacking), SnapshotRoots::from(&plain));
+}
+
+/// A header that would let a reader miss something, or read it twice, is refused.
+#[test]
+fn listings_that_do_not_fit_together_are_refused() {
+    let f = Fixture::new();
+    let refused: [(&str, Change<'_>); 12] = [
         ("no list of the files", &|it| it.files_part = None),
-        ("a contribution that is nowhere", &linked),
+        ("a contribution that is nowhere", &link),
         ("a listing of nothing", &|it| {
-            it.listed_tree = Some(digest(5));
+            it.listed_tree = Some(digest_of(5));
         }),
-        ("parts of nothing", &|it| it.parts = vec![digest(6)]),
+        ("parts of nothing", &|it| it.parts = vec![digest_of(6)]),
         ("one part as both", &|it| {
-            linked(it);
-            it.parts = vec![digest(2)];
+            link(it);
+            it.parts = vec![digest_of(2)];
         }),
         ("a part with files elsewhere", &|it| it.is_part = true),
         ("a part with a contribution", &|it| {
-            linked(it);
-            (it.is_part, it.files_part) = (true, None);
+            link(it);
+            make_part(it);
         }),
         ("a part with a listing", &|it| {
-            it.listed_tree = Some(digest(5));
-            (it.is_part, it.files_part) = (true, None);
+            it.listed_tree = Some(digest_of(5));
+            make_part(it);
         }),
         ("a part with parts", &|it| {
-            it.parts = vec![digest(6)];
-            (it.is_part, it.files_part) = (true, None);
+            it.parts = vec![digest_of(6)];
+            make_part(it);
+        }),
+        ("a contribution that is there and is not", &|it| {
+            link_and_list(it);
+            it.roots.lacks_contribution = true;
+        }),
+        ("a worktree without a contribution", &|it| {
+            it.roots.worktree_tree = Some(digest_of(4));
+            it.roots.lacks_contribution = true;
+        }),
+        ("a part that lacks one", &|it| {
+            it.roots.lacks_contribution = true;
+            make_part(it);
         }),
     ];
     for (case, change) in refused {
-        assert!(workspace(change).is_err(), "{case}");
+        assert!(f.sign_workspace(change).is_err(), "{case}");
     }
+    let only_of_workspaces: [Change<'_>; 5] = [
+        &|it| it.roots.linked_tree = Some(digest_of(4)),
+        &|it| it.roots.worktree_tree = Some(digest_of(4)),
+        &|it| it.listed_tree = Some(digest_of(4)),
+        &|it| it.files_part = Some(digest_of(4)),
+        &|it| it.roots.lacks_contribution = true,
+    ];
     for slice in [SliceKind::UnionCas, SliceKind::Coord] {
-        let plain = || SnapshotContent::from(digest(1));
-        sign(slice, plain()).unwrap();
-        for field in 0..3 {
+        let plain = || SnapshotContent::from(digest_of(1));
+        f.sign_snapshot(slice, plain()).unwrap();
+        for (field, change) in only_of_workspaces.iter().enumerate() {
             let mut content = plain();
-            let place = [
-                &mut content.roots.worktree_tree,
-                &mut content.listed_tree,
-                &mut content.files_part,
-            ];
-            *place.into_iter().nth(field).unwrap() = Some(digest(4));
-            assert!(sign(slice, content).is_err(), "{slice:?} {field}");
+            change(&mut content);
+            let signed = f.sign_snapshot(slice, content);
+            assert!(signed.is_err(), "{slice:?} {field}");
         }
     }
+}
 
-    // Whoever changes one of them breaks the signature.
+/// Whoever changes where the files are listed breaks the signature.
+#[test]
+fn the_signature_covers_all_listings_of_a_workspace_snapshot() {
+    let f = Fixture::new();
     let mark = LeaseMark {
         epoch: 1,
         updated_at: ISSUED,
-        root_snapshot: digest(9),
+        root_snapshot: digest_of(9),
     };
     let named = NamedSnapshot::from_mark(&f.ws, &mark);
     let (id, key) = (f.root.space_id(), f.root.public_key());
@@ -357,6 +403,7 @@ fn the_listings_of_a_workspace_snapshot_fit_together() {
     let verify = |header: &SnapshotHeader| {
         verify_snapshot_header(header, &named, &id, key, Some((revoked, &time)))
     };
+    let listed = f.sign_workspace(&link_and_list).unwrap();
     verify(&listed).unwrap();
     for field in 0..4 {
         let mut changed = listed.clone();
@@ -366,9 +413,16 @@ fn the_listings_of_a_workspace_snapshot_fit_together() {
             &mut changed.listed_tree,
             &mut changed.files_part,
         ];
-        *place.into_iter().nth(field).unwrap() = Some(digest(8));
+        *place.into_iter().nth(field).unwrap() = Some(digest_of(8));
+        changed.validate_shape().unwrap();
         assert!(verify(&changed).is_err(), "{field}");
     }
+    let lacking = f.sign_workspace(&|it| it.roots.lacks_contribution = true);
+    let mut changed = lacking.unwrap();
+    verify(&changed).unwrap();
+    changed.lacks_contribution = false;
+    changed.validate_shape().unwrap();
+    assert!(verify(&changed).is_err());
 }
 
 fn stored(bytes: Vec<u8>, stored_at_unix: u64) -> StoredRecord {

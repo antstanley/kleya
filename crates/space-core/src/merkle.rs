@@ -512,6 +512,7 @@ mod tests {
                     root_tree: empty,
                     linked_tree,
                     worktree_tree: None,
+                    lacks_contribution: false,
                 },
                 listed_tree: linked_tree,
                 files_part: is_workspace.then_some(empty),

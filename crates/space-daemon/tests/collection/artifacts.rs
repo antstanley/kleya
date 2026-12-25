@@ -4,7 +4,7 @@ use super::*;
 use space_core::model::SharedPublicationStatus;
 
 impl Host {
-    async fn publication(&self) -> SharedPublicationStatus {
+    pub(super) async fn publication(&self) -> SharedPublicationStatus {
         let ipc_version = IPC_VERSION_V1;
         match self.ipc(SpaceIpcRequest::Status { ipc_version }).await {
             SpaceIpcResponse::Status { durability, .. } => durability.unwrap().shared,

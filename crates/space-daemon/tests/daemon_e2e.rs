@@ -27,7 +27,8 @@ use space_core::{
     },
     fakes::{first_access, FakeClock, InMemoryObjectStore},
     limits::{GC_RETENTION_SECONDS, IPC_VERSION_V1},
-    merkle::{encode_snapshot, hash_directory, SnapshotBundle},
+    lost_files::SnapshotTree,
+    merkle::hash_directory,
     model::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, DurabilityStatus,
@@ -39,6 +40,7 @@ use space_core::{
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
     progress::Progress,
+    snapshot_parts::{seal_snapshot, SealedSnapshot},
     SpaceError,
 };
 use space_daemon::{
@@ -69,6 +71,19 @@ use std::{
 use tempfile::TempDir;
 use tokio::{io::AsyncWriteExt, process::Command};
 use tokio_util::sync::CancellationToken;
+
+/// Store the objects of a snapshot, and return its digest.
+async fn put_sealed_snapshot(store: &dyn ObjectStore, sealed: SealedSnapshot) -> Blake3Digest {
+    let top = (sealed.digest, sealed.top);
+    for (digest, bytes) in sealed.parts.into_iter().chain([top]) {
+        let any = PutCondition::Unconditional;
+        store
+            .put(&s3_keys::snapshot(&digest), bytes, any)
+            .await
+            .unwrap();
+    }
+    sealed.digest
+}
 
 mod collection;
 mod crashes;
@@ -1043,40 +1058,27 @@ async fn worker_init_and_gc_mark_and_sweep() {
     let root_tree = hash_directory(&root_entries).unwrap();
     let author_ep = IrohEndpointId::from_bytes([0xAA; 32]);
     let ws = WorkspaceName::new("main").unwrap();
-    let live_header = sign_snapshot_header(
-        &auth.root,
-        auth.config.space_id,
-        SliceKind::LeasedWorkspace,
-        Some(ws.clone()),
-        1,
-        1,
-        None,
-        root_tree,
-        now,
-        author_ep,
-        None,
-    )
-    .unwrap();
-    let mut dirs = BTreeMap::new();
-    dirs.insert(root_tree, root_entries);
-    let live_snap_bytes = encode_snapshot(
-        &auth.keys,
-        &SnapshotBundle {
-            header: live_header,
-            directories: dirs,
-            manifests: BTreeMap::new(),
-        },
-    )
-    .unwrap();
-    let live_snap_digest = Blake3Digest::hash(&live_snap_bytes);
-    store
-        .put(
-            &s3_keys::snapshot(&live_snap_digest),
-            live_snap_bytes,
-            PutCondition::IfNoneMatchStar,
+    let live_tree = SnapshotTree {
+        roots: root_tree.into(),
+        directories: BTreeMap::from([(root_tree, root_entries)]),
+        manifests: BTreeMap::new(),
+    };
+    let live = seal_snapshot(&auth.keys, &live_tree, |content| {
+        sign_snapshot_header(
+            &auth.root,
+            auth.config.space_id,
+            SliceKind::LeasedWorkspace,
+            Some(ws.clone()),
+            1,
+            1,
+            None,
+            content,
+            now,
+            author_ep,
+            None,
         )
-        .await
-        .unwrap();
+    });
+    let live_snap_digest = put_sealed_snapshot(store.as_ref(), live.unwrap()).await;
 
     let dead_snap_digest = Blake3Digest::hash(b"stale-snapshot");
     store
@@ -1143,7 +1145,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
             expired_claims: 0,
-            retained_recent: 2,
+            retained_recent: 3,
             deleted: 0,
         }
     );
@@ -1189,7 +1191,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
             expired_claims: 0,
-            retained_recent: 2,
+            retained_recent: 3,
             deleted: 2,
         }
     );
