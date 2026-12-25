@@ -6,7 +6,7 @@
 
 use super::state::{AttachedSpace, SpaceState};
 use super::{not_attached, SpaceDaemon};
-use crate::access::Followed;
+use crate::{access::Followed, limits::LAST_WRITE_BACK_PATIENCE};
 use space_core::{
     crypto::SpaceDomainKeys,
     limits::{ACCESS_ATTEMPTS_MAX, ACCESS_POLL_SECONDS},
@@ -190,7 +190,7 @@ impl SpaceDaemon {
         // Read before waiting for the state, which others may hold for long: a flush finds the
         // record as soon as it has been read.
         let followed = self.access.refresh(&source).await?;
-        self.evict_ended_grant_if_needed().await;
+        self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         // Also if that has just ended this host's own grant: the operator must learn of a record
         // that the machine with the root key has not seen.
         followed.check_no_conflict()?;

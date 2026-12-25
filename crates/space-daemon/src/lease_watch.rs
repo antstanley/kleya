@@ -130,6 +130,9 @@ struct Watched {
     entries: BTreeMap<WorkspaceName, Entry>,
     /// Workspaces that another host has taken since they were attached here.
     fenced: BTreeSet<WorkspaceName>,
+    /// Workspaces that were paused when the Space was forgotten. The server still takes what
+    /// programs have written before, but not to these.
+    left_paused: BTreeSet<WorkspaceName>,
 }
 
 /// The leases that this daemon holds, as its heartbeats see them.
@@ -195,14 +198,20 @@ impl LeaseWatch {
             watched.entries.insert(workspace, entry);
         }
         watched.fenced = fenced;
+        watched.left_paused.clear();
         watched.space = Some(space);
         self.publish(&watched);
     }
 
-    /// Forget the Space, and with it the access to its store.
+    /// Forget the Space, and with it the access to its store. A pause lasts, because no check can
+    /// end it any more.
     pub(crate) fn clear(&self) {
         let mut watched = self.lock();
-        *watched = Watched::default();
+        let last = std::mem::take(&mut *watched);
+        let paused = last.entries.into_iter();
+        let paused = paused.filter(|(_, entry)| entry.phase == Phase::Paused);
+        watched.left_paused = last.left_paused;
+        watched.left_paused.extend(paused.map(|(name, _)| name));
         self.publish(&watched);
     }
 
@@ -433,6 +442,9 @@ impl LeaseGate for LeaseWatch {
         let now = self.clock.moment();
         let mut watched = self.lock();
         let has_stopped = self.stopped.is_cancelled();
+        if watched.left_paused.contains(workspace) {
+            return Writes::Refused;
+        }
         let Some(entry) = watched.entries.get_mut(workspace) else {
             // Not in the list yet: its lease was taken a moment ago.
             return Writes::Allowed;

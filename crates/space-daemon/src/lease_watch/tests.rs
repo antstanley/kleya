@@ -374,6 +374,22 @@ fn a_detached_space_is_forgotten() {
     assert!(!bench.watch.set_online(false));
 }
 
+/// The server takes what programs have written before the end of a grant, for a while.
+#[test]
+fn a_pause_outlasts_the_grant() {
+    let bench = Bench::new();
+    bench.pause();
+    assert_eq!(bench.writes("strict"), Writes::Refused);
+    for _ in 0..2 {
+        bench.watch.clear();
+        assert_eq!(bench.writes("strict"), Writes::Refused);
+        assert_eq!(bench.writes("other"), Writes::Allowed);
+    }
+    // Another grant begins anew.
+    bench.sync(bench.clock.moment(), &[]);
+    assert_eq!(bench.writes("strict"), Writes::Allowed);
+}
+
 #[test]
 fn the_status_tells_what_the_checks_found() {
     let bench = Bench::new();

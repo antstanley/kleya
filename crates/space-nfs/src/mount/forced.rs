@@ -19,7 +19,7 @@ use crate::{
     mount::{privileged, run_with_input},
     tasks::beside_tasks,
 };
-use space_core::{model::SpaceName, Result};
+use space_core::{model::SpaceName, Result, SpaceError};
 use std::{
     fmt, io,
     path::{Path, PathBuf},
@@ -91,18 +91,45 @@ pub async fn force_unmount_space(
     let Some((mountpoint, entry)) = find(mount, limit / 2).await? else {
         return Ok(None);
     };
-    if mount.token.is_none() && entry.has_server().await {
-        return Err(io_error(&format!(
-            "the earlier mount of space '{}' at '{}' has a server that still runs, so it is not \
-             removed by force",
-            mount.space,
-            mountpoint.display()
-        )));
+    if mount.token.is_none() {
+        if entry.has_server().await {
+            return Err(io_error(&format!(
+                "the earlier mount of space '{}' at '{}' is not removed by force, because a \
+                 program still answers at the address of its server; if that is not \
+                 'kleya-spaced', remove the mount with: {}",
+                mount.space,
+                mountpoint.display(),
+                command_for(Some(&entry), &mountpoint)
+            )));
+        }
+        // The kernel gives the number of its device to another mount once this one is gone.
+        let now = find(mount, left_until(deadline)?).await?;
+        if !now.is_some_and(|(_, now)| now == entry) {
+            return Err(io_error("the mount has changed while it was looked at"));
+        }
     }
     let is_refusing = end_calls(mount, &entry, deadline).await;
+    let removed = remove(mount, &entry, deadline).await;
+    removed.map_err(|err| {
+        let command = command_for(Some(&entry), &mountpoint);
+        let why = match err {
+            SpaceError::Io(err) => err.to_string(),
+            other => other.to_string(),
+        };
+        io_error(&format!("{why}; remove the mount with: {command}"))
+    })?;
+    let stuck = StuckMount { mountpoint, entry };
+    Ok((!is_refusing && stuck.entry.stays_in_use().await).then_some(stuck))
+}
+
+/// Unmount `entry`, again and again until it is gone. What was mounted before it stays.
+async fn remove(mount: OwnMount<'_>, entry: &Entry, deadline: Instant) -> Result<()> {
     let mut failure = None;
     // Asked again each time, so that nothing below it is unmounted as well.
-    while let Some((mountpoint, _)) = find(mount, left_until(deadline)?).await? {
+    while let Some((mountpoint, found)) = find(mount, left_until(deadline)?).await? {
+        if found != *entry {
+            return Err(io_error("another mount of the Space is below it"));
+        }
         if let Some(failure) = failure.take() {
             if Instant::now() + Duration::from_millis(FORCE_PAUSE_MS) >= deadline {
                 return Err(io_error(&format!("forced NFSv3 unmount {failure}")));
@@ -112,17 +139,21 @@ pub async fn force_unmount_space(
         let mut command = unmount_command(&mountpoint, true)?;
         failure = run_command(&mut command, left_until(deadline)?).await.err();
     }
-    let stuck = StuckMount { mountpoint, entry };
-    Ok((!is_refusing && stuck.entry.stays_in_use().await).then_some(stuck))
+    Ok(())
 }
 
 /// What a user has to run to remove the mount in this row of the mount table.
 pub(super) fn removal_command(row: &str, path: &Path) -> String {
-    let at = path.display();
+    command_for(Entry::read(row, path).as_ref(), path)
+}
+
+fn command_for(entry: Option<&Entry>, path: &Path) -> String {
+    // As one word of a shell, whatever is in it.
+    let at = path.display().to_string().replace('\'', r"'\''");
     if cfg!(not(target_os = "linux")) {
         return format!("umount -f '{at}'");
     }
-    let refuse = Entry::read(row, path).and_then(|entry| entry.refuse_command());
+    let refuse = entry.and_then(Entry::refuse_command);
     let refuse = refuse.map_or_else(String::new, |command| format!("{command}; "));
     format!("{refuse}sudo umount -f -l '{at}'")
 }
@@ -169,11 +200,15 @@ fn source<'a>(row: &'a str, path: &Path) -> Option<&'a str> {
 
 impl OwnMount<'_> {
     fn has_source(&self, source: &str) -> bool {
-        let export = source.rsplit_once(":/").map(|(_, export)| export);
-        let Some((space, token)) = export.and_then(|export| export.split_once('/')) else {
+        let Some((server, export)) = source.rsplit_once(":/") else {
             return false;
         };
-        space == self.space.as_str() && self.token.is_none_or(|own| own == token)
+        let Some((space, token)) = export.split_once('/') else {
+            return false;
+        };
+        // A file server on the network can export a directory of the same name.
+        let is_local = cfg!(not(target_os = "linux")) || server == "127.0.0.1";
+        is_local && space == self.space.as_str() && self.token.is_none_or(|own| own == token)
     }
 }
 
@@ -401,6 +436,27 @@ mod tests {
         assert!(!is_own("", "alpha", None));
         let without_token = ROW.replace("/alpha/00ff", "/alpha");
         assert!(!is_own(&without_token, "alpha", None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_of_a_file_server_is_not_its_own() {
+        for server in ["nas.example", "127.0.0.10", "10.0.0.1", "[::1]"] {
+            let row = ROW.replace(" 127.0.0.1:/", &format!(" {server}:/"));
+            assert_ne!(row, ROW);
+            assert!(!is_own(&row, "alpha", None), "{server}");
+        }
+    }
+
+    #[test]
+    fn a_command_for_the_user_names_the_path_as_one_word() {
+        let command = removal_command("", Path::new("/home/me/my work's"));
+        assert!(
+            command.ends_with(r"umount -f -l '/home/me/my work'\''s'")
+                || command == r"umount -f '/home/me/my work'\''s'",
+            "{command}"
+        );
+        assert_eq!(command.starts_with("sudo"), cfg!(target_os = "linux"));
     }
 
     #[cfg(target_os = "linux")]

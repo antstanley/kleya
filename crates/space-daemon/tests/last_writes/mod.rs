@@ -4,7 +4,8 @@
 use super::{daemon_options, refusal, unmounted_clean, wait_until, Node, Timed};
 use space_core::{
     limits::IPC_VERSION_V1,
-    model::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse},
+    model::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName},
+    SpaceError,
 };
 use space_daemon::{
     ipc::ipc_request,
@@ -167,6 +168,115 @@ async fn what_is_refused_after_the_grant_is_reported_and_the_rest_is_kept() {
     node.mounts.refuse_pages(false);
     assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
     assert!(t.has_file(&daemon, "late.txt").await);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+/// Whoever saw the grant live a moment ago has written nothing back, and must not go on as if it
+/// had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_that_meet_the_end_of_a_grant_do_not_cut_the_write_back_short() {
+    const CALLERS: usize = 32;
+    for seed in 0..20 {
+        let node = Node::new().await;
+        let limit = Duration::from_secs(60);
+        let (mut t, daemon) = with_late_file(seed, &node, limit).await;
+        let slow = node.mounts.writing_back.lock().await;
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..CALLERS {
+            let daemon = Arc::clone(daemon.daemon());
+            callers.spawn(async move {
+                while daemon.has_live_subkeys().await {
+                    daemon.evict_ended_grant_if_needed().await;
+                }
+            });
+        }
+        sleep(Duration::from_millis(20)).await;
+        end_grant(&mut t);
+        wait_until(PATIENCE, || async {
+            !daemon.daemon().has_live_subkeys().await
+        })
+        .await;
+        sleep(Duration::from_millis(50)).await;
+        assert!(!node.mounts.take_log().contains(&"force"), "round {seed}");
+        drop(slow);
+        until_unmounted(&daemon).await;
+        while callers.join_next().await.is_some() {}
+        assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+        assert!(t.has_file(&daemon, "late.txt").await);
+        daemon.shutdown().await.unwrap();
+        node.kleyad.stop().await;
+    }
+}
+
+/// Linux tells of a refusal once only, and whoever hears of it may not be there at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_is_reported_although_the_one_who_heard_of_it_gave_up() {
+    for (seed, is_early) in [(0xF0, false), (0xF1, true)] {
+        let node = Node::new().await;
+        let limit = Duration::from_secs(60);
+        let (mut t, daemon) = with_late_file(seed, &node, limit).await;
+        node.mounts.refuse_pages(true);
+        if is_early {
+            t.host.set(t.grant.1 - 1);
+            daemon.daemon().write_back_before_expiry().await;
+            node.mounts.refuse_pages(false);
+            assert_eq!(status(&daemon).await.1, None);
+            end_grant(&mut t);
+        } else {
+            let slow = node.mounts.unmounting.lock().await;
+            end_grant(&mut t);
+            // The first to notice the end, which waits for a while.
+            assert_eq!(status(&daemon).await.1, None);
+            node.mounts.refuse_pages(false);
+            drop(slow);
+        }
+        until_unmounted(&daemon).await;
+        let lost = status(&daemon).await.1.expect("something is lost");
+        assert!(lost.contains("refused some of it"), "{lost}");
+        daemon.shutdown().await.unwrap();
+        node.kleyad.stop().await;
+    }
+}
+
+/// Only what was written later can be lost then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_lost_if_only_the_unmount_fails() {
+    let node = Node::new().await;
+    let limit = Duration::from_secs(1);
+    let (mut t, daemon) = with_late_file(0xF2, &node, limit).await;
+    let never = node.mounts.unmounting.lock().await;
+    end_grant(&mut t);
+    wait_until(PATIENCE, || async {
+        node.mounts.take_log().contains(&"force")
+    })
+    .await;
+    drop(never);
+    until_unmounted(&daemon).await;
+    // `sync` of macOS does not wait, so only the unmount could have told.
+    let lost = status(&daemon).await.1;
+    assert_eq!(lost.is_some(), cfg!(target_os = "macos"), "{lost:?}");
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert!(t.has_file(&daemon, "late.txt").await);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_does_not_wait_for_the_last_writes() {
+    let node = Node::new().await;
+    let limit = Duration::from_secs(60);
+    let (mut t, daemon) = with_late_file(0xF3, &node, limit).await;
+    let slow = node.mounts.writing_back.lock().await;
+    end_grant(&mut t);
+    let workspace = WorkspaceName::new("agent-1").unwrap();
+    let flushed = timeout(PATIENCE, daemon.daemon().flush_workspace(&workspace)).await;
+    let refused = flushed.expect("it waits").unwrap_err();
+    assert!(
+        matches!(refused, SpaceError::GrantExpired { .. }),
+        "{refused}"
+    );
+    drop(slow);
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
 }

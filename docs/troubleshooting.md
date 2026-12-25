@@ -140,7 +140,7 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 
 - **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
 - **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges. It also runs `sudo -n tee /sys/fs/nfs/<DEVICE>/shutdown` before it removes a mount by force, so that no program keeps waiting for it. Without the right to do that, it tells you if one [still does](#programs-or-sync-hang-after-a-space-was-unmounted-by-force).
-- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` removes that mount and [goes on with your edits](spaces.md#what-stays-on-a-host). If it fails with `an earlier mount of space '<NAME>' is still at ...`, run the command that the message names and mount again.
+- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` removes that mount and [goes on with your edits](spaces.md#what-stays-on-a-host). If it fails with `an earlier mount of space '<NAME>' is still at ...`, or because a program still answers at the address of its server, run the command that the message names and mount again.
 
 ### macOS (`mount_nfs`)
 

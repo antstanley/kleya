@@ -52,7 +52,7 @@ use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, PoisonError},
+    sync::{atomic::AtomicBool, Arc, PoisonError},
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -360,8 +360,10 @@ pub struct SpaceDaemon {
     suspending: Mutex<()>,
     /// What programs have written before the end of a grant and could not be stored.
     lost_writes: std::sync::Mutex<Option<String>>,
-    /// What the last mount that was removed by force has left.
-    stuck_mount: std::sync::Mutex<Option<StuckMount>>,
+    /// Whether the server has refused some of it.
+    has_refused_writes: AtomicBool,
+    /// What mounts that were removed by force have left, the oldest first.
+    stuck_mounts: std::sync::Mutex<Vec<StuckMount>>,
     state: Mutex<DaemonState>,
 }
 
@@ -415,7 +417,8 @@ impl SpaceDaemon {
             attaching: Mutex::new(()),
             suspending: Mutex::new(()),
             lost_writes: std::sync::Mutex::default(),
-            stuck_mount: std::sync::Mutex::default(),
+            has_refused_writes: AtomicBool::new(false),
+            stuck_mounts: std::sync::Mutex::default(),
             state: Mutex::new(DaemonState::default()),
         }))
     }
@@ -511,7 +514,7 @@ impl SpaceDaemon {
         relay_url: Option<String>,
         direct_addrs: Vec<String>,
     ) -> Result<Arc<PeerClient>> {
-        self.evict_ended_grant_if_needed().await;
+        self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         self.mesh.connect_peer(peer, relay_url, direct_addrs).await
     }
 

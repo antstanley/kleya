@@ -241,7 +241,7 @@ impl SpaceDaemon {
     /// If another host has taken the workspace, its edits are stored in quarantine, and this
     /// fails with `LeaseFenced`.
     pub async fn flush_workspace(&self, workspace: &WorkspaceName) -> Result<Blake3Digest> {
-        self.evict_ended_grant_if_needed().await;
+        self.drop_ended_grant().await;
         let mut turn = self.flushes.turn(workspace).await;
         Box::pin(self.flush_by_turn(&mut turn.progress, workspace)).await
     }

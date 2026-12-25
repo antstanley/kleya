@@ -300,7 +300,11 @@ async fn only_a_dead_mount_of_the_space_is_removed_by_force() {
 
     let refused = force_unmount_space(served.own(own, None), LEFT_LIMIT).await;
     let refused = refused.unwrap_err().to_string();
-    assert!(refused.contains("still runs"), "{refused}");
+    assert!(refused.contains("still answers"), "{refused}");
+    // Another program can have the port of a server that is gone, and only the user can tell.
+    let command = format!("umount -f -l '{}'", served.mountpoint.display());
+    let command = command.replace(" -l", if cfg!(target_os = "linux") { " -l" } else { "" });
+    assert!(refused.ends_with(&command), "{refused}");
     // Mounts of another Space or server are not what is asked for, which is therefore gone.
     let wrong = "0".repeat(served.server.export_token().len());
     for foreign in [served.own(&other, None), served.own(own, Some(&wrong))] {

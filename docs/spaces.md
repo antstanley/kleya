@@ -163,7 +163,7 @@ Inside a mounted Space (for example `~/space/work/`), every path routes determin
 
 Direct file creation in `repo/` outside `.git/` and `.jj/` is forbidden (`NFS3ERR_ACCES`) — always edit inside a leased workspace under `ws/<ws>/`.
 
-**On macOS, extended attributes such as Finder tags are kept in files named `._<name>`**, as on every volume that has no attributes of its own. They stay with a workspace when it moves to another host. Git and `jj` do not add them, because `repo/.git/info/exclude` names them. Attributes cannot be set on `ws/<ws>/` itself and the other directories at the top. The NFS client of macOS also refuses to set the first attribute of a file if it has just listed the whole directory. `cp -R` then copies everything, reports `unable to copy extended attributes` and exits with status 1. Use `cp -X`, which leaves attributes out.
+**On macOS, extended attributes such as Finder tags are kept in files named `._<name>`**, as on every volume that has no attributes of its own. They stay with a workspace when it moves to another host. Git and `jj` do not add them, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. Attributes cannot be set on `ws/<ws>/` itself and the other directories at the top. The NFS client of macOS also refuses to set the first attribute of a file if it has just listed the whole directory. `cp -R` then copies everything, reports `unable to copy extended attributes` and exits with status 1. Use `cp -X`, which leaves attributes out.
 
 ### `.spaceignore` and local scratch
 

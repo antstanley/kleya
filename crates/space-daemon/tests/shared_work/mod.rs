@@ -412,10 +412,6 @@ async fn attributes_of_macos_move_with_a_workspace_and_are_not_committed() {
         a.release("agent-1").await;
         b.attach("agent-1", false).await;
         assert_eq!(b.served(path).await, content);
-        let shown = b
-            .try_sh(&format!("cat {path}; ls -la ws/agent-1/new"))
-            .await;
-        eprintln!("the mount of the other host: {shown:?}");
         a.stop().await;
         b.stop().await;
     }

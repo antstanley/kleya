@@ -959,6 +959,13 @@ async fn a_tree_can_be_copied_into_every_directory_of_a_space() {
         let refused = run("bash", &["-ec", &script]).await;
         assert!(!refused.status.success(), "{target}");
     }
+    // A mode without any right locks nobody out, whatever `cp` has taken it from.
+    let script = format!(
+        "cd {root}; chmod 0 ws repo repo/.git .; ls ws repo; echo y > ws/dev/after; \
+         cat ws/dev/after; mkdir repo/.git/after; chmod 755 . ws repo repo/.git"
+    );
+    let shown = run_ok("bash", &["-ec", &script]).await;
+    assert!(shown.contains("dev\n") && shown.ends_with("y\n"), "{shown}");
     unmount(&space.mountpoint).await;
     space.server.shutdown().await;
 }

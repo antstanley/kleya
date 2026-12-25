@@ -192,7 +192,8 @@ impl OsMounts for FakeMounts {
     async fn unmount(&self, _mountpoint: &Path, limit: Duration) -> Result<()> {
         assert!(!limit.is_zero());
         self.host().log.push("unmount");
-        let _ended = self.unmounting.lock().await;
+        let ended = tokio::time::timeout(limit, self.unmounting.lock()).await;
+        let _ended = ended.map_err(|_| failure("the unmount was stopped"))?;
         let mut host = self.host();
         if host.busy {
             let busy = io::Error::new(io::ErrorKind::ResourceBusy, "the mountpoint is busy");
