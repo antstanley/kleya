@@ -269,7 +269,7 @@ kleya space ws list work
 Inside `~/space/work/`:
 - `ws/main/` is your exclusively leased working tree (`jj` workspace and/or `git` worktree). Paths inside `ws/<ws>/` matching `.spaceignore` (such as `target/`, `node_modules/`, `*.local`, `.env.local`) stay strictly host-local (Slice 4) and are never uploaded.
 - `artifacts/` holds finished files. A file that is renamed into it is published and read-only, which `kleya space artifact publish` does for you (`kleya space artifact publish/list/get`).
-- `shared/claims/` lets agents on several hosts [claim tasks](spaces.md#claiming-tasks-in-sharedclaims), so that no two do the same one. Other files in `shared/` stay on the host.
+- `shared/claims/` lets agents on several hosts [claim tasks](spaces.md#claiming-tasks-in-sharedclaims), so that no two do the same one. Other files in `shared/` are the same on every host.
 
 ### Attach the Space to a remote Node
 
@@ -291,7 +291,7 @@ kleya space unmount work
 kleya terminate dev
 ```
 
-`kleya terminate` unmounts the Spaces on the Node first, which stores the edits in their workspaces and the commits made there. Stashes, tags and `shared/` [stay on the Node](spaces.md#what-stays-on-a-host) and are lost. If a Space does not confirm that its edits are stored, the command keeps the Node and asks, also with `--yes`.
+`kleya terminate` unmounts the Spaces on the Node first, which stores the edits in their workspaces and the commits made there. Stashes [stay on the Node](spaces.md#what-stays-on-a-host) and are lost, and so are tags if the Node is limited to workspaces. If a Space does not confirm that its edits are stored, the command keeps the Node and asks, also with `--yes`.
 
 ## 6. Update Kleya
 

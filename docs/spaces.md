@@ -157,13 +157,13 @@ Inside a mounted Space (for example `~/space/work/`), every path routes determin
 | Path | Consistency slice | Behavior |
 |---|---|---|
 | `repo/.git/objects/`, `repo/.jj/repo/{store,op_store,index}/`, `artifacts/` | **Slice 1 — Union-CAS** | Append-only content-addressed objects (FastCDC 16–256 KiB chunks, 64 KiB average, bundled into 8–16 MiB `.spack` packlets, files up to 1 KiB inline). `artifacts/` is publish-once and read-only once committed. |
-| `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Each host has its own refs, which other hosts see [below the name of its workspace](#commits-of-other-hosts). Files in `shared/claims/` are [claims](#claiming-tasks-in-sharedclaims), which the bucket decides for all hosts. The rest of `shared/` refuses to create exclusively, rename and remove while offline. `allowed_signers` is a virtual read-only OpenSSH signers file. |
+| `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Branches and tags are [merged between hosts](#branches-that-all-hosts-share) with access to the whole Space, and those of other hosts appear [below the name of their workspace](#commits-of-other-hosts). Files in `shared/claims/` are [claims](#claiming-tasks-in-sharedclaims). In the rest of `shared/`, the bucket decides who creates a file exclusively, renames or removes, so these fail while offline. `allowed_signers` is a virtual read-only OpenSSH signers file. |
 | `ws/<ws>/...`, `repo/.git/worktrees/<ws>/...` | **Slice 3 — Leased workspace** | Single-writer checkout governed by an exclusive `WorkspaceLease` with monotonically increasing `epoch`. Edits are [stored in the bucket](#when-edits-are-stored) in the background, as encrypted snapshots and `.spack` uploads. |
 | `.spaceignore` matches inside `ws/<ws>/` | **Slice 4 — Local scratch** | Strictly host-local NVMe storage; never uploaded to S3 or replicated to peers. (Top-level paths outside `repo/`, `ws/`, `artifacts/`, and `shared/` are read-only.) |
 
 Direct file creation in `repo/` outside `.git/` and `.jj/` is forbidden (`NFS3ERR_ACCES`) — always edit inside a leased workspace under `ws/<ws>/`.
 
-**On macOS, extended attributes such as Finder tags are kept in files named `._<name>`**, as on every volume that has no attributes of its own. They stay with a workspace when it moves to another host. Git and `jj` do not add them, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. Attributes cannot be set on `ws/<ws>/` itself and the other directories at the top. The NFS client of macOS also refuses to set the first attribute of a file if it has just listed the whole directory. `cp -R` then copies everything, reports `unable to copy extended attributes` and exits with status 1. Use `cp -X`, which leaves attributes out.
+**On macOS, extended attributes such as Finder tags are kept in files named `._<name>`**, as on every volume that has no attributes of its own. They stay with a workspace when it moves to another host, and in `shared/` all hosts have them. Git and `jj` do not add them, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. Attributes cannot be set on `ws/<ws>/` itself and the other directories at the top. The NFS client of macOS also refuses to set the first attribute of a file if it has just listed the whole directory. `cp -R` then copies everything, reports `unable to copy extended attributes` and exits with status 1. Use `cp -X`, which leaves attributes out.
 
 ### `.spaceignore` and local scratch
 
@@ -209,9 +209,39 @@ kleya space ws release work agent-1
 kleya space ws attach work agent-1 --takeover
 ```
 
+### Branches that all hosts share
+
+**A host with access to the whole Space shares its branches, tags, `jj` operations, artifacts and the files in `shared/`.** That is your own machine, and a Node that you attached with [`--shared-write`](#what-a-node-may-change). If you commit to `main` on your laptop, `main` moves on every other host, without a push or fetch. A host that is limited to workspaces with `--ws` sees all of this, but [changes none of it](#commits-of-other-hosts).
+
+- **If two hosts change a branch at once**, and neither commit contains the other, the one that is stored first keeps the name. The other is at `space-diverged/<branch>-<host>` on every host. Merge it into the branch, and it disappears. With `git` and `jj` together, [use one of these two ways](#merging-a-branch-that-has-diverged).
+- **A branch that you have checked out never moves under your files.** If another host has moved it, the new value is at `space-shared/<branch>`. Merge or rebase onto it when you want it.
+- **If two hosts change the same file** in `shared/`, or publish different artifacts under one name, the second one is kept as `<name>.conflict-<host>`.
+- **It usually takes less than a minute** to reach other hosts, as described [below](#commits-of-other-hosts). No workspace is needed.
+- Stashes, hooks, and settings such as remotes stay on their host, and so does an artifact that was written directly to its path. Write it under another name and rename it, or use `kleya space artifact publish`.
+
+`kleya space status` shows when shared data was last stored and received, and lists the copies.
+
+#### Merging a branch that has diverged
+
+With `git`:
+
+```bash
+git merge space-diverged/main-3f9c1a2b
+jj git import                          # only if you use jj too
+```
+
+With `jj`, import first. Without that, `jj git export` refuses the branch with `Ref was in a conflicted state from the last import`:
+
+```bash
+jj git import
+jj new main space-diverged/main-3f9c1a2b -m "merge"
+jj bookmark set main
+jj git export
+```
+
 ### Commits of other hosts
 
-What you commit in a workspace on one host appears in the repository of every other host that has the Space mounted, without a push or fetch. Look for it below the name of the workspace:
+This is how the work of a host appears that is limited to workspaces, such as a Node attached with `--ws`. What you commit in a workspace on one host appears in the repository of every other host that has the Space mounted, without a push or fetch. Look for it below the name of the workspace:
 
 ```bash
 git branch -r --list 'space/*'
@@ -224,10 +254,10 @@ git merge space/agent-1/feature
 With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@space` and `agent-1/head@space`.
 
 - **It usually takes less than a minute.** The commit is stored with the next [flush of the workspace](#when-edits-are-stored), at the latest after about 30 seconds. Other hosts hear of it at once if they are connected, and otherwise look every 30 seconds. Large objects take as long as they need to download.
-- **A host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.
-- **Nobody moves your branches.** Hosts do not merge by themselves. `main` on your host is yours until you change it.
+- **Such a host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.
+- **It moves no branch of yours.** You decide what of its work you merge.
 - **Artifacts** of other hosts are in `artifacts/.ws/<ws>/`, which is read-only. A file reaches other hosts once it is renamed into place: write it under another name, such as `artifacts/.report.tmp`, and then `mv` it. One written directly to its path may be incomplete, so it stays on its host.
-- **Some things stay on their host:** tags, stashes, hooks, Git settings such as remotes, and everything in `shared/`. A branch named `head` stays too, and so do artifacts that were not renamed into place. `kleya space status` names all of these after `local_only=`, except what is in `shared/`.
+- **Some things stay on their host:** tags, stashes, hooks, Git settings such as remotes, and `shared/`, which is read-only there except for claims. A branch named `head` stays too, and so do artifacts that were not renamed into place. `kleya space status` names them after `local_only=`.
 
 **When another host attaches the workspace**, it goes on where the last one stopped: with the files, the branch, what was staged, an unfinished rebase, and the history of `jj operation log`. If both hosts have changed a branch differently, yours stays and the other one is kept as `space-diverged/<branch>-<host>`. An artifact with other content becomes `<name>.conflict-<host>`. `kleya space status` lists both until you delete them. If the operations of `jj` on both hosts exclude each other, yours stay. Then make a new `jj` workspace from the branch that you need. Work that had no bookmark is at `space-diverged/<ws>-<host>`. The repositories of submodules stay on their host. On the new one, Git fails with `not a git repository` until you delete the file `.git` in the directory of each submodule and run `git submodule update --init`.
 
@@ -262,7 +292,7 @@ kleya space artifact list work --json
 kleya space artifact get work ci/pr-42/coverage.tar.zst ./coverage.tar.zst
 ```
 
-`publish` copies the file completely before it appears under its key. If the copy fails, the disk is full or you press Ctrl-C, the key keeps its earlier version. The same happens if the file changes while it is copied. Publish to an existing key to replace it, also while a program reads the earlier version. A published file is read-only and cannot be removed or renamed by itself.
+`publish` copies the file completely before it appears under its key. If the copy fails, the disk is full or you press Ctrl-C, the key keeps its earlier version. The same happens if the file changes while it is copied. Publish to an existing key to replace it, also while a program reads the earlier version. A published file is read-only and cannot be renamed. On a host with access to the whole Space you can remove it, for all hosts.
 
 You can also publish without `kleya`: write the file or a whole directory under another name, and rename it into place.
 
@@ -274,7 +304,20 @@ mv .tmp-v1.4 v1.4
 
 A file that you write directly to its final path is not published, because nobody can tell when it is complete. `list` leaves it out and says so on stderr.
 
-Files under `<mountpoint>/shared/` [stay on the host](#what-stays-on-a-host) that wrote them, except those in `shared/claims/`.
+### Files in `shared/`
+
+Files under `<mountpoint>/shared/` are the same on every host. Hosts with access to the whole Space can change them, and others can read them. To hand something over to agents on other hosts, write it under another name and rename it:
+
+```bash
+echo "$RESULT" > shared/result.tmp
+mv shared/result.tmp shared/result
+```
+
+- **Creating a file exclusively, `mkdir`, links, renames and removals are decided by the bucket**, so of several hosts exactly one succeeds. The others get the error of a local disk, such as `File exists` or `No such file or directory`, or on macOS `Permission denied`. When the command returns, the change is stored, and what others find under a new name is complete. That takes a few tenths of a second.
+- They fail with `Input/output error` if the bucket does not answer within 10 seconds or you are offline. The change can still have taken effect, so look before you repeat it.
+- **Changes of the content** of a file are stored in the background, usually within half a minute, and also work offline. With tens of thousands of files in `shared/`, each creation or removal takes a second or more, so keep large collections in `artifacts/` or a workspace. Appending to one file from several hosts makes `.conflict-` copies: give each agent a file of its own.
+
+To let agents choose tasks, use claims, which end with the access of the host. A file in the rest of `shared/` stays until somebody removes it.
 
 ### Claiming tasks in `shared/claims/`
 
@@ -353,13 +396,13 @@ kleya space attach work --node dev --ws agent-1 --ws agent-2  # two; the first o
 kleya space attach work --node dev --shared-write             # the whole Space
 ```
 
-With `--shared-write`, the Node is not limited: everything that uses the Space there can change any workspace. Give it only to a Node that needs it. `kleya launch --space` and `kleya node harness --space` take one `--ws`, by default `main`, and `--shared-write`. `kleya space members work` shows what each host may change. Your own machine can always change everything: it has the root key.
+With `--shared-write`, the Node is not limited: everything that uses the Space there can change any workspace, and the [branches, tags, artifacts and `shared/`](#branches-that-all-hosts-share) of all hosts. A branch or file that is deleted there is deleted on every host. Give it only to a Node that needs it. Without it, the Node can read shared data but not change it, except for [claims](#claiming-tasks-in-sharedclaims). `kleya launch --space` and `kleya node harness --space` take one `--ws`, by default `main`, and `--shared-write`. `kleya space members work` shows what each host may change. Your own machine can always change everything: it has the root key.
 
-**The limit protects changes, not secrets.** Other hosts do not accept a workspace from a Node that may not change it. The commits, branches and artifacts that the Node makes do reach them, [under the name of a workspace](#commits-of-other-hosts) that it may change. The Node can still read the whole Space, and with its access to the bucket it can delete or overwrite objects. Put work that must be kept apart from a Node into another Space.
+**The limit protects changes, not secrets.** Other hosts do not accept a workspace or shared data from a Node that may not change it. The commits, branches and artifacts that the Node makes do reach them, [under the name of a workspace](#commits-of-other-hosts) that it may change. The Node can still read the whole Space, and with its access to the bucket it can delete or overwrite objects. Put work that must be kept apart from a Node into another Space.
 
 **Renew a grant before it ends** by repeating `kleya space attach`, with a longer time if you like (`--grant-ttl-hours`, at most 720). Repeat every other option too, because each attach sets them anew: without `--shared-write` the Node loses full access, and without `--site` its label. The command says on stderr what the Node loses. The last grant is replaced, not revoked: whoever has tampered with the Node could go on using it until it ends. If you no longer trust a Node, [remove it](#removing-a-member) instead.
 
-**A workspace that the new grant leaves out** becomes read-only on the Node. The Node stores its edits, commits and branches first. If the new grant does not take effect, the Node goes on with the last one. If it cannot, for example because the bucket does not answer, it keeps them, and the command says so. Until they are stored, `kleya space unmount` on the Node fails, and with `--force` it keeps the local store. Attach again with a `--ws` for that workspace too, and the Node goes on where it was. Before another host can use the workspace, it has to [take it over](#lease-heartbeats-and-offline-modes) with `kleya space ws attach work <ws> --takeover`: the Node cannot release what it may not change.
+**A workspace that the new grant leaves out** becomes read-only on the Node. The Node stores its edits, commits and branches first. If the new grant does not take effect, the Node goes on with the last one. If it cannot, for example because the bucket does not answer, it keeps them, and the command says so. Until they are stored, `kleya space unmount` on the Node fails, and with `--force` it keeps the local store. Attach again with a `--ws` for that workspace too, and the Node goes on where it was. A Node that loses full access stores its shared data first in the same way. If it cannot, its commits and artifacts go out with a workspace that it may still change, and other changes in `shared/` wait until it has full access again. Before another host can use the workspace, it has to [take it over](#lease-heartbeats-and-offline-modes) with `kleya space ws attach work <ws> --takeover`: the Node cannot release what it may not change.
 
 ## Removing a member
 
@@ -555,13 +598,16 @@ kleya space recover work --copied
 
 # Repair one workspace whose lease hosts refuse or whose stored files are incomplete
 kleya space recover work --ws agent-1
+
+# Repair the shared branches, artifacts and files
+kleya space recover work --shared
 ```
 
-Both repairs ask first and need a terminal. If there is nothing to repair, they change nothing.
+All repairs ask first and need a terminal. If there is nothing to repair, they change nothing.
 
 Use `--copied` only for a bucket that you have copied or restored. For the time of the copy it relies on the time that each record gives for itself, which a former member who can still write to the bucket could choose.
 
-Each host remembers the newest lease it has accepted for each workspace. If the bucket later has an older one or none, the host refuses it, keeps your local edits, and prints a command with `--mark`. Copy that command as it stands to the machine with the root key. Run it before the next `kleya space gc`, which may delete the snapshot that is to be restored.
+Each host remembers the newest lease it has accepted for each workspace, and the newest record of the shared data. If the bucket later has an older one or none, the host refuses it, keeps your local edits, and prints a command with `--mark`. Copy that command as it stands to the machine with the root key. Run it before the next `kleya space gc`, which may delete the snapshot that is to be restored.
 
 ### Repairing one workspace
 
@@ -584,11 +630,19 @@ The next `kleya space gc` may delete the snapshot that was replaced. Copy out wh
 
 The check downloads no file content, but reads the header of every packlet: about 262,000 requests for 1 TiB, and three times that for a repair.
 
+### Repairing shared data
+
+**First mount the Space on a host that had it before, with access to the whole Space.** Such a host stores what it has again by itself, and usually nothing is lost. Look at the `shared` line of `kleya space status` there.
+
+If there is no such host, run `kleya space recover work --shared` on the machine with the root key. It repairs two records together: `union-cas` (commits, `jj` operations and artifacts) and `coord` (branches, tags and `shared/`). It works like the repair of a workspace: it says what fails, what is lost and which snapshots it would restore, and asks. `--accept-loss` restores what can be read. A branch whose commits are lost is then not shown on any host, and `status` names it. What hosts that are limited to workspaces have committed is stored with their workspaces, and is not affected.
+
+A host that has newer data stores it again once it is mounted.
+
 ### Moving a Space to another bucket
 
 Copying objects gives them a new modification time, so hosts refuse them until you accept the copy.
 
-1. Stop all writers. Run `kleya space recover work` on the old bucket. Repair each lease it reports with `--ws`, and delete every other object it reports.
+1. Stop all writers. Run `kleya space recover work` on the old bucket. Repair each lease it reports with `--ws` and records under `roots/` with `--shared`, and delete every other object it reports.
 2. Create the new bucket without access for former members, and copy the objects. Outside `snapshots/` and `packlets/`, use single-request copies: an object copied in parts is refused.
 3. Set `bucket`, and `prefix`, `endpoint_url` and `region` if they change, in `~/.config/kleya/spaces/work.json`.
 4. Run `kleya space recover work --copied`, then mount or attach the Space again on each host.
@@ -644,7 +698,7 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 `kleya space status work` shows each workspace as `clean`, `pending`, `flushing`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
 
-**Commits and artifacts are stored with a workspace.** Commits, branches and files that were renamed into place in `artifacts/` go to the bucket with the next flush of a workspace that the host holds, and [other hosts see them](#commits-of-other-hosts). `shared/` is never uploaded, except [`shared/claims/`](#claiming-tasks-in-sharedclaims), and tags, stashes and Git settings are not either. A host that holds no workspace uploads nothing. If something is on this host only, the local store is kept after every unmount, `status` lists the directory as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names it, because it is lost with the Node.
+**Commits, artifacts and `shared/` are stored too**, by a host [with access to the whole Space](#branches-that-all-hosts-share) even if it holds no workspace. A host that is limited to workspaces stores its commits, branches and artifacts with the next flush of a workspace that it holds, and [other hosts see them](#commits-of-other-hosts). Its tags stay on it. Stashes and Git settings stay on every host. If something is on this host only, the local store is kept after every unmount, `status` lists the directory as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names it, because it is lost with the Node.
 
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes the quarantine and whatever else is on this host only, so rescue that first. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
 
@@ -654,7 +708,7 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host.
 
-What programs have written shortly before is saved on the host first. In that time, up to 45 seconds, files of the Space can no longer be read, and `kleya space mount` asks you to repeat it. If something could not be saved, `kleya space status` and the next `kleya space mount` say `not all that programs had written to ... was stored when the grant ended`. Then check the files that you wrote last. You avoid all this by mounting the Space again before the grant expires.
+What programs have written shortly before is saved on the host first. In that time, up to 45 seconds, files of the Space can no longer be read, creating, renaming and removing files in `shared/` can fail with `Input/output error`, and `kleya space mount` asks you to repeat it. Changes in `shared/` that were not stored yet are stored after the next mount. If something could not be saved, `kleya space status` and the next `kleya space mount` say `not all that programs had written to ... was stored when the grant ended`. Then check the files that you wrote last. You avoid all this by mounting the Space again before the grant expires.
 
 To go on, mount the Space again with the same `--mountpoint`. For a Node, name every workspace that it had, or repeat `--shared-write`:
 

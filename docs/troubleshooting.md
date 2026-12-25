@@ -204,8 +204,10 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 
-- **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host holds no workspace, attach one: commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, so other hosts do not see its bookmarks, and `local_only=repository: …` that the repository has a format that cannot be shared. `local_only=artifacts/<file>` means that the file was written directly to its path: rename it, for example with `mv`, to publish it.
+- **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host is limited to workspaces and holds none, attach one: its commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, so other hosts do not see its bookmarks, and `local_only=repository: …` that the repository has a format that cannot be shared. `local_only=artifacts/<file>` means that the file was written directly to its path: rename it, for example with `mv`, to publish it.
 - **On the other host**, `last_error` names a contribution that could not be shown, for example because an object is damaged or Git holds a lock on the ref. It is tried again by itself, at the latest after ten minutes. `large objects are still being fetched` is no failure: files larger than 10 MiB arrive after the other commits.
+
+- **If the branch did not move although the commits are there**, it is checked out on that host. Its new value is at `space-shared/<branch>`. A branch that both hosts had changed is at `space-diverged/<branch>-<host>`. See [Branches that all hosts share](spaces.md#branches-that-all-hosts-share).
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
 
@@ -245,6 +247,10 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
    ```
 4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Commits that this host has not stored yet go out with the next workspace that it attaches, so attach one and wait for `state=clean` in the `shared` line of `kleya space status <SPACE>`. Once you have rescued your edits, `kleya space unmount <SPACE> --discard` deletes the quarantine and everything else that is only on this host.
 
+### `Ref was in a conflicted state from the last import`
+
+Two hosts have changed a branch, and `jj git export` does not write it until you have imported. Nothing is lost. Run `jj git import`, set the bookmark again and export. See [Merging a branch that has diverged](spaces.md#merging-a-branch-that-has-diverged).
+
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
 ### `record '<key>' refused` because of its time
@@ -258,6 +264,7 @@ Records in the bucket count only if the store received them while their writer's
 2. Use the repair that fits:
    - Many records with `reason=time`, after the bucket was copied or restored: `kleya space recover <SPACE> --copied`. See [Moving a Space to another bucket](spaces.md#moving-a-space-to-another-bucket).
    - A key under `leases/`: `kleya space recover <SPACE> --ws <WS>`. The key does not show the workspace's name. The command prints the name on stderr if the lease can still be read. It is also the workspace that you were attaching or flushing when the host refused the lease.
+   - A key under `roots/`: [repair the shared data](spaces.md#repairing-shared-data).
    - Another key: delete the object, once you know what wrote it. For `quarantine/`, rescue the edits first.
 
 ### `the stored lease of workspace '<ws>' ...` is missing or older
@@ -366,6 +373,8 @@ Objects are gone from the bucket, for example because of a lifecycle rule or a m
    ```
 4. Add `--accept-loss` only if no complete snapshot is left, or if the newer changes matter more to you than the lost files.
 5. Attach the workspace again and copy the rescued files back.
+
+For a key under `roots/`, the shared branches, artifacts or files are affected. [Repair the shared data](spaces.md#repairing-shared-data) instead.
 
 A `quarantine/` record whose snapshot is gone cannot be repaired. Delete the object from the bucket.
 
