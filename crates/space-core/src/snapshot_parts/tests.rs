@@ -6,6 +6,40 @@ use crate::{
     model::{IrohEndpointId, KeyId, SliceKind, SpaceId, WorkspaceName},
 };
 
+/// The objects of a snapshot, before anything is made of them.
+#[derive(Clone)]
+struct Objects {
+    top: SnapshotBundle,
+    parts: BTreeMap<Blake3Digest, SnapshotBundle>,
+}
+
+impl Objects {
+    /// Read the snapshot with those of its parts that are what it says.
+    fn read(&self) -> StoredSnapshot {
+        let mut stored = StoredSnapshot::new(self.top.clone()).unwrap();
+        for (digest, part) in &self.parts {
+            let _ = stored.add(*digest, part.clone());
+        }
+        stored
+    }
+
+    fn contribution(&self) -> Result<SnapshotBundle> {
+        self.read().contribution()
+    }
+
+    fn whole(&self) -> Result<SnapshotBundle> {
+        self.read().whole()
+    }
+
+    fn rest(&self) -> Result<(SnapshotBundle, u64)> {
+        self.read().rest()
+    }
+
+    fn part(&self, digest: &Blake3Digest) -> ContributionListing {
+        self.read().into_parts().remove(digest).unwrap()
+    }
+}
+
 struct Writer {
     keys: SpaceDomainKeys,
     signer: HybridSigningKeyPair,
@@ -36,18 +70,18 @@ impl Writer {
         )
     }
 
-    fn store(&self, tree: &SnapshotTree) -> StoredSnapshot {
+    fn store(&self, tree: &SnapshotTree) -> Objects {
         let sealed = seal_snapshot(&self.keys, tree, |content| self.sign(content)).unwrap();
         let open = |bytes: &[u8]| decode_snapshot(&self.keys, bytes).unwrap();
         assert_eq!(Blake3Digest::hash(&sealed.top), sealed.digest);
-        StoredSnapshot {
+        Objects {
             top: open(&sealed.top),
             parts: sealed.parts.iter().map(|(d, it)| (*d, open(it))).collect(),
         }
     }
 
     /// Replace the part `digest` by one with the content of `bundle` that this writer signs.
-    fn replace(&self, stored: &mut StoredSnapshot, digest: Blake3Digest, bundle: &SnapshotBundle) {
+    fn replace(&self, stored: &mut Objects, digest: Blake3Digest, bundle: &SnapshotBundle) {
         let content = files_content(SnapshotRoots::from(&bundle.header));
         let header = self.sign(content).unwrap();
         let part = SnapshotBundle {
@@ -263,7 +297,7 @@ fn a_contribution_that_is_not_what_was_signed_is_refused() {
     let writer = Writer::new();
     let mut stored = writer.store(&tree(200));
     let part = stored.top.header.parts[0];
-    let listing = stored.read_part(&part).unwrap();
+    let listing = stored.part(&part);
     let first = listing.paths().next().unwrap().to_owned();
     let fewer = ContributionListing::read(
         (
@@ -291,7 +325,7 @@ fn a_contribution_that_is_not_what_was_signed_is_refused() {
     };
     writer.replace(&mut stored, part, &forged);
     assert_eq!(
-        stored.read_part(&part).unwrap().paths().count(),
+        stored.part(&part).paths().count(),
         listing.paths().count() - 1
     );
     let refused = stored.contribution().unwrap_err();
@@ -364,4 +398,126 @@ fn a_large_contribution_does_not_make_the_snapshot_large() {
         [tree.roots.root_tree]
     )
     .is_err());
+}
+
+/// A writer can name parts that together have more than anybody may store, or a few directories
+/// again and again below long names. Nobody reads more than the limit of that.
+#[test]
+fn a_reader_stops_at_the_limit_of_a_contribution() {
+    let writer = Writer::new();
+    let mut tables = Tables::default();
+    // Each level names the one below it several times.
+    let mut dir = tables.dir(vec![tables_file("x")]);
+    for _ in 0..16 {
+        let entries = (0..3).map(|n| dir_entry(&format!("{n}{}", "n".repeat(249)), dir));
+        dir = tables.dir(entries.collect());
+    }
+    let read = ContributionListing::read((&tables.0.directories, &tables.0.manifests), &dir);
+    let refused = read.unwrap_err();
+    assert!(
+        matches!(refused, SpaceError::PayloadTooLarge { .. }),
+        "{refused}"
+    );
+
+    // Parts of a legal size, one more than fit.
+    let large = InodeEntry {
+        payload: InodePayload::Symlink {
+            target: "t".repeat(4_000),
+        },
+        ..tables_file("link")
+    };
+    let mut objects = writer.store(&tree(0));
+    let mut parts = Vec::new();
+    let each = 1_000 * (192 + "artifacts/000-0000".len() + 4_000);
+    for n in 0..=CONTRIBUTION_BYTES_MAX / each {
+        let mut tables = Tables::default();
+        let links = (0..1_000).map(|at| InodeEntry {
+            name: format!("{n:03}-{at:04}"),
+            ..large.clone()
+        });
+        let artifacts = tables.named_dir("artifacts", links.collect());
+        let root = tables.dir(vec![artifacts]);
+        let part = SnapshotBundle {
+            header: writer.sign(files_content(root.into())).unwrap(),
+            directories: tables.0.directories,
+            manifests: tables.0.manifests,
+        };
+        parts.push((Blake3Digest::hash(&n.to_be_bytes()), part));
+    }
+    parts.sort_by_key(|(digest, _)| *digest);
+    objects.top.header.parts = parts.iter().map(|(digest, _)| *digest).collect();
+    let mut stored = StoredSnapshot::new(objects.top).unwrap();
+    let mut is_full = false;
+    for (digest, part) in parts {
+        assert!(!is_full, "only the last one is too much");
+        match stored.add(digest, part) {
+            Ok(()) => {}
+            Err(SpaceError::PayloadTooLarge { .. }) => is_full = true,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(is_full);
+}
+
+/// What two parts have, or what lies in a file of another one, is lost for a repair. It is an error
+/// for everybody else.
+#[test]
+fn a_repair_leaves_out_parts_that_do_not_fit_together() {
+    let writer = Writer::new();
+    for name in ["00000", "00000/x"] {
+        let mut stored = writer.store(&tree(200));
+        let mut listing = Tables::default();
+        let (first, rest) = name.split_once('/').unwrap_or((name, ""));
+        let file = tables_file(if rest.is_empty() { first } else { rest });
+        let entry = if rest.is_empty() {
+            file
+        } else {
+            listing.named_dir(first, vec![file])
+        };
+        let artifacts = listing.named_dir("artifacts", vec![entry]);
+        let root = listing.dir(vec![artifacts]);
+        let part = SnapshotBundle {
+            header: writer.sign(files_content(root.into())).unwrap(),
+            directories: listing.0.directories,
+            manifests: listing.0.manifests,
+        };
+        let digest = Blake3Digest::hash(name.as_bytes());
+        stored.top.header.parts.push(digest);
+        stored.top.header.parts.sort_unstable();
+        stored.parts.insert(digest, part);
+        assert!(stored.whole().is_err(), "{name}");
+        let (rest, lost) = stored.rest().unwrap();
+        assert_eq!(lost, 1, "{name}");
+        assert_ne!(paths(&rest).len(), 0, "{name}");
+    }
+}
+
+fn tables_file(name: &str) -> InodeEntry {
+    build_file_entry(name, 0o644, 0, b"small").unwrap().entry
+}
+
+fn dir_entry(name: &str, children_blake3: Blake3Digest) -> InodeEntry {
+    InodeEntry {
+        name: name.into(),
+        mode: 0o755,
+        size: 0,
+        mtime_ns: 0,
+        payload: InodePayload::Dir { children_blake3 },
+    }
+}
+
+/// Readers accept exactly what writers may store.
+#[test]
+fn the_limit_of_a_contribution_is_the_same_for_readers() {
+    let mut tables = Tables::default();
+    let artifacts = tables.named_dir("artifacts", vec![tables_file("a")]);
+    let root = tables.dir(vec![artifacts]);
+    let listing = ContributionListing::read((&tables.0.directories, &tables.0.manifests), &root);
+    let listing = listing.unwrap();
+    let most = CONTRIBUTION_BYTES_MAX - listing.size();
+    for (before, fits) in [(most - 1, true), (most, true), (most + 1, false)] {
+        let size = size_with(before, &listing);
+        assert_eq!(size.ok(), fits.then_some(before + listing.size()));
+    }
+    assert!(size_with(usize::MAX, &listing).is_err());
 }

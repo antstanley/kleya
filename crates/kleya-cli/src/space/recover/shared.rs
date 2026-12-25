@@ -1,6 +1,6 @@
 //! `kleya space recover <name> --shared`: replace the roots of the shared slices that fail.
 
-use super::{count_parts, list_lost_files, short_endpoint, utc_minute, without_lost};
+use super::{list_lost, short_endpoint, utc_minute, without_lost, LostParts};
 use crate::{
     output,
     space::{
@@ -160,18 +160,13 @@ fn describe(plan: &RootPlan) -> Vec<String> {
         lines.push("  no mark is known here, so a newer root may have existed".into());
     }
     if plan.loses() {
-        let from = "a snapshot of it".to_owned();
-        lines.extend(list_lost_files(
-            plan.lost_files_total,
-            &plan.lost_files,
-            &from,
-        ));
-        if plan.lost_parts > 0 {
-            lines.push(format!(
-                "  and all files that {} of its listing named",
-                count_parts(plan.lost_parts)
-            ));
-        }
+        let parts = LostParts {
+            count: plan.lost_parts,
+            of: "its listing",
+            named: "files",
+        };
+        let (total, listed) = (plan.lost_files_total, &plan.lost_files);
+        lines.extend(list_lost(total, listed, &parts, "a snapshot of it"));
     }
     if let Some(newer) = &plan.newer {
         lines.push(format!(
@@ -292,6 +287,10 @@ mod tests {
         ] {
             assert!(shown.contains(part), "{part:?} is not in {shown}");
         }
+        (plan.lost_files, plan.lost_files_total) = (Vec::new(), 0);
+        assert!(describe(&plan).contains(
+            &"all files that 1 part of its listing named are lost from a snapshot of it".into()
+        ));
     }
 
     #[test]

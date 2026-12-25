@@ -30,7 +30,7 @@ use space_core::{
     shared::LinkedFiles,
     Result, SpaceError,
 };
-use space_nfs::{crash_point, SpaceVfs};
+use space_nfs::{beside_tasks, crash_point, SpaceVfs};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
@@ -352,7 +352,7 @@ impl SpaceDaemon {
         let source = self.snapshot_source(job).await;
         let top = source.read_top(&trust).await?;
         let stored = source.read_parts(&trust, top, Wanted::Contribution).await?;
-        let bundle = stored.contribution()?;
+        let bundle = beside_tasks(|| stored.contribution())?;
         let linked = bundle.linked_files()?;
         let installed = job.applier.install(&bundle, &linked, Large::Fetch).await?;
         debug_assert!(!installed.lacks_large);
@@ -461,7 +461,8 @@ impl SpaceDaemon {
         let bundle = match top {
             Some(top) => {
                 let stored = source.read_parts(&trust, top, Wanted::Contribution);
-                Some(stored.await?.contribution()?)
+                let stored = stored.await?;
+                Some(beside_tasks(|| stored.contribution())?)
             }
             None => None,
         };
@@ -516,7 +517,7 @@ impl SpaceDaemon {
         let trust = Trust::Known(&job.domain_keys, *confirmed);
         let top = source.read_top(&trust).await?;
         let stored = source.read_parts(&trust, top, Wanted::All).await?;
-        let bundle = Arc::new(stored.whole()?);
+        let bundle = Arc::new(beside_tasks(|| stored.whole())?);
         let linked = bundle.linked_files()?;
         let mut held: BTreeSet<WorkspaceName> = job.held.keys().cloned().collect();
         held.remove(workspace);

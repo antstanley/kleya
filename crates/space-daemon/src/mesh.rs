@@ -9,7 +9,7 @@ use crate::{
     content::ContentStore,
     limits::{
         BUS_RECONNECT_MAX, BUS_RECONNECT_MIN, FETCH_TIMEOUT, HANDSHAKE_TIMEOUT,
-        INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, OUTBOUND_PEERS_MAX,
+        INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, OUTBOUND_PEERS_MAX, SNAPSHOT_PEER_REST,
     },
     packlets::lock,
     wire::{
@@ -109,6 +109,21 @@ pub struct PeerClient {
     next_stream_id: AtomicU64,
     control: tokio::sync::Mutex<SealedWriter<OwnedWriteHalf>>,
     reader: JoinHandle<()>,
+    rest: Rest,
+}
+
+/// Whether others are asked for snapshots, because a peer has not answered in time.
+#[derive(Default)]
+struct Rest(Mutex<Option<Instant>>);
+
+impl Rest {
+    fn begin(&self) {
+        *lock(&self.0) = Some(Instant::now() + SNAPSHOT_PEER_REST);
+    }
+
+    fn is_on(&self) -> bool {
+        lock(&self.0).is_some_and(|until| Instant::now() < until)
+    }
 }
 
 impl Drop for PeerClient {
@@ -192,6 +207,16 @@ impl PeerClient {
         )
         .await
         .map_err(|_| timed_out("FETCH_SNAPSHOT"))?
+    }
+
+    /// Do without this peer for a while when snapshots are read.
+    pub(crate) fn let_rest(&self) {
+        self.rest.begin();
+    }
+
+    /// Whether [`Self::let_rest`] still applies.
+    pub(crate) fn is_resting(&self) -> bool {
+        self.rest.is_on()
     }
 
     async fn send_control(&self, encoded: &[u8]) -> Result<()> {
@@ -778,6 +803,7 @@ impl Mesh {
             next_stream_id: AtomicU64::new(1),
             control: tokio::sync::Mutex::new(writer),
             reader,
+            rest: Rest::default(),
         });
         self.admit_outbound(peer, peer_client).await
     }
@@ -894,6 +920,20 @@ mod tests {
     use super::*;
     use kleya_ipc::PrivateUnixListener;
     use space_core::fakes::FakeClock;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_is_asked_again_after_its_rest() {
+        let (rest, tick) = (Rest::default(), Duration::from_millis(1));
+        assert!(!rest.is_on());
+        for _ in 0..2 {
+            rest.begin();
+            assert!(rest.is_on());
+            tokio::time::advance(SNAPSHOT_PEER_REST.checked_sub(tick).unwrap()).await;
+            assert!(rest.is_on());
+            tokio::time::advance(tick).await;
+            assert!(!rest.is_on());
+        }
+    }
 
     #[tokio::test]
     async fn a_kleyad_that_hangs_does_not_hold_up_a_teardown() {

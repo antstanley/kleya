@@ -30,7 +30,7 @@ use space_core::{
     },
     Result, SpaceError,
 };
-use space_nfs::{proto::FType3, Capture};
+use space_nfs::{beside_tasks, proto::FType3, Capture};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -347,7 +347,7 @@ async fn find_carried<G>(
         known
     } else {
         let previous = read_previous(job, Wanted::Contribution).await?;
-        let previous = previous.map(|stored| stored.contribution()).transpose()?;
+        let previous = beside_tasks(|| previous.map(|it| it.contribution()).transpose())?;
         let carried = previous.as_ref().map(Carried::read).transpose()?;
         let carried = Arc::new(carried.unwrap_or_default());
         let known = Arc::clone(&carried);

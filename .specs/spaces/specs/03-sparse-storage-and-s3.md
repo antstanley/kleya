@@ -213,7 +213,8 @@ The snapshot of a workspace is stored as several `.snap` objects. Other hosts ca
 
 - a part is missing, or is not what its digest says,
 - a part is none, belongs to another workspace, or has a higher `epoch` than the snapshot,
-- two of them have the same path, or together they do not have the digest in `linked_tree`, or
+- two of them have the same path, or together they do not have the digest in `linked_tree`,
+- together they have more than `CONTRIBUTION_BYTES_MAX` of entries, which no writer stores, or
 - the `files_part` has another `root_tree` or `worktree_tree` than the snapshot.
 
 The host then takes nothing over and shows nothing new, a collection stops, and `kleya space recover` reports the snapshot as incomplete. So that the digest depends on nothing but the files, their modification times are 0 in a contribution, and its directories have no attributes. No reader uses either.
@@ -222,7 +223,7 @@ The host then takes nothing over and shows nothing new, a collection stops, and 
 
 **Which parts are named again.** Only those of the snapshot that the lease names, and only if this host has confirmed that snapshot and other hosts accept its lease. This is the rule for the [carry set](#flush), and garbage collection relies on it in the same way. After a flush that could not be confirmed, under a refused lease and for a quarantine, all parts are stored again as new objects. If the parts of the last snapshot cannot be read, that is no failure: all of them are stored again.
 
-A host keeps the sealed objects of the newest snapshot of each workspace in memory, up to 64 MiB in all, for its peers and because the next snapshot has most of the parts. What is missing there is read from a peer or the bucket, `SNAPSHOT_PARTS_AT_ONCE` objects at a time.
+A host keeps the sealed objects of the newest snapshot of each workspace in memory, up to 64 MiB in all, for its peers and because the next snapshot has most of the parts. What is missing there is read from a peer or the bucket, `SNAPSHOT_PARTS_AT_ONCE` objects at a time. The peers are asked first, one after the other. If none of them has sent the object after `SNAPSHOT_PEER_WAIT`, the bucket is asked as well, and the first of them to have it counts. If that is the bucket, the peer that was asked last is not asked for snapshots during `SNAPSHOT_PEER_REST`. A host whose session is open but which does not answer therefore delays nobody for long.
 
 ### Flush
 

@@ -67,7 +67,9 @@
 | `CONTRIBUTION_TAIL_BYTES` | `32_768` | Size of the entries for files of a contribution that rarely change, from which on they move out of the snapshot into a part (32 KiB) |
 | `CONTRIBUTION_PART_MIDDLE_BYTES` / `CONTRIBUTION_PART_LARGE_BYTES` | `524_288` / `2_097_152` | Sizes from which on a part of a contribution is of the middle size (512 KiB), and is never put together with others (2 MiB) |
 | `CONTRIBUTION_PARTS_MERGE` | `16` | Parts of the small and of the middle size each that a contribution has for `repo/` and for `artifacts/`, at most |
+| `CONTRIBUTION_BYTES_MAX` | `134_217_728` | Size of the entries of one contribution with their paths, at most, for writers and readers (128 MiB) |
 | `SNAPSHOT_PARTS_AT_ONCE` | `8` | Parts of a snapshot that a host stores or reads at the same time (`space-daemon`) |
+| `SNAPSHOT_PEER_WAIT` / `SNAPSHOT_PEER_REST` | `5 s` / `60 s` | How long peers alone are asked for an object of a snapshot before the bucket is asked as well, and how long a peer is then left out that the bucket was faster than (`space-daemon`) |
 | `LEFT_OUT_NAMES_MAX` | `256` | Names in each list of the publication status |
 | `REF_NAME_BYTES_MAX` / `REF_COMPONENT_BYTES_MAX` | `1_024` / `250` | Longest Git ref that is contributed, and longest part of it between two slashes |
 | `GIT_LOCK_TTL_SECONDS` | `15` | Stale recovery ceiling on `refs/git_lock.sealed` |

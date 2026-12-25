@@ -5,6 +5,8 @@
 
 #[path = "worker_stored_records/claims.rs"]
 mod claims;
+#[path = "worker_stored_records/parts.rs"]
+mod parts;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{

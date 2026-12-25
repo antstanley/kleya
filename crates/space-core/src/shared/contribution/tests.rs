@@ -229,6 +229,32 @@ fn a_linked_tree_has_a_limit_of_entries() {
     assert_eq!(files_with(1), None);
 }
 
+/// Long names of directories count again for each file below them.
+#[test]
+fn a_linked_tree_has_a_limit_of_all_paths_together() {
+    const NAME: usize = 250;
+    let files_with = |size: usize| {
+        let inner: Vec<InodeEntry> = (0..1_000)
+            .map(|at| file_entry(&format!("{at:0NAME$}"), "x"))
+            .collect();
+        let digest = hash_directory(&inner).unwrap();
+        // The name itself, and that with a slash before each of the files.
+        let each = NAME + inner.len() * (NAME + 1 + NAME);
+        let dirs = (0..size / each).map(|at| directory_entry(format!("{at:0NAME$}"), digest));
+        let rest = size % each;
+        let files = (0..rest / NAME).map(|at| file_entry(&format!("{at:x>NAME$}"), "x"));
+        let last = file_entry(&"y".repeat(rest % NAME), "x");
+        let outer: Vec<InodeEntry> = dirs.chain(files).chain([last]).collect();
+        let root = Blake3Digest::hash(b"root");
+        let directories = Directories::from([(digest, inner), (root, outer)]);
+        files_below(&directories, &root).map(|files| files.len())
+    };
+    assert!(files_with(CONTRIBUTION_BYTES_MAX - 1).is_ok());
+    assert!(files_with(CONTRIBUTION_BYTES_MAX).is_ok_and(|count| count < LINKED_FILES_MAX));
+    let refused = files_with(CONTRIBUTION_BYTES_MAX + 1);
+    assert!(matches!(refused, Err(SpaceError::PayloadTooLarge { .. })));
+}
+
 #[test]
 fn branches_are_contributed_and_what_stays_is_named() {
     let packed = format!(

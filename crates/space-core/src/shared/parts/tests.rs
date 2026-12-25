@@ -15,7 +15,7 @@ fn entry(target: usize) -> SharedEntry {
 
 /// An entry that `encoded_bytes` counts as `size` at the path of an object.
 fn object_of(size: usize) -> SharedEntry {
-    entry(size - ENTRY_BYTES - 38)
+    entry(size - ENTRY_BYTES - object(0).len())
 }
 
 /// Path of an object. No object has the name that is all zeros.
@@ -263,15 +263,13 @@ fn many_parts_of_one_size_are_put_together() {
     assert_eq!((divided.kept.len(), divided.new.len()), (3 * limit, 0));
 }
 
+/// Nobody reads a contribution that is larger, so nobody may store one.
 #[test]
-fn a_contribution_has_a_limit_of_parts() {
-    let large = CONTRIBUTION_PART_LARGE_BYTES;
-    let known: BTreeMap<_, _> = (0..=LISTING_PARTS_MAX)
-        .map(|n| (digest(n), (object(n), n)))
-        .collect();
-    // The same large text for all of them would take gigabytes, so the manifest is what is large.
-    let (chunked, chunks) = manifest(large.div_ceil(CHUNK_BYTES));
-    let entry = SharedEntry::File {
+fn a_contribution_has_a_limit() {
+    // The same large text for all files would take a lot of memory, so the manifest is what is
+    // large, and the last file makes up for the rest.
+    let (chunked, chunks) = manifest(CONTRIBUTION_PART_LARGE_BYTES.div_ceil(CHUNK_BYTES));
+    let large = SharedEntry::File {
         payload: InodePayload::Chunked {
             manifest_blake3: chunked,
         },
@@ -280,27 +278,47 @@ fn a_contribution_has_a_limit_of_parts() {
         mtime_ns: 0,
     };
     let manifests = BTreeMap::from([(chunked, chunks)]);
-    for count in [
-        LISTING_PARTS_MAX - 1,
-        LISTING_PARTS_MAX,
-        LISTING_PARTS_MAX + 1,
-    ] {
-        let known: BTreeMap<_, _> = known
-            .iter()
-            .filter(|(_, (_, n))| *n < count)
-            .map(|(digest, (path, _))| {
-                // The manifests of parts are not looked at.
-                (*digest, listing([(path.clone(), entry.clone())]))
-            })
-            .collect();
-        let mut all = listing(known.values().flat_map(|part| part.files.clone()));
-        all.manifests.clone_from(&manifests);
-        let divided = all.divide(&known);
-        if count > LISTING_PARTS_MAX {
-            assert!(matches!(divided, Err(SpaceError::PayloadTooLarge { .. })));
+    let each = encoded_bytes(&object(0), &large, &manifests);
+    let count = CONTRIBUTION_BYTES_MAX / each - 1;
+    let mut all = listing((0..count).map(|n| (object(n), large.clone())));
+    all.manifests = manifests;
+    assert_eq!(all.size(), count * each);
+    let left = CONTRIBUTION_BYTES_MAX - all.size();
+    for (size, fits) in [(left - 1, true), (left, true), (left + 1, false)] {
+        all.files.insert(object(count), object_of(size));
+        let divided = all.divide(&no_parts());
+        if fits {
+            let divided = divided.unwrap();
+            assert_eq!(joined(&divided, &no_parts()), all);
+            let sizes = divided.new.iter().map(ContributionListing::size);
+            assert_eq!(sizes.sum::<usize>(), all.size(), "readers count the same");
         } else {
-            assert_eq!(divided.unwrap().kept.len(), count);
+            assert!(matches!(divided, Err(SpaceError::PayloadTooLarge { .. })));
         }
+    }
+}
+
+#[test]
+fn files_of_two_listings_do_not_lie_in_each_other() {
+    let of = |paths: &[&str]| listing(paths.iter().map(|path| ((*path).to_owned(), entry(1))));
+    let all = of(&["artifacts/a", "artifacts/dir/b", "head"]);
+    for (paths, has_room) in [
+        (&[][..], true),
+        (
+            &["artifacts/dir/c", "artifacts/a-b", "artifacts/a.x/y"],
+            true,
+        ),
+        (&["artifacts/dir/b"], false),
+        (&["artifacts/c", "artifacts/a/b"], false),
+        (&["artifacts/dir"], false),
+        (&["artifacts"], false),
+    ] {
+        let other = of(paths);
+        assert_eq!(all.has_room_for(&other), has_room, "{paths:?}");
+        assert_eq!(other.has_room_for(&all), has_room, "{paths:?}");
+        let mut both = all.clone();
+        let is_added = both.add(other).and_then(|()| both.tree()).is_ok();
+        assert_eq!(is_added, has_room, "{paths:?}");
     }
 }
 

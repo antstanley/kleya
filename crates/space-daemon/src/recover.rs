@@ -314,19 +314,27 @@ impl Checker<'_> {
             return Ok(None);
         };
         let mut chunks = top.chunk_digests();
-        let mut parts = BTreeMap::new();
-        for named in named.parts(&top.header) {
+        let parts = named.parts(&top.header);
+        let mut stored = if named.workspace().is_some() {
+            let Ok(stored) = StoredSnapshot::new(top) else {
+                return Ok(None);
+            };
+            Some(stored)
+        } else {
+            None
+        };
+        for named in parts {
             let Some(part) = self.open(&named).await? else {
                 return Ok(None);
             };
             chunks.append(&mut part.chunk_digests());
-            parts.insert(*named.digest(), part);
+            let added = stored.as_mut().map(|it| it.add(*named.digest(), part));
+            if added.is_some_and(|added| added.is_err()) {
+                return Ok(None);
+            }
         }
-        if named.workspace().is_none() {
-            return Ok(Some(chunks));
-        }
-        let stored = StoredSnapshot { top, parts };
-        Ok(stored.whole().is_ok().then_some(chunks))
+        let is_whole = stored.is_none_or(|stored| stored.whole().is_ok());
+        Ok(is_whole.then_some(chunks))
     }
 
     /// Say on stderr which workspace a refused lease is for: its key holds only a keyed hash.

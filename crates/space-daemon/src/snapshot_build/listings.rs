@@ -22,6 +22,7 @@ use space_core::{
     },
     Result,
 };
+use space_nfs::beside_tasks;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -69,8 +70,7 @@ impl Linked {
     }
 
     /// What a stored snapshot has. All of its parts were read.
-    fn stored(stored: &StoredSnapshot) -> Result<Self> {
-        let bundle = stored.whole()?;
+    fn stored(bundle: &SnapshotBundle) -> Result<Self> {
         let tables = (&bundle.directories, &bundle.manifests);
         let worktree = bundle.header.worktree_tree;
         let worktree = worktree.map(|root| subtree(tables, [root]).map(|tables| (root, tables)));
@@ -125,8 +125,10 @@ pub(super) async fn read_previous<G>(
 
 /// What the snapshot that the lease names has beside the files, or `None` if that is empty.
 pub(super) async fn previous_linked<G>(job: &SnapshotJob<G>) -> Result<Option<Linked>> {
-    let stored = read_previous(job, Wanted::All).await?;
-    stored.as_ref().map(Linked::stored).transpose()
+    let Some(stored) = read_previous(job, Wanted::All).await? else {
+        return Ok(None);
+    };
+    beside_tasks(|| Linked::stored(&stored.whole()?).map(Some))
 }
 
 /// Parts of the snapshot that the lease names, which the next one can name as well.
@@ -149,14 +151,12 @@ impl Known {
             let Some(stored) = read_previous(job, Wanted::Contribution).await? else {
                 return Ok(Self::default());
             };
-            let header = &stored.top.header;
-            let parts = header.parts.iter();
-            let parts = parts.map(|digest| Ok((*digest, stored.read_part(digest)?)));
+            let header = stored.header();
             let same = (roots.root_tree, roots.worktree_tree);
             let has_same_files = (header.root_tree, header.worktree_tree) == same;
             Ok(Self {
-                contribution: parts.collect::<Result<_>>()?,
                 files_part: header.files_part.filter(|_| has_same_files),
+                contribution: stored.into_parts(),
             })
         };
         read.await.unwrap_or_else(|error: space_core::SpaceError| {

@@ -35,7 +35,7 @@ use space_core::{
     },
     ports::{LeaseMarkStore, ObjectMeta, ObjectStore, PutCondition},
     record_time::{RecordTime, StoreTime},
-    snapshot_parts::{seal_snapshot, StoredSnapshot},
+    snapshot_parts::{files_roots, seal_snapshot, StoredSnapshot},
     Result, SpaceError,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,9 +135,18 @@ struct Stored {
     /// Objects below `snapshots/`, by their keys.
     listed: BTreeMap<String, ObjectMeta>,
     chunks: ChunkTable,
-    /// Numbers of the chunks of parts of snapshots that no record or mark names, and `None` for one
-    /// that is gone or does not count. Many snapshots share a part.
-    parts: BTreeMap<Blake3Digest, Option<Vec<u32>>>,
+    /// Parts of snapshots that no record or mark names, and `None` for one that is gone or does
+    /// not count. Many snapshots share a part.
+    parts: BTreeMap<Blake3Digest, Option<KnownPart>>,
+}
+
+/// What counts of a part of a snapshot.
+#[derive(Clone)]
+struct KnownPart {
+    /// Numbers of its chunks in the [`ChunkTable`].
+    chunks: Vec<u32>,
+    /// Its [`files_roots`].
+    roots: (Blake3Digest, Option<Blake3Digest>),
 }
 
 impl Candidate {
@@ -272,14 +281,14 @@ impl Planner<'_> {
             let mut later = candidates.iter().filter(|c| is_after(&candidates, c));
             later.find(|c| !c.complete)
         });
-        let lost_paths = match damaged {
-            Some(candidate) => self.lost_paths(candidate, listed, &missing).await?,
-            None => Vec::new(),
+        let lost = match damaged {
+            Some(candidate) => self.find_lost(candidate, listed, &missing).await?,
+            None => (Vec::new(), 0),
         };
         let epochs = [base, newer].map(|c| c.and_then(|c| c.origin).map(|o| o.epoch));
         let epoch = evidence.next_epoch(epochs)?;
         let mut reply = self.describe(&evidence, base, newer, epoch);
-        list_lost_files(&mut reply, damaged, &lost_paths)?;
+        list_lost_files(&mut reply, damaged, &lost)?;
         let base = base.map(|c| (c.named.clone(), c.source, c.complete));
         Ok(Some(Plan {
             reply,
@@ -405,7 +414,7 @@ impl Planner<'_> {
             }));
         }
         match self.read_object(named, &stored.listed).await? {
-            Some(top) => self.candidate(named, source, &top, stored).await,
+            Some(top) => self.candidate(named, source, top, stored).await,
             None => Ok(None),
         }
     }
@@ -434,35 +443,47 @@ impl Planner<'_> {
         Ok(bytes.and_then(open))
     }
 
-    /// What `top` and its parts have, or `None` if nothing says which files its workspace has.
+    /// What `top` and its parts have, or `None` if nothing says which files its workspace has, or
+    /// what it lists of its contribution itself cannot be read.
     async fn candidate(
         &self,
         named: &NamedSnapshot,
         source: RecoveredSource,
-        top: &SnapshotBundle,
+        top: SnapshotBundle,
         stored: &mut Stored,
     ) -> Result<Option<Candidate>> {
         let mut chunks = stored.chunks.numbers(&top.chunk_digests())?;
+        let Ok(top) = StoredSnapshot::new(top) else {
+            return Ok(None);
+        };
+        let top = top.header();
         let mut lost_parts = 0;
-        for part in named.parts(&top.header) {
+        for part in named.parts(top) {
             let digest = *part.digest();
             let known = stored.parts.get(&digest);
             let known = known.filter(|_| source == RecoveredSource::Other).cloned();
-            let numbers = if let Some(known) = known {
+            let known = if let Some(known) = known {
                 known
             } else {
                 let part = self.read_object(&part, &stored.listed).await?;
-                let numbers = part.map(|part| stored.chunks.numbers(&part.chunk_digests()));
-                let numbers = numbers.transpose()?;
+                let known = part.map(|part| {
+                    let roots = files_roots(&part.header);
+                    let chunks = stored.chunks.numbers(&part.chunk_digests())?;
+                    Ok::<_, SpaceError>(KnownPart { chunks, roots })
+                });
+                let known = known.transpose()?;
                 if source == RecoveredSource::Other {
-                    stored.parts.insert(digest, numbers.clone());
+                    stored.parts.insert(digest, known.clone());
                 }
-                numbers
+                known
             };
-            match numbers {
-                Some(numbers) => chunks.extend(numbers),
-                None if top.header.files_part == Some(digest) => return Ok(None),
-                None => lost_parts += 1,
+            let is_files_part = top.files_part == Some(digest);
+            match known {
+                Some(known) if !is_files_part || known.roots == files_roots(top) => {
+                    chunks.extend(known.chunks);
+                }
+                _ if is_files_part => return Ok(None),
+                _ => lost_parts += 1,
             }
         }
         chunks.sort_unstable();
@@ -470,7 +491,7 @@ impl Planner<'_> {
         Ok(Some(Candidate {
             digest: *named.digest(),
             source,
-            origin: Some(Origin::from(&top.header)),
+            origin: Some(Origin::from(top)),
             named: named.clone(),
             chunks,
             lost_parts,
@@ -511,7 +532,7 @@ impl Planner<'_> {
         match opened.ok().filter(in_time) {
             Some(top) => {
                 let source = RecoveredSource::Other;
-                self.candidate(&named, source, &top, stored).await
+                self.candidate(&named, source, top, stored).await
             }
             None => Ok(None),
         }
@@ -528,22 +549,27 @@ impl Planner<'_> {
             let key = s3_keys::snapshot(named.digest());
             unsettled(&format!("'{key}' was deleted or changed just now"))
         })?;
-        let mut parts = BTreeMap::new();
-        for part in named.parts(&top.header) {
-            let read = self.read_object(&part, listed).await?;
-            parts.extend(read.map(|read| (*part.digest(), read)));
+        let parts = named.parts(&top.header);
+        let mut stored = StoredSnapshot::new(top)?;
+        for part in parts {
+            if let Some(read) = self.read_object(&part, listed).await? {
+                // One that is not what the snapshot says is as good as gone.
+                let _ = stored.add(*part.digest(), read);
+            }
         }
-        Ok(StoredSnapshot { top, parts })
+        Ok(stored)
     }
 
-    async fn lost_paths(
+    /// Paths of the files that `candidate` has lost, and how many parts of its contribution.
+    async fn find_lost(
         &self,
         candidate: &Candidate,
         listed: &BTreeMap<String, ObjectMeta>,
         missing: &BTreeSet<Blake3Digest>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, u64)> {
         let stored = self.read_stored(&candidate.named, listed).await?;
-        stored.rest()?.0.files_needing(missing)
+        let (rest, lost_parts) = stored.rest()?;
+        Ok((rest.files_needing(missing)?, lost_parts))
     }
 
     fn describe(
@@ -787,10 +813,10 @@ pub(crate) const fn stored_by_a_flush(created_at: u64, stored_at: u64, copied: b
 fn list_lost_files(
     reply: &mut RecoverPlan,
     damaged: Option<&Candidate>,
-    paths: &[String],
+    lost: &(Vec<String>, u64),
 ) -> Result<()> {
-    let has_lost = |damaged: &&Candidate| !paths.is_empty() || damaged.lost_parts > 0;
-    let Some(damaged) = damaged.filter(has_lost) else {
+    let (paths, lost_parts) = lost;
+    let Some(damaged) = damaged.filter(|_| !paths.is_empty() || *lost_parts > 0) else {
         return Ok(());
     };
     reply.lost_files = list_paths(paths)?;
@@ -798,9 +824,8 @@ fn list_lost_files(
     reply.lost_epoch = damaged.origin.map(|o| o.epoch);
     reply.lost_created_at = damaged.origin.map(|o| o.created_at);
     reply.lost_files_total = u64::try_from(paths.len()).unwrap_or(u64::MAX);
-    reply.lost_parts = damaged.lost_parts;
-    let lost = (paths, damaged.lost_parts);
-    reply.lost_digest = Some(Blake3Digest::hash(&canonical_cbor(&lost)?));
+    reply.lost_parts = *lost_parts;
+    reply.lost_digest = Some(Blake3Digest::hash(&canonical_cbor(lost)?));
     assert!(reply.lost_files.len() <= paths.len());
     Ok(())
 }

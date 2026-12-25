@@ -20,7 +20,7 @@ use super::{
 use crate::{
     artifacts::{is_transient, RESERVED_ARTIFACTS_DIR},
     error::{Result, SpaceError},
-    limits::{LINKED_DEPTH_MAX, LINKED_FILES_MAX},
+    limits::{CONTRIBUTION_BYTES_MAX, LINKED_DEPTH_MAX, LINKED_FILES_MAX},
     merkle::SnapshotBundle,
     model::{Blake3Digest, InodeEntry, InodePayload, WorkspaceName},
 };
@@ -73,12 +73,13 @@ pub struct LinkedFiles<'a> {
 /// Every file below the directory `root` with its path below it, in byte order.
 ///
 /// Directories are shared by digest, so a small snapshot can describe a tree of any size. More than
-/// [`LINKED_FILES_MAX`] entries, or [`LINKED_DEPTH_MAX`] levels, are an error.
+/// [`LINKED_FILES_MAX`] entries, [`LINKED_DEPTH_MAX`] levels, or [`CONTRIBUTION_BYTES_MAX`] in all
+/// paths together are an error.
 pub fn files_below<'a>(
     directories: &'a BTreeMap<Blake3Digest, Vec<InodeEntry>>,
     root: &Blake3Digest,
 ) -> Result<Vec<(String, &'a InodeEntry)>> {
-    let (mut files, mut seen) = (Vec::new(), 0_usize);
+    let (mut files, mut seen, mut path_bytes) = (Vec::new(), 0_usize, 0_usize);
     let mut open = vec![(*root, String::new(), 1)];
     while let Some((digest, prefix, depth)) = open.pop() {
         let entries = directories.get(&digest);
@@ -95,6 +96,14 @@ pub fn files_below<'a>(
             });
         }
         for entry in entries {
+            path_bytes += prefix.len() + entry.name.len();
+            if path_bytes > CONTRIBUTION_BYTES_MAX {
+                return Err(SpaceError::PayloadTooLarge {
+                    kind: "paths of a linked tree",
+                    bytes: path_bytes,
+                    max: CONTRIBUTION_BYTES_MAX,
+                });
+            }
             let path = format!("{prefix}{}", entry.name);
             if let InodePayload::Dir { children_blake3 } = &entry.payload {
                 open.push((*children_blake3, format!("{path}/"), depth + 1));

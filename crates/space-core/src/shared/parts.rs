@@ -14,14 +14,15 @@ use super::{
 use crate::{
     error::{Result, SpaceError},
     limits::{
-        CONTRIBUTION_PARTS_MERGE, CONTRIBUTION_PART_LARGE_BYTES, CONTRIBUTION_PART_MIDDLE_BYTES,
-        CONTRIBUTION_TAIL_BYTES, LISTING_PARTS_MAX, LISTING_PART_BYTES,
+        CONTRIBUTION_BYTES_MAX, CONTRIBUTION_PARTS_MERGE, CONTRIBUTION_PART_LARGE_BYTES,
+        CONTRIBUTION_PART_MIDDLE_BYTES, CONTRIBUTION_TAIL_BYTES, LISTING_PARTS_MAX,
+        LISTING_PART_BYTES,
     },
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Encoded size of an entry without its name and content, at most.
+/// Encoded size of an entry without its path and content, at most.
 const ENTRY_BYTES: usize = 192;
 /// Encoded size of a chunk in a manifest, at most.
 const CHUNK_BYTES: usize = 112;
@@ -76,6 +77,26 @@ impl ContributionListing {
     /// Paths of its files.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.files.keys().map(String::as_str)
+    }
+
+    /// Size of its entries, as [`CONTRIBUTION_BYTES_MAX`] limits it. That of a contribution is the
+    /// sum over its listings, however it is divided.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        let files = self.files.iter();
+        let sizes = files.map(|(path, entry)| encoded_bytes(path, entry, &self.manifests));
+        sizes.sum()
+    }
+
+    /// Whether the files of `other` can be added: no path is in both, and none is below a file.
+    #[must_use]
+    pub fn has_room_for(&self, other: &Self) -> bool {
+        let is_in_file = |path: &str, of: &Self| {
+            let mut ends = path.match_indices('/');
+            ends.any(|(end, _)| of.files.contains_key(&path[..end]))
+        };
+        let is_free = |path: &str| !self.files.contains_key(path) && !is_in_file(path, self);
+        other.paths().all(is_free) && !self.paths().any(|path| is_in_file(path, other))
     }
 
     /// Forget when its files were changed. No reader uses that, and Git renews the time of an
@@ -157,7 +178,17 @@ impl ContributionListing {
 
     /// Divide the contribution. `known` are the parts of the snapshot that the lease names. Garbage
     /// collection keeps those until this contribution has taken its place, and no others.
+    ///
+    /// One that is larger than [`CONTRIBUTION_BYTES_MAX`] is an error, because nobody reads it.
     pub fn divide(&self, known: &BTreeMap<Blake3Digest, Self>) -> Result<DividedContribution> {
+        let size = self.size();
+        if size > CONTRIBUTION_BYTES_MAX {
+            return Err(SpaceError::PayloadTooLarge {
+                kind: "list of a contribution",
+                bytes: size,
+                max: CONTRIBUTION_BYTES_MAX,
+            });
+        }
         let mut rest: Files<'_> = self.files.iter().map(|(p, e)| (p.as_str(), e)).collect();
         let mut parts = Vec::new();
         for (digest, part) in known {
@@ -185,13 +216,8 @@ impl ContributionListing {
             listed
         };
         merge_small(&mut parts, &self.manifests);
-        if parts.len() > LISTING_PARTS_MAX {
-            return Err(SpaceError::PayloadTooLarge {
-                kind: "parts of a contribution",
-                bytes: parts.len(),
-                max: LISTING_PARTS_MAX,
-            });
-        }
+        // There are few small ones, and the size of all limits the number of the others.
+        assert!(parts.len() <= LISTING_PARTS_MAX);
         let (kept, new): (Vec<_>, Vec<_>) = parts.into_iter().partition(|it| it.digest.is_some());
         let divided = DividedContribution {
             listed: self.only(&listed),
@@ -263,7 +289,6 @@ fn stays_listed(path: &str) -> bool {
 
 /// Encoded size of an entry in a listing, which may be somewhat less.
 fn encoded_bytes(path: &str, entry: &SharedEntry, manifests: &Manifests) -> usize {
-    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
     let content = match entry {
         SharedEntry::Dir { .. } => 0,
         SharedEntry::File { payload, .. } => match payload {
@@ -276,7 +301,7 @@ fn encoded_bytes(path: &str, entry: &SharedEntry, manifests: &Manifests) -> usiz
             InodePayload::SingleChunk { .. } | InodePayload::Dir { .. } => 0,
         },
     };
-    ENTRY_BYTES + name.len() + content
+    ENTRY_BYTES + path.len() + content
 }
 
 fn sizes<'a>(files: &'a Files<'_>, manifests: &'a Manifests) -> impl Iterator<Item = usize> + 'a {

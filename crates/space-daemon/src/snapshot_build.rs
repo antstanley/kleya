@@ -27,7 +27,7 @@ use space_core::{
     shared::Branches,
     Result, SpaceError,
 };
-use space_nfs::{storage::ExtentPin, Capture, FlushedFile};
+use space_nfs::{beside_tasks, storage::ExtentPin, Capture, FlushedFile};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use store::store_tree;
 use tokio::task::JoinHandle;
@@ -185,7 +185,7 @@ pub async fn store_snapshot<G: Clone + Send + 'static>(
     drop(pin);
     let (tree, mut linked) = (Arc::new(tree), Arc::new(linked));
     loop {
-        let roots = linked.roots(tree.root)?;
+        let roots = beside_tasks(|| linked.roots(tree.root))?;
         let snapshot = if job.known_roots == Some(roots) {
             None
         } else {
@@ -230,7 +230,7 @@ async fn store_linked<G: Clone + Send + 'static>(
         return Ok((Linked::default(), Vec::new(), contributed));
     };
     let (tree, files) = store_tree(&job.files, walked, pin, progress).await?;
-    Ok((Linked::of(&tree)?, files, contributed))
+    Ok((beside_tasks(|| Linked::of(&tree))?, files, contributed))
 }
 
 /// The linked tree of a snapshot that cannot have the newest one.

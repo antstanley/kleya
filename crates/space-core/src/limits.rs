@@ -205,6 +205,9 @@ pub const CONTRIBUTION_PART_LARGE_BYTES: usize = 2_097_152;
 /// Parts of a contribution of the small and of the middle size each, at most. One more, and all of
 /// that size are put together. So their number grows slowly, and each file is stored a few times.
 pub const CONTRIBUTION_PARTS_MERGE: usize = 16;
+/// Size of all entries of a contribution with their paths, at most, in bytes (128 MiB). Whoever
+/// reads a contribution has that much of it in memory, a few times.
+pub const CONTRIBUTION_BYTES_MAX: usize = 134_217_728;
 /// Largest list of a repository's refs, in the format of `packed-refs`, in bytes (64 MiB).
 pub const SHARED_REFS_BYTES_MAX: usize = 67_108_864;
 /// Maximum number of lost files listed by one `kleya space recover --ws`.
@@ -494,8 +497,12 @@ const _: () = assert!(2 * CONTRIBUTION_PART_LARGE_BYTES <= LISTING_PART_BYTES);
 // Merging the small ones gives a part of the next size.
 const _: () =
     assert!(CONTRIBUTION_PARTS_MERGE * CONTRIBUTION_TAIL_BYTES >= CONTRIBUTION_PART_MIDDLE_BYTES);
-// Those of `repo/` and of `artifacts/` count apart.
-const _: () = assert!(4 * CONTRIBUTION_PARTS_MERGE < LISTING_PARTS_MAX);
+// Those of `repo/` and of `artifacts/` count apart, and any two full ones take a full size.
+const _: () = assert!(
+    4 * CONTRIBUTION_PARTS_MERGE + 2 * (CONTRIBUTION_BYTES_MAX / CONTRIBUTION_PART_LARGE_BYTES + 1)
+        <= LISTING_PARTS_MAX
+);
+const _: () = assert!(LISTING_PART_BYTES < CONTRIBUTION_BYTES_MAX);
 const _: () = assert!(GIT_OID_HEX_LEN == 2 * 20 && JJ_ID_HEX_LEN == 2 * 64);
 // A few objects with invented generations do not hide the real ones.
 const _: () = assert!(4 * KEY_GENERATIONS_MAX <= ACCESS_UNLISTED_MAX);

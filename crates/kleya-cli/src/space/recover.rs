@@ -369,14 +369,32 @@ fn without_lost(files: u64, parts: u64, of: &str) -> String {
     }
 }
 
-/// Say how many files are lost `from` a snapshot, and name those that are `listed`.
-fn list_lost_files(total: u64, listed: &[String], from: &str) -> Vec<String> {
+/// Parts of a list that a snapshot has lost. Nothing tells what exactly was in them.
+struct LostParts {
+    count: u64,
+    /// What they are parts of.
+    of: &'static str,
+    /// What such a part names.
+    named: &'static str,
+}
+
+/// Say how much is lost `from` a snapshot, and name those of the `total` files that are `listed`.
+fn list_lost(total: u64, listed: &[String], parts: &LostParts, from: &str) -> Vec<String> {
+    let (count, of, named) = (count_parts(parts.count), parts.of, parts.named);
+    if total == 0 && parts.count > 0 {
+        return vec![format!(
+            "all {named} that {count} of {of} named are lost from {from}"
+        )];
+    }
     let verb = if total == 1 { "is" } else { "are" };
     let mut lines = vec![format!("{} {verb} lost from {from}:", count_files(total))];
     lines.extend(listed.iter().map(|path| format!("  {path}")));
     let unlisted = total.saturating_sub(listed.len() as u64);
     if unlisted > 0 {
         lines.push(format!("  and {unlisted} more"));
+    }
+    if parts.count > 0 {
+        lines.push(format!("  and all {named} that {count} of {of} named"));
     }
     lines
 }
@@ -391,17 +409,13 @@ fn describe_findings(plan: &RecoverPlan) -> Vec<String> {
     if plan.lost_files_total > 0 || plan.lost_parts > 0 {
         let (at, epoch) = (utc_minute(plan.lost_created_at), plan.lost_epoch);
         let from = format!("its snapshot of {at} (epoch {})", epoch.unwrap_or_default());
-        lines.extend(list_lost_files(
-            plan.lost_files_total,
-            &plan.lost_files,
-            &from,
-        ));
-        if plan.lost_parts > 0 {
-            lines.push(format!(
-                "  and all branches, commits and artifacts that {} of its contribution named",
-                count_parts(plan.lost_parts)
-            ));
-        }
+        let parts = LostParts {
+            count: plan.lost_parts,
+            of: "its contribution",
+            named: "commits and artifacts",
+        };
+        let (total, listed) = (plan.lost_files_total, &plan.lost_files);
+        lines.extend(list_lost(total, listed, &parts, &from));
     }
     if let Some(newer) = &plan.newer {
         lines.push(format!(
@@ -519,6 +533,10 @@ mod tests {
         let question = describe_question(&plan, "work");
         let without = " without 2 files and 1 part of its contribution?";
         assert!(question.contains(without), "{question}");
+        assert_eq!(
+            describe_findings(&plan).last().unwrap(),
+            "  and all commits and artifacts that 1 part of its contribution named"
+        );
         (plan.lost_files, plan.lost_files_total) = (Vec::new(), 0);
         let question = describe_question(&plan, "work");
         let without = " without 1 part of its contribution?";
@@ -527,8 +545,8 @@ mod tests {
         assert_eq!(
             findings[1..],
             [
-                "0 files are lost from its snapshot of 2025-10-09 09:53 UTC (epoch 7):",
-                "  and all branches, commits and artifacts that 1 part of its contribution named",
+                "all commits and artifacts that 1 part of its contribution named are lost from \
+                 its snapshot of 2025-10-09 09:53 UTC (epoch 7)",
             ]
         );
         // Neither the empty-workspace digest nor an empty plan has an epoch.
