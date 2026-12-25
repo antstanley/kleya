@@ -161,6 +161,7 @@ mod heartbeat;
 mod names;
 mod narrow;
 mod publish;
+mod quarantine;
 mod release;
 mod state;
 mod takeover;
@@ -172,6 +173,7 @@ use attach::AttachRequest;
 use contribute::Contributions;
 use names::NameCalls;
 use publish::Publications;
+use quarantine::RestoreRequest;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
 use teardown::Teardown;
 use turns::Flushes;
@@ -637,6 +639,30 @@ impl SpaceDaemon {
             SpaceIpcRequest::WsRelease { workspace, .. } => self.handle_ws_release(workspace).await,
             SpaceIpcRequest::WsFlush { workspace, .. } => self.handle_ws_flush(&workspace).await,
             SpaceIpcRequest::ListArtifacts { after, .. } => self.handle_list_artifacts(after).await,
+            SpaceIpcRequest::ListQuarantines { name, after, .. } => {
+                Box::pin(self.handle_list_quarantines(name.as_ref(), after.as_ref())).await
+            }
+            SpaceIpcRequest::RestoreQuarantine {
+                id,
+                snapshot,
+                workspace,
+                dry_run,
+                ..
+            } => {
+                let wanted = RestoreRequest {
+                    id,
+                    snapshot,
+                    workspace,
+                    dry_run,
+                };
+                Box::pin(self.handle_restore_quarantine(&wanted)).await
+            }
+            SpaceIpcRequest::DeleteQuarantine {
+                id,
+                snapshot,
+                discard_commits,
+                ..
+            } => Box::pin(self.handle_delete_quarantine(&id, snapshot, discard_commits)).await,
             SpaceIpcRequest::ExecEnv { workspace, .. } => self.handle_exec_env(&workspace).await,
             SpaceIpcRequest::SignCommit {
                 workspace,

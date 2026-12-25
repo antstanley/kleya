@@ -7,6 +7,7 @@ pub mod hydration;
 pub mod identifiers;
 pub mod ipc;
 pub mod lease_mark;
+pub mod quarantine;
 pub mod records;
 pub mod root_mark;
 pub mod root_repair;
@@ -36,6 +37,10 @@ pub use identifiers::{
 };
 pub use ipc::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
 pub use lease_mark::LeaseMark;
+pub use quarantine::{
+    short_reason, QuarantineContent, QuarantineId, QuarantineInfo, QuarantineName, QuarantinePage,
+    RefusedQuarantine, RestoreOutcome, RestoreReport, RestoredFile, ShownCommits, StoredQuarantine,
+};
 pub use records::{
     ChunkRef, ClaimRecord, ClaimState, CommitAttestation, CommitSigningCert, ControlFrame,
     GitRefLock, HybridSignature, HybridSigningPublicKey, InodeEntry, InodePayload, KeyEnvelope,

@@ -29,8 +29,8 @@ pub enum UnpublishedArea {
     Artifacts,
     /// `shared/`.
     Shared,
-    /// `ws/.quarantine/`: edits of fenced workspaces. The bucket has them too, but no command
-    /// brings them back from there.
+    /// `ws/.quarantine/`: edits of fenced workspaces. The bucket has them too, but files that a
+    /// workspace keeps on its host are only here, and they stay until the user deletes them.
     Quarantine,
 }
 

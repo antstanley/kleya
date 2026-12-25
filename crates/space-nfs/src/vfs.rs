@@ -14,14 +14,16 @@ mod meta_lock;
 mod names;
 mod reclaim;
 mod rename;
+mod replaced;
 
 pub use {
     capture::{Capture, HeldFile},
-    contributed::{NewObject, SharedChange},
+    contributed::{NewFile, NewObject, SharedChange, QUARANTINE_PATH},
     edit_times::EditTimes,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
     reclaim::{Carrier, FlushedFile, Reclaimed},
+    replaced::Returned,
 };
 
 use crate::{
@@ -59,6 +61,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError, RwLock,
     },
+    time::Duration,
 };
 use tokio::sync::watch;
 use tracing::warn;
@@ -316,6 +319,8 @@ impl SpaceVfs {
         vfs.ensure_skeleton()?;
         vfs.uncover_local_claims()?;
         vfs.rebuild_parent_map()?;
+        // The kernel sends nothing for a mount of an earlier daemon.
+        vfs.settle_kept(None, Duration::ZERO)?;
         Ok(vfs)
     }
 
@@ -586,8 +591,7 @@ impl SpaceVfs {
         let mut made = BTreeMap::new();
         let mut cur = ROOT_INO;
         for seg in segments {
-            let mut entries = tx.dirents(cur)?;
-            if let Some(&child) = entries.get(*seg) {
+            if let Some(child) = tx.entry(cur, seg)? {
                 cur = child;
                 continue;
             }
@@ -595,8 +599,7 @@ impl SpaceVfs {
             let child_ino = tx.alloc_ino()?;
             tx.put_inode(&self.new_inode(child_ino, FType3::Dir, 0o755, now))?;
             tx.put_dirents(child_ino, &BTreeMap::new())?;
-            entries.insert((*seg).to_owned(), child_ino);
-            tx.put_dirents(cur, &entries)?;
+            tx.set_entry(cur, seg, Some(child_ino))?;
             if let Some(mut parent) = tx.inode(cur)? {
                 parent.nlink = parent.nlink.saturating_add(1);
                 parent.mtime_ns = now;
@@ -631,6 +634,7 @@ impl SpaceVfs {
                 }
             }
         }
+        self.add_replaced(&mut map)?;
         if let Ok(mut pm) = self.parent_map.write() {
             *pm = map;
         }

@@ -635,7 +635,7 @@ fn show_carried(
 ) -> Result<bool> {
     let (workspace, offered) = (&plan.workspace, &plan.offered);
     let (shown, _) = shown_refs(workspace, offered.head, &offered.branches);
-    if !show_refs(change, workspace, &shown, &missing_refs(plan))? {
+    if !show_refs(change, workspace.as_str(), &shown, &missing_refs(plan))? {
         return Ok(false);
     }
     let place = format!("{CONTRIBUTED_ARTIFACTS}/{workspace}");

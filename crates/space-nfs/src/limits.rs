@@ -57,6 +57,13 @@ pub const NFS_REVOKE_DRAIN_SECONDS: u64 = 2;
 /// Attempts of one `CREATE3` that sets a size. An attempt fails if the name has come to stand for
 /// another file while it waited. After the last one the request returns `NFS3ERR_JUKEBOX`.
 pub const CREATE_ATTEMPTS_MAX: usize = 8;
+/// Names that are tried for a file that cannot have its own.
+pub const CONFLICT_NAMES_MAX: usize = 1_024;
+/// Directories that one transaction of the local store keeps decoded.
+pub const TX_LISTINGS_MAX: usize = 256;
+/// How long a file that a restore has replaced can still be written to by programs that have it
+/// open, in seconds. Linux sends what it has cached after 30 s, and a restore asks for it.
+pub const REPLACED_KEPT_SECONDS: u64 = 600;
 
 /// Chunks from which on the list of a file stays decoded in memory after it was read. A file has
 /// that many at about 16 MiB.
@@ -120,6 +127,9 @@ pub const RECLAIM_SCAN_FILES_MAX: usize = 4_096;
 
 const _: () = assert!(RECLAIM_BATCH_FILES < RECLAIM_SCAN_FILES_MAX);
 const _: () = assert!(CREATE_ATTEMPTS_MAX >= 2);
+const _: () = assert!(CONFLICT_NAMES_MAX >= 2);
+const _: () = assert!(TX_LISTINGS_MAX > 0);
+const _: () = assert!(REPLACED_KEPT_SECONDS > 2 * 30);
 const _: () = assert!(STORE_SYNC_THREADS > 0 && STORE_SYNC_THREADS <= STORE_SYNC_AT_EXTENTS);
 const _: () = assert!(STORE_SYNC_AHEAD_CHANGES < STORE_SYNC_AT_CHANGES);
 // Writers that go on while the store is synced do not reach the limit at once.

@@ -227,12 +227,12 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
 
 ### Recovery steps
 
-1. **Inspect Space status and quarantined files:**
+1. **Look at the status and the quarantines:**
    ```bash
    kleya space status <SPACE>
-   ls -la ~/space/<SPACE>/ws/.quarantine/
+   kleya space quarantine list <SPACE>
    ```
-2. **Release the fenced workspace lease (or attach a fresh workspace):**
+2. **Attach a new workspace, or take the old one back:**
    ```bash
    # Attach a new workspace to continue working without disturbing the current holder:
    kleya space ws attach <SPACE> <NEW-WS>
@@ -240,12 +240,19 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
    # Or, if you are certain the other host is gone, take over the original workspace:
    kleya space ws attach <SPACE> <WS> --takeover
    ```
-3. **Compare and rescue your quarantined edits:**
+3. **Bring your edits back:** Add `--ws <NEW-WS>` if you attached a new workspace. Newer work of the other host stays, and your version of such a file is put beside it as `<file>.conflict-<host>`.
    ```bash
-   diff -ru ~/space/<SPACE>/ws/<WS>/ ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/
-   cp ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/path/to/file ~/space/<SPACE>/ws/<WS>/path/to/file
+   kleya space quarantine restore <SPACE> <WS>@epoch-<N> --dry-run
+   kleya space quarantine restore <SPACE> <WS>@epoch-<N>
    ```
-4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Commits that this host has not stored yet go out with the next workspace that it attaches, so attach one and wait for `state=clean` in the `shared` line of `kleya space status <SPACE>`. Once you have rescued your edits, `kleya space unmount <SPACE> --discard` deletes the quarantine and everything else that is only on this host.
+   You can also compare the trees with `diff -ru` and copy single files out of `ws/.quarantine/<WS>@epoch-<N>/`.
+4. **Verify commits and clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). Then delete the quarantine:
+   ```bash
+   kleya space quarantine delete <SPACE> <WS>@epoch-<N>
+   ```
+   Commits that this host has not stored yet go out with the next workspace that it attaches, so attach one and wait for `state=clean` in the `shared` line of `kleya space status <SPACE>`. See [Getting edits back from a quarantine](spaces.md#getting-edits-back-from-a-quarantine) for what happens to each file, to commits, and to quarantines of a host that is gone.
+
+If `restore` exits `74`, its message says what is missing: the restored files are not in the bucket yet, so keep the quarantine until `kleya space ws flush` succeeds; or its commits and artifacts are not all shown, so repeat the command once the named problem is solved; or the content of a file is gone from the bucket. In that case, look for it in `ws/.quarantine/` on the host that made the edits before you delete anything.
 
 ### `Ref was in a conflicted state from the last import`
 
@@ -376,7 +383,7 @@ Objects are gone from the bucket, for example because of a lifecycle rule or a m
 
 For a key under `roots/`, the shared branches, artifacts or files are affected. [Repair the shared data](spaces.md#repairing-shared-data) instead.
 
-A `quarantine/` record whose snapshot is gone cannot be repaired. Delete the object from the bucket.
+A `quarantine/` record whose snapshot is gone cannot be repaired. `kleya space quarantine list <SPACE>` shows it as `incomplete`. Copy what the host that made the edits still has in `ws/.quarantine/`, and delete it with `kleya space quarantine delete`.
 
 ### `flush of workspace '<ws>' is incomplete`
 

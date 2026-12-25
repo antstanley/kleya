@@ -153,6 +153,19 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
             "mount the Space again to go on with it, or delete it with `kleya space unmount \
              {space} --discard`"
         ));
+        let areas = kept
+            .durability
+            .iter()
+            .flat_map(|all| &all.unpublished_areas);
+        if areas
+            .into_iter()
+            .any(|area| *area == UnpublishedArea::Quarantine)
+        {
+            output::hint(format_args!(
+                "it is kept for as long as it has a quarantine; while the Space is mounted, \
+                 `kleya space quarantine list {space}` shows them"
+            ));
+        }
     }
 }
 

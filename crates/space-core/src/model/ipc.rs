@@ -11,6 +11,9 @@ use crate::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
             SpaceName, WorkspaceName,
         },
+        quarantine::{
+            QuarantineId, QuarantineInfo, QuarantineName, RefusedQuarantine, RestoreReport,
+        },
         records::{HybridSigningPublicKey, SealedCredentials, SpaceConfig, SpaceGrant},
     },
 };
@@ -125,6 +128,47 @@ pub enum SpaceIpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
     },
+    /// List the quarantines of the Space, some at a time.
+    ListQuarantines {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Only those with this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<QuarantineName>,
+        /// The last one that the client knows. Without it, the listing begins.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<QuarantineId>,
+    },
+    /// Bring the edits of a quarantine back to a workspace that this host holds. Answered with
+    /// `quarantine-restored`.
+    RestoreQuarantine {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Which one.
+        id: QuarantineId,
+        /// The snapshot that its record names, as it was listed.
+        snapshot: Blake3Digest,
+        /// The workspace that gets the files.
+        workspace: WorkspaceName,
+        /// Only say what would be done.
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Delete one quarantine from the bucket and from this host.
+    DeleteQuarantine {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Which one.
+        id: QuarantineId,
+        /// The snapshot that its record names, as the user was told. `None` if there was no
+        /// record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<Blake3Digest>,
+        /// Delete it also if it has commits, branches or artifacts that the host has nowhere else.
+        /// Without this, that is refused.
+        #[serde(default)]
+        discard_commits: bool,
+    },
     /// Request scoped environment variables for `kleya space exec`.
     ExecEnv {
         /// Protocol version (`1`).
@@ -188,6 +232,9 @@ impl SpaceIpcRequest {
             | Self::WsRelease { ipc_version, .. }
             | Self::WsFlush { ipc_version, .. }
             | Self::ListArtifacts { ipc_version, .. }
+            | Self::ListQuarantines { ipc_version, .. }
+            | Self::RestoreQuarantine { ipc_version, .. }
+            | Self::DeleteQuarantine { ipc_version, .. }
             | Self::ExecEnv { ipc_version, .. }
             | Self::SignCommit { ipc_version, .. }
             | Self::VerifyCommit { ipc_version, .. }
@@ -325,6 +372,23 @@ pub enum SpaceIpcResponse {
         /// Whether there are files after the last one.
         more: bool,
     },
+    /// Answer to [`SpaceIpcRequest::ListQuarantines`].
+    Quarantines {
+        /// The next ones.
+        quarantines: Vec<QuarantineInfo>,
+        /// Whether there are more after the last one.
+        more: bool,
+        /// Records that this host does not accept, as many as there is room for. With the last
+        /// ones only.
+        refused: Vec<RefusedQuarantine>,
+        /// How many there are.
+        refused_count: u64,
+    },
+    /// Answer to [`SpaceIpcRequest::RestoreQuarantine`].
+    QuarantineRestored {
+        /// What was done, or would be.
+        report: Box<RestoreReport>,
+    },
     /// Result of signing a VCS commit buffer.
     CommitSigned {
         /// OpenSSH `SSHSIG` PEM armor (`-----BEGIN SSH SIGNATURE-----...`).
@@ -386,6 +450,14 @@ impl SpaceIpcResponse {
                     validate_artifact_key(&entry.key)?;
                 }
             }
+            Self::Quarantines {
+                quarantines, more, ..
+            } if *more && quarantines.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "a listing that goes on must name a quarantine".into(),
+                });
+            }
+            Self::QuarantineRestored { report } => report.validate()?,
             Self::CommitSigned { sshsig_pem, .. } if sshsig_pem.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "sshsig_pem must not be empty".into(),

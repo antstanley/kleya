@@ -29,6 +29,21 @@ pub struct DirtyFile {
     pub content: Vec<u8>,
 }
 
+/// A write to a file that is there, which a program makes once so many write-backs have ended.
+#[derive(Debug, Clone)]
+struct LateWrite {
+    write_backs: usize,
+    path: String,
+    content: Vec<u8>,
+}
+
+/// A write to an open file that the kernel has not sent yet.
+#[derive(Debug, Clone)]
+struct DirtyPages {
+    file: Vec<u8>,
+    content: Vec<u8>,
+}
+
 /// What a mount of one Space looks like to its host.
 #[derive(Debug, Clone)]
 pub struct Mounted {
@@ -41,6 +56,10 @@ pub struct Mounted {
 struct Host {
     mounted: Option<Mounted>,
     dirty: Vec<DirtyFile>,
+    late: Vec<LateWrite>,
+    pages: Vec<DirtyPages>,
+    /// Status that each write to an open file has got.
+    answers: Vec<u32>,
     busy: bool,
     refuse_mount: bool,
     refuse_force: bool,
@@ -76,6 +95,54 @@ impl FakeMounts {
             name: name.into(),
             content: content.into(),
         });
+    }
+
+    /// Let a program write to the open file at `path`, which begins with the name of a workspace,
+    /// as soon as `write_backs` more of them have ended. The next one after those sends it.
+    pub fn write_late(&self, write_backs: usize, path: &str, content: &[u8]) {
+        assert!(write_backs > 0);
+        self.host().late.push(LateWrite {
+            write_backs,
+            path: path.into(),
+            content: content.into(),
+        });
+    }
+
+    /// Status that each write to an open file has got since the last call.
+    pub fn take_answers(&self) -> Vec<u32> {
+        std::mem::take(&mut self.host().answers)
+    }
+
+    async fn send_pages(&self) {
+        let pages = std::mem::take(&mut self.host().pages);
+        if pages.is_empty() {
+            return;
+        }
+        let (mut client, _) = self.client().await;
+        for page in pages {
+            let (stat, _) = client.write_file(&page.file, 0, &page.content).await;
+            self.host().answers.push(stat);
+        }
+    }
+
+    /// Do the late writes that are due. A program has their files open since before.
+    async fn write_to_open_files(&self) {
+        let mut late = std::mem::take(&mut self.host().late);
+        for write in &mut late {
+            write.write_backs -= 1;
+        }
+        let (due, later) = late.into_iter().partition(|write| write.write_backs == 0);
+        self.host().late = later;
+        let due: Vec<LateWrite> = due;
+        for write in due {
+            let (mut client, root) = self.client().await;
+            let mut file = client.lookup(&root, "ws").await.1.unwrap();
+            for name in write.path.split('/') {
+                file = client.lookup(&file, name).await.1.unwrap();
+            }
+            let content = write.content;
+            self.host().pages.push(DirtyPages { file, content });
+        }
     }
 
     /// Drop what the kernel has not sent, as it does when a mount is removed by force.
@@ -168,6 +235,8 @@ impl OsMounts for FakeMounts {
     async fn write_back(&self, _mountpoint: &Path) -> Result<WrittenBack> {
         self.host().log.push("write back");
         let _begun = self.writing_back.lock().await;
+        self.send_pages().await;
+        self.write_to_open_files().await;
         let dirty = std::mem::take(&mut self.host().dirty);
         let written = if self.refuse_pages.load(Ordering::SeqCst) {
             WrittenBack::PartlyRefused

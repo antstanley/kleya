@@ -20,7 +20,7 @@ use crate::{
 use space_core::{
     authority::{AcceptedLease, RecordAuthority},
     leases::{CurrentLease, FlushStart},
-    model::{QuarantineRecord, UnpublishedArea, WorkspaceName},
+    model::{QuarantineName, QuarantineRecord, UnpublishedArea, WorkspaceName},
     ports::ObjectStore,
     Result, SpaceError,
 };
@@ -520,7 +520,11 @@ impl AttachedSpace {
             last_error: error,
         };
         self.fenced.insert(workspace.clone(), fence);
-        let name = format!("{workspace}@epoch-{}", epochs.0);
+        let name = QuarantineName {
+            workspace: workspace.clone(),
+            epoch: epochs.0,
+        };
+        let name = name.to_string();
         let moved = self.record().and_then(|record| {
             self.vfs
                 .quarantine_workspace(workspace, &name, winner.ok(), |tx| {

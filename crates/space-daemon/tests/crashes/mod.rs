@@ -5,6 +5,7 @@
 //! and what is in the bucket must be complete.
 
 mod bucket;
+mod quarantines;
 
 use super::{
     build_custom_attach_request,
@@ -635,6 +636,8 @@ async fn act(what: &str, root: &Path) {
             assert_ok(&host.attach(false).await);
             write_late(&host, root).await;
         }
+        "restore a quarantine" => quarantines::restore(&host, root).await,
+        "delete a quarantine" => quarantines::delete(&host, root).await,
         "claim" => claim_and_release(&host, root).await,
         "change names" => change_names(&host, root).await,
         other => panic!("nothing to do for '{other}'"),

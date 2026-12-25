@@ -101,6 +101,16 @@ impl Staged {
         object
     }
 
+    /// A file with this content. `stored` says how a snapshot stores it.
+    #[must_use]
+    pub const fn stored(mode: u32, data: Vec<u8>, stored: InodePayload) -> Self {
+        let content = Content::Local {
+            data,
+            stored: Some((stored, None)),
+        };
+        Self::new(mode, content)
+    }
+
     /// A file whose content is read from its remote `payload` when it is needed.
     pub fn file(
         mode: u32,
@@ -243,14 +253,19 @@ impl TreeChange<'_> {
     /// modification time moves.
     pub(super) fn put_directory(
         &mut self,
-        mut dir: StoredInode,
+        dir: StoredInode,
         entries: &BTreeMap<String, u64>,
     ) -> Result<()> {
+        self.tx.put_dirents(dir.ino, entries)?;
+        self.touch_directory(dir)
+    }
+
+    /// Store a directory of which one entry has changed.
+    pub(super) fn touch_directory(&mut self, mut dir: StoredInode) -> Result<()> {
         assert_eq!(dir.ftype, FType3::Dir);
         let now = self.now.max(dir.ctime_ns.saturating_add(1));
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        self.tx.put_dirents(dir.ino, entries)?;
         self.tx.put_inode(&dir)
     }
 

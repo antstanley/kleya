@@ -470,9 +470,12 @@ impl SpaceDaemon {
             Some(bundle) => bundle.linked_files()?,
             None => LinkedFiles::default(),
         };
-        let shown = job
-            .applier
-            .show(workspace, bundle.as_ref(), &linked, (name, record));
+        let shown = job.applier.show(
+            workspace.as_str(),
+            bundle.as_ref(),
+            &linked,
+            Some((name, record)),
+        );
         let shown = shown.await?;
         crash_point();
         info!(%workspace, "applied a contribution");

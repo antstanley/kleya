@@ -5,7 +5,8 @@
 
 use crate::{
     discovery::{Discovery, Mark},
-    hydrate::PackletIndex,
+    hydrate::{packlets, PackletIndex},
+    limits::PACKLET_LIST_TIMEOUT,
     mesh::{Mesh, PeerClient},
     packed_read::{self, Found},
     selection::{failure, ChunkSource, Reply, Request, Selection, Sources},
@@ -21,7 +22,13 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{ChunkHydrator, FetchIntent};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, PoisonError, RwLock},
+};
+
+/// How often chunks are looked for whose packlets have gone meanwhile.
+const LOCATE_ATTEMPTS_MAX: usize = 3;
 
 /// S3 access (store + subkeys) installed after `AttachGrant`.
 pub struct S3Access {
@@ -175,6 +182,51 @@ impl MeshHydrator {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Those of `wanted` that no packlet in the store holds, by a listing made during this call.
+    ///
+    /// What was learned of packlets before can be out of date, so the packlets in which the chunks
+    /// are said to be have to be listed.
+    pub(crate) async fn missing_in_store(
+        &self,
+        wanted: &BTreeSet<Blake3Digest>,
+    ) -> Result<BTreeSet<Blake3Digest>> {
+        let s3 = self.s3();
+        let s3 = s3.ok_or_else(|| failure("there is no access to the store"))?;
+        let mut missing = BTreeSet::new();
+        let mut open: Vec<Blake3Digest> = wanted.iter().copied().collect();
+        for _ in 0..LOCATE_ATTEMPTS_MAX {
+            let mark = s3.discovery.mark();
+            let mut found = Vec::with_capacity(open.len());
+            for digest in open {
+                if s3.discovery.locate(&digest, mark).await? {
+                    found.push(digest);
+                } else {
+                    missing.insert(digest);
+                }
+            }
+            let listing = s3.access.store.list("packlets/");
+            let listed = tokio::time::timeout(PACKLET_LIST_TIMEOUT, listing).await;
+            let listed = listed.map_err(|_| failure("listing the packlets took too long"))??;
+            let listed: BTreeSet<Blake3Digest> =
+                packlets(&listed).map(|(digest, _)| digest).collect();
+            let is_stored = |digest: &Blake3Digest| match s3.index.locate(digest) {
+                Some(at) if listed.contains(&at.packlet) => true,
+                Some(at) => {
+                    // Another packlet may hold the chunk as well.
+                    s3.discovery.forget(&at.packlet);
+                    false
+                }
+                None => false,
+            };
+            open = found.into_iter().filter(|it| !is_stored(it)).collect();
+            if open.is_empty() {
+                assert!(missing.is_subset(wanted));
+                return Ok(missing);
+            }
+        }
+        Err(failure("the packlets in the store go on changing"))
     }
 
     /// The sources for a flight that begins now.

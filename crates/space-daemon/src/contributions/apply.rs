@@ -8,7 +8,7 @@ use space_core::{
         SHARED_REFS_BYTES_MAX,
     },
     merkle::SnapshotBundle,
-    model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
+    model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload},
     shared::{
         contributed_branches, pack_objects, read_refs, shown_refs, Branches, ContributedBranches,
         ContributedPack, LinkedFiles, Oid, RefName, RefValue, SharedEntry, MANAGED_REMOTE,
@@ -336,19 +336,27 @@ impl Applier {
         if lacks_large {
             problem.get_or_insert_with(|| "large objects are still being fetched".into());
         }
-        let mut branches = None;
-        if let Some(entry) = linked.refs {
-            let stored = Stored::of(bundle, entry)?;
-            let content = self.content(&stored, SHARED_REFS_BYTES_MAX).await?;
-            let refs = read_refs(Some(&content), [])?;
-            branches = Some(contributed_branches(&refs));
-        }
         Ok(Offered {
             head: linked.head,
-            branches,
+            branches: self.branches(bundle, linked).await?,
             problem,
             lacks_large,
         })
+    }
+
+    /// The branches of a contribution, or `None` if it carries none.
+    pub(crate) async fn branches(
+        &self,
+        bundle: &SnapshotBundle,
+        linked: &LinkedFiles<'_>,
+    ) -> Result<Option<ContributedBranches>> {
+        let Some(entry) = linked.refs else {
+            return Ok(None);
+        };
+        let stored = Stored::of(bundle, entry)?;
+        let content = self.content(&stored, SHARED_REFS_BYTES_MAX).await?;
+        let refs = read_refs(Some(&content), [])?;
+        Ok(Some(contributed_branches(&refs)))
     }
 
     async fn install_small(
@@ -579,21 +587,22 @@ impl Applier {
         Ok((refs, rest.into_keys().collect()))
     }
 
-    /// Show what `workspace` contributes below its name, in place of what is shown there, and
-    /// store `record` under `name` with it if that is all of it. Large objects are left.
+    /// Show a contribution below `place`, the name of the workspace or of the quarantine that has
+    /// it, instead of what is shown there. If that is all of it, store the value of `note` under
+    /// its name as well. Large objects are left.
     pub async fn show(
         &self,
-        workspace: &WorkspaceName,
+        place: &str,
         bundle: Option<&SnapshotBundle>,
         linked: &LinkedFiles<'_>,
-        (name, record): (String, Vec<u8>),
+        note: Option<(String, Vec<u8>)>,
     ) -> Result<Shown> {
         let mut offered = match bundle {
             Some(bundle) => self.install(bundle, linked, Large::Leave).await?,
             None => Offered::default(),
         };
         let branches = offered.branches.unwrap_or_default().branches;
-        let (shown, _) = shown_refs(workspace, offered.head, &branches);
+        let (shown, _) = shown_refs(&place, offered.head, &branches);
         let (shown, incomplete) = self.complete(shown).await?;
         // `None` stands for artifacts that cannot be used. Those that are shown stay then.
         let artifacts = bundle.zip(linked.artifacts).map(|(bundle, root)| {
@@ -610,14 +619,14 @@ impl Applier {
             let first = incomplete.first()?;
             Some(format!("commits of '{first}' are missing"))
         });
-        let is_done = problem.is_none();
-        let workspace = workspace.clone();
+        let note = note.filter(|_| problem.is_none());
+        let place = place.to_owned();
         let changed = self.blocking(move |vfs| {
             vfs.change_shared(|change| {
-                if !show_refs(change, &workspace, &shown, &incomplete)? {
+                if !show_refs(change, &place, &shown, &incomplete)? {
                     return Ok(None);
                 }
-                let place = format!("{CONTRIBUTED_ARTIFACTS}/{workspace}");
+                let place = format!("{CONTRIBUTED_ARTIFACTS}/{place}");
                 match artifacts {
                     Some(Some(artifacts)) => change.put(&place, artifacts)?,
                     Some(None) => {
@@ -625,8 +634,8 @@ impl Applier {
                     }
                     None => {}
                 }
-                if is_done {
-                    change.put_meta(&name, &record)?;
+                if let Some((name, value)) = note {
+                    change.put_meta(&name, &value)?;
                 }
                 Ok(Some(()))
             })
@@ -787,15 +796,44 @@ pub(crate) fn is_locked<'a>(
     Ok(false)
 }
 
-/// Replace the refs below `refs/remotes/space/<ws>/`, except the `incomplete` ones. Returns
+/// Remove everything that is shown below `place`. Returns `false`, and changes nothing, if Git has
+/// locked one of the refs.
+pub(crate) fn hide(change: &mut SharedChange<'_>, place: &str) -> Result<bool> {
+    let refs = refs_at(change, &format!("{MANAGED_REMOTE}/{place}"))?;
+    if is_locked(change, refs.keys().map(String::as_str))? {
+        return Ok(false);
+    }
+    replace_refs(
+        change,
+        &format!("{MANAGED_REMOTE}/{place}"),
+        &Branches::new(),
+    )?;
+    change.remove(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))?;
+    Ok(true)
+}
+
+/// Whether something is shown below `place`.
+pub(crate) fn is_shown(change: &SharedChange<'_>, place: &str) -> Result<bool> {
+    let refs = format!("{MANAGED_REMOTE}/{place}");
+    let packed = change.read(&format!("{GIT_DIR}/packed-refs"))?;
+    let is_packed = String::from_utf8_lossy(&packed.unwrap_or_default())
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .any(|(_, name)| name.starts_with(&format!("{refs}/")));
+    Ok(is_packed
+        || change.exists(&format!("{GIT_DIR}/{refs}"))?
+        || change.exists(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))?)
+}
+
+/// Replace the refs below `refs/remotes/space/<place>/`, except the `incomplete` ones. Returns
 /// `false` if Git has locked one of them.
 pub(super) fn show_refs(
     change: &mut SharedChange<'_>,
-    workspace: &WorkspaceName,
+    place: &str,
     shown: &Branches,
     incomplete: &BTreeSet<RefName>,
 ) -> Result<bool> {
-    let place = format!("{MANAGED_REMOTE}/{workspace}");
+    let place = format!("{MANAGED_REMOTE}/{place}");
     let names = shown.keys().map(RefName::as_str);
     if is_locked(change, names)? {
         return Ok(false);

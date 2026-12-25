@@ -75,6 +75,13 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - **Breaking change.** [`kleya space exec`](docs/spaces.md#programs-in-a-workspace-that-was-lost) ends its program and exits with status 75 when the workspace is paused or was taken by another host, and does not start it if that is so already.
 - A command for a workspace that another host has taken exits with status 75. It used to report that the workspace was not found.
 
+**You can now get edits back from a quarantine with one command.** Until now you had to compare and copy files by hand, and could delete a quarantine only together with everything else that the host had not stored. The new [`kleya space quarantine`](docs/spaces.md#getting-edits-back-from-a-quarantine) works on one at a time.
+
+- `list` shows the quarantines of all hosts, also of one that is gone, what is in them, and whether all of it can be read.
+- `restore` brings the edited files back to a workspace that you hold. If somebody has changed a file since, that version stays, and yours is put beside it as `<file>.conflict-<host>`. The commits and branches of the quarantine appear below `space/<ws>@epoch-<N>/`. `--dry-run` shows what would happen.
+- `delete` deletes one quarantine on this host and in the bucket, and asks first. With `--yes`, it refuses to delete commits or artifacts that this host has nowhere else, unless you add `--discard-commits`. After the last one, `kleya space unmount` deletes the local store as usual.
+- `kleya space gc` now keeps the list of files that the edits in a quarantine started from.
+
 **Edits in a Space are now stored in the bucket while you work.** They were uploaded only when you released a workspace or unmounted the Space, so losing the host lost all of them. Now each workspace is [stored in the background](docs/spaces.md#when-edits-are-stored), usually within half a minute, and later in a large workspace or on a slow connection. Programs do not wait for it.
 
 - `kleya space ws flush <name> <ws>` waits until every edit made so far is stored.

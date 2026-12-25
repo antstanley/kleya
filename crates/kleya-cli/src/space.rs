@@ -64,6 +64,7 @@ mod grants;
 mod lost_record;
 mod node_access;
 mod owner;
+mod quarantine;
 mod recover;
 mod status;
 mod unmount;
@@ -256,6 +257,7 @@ pub async fn run_space(
         }
         SpaceCommand::Scratch { action } => run_space_scratch(action).await,
         SpaceCommand::Artifact { action } => artifact::run(action, cancel).await,
+        SpaceCommand::Quarantine { action } => quarantine::run(action, cancel).await,
         SpaceCommand::Creds { action } => run_space_creds(action, cfg, cancel).await,
         SpaceCommand::VerifyCommit { name, rev, json } => {
             run_verify_commit(cfg, &name, &rev, json, cancel).await

@@ -10,6 +10,7 @@ mod moves;
 mod narrow;
 mod parts;
 mod publication;
+mod quarantines;
 mod replaced;
 mod unmounts;
 
@@ -105,17 +106,7 @@ impl Lab {
         let node = Node::new().await;
         let mount = node.tmp.path().join("mnt");
         let guard = MountGuard::with_limit(&mount, self.limit);
-        let (run_dir, state) = (&node.kleyad.run_dir, node.state_dir());
-        let mut options = daemon_options(
-            "alpha",
-            (run_dir, &state),
-            Arc::clone(&self.store) as Arc<dyn ObjectStore>,
-            Arc::clone(&self.clock) as Arc<dyn Clock>,
-            Arc::new(SystemMounts),
-        );
-        options.follows_contributions = follows;
-        options.heartbeats_on_request = !follows;
-        let daemon = run::start(options, CancellationToken::new()).unwrap();
+        let daemon = self.start_daemon(&node, follows);
         let script =
             "mkdir -p home && printf '[user]\\nname = \"Kleya\"\\nemail = \"k@example.com\"\
                       \\n[signing]\\nbehavior = \"drop\"\\n' > home/jj.toml";
@@ -131,6 +122,19 @@ impl Lab {
         };
         host.grant(self, workspaces).await;
         host
+    }
+
+    fn start_daemon(&self, node: &Node, follows: bool) -> RunningDaemon {
+        let mut options = daemon_options(
+            "alpha",
+            (&node.kleyad.run_dir, &node.state_dir()),
+            Arc::clone(&self.store) as Arc<dyn ObjectStore>,
+            Arc::clone(&self.clock) as Arc<dyn Clock>,
+            Arc::new(SystemMounts),
+        );
+        options.follows_contributions = follows;
+        options.heartbeats_on_request = !follows;
+        run::start(options, CancellationToken::new()).unwrap()
     }
 }
 

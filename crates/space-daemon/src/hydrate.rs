@@ -265,7 +265,7 @@ impl PackletIndex {
 }
 
 /// The packlets among `listed` objects, with their sizes.
-fn packlets(listed: &[ObjectMeta]) -> impl Iterator<Item = (Blake3Digest, u64)> + '_ {
+pub(crate) fn packlets(listed: &[ObjectMeta]) -> impl Iterator<Item = (Blake3Digest, u64)> + '_ {
     let digest = |meta: &ObjectMeta| parse_digest_key(&meta.key, "packlets/", ".spack");
     listed
         .iter()

@@ -34,6 +34,14 @@ impl SpaceVfs {
     /// Begin a snapshot of `workspace`, and note that it contains every edit so far, also those of
     /// the shared areas if it is `with_areas`.
     pub fn begin_capture(&self, workspace: &WorkspaceName, with_areas: bool) -> Result<Capture> {
+        self.settle_replaced(workspace)?;
+        let capture = self.capture_now(workspace, with_areas)?;
+        // One that was written to in between is an edit that the capture does not have.
+        self.settle_replaced(workspace)?;
+        Ok(capture)
+    }
+
+    fn capture_now(&self, workspace: &WorkspaceName, with_areas: bool) -> Result<Capture> {
         let _guard = self.no_mutation()?;
         let mut tx = self.store.begin(Room::Reserve)?;
         let until_ns = self.store.next_monotonic_ns();

@@ -277,6 +277,24 @@ pub const ATTACH_RESTORE_WAIT: Duration = Duration::from_secs(8);
 /// Limit on storing contributions before an unmount. What is left is stored after it.
 pub const TEARDOWN_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Files of a quarantine that are fetched at the same time.
+pub const RESTORE_FETCHES_MAX: usize = 8;
+
+/// Chunks of a file of a quarantine that are asked for ahead of the one that is needed.
+pub const RESTORE_CHUNKS_AHEAD: usize = 8;
+
+/// How often a restore looks again at files that programs change meanwhile.
+pub const RESTORE_ATTEMPTS_MAX: usize = 5;
+
+/// How often the deletion of a quarantine waits for a Git command that has locked the refs.
+pub const QUARANTINE_REFS_ATTEMPTS_MAX: usize = 20;
+
+/// Pause before it looks again.
+pub const QUARANTINE_REFS_PAUSE: Duration = Duration::from_millis(100);
+
+/// Branches and artifacts that the refusal to delete a quarantine names.
+pub const QUARANTINE_LOST_NAMED_MAX: usize = 5;
+
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
