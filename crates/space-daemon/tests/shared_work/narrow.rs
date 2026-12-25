@@ -167,7 +167,7 @@ async fn a_workspace_that_is_left_out_does_not_wait_for_branches_that_another_on
     let (a, b) = (lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
     a.sh(GIT_REPOSITORY).await;
-    a.sh("touch -d 2020-01-01 ws/agent-1/one.txt").await;
+    a.sh("touch -t 202001010000 ws/agent-1/one.txt").await;
     a.publish("agent-1").await;
     lab.regrant(&a, &["main"]).await;
     a.attach("main", false).await;
