@@ -12,8 +12,8 @@ use crate::{
     hydrate::PackletIndex,
     lease_watch::LeaseWatch,
     limits::{
-        COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT, PEER_ADDRS_MAX,
-        SIGNING_STORE_TIMEOUT,
+        COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT,
+        LAST_WRITE_BACK_PATIENCE, PEER_ADDRS_MAX, SIGNING_STORE_TIMEOUT,
     },
     local_store::StoreDir,
     mesh::{Mesh, PeerClient},
@@ -53,6 +53,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, PoisonError},
+    time::Duration,
 };
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -184,6 +185,8 @@ pub struct DaemonOptions {
     pub os_mounts: Arc<dyn OsMounts>,
     /// Clocks of the host.
     pub clock: Arc<dyn Clock>,
+    /// Limit on writing back and unmounting a Space whose grant has ended.
+    pub last_write_back_timeout: Duration,
     /// Check leases only when [`SpaceDaemon::heartbeat`] is called (used by integration tests that
     /// decide on the order of all requests).
     pub heartbeats_on_request: bool,
@@ -352,6 +355,11 @@ pub struct SpaceDaemon {
     /// Held from when a new grant is about to replace the last one until it has. Comes before
     /// turns and `state`.
     attaching: Mutex<()>,
+    /// Held while a Space whose grant has ended is written back and unmounted. Comes before
+    /// `state`, which is locked for the last step only.
+    suspending: Mutex<()>,
+    /// What programs have written before the end of a grant and could not be stored.
+    lost_writes: std::sync::Mutex<Option<String>>,
     /// What the last mount that was removed by force has left.
     stuck_mount: std::sync::Mutex<Option<StuckMount>>,
     state: Mutex<DaemonState>,
@@ -405,6 +413,8 @@ impl SpaceDaemon {
             flushes: Flushes::default(),
             teardown: Mutex::new(()),
             attaching: Mutex::new(()),
+            suspending: Mutex::new(()),
+            lost_writes: std::sync::Mutex::default(),
             stuck_mount: std::sync::Mutex::default(),
             state: Mutex::new(DaemonState::default()),
         }))
@@ -550,7 +560,7 @@ impl SpaceDaemon {
             req,
             SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
         ) {
-            self.evict_ended_grant_if_needed().await;
+            self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         }
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
@@ -778,7 +788,8 @@ impl SpaceDaemon {
                 &space.leases,
             ),
             SpaceState::Suspended(space) => {
-                (&space.config, false, &space.mountpoint, &space.leases)
+                let is_mounted = space.is_ending() && space.nfs.is_some();
+                (&space.config, is_mounted, &space.mountpoint, &space.leases)
             }
             SpaceState::Detached => return self.retained_status(),
         };
@@ -827,6 +838,7 @@ impl SpaceDaemon {
             hydration,
             grant,
             stuck_mount: self.stuck_mount(),
+            lost_writes: self.noted_lost_writes().clone(),
         })
     }
 
@@ -847,6 +859,7 @@ impl SpaceDaemon {
             hydration: None,
             grant: None,
             stuck_mount: self.stuck_mount(),
+            lost_writes: self.noted_lost_writes().clone(),
         })
     }
 

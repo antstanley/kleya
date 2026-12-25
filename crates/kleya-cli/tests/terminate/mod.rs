@@ -55,6 +55,7 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         store_retained,
         durability,
         stuck_mount: None,
+        lost_writes: None,
     }
 }
 

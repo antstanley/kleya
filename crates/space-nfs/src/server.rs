@@ -27,7 +27,15 @@ use crate::{
     xdr::{XdrReader, XdrWriter},
 };
 use space_core::{crypto::random_bytes, limits::FILE_BYTES_MAX, Result, SpaceError};
-use std::{fmt::Write as _, io, sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _,
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{
     sync::{watch, RwLock},
     task::{JoinHandle, JoinSet},
@@ -79,6 +87,11 @@ impl NfsServerHandle {
         served.phase = Phase::Active;
         assert!(served.vfs.is_some());
         Ok(())
+    }
+
+    /// Show no content from now on, but go on taking what the owner has written.
+    pub fn refuse_reads(&self) {
+        self.ctx.shows_nothing.store(true, Ordering::SeqCst);
     }
 
     /// Answer `NFS3ERR_STALE` to everything from now on, and let go of the stored data.
@@ -145,6 +158,7 @@ impl NfsServer {
                 vfs: Some(vfs),
             }),
             stop: watch::channel(Stop::Nothing).0,
+            shows_nothing: AtomicBool::new(false),
         });
         let task = tokio::spawn(accept_connections(incoming, Arc::clone(&ctx)));
         Ok(NfsServerHandle {
@@ -176,6 +190,8 @@ struct Served {
 pub(crate) struct ServerCtx {
     served: RwLock<Served>,
     stop: watch::Sender<Stop>,
+    /// Makes an active server an ending one, without waiting for the requests in progress.
+    shows_nothing: AtomicBool,
     handles: FileHandles,
     fsid: FileSystemId,
     write_verf: [u8; VERF3_LEN],
@@ -358,9 +374,13 @@ async fn handle_authorized_nfs(
     }
     ctx.settle_claim(call).await;
     let served = ctx.served.read().await;
-    let on_root = served.phase < Phase::Active && names_root(ctx, call.args);
+    let phase = match served.phase {
+        Phase::Active if ctx.shows_nothing.load(Ordering::SeqCst) => Phase::Ending,
+        phase => phase,
+    };
+    let on_root = phase < Phase::Active && names_root(ctx, call.args);
     let target = (call.proc_num, on_root);
-    let access = authorize(served.phase, target, call.cred, ctx.owner_uid);
+    let access = authorize(phase, target, call.cred, ctx.owner_uid);
     let refused = |stat| {
         let body = failure_body(call.proc_num, stat);
         build_accepted_reply(call.xid, AcceptStat::Success, &body)
@@ -1171,6 +1191,7 @@ mod tests {
                 vfs: Some(Arc::new(vfs.unwrap())),
             }),
             stop: watch::channel(Stop::Nothing).0,
+            shows_nothing: AtomicBool::new(false),
             handles: FileHandles::new().unwrap(),
             fsid: FileSystemId::random().unwrap(),
             write_verf: [0; VERF3_LEN],

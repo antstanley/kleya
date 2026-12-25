@@ -167,6 +167,10 @@
 | `PEER_LOOKUP_TIMEOUT_MS` | `1_000` | Limit on identifying a connecting socket's owner on Linux |
 | `OS_MOUNT_TIMEOUT_SECONDS` | `20` | Limit on the operating system's mount command, with the check of the mountpoint before it |
 | `OS_UNMOUNT_TIMEOUT_SECONDS` | `10` | Limit on writing back and unmounting a mountpoint, and again on forcing it |
+| `EARLY_WRITE_BACK_LEAD_SECONDS` | `120` | Time before the end of a grant from which on the mount is written back again and again |
+| `EARLY_WRITE_BACK_PAUSE` | `5 s` | Pause between two of these write-backs |
+| `LAST_WRITE_BACK_TIMEOUT` | `45 s` | Limit on writing back and unmounting a Space whose grant has ended |
+| `LAST_WRITE_BACK_PATIENCE` | `5 s` | Longest time for which a request waits for that |
 | `OS_LEFT_UNMOUNT_TIMEOUT_SECONDS` | `15` | Limit on removing the mount that an earlier daemon has left |
 | `SERVER_PROBE_TIMEOUT_MS` | `1_000` | Limit on finding out whether a mount still has a server |
 | `FORCE_ATTEMPTS_MAX` | `8` | Times that the calls of a mount are ended before it is removed by force, if the kernel cannot be told to refuse them |

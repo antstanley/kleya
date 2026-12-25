@@ -19,6 +19,7 @@ use space_core::{
     model::{ChunkSourceId, InodePayload},
 };
 use space_daemon::{
+    limits::LAST_WRITE_BACK_TIMEOUT,
     mesh::PeerClient,
     selection::{ChunkSource, Reply, Request, Sources},
     sources::PeerSource,
@@ -146,6 +147,7 @@ impl World {
                 sockets: KleyadSockets::in_run_dir(&hosts[n].run_dir),
                 object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
                 cache_max_bytes_override: Some(1 << 30),
+                last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
                 sign_program: DEFAULT_SIGN_PROGRAM.into(),
                 os_mounts: Arc::new(FakeMounts::default()),
                 clock: Arc::new(SystemClock),

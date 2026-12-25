@@ -171,9 +171,16 @@ pub(super) struct SuspendedSpace {
     pub(super) still_mounted: bool,
     /// Workspaces of which the bucket had everything and that the last grant did not permit.
     pub(super) settled: BTreeSet<WorkspaceName>,
+    /// Until when the kernel may send what programs have written.
+    pub(super) writes_until: Instant,
 }
 
 impl SuspendedSpace {
+    /// Whether the local store is still open for what programs have written.
+    pub(super) const fn is_ending(&self) -> bool {
+        self.vfs.is_some()
+    }
+
     /// Why nothing can be done with the Space until it is attached again.
     pub(super) const fn refusal(&self, now: u64) -> SpaceError {
         self.ended.refusal(now)

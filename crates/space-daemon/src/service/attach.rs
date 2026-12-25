@@ -44,6 +44,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::time::Instant;
 use tokio::{sync::MappedMutexGuard, time::timeout};
 use tracing::{info, warn};
 
@@ -463,6 +464,12 @@ impl SpaceDaemon {
                 if suspended.config.space_id != access.config.space_id {
                     return Err(other_space());
                 }
+                if suspended.is_ending() {
+                    return Err(SpaceError::Io(io::Error::other(
+                        "the last grant has ended, and what programs have written before is still \
+                         being stored on this host; repeat the command in a minute",
+                    )));
+                }
                 self.resume(suspended, access).await?
             }
             SpaceState::Detached => self.attach_store(access, mountpoint).await?,
@@ -548,6 +555,7 @@ impl SpaceDaemon {
             nfs: None,
             still_mounted,
             settled: BTreeSet::new(),
+            writes_until: Instant::now(),
         })
     }
 

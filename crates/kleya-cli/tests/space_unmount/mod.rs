@@ -57,6 +57,7 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         hydration: None,
         grant: None,
         stuck_mount: None,
+        lost_writes: None,
     }
 }
 
@@ -65,6 +66,7 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         store_retained,
         durability,
         stuck_mount: None,
+        lost_writes: None,
     }
 }
 

@@ -54,6 +54,8 @@ pub struct FakeMounts {
     /// Whether a daemon that ended without unmounting has left its mount.
     left: AtomicBool,
     refuse_pages: AtomicBool,
+    /// Held by a test to keep a write-back from beginning.
+    pub writing_back: tokio::sync::Mutex<()>,
     /// Held by a test to keep an unmount from ending.
     pub unmounting: tokio::sync::Mutex<()>,
 }
@@ -74,6 +76,11 @@ impl FakeMounts {
             name: name.into(),
             content: content.into(),
         });
+    }
+
+    /// Drop what the kernel has not sent, as it does when a mount is removed by force.
+    pub fn forget_dirty(&self) {
+        self.host().dirty.clear();
     }
 
     /// Whether a process has a file on the mount open.
@@ -160,6 +167,7 @@ impl OsMounts for FakeMounts {
 
     async fn write_back(&self, _mountpoint: &Path) -> Result<WrittenBack> {
         self.host().log.push("write back");
+        let _begun = self.writing_back.lock().await;
         let dirty = std::mem::take(&mut self.host().dirty);
         let written = if self.refuse_pages.load(Ordering::SeqCst) {
             WrittenBack::PartlyRefused

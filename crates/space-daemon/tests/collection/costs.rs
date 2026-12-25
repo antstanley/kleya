@@ -19,6 +19,7 @@ use space_core::{
 };
 use space_daemon::{
     bus::KleyadSockets,
+    limits::LAST_WRITE_BACK_TIMEOUT,
     os_mount::{OsMounts, SystemMounts},
     service::DaemonOptions,
 };
@@ -276,6 +277,7 @@ impl Bench {
             state_dir: host.node.state_dir(),
             object_store_override: Some(Arc::clone(&self.link) as Arc<dyn ObjectStore>),
             cache_max_bytes_override: Some(setting("CACHE_MIB", 20 * 1_024) << 20),
+            last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
             sign_program: "kleya-spaced".into(),
             os_mounts,
             clock: Arc::clone(&self.lab.clock) as Arc<dyn Clock>,

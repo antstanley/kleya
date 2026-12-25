@@ -135,6 +135,7 @@ async fn assert_only_the_store_is_reported(t: &Timed, daemon: &RunningDaemon) {
         hydration: None,
         grant: None,
         stuck_mount: None,
+        lost_writes: None,
     };
     assert_eq!(send(daemon, &STATUS).await, expected);
 }
@@ -161,6 +162,7 @@ async fn local_commits_survive_a_clean_unmount_and_the_next_mount() {
         store_retained: true,
         durability: None,
         stuck_mount: None,
+        lost_writes: None,
     };
     assert_eq!(send(&daemon, &unmount(PLAIN)).await, ended);
     assert!(daemon.wait().await.unwrap().is_some());
@@ -338,6 +340,7 @@ async fn discard_needs_no_key() {
         store_retained: false,
         durability: None,
         stuck_mount: None,
+        lost_writes: None,
     };
     assert_eq!(send(&daemon, &unmount(DISCARD)).await, ended);
     assert_eq!(daemon.wait().await.unwrap(), None);

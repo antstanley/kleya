@@ -358,6 +358,7 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
             ..DurabilityStatus::default()
         }),
         stuck_mount: None,
+        lost_writes: None,
     };
     assert_eq!(unmount(&daemon, false, true).await, kept);
     assert_eq!(daemon.wait().await.unwrap(), Some(node.store_dir()));

@@ -1,7 +1,7 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
 use super::{
-    grants::describe_access, map_space_ipc_error, send_local_space_ipc, unmount::hint_stuck, utc,
+    grants::describe_access, map_space_ipc_error, send_local_space_ipc, unmount::hint_each, utc,
 };
 use crate::{bus::is_invalid_reply, envelope::print_json_data, output};
 use kleya_core::{Error, Result};
@@ -65,6 +65,7 @@ fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Resu
             "hydration": null,
             "grant": null,
             "stuck_mount": null,
+            "lost_writes": null,
         }))?;
     } else {
         output::line(format_args!(
@@ -111,6 +112,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         hydration,
         grant,
         stuck_mount,
+        lost_writes,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -139,6 +141,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
             "hydration": hydration,
             "grant": grant.as_deref().map(grant_json),
             "stuck_mount": stuck_mount,
+            "lost_writes": lost_writes,
         }))?;
         return Ok(0);
     }
@@ -165,7 +168,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
     if let Some(hydration) = hydration {
         print_hydration(&hydration)?;
     }
-    hint_stuck(stuck_mount.as_deref());
+    hint_each([stuck_mount, lost_writes]);
     Ok(0)
 }
 
@@ -253,15 +256,21 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
     )
 }
 
-/// Say what is left of an earlier mount that was removed by force to mount the Space. That the
-/// daemon does not answer is no reason to fail, because the Space is mounted.
-pub(super) async fn warn_of_stuck_mount(space: &SpaceName) {
+/// Say what the daemon has noted about earlier mounts, to somebody who has mounted the Space.
+///
+/// That the daemon does not answer is no reason to fail, because the Space is mounted.
+pub(super) async fn warn_of_ended_mounts(space: &SpaceName) {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
     let answer = send_local_space_ipc(space.as_str(), &request).await;
-    if let Ok(SpaceIpcResponse::Status { stuck_mount, .. }) = answer {
-        hint_stuck(stuck_mount.as_deref());
+    if let Ok(SpaceIpcResponse::Status {
+        stuck_mount,
+        lost_writes,
+        ..
+    }) = answer
+    {
+        hint_each([stuck_mount, lost_writes]);
     }
 }
 

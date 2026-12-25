@@ -250,6 +250,8 @@ If a program in a Space fails with `No space left on device`, the disk that hold
 
 If every write in a Space fails with `Input/output error` while files can still be read, the disk that holds the local store has reported an error, and Kleya calls nothing stored any more. Tell the user. Do not repeat the writes or use `--discard`. Once the disk is fine, `kleya space unmount <space> --offline` and a new mount bring back what was synced before the error.
 
+If `kleya space status <space> --json` or the output of `kleya space unmount` has `lost_writes`, the grant ended before everything that programs had written was saved. Tell the user what it says, and do not report that work as done. If it has `stuck_mount`, programs can still wait for a mount that was removed by force. Show the user the command that the message gives. It needs `sudo`, so do not run it without asking.
+
 ## Exit codes & reactions
 
 | Code | Meaning | Action |

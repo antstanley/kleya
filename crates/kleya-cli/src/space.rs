@@ -212,7 +212,7 @@ pub async fn run_space(
                 space_cfg.space_name,
                 mp.display()
             ))?;
-            status::warn_of_stuck_mount(&space_cfg.space_name).await;
+            status::warn_of_ended_mounts(&space_cfg.space_name).await;
             Ok(0)
         }
         SpaceCommand::Unmount {
@@ -1713,6 +1713,7 @@ mod tests {
             store_retained,
             durability: status,
             stuck_mount: None,
+            lost_writes: None,
         }
     }
 

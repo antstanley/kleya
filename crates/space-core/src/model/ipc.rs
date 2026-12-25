@@ -295,6 +295,9 @@ pub enum SpaceIpcResponse {
         /// What a mount that was removed by force can still make wait, and how to end that.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stuck_mount: Option<String>,
+        /// What programs have written before the end of a grant, and could not be stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost_writes: Option<String>,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {
@@ -306,6 +309,9 @@ pub enum SpaceIpcResponse {
         /// What a mount that was removed by force can still make wait, and how to end that.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stuck_mount: Option<String>,
+        /// What programs have written before the end of a grant, and could not be stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost_writes: Option<String>,
     },
     /// Answer to [`SpaceIpcRequest::WsLease`].
     WsLease {

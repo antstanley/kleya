@@ -652,6 +652,8 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host.
 
+What programs have written shortly before is saved on the host first. In that time, up to 45 seconds, files of the Space can no longer be read, and `kleya space mount` asks you to repeat it. If something could not be saved, `kleya space status` and the next `kleya space mount` say `not all that programs had written to ... was stored when the grant ended`. Then check the files that you wrote last. You avoid all this by mounting the Space again before the grant expires.
+
 To go on, mount the Space again with the same `--mountpoint`. For a Node, name every workspace that it had, or repeat `--shared-write`:
 
 ```bash

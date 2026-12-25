@@ -1285,6 +1285,11 @@
               "type": "string",
               "minLength": 1,
               "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
+            },
+            "lost_writes": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
             }
           }
         },
@@ -1304,6 +1309,11 @@
               "type": "string",
               "minLength": 1,
               "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
+            },
+            "lost_writes": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
             }
           }
         },
