@@ -348,9 +348,9 @@ fn merge_small(parts: &mut Vec<Part<'_>>, manifests: &Manifests) {
                 files.map(|(path, entry)| (*path, *entry)).collect(),
                 manifests,
             );
-            // Few files with long manifests may not fit better than before.
-            let is_better = merged.len() < meant.len();
-            others.extend(if is_better { merged } else { meant });
+            // Each file is smaller than half a full part, and so was each part before.
+            assert!(merged.len() < meant.len());
+            others.extend(merged);
             *parts = others;
         }
     }
