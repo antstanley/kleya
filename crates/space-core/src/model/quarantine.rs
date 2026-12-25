@@ -257,7 +257,7 @@ pub struct ShownCommits {
 impl RestoreReport {
     /// Count `file`, and list it if there is room.
     pub fn add(&mut self, file: RestoredFile) {
-        assert!(!file.path.is_empty());
+        assert_ne!(file.path, "");
         let count = match file.result {
             RestoreOutcome::Written => &mut self.written,
             RestoreOutcome::Beside { .. } => &mut self.beside,

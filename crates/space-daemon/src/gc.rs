@@ -35,6 +35,13 @@ mod claims;
 /// Snapshots named by accepted records, each with everything the records say about it.
 type NamedSnapshots = BTreeMap<Blake3Digest, Vec<NamedSnapshot>>;
 
+/// What the accepted records name.
+struct Named {
+    snapshots: NamedSnapshots,
+    /// Those that quarantines name.
+    quarantined: BTreeSet<Blake3Digest>,
+}
+
 /// What has to stay.
 #[derive(Default)]
 struct Live {
@@ -244,7 +251,7 @@ impl Scan<'_> {
         Ok(digests.collect())
     }
 
-    async fn collect_named_snapshots(&self) -> Result<NamedSnapshots> {
+    async fn collect_named_snapshots(&self) -> Result<Named> {
         let (authority, marks) = (&self.authority, self.marks);
         let mut named = Vec::new();
         let mut unseen = marks.lease_keys();
@@ -264,12 +271,15 @@ impl Scan<'_> {
             return Err(self.stop(key, &err));
         }
         named.extend(self.collect_roots().await?);
+        let mut quarantined = BTreeSet::new();
         for key in self.list_sealed("quarantine/").await? {
             let accept = |stored: &StoredRecord| {
                 let record = authority.quarantine(&key, stored)?;
                 Ok(Some(NamedSnapshot::from(&record)))
             };
-            named.extend(self.read_named(&key, accept).await?);
+            let found = self.read_named(&key, accept).await?;
+            quarantined.extend(found.as_ref().map(|found| *found.digest()));
+            named.extend(found);
         }
         let mut by_digest = NamedSnapshots::new();
         for snapshot in named {
@@ -278,7 +288,10 @@ impl Scan<'_> {
         }
         // The empty workspace has a digest but no object.
         by_digest.remove(&empty_workspace_digest());
-        Ok(by_digest)
+        Ok(Named {
+            snapshots: by_digest,
+            quarantined,
+        })
     }
 
     /// Read the roots of the shared slices, and stop if one is missing, refused or older than
@@ -335,10 +348,14 @@ impl Scan<'_> {
     /// Collect the chunks of every live snapshot, and add the other listed ones to `garbage`.
     ///
     /// Live are the snapshots that a record names, the recent ones, and the parents of the
-    /// recent ones, which hosts that were fenced or are still hydrating may be working from.
+    /// recent ones, which hosts that were fenced or are still hydrating may be working from. Of
+    /// the parents of those in quarantine, only the lists of files stay.
     async fn keep_live_snapshots(
         &self,
-        named: &NamedSnapshots,
+        Named {
+            snapshots: named,
+            quarantined,
+        }: &Named,
         garbage: &mut Garbage,
     ) -> Result<BTreeSet<Blake3Digest>> {
         let listed = self.list_digests("snapshots/", ".snap").await?;
@@ -348,13 +365,16 @@ impl Scan<'_> {
         garbage.retained_recent += u64::try_from(recent.len()).unwrap_or(u64::MAX);
 
         let mut live = Live::default();
-        let mut parents = BTreeSet::new();
+        let (mut parents, mut bases) = (BTreeSet::new(), BTreeSet::new());
         let first: BTreeSet<Blake3Digest> = named.keys().chain(&recent).copied().collect();
         for digest in &first {
             let named_by = named.get(digest).map_or(&[][..], Vec::as_slice);
             let bundle = self.read_snapshot(digest, named_by).await?;
             if recent.contains(digest) {
                 parents.extend(bundle.header.parent_snapshot);
+            }
+            if quarantined.contains(digest) {
+                bases.extend(bundle.header.parent_snapshot);
             }
             live.add(*digest, &bundle, named_by);
         }
@@ -364,9 +384,29 @@ impl Scan<'_> {
             live.add(*digest, &bundle, &[]);
         }
         self.keep_parts(&listed, &mut live).await?;
+        bases.retain(|digest| listed.contains_key(digest));
+        self.keep_listings(&bases, &mut live).await?;
         let is_live = |digest: &&Blake3Digest| live.snapshots.contains(*digest);
         garbage.snapshots = listed.keys().filter(|d| !is_live(d)).copied().collect();
         Ok(live.chunks)
+    }
+
+    /// Keep the objects of `bases`, but no chunk for them. A restore compares a quarantine with the
+    /// list of files from which it was made, and needs the content of none of those.
+    async fn keep_listings(&self, bases: &BTreeSet<Blake3Digest>, live: &mut Live) -> Result<()> {
+        assert!(
+            live.parts.is_empty(),
+            "the parts of the others are kept first"
+        );
+        for digest in bases {
+            if live.snapshots.contains(digest) {
+                continue;
+            }
+            let bundle = self.read_snapshot(digest, &[]).await?;
+            live.snapshots.insert(*digest);
+            live.snapshots.extend(bundle.header.all_parts());
+        }
+        Ok(())
     }
 
     /// Read the snapshots that live ones list as their parts. One that a record needs has to be

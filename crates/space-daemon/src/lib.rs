@@ -51,6 +51,7 @@ mod packed_read;
 mod packlets;
 pub mod peers;
 pub mod publication;
+mod quarantine;
 pub mod records;
 pub mod recover;
 mod repair;

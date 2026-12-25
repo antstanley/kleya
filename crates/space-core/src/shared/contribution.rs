@@ -336,22 +336,23 @@ pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
     found
 }
 
-/// The refs below `refs/remotes/space/<ws>/` for a contribution, by their full names. Branches for
-/// which Git can hold no ref there are left out, and returned beside them.
+/// The refs below `refs/remotes/space/<place>/` for a contribution, by their full names. The place
+/// is the name of the workspace or of the quarantine that has it. Branches for which Git can hold
+/// no ref there are left out, and returned beside them.
 #[must_use]
 pub fn shown_refs(
-    workspace: &WorkspaceName,
+    place: &impl std::fmt::Display,
     head: Option<Oid>,
     branches: &BTreeMap<RefName, Oid>,
 ) -> (BTreeMap<RefName, Oid>, BTreeSet<String>) {
     let (mut shown, mut left_out) = (BTreeMap::new(), BTreeSet::new());
     if let Some(head) = head {
-        let name = format!("{MANAGED_REMOTE}/{workspace}/{SHOWN_HEAD}");
+        let name = format!("{MANAGED_REMOTE}/{place}/{SHOWN_HEAD}");
         shown.insert(RefName::unchecked(name), head);
     }
     for (name, oid) in branches {
         let below = name.branch().filter(|branch| !is_taken(branch));
-        let full = below.map(|branch| format!("{MANAGED_REMOTE}/{workspace}/{branch}"));
+        let full = below.map(|branch| format!("{MANAGED_REMOTE}/{place}/{branch}"));
         let full = full.and_then(|full| RefName::new(full).ok());
         if let Some(full) = full.filter(|full| !clashes(&shown, full.as_str())) {
             shown.insert(full, *oid);
