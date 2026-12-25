@@ -328,7 +328,7 @@ async fn gc_stops_before_deleting() {
 }
 
 /// Snapshot named by the only quarantine record.
-async fn quarantined(lab: &Lab) -> Blake3Digest {
+pub(super) async fn quarantined(lab: &Lab) -> Blake3Digest {
     let keys = lab.keys("quarantine/").await;
     assert_eq!(keys.len(), 1);
     let sealed = lab.disk.get(&keys[0]).await.unwrap().unwrap().bytes;

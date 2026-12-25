@@ -923,7 +923,7 @@
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
         },
         "lacks_contribution": {
-          "description": "Present if the writer of a workspace has a contribution that it could neither store nor take from the snapshot before. Such a snapshot has no linked_tree or worktree_tree. Readers must not take that for an empty contribution.",
+          "description": "Present if there is a contribution that this snapshot of a workspace does not have, because it could neither be stored nor be taken from the snapshot before. Such a snapshot has no linked_tree or worktree_tree. Readers must not take that for an empty contribution.",
           "const": true
         },
         "listed_tree": {

@@ -93,7 +93,7 @@ pub enum LinkedSource {
     /// The previous snapshot, because its contribution is not taken over yet. There is no snapshot
     /// without it.
     Previous,
-    /// There is none.
+    /// The previous one is not taken over and not repeated either, and the snapshot says so.
     Nowhere,
 }
 
@@ -240,7 +240,7 @@ async fn store_linked<G: Clone + Send + 'static>(
 /// the snapshot has to wait: it would replace the last one that has the branches.
 async fn older_linked<G>(job: &SnapshotJob<G>, progress: &mut UploadProgress) -> Result<Linked> {
     if job.linked.source == LinkedSource::Nowhere {
-        return Ok(Linked::default());
+        return Ok(Linked::lost());
     }
     match find_previous(job, progress).await {
         Err(error) if job.linked.source == LinkedSource::Host && is_lost(&error) => {

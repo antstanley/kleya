@@ -127,6 +127,32 @@ async fn two_parts(seed: u8) -> (Arc<Lab>, Host, Files) {
     (lab, host, all)
 }
 
+/// A holder that has not taken over the contribution of the last one loses the workspace. What it
+/// puts into quarantine does not say that there was no contribution, as a repair could use it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quarantine_says_that_it_lacks_the_contribution_of_the_last_holder() {
+    let (lab, mut first, all) = two_parts(0xAA).await;
+    first.crash().await;
+    // It cannot show or take over anything without a mount.
+    let second = lab.host().await;
+    second.hold(true).await;
+    second.write("agent-1/file.bin", &content(2)).await;
+    let third = lab.contributor().await;
+    third.hold(true).await;
+    let fenced = second.flush().await.unwrap_err();
+    assert!(matches!(fenced, SpaceError::LeaseFenced { .. }), "{fenced}");
+    let digest = gc::quarantined(&lab).await;
+    let top = listing_of(lab.disk.as_ref(), &lab.seen(), &digest).await;
+    let header = top.unwrap().header;
+    assert!(header.lacks_contribution);
+    assert_eq!((header.linked_tree, header.parts.len()), (None, 0));
+    assert_eq!(lab.contributed().await, Ok(linked(&all)));
+    second.stop().await;
+    third.stop().await;
+    first.start().await;
+    first.stop().await;
+}
+
 /// A host that knows the last contribution reads what is new in the next one, and never the list
 /// of the files of the workspace, which is most of a snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

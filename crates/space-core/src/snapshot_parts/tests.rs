@@ -224,6 +224,9 @@ fn a_part_that_is_not_there_is_never_taken_for_removed_files() {
         };
         assert_eq!(paths(&writer.store(&again).whole().unwrap()), left);
     }
+    let mut damaged = stored;
+    damaged.parts.retain(|digest, _| !parts.contains(digest));
+    assert_eq!(damaged.rest().unwrap().1, 2);
 }
 
 /// The digests of the parts are signed, and beside them that of all files. So a writer whose
