@@ -98,7 +98,9 @@ fn tree_with(artifacts: usize, objects: usize) -> SnapshotTree {
     let mut tables = Tables::default();
     let large: Vec<u8> = (0..60_000_u32).flat_map(u32::to_le_bytes).collect();
     let file = tables.file("main.rs", &large);
-    let root_tree = tables.dir(vec![file]);
+    let readme = tables.file("readme", b"read me");
+    let source = tables.named_dir("src", vec![file]);
+    let root_tree = tables.dir(vec![readme, source]);
     let index = tables.file("index", b"index");
     let worktree_tree = Some(tables.dir(vec![index]));
     let names = (0..artifacts).map(|n| format!("{n:05}"));
@@ -164,6 +166,12 @@ fn what_was_stored_in_parts_is_put_together_again() {
             manifests: tree.manifests.clone(),
         };
         assert_eq!(chunks(&whole), chunks(&before));
+        let tables = SnapshotTables {
+            directories: tree.directories.clone(),
+            manifests: tree.manifests.clone(),
+        };
+        assert_eq!(tables.chunk_digests(), chunks(&before));
+        assert!(!tables.chunk_digests().is_empty());
         for root in [header.root_tree, header.worktree_tree.unwrap()] {
             let below = |it: &SnapshotBundle| paths_below(it, &root);
             assert_eq!(below(&whole), below(&before));
@@ -192,6 +200,25 @@ fn a_snapshot_without_a_contribution_has_none() {
     let whole = stored.whole().unwrap();
     assert_eq!(paths(&whole), [""; 0]);
     assert!(whole.linked_files().unwrap().worktree.is_some());
+}
+
+/// Nobody takes a snapshot that lacks its contribution for one without branches and artifacts.
+#[test]
+fn a_snapshot_says_that_it_lacks_a_contribution() {
+    let writer = Writer::new();
+    let mut tree = tree(0);
+    tree.roots = SnapshotRoots {
+        linked_tree: None,
+        worktree_tree: None,
+        lacks_contribution: true,
+        ..tree.roots
+    };
+    assert!(!files_content(tree.roots).roots.lacks_contribution);
+    let stored = writer.store(&tree);
+    assert!(stored.top.header.lacks_contribution);
+    assert!(stored.whole().unwrap().header.lacks_contribution);
+    let files = stored.top.header.files_part.unwrap();
+    assert!(!stored.parts[&files].header.lacks_contribution);
 }
 
 /// For each part in turn: a contribution without it is an error, and what a repair can keep says
