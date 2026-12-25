@@ -26,7 +26,7 @@ use std::{
 use support::{
     kernel::can_mount,
     private_dir,
-    volume::{fill, Volume, VOLUME_BYTES},
+    volume::{fill, is_busy, Volume, VOLUME_BYTES},
     Attrs, RpcClient,
 };
 
@@ -535,4 +535,16 @@ async fn a_directory_too_large_to_publish_on_a_full_disk_stays_where_it_was() {
     assert_eq!(at.client.mkdir(&at.dev, "directory").await.0, 0);
     assert_eq!(at.vfs.list_artifacts(None).unwrap().artifacts, []);
     at.server.shutdown().await;
+}
+
+#[test]
+fn only_a_busy_system_is_asked_again() {
+    let warning = "hdiutil: WARNING: 'hdiutil create -size ...' is deprecated.\n";
+    let failed =
+        |why: &str| is_busy(format!("{warning}hdiutil: create failed - {why}\n").as_bytes());
+    assert!(failed("Resource busy"));
+    assert!(!failed("No space left on device"));
+    assert!(!failed("File exists"));
+    assert!(!is_busy(warning.as_bytes()));
+    assert!(!is_busy(b""));
 }

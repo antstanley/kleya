@@ -14,6 +14,9 @@ const MIB: u64 = 1024 * 1024;
 pub const VOLUME_BYTES: u64 = 160 * MIB;
 const DETACH_ATTEMPTS_MAX: usize = 10;
 const DETACH_PAUSE: Duration = Duration::from_millis(500);
+/// Times that an image is tried to be created while the system is busy with others.
+const CREATE_ATTEMPTS_MAX: usize = 5;
+const CREATE_PAUSE: Duration = Duration::from_secs(2);
 
 /// A small volume of its own, mounted until this is dropped.
 pub struct Volume(tempfile::TempDir);
@@ -26,10 +29,7 @@ impl Volume {
         let made = if cfg!(target_os = "macos") {
             let image = volume.0.path().join("image.dmg");
             let image = image.to_str().unwrap();
-            let size = format!("{}m", VOLUME_BYTES / MIB);
-            let create = ["create", "-size", &size, "-fs", "HFS+", image];
-            let created = run("hdiutil", &create).await;
-            assert!(created.status.success(), "{created:?}");
+            create_image(image).await;
             run(
                 "hdiutil",
                 &["attach", "-nobrowse", "-mountpoint", at, image],
@@ -69,6 +69,32 @@ impl Drop for Volume {
             assert!(is_gone, "{refusals:?}");
         }
     }
+}
+
+/// Create the image of a volume. Another program can keep the system from doing so for a moment.
+async fn create_image(image: &str) {
+    let size = format!("{}m", VOLUME_BYTES / MIB);
+    let create = ["create", "-size", &size, "-fs", "HFS+", image];
+    let mut failed = Vec::new();
+    loop {
+        let created = run("hdiutil", &create).await;
+        if created.status.success() {
+            return;
+        }
+        let is_busy = is_busy(&created.stderr);
+        failed.push(created);
+        assert!(is_busy && failed.len() < CREATE_ATTEMPTS_MAX, "{failed:?}");
+        // What a failed attempt has left would make the next one fail.
+        let _ = std::fs::remove_file(image);
+        tokio::time::sleep(CREATE_PAUSE).await;
+    }
+}
+
+/// Whether `hdiutil create` failed only because the system was busy.
+pub fn is_busy(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr);
+    let last = stderr.lines().last();
+    last == Some("hdiutil: create failed - Resource busy")
 }
 
 fn is_mounted(at: &Path) -> bool {
