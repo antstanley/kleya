@@ -125,10 +125,10 @@ impl Lab {
         mount: &Path,
         workspaces: &[&str],
     ) -> SpaceIpcRequest {
-        let ipc_version = IPC_VERSION_V1;
+        let (ipc_version, now) = (IPC_VERSION_V1, self.clock.now_unix());
         let enroll = SpaceIpcRequest::EnrollInfo { ipc_version };
         let enroll = ipc_request(daemon.control_socket(), &enroll).await.unwrap();
-        let (role, from, until) = (GrantRole::Writer, T0 - 10, T0 + 10 * 86_400);
+        let (role, from, until) = (GrantRole::Writer, now - 10, now + 10 * 86_400);
         let workspaces = workspaces.iter().map(|workspace| name(workspace)).collect();
         let mut attach =
             build_custom_attach_request(&self.auth, &enroll, role, workspaces, from, until);

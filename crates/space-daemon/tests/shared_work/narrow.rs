@@ -184,8 +184,15 @@ async fn a_workspace_that_is_left_out_does_not_wait_for_branches_that_another_on
     a.publish("main").await;
     lab.regrant(&a, &["main"]).await;
     a.publish("main").await;
+    // Nor does it count when the grant has ended.
+    lab.clock.advance(11 * 86_400);
+    a.daemon.daemon().evict_ended_grant_if_needed().await;
+    let ended = a.shared().await;
+    assert_eq!(ended.state, SharedPublicationState::Clean, "{ended:?}");
+    lab.regrant(&a, &["main"]).await;
     assert_unmounts(&a).await;
 
+    lab.regrant(&b, &[]).await;
     b.follow().await;
     b.prints(
         "git -C repo/.git log -1 --format=%s space/main/other",

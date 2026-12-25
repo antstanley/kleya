@@ -246,3 +246,43 @@ async fn a_grant_that_does_not_take_effect_leaves_every_workspace_as_it_was() {
     assert_eq!(stored_content(&lab).await, Some(content(2)));
     host.stop().await;
 }
+
+/// A grant that arrives while another one takes effect waits for it. Otherwise a program could
+/// edit what the other one has just stored, and leaves out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_waits_until_the_one_before_it_has_taken_effect() {
+    let (lab, host) = holder(0x08).await;
+    host.write(FILE, &content(1)).await;
+    let (steps, mut begun) = tokio::sync::mpsc::unbounded_channel();
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let allowed = Arc::clone(&go);
+    host.line.before_each(move |request| {
+        let (steps, allowed) = (steps.clone(), Arc::clone(&allowed));
+        async move {
+            if request.is(Op::Put, "snapshots/") {
+                let _ = steps.send(());
+                let _ = allowed.acquire().await.unwrap();
+            }
+            Act::Go
+        }
+    });
+    let narrowed = grant(&host, &["agent-2"], HOUR);
+    let widened = async {
+        begun.recv().await.unwrap();
+        let mut widened = Box::pin(grant(&host, &["agent-1"], HOUR));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut widened).await;
+        assert!(early.is_err() && host.is_read_only().await);
+        go.add_permits(1);
+        widened.await;
+    };
+    tokio::join!(narrowed, widened);
+    host.line.clear();
+
+    let (now, held) = status(&host).await;
+    assert_eq!(now.unwrap().workspaces, std::slice::from_ref(&lab.ws));
+    assert_eq!(held.unwrap().state, WorkspaceFlushState::Clean);
+    host.write(FILE, &content(2)).await;
+    host.flush().await.unwrap();
+    assert_eq!(stored_content(&lab).await, Some(content(2)));
+    host.stop().await;
+}

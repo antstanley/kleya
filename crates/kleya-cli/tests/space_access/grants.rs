@@ -335,7 +335,7 @@ async fn a_harness_attaches_a_held_workspace_again_that_was_paused_or_lost() {
         let (_, asked) = harness(&bench, &member, said(&status), &[]).await;
         let attached = asked.requests.contains(&"ws attach");
         assert_eq!(attached, is_attached, "{name} {state}: {asked:?}");
-        assert!(asked.grants.is_empty());
+        assert_eq!(asked.grants, []);
     }
 }
 
