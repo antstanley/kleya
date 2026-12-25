@@ -562,6 +562,8 @@ async fn files_and_directories_work_as_usual() {
     let Some(space) = Served::mounted(false).await else {
         return;
     };
+    // Each step has a time limit of its own. Making and removing the files are thousands of calls
+    // that each wait for the disk, one after another.
     let dir = space.workspace.clone();
     blocking(move || {
         // An editor saves through a new file that takes the place of the old one.
@@ -577,8 +579,13 @@ async fn files_and_directories_work_as_usual() {
             content, "old",
             "an open file that was replaced stays readable"
         );
+    })
+    .await;
 
-        let many = dir.join("many");
+    let many = space.workspace.join("many");
+    let made = many.clone();
+    blocking(move || {
+        let many = made;
         fs::create_dir(&many).unwrap();
         for index in 0..FILES {
             fs::write(many.join(format!("file-{index}")), index.to_string()).unwrap();
@@ -588,9 +595,16 @@ async fn files_and_directories_work_as_usual() {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), FILES);
+    })
+    .await;
+    blocking(move || {
         fs::remove_dir_all(&many).unwrap();
         assert!(!many.exists());
+    })
+    .await;
 
+    let dir = space.workspace.clone();
+    blocking(move || {
         let large: Vec<u8> = (0..LARGE)
             .map(|at| u8::try_from(at % 251).unwrap())
             .collect();
