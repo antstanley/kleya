@@ -5,7 +5,7 @@ use super::{
     hosts::{not_attached, reply, said, Asked, FakeNode},
     revoke, Bench, Out,
 };
-use kleya_ipc::{BusErrorCode, BusResponse, CoreFrame};
+use kleya_ipc::{BusErrorCode, BusResponse, CoreFrame, HostBindingState};
 use space_core::{
     model::{
         DurabilityStatus, LeaseMode, SharedPublicationState, SharedPublicationStatus, SpaceGrant,
@@ -60,6 +60,15 @@ fn status_of(
     held: &[&str],
     edited: &[&str],
 ) -> BusResponse {
+    said(&space_status(bench, grant, held, edited))
+}
+
+fn space_status(
+    bench: &Bench,
+    grant: Option<SpaceGrant>,
+    held: &[&str],
+    edited: &[&str],
+) -> SpaceIpcResponse {
     let workspaces = held.iter().map(|name| WorkspaceDurability {
         workspace: ws(name),
         state: if edited.contains(name) {
@@ -72,7 +81,7 @@ fn status_of(
         last_flush_at: None,
         last_error: None,
     });
-    said(&SpaceIpcResponse::Status {
+    SpaceIpcResponse::Status {
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
         mounted: true,
@@ -95,7 +104,7 @@ fn status_of(
         }),
         hydration: None,
         grant: grant.map(Box::new),
-    })
+    }
 }
 
 async fn scene() -> (Bench, Member) {
@@ -143,6 +152,25 @@ async fn an_attach_that_names_no_workspace_signs_nothing() {
         assert!(out.stderr.contains(message), "{out:?}");
         assert!(out.stderr.contains("--ws") && out.stderr.contains("--shared-write"));
     }
+
+    // A Node can name any number of them.
+    let many: Vec<String> = (0..18).map(|number| format!("w-{number}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for (held, last) in [
+        (16, "'w-15'"),
+        (17, "'w-15' and 1 more"),
+        (18, "'w-15' and 2 more"),
+    ] {
+        let node = FakeNode::new(status_of(&bench, None, &many[..held], &[]));
+        let out = node.run(&bench, &member, &ATTACH).await.0.exits(2);
+        assert!(out.stderr.trim_end().ends_with(last), "{out:?}");
+    }
+
+    // The command is wrong, whether or not the Node can be asked.
+    let machine = &bench.machine;
+    machine.bind("box-1", &member, HostBindingState::Paired);
+    let out = machine.run(&ATTACH[1..]).await.exits(2);
+    assert!(out.stderr.contains("does not say what it holds"), "{out:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -228,10 +256,15 @@ async fn a_harness_keeps_a_live_grant_that_covers_it() {
         };
         assert_eq!(asked.requests, requests, "{flags:?}");
         assert_eq!(asked.attached, workspaces);
-        assert!(
-            out.stderr.contains("node 'box-1' keeps its grant"),
-            "{out:?}"
+        let allowed = if grant.allows_shared_write() {
+            "changing the whole Space (--shared-write)"
+        } else {
+            "changing 'agent-1', 'main'"
+        };
+        let kept = format!(
+            "node 'box-1' keeps its grant for space 'alpha', which allows {allowed} and ends at"
         );
+        assert!(out.stderr.contains(&kept), "{out:?}");
     }
 }
 
@@ -272,7 +305,37 @@ async fn a_harness_names_what_its_new_grant_takes_away() {
         );
         // Only the first grant allowed it.
         let had_all = grant.allows_shared_write();
-        assert_eq!(out.stderr.contains("changing shared branches"), had_all);
+        assert_eq!(out.stderr.contains("changing the whole Space"), had_all);
+    }
+}
+
+/// A harness is not started in a workspace that nobody can edit without finding out why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_attaches_a_held_workspace_again_that_was_paused_or_lost() {
+    use WorkspaceFlushState::{Clean, Failing, Fenced, Flushing, Paused, Pending};
+    let (bench, member) = scene().await;
+    let ends = bench.clock.now_unix() + 20 * DAY;
+    let held = ["main", "other"];
+    let grant = bench.grant(&member, &held, None, ends).await;
+    for (name, state, is_attached) in [
+        ("main", Clean, false),
+        ("main", Pending, false),
+        ("main", Flushing, false),
+        ("main", Failing, false),
+        ("main", Paused, true),
+        ("main", Fenced, true),
+        ("other", Paused, false),
+    ] {
+        let mut status = space_status(&bench, Some(grant.clone()), &held, &[]);
+        let SpaceIpcResponse::Status { durability, .. } = &mut status else {
+            unreachable!("it is a status");
+        };
+        let mut known = durability.iter_mut().flat_map(|it| &mut it.workspaces);
+        known.find(|it| it.workspace == ws(name)).unwrap().state = state;
+        let (_, asked) = harness(&bench, &member, said(&status), &[]).await;
+        let attached = asked.requests.contains(&"ws attach");
+        assert_eq!(attached, is_attached, "{name} {state}: {asked:?}");
+        assert!(asked.grants.is_empty());
     }
 }
 

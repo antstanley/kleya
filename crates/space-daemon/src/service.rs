@@ -349,6 +349,9 @@ pub struct SpaceDaemon {
     flushes: Flushes,
     /// Held for a whole teardown, which locks `state` only at times.
     teardown: Mutex<()>,
+    /// Held from when a new grant is about to replace the last one until it has. Comes before
+    /// turns and `state`.
+    attaching: Mutex<()>,
     state: Mutex<DaemonState>,
 }
 
@@ -399,6 +402,7 @@ impl SpaceDaemon {
             contributions: Contributions::default(),
             flushes: Flushes::default(),
             teardown: Mutex::new(()),
+            attaching: Mutex::new(()),
             state: Mutex::new(DaemonState::default()),
         }))
     }

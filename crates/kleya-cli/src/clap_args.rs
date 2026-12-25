@@ -207,7 +207,7 @@ pub struct LaunchArgs {
     /// Workspace to attach when --space is specified [default: main]
     #[arg(long, requires = "space")]
     pub ws: Option<String>,
-    /// Let the Node change all workspaces and shared branches, artifacts and files
+    /// Give the Node access to the whole Space and not only to workspaces that you name
     #[arg(long, requires = "space")]
     pub shared_write: bool,
     /// What happens to the workspace while the Node cannot check its lease [default: strict]
@@ -333,7 +333,7 @@ pub enum NodeCommand {
         /// Workspace inside --space [default: main]
         #[arg(long, requires = "space")]
         ws: Option<String>,
-        /// Let the Node change all workspaces and shared branches, artifacts and files
+        /// Give the Node access to the whole Space and not only to workspaces that you name
         #[arg(long, requires = "space")]
         shared_write: bool,
         /// Network location of the Node, for the hydration rules of the Space
@@ -542,7 +542,7 @@ pub enum SpaceCommand {
         /// Workspace that the Node may change. Repeat it for more; the first one is attached
         #[arg(long)]
         ws: Vec<String>,
-        /// Let the Node change all workspaces and shared branches, artifacts and files
+        /// Give the Node access to the whole Space and not only to workspaces that you name
         #[arg(long)]
         shared_write: bool,
         /// Remote mountpoint override

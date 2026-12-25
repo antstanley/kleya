@@ -18,13 +18,15 @@ use space_core::{
     limits::{GRANT_WORKSPACES_MAX, IPC_VERSION_V1},
     model::{
         GrantRole, LeaseMode, SiteLabel, SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
-        WorkspaceDurability, WorkspaceName,
+        WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
     },
 };
 use tokio_util::sync::CancellationToken;
 
 /// Workspace of a command that enters a Space on a Node without `--ws`.
 const DEFAULT_WORKSPACE: &str = "main";
+/// Workspaces that one message lists. A Node could name any number of them.
+const NAMED_WORKSPACES_MAX: usize = 16;
 
 /// What a grant allows, and the workspace that is attached with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +129,17 @@ fn joined(workspaces: &[WorkspaceName], quote: &str, separator: &str) -> String 
     names.collect::<Vec<_>>().join(separator)
 }
 
+/// The first of `workspaces`, and how many more there are.
+fn listed(workspaces: &[WorkspaceName]) -> String {
+    let (named, rest) = workspaces.split_at(workspaces.len().min(NAMED_WORKSPACES_MAX));
+    let named = joined(named, "'", ", ");
+    if rest.is_empty() {
+        named
+    } else {
+        format!("{named} and {} more", rest.len())
+    }
+}
+
 /// What a Node says that it has of a Space.
 struct Found {
     is_mounted: bool,
@@ -137,6 +150,18 @@ struct Found {
     workspaces: Vec<WorkspaceDurability>,
     /// Whether some branches, commits or artifacts are on that Node only, if it says so.
     has_unstored_commits: bool,
+}
+
+impl Found {
+    /// Whether programs can edit `workspace` there now. If it was paused or lost, an attach finds
+    /// out whether that is still so, and why.
+    fn can_edit(&self, workspace: &WorkspaceName) -> bool {
+        let is_stopped = |status: &WorkspaceDurability| {
+            use WorkspaceFlushState::{Fenced, Paused};
+            status.workspace == *workspace && matches!(status.state, Fenced | Paused)
+        };
+        self.held.contains(workspace) && !self.workspaces.iter().any(is_stopped)
+    }
 }
 
 /// Commands for one Space on one Node.
@@ -161,10 +186,10 @@ pub(super) async fn run_attach(
     let scope = Scope::from_flags(ws, shared_write)?;
     let binding = BindingStore::open_default()?.resolve_trusted(node)?;
     let attaching = Attaching::new(cfg, space, node, &binding, cancel)?;
-    let found = attaching.ask_status().await?;
     let Some(scope) = scope else {
-        return Err(attaching.refuse_without_scope(found));
+        return Err(attaching.refuse_without_scope().await);
     };
+    let found = attaching.ask_status().await?;
     let mut owner = Owner::open(cfg, space)?;
     let options = options(scope);
     attaching
@@ -270,16 +295,21 @@ impl<'a> Attaching<'a> {
     }
 
     /// Why nothing is signed without `--ws` and `--shared-write`.
-    fn refuse_without_scope(&self, found: std::result::Result<Found, String>) -> Error {
+    async fn refuse_without_scope(&self) -> Error {
         let node = self.node;
+        let found = match self.ask_status().await {
+            Err(Error::UserAborted) => return Error::UserAborted,
+            // The command is refused, whatever keeps this machine from asking.
+            Err(err) => Err(err.to_string()),
+            Ok(found) => found,
+        };
         let holds = match found {
             Ok(found) if found.held.is_empty() && found.is_suspended => format!(
                 "node '{node}' may have edits, and cannot say of which workspaces without a grant"
             ),
             Ok(found) if found.held.is_empty() => format!("node '{node}' holds no workspace"),
             Ok(found) => {
-                let held = joined(&found.held, "'", ", ");
-                format!("node '{node}' says that it holds {held}")
+                format!("node '{node}' says that it holds {}", listed(&found.held))
             }
             Err(reason) => format!("node '{node}' does not say what it holds: {reason}"),
         };
@@ -327,14 +357,14 @@ impl<'a> Attaching<'a> {
         let Some(grant) = self.live_grant(owner, revocations, found, now_unix()?) else {
             return Ok(false);
         };
-        let is_held = |workspace: &&WorkspaceName| found.held.contains(workspace);
-        if let Some(workspace) = options.scope.attached().filter(|name| !is_held(name)) {
+        if let Some(workspace) = options.scope.attached().filter(|it| !found.can_edit(it)) {
             self.attach_workspace(workspace, options.lease_mode).await?;
         }
         output::hint(format_args!(
-            "node '{}' keeps its grant for space '{}', which ends at {}",
+            "node '{}' keeps its grant for space '{}', which allows {} and ends at {}",
             self.node,
             self.space,
+            allowed(grant),
             utc(grant.expires_at)
         ));
         Ok(true)
@@ -414,11 +444,18 @@ impl<'a> Attaching<'a> {
             return Ok(());
         };
         let left_out = left_out(&found);
-        for workspace in &left_out {
+        for workspace in left_out.iter().take(NAMED_WORKSPACES_MAX) {
             output::hint(format_args!(
                 "workspace '{workspace}' is read-only on node '{}' now; {}",
                 self.node,
                 describe_edits(&found.workspaces, workspace)
+            ));
+        }
+        if left_out.len() > NAMED_WORKSPACES_MAX {
+            output::hint(format_args!(
+                "so are {} more; `kleya space status {}` there says what is stored",
+                left_out.len() - NAMED_WORKSPACES_MAX,
+                self.space
             ));
         }
         if !left_out.is_empty() && found.has_unstored_commits {
@@ -451,18 +488,24 @@ fn describe_edits(known: &[WorkspaceDurability], workspace: &WorkspaceName) -> &
     }
 }
 
+/// What a grant allows, for a sentence.
+fn allowed(grant: &SpaceGrant) -> String {
+    if grant.allows_shared_write() {
+        return "changing the whole Space (--shared-write)".into();
+    }
+    format!("changing {}", listed(&grant.workspaces))
+}
+
 /// What `before` allowed and `new` does not.
 fn lost_access(before: &SpaceGrant, new: &SpaceGrant) -> Vec<String> {
     let mut lost = Vec::new();
     if before.allows_shared_write() && !new.allows_shared_write() {
-        lost.push(
-            "changing shared branches, artifacts, files and any workspace (--shared-write)".into(),
-        );
+        lost.push(allowed(before));
     }
     let is_lost = |workspace: &&WorkspaceName| !new.allows_workspace_write(workspace);
     let workspaces: Vec<_> = before.workspaces.iter().filter(is_lost).cloned().collect();
     if !workspaces.is_empty() {
-        lost.push(format!("changing {}", joined(&workspaces, "'", ", ")));
+        lost.push(format!("changing {}", listed(&workspaces)));
     }
     if let Some(site) = before.site.as_ref().filter(|_| before.site != new.site) {
         lost.push(format!("the network location '{site}' (--site)"));

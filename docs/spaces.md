@@ -339,7 +339,7 @@ You can also attach on demand right before starting a coding harness:
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 ```
 
-The harness goes on under the grant that the Node has if that is live and allows what you ask for. stderr then says when it ends. Otherwise the Node gets a new one for 24 hours.
+The harness goes on under the grant that the Node has if that is live and allows what you ask for. stderr then says what it allows, which can be more than you asked for, and when it ends. Otherwise the Node gets a new one for 24 hours.
 
 ### What a Node may change
 
@@ -351,13 +351,13 @@ kleya space attach work --node dev --ws agent-1 --ws agent-2  # two; the first o
 kleya space attach work --node dev --shared-write             # the whole Space
 ```
 
-`--shared-write` lets everything that uses the Space on that Node change shared branches, artifacts, files and every workspace. Give it only to a Node that needs it. `kleya launch --space` and `kleya node harness --space` take one `--ws`, by default `main`, and `--shared-write`. `kleya space members work` shows what each host may change. Your own machine can always change everything: it has the root key.
+With `--shared-write`, the Node is not limited: everything that uses the Space there can change any workspace. Give it only to a Node that needs it. `kleya launch --space` and `kleya node harness --space` take one `--ws`, by default `main`, and `--shared-write`. `kleya space members work` shows what each host may change. Your own machine can always change everything: it has the root key.
 
-**The limit protects changes, not secrets.** Other hosts do not accept what a Node writes elsewhere. The Node can still read the whole Space, and with its access to the bucket it can delete or overwrite objects. Put work that must be kept apart from a Node into another Space.
+**The limit protects changes, not secrets.** Other hosts do not accept a workspace from a Node that may not change it. The commits, branches and artifacts that the Node makes do reach them, [under the name of a workspace](#commits-of-other-hosts) that it may change. The Node can still read the whole Space, and with its access to the bucket it can delete or overwrite objects. Put work that must be kept apart from a Node into another Space.
 
-**Renew a grant before it ends** by repeating `kleya space attach`, with a longer time if you like (`--grant-ttl-hours`, at most 720). Repeat every other option too, because each attach sets them anew: without `--shared-write` the Node loses full access, and without `--site` its label. The command says on stderr what the Node loses.
+**Renew a grant before it ends** by repeating `kleya space attach`, with a longer time if you like (`--grant-ttl-hours`, at most 720). Repeat every other option too, because each attach sets them anew: without `--shared-write` the Node loses full access, and without `--site` its label. The command says on stderr what the Node loses. The last grant is replaced, not revoked: whoever has tampered with the Node could go on using it until it ends. If you no longer trust a Node, [remove it](#removing-a-member) instead.
 
-**A workspace that the new grant leaves out** becomes read-only on the Node. The Node stores its edits, commits and branches first. If it cannot, for example because the bucket does not answer, it keeps them, and the command says so. Until they are stored, `kleya space unmount` on the Node fails, and with `--force` it keeps the local store. Attach again with a `--ws` for that workspace too, and the Node goes on where it was. Before another host can use the workspace, it has to [take it over](#lease-heartbeats-and-offline-modes) with `kleya space ws attach work <ws> --takeover`: the Node cannot release what it may not change.
+**A workspace that the new grant leaves out** becomes read-only on the Node. The Node stores its edits, commits and branches first. If the new grant does not take effect, the Node goes on with the last one. If it cannot, for example because the bucket does not answer, it keeps them, and the command says so. Until they are stored, `kleya space unmount` on the Node fails, and with `--force` it keeps the local store. Attach again with a `--ws` for that workspace too, and the Node goes on where it was. Before another host can use the workspace, it has to [take it over](#lease-heartbeats-and-offline-modes) with `kleya space ws attach work <ws> --takeover`: the Node cannot release what it may not change.
 
 ## Removing a member
 

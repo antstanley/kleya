@@ -47,7 +47,7 @@ impl AttachedSpace {
         }
         // What this host has not taken over is in every snapshot as the last holder stored it.
         let is_kept = Unrestored::read(store, workspace)? == Some(Unrestored::All);
-        Ok(is_kept || !edits.is_behind(workspace))
+        Ok(is_kept || !edits.lacks_contribution(workspace))
     }
 }
 
@@ -55,12 +55,14 @@ impl SpaceDaemon {
     /// Make the held workspaces that `grant` leaves out read-only and store their edits, as long
     /// as the current grant permits that. The caller then has `grant` take effect.
     ///
-    /// On an error, nothing has changed. An edit that cannot be stored in time stays in the local
-    /// store, and the status of its workspace says so.
+    /// If this or what follows fails, [`SpaceDaemon::go_on_with_grant`] takes it back. An edit
+    /// that cannot be stored in time stays in the local store, and the status of its workspace
+    /// says so.
     pub(super) async fn store_left_out(&self, grant: &SpaceGrant) -> Result<()> {
         let now = self.options.clock.now_unix();
-        let (left_out, mounted_at) = match &self.state.lock().await.space {
+        let (left_out, mounted_at) = match &mut self.state.lock().await.space {
             SpaceState::Attached(attached) if attached.grant_end(now).is_none() => {
+                attached.next_grant = Some(grant.clone());
                 (attached.left_out(grant), attached.mounted_at())
             }
             _ => return Ok(()),
@@ -84,12 +86,28 @@ impl SpaceDaemon {
         Ok(())
     }
 
+    /// Let programs edit what the grant in effect permits, after another one was not taken on.
+    pub(super) async fn go_on_with_grant(&self) {
+        let Ok(mut attached) = self.lock_attached().await else {
+            return;
+        };
+        attached.next_grant = None;
+        if let Err(err) = self.apply_grant_to_leases(&mut attached) {
+            warn!(error = %err, "a workspace stays read-only until it is attached again");
+        }
+    }
+
     async fn flush_each(&self, left_out: &BTreeSet<WorkspaceName>) {
         for workspace in left_out {
             let stored = match Box::pin(self.flush_workspace(workspace)).await {
                 Ok(_) => self.check_contributed(workspace, true).await,
                 Err(err) => Err(err),
             };
+            // It may have been released, or given up to another host.
+            let attached = self.lock_attached().await;
+            if attached.is_ok_and(|attached| !attached.leases.contains_key(workspace)) {
+                continue;
+            }
             match stored {
                 Ok(()) => {
                     info!(%workspace, "the new grant does not permit it; its edits are stored");

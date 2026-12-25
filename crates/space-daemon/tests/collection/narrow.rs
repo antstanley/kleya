@@ -2,7 +2,7 @@
 //! written to a workspace that is left out is stored before, or stays on the host.
 
 use super::{
-    claims::{claim, grant, listed, look, release},
+    claims::{claim, grant, listed, look, release, try_grant},
     *,
 };
 use space_core::model::{SpaceGrant, WorkspaceDurability};
@@ -175,5 +175,74 @@ async fn a_claim_stays_with_its_workspace_when_that_is_left_out() {
     look(&other).await;
     assert_eq!(listed(&other).await, Vec::<String>::new());
     other.stop().await;
+    host.stop().await;
+}
+
+/// The code and the reason of a request that was refused.
+fn refusal(answer: SpaceIpcResponse) -> (SpaceIpcErrorCode, String) {
+    match answer {
+        SpaceIpcResponse::Error { code, reason } => (code, reason),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A new grant arrives, and the Space is about to be unmounted before that has taken effect. The
+/// unmount fails as well, so the Space goes on under the old grant with all that this permits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_that_does_not_take_effect_leaves_every_workspace_as_it_was() {
+    let (lab, host) = holder(0x07).await;
+    host.write(FILE, &content(1)).await;
+    let (steps, mut begun) = tokio::sync::mpsc::unbounded_channel();
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let allowed = Arc::clone(&go);
+    host.line.before_each(move |request| {
+        let (steps, allowed) = (steps.clone(), Arc::clone(&allowed));
+        async move {
+            if request.is(Op::Put, "snapshots/") {
+                steps.send(()).unwrap();
+                allowed.acquire().await.unwrap().forget();
+                return Act::Fail;
+            }
+            Act::Go
+        }
+    });
+    let (code, stopping) = (SpaceIpcErrorCode::Unauthorized, "is stopping");
+    let meanwhile = async {
+        begun.recv().await.unwrap();
+        // Nothing makes it writable again before the new grant takes effect.
+        let (refused, reason) = refusal(host.attach(&lab.ws, false).await);
+        assert_eq!(refused, code, "{reason}");
+        assert!(host.is_read_only().await);
+        let unmount = async {
+            let refused = refusal(host.unmount().await).1;
+            assert!(!refused.contains(stopping), "{refused}");
+        };
+        let grant_first = async {
+            while !refusal(host.attach(&lab.ws, false).await)
+                .1
+                .contains(stopping)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            go.add_permits(1);
+        };
+        tokio::join!(unmount, grant_first);
+    };
+    let narrowed = async {
+        let reason = refusal(try_grant(&host, &["agent-2"], HOUR).await).1;
+        assert!(reason.contains(stopping), "{reason}");
+        // The flush of the unmount fails only now.
+        go.add_permits(1);
+    };
+    tokio::join!(narrowed, meanwhile);
+    host.line.clear();
+
+    let (now, held) = status(&host).await;
+    assert!(now.unwrap().allows_shared_write());
+    assert!(held.unwrap().has_unflushed_edits());
+    assert!(!host.is_read_only().await);
+    host.write(FILE, &content(2)).await;
+    host.flush().await.unwrap();
+    assert_eq!(stored_content(&lab).await, Some(content(2)));
     host.stop().await;
 }

@@ -71,7 +71,7 @@
 | `CLAIM_TIMEOUT_SECONDS` | `10` | Limit on one change in `shared/claims/` |
 | `CLAIM_BYTES_MAX` / `CLAIM_B64_MAX` | `4_096` / `5_464` | Content of one claim, in bytes and as base64 |
 | `CLAIM_RECORD_BYTES_MAX` | `131_072` | Largest object that is read as a claim record (128 KiB) |
-| `GRANT_WORKSPACES_MAX` | `64` | Workspaces that one `SpaceGrant` can be limited to |
+| `GRANT_WORKSPACES_MAX` | `64` | Workspaces that `kleya` names in one `SpaceGrant` |
 | `CLAIMS_PER_WORKSPACE_MAX` | `64` | Claims that a daemon holds at once for one workspace |
 | `CLAIM_RETENTION_SECONDS` | `2_592_000` | Age (30 days) at which garbage collection deletes a claim that no longer counts |
 | `CLAIM_REUSE_LOCK_SECONDS` | `2_505_600` | Age (29 days) from which replacing a claim record needs the Git lock |

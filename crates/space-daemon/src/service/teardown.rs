@@ -85,6 +85,7 @@ impl SpaceDaemon {
                 return;
             }
         };
+        let settled = attached.left_out_and_stored().unwrap_or_default();
         attached.vfs.flights().close();
         self.forget_shared_keys();
         self.replace_encapsulation_key();
@@ -117,6 +118,7 @@ impl SpaceDaemon {
             durability: None,
             nfs,
             still_mounted: false,
+            settled: settled.into_iter().collect(),
         }));
     }
 
@@ -148,7 +150,8 @@ impl SpaceDaemon {
         if let Some(vfs) = suspended.vfs.take() {
             let (leases, fenced) = (&suspended.leases, &suspended.fenced);
             let applied = self.contributions.report().clone();
-            let read = Durability::read(&vfs, leases, fenced, &applied, |_, _| {
+            let settled = &suspended.settled;
+            let read = Durability::read(&vfs, (leases, settled), fenced, &applied, |_, _| {
                 WorkspaceFlushState::Suspended
             });
             suspended.durability = logged(read);

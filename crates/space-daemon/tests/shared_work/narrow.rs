@@ -143,7 +143,8 @@ async fn nothing_is_taken_over_for_a_workspace_that_the_grant_leaves_out() {
     .await;
     Box::pin(b.daemon.daemon().apply_contributions()).await;
     b.attach("main", false).await;
-    b.flush("main").await;
+    b.publish("main").await;
+    assert_eq!(b.shared().await.last_error, None);
     assert_unmounts(&b).await;
 
     a.attach("agent-1", true).await;
@@ -153,4 +154,47 @@ async fn nothing_is_taken_over_for_a_workspace_that_the_grant_leaves_out() {
         .await;
     a.stop().await;
     b.node.kleyad.stop().await;
+}
+
+/// The branches go on with the workspace that the new grant permits. What the other one still has
+/// of them is out of date, and not missing from the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workspace_that_is_left_out_does_not_wait_for_branches_that_another_one_has() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEE);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("touch -d 2020-01-01 ws/agent-1/one.txt").await;
+    a.publish("agent-1").await;
+    lab.regrant(&a, &["main"]).await;
+    a.attach("main", false).await;
+    a.sh("git -C repo/.git branch other main").await;
+    // Git would note the time of the file, and goes on without.
+    let status = "git -C ws/agent-1 status --porcelain";
+    assert_eq!(a.sh(status).await, "");
+    a.publish("main").await;
+
+    // It is stored again as soon as a grant permits that.
+    lab.regrant(&a, &["agent-1", "main"]).await;
+    assert!(a.shared().await.is_pending());
+    a.flush("agent-1").await;
+    a.publish("main").await;
+    lab.regrant(&a, &["main"]).await;
+    a.publish("main").await;
+    assert_unmounts(&a).await;
+
+    b.follow().await;
+    b.prints(
+        "git -C repo/.git log -1 --format=%s space/main/other",
+        "one",
+    )
+    .await;
+    b.attach("agent-1", true).await;
+    b.prints("git -C ws/agent-1 log -1 --format=%s main", "one")
+        .await;
+    b.stop().await;
+    a.node.kleyad.stop().await;
 }

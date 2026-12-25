@@ -106,6 +106,11 @@ pub(super) async fn look(host: &Host) {
 
 /// Attach the Space on `host` with a grant for `workspaces` that ends after `seconds`.
 pub(super) async fn grant(host: &Host, workspaces: &[&str], seconds: u64) {
+    let attached = try_grant(host, workspaces, seconds).await;
+    assert_eq!(attached, SpaceIpcResponse::Ok);
+}
+
+pub(super) async fn try_grant(host: &Host, workspaces: &[&str], seconds: u64) -> SpaceIpcResponse {
     let ipc_version = IPC_VERSION_V1;
     let enroll = host.ipc(SpaceIpcRequest::EnrollInfo { ipc_version }).await;
     let now = host.lab.clock.now_unix();
@@ -114,7 +119,7 @@ pub(super) async fn grant(host: &Host, workspaces: &[&str], seconds: u64) {
     let (auth, role) = (&host.lab.auth, GrantRole::Writer);
     let until = now + seconds;
     let attach = build_custom_attach_request(auth, &enroll, role, workspaces.collect(), now, until);
-    assert_eq!(host.ipc(attach).await, SpaceIpcResponse::Ok);
+    host.ipc(attach).await
 }
 
 async fn limited_host(lab: &Arc<Lab>, workspaces: &[&str], seconds: u64) -> Host {

@@ -361,8 +361,11 @@ impl SpaceDaemon {
         // A workspace that was held here meanwhile is applied anew when it no longer is.
         seen.retain(|key, _| found.iter().any(|object| object.key == *key));
         self.contributions.report().errors.retain(|what, _| {
-            let is_held = WorkspaceName::new(what).is_ok_and(|it| job.held.contains_key(&it));
-            is_held || seen.contains_key(what)
+            let is_own = |it: WorkspaceName| {
+                // Nothing is taken over for one that the grant does not permit.
+                job.held.contains_key(&it) && job.grant.allows_workspace_write(&it)
+            };
+            WorkspaceName::new(what).is_ok_and(is_own) || seen.contains_key(what)
         });
         let fetched = std::mem::take(&mut self.contributions.large().fetched);
         for object in found {

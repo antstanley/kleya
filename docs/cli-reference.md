@@ -127,7 +127,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
 | `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` |
 | `--space <SPACE>` | Unset | Attach a configured Space to the launched Node in a single pass (also enables `"spaces"` on first boot) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. The Node can change no other |
-| `--shared-write` | Off (requires `--space`) | Let everything on the Node change [the whole Space](spaces.md#what-a-node-may-change) |
+| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
@@ -231,9 +231,9 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | Flag | Default | Description |
 |---|---|---|
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
-| `--space <SPACE>` | Unset | Attach `<SPACE>` before starting the harness. If the Node has a live grant that allows what you ask for, it keeps it, and stderr says when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
+| `--space <SPACE>` | Unset | Attach `<SPACE>` before starting the harness. If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. A new grant lets the Node change no other |
-| `--shared-write` | Off (requires `--space`) | Let everything on the Node change [the whole Space](spaces.md#what-a-node-may-change) |
+| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
 ### `kleya node terminal`
@@ -459,13 +459,13 @@ kleya space attach <NAME> --node <NODE> (--ws <WS>... | --shared-write [--ws <WS
 
 Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and delivers it to a paired remote Node over `kleyad`. It first reads the [access record](spaces.md#removing-a-member) from the bucket, so the machine you run it on needs the root key, `kleya-spaced` and access to the bucket.
 
-The new grant replaces the one that the Node has, with the options you give this time. stderr says what the Node loses by that. Without `--ws` and `--shared-write` the command exits `2`, signs nothing and names the workspaces that the Node says it holds.
+The new grant replaces the one that the Node has, with the options you give this time. stderr says what the Node loses by that. The last grant is [not revoked](spaces.md#what-a-node-may-change). Without `--ws` and `--shared-write` the command exits `2`, signs nothing and names the workspaces that the Node says it holds.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--node <NODE>` | Required | Paired Node name or host ID |
 | `--ws <WS>` | Required without `--shared-write` | Workspace that the Node may change. Repeat it for each one, up to 64. The first one is attached; with `--shared-write`, give at most one |
-| `--shared-write` | Off | Let everything on the Node change [the whole Space](spaces.md#what-a-node-may-change): shared branches, artifacts, files and every workspace |
+| `--shared-write` | Off | Do not limit the Node to workspaces that you name, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
 | `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
 | `--lease-mode <MODE>` | `strict` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes): `strict` or `optimistic` |
 | `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
