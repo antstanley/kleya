@@ -1,7 +1,7 @@
 //! Shows what another host contributes: objects first, and then the names that lead to them.
 
 use super::{objects::ObjectCheck, tools::RepoTools};
-use crate::snapshot_sync::stage_files;
+use crate::{publication::has_shared_config, snapshot_sync::stage_files};
 use space_core::{
     limits::{
         CONTRIBUTED_OBJECT_MEMORY_BYTES, LOCAL_EXTENT_BYTES, REPO_FILE_BYTES_MAX,
@@ -14,7 +14,7 @@ use space_core::{
         ContributedPack, LinkedFiles, Oid, RefName, RefValue, SharedEntry, MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
-    vcs::ensure_managed_git_config,
+    vcs::{ensure_managed_git_config, is_repository_config},
     Result, SpaceError,
 };
 use space_nfs::{storage::Contributed, NewObject, SharedChange, SpaceVfs, Staged};
@@ -29,7 +29,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
     task::JoinSet,
 };
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 /// Objects that are fetched and checked at the same time.
 const FETCHES_MAX: usize = 8;
@@ -43,9 +43,9 @@ const OBJECT_MODE: u32 = 0o444;
 const FILE_MODE: u32 = 0o644;
 pub(super) const DIR_MODE: u32 = 0o755;
 pub(crate) const GIT_DIR: &str = "repo/.git";
-/// The config of a new repository, as Git writes it for worktrees with relative paths.
+/// The config of a new repository, without the settings that every host has.
 const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\
-                          \tbare = true\n[extensions]\n\trelativeWorktrees = true\n";
+                          \tbare = true\n";
 /// `info/exclude` of a new repository. macOS keeps extended attributes of `<name>` on a mount in a
 /// file `._<name>` beside it. They stay with the files of a workspace, but `jj` would commit them.
 const NEW_EXCLUDE: &str = "# Extended attributes of macOS\n._*\n";
@@ -223,6 +223,13 @@ impl Applier {
         });
         let ended = ended.await;
         ended.map_err(|err| SpaceError::Io(std::io::Error::other(err)))?
+    }
+
+    /// Correct the Git config of this host.
+    pub async fn correct_config(&self) {
+        if let Err(error) = self.blocking(correct_config).await {
+            debug!(%error, "the managed settings in repo/.git/config were not checked");
+        }
     }
 
     /// Note under `name` which snapshot is shown, when nothing else has changed.
@@ -684,16 +691,19 @@ pub fn create_repository(vfs: &SpaceVfs) -> Result<()> {
         if change.exists(&format!("{GIT_DIR}/HEAD"))? {
             return Ok(None);
         }
-        let file = |content: &str| Staged::local(FILE_MODE, content.as_bytes().to_vec());
+        let file = |content: &[u8]| Staged::local(FILE_MODE, content.to_vec());
         let dir = || Staged::dir(DIR_MODE, BTreeMap::new());
-        let info = BTreeMap::from([("exclude".to_owned(), file(NEW_EXCLUDE))]);
+        let info = BTreeMap::from([("exclude".to_owned(), file(NEW_EXCLUDE.as_bytes()))]);
         let entries = [
-            ("config", file(&ensure_managed_git_config(NEW_CONFIG))),
+            (
+                "config",
+                file(&ensure_managed_git_config(NEW_CONFIG.as_bytes())),
+            ),
             ("info", Staged::dir(DIR_MODE, info)),
             ("objects", dir()),
             ("refs", dir()),
             // It makes the directory a repository.
-            ("HEAD", file("ref: refs/heads/main\n")),
+            ("HEAD", file(b"ref: refs/heads/main\n")),
         ];
         for (name, entry) in entries {
             let path = format!("{GIT_DIR}/{name}");
@@ -704,6 +714,36 @@ pub fn create_repository(vfs: &SpaceVfs) -> Result<()> {
         Ok(Some(()))
     });
     created.map(drop)
+}
+
+/// Give `repo/.git/config` the settings that every host has, if it lacks one or has another value.
+/// A program may have changed them, or replaced the repository.
+///
+/// While Git writes the file itself, it is left for the next time. An empty file is left alone,
+/// since a program may be about to write it. So is one that has lost the settings that this host
+/// shared: with the managed ones it would look as if the others had been deleted. The next pass
+/// over the shared data gives them back.
+pub fn correct_config(vfs: &SpaceVfs) -> Result<()> {
+    let path = format!("{GIT_DIR}/config");
+    let corrected = vfs.change_shared(|change| {
+        let before = change.read(&path)?;
+        let Some(before) = before.filter(|content| !content.is_empty()) else {
+            return Ok(None);
+        };
+        if !is_repository_config(&before) && has_shared_config(vfs.store())? {
+            return Ok(None);
+        }
+        let after = ensure_managed_git_config(&before);
+        if after == before || change.exists(&format!("{path}.lock"))? {
+            return Ok(None);
+        }
+        let mode = change.inode(&path)?.map_or(FILE_MODE, |inode| inode.mode);
+        change.put(&path, Staged::local(mode, after)).map(Some)
+    });
+    if corrected?.is_some() {
+        info!("corrected the managed settings in repo/.git/config");
+    }
+    Ok(())
 }
 
 /// Whether a contribution of this host needs answers of Git or `jj`, which read the repository

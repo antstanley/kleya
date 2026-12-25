@@ -8,7 +8,10 @@ use super::{build_object_store, not_attached, ActiveLease, CommitSigner, Presenc
 use crate::{
     access::{AccessSource, Followed},
     claims::ClaimSource,
-    contributions::{apply::create_repository, Unrestored},
+    contributions::{
+        apply::{correct_config, create_repository},
+        Unrestored,
+    },
     lease_marks::LeaseMarksFile,
     limits::{BYTES_PER_GIB, HAND_BACK_TIMEOUT},
     local_store::LocalStore,
@@ -647,6 +650,9 @@ impl SpaceDaemon {
         // Noted first, so that a mount which outlives this process can be found and removed.
         attached.save_with_mountpoint(Some(mountpoint.clone()), |_| Ok(()))?;
         create_repository(&attached.vfs)?;
+        if let Err(error) = correct_config(&attached.vfs) {
+            warn!(%error, "the managed settings in repo/.git/config were not checked");
+        }
         let request = MountRequest {
             space: &attached.config.space_name,
             token: server.export_token(),

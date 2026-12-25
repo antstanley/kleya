@@ -14,6 +14,7 @@ use space_core::{
         classify_repo_path, index_objects, named_objects, pack_objects, read_refs, Oid, PackPart,
         RefFiles, RefValue, RepoPath, MANAGED_REMOTE,
     },
+    vcs::is_repository_config,
     Result, SpaceError,
 };
 use space_nfs::{
@@ -82,7 +83,7 @@ pub(crate) struct Repository {
 pub(crate) struct RepositoryFacts {
     /// Whether it has nothing but what every host has from the first mount on.
     pub(crate) is_unused: bool,
-    /// Whether anything is in its config.
+    /// Whether its config is one of a repository, and not what is left of a lost one.
     pub(crate) has_config: bool,
     /// Whether it has `.git/packed-refs`.
     pub(crate) is_packed: bool,
@@ -381,7 +382,7 @@ impl Repository {
     pub(crate) fn facts(&self) -> RepositoryFacts {
         RepositoryFacts {
             is_unused: self.is_unused(),
-            has_config: !self.config.is_empty(),
+            has_config: is_repository_config(&self.config),
             is_packed: self.is_packed,
             refs_dir: self.refs_dir,
             jj_type: self.jj_type,

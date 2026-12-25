@@ -242,8 +242,8 @@ impl AttachedSpace {
 }
 
 impl SpaceDaemon {
-    /// Apply contributions when a peer announces something, after a mount or an attach, and every
-    /// `SHARED_POLL_SECONDS`, until `shutdown`.
+    /// Apply contributions when a peer has announced something, after a mount or an attach, and
+    /// every `SHARED_POLL_SECONDS`, until `shutdown`.
     ///
     /// Large objects are fetched beside that, so that the commits of others do not wait for them.
     pub async fn follow_contributions(self: Arc<Self>, shutdown: CancellationToken) {
@@ -273,10 +273,9 @@ impl SpaceDaemon {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = self.contributions.wanted.notified() => {}
-                () = self.content.announced().notified() => self.publications.ask(),
                 () = sleep_until(next) => {}
             }
-            // Many hosts can announce something at the same time.
+            // Several things can call for a pass at the same time.
             sleep_until(gap).await;
         }
     }
@@ -290,6 +289,7 @@ impl SpaceDaemon {
             let Some(job) = self.apply_job(&keys).await else {
                 return Ok(());
             };
+            job.applier.correct_config().await;
             self.restore_all(&job).await?;
             self.apply_all(&job, &mut seen).await
         };

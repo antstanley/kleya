@@ -103,6 +103,11 @@ pub const TERMINATE_UNMOUNT_TIMEOUT_SECONDS: u64 = 35;
 pub const TERMINATE_RECHECK_SECONDS: u64 = 3;
 /// Node: time that systemd gives a Space's daemon to unmount and flush before it kills it.
 pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
+/// Linux: variable that tells glibc how many arenas a process may have.
+pub const MALLOC_ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
+/// Linux: arenas of a Space's daemon. By default it may have 8 for each processor, and glibc keeps
+/// freed memory in every one.
+pub const SPACE_MALLOC_ARENAS_MAX: u32 = 4;
 /// CLI: wait for an answer before a Node is terminated although edits may be lost.
 pub const TERMINATE_PROMPT_TIMEOUT_SECONDS: u64 = 60;
 /// CLI: search for a revoked Node in one Space, with the time to unlock the root key.

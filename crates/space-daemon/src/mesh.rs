@@ -2,14 +2,16 @@
 //! and `ControlFrame` broadcast.
 
 use crate::{
+    announcements::Announcements,
     bus::{
         close_sessions, from_bus_digest, from_bus_endpoint, register, report_authenticated,
         space_descriptor, unregister, DialedSession, KleyadSockets, SharedSession,
     },
     content::ContentStore,
     limits::{
-        BUS_RECONNECT_MAX, BUS_RECONNECT_MIN, FETCH_TIMEOUT, HANDSHAKE_TIMEOUT,
-        INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, OUTBOUND_PEERS_MAX, SNAPSHOT_PEER_REST,
+        ANNOUNCE_TIMEOUT, BUS_RECONNECT_MAX, BUS_RECONNECT_MIN, FETCH_TIMEOUT, HANDSHAKE_TIMEOUT,
+        INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, LAST_ANNOUNCEMENTS_TIMEOUT,
+        OUTBOUND_PEERS_MAX, SNAPSHOT_PEER_REST,
     },
     packlets::lock,
     wire::{
@@ -40,8 +42,8 @@ use std::{
 use tokio::{
     net::{unix::OwnedWriteHalf, UnixStream},
     sync::{watch, Notify},
-    task::JoinHandle,
-    time::Instant,
+    task::{JoinHandle, JoinSet},
+    time::{timeout, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -270,6 +272,7 @@ pub struct Mesh {
     registered: Mutex<Option<[u8; 32]>>,
     registrations: AtomicU64,
     content: Arc<ContentStore>,
+    announcements: Announcements,
     clock: Arc<dyn Clock>,
 }
 
@@ -296,6 +299,7 @@ impl Mesh {
             registered: Mutex::new(None),
             registrations: AtomicU64::new(0),
             content,
+            announcements: Announcements::default(),
             clock,
         }))
     }
@@ -884,33 +888,88 @@ impl Mesh {
         Ok((crypto, writer, frames))
     }
 
-    /// Broadcast an encrypted [`ControlFrame`] to every authenticated live peer, returning the
-    /// number of peers that accepted it.
-    pub async fn announce(&self, frame: &ControlFrame) -> Result<usize> {
-        let encoded = encode_control(frame)?;
-        let mut delivered = 0usize;
-        for peer in self.peers().await {
-            if peer.send_control(&encoded).await.is_ok() {
-                delivered += 1;
+    /// Have peers told about something that is stored, without waiting for them.
+    pub fn announce_soon(&self, frame: ControlFrame) {
+        self.announcements.add(frame);
+    }
+
+    /// Send what [`Self::announce_soon`] is given, for ever.
+    pub async fn send_announcements(&self) {
+        loop {
+            self.announcements.wanted().notified().await;
+            self.send_waiting().await;
+        }
+    }
+
+    /// Send the announcements that are left before the sessions end, for
+    /// [`LAST_ANNOUNCEMENTS_TIMEOUT`] at most. If the Space goes on after all, the next
+    /// announcement ends the sessions of peers that have got only a part of one.
+    pub async fn send_last_announcements(&self) {
+        let sent = timeout(LAST_ANNOUNCEMENTS_TIMEOUT, self.send_waiting()).await;
+        if sent.is_err() {
+            debug!("not every peer was told what is stored; they find it by themselves");
+        }
+    }
+
+    async fn send_waiting(&self) {
+        let _turn = self.announcements.turn().await;
+        while let Some(frame) = self.announcements.take() {
+            if let Err(error) = self.announce(&frame).await {
+                debug!(%error, "peers are not told what is stored; they find it by themselves");
             }
         }
-        let now = self.clock.now_unix();
-        let inbound: Vec<Arc<InboundSession>> = self
-            .inbound
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter(|s| s.is_live(now))
-            .cloned()
-            .collect();
-        for session in inbound {
-            if let Some(writer) = session.control.lock().await.as_mut() {
-                if writer.send(&encoded).await.is_ok() {
-                    delivered += 1;
+    }
+
+    /// Broadcast an encrypted [`ControlFrame`] to every authenticated live peer, returning the
+    /// number of sessions that accepted it.
+    ///
+    /// Takes [`ANNOUNCE_TIMEOUT`] at most. The session of a peer that cannot be told by then ends.
+    pub async fn announce(&self, frame: &ControlFrame) -> Result<usize> {
+        let encoded: Arc<[u8]> = encode_control(frame)?.into();
+        let mut sends = JoinSet::new();
+        for peer in self.peers().await {
+            let encoded = Arc::clone(&encoded);
+            sends.spawn(async move {
+                let sent = timeout(ANNOUNCE_TIMEOUT, peer.send_control(&encoded)).await;
+                let is_sent = matches!(sent, Ok(Ok(())));
+                if !is_sent {
+                    peer.reader.abort();
                 }
+                (is_sent, None)
+            });
+        }
+        for (session_id, session) in self.live_inbound() {
+            let encoded = Arc::clone(&encoded);
+            sends.spawn(async move {
+                let write = async {
+                    let mut control = session.control.lock().await;
+                    match control.as_mut() {
+                        Some(writer) => writer.send(&encoded).await.is_ok(),
+                        None => false,
+                    }
+                };
+                let is_sent = timeout(ANNOUNCE_TIMEOUT, write).await.unwrap_or(false);
+                (is_sent, (!is_sent).then_some((session_id, session)))
+            });
+        }
+        let mut delivered = 0;
+        while let Some(sent) = sends.join_next().await {
+            let (is_sent, failed) = sent.map_err(std::io::Error::other)?;
+            delivered += usize::from(is_sent);
+            if let Some((session_id, session)) = failed {
+                debug!(peer = %session.peer, "a peer cannot be told; its session ends");
+                self.drop_inbound(&session_id, &session);
             }
         }
         Ok(delivered)
+    }
+
+    fn live_inbound(&self) -> Vec<(String, Arc<InboundSession>)> {
+        let now = self.clock.now_unix();
+        let inbound = lock(&self.inbound);
+        let live = inbound.iter().filter(|(_, session)| session.is_live(now));
+        live.map(|(id, session)| (id.clone(), Arc::clone(session)))
+            .collect()
     }
 }
 
@@ -918,8 +977,73 @@ impl Mesh {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::{bus::tests::Kleyad, wire::tests::session_pair};
     use kleya_ipc::PrivateUnixListener;
-    use space_core::fakes::FakeClock;
+    use space_core::{fakes::FakeClock, model::OpId};
+
+    const NOW: u64 = 2_000;
+
+    /// A session that a peer has dialed, and its end of the control stream.
+    async fn inbound_session() -> (Arc<InboundSession>, UnixStream, SessionCrypto) {
+        let (theirs, ours) = session_pair(NOW, NOW + 60).await;
+        let (stream, far_end) = UnixStream::pair().unwrap();
+        let writer = ours.sealer(stream.into_split().1, ROLE_CONTROL, 0);
+        let session = InboundSession {
+            peer: *ours.peer(),
+            channel_binding: [5; 32],
+            local_grant_expires_at: AtomicU64::new(NOW + 60),
+            crypto: watch::channel(Some(Arc::new(ours))).0,
+            seen: Mutex::new(StreamReplayWindow::new()),
+            control: tokio::sync::Mutex::new(Some(writer)),
+        };
+        (Arc::new(session), far_end, theirs)
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_read_loses_its_session_and_holds_up_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = Mesh::new(
+            KleyadSockets::in_run_dir(dir.path()),
+            SpaceName::new("alpha").unwrap(),
+            dir.path().join("alpha.sock"),
+            Arc::new(ContentStore::new()),
+            Arc::new(FakeClock::new(NOW)),
+        )
+        .unwrap();
+        let (silent, _never_read, _) = inbound_session().await;
+        let (reading, stream, crypto) = inbound_session().await;
+        let added = vec![OpId::new("ab".repeat(64)).unwrap(); 256];
+        let frame = ControlFrame::AnnounceOpHeads {
+            added,
+            removed: vec![],
+        };
+        let expected = frame.clone();
+        let reader = tokio::spawn(async move {
+            let mut opener = crypto.opener(stream, ROLE_CONTROL, 0);
+            let mut count = 0;
+            while let Ok(Some(bytes)) = opener.recv(CONTROL_FRAME_BYTES_MAX).await {
+                assert_eq!(decode_control(&bytes).unwrap(), expected);
+                count += 1;
+            }
+            count
+        });
+        let sessions = [("silent", silent), ("reading", reading)];
+        let sessions = sessions.map(|(id, session)| (id.to_owned(), session));
+        lock(&mesh.inbound).extend(sessions);
+
+        // The buffers of a socket take some frames.
+        let mut sent = 0;
+        while lock(&mesh.inbound).contains_key("silent") {
+            let began = Instant::now();
+            let delivered = mesh.announce(&frame).await.unwrap();
+            sent += 1;
+            assert!((1..=2).contains(&delivered) && sent < 1_000);
+            assert!(began.elapsed() < 2 * ANNOUNCE_TIMEOUT);
+        }
+        assert_eq!(mesh.announce(&frame).await.unwrap(), 1);
+        lock(&mesh.inbound).clear();
+        assert_eq!(reader.await.unwrap(), sent + 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_peer_is_asked_again_after_its_rest() {
@@ -933,6 +1057,109 @@ mod tests {
             tokio::time::advance(tick).await;
             assert!(!rest.is_on());
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_this_host_dialed_ends_when_the_peer_cannot_be_told() {
+        let (kleyad, clock) = (Kleyad::new(), Arc::new(FakeClock::new(NOW)));
+        let mesh = Mesh::new(
+            kleyad.sockets.clone(),
+            SpaceName::new("alpha").unwrap(),
+            kleyad.sockets.control.with_file_name("alpha.sock"),
+            Arc::new(ContentStore::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        let (ours, theirs) = session_pair(NOW, NOW + 60).await;
+        let (stream, far_end) = UnixStream::pair().unwrap();
+        let client = PeerClient {
+            session: SharedSession::new(kleyad.session),
+            local_grant_expires_at: NOW + 60,
+            clock,
+            next_stream_id: AtomicU64::new(1),
+            control: tokio::sync::Mutex::new(ours.sealer(stream.into_split().1, ROLE_CONTROL, 0)),
+            crypto: Arc::new(ours),
+            reader: tokio::spawn(std::future::pending()),
+            rest: Rest::default(),
+        };
+        let peer = *client.peer();
+        mesh.outbound.lock().await.insert(peer, Arc::new(client));
+        let frame = ControlFrame::AnnounceOpHeads {
+            added: vec![OpId::new("ab".repeat(64)).unwrap()],
+            removed: vec![],
+        };
+        assert_eq!(mesh.announce(&frame).await.unwrap(), 1);
+        let mut opener = theirs.opener(far_end, ROLE_CONTROL, 0);
+        let received = opener.recv(CONTROL_FRAME_BYTES_MAX).await.unwrap();
+        assert_eq!(decode_control(&received.unwrap()).unwrap(), frame);
+        assert_eq!(mesh.outbound_peers().await, BTreeSet::from([peer]));
+
+        drop(opener);
+        assert_eq!(mesh.announce(&frame).await.unwrap(), 0);
+        let since = Instant::now();
+        while !mesh.outbound_peers().await.is_empty() {
+            assert!(since.elapsed() < ANNOUNCE_TIMEOUT, "the session goes on");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waits_is_sent_before_the_sessions_end_unless_a_peer_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = Mesh::new(
+            KleyadSockets::in_run_dir(dir.path()),
+            SpaceName::new("alpha").unwrap(),
+            dir.path().join("alpha.sock"),
+            Arc::new(ContentStore::new()),
+            Arc::new(FakeClock::new(NOW)),
+        )
+        .unwrap();
+        let (session, stream, crypto) = inbound_session().await;
+        lock(&mesh.inbound).insert("reading".to_owned(), session);
+        // On macOS, the buffer of a socket has less room than many heads need.
+        let heads = |character: &str, count| ControlFrame::AnnounceOpHeads {
+            added: vec![OpId::new(character.repeat(128)).unwrap(); count],
+            removed: vec![],
+        };
+        let mut opener = crypto.opener(stream, ROLE_CONTROL, 0);
+        let sending = Arc::clone(&mesh);
+        let sending = tokio::spawn(async move { sending.send_announcements().await });
+        mesh.announce_soon(heads("a", 256));
+        let received = opener.recv(CONTROL_FRAME_BYTES_MAX).await.unwrap();
+        assert_eq!(decode_control(&received.unwrap()).unwrap(), heads("a", 256));
+        // The peer can have the whole frame before the sender has finished with it.
+        drop(mesh.announcements.turn().await);
+        sending.abort();
+        let _ = sending.await;
+
+        mesh.announce_soon(heads("b", 1));
+        mesh.send_last_announcements().await;
+        let received = opener.recv(CONTROL_FRAME_BYTES_MAX).await.unwrap();
+        assert_eq!(decode_control(&received.unwrap()).unwrap(), heads("b", 1));
+
+        // From here on, nobody reads.
+        let mut sent = 0;
+        let last = loop {
+            let began = Instant::now();
+            mesh.announce_soon(heads("c", 256));
+            assert!(
+                began.elapsed() < ANNOUNCE_TIMEOUT,
+                "whoever announces waits"
+            );
+            mesh.send_last_announcements().await;
+            sent += 1;
+            assert!(sent < 1_000);
+            if began.elapsed() >= LAST_ANNOUNCEMENTS_TIMEOUT {
+                break began.elapsed();
+            }
+        };
+        assert!(last < ANNOUNCE_TIMEOUT, "{last:?}");
+        // The teardown may have failed, and the Space goes on. Nothing can follow half a frame.
+        assert!(lock(&mesh.inbound).contains_key("reading"));
+        let began = Instant::now();
+        assert_eq!(mesh.announce(&heads("d", 1)).await.unwrap(), 0);
+        assert!(began.elapsed() < ANNOUNCE_TIMEOUT);
+        assert!(lock(&mesh.inbound).is_empty());
     }
 
     #[tokio::test]

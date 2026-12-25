@@ -100,7 +100,7 @@ impl Lab {
         self.host_with(workspaces, false).await
     }
 
-    /// `follows` says whether it looks for contributions by itself.
+    /// `follows` says whether it looks for contributions and claims by itself.
     async fn host_with(&self, workspaces: &[&str], follows: bool) -> Host {
         let node = Node::new().await;
         let mount = node.tmp.path().join("mnt");
@@ -114,6 +114,7 @@ impl Lab {
             Arc::new(SystemMounts),
         );
         options.follows_contributions = follows;
+        options.heartbeats_on_request = !follows;
         let daemon = run::start(options, CancellationToken::new()).unwrap();
         let script =
             "mkdir -p home && printf '[user]\\nname = \"Kleya\"\\nemail = \"k@example.com\"\
@@ -331,6 +332,17 @@ impl Host {
         let stopped = tokio::time::timeout(STEP_LIMIT, self.daemon.shutdown()).await;
         stopped.unwrap().unwrap();
         self.node.kleyad.stop().await;
+    }
+}
+
+/// Wait until two hosts are peers. They find each other by themselves.
+async fn connect(a: &Host, b: &Host) {
+    let since = Instant::now();
+    for host in [a, b] {
+        while host.daemon.daemon().mesh().online_peer_count().await != 1 {
+            assert!(since.elapsed() < STEP_LIMIT, "the hosts do not connect");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 

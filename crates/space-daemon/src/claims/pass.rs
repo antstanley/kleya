@@ -36,7 +36,7 @@ impl Claims {
         }
     }
 
-    /// The store can be reached again.
+    /// The store can be reached again, or another host has stored something.
     pub(crate) fn wake(&self) {
         self.due.notify_one();
     }

@@ -716,7 +716,7 @@ impl SpaceDaemon {
             snapshot_b3: lease.root_snapshot,
             inline_small_tree: None,
         };
-        let _ = self.mesh.announce(&announcement).await;
+        self.mesh.announce_soon(announcement);
     }
 
     /// The attached Space, or why requests that need one are refused.

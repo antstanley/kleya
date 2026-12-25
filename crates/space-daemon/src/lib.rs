@@ -27,6 +27,7 @@
 #![allow(clippy::module_name_repetitions)]
 
 pub mod access;
+mod announcements;
 pub mod attestations;
 pub mod bus;
 mod claims;

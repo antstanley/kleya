@@ -2,7 +2,7 @@
 //! artifacts and files in `shared/`.
 
 use super::*;
-use space_core::ports::PutCondition;
+use space_core::{limits::SHARED_POLL_SECONDS, model::ControlFrame, ports::PutCondition};
 
 const MAIN: &str = "git -C repo/.git rev-parse refs/heads/main";
 const HEAD: &str = "git -C ws/agent-1 rev-parse HEAD";
@@ -194,6 +194,94 @@ async fn concurrent_operations_of_jj_are_merged_on_all_hosts() {
     a.exchange().await;
     b.exchange().await;
     b.prints(&log_of("agent-2"), &merged).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+const _: () = assert!(KNOWN_BEFORE_LIMIT.as_secs() < SHARED_POLL_SECONDS);
+
+/// `prints` waits for less time than there is between two polls of the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_look_at_once_when_shared_data_or_a_jj_operation_is_announced() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xB9);
+    let a = lab.publisher().await;
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh("cd ws/agent-1; jj git export --quiet").await;
+    a.exchange().await;
+    let b = lab.host_with(&[], true).await;
+    let heads = format!("ls {HEADS} | grep -v lock");
+    b.prints(&heads, &a.sh(&heads).await).await;
+    connect(&a, &b).await;
+
+    a.sh("mkdir shared/notes; echo note > shared/notes/a.txt")
+        .await;
+    a.sh("git -C repo/.git branch announced topic").await;
+    let daemon = a.daemon.daemon();
+    Box::pin(daemon.publish_shared()).await.unwrap();
+    let topic = a.sh("git -C repo/.git rev-parse topic").await;
+    b.prints("git -C repo/.git rev-parse announced", &topic)
+        .await;
+    b.prints("cat shared/notes/a.txt", "note").await;
+
+    a.sh("cd ws/agent-1; jj describe --quiet -m second").await;
+    a.exchange().await;
+    let head = a.sh(&heads).await;
+    b.prints(&heads, &head).await;
+    let told = b.daemon.daemon().content().control_log();
+    let is_told = told.iter().any(|(_, frame)| match frame {
+        ControlFrame::AnnounceOpHeads { added, removed } => {
+            added.iter().any(|id| id.as_str() == head) && removed.len() == 1
+        }
+        _ => false,
+    });
+    assert!(is_told, "{told:?}");
+
+    // The store decides about this one, so it is published before the program goes on.
+    a.sh("mkdir shared/notes/taken").await;
+    b.prints("ls -d shared/notes/taken", "shared/notes/taken")
+        .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Whoever looks because of an announcement and changes nothing announces nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_that_have_the_same_announce_nothing_more() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xBA);
+    let (a, b) = (
+        lab.host_with(&[], true).await,
+        lab.host_with(&[], true).await,
+    );
+    connect(&a, &b).await;
+    a.attach("agent-1", false).await;
+    b.attach("agent-2", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh("cd ws/agent-1; jj git export --quiet; echo a > ../../shared/a")
+        .await;
+    b.sh("echo b > shared/b").await;
+    a.prints("cat shared/b", "b").await;
+    b.prints("cat shared/a; git -C repo/.git rev-parse topic", &{
+        a.sh("cat shared/a; git -C repo/.git rev-parse topic").await
+    })
+    .await;
+    let told = || [&a, &b].map(|host| host.daemon.daemon().content().control_log().len());
+    let (mut before, mut since, began) = (told(), Instant::now(), Instant::now());
+    assert!(before.iter().all(|count| *count > 0), "{before:?}");
+    // Longer than a flush, a publication and the pauses between them take.
+    while since.elapsed() < KNOWN_BEFORE_LIMIT {
+        assert!(began.elapsed() < 4 * KNOWN_BEFORE_LIMIT, "{:?}", told());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if told() != before {
+            (before, since) = (told(), Instant::now());
+        }
+    }
     a.stop().await;
     b.stop().await;
 }

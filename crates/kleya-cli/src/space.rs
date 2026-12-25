@@ -19,6 +19,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
+    limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
     remote::{FILE_MAX, FRAME_MAX},
     CapabilityName, Error, ParsedConfig, Result,
 };
@@ -967,6 +968,23 @@ async fn enroll_local_space(
     start_local_space(cfg, name, &request, cancel).await
 }
 
+/// The command that starts the daemon of a Space, apart from this process.
+///
+/// `has_arenas` says that the user has set [`MALLOC_ARENAS_VARIABLE`], which then stays.
+fn serve_command(spaced: &Path, name: &str, has_arenas: bool) -> Command {
+    let mut command = Command::new(spaced);
+    command
+        .args(["serve", "--space", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if cfg!(target_os = "linux") && !has_arenas {
+        command.env(MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX.to_string());
+    }
+    command
+}
+
 /// Start the daemon of a Space, and return its first answer to `request`.
 async fn start_local_space(
     cfg: &ParsedConfig,
@@ -977,13 +995,8 @@ async fn start_local_space(
     let spaced = find_trusted_spaced(cfg)?;
     let paths = resolve_runtime_paths()?;
     let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
-    let _child = Command::new(&spaced)
-        .args(["serve", "--space", name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+    let has_arenas = std::env::var_os(MALLOC_ARENAS_VARIABLE).is_some();
+    let _child = serve_command(&spaced, name, has_arenas).spawn()?;
     let deadline = std::time::Instant::now() + SPACED_AUTOSTART_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if cancel.is_cancelled() {
@@ -1718,6 +1731,27 @@ mod tests {
     use space_core::model::{
         DurabilityStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     };
+
+    #[test]
+    fn the_daemon_gets_few_arenas_unless_the_user_has_chosen() {
+        let set = |has_arenas| {
+            let command = serve_command(Path::new("/bin/kleya-spaced"), "work", has_arenas);
+            let command = command.as_std();
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args, ["serve", "--space", "work"]);
+            let envs = command.get_envs();
+            let envs = envs.map(|(name, value)| (name.to_owned(), value.unwrap().to_owned()));
+            envs.collect::<Vec<_>>()
+        };
+        let few = vec![("MALLOC_ARENA_MAX".into(), "4".into())];
+        let expected = if cfg!(target_os = "linux") {
+            few
+        } else {
+            vec![]
+        };
+        assert_eq!(set(false), expected);
+        assert_eq!(set(true), vec![]);
+    }
 
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
         SpaceIpcResponse::Unmounted {

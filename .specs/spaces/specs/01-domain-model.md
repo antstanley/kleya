@@ -50,6 +50,10 @@
 | `EXEC_LEASE_POLL_SECONDS` | `2` | Interval at which `kleya space exec` checks its workspace |
 | `EXEC_STOP_GRACE_SECONDS` | `10` | Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace |
 | `CONTRIBUTION_PASS_GAP` | `1 s` | Least time between two such looks, however many peers announce one (`space-daemon`) |
+| `ANNOUNCEMENT_GAP` | `1 s` | Least time between two looks that announcements of peers start (`space-daemon`) |
+| `ANNOUNCE_TIMEOUT` | `5 s` | Limit on telling all peers about something new. The session of a peer that has not taken it by then ends (`space-daemon`) |
+| `LAST_ANNOUNCEMENTS_TIMEOUT` | `2 s` | Limit on the announcements that a teardown still sends (`space-daemon`) |
+| `ANNOUNCED_REMOVALS_MAX` | `256` | Most replaced operation heads that one `AnnounceOpHeads` names (`space-daemon`) |
 | `CONTRIBUTION_RETRY_MAX` | `600 s` | Longest wait before a contribution that could not be applied is tried again (`space-daemon`) |
 | `CONTRIBUTION_TOOL_TIMEOUT` | `60 s` | Limit on all Git and `jj` commands that a snapshot waits for together (`space-daemon`) |
 | `REPO_TOOL_TIMEOUT` | `600 s` | Limit on one Git command that checks or adds objects (`space-daemon`) |
@@ -333,9 +337,9 @@ A root that replaces a missing or refused one, whether a host or `recover` write
 | Discover active mesh peers | S3 `LIST peers/` + `GET` changed `<endpoint_mac>.sealed` | Startup discovery and background peer refresh |
 | Lookup directory entry or inode | Local encrypted `redb` `(slice_root, parent_inode, name)` table | `NFSPROC3_LOOKUP`, `GETATTR`, `READDIRPLUS` (0 ms WAN) |
 | Hydrate file byte range | Local upper extent -> local NVMe chunk LRU -> shared chunk flight over ranked peers (`FETCH_CHUNKS`) and S3 (`PackletHeader` offset + `Range GET`) | `NFSPROC3_READ` |
-| List claims | S3 `LIST refs/claims/` + `GET` of changed records | `shared/claims/` lookups |
-| Reconcile `jj` operation heads | S3 `LIST refs/op_heads/` + `GET` of new records, plus local heads that are not published yet; `AnnounceOpHeads` only starts the check | `repo/.jj/repo/op_heads/heads/` lookups |
-| Show what other hosts contribute | S3 `LIST leases/` + `GET` of changed records and of the snapshots they name; `AnnounceSnapshot` only starts the check | `refs/remotes/space/` lookups |
+| List claims | S3 `LIST refs/claims/` + `GET` of changed records; announcements only start the check | `shared/claims/` lookups |
+| Reconcile `jj` operation heads | S3 `LIST refs/op_heads/` + `GET` of new records, plus local heads that are not published yet; announcements only start the check | `repo/.jj/repo/op_heads/heads/` lookups |
+| Show what other hosts contribute | S3 `LIST leases/` + `GET` of changed records and of the snapshots they name; announcements only start the check | `refs/remotes/space/` lookups |
 
 ---
 

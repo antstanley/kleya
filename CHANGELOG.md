@@ -89,6 +89,7 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - If two hosts change a branch differently, the second value is kept as `space-diverged/<branch>-<host>` until you merge it. A branch that you have checked out does not move under your files. Files that differ are kept as `<name>.conflict-<host>`.
 - **Breaking change.** Creating a file exclusively, `mkdir`, links, renames and removals in `shared/` are [decided by the bucket](docs/spaces.md#files-in-shared) and succeed on exactly one host. They take a request to the bucket, and still fail while offline.
 - **Breaking change.** A host that is limited to workspaces with `--ws` can read `shared/` but no longer change it, except for claims. Its commits and artifacts reach others with its workspace.
+- Connected hosts hear at once of a shared branch, `jj` operation or file that was stored. Others look every 30 seconds.
 - `kleya space unmount` and `kleya terminate` also wait for shared data to be stored.
 - `kleya space recover --shared` [repairs the shared data](docs/spaces.md#repairing-shared-data) if the bucket has lost it and no host has it any more. The plain check looks at it too.
 
@@ -108,6 +109,10 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - `kleya space ws release` and `kleya space unmount` store the commits too, and fail if they cannot. The Space then stays mounted, so that you can repair the repository. `unmount --force` keeps the commits on the host instead.
 - `kleya space status` shows when commits were last stored and applied, copies of branches that differed, and what stays on the host, such as tags and stashes. `--json` adds `durability.shared`.
 - `jj` 0.39.0 or newer is needed to share `jj` bookmarks and operations.
+- `kleya-spaced` now keeps the Git settings that a Space needs in every existing repository, and adds the format version and the extension for worktrees with relative paths. Your other settings and your comments stay as they are. **Git older than 2.48 refuses a repository with this extension**, so update Git on every host that uses the Space.
+- A connected host that reads slowly or not at all no longer holds up the storing of your edits. If it has not taken a message after 5 seconds, its connection ends, and it finds the changes in the bucket.
+- `kleya-spaced` takes much less memory on Linux machines with many processors: 1.2 to 1.4 GB instead of 5 to 6 GB with 100,000 files checked out. Nodes that are already launched [need a setting for that](docs/spaces.md#memory-of-kleya-spaced).
+- [One agent can merge the work of the others](docs/spaces.md#merging-the-work-of-several-agents) on a Node of its own.
 - On macOS, `git worktree add` now works in a Space. It failed with `Permission denied`.
 - On macOS, reading files in a workspace no longer causes flushes. Programs that map files into memory, such as `git` and `jj`, made them count as edited.
 

@@ -16,7 +16,7 @@ use crate::{
     lease_marks::LeaseMarksFile,
     mesh::Mesh,
     snapshot_build::{store_chunks, Subject, UploadProgress, Uploader},
-    snapshot_sync::{fetch_named, SnapshotSource},
+    snapshot_sync::fetch_named,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use space_core::{
@@ -29,8 +29,8 @@ use space_core::{
     limits::{LISTING_PARTS_MAX, SLICE_CAS_ATTEMPTS_MAX},
     merkle::{encode_snapshot, SnapshotBundle},
     model::{
-        Blake3Digest, IrohEndpointId, SharedSlice, SpaceConfig, SpaceGrant, StoreCopyWindow,
-        WorkspaceName,
+        Blake3Digest, ControlFrame, IrohEndpointId, SharedSlice, SpaceConfig, SpaceGrant,
+        StoreCopyWindow, WorkspaceName,
     },
     ports::{ObjectStore, PutCondition, RootMarkStore as _},
     record_time::StoreTime,
@@ -365,9 +365,7 @@ impl SliceJob {
 
     pub(super) async fn fetch(&self, named: &NamedSnapshot) -> Result<SnapshotBundle> {
         let authority = self.authority();
-        let store = self.store.as_ref();
-        let source = SnapshotSource::with_peers(&self.mesh, &self.content, store).await;
-        fetch_named(&source, &authority, named).await
+        fetch_named(&self.content, self.store.as_ref(), &authority, named).await
     }
 
     /// Run `work` on a thread that may wait for the disk.
@@ -688,6 +686,14 @@ impl SliceJob {
         let root = self
             .write_root(slice, position.clone(), place, (&mut *cache, progress))
             .await?;
+        self.mesh.announce_soon(ControlFrame::AnnounceSnapshot {
+            slice: slice.kind(),
+            workspace: None,
+            epoch: 0,
+            seq,
+            snapshot_b3: digest,
+            inline_small_tree: None,
+        });
         cache.suspects.clear();
         cache.parts.extend(new);
         cache.stored = Some(StoredSlice {

@@ -429,13 +429,16 @@ impl Sealed {
     }
 }
 
-/// Fetch, decrypt and verify a snapshot of a shared slice, or a part of one, from a peer or the
-/// store.
+/// Fetch, decrypt and verify a snapshot of a shared slice, or a part of one.
+///
+/// Hosts keep only the snapshots of workspaces for each other, so no peer is asked.
 pub async fn fetch_named(
-    source: &SnapshotSource<'_>,
+    content: &ContentStore,
+    store: &dyn ObjectStore,
     authority: &RecordAuthority<'_>,
     named: &NamedSnapshot,
 ) -> Result<SnapshotBundle> {
+    let source = SnapshotSource::new(content, store);
     source.read_top(&Trust::Named(authority, named)).await
 }
 

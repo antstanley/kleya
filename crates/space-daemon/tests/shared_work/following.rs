@@ -4,6 +4,7 @@ use super::*;
 
 const MAIN: &str = "git -C repo/.git rev-parse refs/remotes/space/agent-1/main";
 const COMMIT_TWO: &str = "cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two";
+const CONFIG: &str = "git config --file repo/.git/config --list | sort";
 const HEAD: &str = "git -C ws/agent-1 rev-parse HEAD";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -19,17 +20,21 @@ async fn a_host_looks_by_itself_after_the_mount_and_an_announcement() {
     let first = a.sh(HEAD).await;
     let b = lab.host_with(&[], true).await;
     b.prints(MAIN, &first).await;
-    let since = Instant::now();
-    for host in [&a, &b] {
-        while host.daemon.daemon().mesh().online_peer_count().await != 1 {
-            assert!(since.elapsed() < STEP_LIMIT, "the hosts do not connect");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
+    connect(&a, &b).await;
     a.sh(COMMIT_TWO).await;
     let second = a.sh(HEAD).await;
+    a.sh("set -o noclobber; echo mine > shared/claims/task")
+        .await;
     a.publish("agent-1").await;
     b.prints(MAIN, &second).await;
+    // The clock stands still, so a listing of the directory would never be out of date.
+    b.prints("cat shared/claims/task", "mine").await;
+    // The mount can still have caused the look that found the second one.
+    a.sh("cd ws/agent-1; git commit -q --allow-empty -m three")
+        .await;
+    let third = a.sh(HEAD).await;
+    a.publish("agent-1").await;
+    b.prints(MAIN, &third).await;
     a.stop().await;
     b.stop().await;
 }
@@ -138,4 +143,48 @@ async fn a_large_object_holds_up_no_other_commit() {
     b.prints(read, &sent).await;
     a.stop().await;
     b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_git_config_of_a_host_keeps_the_managed_settings() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xDF);
+    let a = lab.host().await;
+    let managed = "core.bare=true\ncore.filemode=true\ncore.repositoryformatversion=1\n\
+                   extensions.relativeworktrees=true\ngc.auto=0\nmaintenance.auto=false\n\
+                   worktree.userelativepaths=true";
+    a.prints(CONFIG, managed).await;
+    a.attach("agent-1", false).await;
+    // As older versions of Git leave it, with a setting of the user.
+    let old = "cd repo/.git; git config user.name Zoe; git config gc.auto 6700
+               git config worktree.useRelativePaths false; chmod 600 config
+               git config --unset maintenance.auto; git config --unset extensions.relativeWorktrees
+               git config core.repositoryformatversion 0";
+    a.sh(old).await;
+    let changed = a.sh(CONFIG).await;
+    a.sh(": > repo/.git/config.lock").await;
+    a.follow().await;
+    assert_eq!(a.sh(CONFIG).await, changed, "Git is writing the file");
+    a.sh("rm repo/.git/config.lock").await;
+    a.follow().await;
+    let corrected = managed.replace("\nworktree", "\nuser.name=Zoe\nworktree");
+    a.prints(CONFIG, &corrected).await;
+    a.prints(
+        "stat -c %a repo/.git/config 2>/dev/null || stat -f %Lp repo/.git/config",
+        "600",
+    )
+    .await;
+    a.sh(
+        "git -C repo/.git worktree add -q --orphan -b main \"$PWD/ws/agent-1\"
+          git -C ws/agent-1 commit -q --allow-empty -m one",
+    )
+    .await;
+    a.prints(
+        "cat ws/agent-1/.git",
+        "gitdir: ../../repo/.git/worktrees/agent-1",
+    )
+    .await;
+    a.stop().await;
 }

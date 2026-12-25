@@ -378,7 +378,9 @@ impl SpaceDaemon {
         let stored = if teardown.offline {
             Ok(())
         } else {
-            self.store_and_release(goes_on).await
+            let stored = self.store_and_release(goes_on).await;
+            self.mesh.send_last_announcements().await;
+            stored
         };
         let mut state = self.state.lock().await;
         let ended = match stored {
