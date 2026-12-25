@@ -18,6 +18,8 @@ pub enum Phase {
     Mounting,
     /// The Space is mounted.
     Active,
+    /// The grant has ended. What the owner has written is still taken, and no content is shown.
+    Ending,
     /// Nothing is served any more.
     Revoked,
 }
@@ -41,6 +43,14 @@ const fn is_metadata(proc_num: u32) -> bool {
     matches!(
         proc_num,
         nfs_proc::GETATTR | nfs_proc::FSINFO | nfs_proc::FSSTAT | nfs_proc::PATHCONF
+    )
+}
+
+/// Procedures that return what files, links or directories contain.
+const fn shows_content(proc_num: u32) -> bool {
+    matches!(
+        proc_num,
+        nfs_proc::READ | nfs_proc::READLINK | nfs_proc::READDIR | nfs_proc::READDIRPLUS
     )
 }
 
@@ -79,7 +89,8 @@ pub fn authorize(
         return Access::Full;
     }
     match phase {
-        Phase::Active => {}
+        Phase::Ending if shows_content(proc_num) => return Access::Refused(NfsStat3::Acces),
+        Phase::Active | Phase::Ending => {}
         Phase::Revoked => return Access::Refused(NfsStat3::Stale),
         Phase::AwaitingMount | Phase::Claimed | Phase::Mounting => {
             if !on_root || !is_metadata(proc_num) {
@@ -93,7 +104,7 @@ pub fn authorize(
         Credential::Other => return Access::Denied(AuthStat::TooWeak),
     };
     // Until the Space is mounted, a request of anyone else belongs to a mount of their own.
-    let metadata_for_all = phase == Phase::Active;
+    let metadata_for_all = matches!(phase, Phase::Active | Phase::Ending);
     if uid == owner_uid || (is_metadata(proc_num) && (metadata_for_all || uid == 0)) {
         Access::Full
     } else if proc_num == nfs_proc::ACCESS {
@@ -217,9 +228,28 @@ mod tests {
     }
 
     #[test]
+    fn an_ending_server_takes_writes_and_shows_no_content() {
+        for proc_num in all_procedures() {
+            for cred in [OWNER, STRANGER, ROOT] {
+                let at = |phase| authorize(phase, (proc_num, false), cred, 501);
+                let expected = match proc_num {
+                    nfs_proc::READ
+                    | nfs_proc::READLINK
+                    | nfs_proc::READDIR
+                    | nfs_proc::READDIRPLUS => Access::Refused(NfsStat3::Acces),
+                    _ => at(Phase::Active),
+                };
+                assert_eq!(at(Phase::Ending), expected, "{proc_num} {cred:?}");
+            }
+        }
+        let write = authorize(Phase::Ending, (nfs_proc::WRITE, false), OWNER, 501);
+        assert_eq!(write, Access::Full);
+    }
+
+    #[test]
     fn phases_are_ordered() {
         assert!(Phase::AwaitingMount < Phase::Claimed);
         assert!(Phase::Claimed < Phase::Mounting && Phase::Mounting < Phase::Active);
-        assert!(Phase::Active < Phase::Revoked);
+        assert!(Phase::Active < Phase::Ending && Phase::Ending < Phase::Revoked);
     }
 }

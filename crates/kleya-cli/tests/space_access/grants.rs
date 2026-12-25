@@ -39,6 +39,8 @@ fn names(names: &[&str]) -> Vec<WorkspaceName> {
 /// The status of a Node whose Space waits for a grant. It cannot say more without one.
 fn suspended(bench: &Bench) -> BusResponse {
     said(&SpaceIpcResponse::Status {
+        stuck_mount: None,
+        lost_writes: None,
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
         mounted: false,
@@ -82,6 +84,8 @@ fn space_status(
         last_error: None,
     });
     SpaceIpcResponse::Status {
+        stuck_mount: None,
+        lost_writes: None,
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
         mounted: true,
@@ -365,6 +369,8 @@ async fn a_harness_does_not_go_by_a_grant_that_gives_nothing() {
     // The mount is only made again by a new grant.
     let good = bench.grant(&member, &[], None, ends).await;
     let mut unmounted = SpaceIpcResponse::Status {
+        stuck_mount: None,
+        lost_writes: None,
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
         mounted: false,

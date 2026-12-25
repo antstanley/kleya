@@ -13,10 +13,12 @@ mod support;
 
 use space_core::model::WorkspaceName;
 use space_nfs::{
+    force_unmount_space,
+    limits::OS_LEFT_UNMOUNT_TIMEOUT_SECONDS,
     mount_space, prepare_mountpoint,
     proto::{mount_proc, nfs_proc, NfsStat3, MOUNT_PROGRAM, NFS_PROGRAM},
     unmount_space, ColdReadPolicy, MountRequest, NfsAddress, NfsEndpoint, NfsServer,
-    NfsServerHandle, SpaceVfs, Writes,
+    NfsServerHandle, OwnMount, SpaceVfs, Writes,
 };
 use std::{
     collections::BTreeSet,
@@ -32,12 +34,16 @@ use support::{
     gated_space,
     kernel::{
         blocking, can_mount, mount_table, run, run_as, run_ok, text, unmount, MountGuard, Seen,
-        Tap, ESTALE, FORCE_LIMIT,
+        Tap, ESTALE,
     },
     owner_uid, private_dir, RpcClient,
 };
 
 const UNMOUNT_LIMIT: Duration = Duration::from_secs(10);
+
+/// Longest time until macOS sends what it has begun to write back. It looks for such data by
+/// itself every 30 seconds.
+const SENT_LIMIT: Duration = Duration::from_secs(40);
 
 /// A Space that is served and can be mounted below a directory that every local user can enter,
 /// so that nothing but the server decides who gets in.
@@ -144,6 +150,41 @@ impl Served {
         let ino = self.vfs.lookup_rel_path(&format!("ws/dev/{name}")).unwrap();
         let read = self.vfs.read(ino.unwrap(), 0, 1024 * 1024).await;
         read.unwrap().data
+    }
+
+    /// Check that all that a program has written to `ws/dev/<name>` is stored after a write-back,
+    /// and that the client was never told so of anything that is not.
+    ///
+    /// `sync` of Linux waits for that. That of macOS returns once the kernel has begun to send, so
+    /// what it still sends may arrive after a look at the store that follows at once.
+    ///
+    /// Returns whether the look was too early.
+    async fn check_written_back(&self, name: &str, content: &str) -> bool {
+        let tap = self.tap();
+        let file = self.vfs.lookup_rel_path(&format!("ws/dev/{name}")).unwrap();
+        let file = file.unwrap();
+        // First what the client was told, because more is stored all the time.
+        let answered = tap.answered_end_of(file);
+        let (looked_at, found) = (tap.now(), self.stored(name).await);
+        assert!(content.starts_with(&text(&found)), "{:?}", text(&found));
+        assert!(found.len() as u64 >= answered, "an answered write is lost");
+        if text(&found) == content {
+            return false;
+        }
+        let is_early = cfg!(target_os = "linux");
+        assert!(!is_early, "the write-back ended before all was stored");
+        while text(&self.stored(name).await) != content {
+            let waited = tap.now().saturating_sub(looked_at);
+            assert!(waited < SENT_LIMIT, "{name} is never sent");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let writes = tap.writes_of(file);
+        eprintln!("{name}: `sync` had returned at {looked_at:?}, sent: {writes:?}");
+        // Not before the look: the client had not been told that it was written.
+        assert!(answered < content.len() as u64);
+        let sent = writes.iter().map(|(_, range)| range.end()).max();
+        assert_eq!(sent, Some(content.len() as u64));
+        true
     }
 
     /// Open `ws/dev/<name>` and write to it, without asking for the pages to be sent.
@@ -448,6 +489,7 @@ async fn another_user_cannot_use_the_token_before_the_owner() {
             proc_num,
             uid: Some(1..),
             status,
+            ..
         } = reply
         else {
             continue;
@@ -496,9 +538,15 @@ async fn a_mount_without_a_server_is_named_and_not_touched() {
         "{found}"
     );
     let started = Instant::now();
-    let forced = unmount_space(&mountpoint, true, FORCE_LIMIT).await;
+    let left = OwnMount {
+        space: vfs.space_name(),
+        mountpoint: &mountpoint,
+        token: None,
+    };
+    let limit = Duration::from_secs(OS_LEFT_UNMOUNT_TIMEOUT_SECONDS);
+    let forced = force_unmount_space(left, limit).await;
     eprintln!("forced unmount: {forced:?} after {:?}", started.elapsed());
-    forced.unwrap();
+    assert_eq!(forced.unwrap(), None);
     prepare_mountpoint(vfs.space_name(), &mountpoint)
         .await
         .unwrap();
@@ -554,6 +602,8 @@ async fn files_and_directories_work_as_usual() {
     let Some(space) = Served::mounted(false).await else {
         return;
     };
+    // Each step has a time limit of its own. Making and removing the files are thousands of calls
+    // that each wait for the disk, one after another.
     let dir = space.workspace.clone();
     blocking(move || {
         // An editor saves through a new file that takes the place of the old one.
@@ -569,8 +619,13 @@ async fn files_and_directories_work_as_usual() {
             content, "old",
             "an open file that was replaced stays readable"
         );
+    })
+    .await;
 
-        let many = dir.join("many");
+    let many = space.workspace.join("many");
+    let made = many.clone();
+    blocking(move || {
+        let many = made;
         fs::create_dir(&many).unwrap();
         for index in 0..FILES {
             fs::write(many.join(format!("file-{index}")), index.to_string()).unwrap();
@@ -580,9 +635,16 @@ async fn files_and_directories_work_as_usual() {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), FILES);
+    })
+    .await;
+    blocking(move || {
         fs::remove_dir_all(&many).unwrap();
         assert!(!many.exists());
+    })
+    .await;
 
+    let dir = space.workspace.clone();
+    blocking(move || {
         let large: Vec<u8> = (0..LARGE)
             .map(|at| u8::try_from(at % 251).unwrap())
             .collect();
@@ -723,10 +785,9 @@ async fn a_forced_teardown_keeps_written_data_and_ends_open_files_with_estale() 
     // The file stays open, so nothing but the write-back sends its pages.
     let mut file = space.write_and_hold("open.txt", b"not synced").await;
     write_back(&space.mountpoint).await;
-    let kept = space.stored("open.txt").await;
-    assert_eq!(text(&kept), "not synced", "the write-back ended too early");
+    space.check_written_back("open.txt", "not synced").await;
 
-    let busy = unmount_space(&space.mountpoint, false, UNMOUNT_LIMIT).await;
+    let busy = unmount_space(&space.mountpoint, UNMOUNT_LIMIT).await;
     let busy = busy.unwrap_err().to_string();
     assert!(busy.contains("the mountpoint is busy"), "{busy}");
     let mut file = blocking(move || {
@@ -745,9 +806,12 @@ async fn a_forced_teardown_keeps_written_data_and_ends_open_files_with_estale() 
     })
     .await;
     assert_eq!(failure.raw_os_error(), Some(ESTALE), "{failure}");
-    unmount_space(&space.mountpoint, true, UNMOUNT_LIMIT)
-        .await
-        .unwrap();
+    let own = OwnMount {
+        space: space.vfs.space_name(),
+        mountpoint: &space.mountpoint,
+        token: Some(space.server.export_token()),
+    };
+    force_unmount_space(own, UNMOUNT_LIMIT).await.unwrap();
     let read = blocking(move || {
         let started = Instant::now();
         (file.read(&mut [0; 1]), started.elapsed())
@@ -815,14 +879,125 @@ async fn programs_wait_while_a_workspace_is_held_and_lose_nothing() {
     created.await.unwrap();
     written_back.await.unwrap();
     eprintln!("went on after {:?}", started.elapsed());
-    for (name, content) in [
-        ("synced.txt", "first, second"),
-        ("cached.txt", "only in the cache"),
-        ("new.txt", "new"),
-    ] {
+    for (name, content) in [("synced.txt", "first, second"), ("new.txt", "new")] {
         assert_eq!(text(&space.stored(name).await), content);
     }
+    // No program has waited for this one.
+    space
+        .check_written_back("cached.txt", "only in the cache")
+        .await;
     blocking(move || drop((file, cached))).await;
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}
+
+/// The server gets each `WRITE` late, so `sync` of macOS returns while most are on their way. The
+/// output shows how many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_is_written_before_a_sync_is_stored() {
+    const ROUNDS: usize = 3;
+    const FILES: usize = 10;
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    space.tap().delay_writes(Duration::from_millis(50));
+    let (mut late, mut open) = (0, Vec::new());
+    for round in 0..ROUNDS {
+        let names: Vec<String> = (0..FILES).map(|file| format!("{round}-{file}")).collect();
+        for name in &names {
+            open.push(space.write_and_hold(name, b"only in the cache").await);
+        }
+        write_back(&space.mountpoint).await;
+        for name in names.iter().rev() {
+            let is_late = space.check_written_back(name, "only in the cache").await;
+            late += usize::from(is_late);
+        }
+    }
+    eprintln!("{late} of {} files came after `sync`", ROUNDS * FILES);
+    assert!(cfg!(target_os = "macos") || late == 0);
+    blocking(move || drop(open)).await;
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}
+
+/// Directories below which programs copy whole trees, also into the directory itself.
+const COPY_TARGETS: [&str; 6] = [
+    "ws/dev",
+    "repo/.git",
+    "repo/.jj/repo",
+    "repo/.git/objects",
+    "artifacts",
+    "shared",
+];
+
+/// `cp` sets the mode and the times of the directory that it copies into. On macOS 15, it does so
+/// without being asked to keep them, and as `copyfile` of every release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_can_be_copied_into_every_directory_of_a_space() {
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    let root = space.mountpoint.display();
+    let make = format!("cd {root}; mkdir -p repo/.jj/repo ws/dev/made/sub; echo x > ws/dev/made/f");
+    run_ok("bash", &["-ec", &make]).await;
+    for target in COPY_TARGETS {
+        for cp in ["cp -R", "cp -Rp"] {
+            let script = format!("cd {root}; {cp} ws/dev/made/. {target}/; cat {target}/f");
+            assert_eq!(run_ok("bash", &["-ec", &script]).await, "x\n", "{target}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let script = "import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); \
+                 r = c.copyfile(sys.argv[1].encode(), sys.argv[2].encode(), None, 4); \
+                 sys.exit(r and f'errno {ctypes.get_errno()}')";
+            let (from, to) = (format!("{root}/ws/dev/made"), format!("{root}/{target}"));
+            run_ok("python3", &["-c", script, &from, &to]).await;
+        }
+    }
+    for target in ["", "ws", "repo"] {
+        let script = format!("cd {root}; echo x > ./{target}/f");
+        let refused = run("bash", &["-ec", &script]).await;
+        assert!(!refused.status.success(), "{target}");
+    }
+    // A mode without any right locks nobody out, whatever `cp` has taken it from.
+    let script = format!(
+        "cd {root}; chmod 0 ws repo repo/.git .; ls ws repo; echo y > ws/dev/after; \
+         cat ws/dev/after; mkdir repo/.git/after; chmod 755 . ws repo repo/.git"
+    );
+    let shown = run_ok("bash", &["-ec", &script]).await;
+    assert!(shown.contains("dev\n") && shown.ends_with("y\n"), "{shown}");
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}
+
+/// macOS keeps the attributes of a file on a mount in another file, `._<name>`, and moves and
+/// removes that along with it.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extended_attributes_go_with_their_file() {
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    let outside = space.socket_dir.path().join("file");
+    fs::write(&outside, "x").unwrap();
+    let outside = outside.display();
+    run_ok("xattr", &["-w", "user.kleya", "kept", &outside.to_string()]).await;
+    let root = space.mountpoint.display();
+    run_ok("mkdir", &["-p", &format!("{root}/repo/.jj/repo")]).await;
+    for target in COPY_TARGETS {
+        // Nothing lists the directory: Apple's client creates no `._` file in one that it has
+        // just listed as a whole, and reports `EPERM` without asking the server.
+        let script = format!(
+            "cd {root}/{target}; cp {outside} copied; xattr -p user.kleya copied; \
+             mv copied moved; xattr -p user.kleya moved; test -f ._moved; test ! -e ._copied"
+        );
+        let shown = run_ok("bash", &["-ec", &script]).await;
+        assert_eq!(shown, "kept\nkept\n", "{target}");
+        if target != "artifacts" {
+            let script = format!("cd {root}/{target}; rm moved; test ! -e ._moved");
+            run_ok("bash", &["-ec", &script]).await;
+        }
+    }
     unmount(&space.mountpoint).await;
     space.server.shutdown().await;
 }
@@ -873,7 +1048,7 @@ async fn a_server_that_starts_a_command_answers_what_the_command_waits_for() {
     let limit = Duration::from_secs(30);
     let mountpoint = space.mountpoint.clone();
     // As in the daemon, on the thread that also serves.
-    let busy = tokio::spawn(async move { unmount_space(&mountpoint, false, limit).await });
+    let busy = tokio::spawn(async move { unmount_space(&mountpoint, limit).await });
     let busy = tokio::time::timeout(2 * limit, busy).await;
     let busy = busy
         .expect("nothing goes on")

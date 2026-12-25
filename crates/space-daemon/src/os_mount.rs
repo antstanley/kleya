@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use nix::errno::Errno;
 use space_core::{model::SpaceName, Result, SpaceError};
 use space_nfs::{
-    is_space_left_mounted, is_space_mounted, mount_space, prepare_mountpoint, unmount_space,
-    MountRequest, NfsAddress, NfsEndpoint,
+    force_unmount_space, is_space_left_mounted, is_space_mounted, mount_space, prepare_mountpoint,
+    unmount_space, MountRequest, NfsAddress, NfsEndpoint, OwnMount, StuckMount,
 };
 use std::{
     fs::File,
@@ -41,8 +41,16 @@ pub trait OsMounts: Send + Sync {
     /// it may not have been sent.
     async fn write_back(&self, mountpoint: &Path) -> Result<WrittenBack>;
 
-    /// Unmount `mountpoint` within `limit`, or `force` it although files on it are open.
-    async fn unmount(&self, mountpoint: &Path, force: bool, limit: Duration) -> Result<()>;
+    /// Unmount `mountpoint` within `limit`, unless files on it are open.
+    async fn unmount(&self, mountpoint: &Path, limit: Duration) -> Result<()>;
+
+    /// Take `mount` away within `limit`, although files on it are open. Returns what may still
+    /// make programs wait.
+    async fn force_unmount(
+        &self,
+        mount: OwnMount<'_>,
+        limit: Duration,
+    ) -> Result<Option<StuckMount>>;
 }
 
 /// What the server has said to everything that the kernel had cached for a mount.
@@ -99,8 +107,16 @@ impl OsMounts for SystemMounts {
             .map_err(|err| SpaceError::Io(io::Error::other(err)))?
     }
 
-    async fn unmount(&self, mountpoint: &Path, force: bool, limit: Duration) -> Result<()> {
-        unmount_space(mountpoint, force, limit).await
+    async fn unmount(&self, mountpoint: &Path, limit: Duration) -> Result<()> {
+        unmount_space(mountpoint, limit).await
+    }
+
+    async fn force_unmount(
+        &self,
+        mount: OwnMount<'_>,
+        limit: Duration,
+    ) -> Result<Option<StuckMount>> {
+        force_unmount_space(mount, limit).await
     }
 }
 

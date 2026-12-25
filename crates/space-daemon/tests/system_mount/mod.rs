@@ -37,8 +37,8 @@ const LOOK_INTERVAL: Duration = Duration::from_millis(1);
 /// again: `acdirmax` is 3 seconds, and a busy machine needs some more.
 const KNOWN_BEFORE_LIMIT: Duration = Duration::from_secs(20);
 
-/// Errors of a request that waits for its answer while Linux forces the unmount: `EIO`, or
-/// `ERESTARTSYS`, which newer kernels let through to the program.
+/// Errors of a request during or after a forced unmount on Linux: `EIO`, or `ERESTARTSYS`, which
+/// newer kernels let through to a program that was waiting for the answer.
 const CUT_OFF: [i32; 2] = [5, 512];
 
 /// Write a file and keep it open, without asking the kernel to send its pages.
@@ -233,8 +233,11 @@ async fn an_expired_grant_ends_open_files_and_the_next_grant_brings_their_data_b
         written.and_then(|()| file.sync_all()).unwrap_err()
     })
     .await;
-    let stale = late.raw_os_error() == Some(ESTALE);
-    assert!(stale || cfg!(target_os = "macos"), "{late}");
+    let error = late
+        .raw_os_error()
+        .expect("an error of the operating system");
+    let expected = error == ESTALE || CUT_OFF.contains(&error) || cfg!(target_os = "macos");
+    assert!(expected, "{late}");
     let hidden = workspace.join("open.txt");
     assert!(blocking(move || fs::read(hidden)).await.is_err());
 

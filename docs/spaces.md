@@ -163,6 +163,8 @@ Inside a mounted Space (for example `~/space/work/`), every path routes determin
 
 Direct file creation in `repo/` outside `.git/` and `.jj/` is forbidden (`NFS3ERR_ACCES`) — always edit inside a leased workspace under `ws/<ws>/`.
 
+**On macOS, extended attributes such as Finder tags are kept in files named `._<name>`**, as on every volume that has no attributes of its own. They stay with a workspace when it moves to another host. Git and `jj` do not add them, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. Attributes cannot be set on `ws/<ws>/` itself and the other directories at the top. The NFS client of macOS also refuses to set the first attribute of a file if it has just listed the whole directory. `cp -R` then copies everything, reports `unable to copy extended attributes` and exits with status 1. Use `cp -X`, which leaves attributes out.
+
 ### `.spaceignore` and local scratch
 
 Built-in default `.spaceignore` patterns automatically route heavy build caches and local secrets to Slice 4 (never uploaded):
@@ -651,6 +653,8 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 ### When the grant expires
 
 A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host.
+
+What programs have written shortly before is saved on the host first. In that time, up to 45 seconds, files of the Space can no longer be read, and `kleya space mount` asks you to repeat it. If something could not be saved, `kleya space status` and the next `kleya space mount` say `not all that programs had written to ... was stored when the grant ended`. Then check the files that you wrote last. You avoid all this by mounting the Space again before the grant expires.
 
 To go on, mount the Space again with the same `--mountpoint`. For a Node, name every workspace that it had, or repeat `--shared-write`:
 

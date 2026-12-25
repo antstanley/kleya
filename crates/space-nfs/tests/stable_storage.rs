@@ -198,6 +198,33 @@ async fn every_change_of_names_and_attributes_is_durable_when_it_is_answered() {
     at.server.shutdown().await;
 }
 
+/// A program that removes many files makes one call after another. Each costs one change and at
+/// most one sync, whatever is in the files, and nothing of the content is synced for it.
+#[tokio::test]
+async fn removing_a_file_costs_one_change_and_one_sync() {
+    const FILES: u64 = 50;
+    let mut at = Mounted::new().await;
+    let dir = at.dir.clone();
+    for index in 0..FILES {
+        let file = at.new_file(&index.to_string()).await;
+        write(&mut at.client, &write_args(&file, 0, b"content", FILE_SYNC)).await;
+    }
+    at.assert_durable("WRITE");
+    let before = at.stats();
+    for index in 0..FILES {
+        assert_eq!(at.client.remove(&dir, &index.to_string()).await, 0);
+        at.assert_durable("REMOVE");
+    }
+    let after = at.stats();
+    assert_eq!(after.changes - before.changes, FILES);
+    assert!(
+        after.rounds - before.rounds <= FILES,
+        "{before:?} {after:?}"
+    );
+    assert_eq!(after.extents, before.extents);
+    at.server.shutdown().await;
+}
+
 /// A client that has unstable data and finds another verifier sends the data again.
 #[tokio::test]
 async fn another_server_has_another_verifier() {

@@ -271,6 +271,8 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 durability: Some(DurabilityStatus::default()),
                 hydration: None,
                 grant: None,
+                stuck_mount: None,
+                lost_writes: None,
             },
         )
         .await

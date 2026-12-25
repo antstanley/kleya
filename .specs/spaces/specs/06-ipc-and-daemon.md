@@ -1,6 +1,6 @@
 # 06 — Local Spaces IPC, Daemon Lifecycle and CLI Dispatch
 
-**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../07-error-model.md`](../../07-error-model.md).
 

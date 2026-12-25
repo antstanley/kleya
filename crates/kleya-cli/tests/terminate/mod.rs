@@ -54,6 +54,8 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
     SpaceIpcResponse::Unmounted {
         store_retained,
         durability,
+        stuck_mount: None,
+        lost_writes: None,
     }
 }
 
@@ -702,6 +704,23 @@ async fn edits_in_quarantine_keep_the_node() {
     let named = "quarantined edits in ws/.quarantine/";
     assert!(said.contains(named), "{said}");
     lab.assert_terminated(false);
+}
+
+/// It is gone already, so the Node is not kept for it. But whoever counts on it has to know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_that_were_lost_when_a_grant_ended_are_named() {
+    let answer = SpaceIpcResponse::Unmounted {
+        store_retained: false,
+        durability: Some(DurabilityStatus::default()),
+        stuck_mount: None,
+        lost_writes: Some("not all was stored when the grant ended".into()),
+    };
+    let lab = Lab::new(&[("docs", &[Reply::Space(Box::new(answer))])]);
+    let run = output(lab.terminate(&["--yes"])).await;
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert_eq!(run.status.code(), Some(0), "{said}");
+    assert!(said.contains("not all was stored when"), "{said}");
+    lab.assert_terminated(true);
 }
 
 /// Data that is never uploaded is lost with the Node. That is said, and asks nothing.

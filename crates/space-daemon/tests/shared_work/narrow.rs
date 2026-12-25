@@ -89,6 +89,7 @@ async fn commits_that_cannot_be_stored_stay_with_the_workspace_that_is_left_out(
     let SpaceIpcResponse::Unmounted {
         store_retained,
         durability,
+        ..
     } = unmounted
     else {
         panic!("a forced unmount failed: {unmounted:?}");

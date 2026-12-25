@@ -2,7 +2,7 @@
 
 use crate::{
     ipc::{bind_control_listener, ensure_control_socket_path, spawn_ipc_server},
-    limits::GRANT_EXPIRY_POLL_INTERVAL,
+    limits::{EARLY_WRITE_BACK_PAUSE, GRANT_EXPIRY_POLL_INTERVAL},
     service::{DaemonOptions, SpaceDaemon},
 };
 use kleya_ipc::ensure_private_dir;
@@ -121,14 +121,30 @@ fn spawn_grant_expiry_watcher(
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep(GRANT_EXPIRY_POLL_INTERVAL) => {
-                    daemon.evict_ended_grant_if_needed().await;
+        let evicting = async {
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(GRANT_EXPIRY_POLL_INTERVAL) => {
+                        daemon.evict_ended_grant_if_needed().await;
+                    }
                 }
             }
-        }
+        };
+        // Beside the other, because a slow write-back must not delay the end of the grant.
+        let writing_back = async {
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(EARLY_WRITE_BACK_PAUSE) => {}
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = daemon.write_back_before_expiry() => {}
+                }
+            }
+        };
+        tokio::join!(evicting, writing_back);
     })
 }
 

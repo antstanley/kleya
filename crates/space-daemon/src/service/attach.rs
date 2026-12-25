@@ -34,8 +34,8 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{
-    crash_point, limits::OS_UNMOUNT_TIMEOUT_SECONDS, ChunkHydrator, ColdReadPolicy,
-    EncryptedLocalStore, LeaseGate, MountRequest, NfsServer, SharedClaims, SpaceVfs,
+    crash_point, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, LeaseGate, MountRequest,
+    NfsServer, SharedClaims, SpaceVfs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +44,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::time::Instant;
 use tokio::{sync::MappedMutexGuard, time::timeout};
 use tracing::{info, warn};
 
@@ -463,6 +464,12 @@ impl SpaceDaemon {
                 if suspended.config.space_id != access.config.space_id {
                     return Err(other_space());
                 }
+                if suspended.is_ending() {
+                    return Err(SpaceError::Io(io::Error::other(
+                        "the last grant has ended, and what programs have written before is still \
+                         being stored on this host; repeat the command in a minute",
+                    )));
+                }
                 self.resume(suspended, access).await?
             }
             SpaceState::Detached => self.attach_store(access, mountpoint).await?,
@@ -548,6 +555,7 @@ impl SpaceDaemon {
             nfs: None,
             still_mounted,
             settled: BTreeSet::new(),
+            writes_until: Instant::now(),
         })
     }
 
@@ -595,7 +603,8 @@ impl SpaceDaemon {
     async fn reopen_local_data(&self, suspended: &mut SuspendedSpace) -> Result<Arc<SpaceVfs>> {
         if let Some(mountpoint) = suspended.mountpoint.as_ref() {
             if suspended.still_mounted {
-                self.force_unmount(mountpoint).await?;
+                self.force_unmount(mountpoint, suspended.nfs.as_ref())
+                    .await?;
                 suspended.still_mounted = false;
             }
         }
@@ -644,8 +653,7 @@ impl SpaceDaemon {
         }
         if let Err(err) = server.activate().await {
             // The command reported success without mounting this server.
-            let limit = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
-            let _ = os_mounts.unmount(mountpoint, true, limit).await;
+            let _ = self.force_unmount(mountpoint, Some(&server)).await;
             server.shutdown().await;
             return Err(err);
         }

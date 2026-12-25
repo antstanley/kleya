@@ -139,8 +139,8 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 ### Linux (`mount -t nfs`)
 
 - **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
-- **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges.
-- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` removes that mount and [goes on with your edits](spaces.md#what-stays-on-a-host). If it fails with `an earlier mount of space '<NAME>' is still at ...`, remove the mount with `sudo umount -f -l ~/space/<NAME>` and mount again.
+- **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges. It also runs `sudo -n tee /sys/fs/nfs/<DEVICE>/shutdown` before it removes a mount by force, so that no program keeps waiting for it. Without the right to do that, it tells you if one [still does](#programs-or-sync-hang-after-a-space-was-unmounted-by-force).
+- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` removes that mount and [goes on with your edits](spaces.md#what-stays-on-a-host). If it fails with `an earlier mount of space '<NAME>' is still at ...`, or because a program still answers at the address of its server, run the command that the message names and mount again.
 
 ### macOS (`mount_nfs`)
 
@@ -148,6 +148,16 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 - Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
 - **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
+
+### Programs or `sync` hang after a Space was unmounted by force
+
+If a program still had files of the Space open, Linux can go on waiting for the mount on its behalf. The program then cannot be killed, and every `sync` on the host hangs. Kleya prevents this if it may. If it could not, `kleya space unmount`, `mount` and `status` say `programs still use files of the mount that was removed from ...` with the command that ends the wait:
+
+```bash
+echo 1 | sudo tee /sys/fs/nfs/<DEVICE>/shutdown
+```
+
+Take `<DEVICE>` from the message, and run it only while `kleya space status` still shows the message, because Linux gives the number to another mount later. The programs get an I/O error for what they had not saved. Before Linux 6.5 there is no such file, for example on Amazon Linux 2023 with its 6.1 kernel. Close or kill the programs, and restart the host if they do not end.
 
 ### `Permission denied` under `sudo` or from a root service
 

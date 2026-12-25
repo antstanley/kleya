@@ -480,6 +480,7 @@ pub struct Fattr {
     pub uid: u32,
     pub gid: u32,
     pub size: u64,
+    pub fsid: u64,
     pub ctime: (u32, u32),
 }
 
@@ -516,14 +517,18 @@ fn read_fattr3(r: &mut XdrReader<'_>) -> Fattr {
     let uid = r.read_u32().unwrap();
     let gid = r.read_u32().unwrap();
     let size = r.read_u64().unwrap();
-    // Space used, device numbers, file system and file ids, access and modification times.
-    let _ = r.read_fixed_opaque(8 + 8 + 16 + 16).unwrap();
+    // Space used and device numbers.
+    let _ = r.read_fixed_opaque(8 + 8).unwrap();
+    let fsid = r.read_u64().unwrap();
+    // File id, access and modification times.
+    let _ = r.read_fixed_opaque(8 + 16).unwrap();
     let ctime = (r.read_u32().unwrap(), r.read_u32().unwrap());
     Fattr {
         mode,
         uid,
         gid,
         size,
+        fsid,
         ctime,
     }
 }

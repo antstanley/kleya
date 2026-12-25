@@ -7,7 +7,7 @@ use super::{
     state::{AttachedSpace, SpaceState},
     SpaceDaemon,
 };
-use crate::{contributions::Unrestored, limits::LEFT_OUT_FLUSH_TIMEOUT};
+use crate::{contributions::Unrestored, limits::LEFT_OUT_FLUSH_TIMEOUT, local_store::LocalStore};
 use space_core::{
     model::{SpaceGrant, WorkspaceName},
     Result,
@@ -31,24 +31,24 @@ impl AttachedSpace {
         let left_out = held.filter(|workspace| !self.grant.allows_workspace_write(workspace));
         let mut stored = Vec::new();
         for workspace in left_out {
-            if self.is_stored(workspace)? {
+            if is_stored(&self.local, workspace)? {
                 stored.push(workspace.clone());
             }
         }
         Ok(stored)
     }
+}
 
-    /// Whether the confirmed snapshot of a workspace has its files, index and operations.
-    fn is_stored(&self, workspace: &WorkspaceName) -> Result<bool> {
-        let store = self.local.store();
-        let edits = store.edits()?;
-        if edits.is_unflushed(workspace) {
-            return Ok(false);
-        }
-        // What this host has not taken over is in every snapshot as the last holder stored it.
-        let is_kept = Unrestored::read(store, workspace)? == Some(Unrestored::All);
-        Ok(is_kept || !edits.lacks_contribution(workspace))
+/// Whether the confirmed snapshot of a workspace has its files, index and operations.
+pub(super) fn is_stored(local: &LocalStore, workspace: &WorkspaceName) -> Result<bool> {
+    let store = local.store();
+    let edits = store.edits()?;
+    if edits.is_unflushed(workspace) {
+        return Ok(false);
     }
+    // What this host has not taken over is in every snapshot as the last holder stored it.
+    let is_kept = Unrestored::read(store, workspace)? == Some(Unrestored::All);
+    Ok(is_kept || !edits.lacks_contribution(workspace))
 }
 
 impl SpaceDaemon {

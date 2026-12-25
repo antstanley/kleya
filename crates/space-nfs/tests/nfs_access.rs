@@ -638,3 +638,25 @@ async fn fsinfo_and_pathconf_tell_the_limits() {
     assert_eq!(conf[conf.len() - 12..conf.len() - 8], [0, 0, 0, 1]);
     space.server.shutdown().await;
 }
+
+/// Linux takes mounts of one port with the same id for one, and shares their caches and errors.
+#[tokio::test]
+async fn each_server_has_a_file_system_id_of_its_own() {
+    let (state, sockets) = (private_dir(), private_dir());
+    let vfs = space(state.path(), NAME, Arc::new(OfflineChunkHydrator));
+    let mut ids = Vec::new();
+    for name in ["first", "second"] {
+        let endpoint = NfsEndpoint::UnixSocket(sockets.path().join(name));
+        let server = NfsServer::bind(endpoint, Arc::clone(&vfs)).await.unwrap();
+        let mut cli = RpcClient::connect(server.address()).await;
+        let root = cli.mount(NAME, &server).await;
+        let ws = cli.lookup(&root, "ws").await.1.unwrap();
+        let (of_root, of_ws) = (cli.getattr(&root).await, cli.getattr(&ws).await);
+        // A client takes another id within a mount for another file system.
+        assert_eq!(of_root.fsid, of_ws.fsid);
+        assert_ne!(of_root.fsid, 0);
+        ids.push(of_root.fsid);
+        server.shutdown().await;
+    }
+    assert_ne!(ids[0], ids[1], "the same Space, served again");
+}

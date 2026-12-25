@@ -145,6 +145,20 @@ pub const SNAPSHOT_TREE_DEPTH_MAX: usize = 64;
 /// Poll cadence for proactive `SpaceGrant` expiry enforcement and key zeroization.
 pub const GRANT_EXPIRY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Time before the end of a grant from which on the kernel is asked again and again to send what
+/// programs have written, so that little is left to do when the grant ends.
+pub const EARLY_WRITE_BACK_LEAD_SECONDS: u64 = 120;
+
+/// Pause between two of these write-backs.
+pub const EARLY_WRITE_BACK_PAUSE: Duration = Duration::from_secs(5);
+
+/// Limit on writing back and unmounting a Space whose grant has ended. All keys but that of the
+/// local store are gone by then, and nothing of its content is shown.
+pub const LAST_WRITE_BACK_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Longest time for which a request waits for that. It is then answered while it goes on.
+pub const LAST_WRITE_BACK_PATIENCE: Duration = Duration::from_secs(5);
+
 /// Default commit-signing certificate lifetime when the grant allows longer (24 h).
 pub const COMMIT_CERT_TTL_SECONDS: u64 = 24 * 60 * 60;
 
@@ -270,6 +284,22 @@ const _: () = assert!(
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2
 );
+// A daemon that is stopped just after the end of a grant still has the time to force the unmount.
+const _: () = assert!(
+    LAST_WRITE_BACK_TIMEOUT.as_secs()
+        + 2 * OS_UNMOUNT_TIMEOUT_SECONDS
+        + 2 * OS_MOUNT_TABLE_TIMEOUT_SECONDS
+        + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
+        < SPACE_STOP_TIMEOUT_SECONDS
+);
+// So has a request to do so, which first waits.
+const _: () = assert!(
+    LAST_WRITE_BACK_PATIENCE.as_secs()
+        + 2 * OS_MOUNT_TABLE_TIMEOUT_SECONDS
+        + OS_UNMOUNT_TIMEOUT_SECONDS
+        < IPC_TIMEOUT.as_secs()
+);
+const _: () = assert!(EARLY_WRITE_BACK_PAUSE.as_secs() < EARLY_WRITE_BACK_LEAD_SECONDS);
 const _: () = assert!(CONTRIBUTION_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
 const _: () = assert!(SHARED_POLL_SECONDS < CONTRIBUTION_RETRY_MAX.as_secs());
 const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs());

@@ -10,7 +10,7 @@ use kleya_ipc::{close_inherited_fds, resolve_runtime_dir, spaces_state_dir};
 use space_core::{model::SpaceName, ports::SystemClock, SpaceError};
 use space_daemon::{
     bus::KleyadSockets,
-    limits::DAEMON_REVISION,
+    limits::{DAEMON_REVISION, LAST_WRITE_BACK_TIMEOUT},
     os_mount::SystemMounts,
     run::run,
     service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
@@ -153,6 +153,7 @@ fn main() -> ExitCode {
                     sockets,
                     object_store_override: None,
                     cache_max_bytes_override: None,
+                    last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
                     sign_program,
                     os_mounts: Arc::new(SystemMounts),
                     clock: Arc::new(SystemClock),

@@ -43,6 +43,7 @@ use space_core::{
 use space_daemon::{
     bus::KleyadSockets,
     ipc::ipc_request,
+    limits::LAST_WRITE_BACK_TIMEOUT,
     os_mount::OsMounts,
     records::put_sealed,
     run::{start, RunningDaemon},
@@ -71,6 +72,7 @@ use tokio_util::sync::CancellationToken;
 mod collection;
 mod crashes;
 mod kernel_claims;
+mod last_writes;
 mod mounts;
 #[path = "../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
@@ -251,6 +253,7 @@ fn spawn_daemon(
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
+        last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
@@ -1367,6 +1370,7 @@ fn daemon_options(
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
+        last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts,
         clock,
@@ -2042,6 +2046,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         sockets: KleyadSockets::in_run_dir(&run_dir),
         object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
+        last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
@@ -2213,6 +2218,8 @@ fn unmounted_clean() -> SpaceIpcResponse {
     SpaceIpcResponse::Unmounted {
         store_retained: false,
         durability: Some(DurabilityStatus::default()),
+        stuck_mount: None,
+        lost_writes: None,
     }
 }
 

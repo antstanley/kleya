@@ -1280,6 +1280,16 @@
             "grant": {
               "$ref": "#/$defs/SpaceGrant",
               "description": "The grant that the Space is attached under. Absent if it has ended."
+            },
+            "stuck_mount": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
+            },
+            "lost_writes": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
             }
           }
         },
@@ -1294,6 +1304,16 @@
             "durability": {
               "$ref": "#/$defs/DurabilityStatus",
               "description": "What the local store had when it was closed. Absent if the daemon never had a key for it, or could not read it."
+            },
+            "stuck_mount": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
+            },
+            "lost_writes": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
             }
           }
         },

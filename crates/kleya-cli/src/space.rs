@@ -212,6 +212,7 @@ pub async fn run_space(
                 space_cfg.space_name,
                 mp.display()
             ))?;
+            status::warn_of_ended_mounts(&space_cfg.space_name).await;
             Ok(0)
         }
         SpaceCommand::Unmount {
@@ -1176,14 +1177,19 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
             SpaceIpcResponse::Unmounted {
                 store_retained,
                 durability,
-            } => match unmount::Kept::new(store_retained, durability) {
-                None => return RemoteUnmount::Confirmed { left: None },
-                Some(kept) if kept.has_every_edit_stored() => {
-                    let left = Some(kept.to_string());
-                    return RemoteUnmount::Confirmed { left };
+                stuck_mount: _,
+                lost_writes,
+            } => {
+                unmount::hint_each([None, lost_writes]);
+                match unmount::Kept::new(store_retained, durability) {
+                    None => return RemoteUnmount::Confirmed { left: None },
+                    Some(kept) if kept.has_every_edit_stored() => {
+                        let left = Some(kept.to_string());
+                        return RemoteUnmount::Confirmed { left };
+                    }
+                    Some(kept) => kept.to_string(),
                 }
-                Some(kept) => kept.to_string(),
-            },
+            }
             SpaceIpcResponse::Error { reason, .. } => reason,
             _ => "the answer cannot be read".to_owned(),
         },
@@ -1710,6 +1716,8 @@ mod tests {
         SpaceIpcResponse::Unmounted {
             store_retained,
             durability: status,
+            stuck_mount: None,
+            lost_writes: None,
         }
     }
 

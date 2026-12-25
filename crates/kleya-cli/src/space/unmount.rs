@@ -121,13 +121,25 @@ fn read_answer(space: &str, answer: SpaceIpcResponse) -> Result<Option<Kept>> {
         SpaceIpcResponse::Unmounted {
             store_retained,
             durability,
-        } => Ok(Kept::new(store_retained, durability)),
+            stuck_mount,
+            lost_writes,
+        } => {
+            hint_each([stuck_mount, lost_writes]);
+            Ok(Kept::new(store_retained, durability))
+        }
         SpaceIpcResponse::Error { code, reason } => {
             Err(map_space_ipc_error(code, space, None, reason))
         }
         _ => Err(Error::Io(io::Error::other(
             "unexpected SpaceIpcResponse to Unmount",
         ))),
+    }
+}
+
+/// Say what the daemon has noted about mounts that have ended.
+pub(super) fn hint_each(notes: [Option<String>; 2]) {
+    for note in notes.into_iter().flatten() {
+        output::hint(&note);
     }
 }
 
@@ -331,6 +343,8 @@ mod tests {
             durability,
             hydration: None,
             grant: None,
+            stuck_mount: None,
+            lost_writes: None,
         };
         let edited = || {
             Some(status(

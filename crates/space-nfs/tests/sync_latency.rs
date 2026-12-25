@@ -1,5 +1,6 @@
-//! Time from a `WRITE3` or `COMMIT3` to its reply, by the stability that is asked for. It is a
-//! measurement and not a check of speed, so it runs on demand:
+//! Time from a `WRITE3`, `COMMIT3` or `REMOVE3` to its reply, by the stability that is asked for,
+//! and that of a bare sync of the same disk to compare them with. It is a measurement and not a
+//! check of speed, so it runs on demand:
 //!
 //! ```text
 //! cargo test --release -p space-nfs --test sync_latency -- --ignored --nocapture
@@ -25,6 +26,7 @@ use space_nfs::{
     NfsServer, OfflineChunkHydrator, SpaceVfs,
 };
 use std::{
+    io::{Seek, SeekFrom, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -46,6 +48,8 @@ enum Case {
     Synced,
     /// Commit after so many blocks, which are not timed.
     Commit(usize),
+    /// Remove a file of its own from a directory that all clients share.
+    Remove,
 }
 
 fn numbers(name: &str, default: &str) -> Vec<usize> {
@@ -96,6 +100,7 @@ async fn use_file(
             Case::SmallSynced => (4_096, FILE_SYNC, 0),
             Case::Synced => (BLOCK_BYTES, FILE_SYNC, 0),
             Case::Commit(blocks) => (BLOCK_BYTES, UNSTABLE, blocks),
+            Case::Remove => unreachable!("removes files and does not write them"),
         };
         let args = write_args(&file, block, bytes, stable);
         let took = timed(&mut client, nfs_proc::WRITE, &args).await;
@@ -109,6 +114,68 @@ async fn use_file(
     latencies
 }
 
+/// Remove what [`make_files`] has made for this client.
+async fn remove_files(
+    mut client: RpcClient,
+    dir: Vec<u8>,
+    number: usize,
+    samples: usize,
+) -> Vec<Duration> {
+    let mut latencies = Vec::with_capacity(samples);
+    for index in 0..samples {
+        let mut args = XdrWriter::new();
+        args.write_opaque(&dir);
+        args.write_string(&format!("{number}-{index}"));
+        latencies.push(timed(&mut client, nfs_proc::REMOVE, &args.into_bytes()).await);
+    }
+    latencies
+}
+
+/// Make a directory with `samples` small files for each client.
+async fn make_files(
+    client: &mut RpcClient,
+    shared: &[u8],
+    clients: usize,
+    samples: usize,
+) -> Vec<u8> {
+    let dir = client.mkdir(shared, "many").await.1.unwrap();
+    for number in 0..clients {
+        for index in 0..samples {
+            let made = client
+                .create_unchecked(&dir, &format!("{number}-{index}"))
+                .await;
+            let args = write_args(&made.1.unwrap(), 0, 4, UNSTABLE);
+            timed(client, nfs_proc::WRITE, &args).await;
+        }
+    }
+    dir
+}
+
+/// Time that the disk takes for a program that writes 4 KiB and syncs them.
+fn measure_disk(samples: usize) {
+    let dir = private_dir();
+    let mut file = std::fs::File::create(dir.path().join("bare")).unwrap();
+    file.write_all(&vec![1; 1 << 20]).unwrap();
+    file.sync_all().unwrap();
+    let mut latencies: Vec<Duration> = (0..samples)
+        .map(|index| {
+            let started = Instant::now();
+            file.seek(SeekFrom::Start(4_096 * (index % 256) as u64))
+                .unwrap();
+            file.write_all(&[2; 4_096]).unwrap();
+            file.sync_data().unwrap();
+            started.elapsed()
+        })
+        .collect();
+    latencies.sort_unstable();
+    let at = |permille: usize| latencies[(samples * permille / 1_000).min(samples - 1)];
+    println!(
+        "a bare sync: {:?} at the median, {:?} at p99",
+        at(500),
+        at(990)
+    );
+}
+
 async fn measure(case: Case, clients: usize, samples: usize) {
     let dir = private_dir();
     let state = dir.path().join("store");
@@ -119,6 +186,11 @@ async fn measure(case: Case, clients: usize, samples: usize) {
     let mut first = RpcClient::connect(server.address()).await;
     let root = first.mount("bench", &server).await;
     let shared = first.lookup(&root, "shared").await.1.unwrap();
+    let each = samples.div_ceil(clients);
+    let many = match case {
+        Case::Remove => Some(make_files(&mut first, &shared, clients, each).await),
+        _ => None,
+    };
     let mut files = Vec::new();
     for number in 0..clients {
         let made = first.create_unchecked(&shared, &number.to_string()).await;
@@ -128,9 +200,12 @@ async fn measure(case: Case, clients: usize, samples: usize) {
     let before = vfs.store().sync_stats();
     let started = Instant::now();
     let mut running = tokio::task::JoinSet::new();
-    for file in files {
+    for (number, file) in files.into_iter().enumerate() {
         let client = RpcClient::connect(server.address()).await;
-        running.spawn(use_file(client, file, case, samples.div_ceil(clients)));
+        match many.clone() {
+            Some(dir) => running.spawn(remove_files(client, dir, number, each)),
+            None => running.spawn(use_file(client, file, case, each)),
+        };
     }
     let mut latencies: Vec<Duration> = running.join_all().await.concat();
     let seconds = started.elapsed().as_secs_f64();
@@ -157,6 +232,7 @@ async fn measure(case: Case, clients: usize, samples: usize) {
 #[ignore = "a measurement, which depends on the disk"]
 async fn latency_of_writes_and_commits() {
     let samples = numbers("SYNC_BENCH_SAMPLES", "2000")[0];
+    measure_disk(samples);
     println!(
         "| Case | Clients | Samples | p50 ms | p99 ms | Slowest ms | Changes | Rounds | Extents | s |"
     );
@@ -168,6 +244,7 @@ async fn latency_of_writes_and_commits() {
             Case::Synced,
             Case::Commit(1),
             Case::Commit(16),
+            Case::Remove,
         ] {
             measure(case, clients, samples).await;
         }

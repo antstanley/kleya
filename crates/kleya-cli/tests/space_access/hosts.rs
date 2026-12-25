@@ -186,6 +186,8 @@ async fn mount<F: std::future::Future<Output = ()>>(
                         refused()
                     }
                 }
+                // Whether an earlier mount still makes programs wait does not matter here.
+                SpaceIpcRequest::Status { .. } => refused(),
                 other => panic!("unexpected request {other:?}"),
             };
             write_frame(&mut stream, &answer).await.unwrap();

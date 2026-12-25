@@ -2,23 +2,35 @@
 //! grant, as "Teardown and grant expiry" in `05-loopback-nfs-and-recovery.md` specifies.
 
 use super::durable::Durability;
+use super::narrow::is_stored;
 use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
 use super::SpaceDaemon;
-use crate::{local_store::LocalStore, os_mount::WrittenBack};
+use crate::{
+    limits::EARLY_WRITE_BACK_LEAD_SECONDS, local_store::LocalStore, os_mount::WrittenBack,
+};
 use space_core::{
     crypto::s3_keys,
     model::{Blake3Digest, DurabilityStatus, SpaceIpcResponse, WorkspaceFlushState, WorkspaceName},
     Result, SpaceError,
 };
 use space_nfs::{
-    limits::{NFS_REVOKE_DRAIN_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS},
-    NfsServerHandle,
+    limits::{
+        NFS_REVOKE_DRAIN_SECONDS, OS_LEFT_UNMOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
+    },
+    NfsServerHandle, OwnMount, StuckMount,
 };
-use std::{collections::BTreeSet, io, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::Path,
+    sync::{atomic::Ordering, Arc, MutexGuard, PoisonError},
+    time::Duration,
+};
 use tokio::time::{timeout, Instant};
 use tracing::{info, warn};
 
 const UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
+const LEFT_UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_LEFT_UNMOUNT_TIMEOUT_SECONDS);
 const REVOKE_DRAIN: Duration = Duration::from_secs(NFS_REVOKE_DRAIN_SECONDS);
 
 /// How a teardown that was asked for differs from the plain one.
@@ -39,6 +51,15 @@ impl Teardown {
     }
 }
 
+/// How step 1 of a Space whose grant has ended went.
+#[derive(Debug, Default)]
+struct LastWrites {
+    /// Whether nothing is mounted any more.
+    is_unmounted: bool,
+    /// Why some of what programs had written may not have been sent, if that is so.
+    lost: Option<String>,
+}
+
 /// Server of a mount that had to be forced.
 struct RevokedServer {
     server: NfsServerHandle,
@@ -51,6 +72,35 @@ impl SpaceDaemon {
     ///
     /// The keys are gone at once. The mount follows, and edits stay in the encrypted local store.
     pub async fn evict_ended_grant_if_needed(&self) {
+        self.end_grant(None).await;
+    }
+
+    /// The same for a caller that waits only for so long until the mount is gone. Another call
+    /// goes on with it.
+    pub(super) async fn end_grant(&self, patience: Option<Duration>) {
+        self.drop_ended_grant().await;
+        let writing_back = async {
+            let alone = self.suspending.lock().await;
+            let last = self.take_last_writes().await?;
+            Some((alone, last))
+        };
+        let written_back = match patience {
+            None => writing_back.await,
+            Some(patience) => timeout(patience, writing_back).await.ok().flatten(),
+        };
+        let Some((_alone, last)) = written_back else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        if let SpaceState::Suspended(suspended) = &mut state.space {
+            if suspended.is_ending() {
+                self.finish_suspension(suspended, last).await;
+            }
+        }
+    }
+
+    /// Zeroize the keys of a grant that has ended. The rest is left to others.
+    pub(super) async fn drop_ended_grant(&self) {
         let now = self.options.clock.now_unix();
         let mut state = self.state.lock().await;
         let mut ended = None;
@@ -68,10 +118,90 @@ impl SpaceDaemon {
                 "the SpaceGrant has ended; zeroized subkeys, credentials, and commit-signing keys"
             );
         }
-        if let SpaceState::Suspended(suspended) = &mut state.space {
-            if !suspended.local.store().is_locked() {
-                self.finish_suspension(suspended).await;
+    }
+
+    /// Step 1 of a Space whose grant has ended. The state is not locked, so that requests are
+    /// answered meanwhile. May be cancelled and begun again, always with the same end.
+    ///
+    /// `None` if there is nothing to finish. The grant can end just after this has looked, and
+    /// whoever finds that out then has to begin with this step.
+    async fn take_last_writes(&self) -> Option<LastWrites> {
+        let (mountpoint, until) = match &self.state.lock().await.space {
+            SpaceState::Suspended(suspended) if suspended.is_ending() => {
+                let mountpoint = suspended.mountpoint.clone();
+                let Some(mountpoint) = mountpoint.filter(|_| suspended.nfs.is_some()) else {
+                    return Some(LastWrites::default());
+                };
+                (mountpoint, suspended.writes_until)
             }
+            _ => return None,
+        };
+        self.contributions.in_use.close().await;
+        let in_time = || until.saturating_duration_since(Instant::now());
+        let too_late = || Some("it took too long".to_owned());
+        let mut last = LastWrites::default();
+        // macOS says so once it has begun to send. Its unmount then waits for the rest.
+        let mut is_sent = cfg!(target_os = "linux");
+        match timeout(in_time(), self.write_back_and_note(&mountpoint)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => (is_sent, last.lost) = (false, Some(error.to_string())),
+            Err(_) => (is_sent, last.lost) = (false, too_late()),
+        }
+        let left = in_time();
+        if left.is_zero() {
+            last.lost = last.lost.or_else(|| too_late().filter(|_| !is_sent));
+            return Some(last);
+        }
+        match self.options.os_mounts.unmount(&mountpoint, left).await {
+            Ok(()) => last.is_unmounted = true,
+            // All that was written before has been sent.
+            Err(SpaceError::Io(err)) if err.kind() == io::ErrorKind::ResourceBusy => {}
+            Err(error) if is_sent => warn!(%error, "the Space whose grant has ended stays mounted"),
+            Err(error) => last.lost = last.lost.or_else(|| Some(error.to_string())),
+        }
+        Some(last)
+    }
+
+    /// Write back shortly before or after the end of a grant, and remember if the server has
+    /// refused something. Linux says so only once, so this goes on if the caller gives up.
+    async fn write_back_and_note(&self, mountpoint: &Path) -> Result<()> {
+        let os_mounts = Arc::clone(&self.options.os_mounts);
+        let has_refused_writes = Arc::clone(&self.has_refused_writes);
+        let mountpoint = mountpoint.to_path_buf();
+        let writing_back = tokio::spawn(async move {
+            if os_mounts.write_back(&mountpoint).await? == WrittenBack::PartlyRefused {
+                warn!("some of what programs have written to the Space was refused");
+                has_refused_writes.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let written = writing_back.await;
+        written.map_err(|err| SpaceError::Io(io::Error::other(err)))?
+    }
+
+    /// Have the kernel send what programs have written if the grant ends soon, so that less is
+    /// left to do then.
+    pub async fn write_back_before_expiry(&self) {
+        let now = self.options.clock.now_unix();
+        let ends_later = |end: u64| now.saturating_add(EARLY_WRITE_BACK_LEAD_SECONDS) < end;
+        let mountpoint = match &self.state.lock().await.space {
+            SpaceState::Attached(space) if ends_later(space.grant.expires_at) => {
+                // Refused under a grant that was replaced in time.
+                self.has_refused_writes.store(false, Ordering::SeqCst);
+                None
+            }
+            SpaceState::Attached(space) if space.nfs.is_some() => {
+                let mountpoint = space.mountpoint.clone();
+                mountpoint.filter(|_| now < space.grant.expires_at)
+            }
+            _ => None,
+        };
+        let Some(mountpoint) = mountpoint else { return };
+        let limit = Duration::from_secs(EARLY_WRITE_BACK_LEAD_SECONDS);
+        match timeout(limit, self.write_back_and_note(&mountpoint)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "the mount was not written back before the grant ends"),
+            Err(_) => warn!("the mount was not written back before the grant ends"),
         }
     }
 
@@ -87,6 +217,9 @@ impl SpaceDaemon {
         };
         let settled = attached.left_out_and_stored().unwrap_or_default();
         attached.vfs.flights().close();
+        if let Some(server) = &attached.nfs {
+            server.refuse_reads();
+        }
         self.forget_shared_keys();
         self.replace_encapsulation_key();
         // The fields that are not named hold keys, or what was read with them, and are dropped.
@@ -119,6 +252,7 @@ impl SpaceDaemon {
             nfs,
             still_mounted: false,
             settled: settled.into_iter().collect(),
+            writes_until: Instant::now() + self.options.last_write_back_timeout,
         }));
     }
 
@@ -132,22 +266,32 @@ impl SpaceDaemon {
         self.content.clear();
     }
 
-    /// Unmount a suspended Space and lock its local store.
-    async fn finish_suspension(&self, suspended: &mut SuspendedSpace) {
+    /// Close the server of a suspended Space and lock its local store. Force the unmount if step 1
+    /// has failed.
+    async fn finish_suspension(&self, suspended: &mut SuspendedSpace, last: LastWrites) {
         if let (Some(server), Some(mountpoint)) = (suspended.nfs.take(), &suspended.mountpoint) {
-            self.contributions.in_use.close().await;
-            match self.write_back_and_unmount(mountpoint).await {
-                Ok(()) => server.shutdown().await,
-                Err(err) => {
-                    warn!(error = %err, "forcing the unmount of a Space whose grant has ended");
-                    server.revoke().await;
-                    suspended.still_mounted = self.force_unmount(mountpoint).await.is_err();
-                    // It goes on answering, so that open files fail and do not hang.
-                    suspended.nfs = Some(server);
-                }
+            if last.is_unmounted {
+                server.shutdown().await;
+            } else {
+                warn!("forcing the unmount of a Space whose grant has ended");
+                server.revoke().await;
+                let forced = self.force_unmount(mountpoint, Some(&server)).await;
+                suspended.still_mounted = forced.is_err();
+                // It goes on answering, so that open files fail and do not hang.
+                suspended.nfs = Some(server);
+            }
+            let is_refused = self.has_refused_writes.swap(false, Ordering::SeqCst);
+            let refused = is_refused.then(|| "the Space has refused some of it".to_owned());
+            if let Some(why) = refused.or(last.lost) {
+                self.note_lost_writes(mountpoint, &why);
             }
         }
         if let Some(vfs) = suspended.vfs.take() {
+            // Programs may have written since the grant ended.
+            let local = &suspended.local;
+            let is_settled =
+                |workspace: &WorkspaceName| is_stored(local, workspace).unwrap_or(false);
+            suspended.settled.retain(is_settled);
             let (leases, fenced) = (&suspended.leases, &suspended.fenced);
             let applied = self.contributions.report().clone();
             let settled = &suspended.settled;
@@ -166,11 +310,29 @@ impl SpaceDaemon {
         );
     }
 
+    /// Tell the user that something is missing. The kernel does not say what.
+    fn note_lost_writes(&self, mountpoint: &Path, why: &str) {
+        let lost = format!(
+            "not all that programs had written to '{}' was stored when the grant ended: {why}; \
+             check the files that were written last",
+            mountpoint.display()
+        );
+        warn!("{lost}");
+        *self.noted_lost_writes() = Some(lost);
+    }
+
+    pub(super) fn noted_lost_writes(&self) -> MutexGuard<'_, Option<String>> {
+        let noted = self.lost_writes.lock();
+        noted.unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) async fn handle_unmount(&self, teardown: Teardown) -> Result<SpaceIpcResponse> {
         let durability = self.tear_down(teardown).await?;
         Ok(SpaceIpcResponse::Unmounted {
             store_retained: self.store_dir.has_store(),
             durability,
+            stuck_mount: self.stuck_mount(),
+            lost_writes: self.noted_lost_writes().clone(),
         })
     }
 
@@ -181,6 +343,8 @@ impl SpaceDaemon {
             offline: false,
             discard: false,
         };
+        // What programs have written before the end of a grant has the time that is left for it.
+        self.evict_ended_grant_if_needed().await;
         self.tear_down(teardown).await.map(drop)
     }
 
@@ -346,7 +510,7 @@ impl SpaceDaemon {
         warn!(error = %err, "forcing the unmount");
         server.revoke().await;
         let since = Instant::now();
-        let _ = self.force_unmount(mountpoint).await;
+        let _ = self.force_unmount(mountpoint, Some(&server)).await;
         attached.sync_watch();
         Ok(Some(RevokedServer { server, since }))
     }
@@ -360,7 +524,7 @@ impl SpaceDaemon {
             return Err(unmount_timed_out());
         }
         let os_mounts = &self.options.os_mounts;
-        os_mounts.unmount(mountpoint, false, left).await
+        os_mounts.unmount(mountpoint, left).await
     }
 
     /// Have the kernel send what programs have written to `mountpoint`.
@@ -400,15 +564,48 @@ impl SpaceDaemon {
         }
     }
 
-    /// Force the unmount, and log if even that fails.
-    pub(super) async fn force_unmount(&self, mountpoint: &Path) -> Result<()> {
-        let os_mounts = &self.options.os_mounts;
-        let forced = os_mounts.unmount(mountpoint, true, UNMOUNT_LIMIT).await;
-        if let Err(err) = &forced {
-            let mountpoint = mountpoint.display();
-            warn!(%mountpoint, error = %err, "the mountpoint could not be force-unmounted");
+    /// Remove the mount of `server` by force, or one that an earlier daemon has left if there is
+    /// no server. Log if that fails, or if programs can still wait for it.
+    pub(super) async fn force_unmount(
+        &self,
+        mountpoint: &Path,
+        server: Option<&NfsServerHandle>,
+    ) -> Result<()> {
+        let mount = OwnMount {
+            space: &self.options.space,
+            mountpoint,
+            token: server.map(NfsServerHandle::export_token),
+        };
+        let limit = if server.is_some() {
+            UNMOUNT_LIMIT
+        } else {
+            LEFT_UNMOUNT_LIMIT
+        };
+        let mountpoint = mountpoint.display();
+        let stuck = self.options.os_mounts.force_unmount(mount, limit).await;
+        let stuck = stuck.inspect_err(
+            |err| warn!(%mountpoint, error = %err, "the mountpoint could not be force-unmounted"),
+        )?;
+        if let Some(stuck) = stuck {
+            warn!("{stuck}");
+            let mut noted = self.noted_stuck_mounts();
+            noted.retain(StuckMount::is_in_use);
+            noted.push(stuck);
         }
-        forced
+        Ok(())
+    }
+
+    fn noted_stuck_mounts(&self) -> MutexGuard<'_, Vec<StuckMount>> {
+        let noted = self.stuck_mounts.lock();
+        noted.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a mount that was removed by force can still make wait, for as long as it does. If
+    /// there are several, the oldest, and the next one once that is over.
+    pub(super) fn stuck_mount(&self) -> Option<String> {
+        let mut noted = self.noted_stuck_mounts();
+        noted.retain(StuckMount::is_in_use);
+        noted.first().map(ToString::to_string)
     }
 
     /// Steps 3 and 4: flush every leased workspace, then release what is confirmed.
@@ -480,9 +677,16 @@ impl SpaceDaemon {
         if !is_flushed && !teardown.accepts_unflushed() {
             return Err(suspended.refusal(self.options.clock.now_unix()));
         }
-        if let Some(mountpoint) = suspended.mountpoint.as_ref() {
+        if suspended.is_ending() {
+            let cut_short = LastWrites {
+                is_unmounted: false,
+                lost: Some("the Space was unmounted before".to_owned()),
+            };
+            self.finish_suspension(suspended, cut_short).await;
+        } else if let Some(mountpoint) = suspended.mountpoint.as_ref() {
             if suspended.still_mounted {
-                let _ = self.force_unmount(mountpoint).await;
+                let server = suspended.nfs.as_ref();
+                let _ = self.force_unmount(mountpoint, server).await;
             }
         }
         if let Some(server) = suspended.nfs.take() {

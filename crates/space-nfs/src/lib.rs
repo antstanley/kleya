@@ -46,8 +46,9 @@ pub use gate::{LeaseGate, Writes};
 pub use inode_locks::{ExclusiveInodeLock, InodeLocks, LongWait, SharedInodeLock};
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{
-    is_space_left_mounted, is_space_mounted, linux_mount_args, macos_mount_args, mount_space,
-    prepare_mountpoint, unmount_space, MountRequest,
+    force_unmount_space, is_space_left_mounted, is_space_mounted, linux_mount_args,
+    macos_mount_args, mount_space, prepare_mountpoint, unmount_space, MountRequest, OwnMount,
+    StuckMount,
 };
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::{EncryptedLocalStore, Room, StoreTx, SyncStats};
