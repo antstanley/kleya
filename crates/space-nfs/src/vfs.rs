@@ -17,7 +17,7 @@ mod rename;
 
 pub use {
     capture::{Capture, HeldFile},
-    contributed::{NewObject, SharedChange},
+    contributed::{NewFile, NewObject, SharedChange, QUARANTINE_PATH},
     edit_times::EditTimes,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,

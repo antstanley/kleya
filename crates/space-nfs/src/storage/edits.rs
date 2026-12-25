@@ -105,6 +105,11 @@ impl EditLedger {
         }
     }
 
+    /// Note that nothing is in quarantine any more, and return whether that changes a mark.
+    pub fn end_quarantine(&mut self) -> bool {
+        self.areas.remove(&UnpublishedArea::Quarantine).is_some()
+    }
+
     /// Begin a snapshot that contains every edit so far, and return whether that changes a mark.
     pub fn capture(&mut self, workspace: &WorkspaceName) -> bool {
         match self.workspaces.get_mut(workspace) {

@@ -101,6 +101,16 @@ impl Staged {
         object
     }
 
+    /// A file with this content. `stored` says how a snapshot stores it.
+    #[must_use]
+    pub const fn stored(mode: u32, data: Vec<u8>, stored: InodePayload) -> Self {
+        let content = Content::Local {
+            data,
+            stored: Some((stored, None)),
+        };
+        Self::new(mode, content)
+    }
+
     /// A file whose content is read from its remote `payload` when it is needed.
     pub fn file(
         mode: u32,

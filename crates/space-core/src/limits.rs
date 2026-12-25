@@ -404,6 +404,16 @@ pub const FILE_NAME_BYTES_MAX: usize = 255;
 pub const ARTIFACT_KEY_BYTES_MAX: usize = 4_096;
 /// Entries of one answer with artifacts, in bytes of JSON (32 KiB).
 pub const ARTIFACT_PAGE_BYTES_MAX: usize = 32_768;
+/// Entries of one answer with quarantines, in bytes of JSON (32 KiB).
+pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
+/// Refused records that one answer with quarantines names.
+pub const REFUSED_QUARANTINES_MAX: usize = 16;
+/// Longest reason in an answer about a quarantine, in characters.
+pub const QUARANTINE_REASON_CHARS_MAX: usize = 256;
+/// Files that the answer to a restore lists, in bytes of JSON (32 KiB).
+pub const RESTORED_PATHS_BYTES_MAX: usize = 32_768;
+/// Decimal digits of the largest epoch.
+pub const EPOCH_DIGITS_MAX: usize = 20;
 /// Age from which a file that `kleya space artifact publish` has not finished is removed, in
 /// seconds since its last write (1 day).
 pub const ARTIFACT_STAGED_AGE_MAX_SECONDS: u64 = 86_400;
@@ -477,6 +487,15 @@ const _: () = assert!(FILE_NAME_BYTES_MAX < ARTIFACT_KEY_BYTES_MAX);
 // into a frame that a Node forwards as Base64.
 const _: () = assert!(6 * ARTIFACT_KEY_BYTES_MAX + 1_024 <= ARTIFACT_PAGE_BYTES_MAX);
 const _: () = assert!((ARTIFACT_PAGE_BYTES_MAX + 1_024).div_ceil(3) * 4 < CONTROL_FRAME_BYTES_MAX);
+// An answer with quarantines also names refused records, whose reasons may need six bytes of JSON
+// for each byte, and four bytes for each character.
+const REFUSED_QUARANTINE_BYTES_MAX: usize = 6 * QUARANTINE_REASON_CHARS_MAX + 256;
+const _: () = assert!(
+    QUARANTINE_PAGE_BYTES_MAX + REFUSED_QUARANTINES_MAX * REFUSED_QUARANTINE_BYTES_MAX + 1_024
+        < CONTROL_FRAME_BYTES_MAX
+);
+const _: () = assert!(RESTORED_PATHS_BYTES_MAX + 8_192 < CONTROL_FRAME_BYTES_MAX);
+const _: () = assert!(u64::MAX.ilog10() as usize + 1 == EPOCH_DIGITS_MAX);
 const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX);
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
 const _: () = assert!(FILE_BYTES_MAX.is_multiple_of(LOCAL_EXTENT_BYTES as u64));

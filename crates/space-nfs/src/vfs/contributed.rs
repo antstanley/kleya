@@ -17,7 +17,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     limits::{LOCAL_EXTENT_BYTES, MODE_MASK, SHARED_REFS_BYTES_MAX},
-    model::{InodePayload, WorkspaceName},
+    model::{ChunkRef, InodePayload, WorkspaceName},
     shared::Oid,
     Result, SpaceError,
 };
@@ -31,6 +31,8 @@ const OBJECT_MODE: u32 = 0o444;
 /// Length of the part of an endpoint in the name of a copy.
 const ENDPOINT_SHORT_CHARS: usize = 8;
 const OBJECTS: [&str; 3] = ["repo", ".git", "objects"];
+/// Where the trees of fenced workspaces are, relative to the Space.
+pub const QUARANTINE_PATH: &str = "ws/.quarantine";
 /// Git gives this name, and six more letters, to a pack that it is receiving.
 const TMP_PACK: &str = "tmp_pack_";
 
@@ -435,6 +437,41 @@ impl SharedChange<'_> {
         self.change.put_directory(parent, &entries)
     }
 
+    /// Give a complete object, whose content has been checked, the name `path`, in place of
+    /// whatever is there.
+    pub fn put_object(&mut self, path: &str, object: &NewObject, file: NewFile) -> Result<()> {
+        self.insert(path, false, |change, place| {
+            let mut inode = change.stored_inode(object.ino)?;
+            assert!(inode.ftype == FType3::Reg && inode.contributed.is_none());
+            inode.mode = file.mode & MODE_MASK;
+            inode.size = object.len;
+            inode.has_extents = true;
+            inode.content_ns = change.now;
+            inode.ctime_ns = change.now;
+            inode.mtime_ns = file.mtime_ns;
+            inode.remote_payload = Some(file.payload);
+            inode.remote_manifest = file.manifest.map(Arc::new);
+            change.tx.put_inode(&inode)?;
+            change.places.insert(inode.ino, place);
+            Ok(inode.ino)
+        })
+    }
+
+    /// Remove the tree `name` in the quarantine directory, and return whether it was there. The
+    /// local store may be deleted once the last one has gone.
+    pub fn remove_quarantine(&mut self, name: &str) -> Result<bool> {
+        let is_name = validate_entry_name(name).is_ok();
+        if !is_name || !self.remove(&format!("{QUARANTINE_PATH}/{name}"))? {
+            return Ok(false);
+        }
+        if self.names(QUARANTINE_PATH)?.is_empty() {
+            self.change
+                .tx
+                .update_edits(crate::storage::EditLedger::end_quarantine)?;
+        }
+        Ok(true)
+    }
+
     /// A value of the daemon, as it is in this change.
     pub fn meta(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.change.tx.meta(name)
@@ -446,10 +483,23 @@ impl SharedChange<'_> {
     }
 }
 
-/// A file of the repository that is written piece by piece, and has its name only at the end.
+/// A file that is written piece by piece, and has its name only at the end.
 pub struct NewObject {
     ino: u64,
     len: u64,
+}
+
+/// What a complete file gets together with its name.
+#[derive(Debug, Clone)]
+pub struct NewFile {
+    /// POSIX mode bits.
+    pub mode: u32,
+    /// Modification time in nanoseconds since the Unix epoch.
+    pub mtime_ns: u64,
+    /// How a snapshot stores the content.
+    pub payload: InodePayload,
+    /// Its chunks, if it has more than one.
+    pub manifest: Option<Vec<ChunkRef>>,
 }
 
 impl SpaceVfs {
@@ -463,10 +513,27 @@ impl SpaceVfs {
         &self,
         change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        self.change_in(Room::Free, change)
+    }
+
+    /// Like [`SpaceVfs::change_shared`], for a change that only removes something. It is possible
+    /// on a full volume too.
+    pub fn remove_shared<T>(
+        &self,
+        change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        self.change_in(Room::Reserve, change)
+    }
+
+    fn change_in<T>(
+        &self,
+        room: Room,
+        change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let _guard = self.lock_metadata();
         let mut shared = SharedChange {
             vfs: self,
-            change: self.begin_change(1, Room::Free)?,
+            change: self.begin_change(1, room)?,
             names: Vec::new(),
         };
         let Some(result) = change(&mut shared)? else {

@@ -61,6 +61,98 @@ fn rename(vfs: &SpaceVfs, from: &str, to: &str) -> std::result::Result<(), NfsSt
     renamed.map(drop).map_err(|(status, _, _)| status)
 }
 
+/// Move `ws/main`, which has one file, to the quarantine directory under `name`.
+async fn quarantine(vfs: &SpaceVfs, name: &str) {
+    let main = WorkspaceName::new("main").unwrap();
+    create(vfs, "ws/main/edited").await.unwrap();
+    let marks = |tx: &mut crate::storage::StoreTx<'_>| {
+        let area = EditMark::Area(UnpublishedArea::Quarantine);
+        tx.update_edits(|edits| edits.mark(&area))
+    };
+    vfs.quarantine_workspace(
+        &main,
+        name,
+        Some(Staged::dir(0o755, BTreeMap::new())),
+        marks,
+    )
+    .unwrap();
+    vfs.activate_workspace_lease(&main).unwrap();
+}
+
+#[tokio::test]
+async fn the_store_is_kept_until_the_last_quarantine_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let (first, second) = ("main@epoch-1", "main@epoch-3");
+    quarantine(&vfs, first).await;
+    quarantine(&vfs, second).await;
+    let is_marked = |vfs: &SpaceVfs| {
+        let edits = vfs.store().edits().unwrap();
+        edits.unpublished().contains(&UnpublishedArea::Quarantine)
+    };
+    let remove = |vfs: &SpaceVfs, name: &str| {
+        vfs.remove_shared(|change| change.remove_quarantine(name).map(Some))
+            .unwrap()
+            .unwrap()
+    };
+    for other in [
+        "",
+        ".",
+        "..",
+        "main@epoch-2",
+        "main@epoch-1/edited",
+        "../main",
+    ] {
+        assert!(!remove(&vfs, other), "{other}");
+    }
+    let tree = ino(&vfs, &format!("{QUARANTINE_PATH}/{first}"));
+    let file = ino(&vfs, &format!("{QUARANTINE_PATH}/{first}/edited"));
+    assert!(remove(&vfs, first));
+    assert!(is_marked(&vfs));
+    assert!(vfs.store().get_inode(tree).unwrap().is_none());
+    assert!(vfs.store().get_inode(file).unwrap().is_none());
+    assert!(!remove(&vfs, first));
+    ino(&vfs, &format!("{QUARANTINE_PATH}/{second}/edited"));
+    assert!(remove(&vfs, second));
+    assert!(!is_marked(&vfs));
+}
+
+#[tokio::test]
+async fn an_object_gets_its_name_with_everything_that_is_known_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    create(&vfs, "ws/main/old").await.unwrap();
+    let before = ino(&vfs, "ws/main/old");
+    let content = b"new content".to_vec();
+    let entry = build_file_entry("a", 0o755, 0, &content).unwrap().entry;
+    let mut object = vfs.begin_object().unwrap();
+    vfs.append_object(&mut object, &content).unwrap();
+    let new = NewFile {
+        mode: 0o755,
+        mtime_ns: 7,
+        payload: entry.payload.clone(),
+        manifest: None,
+    };
+    let named = vfs.change_shared(|change| {
+        change.put_object("ws/main/old", &object, new.clone())?;
+        Ok(None::<()>)
+    });
+    assert!(named.unwrap().is_none());
+    assert_eq!(ino(&vfs, "ws/main/old"), before, "nothing has changed yet");
+    vfs.change_shared(|change| {
+        change.put_object("ws/main/old", &object, new)?;
+        Ok(Some(()))
+    })
+    .unwrap();
+    let after = vfs.store().get_inode(ino(&vfs, "ws/main/old")).unwrap();
+    let after = after.unwrap();
+    assert_ne!(after.ino, before);
+    assert_eq!((after.mode, after.mtime_ns, after.size), (0o755, 7, 11));
+    assert!(after.has_extents && after.remote_payload == Some(entry.payload));
+    let read = vfs.change_shared(|change| change.read("ws/main/old"));
+    assert_eq!(read.unwrap().unwrap(), content);
+}
+
 #[tokio::test]
 async fn shared_files_belong_to_whoever_can_publish_them() {
     let dir = tempfile::tempdir().unwrap();
