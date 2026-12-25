@@ -605,7 +605,14 @@ Each Space caches the file content it has fetched, encrypted, up to `cache_max_g
 
 ### Memory of `kleya-spaced`
 
-With a full checkout of 100,000 files on each of ten busy hosts, `kleya-spaced` used up to 1.4 GB of memory. On Linux, Kleya starts it with `MALLOC_ARENA_MAX=4`, because it can otherwise grow to 5 to 6 GB on a machine with many processors. To use another value, set the variable before `kleya space mount` starts the daemon. A Node that was launched with an earlier release does not have this limit. Launch it again, or run `sudo systemctl edit kleya-spaced@.service` there and add `Environment=MALLOC_ARENA_MAX=4` below `[Service]`. It takes effect when the daemon of the Space next starts.
+With a full checkout of 100,000 files on each of ten busy hosts, `kleya-spaced` used up to 1.4 GB of memory. On Linux, Kleya starts it with `MALLOC_ARENA_MAX=4`, because it can otherwise grow to 5 to 6 GB on a machine with many processors. To use another value, set the variable before `kleya space mount` starts the daemon. A Node that was launched with an earlier release does not have this limit. Launch it again, or run `sudo systemctl edit kleya-spaced@.service` there and add both of these lines, above the comment that says that everything below it will be discarded:
+
+```ini
+[Service]
+Environment=MALLOC_ARENA_MAX=4
+```
+
+The limit takes effect when the daemon of the Space next starts. A different value for a Node is set in the same way.
 
 ### Epoch fencing (`ExitCode::75`) & `ws/.quarantine/`
 
