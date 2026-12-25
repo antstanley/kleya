@@ -3,7 +3,9 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use space_core::model::{IrohEndpointId, LeaseMark, NamedRootMark, RemovedMember, SiteLabel};
+use space_core::model::{
+    IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
+};
 use std::{path::PathBuf, str::FromStr};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -584,6 +586,14 @@ pub enum SpaceCommand {
         #[arg(long, value_name = "LABEL", value_parser = SiteLabel::from_str)]
         site: Option<SiteLabel>,
     },
+    /// List, restore, or delete edits that this or another host made to a workspace it had lost
+    ///
+    /// If another host takes over a workspace while this one has edits that are not stored, they go
+    /// to a quarantine, which is named `<WS>@epoch-<E>`. It stays until somebody deletes it.
+    Quarantine {
+        #[command(subcommand)]
+        action: SpaceQuarantineCommand,
+    },
     /// Manage host-local scratch directories inside a Space
     Scratch {
         #[command(subcommand)]
@@ -773,6 +783,59 @@ pub enum SpaceWsCommand {
         /// Print a versioned JSON envelope instead of rows
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceQuarantineCommand {
+    /// List the quarantines of all hosts, with what is in them and where they are
+    List {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of rows
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bring the edits of a quarantine back to a workspace that this host holds
+    ///
+    /// Only files that were edited are restored. Where the workspace has a newer version, that one
+    /// stays, and the restored file is put beside it as `<FILE>.conflict-<HOST>`. Nothing is
+    /// deleted, and the quarantine stays.
+    #[command(
+        override_usage = "kleya space quarantine restore [OPTIONS] <NAME>\n       <QUARANTINE>"
+    )]
+    Restore {
+        /// Space handle
+        name: String,
+        /// Name of the quarantine, `<WS>@epoch-<E>`
+        quarantine: QuarantineName,
+        /// Host that made the edits, by its ID or the first 8 or more characters of it [default:
+        /// this host, or else the only one that has a quarantine of this name]
+        #[arg(long)]
+        host: Option<String>,
+        /// Workspace that gets the files [default: that of the quarantine]
+        #[arg(long)]
+        ws: Option<String>,
+        /// Say what would happen to each file, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Print a versioned JSON envelope instead of rows
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete one quarantine, here and in the bucket
+    Delete {
+        /// Space handle
+        name: String,
+        /// Name of the quarantine, `<WS>@epoch-<E>`
+        quarantine: QuarantineName,
+        /// Host that made the edits, by its ID or the first 8 or more characters of it. That of
+        /// another host needs a grant for the whole Space [default: this host]
+        #[arg(long)]
+        host: Option<String>,
+        /// Skip the confirmation
+        #[arg(long)]
+        yes: bool,
     },
 }
 

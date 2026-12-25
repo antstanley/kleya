@@ -1,0 +1,116 @@
+use super::*;
+use space_core::model::{IrohEndpointId, StoredQuarantine};
+
+fn one(host: u8, is_own: bool) -> QuarantineInfo {
+    QuarantineInfo {
+        id: QuarantineId {
+            name: "main@epoch-3".parse().unwrap(),
+            host: IrohEndpointId::from_bytes([host; 32]),
+        },
+        is_own,
+        is_local: is_own,
+        stored: Some(StoredQuarantine {
+            snapshot: Blake3Digest::hash(&[host]),
+            winning_epoch: 4,
+            created_at: 1_760_000_000,
+        }),
+        files: Some(7),
+        bytes: Some(900),
+        edited: Some(2),
+        has_contribution: true,
+        content: QuarantineContent::Complete,
+        problem: None,
+    }
+}
+
+fn found(quarantines: Vec<QuarantineInfo>) -> Found {
+    Found {
+        quarantines,
+        ..Found::default()
+    }
+}
+
+fn space() -> SpaceName {
+    SpaceName::new("demo").unwrap()
+}
+
+/// First byte of the host whose quarantine is selected.
+fn selected(found: &Found, host: Option<&str>, may_be_foreign: bool) -> Result<u8> {
+    let name = "main@epoch-3".parse().unwrap();
+    let one = select(&space(), &name, found, host, may_be_foreign)?;
+    Ok(one.id.host.as_bytes()[0])
+}
+
+#[test]
+fn the_quarantine_of_another_host_is_meant_only_if_that_is_clear() {
+    let none = found(Vec::new());
+    let own = found(vec![one(1, true), one(2, false)]);
+    let foreign = found(vec![one(2, false)]);
+    let two = found(vec![one(2, false), one(3, false)]);
+    for may_be_foreign in [true, false] {
+        assert_eq!(selected(&own, None, may_be_foreign).unwrap(), 1);
+        let named = selected(&own, Some("02020202"), may_be_foreign);
+        assert_eq!(named.unwrap(), 2);
+        let missing = selected(&none, None, may_be_foreign).unwrap_err();
+        assert!(matches!(missing, Error::InstanceNotFound { .. }));
+        let unclear = selected(&two, None, may_be_foreign)
+            .unwrap_err()
+            .to_string();
+        assert!(unclear.contains("--host"), "{unclear}");
+        let hosts = [2, 3].map(|host| IrohEndpointId::from_bytes([host; 32]).to_hex());
+        assert!(hosts.iter().all(|host| unclear.contains(host)), "{unclear}");
+        selected(&two, Some("04040404"), may_be_foreign).unwrap_err();
+    }
+    assert_eq!(selected(&foreign, None, true).unwrap(), 2);
+    let refused = selected(&foreign, None, false).unwrap_err().to_string();
+    assert!(refused.contains("--host"), "{refused}");
+}
+
+#[test]
+fn a_prefix_has_to_name_one_host() {
+    for (given, prefix) in [
+        ("0202020", None),
+        ("02020202", Some("02020202")),
+        ("020202020", Some("020202020")),
+        ("ABCDEF01", Some("abcdef01")),
+        ("0202020g", None),
+        ("", None),
+        ("this-host", None),
+    ] {
+        assert_eq!(host_prefix(given).ok().as_deref(), prefix, "{given}");
+    }
+    let mut bytes = [2; 32];
+    bytes[31] = 0;
+    let mut near = one(2, false);
+    near.id.host = IrohEndpointId::from_bytes(bytes);
+    let both = found(vec![one(2, false), near]);
+    selected(&both, Some("02020202"), true).unwrap_err();
+    let whole = IrohEndpointId::from_bytes(bytes).to_hex();
+    assert_eq!(selected(&both, Some(&whole), false).unwrap(), 2);
+}
+
+#[test]
+fn the_question_says_what_is_lost_and_where() {
+    let mut mine = one(1, true);
+    let text = question(&space(), &mine);
+    for part in [
+        "delete quarantine 'main@epoch-3' of space 'demo'",
+        "this host (01010101)",
+        "workspace 'main' in epoch 3",
+        "7 files, 900 bytes, 2 of them edited, and commits",
+        "here and in the bucket",
+        "is lost",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let theirs = question(&space(), &one(2, false));
+    assert!(theirs.contains("host 02020202") && !theirs.contains("this host"));
+    assert!(theirs.contains("may still have a copy"), "{theirs}");
+    mine.stored = None;
+    (mine.edited, mine.has_contribution) = (None, false);
+    let last = question(&space(), &mine);
+    assert!(last.contains("may be the last copy") && !last.contains("edited."));
+    assert!(last.contains("7 files, 900 bytes. "), "{last}");
+    mine.files = None;
+    assert!(question(&space(), &mine).contains("cannot be read"));
+}

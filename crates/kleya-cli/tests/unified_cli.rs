@@ -35,6 +35,7 @@ use std::{
 mod display_text;
 mod on_terminal;
 mod space_exec;
+mod space_quarantine;
 mod space_unmount;
 mod terminate;
 
