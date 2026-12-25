@@ -97,8 +97,8 @@ fn the_question_says_what_is_lost_and_where() {
         "delete quarantine 'main@epoch-3' of space 'demo'",
         "this host (01010101)",
         "workspace 'main' in epoch 3",
-        "7 files, 900 bytes, 2 of them edited, and commits",
-        "here and in the bucket",
+        "7 files, 900 bytes, 2 of them edited, and commits, branches or artifacts",
+        "here and in the bucket, with the ignored files",
         "is lost",
     ] {
         assert!(text.contains(part), "{part}: {text}");

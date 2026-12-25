@@ -292,6 +292,9 @@ pub const QUARANTINE_REFS_ATTEMPTS_MAX: usize = 20;
 /// Pause before it looks again.
 pub const QUARANTINE_REFS_PAUSE: Duration = Duration::from_millis(100);
 
+/// Branches and artifacts that the refusal to delete a quarantine names.
+pub const QUARANTINE_LOST_NAMED_MAX: usize = 5;
+
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 

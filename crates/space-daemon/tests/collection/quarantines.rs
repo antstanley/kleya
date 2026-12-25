@@ -3,8 +3,12 @@
 
 use super::*;
 use space_core::model::{
-    QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome, RestoreReport,
+    QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome, RestoreReport, RestoredFile,
 };
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Answer to a request for quarantines.
 struct Listed {
@@ -73,6 +77,7 @@ impl Host {
             ipc_version: IPC_VERSION_V1,
             id: id.clone(),
             snapshot,
+            discard_commits: false,
         })
         .await
     }
@@ -144,6 +149,11 @@ fn outcomes(report: &RestoreReport) -> Vec<(String, String)> {
 async fn fenced(seed: u8) -> (Arc<Lab>, Host, Host) {
     let lab = Lab::new(seed).await;
     let (a, b) = (lab.host().await, lab.host().await);
+    fence(&lab, &a, &b).await;
+    (lab, a, b)
+}
+
+async fn fence(lab: &Lab, a: &Host, b: &Host) {
     a.hold(false).await;
     // Each one gets a packlet of its own.
     for (number, name) in [(1, "same"), (2, "ours"), (3, "both"), (4, "theirs")] {
@@ -167,7 +177,79 @@ async fn fenced(seed: u8) -> (Arc<Lab>, Host, Host) {
     a.remove("agent-1/dir/dropped").await;
     let err = a.flush().await.unwrap_err();
     assert!(matches!(err, SpaceError::LeaseFenced { .. }), "{err}");
+    assert_eq!(lab.keys("quarantine/").await.len(), 1);
+}
+
+/// The same with a mount on the second host. The kernel is a [`FakeMounts`].
+async fn fenced_beside_a_mount(seed: u8) -> (Arc<Lab>, Host, Host) {
+    let lab = Lab::new(seed).await;
+    let (a, mut b) = (lab.host().await, lab.idle_host().await);
+    b.mountpoint = Some(b.node.tmp.path().join("mnt").display().to_string());
+    b.start().await;
+    fence(&lab, &a, &b).await;
     (lab, a, b)
+}
+
+/// A program has the file open that a restore is about to replace, and writes to it when the
+/// kernel has sent everything that was written before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_the_kernel_sends_after_the_restore_is_not_lost() {
+    let (lab, a, b) = fenced_beside_a_mount(0xE2).await;
+    let listed = b.listed().await;
+    let late = content(42);
+    b.mounts.write_late(2, "agent-1/ours", &late);
+    let report = b.restore(&listed, false).await;
+    assert_eq!(b.mounts.take_answers(), [0]);
+    let copy = format!("ours.conflict-{}", listed.id.host.short_hex());
+    let files = b.files().await;
+    assert_eq!(files["ours"], late);
+    assert_eq!(files[&copy], content(22));
+    assert_eq!((report.written, report.beside), (2, 3));
+    let beside = RestoreOutcome::Beside { copy };
+    let is_told = |file: &&RestoredFile| file.path == "ours" && file.result == beside;
+    assert_eq!(report.files.iter().filter(is_told).count(), 1);
+    assert_eq!(lab.committed_files().await.unwrap(), files);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Names in a quarantine can be those that a restore would make up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_that_have_the_names_of_conflict_copies_come_back_too() {
+    let lab = Lab::new(0xE3).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.hold(false).await;
+    a.write("agent-1/both", &content(1)).await;
+    a.flush().await.unwrap();
+    let holder = lab.stored_lease().await.unwrap().holder;
+    let short = holder.expect("the first host holds it").short_hex();
+    b.hold(true).await;
+    b.write("agent-1/blocked", b"a file").await;
+    b.write("agent-1/both", &content(2)).await;
+    b.flush().await.unwrap();
+    let copy = |of: &str| format!("agent-1/{of}.conflict-{short}");
+    a.write("agent-1/blocked/deep", &content(3)).await;
+    a.write(&copy("blocked"), &content(4)).await;
+    a.write("agent-1/both", &content(5)).await;
+    a.write(&format!("{}/deep", copy("both")), &content(6))
+        .await;
+    a.flush().await.unwrap_err();
+
+    let listed = b.listed().await;
+    let preview = b.restore(&listed, true).await;
+    let done = b.restore(&listed, false).await;
+    assert_eq!(done.files, preview.files);
+    assert_eq!((done.written, done.beside, done.missing), (2, 2, 0));
+    let mut restored: Vec<Vec<u8>> = b.files().await.into_values().collect();
+    restored.sort_unstable();
+    let mut expected: Vec<Vec<u8>> = [2, 3, 4, 5, 6].map(content).into();
+    expected.push(b"a file".to_vec());
+    expected.sort_unstable();
+    assert_eq!(restored, expected);
+    let again = b.restore(&listed, false).await;
+    assert_eq!((again.unchanged, again.total()), (4, 0));
+    a.stop().await;
+    b.stop().await;
 }
 
 /// The names of `fenced` that the other host does not have, and where each one goes.
@@ -448,6 +530,38 @@ async fn collection_keeps_the_list_of_the_files_from_which_edits_were_made() {
     b.stop().await;
 }
 
+/// It is of no use to a restore either, and nothing else explains why nothing is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_list_of_files_does_not_stop_a_collection() {
+    let (lab, a, b) = fenced(0xE4).await;
+    let listed = b.listed().await;
+    let quarantined = s3_keys::snapshot(&listed.stored.as_ref().unwrap().snapshot);
+    let stored = lab.disk.get(&quarantined).await.unwrap().unwrap();
+    let header = decode_snapshot(&lab.auth.keys, &stored.bytes)
+        .unwrap()
+        .header;
+    let base = s3_keys::snapshot(&header.parent_snapshot.unwrap());
+    lab.clock.advance(2 * DAY);
+    let backup = lab.backup().await;
+    let (meta, _) = backup.iter().find(|(meta, _)| meta.key == base).unwrap();
+    lab.put_back(meta, b"damaged").await;
+    lab.gc().await.unwrap();
+    let left = lab.keys("snapshots/").await;
+    assert!(left.contains(&base) && left.contains(&quarantined));
+    assert!(!b.restore(&listed, true).await.knows_base);
+
+    // Without the snapshot itself it is not known what has to stay.
+    let (meta, _) = backup
+        .iter()
+        .find(|(meta, _)| meta.key == quarantined)
+        .unwrap();
+    lab.put_back(meta, b"damaged").await;
+    let err = lab.gc().await.unwrap_err();
+    assert!(matches!(err, SpaceError::GcStopped { .. }), "{err}");
+    a.stop().await;
+    b.stop().await;
+}
+
 /// A host with an edit in quarantine, whose other file was gone from the bucket by then.
 async fn fenced_late(seed: u8, loses: impl AsyncFnOnce(&Lab)) -> (Arc<Lab>, Host, Host) {
     let lab = Lab::new(seed).await;
@@ -713,4 +827,43 @@ async fn a_restore_into_a_lost_workspace_changes_nothing_or_ends_in_quarantine()
         let b = Arc::into_inner(b).expect("nobody else has it");
         b.stop().await;
     }
+}
+
+/// Bringing the content of a large quarantine here can take long. Edits of the workspace are still
+/// stored meanwhile, and count when the files get their names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_are_stored_while_a_restore_fetches_files() {
+    let (lab, a, b) = fenced(0xE5).await;
+    let listed = b.listed().await;
+    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let stalled = Mutex::new(Some((Arc::clone(&reached), Arc::clone(&go_on))));
+    b.line.before_each(move |request| {
+        let is_content =
+            matches!(request.op, Op::Get | Op::Range) && request.key.starts_with("packlets/");
+        let stall = is_content.then(|| stalled.lock().unwrap().take()).flatten();
+        async move {
+            if let Some((reached, go_on)) = stall {
+                reached.notify_one();
+                go_on.notified().await;
+            }
+            Act::Go
+        }
+    });
+    let edit = async {
+        reached.notified().await;
+        b.write("agent-1/ours", &content(41)).await;
+        let flushed = tokio::time::timeout(PATIENCE, b.flush()).await;
+        flushed.expect("the restore does not hold it up").unwrap();
+        assert_eq!(lab.committed_files().await.unwrap()["ours"], content(41));
+        go_on.notify_one();
+    };
+    let (report, ()) = tokio::join!(b.restore(&listed, false), edit);
+    let files = b.files().await;
+    assert_eq!(files["ours"], content(41));
+    let copy = format!("ours.conflict-{}", listed.id.host.short_hex());
+    assert_eq!(files[&copy], content(22));
+    assert_eq!((report.written, report.beside), (2, 3));
+    assert_eq!(lab.committed_files().await.unwrap(), files);
+    a.stop().await;
+    b.stop().await;
 }

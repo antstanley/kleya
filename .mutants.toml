@@ -56,6 +56,7 @@ examine_globs = [
     "crates/space-nfs/src/vfs/artifacts.rs",
     "crates/space-nfs/src/vfs/contributed.rs",
     "crates/space-nfs/src/vfs/names.rs",
+    "crates/space-nfs/src/vfs/replaced.rs",
     "crates/space-nfs/src/volume.rs",
 ]
 

@@ -6,6 +6,7 @@
 //! first what it relies on.
 
 use super::{
+    replaced::Replaced,
     staging::{Content, Staged, TreeChange},
     validate_entry_name, SpaceVfs,
 };
@@ -40,9 +41,11 @@ const TMP_PACK: &str = "tmp_pack_";
 /// the Space.
 pub struct SharedChange<'a> {
     vfs: &'a SpaceVfs,
-    change: TreeChange<'a>,
+    pub(super) change: TreeChange<'a>,
     /// Names that are gone or have changed, in order.
     names: Vec<NameChange>,
+    /// Files that others have replaced, and that are kept for now.
+    pub(super) replaced: Vec<Replaced>,
 }
 
 /// Directory and name of an object.
@@ -222,8 +225,8 @@ impl SharedChange<'_> {
     fn find(&self, path: &str) -> Result<Option<StoredInode>> {
         let mut ino = ROOT_INO;
         for name in path.split('/') {
-            match self.change.tx.dirents(ino)?.get(name) {
-                Some(next) => ino = *next,
+            match self.change.tx.entry(ino, name)? {
+                Some(next) => ino = next,
                 None => return Ok(None),
             }
         }
@@ -276,17 +279,15 @@ impl SharedChange<'_> {
             return Err(not_shared(to));
         }
         let mut parent = self.known(from_dir)?;
-        let mut entries = self.change.tx.dirents(parent.ino)?;
-        entries.remove(from_name);
+        self.change.tx.set_entry(parent.ino, from_name, None)?;
         parent.nlink = parent.nlink.saturating_sub(is_dir);
         let from = (parent.ino, from_name.to_owned());
-        self.change.put_directory(parent, &entries)?;
+        self.change.touch_directory(parent)?;
         let mut parent = self.known(to_dir)?;
         if parent.ftype != FType3::Dir {
             return Err(not_a_directory(to));
         }
-        let mut entries = self.change.tx.dirents(parent.ino)?;
-        let before = entries.insert(to_name.to_owned(), inode.ino);
+        let before = (self.change.tx).set_entry(parent.ino, to_name, Some(inode.ino))?;
         assert!(before.is_none() && parent.ino != inode.ino);
         parent.nlink = parent.nlink.saturating_add(is_dir);
         self.names.push(NameChange::Moved {
@@ -294,10 +295,10 @@ impl SharedChange<'_> {
             from,
             to: (parent.ino, to_name.to_owned()),
         });
-        self.change.put_directory(parent, &entries)
+        self.change.touch_directory(parent)
     }
 
-    fn known(&self, path: &str) -> Result<StoredInode> {
+    pub(super) fn known(&self, path: &str) -> Result<StoredInode> {
         self.find(path)?.ok_or_else(|| SpaceError::NotFound {
             key: path.to_owned(),
         })
@@ -313,8 +314,7 @@ impl SharedChange<'_> {
             Some(parent) if !dir.is_empty() => parent,
             _ => return Err(not_a_directory(path)),
         };
-        let mut entries = self.change.tx.dirents(parent.ino)?;
-        entries.remove(name);
+        self.change.tx.set_entry(parent.ino, name, None)?;
         inode.nlink = inode.nlink.saturating_sub(1);
         if inode.ftype == FType3::Dir {
             self.note_unlinked_below(inode.ino)?;
@@ -333,8 +333,42 @@ impl SharedChange<'_> {
             inode.ctime_ns = self.change.now;
             self.change.tx.put_inode(&inode)?;
         }
-        self.change.put_directory(parent, &entries)?;
+        self.change.touch_directory(parent)?;
         Ok(true)
+    }
+
+    /// Take the only entry of a file out of its directory. The file itself stays, and is known by
+    /// `place`, which is no entry.
+    pub(super) fn unlink(&mut self, path: &str, place: Place) -> Result<()> {
+        let (dir, name) = split(path)?;
+        let parent = self.known(dir)?;
+        let ino = self.change.tx.set_entry(parent.ino, name, None)?;
+        let ino = ino.ok_or_else(|| not_shared(path))?;
+        self.names.push(NameChange::Moved {
+            ino,
+            from: (parent.ino, name.to_owned()),
+            to: place,
+        });
+        self.change.touch_directory(parent)
+    }
+
+    /// Give `path`, at which there is nothing, to a file that has no name.
+    pub(super) fn name_again(&mut self, path: &str, inode: StoredInode) -> Result<()> {
+        self.insert(path, false, |change, place| {
+            change.tx.put_inode(&inode)?;
+            change.places.insert(inode.ino, place);
+            Ok(inode.ino)
+        })
+    }
+
+    /// Delete a file that has no name, but is known by `place`.
+    pub(super) fn forget_nameless(&mut self, ino: u64, place: Place) -> Result<()> {
+        self.names.push(NameChange::Unlinked {
+            ino,
+            place,
+            is_gone: true,
+        });
+        self.change.tx.delete_inode(ino)
     }
 
     fn note_unlinked_below(&mut self, dir: u64) -> Result<()> {
@@ -430,11 +464,10 @@ impl SharedChange<'_> {
         let mut parent = self.change.stored_inode(dir)?;
         assert_eq!(parent.ftype, FType3::Dir);
         let ino = make(&mut self.change, (dir, (*name).to_owned()))?;
-        let mut entries = self.change.tx.dirents(dir)?;
-        let before = entries.insert((*name).to_owned(), ino);
+        let before = self.change.tx.set_entry(dir, name, Some(ino))?;
         assert!(before.is_none() && self.change.places.contains_key(&ino));
         parent.nlink = parent.nlink.saturating_add(u32::from(is_dir));
-        self.change.put_directory(parent, &entries)
+        self.change.touch_directory(parent)
     }
 
     /// Give a complete object, whose content has been checked, the name `path`, in place of
@@ -535,10 +568,12 @@ impl SpaceVfs {
             vfs: self,
             change: self.begin_change(1, room)?,
             names: Vec::new(),
+            replaced: Vec::new(),
         };
         let Some(result) = change(&mut shared)? else {
             return Ok(None);
         };
+        shared.note_replaced()?;
         let SharedChange { change, names, .. } = shared;
         let (tx, places) = (change.tx, change.places);
         let added: Vec<u64> = places.keys().copied().collect();

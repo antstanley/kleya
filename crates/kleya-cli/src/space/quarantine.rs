@@ -57,9 +57,14 @@ pub(super) async fn run(action: SpaceQuarantineCommand, cancel: &CancellationTok
             quarantine,
             host,
             yes,
+            discard_commits,
         } => {
-            let space = parse_space_name(&name)?;
-            delete(&space, &quarantine, host.as_deref(), yes, cancel).await
+            let deletion = Deletion {
+                space: parse_space_name(&name)?,
+                yes,
+                discard_commits,
+            };
+            deletion.run(&quarantine, host.as_deref(), cancel).await
         }
     }
 }
@@ -432,6 +437,13 @@ impl Restore {
                 report.missing
             ))));
         }
+        let problem = report.commits.as_ref().and_then(|of| of.problem.as_ref());
+        if let Some(problem) = problem.filter(|_| !self.dry_run) {
+            return Err(Error::Io(io::Error::other(format!(
+                "the files are restored, but not all commits, branches and artifacts of \
+                 quarantine {id} are shown: {problem}; keep it until a restore shows them"
+            ))));
+        }
         Ok(())
     }
 
@@ -471,35 +483,45 @@ const fn outcome(file: &RestoredFile) -> &'static str {
     }
 }
 
-async fn delete(
-    space: &SpaceName,
-    name: &QuarantineName,
-    host: Option<&str>,
+struct Deletion {
+    space: SpaceName,
     yes: bool,
-    cancel: &CancellationToken,
-) -> Result<i32> {
-    let Some(one) = find(space, name, host, false, cancel).await? else {
-        return Ok(INTERRUPTED);
-    };
-    if !yes {
-        confirm_on_terminal(question(space, &one), cancel).await?;
-    }
-    let request = SpaceIpcRequest::DeleteQuarantine {
-        ipc_version: IPC_VERSION_V1,
-        id: one.id.clone(),
-        snapshot: one.stored.as_ref().map(|stored| stored.snapshot),
-    };
-    let answer = tokio::select! {
-        biased;
-        answer = send_local_space_ipc(space.as_str(), &request) => answer?,
-        () = cancel.cancelled() => {
-            output::hint("interrupted; the daemon can still finish the deletion");
+    discard_commits: bool,
+}
+
+impl Deletion {
+    async fn run(
+        &self,
+        name: &QuarantineName,
+        host: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<i32> {
+        let space = &self.space;
+        let Some(one) = find(space, name, host, false, cancel).await? else {
             return Ok(INTERRUPTED);
+        };
+        if !self.yes {
+            confirm_on_terminal(question(space, &one), cancel).await?;
         }
-    };
-    super::expect_space_ok(space.as_str(), Some(name.workspace.as_str()), answer)?;
-    output::line(format_args!("deleted quarantine {}", one.id))?;
-    Ok(0)
+        let request = SpaceIpcRequest::DeleteQuarantine {
+            ipc_version: IPC_VERSION_V1,
+            id: one.id.clone(),
+            snapshot: one.stored.as_ref().map(|stored| stored.snapshot),
+            // Whoever has answered the question was told of the commits.
+            discard_commits: self.discard_commits || !self.yes,
+        };
+        let answer = tokio::select! {
+            biased;
+            answer = send_local_space_ipc(space.as_str(), &request) => answer?,
+            () = cancel.cancelled() => {
+                output::hint("interrupted; the daemon can still finish the deletion");
+                return Ok(INTERRUPTED);
+            }
+        };
+        super::expect_space_ok(space.as_str(), Some(name.workspace.as_str()), answer)?;
+        output::line(format_args!("deleted quarantine {}", one.id))?;
+        Ok(0)
+    }
 }
 
 /// Ask for consent, naming what would be lost.
@@ -518,13 +540,15 @@ fn question(space: &SpaceName, one: &QuarantineInfo) -> String {
         .edited
         .map(|edited| format!(", {edited} of them edited"));
     let commits = if one.has_contribution {
-        ", and commits"
+        ", and commits, branches or artifacts"
     } else {
         ""
     };
     let rest = match (&one.stored, one.is_own) {
         (None, _) => "The bucket has no record of it, so this may be the last copy.",
-        (Some(_), true) => "It is deleted here and in the bucket.",
+        (Some(_), true) => {
+            "It is deleted here and in the bucket, with the ignored files that only this host has."
+        }
         (Some(_), false) => {
             "It is deleted in the bucket. The other host may still have a copy, in which files \
              that it did not edit can then become unreadable."
@@ -532,8 +556,8 @@ fn question(space: &SpaceName, one: &QuarantineInfo) -> String {
     };
     format!(
         "delete quarantine '{name}' of space '{space}', with the edits that {host} made to \
-         workspace '{}' in epoch {}? {size}{}{commits}. {rest} What was not restored or copied \
-         elsewhere is lost.",
+         workspace '{}' in epoch {}? {size}{}{commits}. {rest} What was not restored, merged or \
+         copied elsewhere is lost.",
         name.workspace,
         name.epoch,
         edited.unwrap_or_default(),

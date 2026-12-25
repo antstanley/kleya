@@ -265,9 +265,12 @@ async fn a_restore_that_is_not_safe_yet_is_a_failure() {
         path: "lost".into(),
         result: RestoreOutcome::Missing,
     });
+    let mut hidden = report();
+    hidden.commits.as_mut().unwrap().problem = Some("the Space is not mounted".into());
     for (report, part) in [
         (unstored, "kleya space ws flush demo main"),
         (incomplete, "the content of 1 files"),
+        (hidden, "are shown: the Space is not mounted; keep it"),
     ] {
         let host = Host::serve(Some(restored(report)));
         let (code, stdout, stderr) = host.run(&["restore", "demo", OWN]).await;
@@ -309,17 +312,26 @@ async fn a_deletion_needs_a_yes_and_an_exact_target() {
     }
     assert_eq!(host.asked(), []);
 
+    // A script says by itself that commits may go. The question names them.
+    let flag = "--discard-commits";
     let args = ["delete", "demo", FOREIGN, "--yes", "--host", "02020202"];
-    let (code, stdout, stderr) = host.run(&args).await;
-    let done = "deleted quarantine main@epoch-5 of host 02020202\n";
-    assert_eq!((code, stdout.as_str()), (0, done), "{stderr}");
-    let foreign = one(FOREIGN, 2, false);
-    let request = SpaceIpcRequest::DeleteQuarantine {
+    for args in [&args[..], &[&args[..], &[flag]].concat()] {
+        let (code, stdout, stderr) = host.run(args).await;
+        let done = "deleted quarantine main@epoch-5 of host 02020202\n";
+        assert_eq!((code, stdout.as_str()), (0, done), "{stderr}");
+    }
+    let requests = [false, true].map(|discard| deletion(FOREIGN, 2, discard));
+    assert_eq!(host.asked(), requests);
+}
+
+fn deletion(name: &str, host: u8, discard_commits: bool) -> SpaceIpcRequest {
+    let one = one(name, host, false);
+    SpaceIpcRequest::DeleteQuarantine {
         ipc_version: 1,
-        id: foreign.id,
-        snapshot: Some(foreign.stored.unwrap().snapshot),
-    };
-    assert_eq!(host.asked(), [request]);
+        id: one.id,
+        snapshot: Some(one.stored.unwrap().snapshot),
+        discard_commits,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -341,7 +353,8 @@ async fn the_answer_to_the_question_is_no_unless_it_is_yes() {
         on.enter(entered);
         let (code, _, screen) = on.end().await;
         assert_eq!(code == 0, deletes, "{screen}");
-        assert_eq!(host.asked().len(), usize::from(deletes));
+        let requests = Vec::from_iter(deletes.then(|| deletion(OWN, 1, true)));
+        assert_eq!(host.asked(), requests);
     }
 }
 

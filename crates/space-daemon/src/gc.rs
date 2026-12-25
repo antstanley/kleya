@@ -29,6 +29,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, PoisonError},
 };
+use tracing::warn;
 
 mod claims;
 
@@ -402,9 +403,15 @@ impl Scan<'_> {
             if live.snapshots.contains(digest) {
                 continue;
             }
-            let bundle = self.read_snapshot(digest, &[]).await?;
             live.snapshots.insert(*digest);
-            live.snapshots.extend(bundle.header.all_parts());
+            match self.open_snapshot(digest, &[]).await {
+                Ok(bundle) => live.snapshots.extend(bundle.header.all_parts()),
+                // No restore can use it, and it must not keep all other garbage in the bucket.
+                Err(error @ SpaceError::IntegrityMismatch { .. }) => {
+                    warn!(%digest, %error, "the base of a quarantine is damaged");
+                }
+                Err(error) => return Err(self.stop(&s3_keys::snapshot(digest), &error)),
+            }
         }
         Ok(())
     }
@@ -436,25 +443,29 @@ impl Scan<'_> {
         digest: &Blake3Digest,
         named_by: &[NamedSnapshot],
     ) -> Result<SnapshotBundle> {
+        let read = self.open_snapshot(digest, named_by).await;
+        read.map_err(|e| self.stop(&s3_keys::snapshot(digest), &e))
+    }
+
+    async fn open_snapshot(
+        &self,
+        digest: &Blake3Digest,
+        named_by: &[NamedSnapshot],
+    ) -> Result<SnapshotBundle> {
         let key = s3_keys::snapshot(digest);
-        let read = async {
-            let object = self.store.get(&key).await?;
-            let bytes = object
-                .ok_or_else(|| SpaceError::NotFound { key: key.clone() })?
-                .bytes;
-            let actual = Blake3Digest::hash(&bytes);
-            if actual != *digest {
-                return Err(SpaceError::IntegrityMismatch {
-                    expected: digest.to_hex(),
-                    actual: actual.to_hex(),
-                });
-            }
-            for named in named_by {
-                open_named_snapshot(&self.authority, named, None, &bytes)?;
-            }
-            decode_snapshot(self.authority.keys, &bytes)
-        };
-        read.await.map_err(|e| self.stop(&key, &e))
+        let object = self.store.get(&key).await?;
+        let object = object.ok_or_else(|| SpaceError::NotFound { key: key.clone() })?;
+        let actual = Blake3Digest::hash(&object.bytes);
+        if actual != *digest {
+            return Err(SpaceError::IntegrityMismatch {
+                expected: digest.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        for named in named_by {
+            open_named_snapshot(&self.authority, named, None, &object.bytes)?;
+        }
+        decode_snapshot(self.authority.keys, &object.bytes)
     }
 }
 

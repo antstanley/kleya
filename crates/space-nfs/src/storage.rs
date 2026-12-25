@@ -4,6 +4,7 @@
 mod decoded;
 pub(crate) mod disk;
 mod edits;
+mod listings;
 mod pins;
 mod stable;
 mod tx;

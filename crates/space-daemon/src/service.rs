@@ -657,9 +657,12 @@ impl SpaceDaemon {
                 };
                 Box::pin(self.handle_restore_quarantine(&wanted)).await
             }
-            SpaceIpcRequest::DeleteQuarantine { id, snapshot, .. } => {
-                Box::pin(self.handle_delete_quarantine(&id, snapshot)).await
-            }
+            SpaceIpcRequest::DeleteQuarantine {
+                id,
+                snapshot,
+                discard_commits,
+                ..
+            } => Box::pin(self.handle_delete_quarantine(&id, snapshot, discard_commits)).await,
             SpaceIpcRequest::ExecEnv { workspace, .. } => self.handle_exec_env(&workspace).await,
             SpaceIpcRequest::SignCommit {
                 workspace,

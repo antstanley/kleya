@@ -164,6 +164,10 @@ pub enum SpaceIpcRequest {
         /// record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<Blake3Digest>,
+        /// Delete it also if it has commits, branches or artifacts that the host has nowhere else.
+        /// Without this, that is refused.
+        #[serde(default)]
+        discard_commits: bool,
     },
     /// Request scoped environment variables for `kleya space exec`.
     ExecEnv {

@@ -276,6 +276,22 @@ impl RestoreReport {
         }
     }
 
+    /// Correct the result of a file that was written, because it has the path `copy` instead.
+    pub fn put_beside(&mut self, path: &str, copy: String) {
+        assert!(self.written > 0);
+        self.written -= 1;
+        let written = RestoreOutcome::Written;
+        let is_it = |file: &RestoredFile| file.path == path && file.result == written;
+        if let Some(at) = self.files.iter().position(is_it) {
+            self.bytes -= json_bytes(&self.files.remove(at));
+        }
+        self.add(RestoredFile {
+            result: RestoreOutcome::Beside { copy },
+            path: path.to_owned(),
+        });
+        self.files.sort_unstable();
+    }
+
     /// Files that have a result, listed or not.
     #[must_use]
     pub const fn total(&self) -> u64 {

@@ -101,6 +101,35 @@ fn a_report_counts_what_it_has_no_room_for() {
 }
 
 #[test]
+fn a_file_can_turn_out_to_be_beside_another() {
+    let mut report = RestoreReport::default();
+    for path in ["a", "b"] {
+        report.add(RestoredFile {
+            path: path.into(),
+            result: RestoreOutcome::Written,
+        });
+    }
+    report.put_beside("b", "b.conflict-01020304".into());
+    assert_eq!((report.written, report.beside, report.total()), (1, 1, 2));
+    let paths: Vec<&str> = report.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["b", "a"]);
+    let bytes: usize = report.files.iter().map(json_bytes).sum();
+    assert_eq!(report.bytes, bytes);
+    // Longer names need not have room.
+    while report.files.len() as u64 == report.total() {
+        report.add(RestoredFile {
+            path: format!("{:0>1000}", report.total()),
+            result: RestoreOutcome::Written,
+        });
+    }
+    let (total, last) = (report.total(), report.files[2].path.clone());
+    report.put_beside(&last, "c".repeat(RESTORED_PATHS_BYTES_MAX));
+    assert_eq!((report.beside, report.total()), (2, total));
+    assert!(report.files.iter().all(|file| file.path != last));
+    assert!(report.bytes <= RESTORED_PATHS_BYTES_MAX);
+}
+
+#[test]
 fn a_report_that_only_names_deleted_files_changes_nothing() {
     let mut report = RestoreReport::default();
     assert!(report.changes_nothing());

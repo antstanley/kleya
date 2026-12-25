@@ -3,6 +3,7 @@
 
 use super::{
     disk::{remove_extent, write_extent},
+    listings::Listings,
     map_redb, open_edits,
     pins::{Extent, Replaced},
     stable::Change,
@@ -51,6 +52,8 @@ pub struct StoreTx<'s> {
     written: Vec<PathBuf>,
     /// Extent files that nothing names once it is committed.
     replaced: Vec<Extent>,
+    /// Directories that are changed entry by entry.
+    pub(super) listings: Listings,
 }
 
 impl<'s> StoreTx<'s> {
@@ -63,6 +66,7 @@ impl<'s> StoreTx<'s> {
             tx: Some(tx),
             written: Vec::new(),
             replaced: Vec::new(),
+            listings: Listings::default(),
         })
     }
 
@@ -87,6 +91,7 @@ impl<'s> StoreTx<'s> {
     /// Let everybody see the changes. A power failure or a crash may still undo them, together
     /// with all later ones, until [`EncryptedLocalStore::synced`] returns.
     pub fn commit_unsynced(mut self) -> Result<Change> {
+        self.store_listings()?;
         let tx = self.tx.take().ok_or_else(|| {
             SpaceError::Io(std::io::Error::other("the store transaction has ended"))
         })?;
@@ -126,6 +131,7 @@ impl<'s> StoreTx<'s> {
     /// Remove an inode with its directory entries and all its extents.
     pub fn delete_inode(&mut self, ino: u64) -> Result<()> {
         self.truncate_extents(ino, 0)?;
+        self.listings.forget(ino);
         let tx = self.tx()?;
         let mut inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
         inodes.remove(ino).map_err(map_redb)?;
@@ -161,6 +167,11 @@ impl<'s> StoreTx<'s> {
 
     /// Entries of a directory as this transaction has left them.
     pub fn dirents(&self, dir_ino: u64) -> Result<BTreeMap<String, u64>> {
+        let decoded = self.listings.entries(dir_ino);
+        decoded.map_or_else(|| self.stored_dirents(dir_ino), Ok)
+    }
+
+    pub(super) fn stored_dirents(&self, dir_ino: u64) -> Result<BTreeMap<String, u64>> {
         let table = self.tx()?.open_table(DIRENTS_TABLE).map_err(map_redb)?;
         let row = table.get(dir_ino).map_err(map_redb)?;
         row.map_or_else(
@@ -171,6 +182,15 @@ impl<'s> StoreTx<'s> {
 
     /// Store the entries of a directory.
     pub fn put_dirents(&mut self, dir_ino: u64, entries: &BTreeMap<String, u64>) -> Result<()> {
+        self.listings.forget(dir_ino);
+        self.store_dirents(dir_ino, entries)
+    }
+
+    pub(super) fn store_dirents(
+        &self,
+        dir_ino: u64,
+        entries: &BTreeMap<String, u64>,
+    ) -> Result<()> {
         let sealed = self.seal(&format!("redb:dir:{dir_ino}"), &canonical_cbor(entries)?)?;
         let mut table = self.tx()?.open_table(DIRENTS_TABLE).map_err(map_redb)?;
         table.insert(dir_ino, sealed.as_slice()).map_err(map_redb)?;

@@ -364,6 +364,7 @@ impl Lab {
             beats_by_itself: false,
             limited_to: Vec::new(),
             mountpoint: None,
+            mounts: Arc::default(),
         }
     }
 
@@ -811,6 +812,7 @@ struct Host {
     limited_to: Vec<WorkspaceName>,
     /// Where it says that the Space is mounted. Without that it shows no contributions.
     mountpoint: Option<String>,
+    mounts: Arc<FakeMounts>,
 }
 
 impl Host {
@@ -824,6 +826,7 @@ impl Host {
         let clock = Arc::clone(&self.lab.clock) as Arc<dyn Clock>;
         let (run_dir, state) = (&self.node.kleyad.run_dir, self.node.state_dir());
         let mounts = Arc::new(FakeMounts::default());
+        self.mounts = Arc::clone(&mounts);
         let mut options = daemon_options("alpha", (run_dir, &state), store, clock, mounts);
         options.heartbeats_on_request = !self.beats_by_itself;
         self.daemon = Some(run::start(options, CancellationToken::new()).unwrap());

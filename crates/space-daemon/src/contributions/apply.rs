@@ -336,19 +336,27 @@ impl Applier {
         if lacks_large {
             problem.get_or_insert_with(|| "large objects are still being fetched".into());
         }
-        let mut branches = None;
-        if let Some(entry) = linked.refs {
-            let stored = Stored::of(bundle, entry)?;
-            let content = self.content(&stored, SHARED_REFS_BYTES_MAX).await?;
-            let refs = read_refs(Some(&content), [])?;
-            branches = Some(contributed_branches(&refs));
-        }
         Ok(Offered {
             head: linked.head,
-            branches,
+            branches: self.branches(bundle, linked).await?,
             problem,
             lacks_large,
         })
+    }
+
+    /// The branches of a contribution, or `None` if it carries none.
+    pub(crate) async fn branches(
+        &self,
+        bundle: &SnapshotBundle,
+        linked: &LinkedFiles<'_>,
+    ) -> Result<Option<ContributedBranches>> {
+        let Some(entry) = linked.refs else {
+            return Ok(None);
+        };
+        let stored = Stored::of(bundle, entry)?;
+        let content = self.content(&stored, SHARED_REFS_BYTES_MAX).await?;
+        let refs = read_refs(Some(&content), [])?;
+        Ok(Some(contributed_branches(&refs)))
     }
 
     async fn install_small(

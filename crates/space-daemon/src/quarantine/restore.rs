@@ -18,6 +18,7 @@ use space_core::{
 };
 use space_nfs::{
     beside_tasks,
+    limits::CONFLICT_NAMES_MAX,
     proto::FType3,
     storage::{EditMark, StoredInode},
     NewFile, NewObject, SharedChange, SpaceVfs, Staged,
@@ -27,9 +28,6 @@ use std::{
     sync::Arc,
 };
 use tokio::task::JoinSet;
-
-/// Names that are tried for a file that cannot have its own.
-const CONFLICT_NAMES_MAX: usize = 1_024;
 
 /// One restore. Paths are relative to the workspace, unless something else is said.
 pub(crate) struct Restore<'a> {
@@ -56,6 +54,8 @@ pub(crate) struct Contents {
     here: BTreeMap<String, Fetched>,
     /// Files whose content is nowhere.
     missing: BTreeSet<String>,
+    /// Files that have got their own path.
+    written: BTreeSet<String>,
 }
 
 /// Where a file goes.
@@ -69,6 +69,22 @@ enum Place {
     Beside(String),
     /// None, because its content is gone.
     Nowhere,
+}
+
+/// Paths that a restore gives to files.
+#[derive(Default)]
+struct Taken(BTreeSet<String>);
+
+impl Taken {
+    /// Whether no file can have `path` any more: one has it, or that of a directory on the way, or
+    /// one is below it.
+    fn is_taken(&self, path: &str) -> bool {
+        let below = format!("{path}/");
+        let mut ways = path.match_indices('/').map(|(at, _)| &path[..at]);
+        self.0.contains(path)
+            || ways.any(|way| self.0.contains(way))
+            || (self.0.range(below.clone()..).next()).is_some_and(|next| next.starts_with(&below))
+    }
 }
 
 /// Whether the workspace still has `file` as it is at a path, or may have changed it.
@@ -132,8 +148,12 @@ impl Restore<'_> {
     /// Give each file its name, or return `None` if one that is needed is not in `contents`,
     /// because the workspace has changed. It is not durable yet.
     pub(crate) fn apply(&self, contents: &mut Contents) -> Result<Option<RestoreReport>> {
-        let Contents { here, missing } = contents;
-        let mut used = Vec::new();
+        let Contents {
+            here,
+            missing,
+            written,
+        } = contents;
+        let (mut used, mut own) = (Vec::new(), BTreeSet::new());
         let mut report = None;
         self.vfs.change_shared(|change| {
             let places = self.places(change, missing)?;
@@ -147,8 +167,12 @@ impl Restore<'_> {
                 let Some(content) = here.get(*path) else {
                     return Ok(None);
                 };
-                self.put(change, &self.full(to), path, content)?;
+                let to = self.full(to);
+                change.replace(self.workspace, &to, self.host, |change| {
+                    self.put(change, &to, path, content)
+                })?;
                 used.push((*path).to_owned());
+                own.extend((*place == Place::Own).then(|| (*path).to_owned()));
             }
             report = Some(done);
             if used.is_empty() {
@@ -161,6 +185,7 @@ impl Restore<'_> {
             for path in used {
                 here.remove(&path);
             }
+            *written = own;
         }
         Ok(report)
     }
@@ -198,62 +223,106 @@ impl Restore<'_> {
         })
     }
 
-    /// Where each edited file goes.
+    /// Decide about the files that this has replaced, and note in the `report` which of the others
+    /// are beside them because a program has written to them since.
+    pub(crate) fn settle(&self, contents: &Contents, report: &mut RestoreReport) -> Result<()> {
+        let top = self.full("");
+        for returned in self.vfs.settle_replaced(self.workspace)? {
+            let copy = returned.moved_to.as_deref();
+            let copy = copy.and_then(|copy| copy.strip_prefix(&top));
+            let path = returned.path.strip_prefix(&top);
+            // An earlier restore can have replaced it as well.
+            let path = path.filter(|path| contents.written.contains(*path));
+            if let (Some(path), Some(copy)) = (path, copy) {
+                report.put_beside(path, copy.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Where each edited file goes. Those that can have their own path get it, and the others get
+    /// what is free then.
     fn places(
         &self,
         change: &SharedChange<'_>,
         missing: &BTreeSet<String>,
     ) -> Result<Vec<(&str, Place)>> {
-        let mut taken = BTreeSet::new();
+        let mut taken = Taken::default();
         let mut places = Vec::with_capacity(self.edits.changed.len());
+        let mut blocked = Vec::new();
         for path in &self.edits.changed {
-            let place = match self.place(change, path, &taken)? {
-                Place::Own | Place::Beside(_) if missing.contains(path) => Place::Nowhere,
-                place => place,
+            let mut place = match self.own_place(change, path)? {
+                Ok(place) => place,
+                Err(by) => {
+                    blocked.push((places.len(), by));
+                    Place::Nowhere
+                }
             };
-            match &place {
-                Place::There | Place::Nowhere => {}
-                Place::Own => drop(taken.insert(path.clone())),
-                Place::Beside(copy) => drop(taken.insert(copy.clone())),
+            if place == Place::Own {
+                if missing.contains(path) {
+                    place = Place::Nowhere;
+                } else {
+                    taken.0.insert(path.clone());
+                }
             }
             places.push((path.as_str(), place));
+        }
+        for (at, by) in blocked {
+            let (path, place) = &mut places[at];
+            let beside = self.place_beside(change, path, &by, &taken)?;
+            match beside {
+                Place::Beside(_) if missing.contains(*path) => continue,
+                Place::Beside(ref copy) => drop(taken.0.insert(copy.clone())),
+                _ => {}
+            }
+            *place = beside;
         }
         assert_eq!(places.len(), self.edits.changed.len());
         Ok(places)
     }
 
-    fn place(
+    /// Whether the file has its path, or can have it. The inner error is what has the place of the
+    /// file: something at its path, or at that of a directory.
+    fn own_place(
         &self,
         change: &SharedChange<'_>,
         path: &str,
-        taken: &BTreeSet<String>,
-    ) -> Result<Place> {
+    ) -> Result<std::result::Result<Place, String>> {
         let file = self.file(path)?;
         let full = self.full(path);
-        // What has the place of the file: something at its path, or at that of a directory.
-        let blocked = change.obstacle(&full)?.map(str::to_owned);
-        let blocked = match blocked {
-            Some(blocked) => blocked,
-            None => match change.inode(&full)? {
-                None if !taken.contains(path) => return Ok(Place::Own),
-                None => full.clone(),
-                Some(here) if is_unchanged(&here, file) => return Ok(Place::There),
-                Some(here) => {
-                    let base = self.base.and_then(|base| base.get(path));
-                    if base.is_some_and(|base| is_unchanged(&here, base)) {
-                        return Ok(Place::Own);
-                    }
-                    full.clone()
-                }
-            },
+        if let Some(blocked) = change.obstacle(&full)? {
+            let top = self.full("");
+            let blocked = blocked.strip_prefix(&top).ok_or_else(|| not_held(&top))?;
+            return Ok(Err(blocked.to_owned()));
+        }
+        let Some(here) = change.inode(&full)? else {
+            return Ok(Ok(Place::Own));
         };
-        let top = self.full("");
-        let blocked = blocked.strip_prefix(&top).unwrap_or(path);
+        if is_unchanged(&here, file) {
+            return Ok(Ok(Place::There));
+        }
+        let base = self.base.and_then(|base| base.get(path));
+        if base.is_some_and(|base| is_unchanged(&here, base)) {
+            return Ok(Ok(Place::Own));
+        }
+        Ok(Err(path.to_owned()))
+    }
+
+    /// The first conflict name of `blocked` that is free for the file, or has it.
+    fn place_beside(
+        &self,
+        change: &SharedChange<'_>,
+        path: &str,
+        blocked: &str,
+        taken: &Taken,
+    ) -> Result<Place> {
+        let file = self.file(path)?;
         let rest = path.strip_prefix(blocked).unwrap_or_default();
+        assert!(path.len() == blocked.len() + rest.len());
         for number in 1..=CONFLICT_NAMES_MAX {
             let copy = format!("{}{rest}", conflict_name(blocked, self.host, number));
             let full = self.full(&copy);
-            if taken.contains(&copy) || change.obstacle(&full)?.is_some() {
+            if taken.is_taken(&copy) || change.obstacle(&full)?.is_some() {
                 continue;
             }
             match change.inode(&full)? {
@@ -331,6 +400,12 @@ impl Restore<'_> {
     }
 }
 
+fn not_held(top: &str) -> SpaceError {
+    SpaceError::Conflict {
+        reason: format!("'{top}' is not a directory"),
+    }
+}
+
 /// A symbolic link, or a file whose content is in its entry.
 fn small(file: &SnapshotFile) -> Result<Staged> {
     match &file.payload {
@@ -404,3 +479,6 @@ fn append(vfs: &SpaceVfs, object: &mut NewObject, data: &[u8]) -> Result<()> {
         extents.try_for_each(|extent| vfs.append_object(object, extent))
     })
 }
+
+#[cfg(test)]
+mod tests;

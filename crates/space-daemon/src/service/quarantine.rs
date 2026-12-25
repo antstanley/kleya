@@ -7,9 +7,13 @@
 //! None of these requests locks the state of the daemon for longer than it takes to copy what they
 //! need, or to look at a newer access record.
 
-use super::{state::AttachedSpace, turns::HasKeys, SpaceDaemon};
+use super::{
+    state::AttachedSpace,
+    turns::{FlushTurn, HasKeys},
+    SpaceDaemon,
+};
 use crate::{
-    contributions::apply::{hide, is_shown, Applier, Large},
+    contributions::apply::{hide, is_shown, Applier},
     limits::{QUARANTINE_REFS_ATTEMPTS_MAX, QUARANTINE_REFS_PAUSE, RESTORE_ATTEMPTS_MAX},
     quarantine::{
         is_gone, key_of, read_records,
@@ -17,29 +21,30 @@ use crate::{
         QuarantinedTree, Records, TreeReader,
     },
 };
+use commits::{check_commits_are_kept, show_contribution, shown_commits};
 use space_core::{
     access::KnownAccess,
     authority::{Accepted, RecordAuthority},
     crypto::AttachSubkeys,
     model::{
-        short_reason, Blake3Digest, InodePayload, IrohEndpointId, QuarantineContent, QuarantineId,
+        short_reason, Blake3Digest, IrohEndpointId, QuarantineContent, QuarantineId,
         QuarantineInfo, QuarantineName, QuarantinePage, QuarantineRecord, RestoreReport,
         ShownCommits, SpaceConfig, SpaceIpcResponse, StoreCopyWindow, StoredQuarantine,
         WorkspaceName,
     },
     ports::ObjectStore,
-    shared::MANAGED_REMOTE,
-    slices::CONTRIBUTED_ARTIFACTS,
     Result, SpaceError,
 };
-use space_nfs::{beside_tasks, crash_point, Kept, SharedChange, SpaceVfs, QUARANTINE_PATH};
+use space_nfs::{beside_tasks, crash_point, SharedChange, SpaceVfs, QUARANTINE_PATH};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ops::Bound,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tracing::{info, warn};
+
+mod commits;
 
 /// What a client asks to be restored.
 pub(super) struct RestoreRequest {
@@ -332,8 +337,7 @@ impl SpaceDaemon {
             attached.mounted_at()
         };
         self.write_back_mounted(mounted_at.as_deref()).await?;
-        let mut turn = self.flushes.turn(workspace).await;
-        Box::pin(self.flush_by_turn(&mut turn.progress, workspace)).await?;
+        self.flush_workspace(workspace).await?;
 
         let (keys, stop) = self.flushes.keys().await;
         let restored = tokio::select! {
@@ -342,11 +346,11 @@ impl SpaceDaemon {
             restored = self.restore_files(request, mounted_at, &keys) => restored,
         };
         drop(keys);
-        let (job, tree, mut report) = restored?;
+        let (job, tree, mut report, turn) = restored?;
         if request.dry_run {
             report.commits = shown_commits(&request.id, &tree);
         } else {
-            if !report.changes_nothing() {
+            if let Some(mut turn) = turn.filter(|_| !report.changes_nothing()) {
                 let flushed = self.flush_by_turn(&mut turn.progress, workspace);
                 match Box::pin(flushed).await {
                     Ok(snapshot) => report.snapshot = Some(snapshot),
@@ -354,7 +358,6 @@ impl SpaceDaemon {
                     Err(error) => report.not_stored = Some(short_reason(&error.to_string())),
                 }
             }
-            drop(turn);
             report.commits = self.show_commits(&request.id, &job, &tree).await;
             info!(quarantine = %request.id, %workspace, "restored a quarantine");
         }
@@ -363,12 +366,14 @@ impl SpaceDaemon {
         })
     }
 
+    /// Give the files their names, unless this is a dry run. Whoever stores them then has the turn
+    /// of the workspace already.
     async fn restore_files(
         &self,
         request: &RestoreRequest,
         mounted_at: Option<PathBuf>,
         keys: &HasKeys,
-    ) -> Result<(Job, QuarantinedTree, RestoreReport)> {
+    ) -> Result<(Job, QuarantinedTree, RestoreReport, Option<FlushTurn>)> {
         let job = {
             let attached = self.lock_attached().await?;
             attached.check_held(&request.workspace)?;
@@ -388,17 +393,17 @@ impl SpaceDaemon {
         if request.dry_run {
             let missing = self.missing_files(&job, &tree, &edits.changed).await?;
             let report = beside_tasks(|| restore.preview(&missing))?;
-            return Ok((job, tree, report));
+            return Ok((job, tree, report, None));
         }
         let mut contents = Contents::default();
-        let done = self.write_files(&restore, &mut contents, mounted_at);
+        let done = self.write_files(&restore, &mut contents, mounted_at.as_deref());
         let done = done.await;
         // What is left has no name, so nobody sees it. It goes at the latest with the next start.
         if let Err(error) = beside_tasks(|| restore.discard(contents)) {
             warn!(%error, "files that were not restored take space until the next start");
         }
-        let report = done?;
-        Ok((job, tree, report))
+        let (report, turn) = done?;
+        Ok((job, tree, report, Some(turn)))
     }
 
     /// Those of `paths` whose content is neither on this host nor in the bucket.
@@ -420,25 +425,34 @@ impl SpaceDaemon {
         Ok(paths.iter().filter(is_missing).cloned().collect())
     }
 
+    /// Bring the content here, and then give all files their names. That can take long, so other
+    /// flushes of the workspace go on meanwhile, and only the names need its turn.
     async fn write_files(
         &self,
         restore: &Restore<'_>,
         contents: &mut Contents,
-        mounted_at: Option<PathBuf>,
-    ) -> Result<RestoreReport> {
+        mounted_at: Option<&Path>,
+    ) -> Result<(RestoreReport, FlushTurn)> {
         for _ in 0..RESTORE_ATTEMPTS_MAX {
             restore.fetch_missing(contents).await?;
             crash_point();
-            // Bringing them here can have taken long.
-            self.write_back_mounted(mounted_at.as_deref()).await?;
+            let turn = self.flushes.turn(restore.workspace).await;
+            self.write_back_mounted(mounted_at).await?;
             self.lock_attached().await?.check_held(restore.workspace)?;
-            let Some(report) = beside_tasks(|| restore.apply(contents))? else {
+            let Some(mut report) = beside_tasks(|| restore.apply(contents))? else {
                 continue;
             };
             crash_point();
+            // A program can have written to a file just before that was replaced. If the kernel does
+            // not send it now, a later flush finds it.
+            if let Err(error) = self.write_back_mounted(mounted_at).await {
+                warn!(%error, "the last writes to replaced files may still have to come");
+            }
+            beside_tasks(|| restore.settle(contents, &mut report))?;
+            crash_point();
             restore.vfs.store().synced().await?;
             crash_point();
-            return Ok(report);
+            return Ok((report, turn));
         }
         Err(SpaceError::Conflict {
             reason: "programs go on changing the files that are to be restored; try again".into(),
@@ -469,6 +483,31 @@ impl SpaceDaemon {
         Some(commits)
     }
 
+    /// Fail unless a deletion of `id` takes nothing but files away, as far as this host can tell.
+    async fn check_commits(&self, id: &QuarantineId, snapshot: &Blake3Digest) -> Result<()> {
+        let (keys, stop) = self.flushes.keys().await;
+        let checked = async {
+            let job = {
+                let mut attached = self.lock_attached().await?;
+                self.prepare_write(&mut attached).await?;
+                attached.check_may_delete(id)?;
+                attached.quarantine_job(self, &keys)
+            };
+            // Without a record, an earlier attempt has got this far.
+            let Some(record) = job.record(id).await? else {
+                return Ok(());
+            };
+            check_snapshot(id, &record, snapshot)?;
+            let tree = job.tree(&record).await;
+            check_commits_are_kept(id, &job, tree).await
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(super::stopped("the deletion")),
+            checked = Box::pin(checked) => checked,
+        }
+    }
+
     /// Delete one quarantine: its record first, and then its tree on this host.
     ///
     /// The record goes only if it names `snapshot`, which the user was told of. A crash in between
@@ -477,7 +516,11 @@ impl SpaceDaemon {
         &self,
         id: &QuarantineId,
         snapshot: Option<Blake3Digest>,
+        discard_commits: bool,
     ) -> Result<SpaceIpcResponse> {
+        if let Some(snapshot) = snapshot.filter(|_| !discard_commits) {
+            self.check_commits(id, &snapshot).await?;
+        }
         // Nothing is put into quarantine for this workspace meanwhile.
         let _turn = self.flushes.turn(&id.name.workspace).await;
         let (keys, stop) = self.flushes.keys().await;
@@ -569,75 +612,4 @@ fn local_size(vfs: &SpaceVfs, name: &QuarantineName) -> Result<(u64, u64)> {
     };
     vfs.change_shared(count)?;
     Ok((files, bytes))
-}
-
-/// Where the commits of a quarantine are shown, if it has any or should have.
-fn shown_commits(id: &QuarantineId, tree: &QuarantinedTree) -> Option<ShownCommits> {
-    let header = &tree.bundle.header;
-    let has_any = header.linked_tree.is_some() || header.lacks_contribution;
-    has_any.then(|| ShownCommits {
-        refs: format!("{MANAGED_REMOTE}/{}/", id.name),
-        problem: None,
-    })
-}
-
-/// Show what a quarantine contributes. Returns why a part of it is not shown.
-async fn show_contribution(
-    id: &QuarantineId,
-    job: &Job,
-    tree: &QuarantinedTree,
-) -> Result<Option<String>> {
-    if tree.bundle.header.lacks_contribution {
-        return Ok(Some("the host could not store its commits".into()));
-    }
-    let Some(applier) = &job.applier else {
-        return Ok(Some("the Space is not mounted".into()));
-    };
-    let mut linked = tree.bundle.linked_files()?;
-    if job.is_own(id) {
-        // They are in `artifacts/`.
-        linked.artifacts = None;
-    }
-    let bundle = &tree.bundle;
-    let installed = applier.install(bundle, &linked, Large::Fetch).await?;
-    let name = id.name.to_string();
-    let shown = applier.show(&name, Some(bundle), &linked, None).await?;
-    let problem = installed.problem.or(shown.problem);
-    if linked.artifacts.is_none() {
-        return Ok(problem);
-    }
-    let kept = keep_artifacts(&job.vfs, &name).await?;
-    Ok(problem.or(kept))
-}
-
-/// Store the content of the artifacts that are shown below `name` with them, because the bucket
-/// keeps it only for as long as the quarantine is there. Returns why that is not possible.
-async fn keep_artifacts(vfs: &SpaceVfs, name: &str) -> Result<Option<String>> {
-    let mut found = BTreeMap::new();
-    beside_tasks(|| {
-        vfs.change_shared(|change| {
-            for path in change.files(&format!("{CONTRIBUTED_ARTIFACTS}/{name}"))? {
-                let inode = change.inode(&path)?;
-                // That of a small file is part of its entry.
-                let is_in_chunks = |payload: &InodePayload| {
-                    use InodePayload::{Chunked, SingleChunk};
-                    matches!(payload, SingleChunk { .. } | Chunked { .. })
-                };
-                let inode = inode.filter(|inode| {
-                    let payload = inode.remote_payload.as_ref();
-                    payload.is_some_and(is_in_chunks)
-                });
-                found.extend(inode.map(|inode| (path, inode.ino)));
-            }
-            Ok(None::<()>)
-        })
-    })?;
-    for (path, ino) in found {
-        match vfs.store_content(ino).await? {
-            Kept::Here => {}
-            Kept::Nowhere => return Ok(Some(format!("the bucket lacks '{path}'"))),
-            Kept::Unreadable(error) => return Ok(Some(format!("'{path}': {error}"))),
-        }
-    }
-    Ok(None)
 }

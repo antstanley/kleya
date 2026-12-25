@@ -836,9 +836,13 @@ pub enum SpaceQuarantineCommand {
         /// another host needs a grant for the whole Space [default: this host]
         #[arg(long)]
         host: Option<String>,
-        /// Skip the confirmation
+        /// Skip the confirmation. Commits, branches and artifacts that this host has nowhere else
+        /// then prevent the deletion
         #[arg(long)]
         yes: bool,
+        /// Delete those as well
+        #[arg(long)]
+        discard_commits: bool,
     },
 }
 

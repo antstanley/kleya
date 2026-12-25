@@ -40,6 +40,7 @@ impl Machine {
             ipc_version: IPC_VERSION_V1,
             id: listed.id.clone(),
             snapshot: listed.stored.as_ref().map(|stored| stored.snapshot),
+            discard_commits: false,
         })
         .await
     }
