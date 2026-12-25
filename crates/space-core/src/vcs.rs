@@ -382,10 +382,24 @@ mod tests {
                 "[gc]\n\tauto = 2\\\n5 ; seldom\r\n",
                 "[gc]\n\tauto = 0 ; seldom\n",
             ),
+            (
+                "[gc]\r\n\tauto = 2\\\r\n5\r\n\tx = 1\r\n",
+                "[gc]\r\n\tauto = 0\n\tx = 1\r\n",
+            ),
             ("[gc]\n\tauto # x = 0\n", "[gc]\n\tauto = 0 # x = 0\n"),
             ("[gc]\n\tauto = \" 0\"\n", "[gc]\n\tauto = 0\n"),
+            ("[gc]\n\tauto = \"0\r\"\n", "[gc]\n\tauto = 0\n"),
+            // What looks like the beginning of a comment, or like the end of quotes.
+            (
+                "[gc]\n\tauto = \"#\" ; one\n\tauto = \\\" ; two\n\tauto = \"\\\\\" ; three\n",
+                "[gc]\n\tauto = 0 ; one\n\tauto = 0 ; two\n\tauto = 0 ; three\n",
+            ),
             // Only the last one counts.
             ("[a] [gc] auto = 5\n", "[a] [gc]\n\tauto = 0\n"),
+            (
+                "[a \"]\"] [b \"\\\"]\"] [gc] auto = 5\n",
+                "[a \"]\"] [b \"\\\"]\"] [gc]\n\tauto = 0\n",
+            ),
             // The name of the branch has a bracket, and only a comment ends in a backslash.
             (
                 "[branch \"a\\\"]\"] x = 1 ; \\\n[gc]\n\tauto = 5\n",
@@ -417,6 +431,7 @@ mod tests {
             "[gc]\r\n\tauto = 0\r\n",
             "[gc]\n\tauto = \"0\" ; never\n",
             "[gc] auto = \\\n0",
+            "[gc] auto = \\\r\n0",
         ] {
             let right = format!("{rest}{right}");
             assert_eq!(managed(&right), right);
@@ -449,6 +464,9 @@ mod tests {
         ] {
             assert_eq!(managed(other), format!("{other}{rest}"));
         }
+        // Another number is no version.
+        let number = "[core]\n\tcompression = 9\n[x]\n\trepositoryformatversion = 9\n";
+        assert_eq!(managed(number), format!("{number}{MANAGED}"));
         // Git has accepted this one.
         let one = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tnew = x\n";
         let expected = format!("{one}[extensions]\n\trelativeWorktrees = true\n{rest}");

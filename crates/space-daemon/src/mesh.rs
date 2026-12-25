@@ -977,7 +977,7 @@ impl Mesh {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::wire::tests::session_pair;
+    use crate::{bus::tests::Kleyad, wire::tests::session_pair};
     use kleya_ipc::PrivateUnixListener;
     use space_core::{fakes::FakeClock, model::OpId};
 
@@ -1056,6 +1056,50 @@ mod tests {
             assert!(rest.is_on());
             tokio::time::advance(tick).await;
             assert!(!rest.is_on());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_this_host_dialed_ends_when_the_peer_cannot_be_told() {
+        let (kleyad, clock) = (Kleyad::new(), Arc::new(FakeClock::new(NOW)));
+        let mesh = Mesh::new(
+            kleyad.sockets.clone(),
+            SpaceName::new("alpha").unwrap(),
+            kleyad.sockets.control.with_file_name("alpha.sock"),
+            Arc::new(ContentStore::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+        let (ours, theirs) = session_pair(NOW, NOW + 60).await;
+        let (stream, far_end) = UnixStream::pair().unwrap();
+        let client = PeerClient {
+            session: SharedSession::new(kleyad.session),
+            local_grant_expires_at: NOW + 60,
+            clock,
+            next_stream_id: AtomicU64::new(1),
+            control: tokio::sync::Mutex::new(ours.sealer(stream.into_split().1, ROLE_CONTROL, 0)),
+            crypto: Arc::new(ours),
+            reader: tokio::spawn(std::future::pending()),
+            rest: Rest::default(),
+        };
+        let peer = *client.peer();
+        mesh.outbound.lock().await.insert(peer, Arc::new(client));
+        let frame = ControlFrame::AnnounceOpHeads {
+            added: vec![OpId::new("ab".repeat(64)).unwrap()],
+            removed: vec![],
+        };
+        assert_eq!(mesh.announce(&frame).await.unwrap(), 1);
+        let mut opener = theirs.opener(far_end, ROLE_CONTROL, 0);
+        let received = opener.recv(CONTROL_FRAME_BYTES_MAX).await.unwrap();
+        assert_eq!(decode_control(&received.unwrap()).unwrap(), frame);
+        assert_eq!(mesh.outbound_peers().await, BTreeSet::from([peer]));
+
+        drop(opener);
+        assert_eq!(mesh.announce(&frame).await.unwrap(), 0);
+        let since = Instant::now();
+        while !mesh.outbound_peers().await.is_empty() {
+            assert!(since.elapsed() < ANNOUNCE_TIMEOUT, "the session goes on");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

@@ -428,7 +428,7 @@ pub fn descriptor_route_key(desc: &CapabilityDescriptor) -> Result<Option<Blake3
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kleya_ipc::{read_frame, write_frame, PrivateUnixListener, StreamClaimToken};
     use std::time::Duration;
@@ -451,15 +451,15 @@ mod tests {
     }
 
     /// `kleyad` with one session, whose own connection the test answers itself.
-    struct Kleyad {
+    pub(crate) struct Kleyad {
         _dir: tempfile::TempDir,
-        sockets: KleyadSockets,
-        session: DialedSession,
+        pub(crate) sockets: KleyadSockets,
+        pub(crate) session: DialedSession,
         connection: UnixStream,
     }
 
     impl Kleyad {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let run_dir = dir.path().join("run");
             kleya_ipc::ensure_private_dir(&run_dir).unwrap();

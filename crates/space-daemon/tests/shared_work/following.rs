@@ -29,6 +29,12 @@ async fn a_host_looks_by_itself_after_the_mount_and_an_announcement() {
     b.prints(MAIN, &second).await;
     // The clock stands still, so a listing of the directory would never be out of date.
     b.prints("cat shared/claims/task", "mine").await;
+    // The mount can still have caused the look that found the second one.
+    a.sh("cd ws/agent-1; git commit -q --allow-empty -m three")
+        .await;
+    let third = a.sh(HEAD).await;
+    a.publish("agent-1").await;
+    b.prints(MAIN, &third).await;
     a.stop().await;
     b.stop().await;
 }
