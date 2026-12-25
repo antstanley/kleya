@@ -201,8 +201,9 @@ impl<'a> ConfigLines<'a> {
         if self.rest.is_empty() {
             return None;
         }
-        let (line, rest) = self.rest.split_at(logical_line(self.rest).0);
-        assert!(!line.is_empty());
+        let len = logical_line(self.rest).0;
+        assert!(len > 0, "a line has at least one byte");
+        let (line, rest) = self.rest.split_at(len);
         self.rest = rest;
         let mut headers_len = 0;
         while let Some(len) = section_header(&line[headers_len..], &mut self.section) {
@@ -289,7 +290,7 @@ fn value_and_comment(line: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
     let (mut is_quoted, mut is_escaped, mut comment) = (false, false, &line[..0]);
     for (at, byte) in line.iter().enumerate() {
         match byte {
-            b'\r' if line.get(at + 1) == Some(&b'\n') => continue,
+            b'\r' if line.get(at + 1) == Some(&b'\n') => {}
             b'\n' if !is_escaped => break,
             b'\\' if !is_escaped => is_escaped = true,
             b'"' if !is_escaped => is_quoted = !is_quoted,
