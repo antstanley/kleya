@@ -1,6 +1,6 @@
 //! `kleya space recover <name> --shared`: replace the roots of the shared slices that fail.
 
-use super::{count_files, list_lost_files, short_endpoint, utc_minute};
+use super::{list_lost, short_endpoint, utc_minute, without_lost, LostParts};
 use crate::{
     output,
     space::{
@@ -160,18 +160,13 @@ fn describe(plan: &RootPlan) -> Vec<String> {
         lines.push("  no mark is known here, so a newer root may have existed".into());
     }
     if plan.loses() {
-        let from = "a snapshot of it".to_owned();
-        lines.extend(list_lost_files(
-            plan.lost_files_total,
-            &plan.lost_files,
-            &from,
-        ));
-        if plan.lost_parts > 0 {
-            lines.push(format!(
-                "  and all files that {} of its listing named",
-                count_parts(plan.lost_parts)
-            ));
-        }
+        let parts = LostParts {
+            count: plan.lost_parts,
+            of: "its listing",
+            named: "files",
+        };
+        let (total, listed) = (plan.lost_files_total, &plan.lost_files);
+        lines.extend(list_lost(total, listed, &parts, "a snapshot of it"));
     }
     if let Some(newer) = &plan.newer {
         lines.push(format!(
@@ -204,11 +199,6 @@ fn describe_base(plan: &RootPlan) -> Option<String> {
     }
 }
 
-fn count_parts(count: u64) -> String {
-    let noun = if count == 1 { "part" } else { "parts" };
-    format!("{count} {noun}")
-}
-
 /// The question to which only a clear yes lets the worker write.
 fn describe_question(plans: &[RootPlan], space: &str) -> String {
     // Files that only a snapshot lacks which is not restored are lost in any case.
@@ -220,16 +210,7 @@ fn describe_question(plans: &[RootPlan], space: &str) -> String {
             parts.saturating_add(plan.lost_parts),
         )
     });
-    let without = match (files, parts) {
-        (0, 0) => String::new(),
-        (files, 0) => format!(" without {}", count_files(files)),
-        (0, parts) => format!(" without {} of a listing", count_parts(parts)),
-        (files, parts) => format!(
-            " without {} and {} of a listing",
-            count_files(files),
-            count_parts(parts)
-        ),
-    };
+    let without = without_lost(files, parts, "a listing");
     format!(
         "recover the shared data of Space '{space}'{without}? \
          Changes that these snapshots lack are not kept."
@@ -306,6 +287,10 @@ mod tests {
         ] {
             assert!(shown.contains(part), "{part:?} is not in {shown}");
         }
+        (plan.lost_files, plan.lost_files_total) = (Vec::new(), 0);
+        assert!(describe(&plan).contains(
+            &"all files that 1 part of its listing named are lost from a snapshot of it".into()
+        ));
     }
 
     #[test]

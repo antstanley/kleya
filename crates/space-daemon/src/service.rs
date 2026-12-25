@@ -519,6 +519,11 @@ impl SpaceDaemon {
         self.content.publish_chunk(bytes)
     }
 
+    /// Drop every sealed `.snap` that is kept in memory.
+    pub fn forget_snapshots(&self) {
+        self.content.forget_snapshots();
+    }
+
     /// Retain a sealed `.snap` payload for peer `FETCH_SNAPSHOT` streams.
     pub fn publish_snapshot(&self, workspace: &WorkspaceName, bytes: Vec<u8>) -> Blake3Digest {
         self.content.publish_snapshot(workspace, bytes)

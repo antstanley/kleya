@@ -14,12 +14,14 @@ use space_core::{
     authority::{open_record, Accepted, NamedSnapshot, RecordAuthority, COMMIT_SIG_AAD, LEASE_AAD},
     crypto::{s3_keys, verify_space_manifest},
     limits::{RECOVER_FAILURES_MAX, RECOVER_FAILURE_KEYS_BYTES_MAX},
+    merkle::SnapshotBundle,
     model::{
         worker::{LeaseFailureReason, RecordFailure, RecordFailureReason, WorkerResponse},
         Blake3Digest, CommitAttestation, CommitSigningCert, SharedSlice, SpaceManifest,
         StoreCopyWindow, WorkspaceLease, WorkspaceName,
     },
     ports::{LeaseMarkStore, ObjectStore, PutCondition, StoredRecord},
+    snapshot_parts::StoredSnapshot,
     RecordTimeReason, Result, SpaceError,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -258,7 +260,7 @@ impl Checker<'_> {
     }
 
     /// Check that the snapshot of every record that passed is completely stored. Of a
-    /// quarantine record only the `.snap` has to be there.
+    /// quarantine record only the `.snap` objects have to be there.
     async fn check_completeness(&self, findings: &mut Findings) -> Result<()> {
         let mut opened = Vec::new();
         let mut wanted = BTreeSet::new();
@@ -267,9 +269,7 @@ impl Checker<'_> {
             if *digest == empty_workspace_digest() {
                 continue;
             }
-            if named.kind == Kind::Quarantine
-                && read_snapshot_object(self.store, digest).await?.is_some()
-            {
+            if named.kind == Kind::Quarantine && self.has_objects(&named.snapshot).await? {
                 continue;
             }
             let Some(chunks) = self.chunks_of(&named.snapshot).await? else {
@@ -288,26 +288,53 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// The chunks of a snapshot and its parts, or `None` if one of them cannot be read.
+    /// Whether a snapshot can be read and each of its parts is there.
+    async fn has_objects(&self, named: &NamedSnapshot) -> Result<bool> {
+        let Some(bundle) = self.open(named).await? else {
+            return Ok(false);
+        };
+        for part in bundle.header.all_parts() {
+            if read_snapshot_object(self.store, part).await?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn open(&self, named: &NamedSnapshot) -> Result<Option<SnapshotBundle>> {
+        let bytes = read_snapshot_object(self.store, named.digest()).await?;
+        let open = |bytes: Vec<u8>| open_named_snapshot(&self.authority, named, None, &bytes).ok();
+        Ok(bytes.and_then(open))
+    }
+
+    /// The chunks of a snapshot and its parts, or `None` if one of them cannot be read, or if they
+    /// are not what the snapshot of a workspace says.
     async fn chunks_of(&self, named: &NamedSnapshot) -> Result<Option<BTreeSet<Blake3Digest>>> {
-        let open =
-            |named: NamedSnapshot| async move {
-                let bytes = read_snapshot_object(self.store, named.digest()).await?;
-                Ok::<_, SpaceError>(bytes.and_then(|bytes| {
-                    open_named_snapshot(&self.authority, &named, None, &bytes).ok()
-                }))
-            };
-        let Some(bundle) = open(named.clone()).await? else {
+        let Some(top) = self.open(named).await? else {
             return Ok(None);
         };
-        let mut chunks = bundle.chunk_digests();
-        for part in named.parts(&bundle.header) {
-            let Some(part) = open(part).await? else {
+        let mut chunks = top.chunk_digests();
+        let parts = named.parts(&top.header);
+        let mut stored = if named.workspace().is_some() {
+            let Ok(stored) = StoredSnapshot::new(top) else {
+                return Ok(None);
+            };
+            Some(stored)
+        } else {
+            None
+        };
+        for named in parts {
+            let Some(part) = self.open(&named).await? else {
                 return Ok(None);
             };
             chunks.append(&mut part.chunk_digests());
+            let added = stored.as_mut().map(|it| it.add(*named.digest(), part));
+            if added.is_some_and(|added| added.is_err()) {
+                return Ok(None);
+            }
         }
-        Ok(Some(chunks))
+        let is_whole = stored.is_none_or(|stored| stored.whole().is_ok());
+        Ok(is_whole.then_some(chunks))
     }
 
     /// Say on stderr which workspace a refused lease is for: its key holds only a keyed hash.

@@ -229,7 +229,8 @@ fn uploaded_snapshots(line: &Line) -> usize {
     let puts = requests.iter().filter(|r| r.is(Op::Put, "snapshots/"));
     let keys: BTreeSet<&String> = puts.clone().map(|r| &r.key).collect();
     assert_eq!(keys.len(), puts.count(), "a key was used twice");
-    keys.len()
+    assert_eq!(keys.len() % SNAPSHOT_OBJECTS, 0);
+    keys.len() / SNAPSHOT_OBJECTS
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -458,7 +459,9 @@ async fn commit_too_late(lab: &Arc<Lab>, host: &Host) {
             }
             if is_lease {
                 lab.clock.advance(30 * HOUR);
-                assert_eq!(lab.gc().await.unwrap().deleted, 2);
+                // A packlet and the snapshot.
+                let uploaded = 1 + SNAPSHOT_OBJECTS as u64;
+                assert_eq!(lab.gc().await.unwrap().deleted, uploaded);
             }
             Act::Go
         }

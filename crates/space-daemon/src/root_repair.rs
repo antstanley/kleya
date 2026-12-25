@@ -449,9 +449,9 @@ impl Writer<'_> {
         let time = StoreTime::sample(store, authority.access).await?;
         let created_at = time.date_record("snapshots/", Some(&self.lock.grant), None)?;
         let content = SnapshotContent {
-            roots: tree.root.into(),
             parts,
             is_part,
+            ..tree.root.into()
         };
         let parent = plan.base.as_ref().map(|base| base.digest);
         let header = sign_snapshot_header(

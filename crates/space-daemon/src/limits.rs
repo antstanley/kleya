@@ -139,6 +139,15 @@ pub const STREAM_REPLAY_WINDOW_MAX: usize = 4_096;
 /// Maximum unsolicited `BusResponse` frames discarded while awaiting an `OpenStream` reply.
 pub const UNSOLICITED_BUS_FRAMES_MAX: usize = 64;
 
+/// Parts of a snapshot that are read or stored at the same time.
+pub const SNAPSHOT_PARTS_AT_ONCE: usize = 8;
+
+/// How long the peers alone are asked for an object of a snapshot, before the bucket is as well.
+pub const SNAPSHOT_PEER_WAIT: Duration = ATTEMPT_TIMEOUT;
+
+/// How long a peer is not asked for snapshots after the bucket was faster in spite of that.
+pub const SNAPSHOT_PEER_REST: Duration = Duration::from_secs(60);
+
 /// Maximum directory nesting depth traversed during workspace snapshot build/hydration.
 pub const SNAPSHOT_TREE_DEPTH_MAX: usize = 64;
 
@@ -266,6 +275,8 @@ const _: () = assert!(
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW_BYTES as usize);
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(ATTEMPT_TIMEOUT.as_millis() < FETCH_TIMEOUT.as_millis());
+const _: () = assert!(SNAPSHOT_PEER_WAIT.as_millis() < FETCH_TIMEOUT.as_millis());
+const _: () = assert!(FETCH_TIMEOUT.as_millis() < SNAPSHOT_PEER_REST.as_millis());
 const _: () = assert!(ATTEMPT_TOTAL_TIMEOUT.as_millis() <= FETCH_TIMEOUT.as_millis());
 const _: () = assert!(HANDSHAKE_TIMEOUT.as_secs() < PEER_DIAL_TIMEOUT.as_secs());
 const _: () = assert!(PEER_DIAL_TIMEOUT.as_secs() < PEER_REFRESH_SECONDS);

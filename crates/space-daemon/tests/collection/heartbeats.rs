@@ -256,7 +256,8 @@ async fn a_heartbeat_during_a_long_flush_does_not_repeat_it() {
         }
         let snapshot = timeout(PATIENCE, flush).await.unwrap().unwrap().unwrap();
         assert_eq!(host.line.count(Op::Put, "leases/"), 1, "{stop:?}");
-        assert_eq!(host.line.count(Op::Put, "snapshots/"), 1, "{stop:?}");
+        let stored = host.line.count(Op::Put, "snapshots/");
+        assert_eq!(stored, SNAPSHOT_OBJECTS, "{stop:?}");
         let after = lab.stored_lease().await.unwrap();
         assert_eq!((after.epoch, after.root_snapshot), (before.epoch, snapshot));
         assert_eq!(host.state().await, Some(WorkspaceFlushState::Clean));
@@ -403,7 +404,10 @@ async fn files_that_are_no_longer_ignored_get_into_the_quarantine() {
                 .trim_start_matches("snapshots/")
                 .trim_end_matches(".snap");
             let digest = Blake3Digest::from_hex(digest).unwrap();
-            stored.push(lab.files_of(&digest).await.unwrap());
+            let listing = listing_of(lab.disk.as_ref(), &lab.seen(), &digest).await;
+            if !listing.unwrap().header.is_part {
+                stored.push(lab.files_of(&digest).await.unwrap());
+            }
         }
         assert!(stored.contains(&all), "{stored:?}");
         Arc::into_inner(host).unwrap().stop().await;

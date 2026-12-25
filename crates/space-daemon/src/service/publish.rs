@@ -353,6 +353,7 @@ impl SpaceDaemon {
             marks: Arc::clone(&source.marks),
             store: Arc::clone(&source.access.store),
             mesh: Arc::clone(&self.mesh),
+            content: Arc::clone(&self.content),
             grant: source.grant.clone(),
             signer: Arc::clone(&self.member_signer),
             endpoint: source.endpoint,

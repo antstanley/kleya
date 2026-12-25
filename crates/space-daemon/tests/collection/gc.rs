@@ -18,8 +18,11 @@ use tokio::sync::Semaphore;
 /// Part of an error that says that a stored object is the problem.
 const RECOVER_HINT: &str = "Check the Space with `kleya space recover alpha`";
 
+/// Objects that [`put_garbage`] stores: a packlet and those of a snapshot.
+const GARBAGE: usize = 1 + SNAPSHOT_OBJECTS;
+
 /// Put an unreferenced snapshot and packlet into the bucket and return their keys.
-async fn put_garbage(lab: &Lab, seed: u64) -> [String; 2] {
+async fn put_garbage(lab: &Lab, seed: u64) -> [String; GARBAGE] {
     let mut builder = PackletBuilder::new();
     let chunk = content(seed);
     builder
@@ -30,12 +33,14 @@ async fn put_garbage(lab: &Lab, seed: u64) -> [String; 2] {
     let any = PutCondition::Unconditional;
     lab.disk.put(&key, packlet.bytes, any).await.unwrap();
     let snapshot = lab.put_snapshot(&lab.draft(1, &[])).await;
-    [s3_keys::snapshot(&snapshot), key]
+    let top = listing_of(lab.disk.as_ref(), &lab.seen(), &snapshot).await;
+    let part = top.unwrap().header.files_part.unwrap();
+    [s3_keys::snapshot(&snapshot), s3_keys::snapshot(&part), key]
 }
 
 /// Put `parked.bin` where flushes do not see it, so that nothing names its chunk any more, and
 /// let everything stored so far reach the retention age.
-async fn park_and_age(host: &Host, round: u64) -> [String; 2] {
+async fn park_and_age(host: &Host, round: u64) -> [String; GARBAGE] {
     assert_eq!(host.read("agent-1/parked.bin").await, Some(content(2)));
     host.rename("agent-1/parked.bin", "agent-1/target/parked.bin")
         .await;
@@ -165,15 +170,18 @@ async fn unreferenced_objects_are_kept_until_the_retention_age() {
         let writes = (line.count(Op::Put, ""), line.count(Op::Delete, ""));
         assert_eq!(writes, (0, 0));
         let swept = lab.gc().await.unwrap();
-        assert_eq!((found.deleted, swept.deleted), (0, 2 * u64::from(old)));
+        assert_eq!(
+            (found.deleted, swept.deleted),
+            (0, GARBAGE as u64 * u64::from(old))
+        );
         assert_eq!(found.retained_recent, swept.retained_recent);
         assert_eq!(
             (&found.snapshots, &found.packlets),
             (&swept.snapshots, &swept.packlets)
         );
-        assert_eq!(swept.snapshots.len(), usize::from(old));
-        assert_eq!(swept.retained_recent, 2 * u64::from(!old));
-        assert_eq!(stored(&lab, &garbage).await, 2 * usize::from(!old));
+        assert_eq!(swept.snapshots.len(), SNAPSHOT_OBJECTS * usize::from(old));
+        assert_eq!(swept.retained_recent, GARBAGE as u64 * u64::from(!old));
+        assert_eq!(stored(&lab, &garbage).await, GARBAGE * usize::from(!old));
         for key in &garbage {
             lab.delete(key).await;
         }
@@ -199,8 +207,11 @@ async fn an_object_that_reaches_the_retention_age_during_a_run_is_kept() {
         std::future::ready(Act::Go)
     });
     let collected = lab.gc_over(&line, false).await.unwrap();
-    assert_eq!((collected.deleted, collected.retained_recent), (0, 2));
-    assert_eq!(stored(&lab, &garbage).await, 2);
+    assert_eq!(
+        (collected.deleted, collected.retained_recent),
+        (0, GARBAGE as u64)
+    );
+    assert_eq!(stored(&lab, &garbage).await, GARBAGE);
 }
 
 /// Number of `keys` that are stored.
@@ -311,13 +322,13 @@ async fn gc_stops_before_deleting() {
         assert_eq!(line.count(Op::Delete, ""), 0, "request {number}: {err}");
         lab.delete(s3_keys::git_lock()).await;
     }
-    assert_eq!(lab.gc().await.unwrap().deleted, 2);
+    assert_eq!(lab.gc().await.unwrap().deleted, GARBAGE as u64);
     assert_eq!(stored(&lab, &garbage).await, 0);
     host.stop().await;
 }
 
 /// Snapshot named by the only quarantine record.
-async fn quarantined(lab: &Lab) -> Blake3Digest {
+pub(super) async fn quarantined(lab: &Lab) -> Blake3Digest {
     let keys = lab.keys("quarantine/").await;
     assert_eq!(keys.len(), 1);
     let sealed = lab.disk.get(&keys[0]).await.unwrap().unwrap().bytes;
@@ -392,7 +403,10 @@ async fn gc_renews_its_lock_in_time() {
                 Act::Go
             }
         });
-        assert_eq!(lab.gc_over(&line, false).await.unwrap().deleted, 2);
+        assert_eq!(
+            lab.gc_over(&line, false).await.unwrap().deleted,
+            GARBAGE as u64
+        );
         // Afterwards it is written once more, to release it.
         let requests = line.requests();
         let mut later = requests.iter();
@@ -427,7 +441,7 @@ async fn gc_ends_with_its_grant() {
         });
         let result = lab.gc_over(&line, false).await;
         if finishes {
-            assert_eq!(result.unwrap().deleted, 2);
+            assert_eq!(result.unwrap().deleted, GARBAGE as u64);
             continue;
         }
         let err = result.unwrap_err();
@@ -497,7 +511,7 @@ async fn the_lock_is_kept_during_a_request_that_outlasts_it() {
             rival_lab.gc_over(&rival_line, false).await
         });
         let collected = lab.gc_over(&line, false).await;
-        assert_eq!(collected.unwrap().deleted, 2, "{op:?}");
+        assert_eq!(collected.unwrap().deleted, GARBAGE as u64, "{op:?}");
         let refused = rival.await.unwrap().unwrap_err();
         assert!(matches!(refused, SpaceError::Conflict { .. }), "{refused}");
         assert!(line.count(Op::Put, s3_keys::git_lock()) >= 10, "{op:?}");
@@ -547,7 +561,7 @@ async fn a_renewal_may_wait_for_the_request_that_it_runs_beside() {
             stuck.push(op);
             continue;
         };
-        assert_eq!(collected.unwrap().deleted, 2, "{op:?}");
+        assert_eq!(collected.unwrap().deleted, GARBAGE as u64, "{op:?}");
         assert_eq!(lock_writes(&line), 3, "{op:?}");
     }
     assert_eq!(stuck, [], "collections that never ended");
@@ -600,7 +614,10 @@ async fn a_renewal_is_completed_if_the_request_beside_it_ends_first() {
         async move { act }
     });
     let started = tokio::time::Instant::now();
-    assert_eq!(lab.gc_over(&line, false).await.unwrap().deleted, 2);
+    assert_eq!(
+        lab.gc_over(&line, false).await.unwrap().deleted,
+        GARBAGE as u64
+    );
     // The renewal began after five seconds and took ten. It is due again after that.
     let took = Duration::from_secs(3 * GIT_LOCK_RENEW_SECONDS);
     assert_eq!(started.elapsed(), took);
@@ -658,7 +675,10 @@ async fn a_request_that_begins_late_does_not_put_off_the_renewal() {
             Act::Go
         }
     });
-    assert_eq!(lab.gc_over(&line, false).await.unwrap().deleted, 2);
+    assert_eq!(
+        lab.gc_over(&line, false).await.unwrap().deleted,
+        GARBAGE as u64
+    );
     let written = renewed_at.lock().unwrap().clone();
     assert_eq!(written.len(), 3);
     let renewed_after = Duration::from_secs(GIT_LOCK_RENEW_SECONDS);
@@ -741,7 +761,7 @@ async fn a_deletion_does_not_go_out_after_the_lock_has_ended() {
         });
         let collected = lab.gc_over(&line, false).await;
         if !taken_over {
-            assert_eq!(collected.unwrap().deleted, 2);
+            assert_eq!(collected.unwrap().deleted, GARBAGE as u64);
             continue;
         }
         let err = collected.unwrap_err();

@@ -19,6 +19,7 @@ use space_core::{
         CurrentLease, FlushOutcome, FlushStart, GitRefLockManager, HeldLease, WorkspaceLeaseManager,
     },
     limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1},
+    lost_files::SnapshotTree,
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, IrohEndpointId, KeyId,
@@ -31,6 +32,7 @@ use space_core::{
     record_time::RecordTime,
     shared::RootPosition,
     slices::DEFAULT_SPACEIGNORE_PATTERNS,
+    snapshot_parts::seal_snapshot,
     SpaceError,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -698,36 +700,33 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
     // Encode & decode SnapshotBundle.
     let dir_entries = vec![indexed.entry.clone()];
     let root_tree = hash_directory(&dir_entries).unwrap();
-    let snap_hdr = sign_snapshot_header(
-        &kp_eu,
-        root.space_id(),
-        SliceKind::LeasedWorkspace,
-        Some(ws.clone()),
-        1,
-        1,
-        None,
-        root_tree,
-        clock.now_unix(),
-        node_eu,
-        Some(grant_eu.clone()),
-    )
-    .unwrap();
-    let mut dirs = BTreeMap::new();
-    dirs.insert(root_tree, dir_entries);
-    let mut manifests = BTreeMap::new();
-    if let Some((m_b3, m_refs)) = indexed.manifest {
-        manifests.insert(m_b3, m_refs);
-    }
-    let snap_bytes = encode_snapshot(
-        &keys,
-        &SnapshotBundle {
-            header: snap_hdr,
-            directories: dirs,
-            manifests,
-        },
-    )
-    .unwrap();
-    let snap_b3 = Blake3Digest::hash(&snap_bytes);
+    let tree = SnapshotTree {
+        roots: root_tree.into(),
+        directories: BTreeMap::from([(root_tree, dir_entries)]),
+        manifests: indexed.manifest.into_iter().collect(),
+    };
+    let sealed = seal_snapshot(&keys, &tree, |content| {
+        sign_snapshot_header(
+            &kp_eu,
+            root.space_id(),
+            SliceKind::LeasedWorkspace,
+            Some(ws.clone()),
+            1,
+            1,
+            None,
+            content,
+            clock.now_unix(),
+            node_eu,
+            Some(grant_eu.clone()),
+        )
+    });
+    let sealed = sealed.unwrap();
+    let (snap_bytes, snap_b3) = (sealed.top, sealed.digest);
+    let files = sealed.parts.values().next().unwrap();
+    assert_eq!(
+        decode_snapshot(&keys, files).unwrap().directories,
+        tree.directories
+    );
     let named_by = LeaseMark {
         epoch: 1,
         updated_at: clock.now_unix(),

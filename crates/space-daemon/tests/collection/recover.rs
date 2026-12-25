@@ -325,7 +325,7 @@ async fn the_list_of_lost_files_is_limited_and_its_digest_is_not() {
     lab.put_back(meta, bytes).await;
     let err = lab.ask(ACCEPT_LOSS, Some(plan.confirmed())).await;
     let reason = worker_io(&err.unwrap_err());
-    assert!(reason.contains("the list of lost files"), "{reason}");
+    assert!(reason.contains("what is lost"), "{reason}");
     lab.clock.advance(1);
     lab.repair(ACCEPT_LOSS).await.unwrap();
     let expected = files(&[("last", &last)]);
@@ -412,7 +412,7 @@ async fn recover_compares_the_list_of_lost_files() {
         }
         let applied = lab.ask(options, Some(plan.confirmed())).await;
         let reason = worker_io(&applied.unwrap_err());
-        assert!(reason.contains("the list of lost files"), "{reason}");
+        assert!(reason.contains("what is lost"), "{reason}");
         lab.clock.advance(1);
     }
     d.host.stop().await;
@@ -633,10 +633,6 @@ async fn a_repair_keeps_contributions_and_lists_their_lost_files() {
     assert_eq!(plan.lost_files, ["artifacts/lost.bin"]);
 
     let done = into_recovered(lab.repair(ACCEPT_LOSS).await.unwrap());
-    let key = s3_keys::snapshot(&done.1);
-    let stored = lab.disk.get(&key).await.unwrap().unwrap();
-    let mut bundle = decode_snapshot(&lab.seen(), &stored.bytes).unwrap();
-    bundle.header.root_tree = bundle.header.linked_tree.expect("a linked tree");
-    let rest = read_files(&bundle, &lab.chunks().await).unwrap();
-    assert_eq!(rest, files(&[("artifacts/kept.bin", &content(2))]));
+    let rest = linked_files_of(lab.disk.as_ref(), &lab.seen(), &done.1).await;
+    assert_eq!(rest.unwrap(), files(&[("artifacts/kept.bin", &content(2))]));
 }

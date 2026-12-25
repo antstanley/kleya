@@ -11,7 +11,7 @@ use space_core::{
 use space_nfs::{ChunkOrigin, EncryptedLocalStore};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
 };
 use tokio::sync::Notify;
 use zeroize::Zeroize;
@@ -35,13 +35,25 @@ impl Drop for ActiveCreds {
     }
 }
 
+/// Sealed objects of the newest snapshot of a workspace, in the order in which they are needed.
+struct KeptSnapshot {
+    workspace: WorkspaceName,
+    objects: Vec<(Blake3Digest, Vec<u8>)>,
+}
+
+impl KeptSnapshot {
+    fn size(&self) -> usize {
+        self.objects.iter().map(|(_, bytes)| bytes.len()).sum()
+    }
+}
+
 /// Content-addressed chunks (encrypted `NVMe` cache), sealed snapshots, zeroizing credentials,
 /// and peer control-frame state.
 #[derive(Default)]
 pub struct ContentStore {
     local: RwLock<Option<Arc<EncryptedLocalStore>>>,
-    /// The newest sealed snapshot of each workspace that was flushed here.
-    snapshots: Mutex<BTreeMap<WorkspaceName, (Blake3Digest, Vec<u8>)>>,
+    /// The newest snapshots that were stored or read here, the one that came last at the end.
+    snapshots: Mutex<VecDeque<KeptSnapshot>>,
     creds: Mutex<Option<ActiveCreds>>,
     control_log: Mutex<VecDeque<(IrohEndpointId, ControlFrame)>>,
     revoked_generation: Mutex<Option<u64>>,
@@ -85,21 +97,66 @@ impl ContentStore {
         Ok(digest)
     }
 
-    /// Retain the newest sealed `.snap` of a workspace for peer `FETCH_SNAPSHOT` streams, in place
-    /// of the one before. Peers that find none here read it from the bucket, so one that takes too
-    /// much memory with the others is not kept.
+    /// Retain a sealed `.snap` of a workspace that has no other parts. See
+    /// [`Self::keep_snapshot`].
     pub fn publish_snapshot(&self, workspace: &WorkspaceName, bytes: Vec<u8>) -> Blake3Digest {
         let digest = Blake3Digest::hash(&bytes);
-        let mut newest = self
-            .snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        newest.remove(workspace);
-        let others: usize = newest.values().map(|(_, bytes)| bytes.len()).sum();
-        if others.saturating_add(bytes.len()) <= SNAPSHOT_DECOMPRESSED_BYTES_MAX {
-            newest.insert(workspace.clone(), (digest, bytes));
-        }
+        self.keep_snapshot(workspace, &[digest], BTreeMap::from([(digest, bytes)]));
         digest
+    }
+
+    /// Retain the newest snapshot of a workspace in place of the one before, for peer
+    /// `FETCH_SNAPSHOT` streams and because the next one has most of its parts.
+    ///
+    /// `objects` are the digests of the snapshot and its parts, what is needed most first. They are
+    /// taken from `new`, or from what is kept of the workspace. Whoever finds one missing reads it
+    /// from the bucket. So if all of them take too much memory, the last ones are not kept, and
+    /// then the snapshots of other workspaces that were not used for longest.
+    pub(crate) fn keep_snapshot(
+        &self,
+        workspace: &WorkspaceName,
+        objects: &[Blake3Digest],
+        mut new: BTreeMap<Blake3Digest, Vec<u8>>,
+    ) {
+        let mut kept = self.lock_snapshots();
+        let before = kept.iter().position(|it| it.workspace == *workspace);
+        let before = before.and_then(|at| kept.remove(at));
+        for (digest, bytes) in before.into_iter().flat_map(|before| before.objects) {
+            new.entry(digest).or_insert(bytes);
+        }
+        let objects = objects.iter();
+        let objects = objects.filter_map(|digest| new.remove_entry(digest));
+        let mut newest = KeptSnapshot {
+            workspace: workspace.clone(),
+            objects: objects.collect(),
+        };
+        while newest.size() > SNAPSHOT_DECOMPRESSED_BYTES_MAX {
+            newest.objects.pop();
+        }
+        kept.push_back(newest);
+        while kept.iter().map(KeptSnapshot::size).sum::<usize>() > SNAPSHOT_DECOMPRESSED_BYTES_MAX {
+            kept.pop_front();
+        }
+        assert!(kept.back().is_some_and(|it| it.workspace == *workspace));
+    }
+
+    /// A sealed `.snap` that is kept in memory.
+    #[must_use]
+    pub fn kept_snapshot(&self, digest: &Blake3Digest) -> Option<Vec<u8>> {
+        let kept = self.lock_snapshots();
+        let mut objects = kept.iter().flat_map(|it| &it.objects);
+        let found = objects.find(|(of, _)| of == digest);
+        found.map(|(_, bytes)| bytes.clone())
+    }
+
+    /// Drop every retained snapshot, as if none had fitted into the memory.
+    pub fn forget_snapshots(&self) {
+        self.lock_snapshots().clear();
+    }
+
+    fn lock_snapshots(&self) -> MutexGuard<'_, VecDeque<KeptSnapshot>> {
+        let kept = self.snapshots.lock();
+        kept.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Install decrypted session credentials into memory unless `generation` was already revoked.
@@ -185,10 +242,7 @@ impl ContentStore {
     /// Drop every retained snapshot, detach the local store, and zeroize active credentials.
     pub fn clear(&self) {
         self.set_local(None);
-        self.snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.lock_snapshots().clear();
         let _ = self
             .creds
             .lock()
@@ -299,9 +353,84 @@ impl ContentSource for ContentStore {
     }
 
     async fn snapshot(&self, digest: &Blake3Digest) -> Option<Vec<u8>> {
-        let newest = self.snapshots.lock();
-        let newest = newest.unwrap_or_else(PoisonError::into_inner);
-        let mut found = newest.values().filter(|(of, _)| of == digest);
-        found.next().map(|(_, bytes)| bytes.clone())
+        self.kept_snapshot(digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: usize = SNAPSHOT_DECOMPRESSED_BYTES_MAX;
+
+    fn name(workspace: &str) -> WorkspaceName {
+        WorkspaceName::new(workspace).unwrap()
+    }
+
+    /// Objects of these sizes. The digests are made up.
+    fn objects(first: u8, sizes: &[usize]) -> Vec<(Blake3Digest, Vec<u8>)> {
+        let objects = (first..).zip(sizes);
+        objects
+            .map(|(n, size)| (Blake3Digest::from_bytes([n; 32]), vec![n; *size]))
+            .collect()
+    }
+
+    fn keep(store: &ContentStore, workspace: &str, objects: &[(Blake3Digest, Vec<u8>)]) {
+        let digests: Vec<_> = objects.iter().map(|(digest, _)| *digest).collect();
+        let new = objects.iter().cloned().collect();
+        store.keep_snapshot(&name(workspace), &digests, new);
+    }
+
+    fn kept(store: &ContentStore, objects: &[(Blake3Digest, Vec<u8>)]) -> Vec<bool> {
+        let is_kept = |(digest, bytes): &(Blake3Digest, Vec<u8>)| {
+            let found = store.kept_snapshot(digest);
+            assert!(found.is_none() || found.as_ref() == Some(bytes));
+            found.is_some()
+        };
+        objects.iter().map(is_kept).collect()
+    }
+
+    #[test]
+    fn the_next_snapshot_keeps_the_parts_that_it_has_as_well() {
+        let store = ContentStore::new();
+        let all = objects(1, &[10, 20, 30, 40]);
+        keep(&store, "a", &all[..3]);
+        assert_eq!(kept(&store, &all), [true, true, true, false]);
+        // The new one has a new top and the second of the parts. It is not told their bytes.
+        let next = [all[3].0, all[2].0, Blake3Digest::from_bytes([9; 32])];
+        store.keep_snapshot(&name("a"), &next, all[3..].iter().cloned().collect());
+        assert_eq!(kept(&store, &all), [false, false, true, true]);
+        store.clear();
+        assert_eq!(kept(&store, &all), [false; 4]);
+    }
+
+    #[test]
+    fn what_is_needed_least_is_not_kept_if_a_snapshot_is_too_large() {
+        for (last, is_kept) in [(MAX - 101, true), (MAX - 100, true), (MAX - 99, false)] {
+            let store = ContentStore::new();
+            let all = objects(1, &[60, 40, last]);
+            keep(&store, "a", &all);
+            assert_eq!(kept(&store, &all), [true, true, is_kept], "{last}");
+        }
+    }
+
+    #[test]
+    fn the_workspace_that_was_not_used_for_longest_gives_way() {
+        let store = ContentStore::new();
+        let (a, b, c) = (
+            objects(1, &[MAX / 2]),
+            objects(2, &[MAX / 4]),
+            objects(3, &[MAX / 4]),
+        );
+        keep(&store, "a", &a);
+        keep(&store, "b", &b);
+        keep(&store, "c", &c);
+        assert!([&a, &b, &c].iter().all(|it| kept(&store, it) == [true]));
+        // Used again, so another one is the oldest.
+        keep(&store, "a", &a);
+        let d = objects(4, &[1]);
+        keep(&store, "d", &d);
+        assert_eq!(kept(&store, &b), [false]);
+        assert!([&a, &c, &d].iter().all(|it| kept(&store, it) == [true]));
     }
 }

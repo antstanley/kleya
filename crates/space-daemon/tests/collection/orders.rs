@@ -227,6 +227,8 @@ struct Tally {
     beside: u64,
     /// Files whose local extents were given up.
     reclaimed: u64,
+    /// Parts of the contributions that flushes have confirmed.
+    parts: u64,
 }
 
 struct World {
@@ -244,6 +246,11 @@ struct World {
     breaks: bool,
     /// What the host of the running flush serves, and the files that were written meanwhile.
     beside: Option<(Arc<SpaceVfs>, Files)>,
+    /// Whether the grants name the workspace, so that hosts contribute artifacts with it.
+    contributes: bool,
+    /// What the snapshot of the lease contributed when the running flush began, unless that
+    /// lease is refused.
+    contributed: Files,
     next_content: u64,
     tally: Tally,
     log: Vec<String>,
@@ -252,11 +259,19 @@ struct World {
 impl World {
     async fn new(seed: u64) -> Self {
         let lab = Lab::new(0xE0).await;
+        let contributes = seed % 2 == 1;
+        let hosts = if contributes {
+            [lab.contributor().await, lab.contributor().await]
+        } else {
+            [lab.host().await, lab.host().await]
+        };
         Self {
             seed,
             random: Random(seed),
-            hosts: [Arc::new(lab.host().await), Arc::new(lab.host().await)],
+            hosts: hosts.map(Arc::new),
             lab,
+            contributes,
+            contributed: Files::new(),
             holds: [false; 2],
             confirmed: Default::default(),
             collection: None,
@@ -333,9 +348,30 @@ impl World {
         }
     }
 
+    /// Contribute some artifacts, often so many that they become a part.
+    async fn contribute(&mut self, host: usize) {
+        if !self.contributes {
+            return;
+        }
+        let count = self.random.pick(&[0, 1, 12, 30, 40]);
+        for _ in 0..count {
+            self.next_content += 1;
+            let (key, bytes) = (self.next_content, content(self.next_content));
+            self.hosts[host]
+                .put(&format!("artifacts/{key}"), &bytes[..1_000])
+                .await;
+        }
+        self.log.push(format!("{host} contributes {count}"));
+    }
+
     /// Start a flush that runs one request at a time. It may send its lease late, or lose its
     /// connection at that request, which then takes effect or does not.
     async fn start_flush(&mut self, host: usize) {
+        self.contribute(host).await;
+        self.contributed = Files::new();
+        if self.contributes && self.lab.lease_is_in_time().await {
+            self.contributed = self.lab.contributed().await.unwrap_or_default();
+        }
         let breaks = self.random.below(4) == 0;
         let at_break = self.random.pick(&[Act::LoseAnswer, Act::Fail]);
         let broken = Arc::new(AtomicBool::new(false));
@@ -458,6 +494,7 @@ impl World {
                 );
                 if lease.root_snapshot == snapshot && is_clean {
                     assert_eq!(files.as_ref(), Ok(&shown), "{}", self.history());
+                    self.assert_contributions_are_kept().await;
                 }
                 self.confirmed[host] = files.unwrap_or(shown);
                 // After hydrating again its files are unmodified ones, which it carries.
@@ -487,6 +524,20 @@ impl World {
             Err(err) if gate.outlasted(&err) => {}
             Err(err) => panic!("{err} after {}", self.history()),
         }
+    }
+
+    /// Nobody deletes an artifact here, so each snapshot has all that the one before it had.
+    async fn assert_contributions_are_kept(&mut self) {
+        if !self.contributes {
+            return;
+        }
+        let now = self.lab.contributed().await.unwrap();
+        for (path, bytes) in &self.contributed {
+            assert_eq!(now.get(path), Some(bytes), "{path}: {}", self.history());
+        }
+        let digest = self.lab.stored_lease().await.unwrap().root_snapshot;
+        let top = listing_of(self.lab.disk.as_ref(), &self.lab.seen(), &digest).await;
+        self.tally.parts += top.unwrap().header.parts.len() as u64;
     }
 
     /// Stop the running flush somewhere, let a little time pass, and run a collection.
@@ -798,6 +849,7 @@ async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
         total.noticed += tally.noticed;
         total.beside += tally.beside;
         total.reclaimed += tally.reclaimed;
+        total.parts += tally.parts;
     }
     println!("{total:?} in {worlds} histories");
     if worlds >= WORLDS {
@@ -809,6 +861,8 @@ async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
             total.resumed,
             total.beside,
             total.reclaimed,
+            // Only every other history has contributions.
+            2 * total.parts,
         ];
         assert!(least.iter().all(|count| *count >= WORLDS), "{total:?}");
         assert!(total.quarantined > 0 && total.noticed > 0, "{total:?}");
@@ -1020,6 +1074,9 @@ impl Short {
             let digest = Blake3Digest::hash(&bytes);
             let header = decode_snapshot(&self.lab.auth.keys, &bytes).unwrap().header;
             assert!(meta.stored_at_unix <= header.created_at + longest);
+            if header.is_part {
+                continue;
+            }
             if self.lab.files_of(&digest).await.is_ok() {
                 newest = newest.max(Some((header.epoch, header.created_at, digest)));
             }

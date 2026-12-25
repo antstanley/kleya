@@ -348,6 +348,9 @@ impl SpaceDaemon {
             return Ok(changed_meanwhile());
         };
         begun.snapshot.known_roots = known_roots;
+        // Any other snapshot may lack one: it was refused, or could not be confirmed.
+        let is_confirmed = job.held.lease().root_snapshot == job.confirmed;
+        begun.snapshot.reuses_parts = is_confirmed && !is_refused;
         let until_ns = begun.capture.until_ns;
         let stored = store_snapshot(&begun.snapshot, begun.capture, progress).await?;
         if let Some(snapshot) = &stored.snapshot {
@@ -484,6 +487,7 @@ impl SpaceDaemon {
             seq,
             parent_snapshot: Some(job.confirmed).filter(is_stored),
             known_roots: None,
+            reuses_parts: false,
             linked: self.linked_job(job, unrestored),
             host_endpoint: job.host_endpoint,
         };

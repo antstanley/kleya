@@ -5,6 +5,7 @@ use super::{
     paths::stage,
 };
 use crate::{
+    content::ContentStore,
     contributions::{
         apply::Applier,
         reader::RepoReader,
@@ -15,7 +16,7 @@ use crate::{
     lease_marks::LeaseMarksFile,
     mesh::Mesh,
     snapshot_build::{store_chunks, Subject, UploadProgress, Uploader},
-    snapshot_sync::fetch_named,
+    snapshot_sync::{fetch_named, SnapshotSource},
 };
 use serde::{de::DeserializeOwned, Serialize};
 use space_core::{
@@ -79,6 +80,8 @@ pub struct SliceJob {
     pub store: Arc<dyn ObjectStore>,
     /// Peers.
     pub mesh: Arc<Mesh>,
+    /// Snapshots that this host keeps in memory.
+    pub content: Arc<ContentStore>,
     /// Grant of this host.
     pub grant: SpaceGrant,
     /// Its key.
@@ -362,7 +365,9 @@ impl SliceJob {
 
     pub(super) async fn fetch(&self, named: &NamedSnapshot) -> Result<SnapshotBundle> {
         let authority = self.authority();
-        fetch_named(&self.mesh, self.store.as_ref(), &authority, named).await
+        let store = self.store.as_ref();
+        let source = SnapshotSource::with_peers(&self.mesh, &self.content, store).await;
+        fetch_named(&source, &authority, named).await
     }
 
     /// Run `work` on a thread that may wait for the disk.
@@ -562,9 +567,9 @@ impl SliceJob {
         let not_before = replaced.map(|root| root.updated_at);
         let created_at = time.date_record("snapshots/", Some(&self.grant), not_before)?;
         let content = SnapshotContent {
-            roots: tree.root.into(),
             parts,
             is_part,
+            ..tree.root.into()
         };
         let parent = replaced.map(|root| root.root_snapshot).filter(|_| !is_part);
         let (id, by, grant) = (self.config.space_id, self.endpoint, self.grant.clone());

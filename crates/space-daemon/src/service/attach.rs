@@ -14,7 +14,7 @@ use crate::{
     local_store::LocalStore,
     peers::PeerSource,
     records::read_manifest,
-    snapshot_sync::{load_snapshot, LoadedSnapshot},
+    snapshot_sync::{load_snapshot, LoadedSnapshot, SnapshotSource},
     sources::S3Access,
     store_time::SampledStore,
     wire::PeerAuth,
@@ -787,8 +787,9 @@ impl SpaceDaemon {
             commit_signer = Some(self.mint_commit_signer(attached, workspace, epoch).await?);
         }
         let authority = attached.authority(&attached.subkeys);
-        let loaded = load_snapshot(&self.mesh, attached.store.as_ref(), &authority, &lease);
-        let loaded = loaded.await?;
+        let store = attached.store.as_ref();
+        let source = SnapshotSource::with_peers(&self.mesh, &self.content, store).await;
+        let loaded = load_snapshot(&source, &authority, &lease).await?;
         attached.hold_workspace(lease, (mode, taken_at), loaded, commit_signer)?;
         crash_point();
         Ok(())
@@ -869,13 +870,14 @@ impl AttachedSpace {
         let workspace = &lease.lease().workspace.clone();
         // A workspace without a snapshot was never shown to anybody.
         let unrestored = loaded.roots.map_or(b"".as_slice(), |roots| {
-            let has_contribution = roots.linked_tree.is_some();
-            let left = if has_contribution {
-                Unrestored::All
+            if roots.has_linked() {
+                Unrestored::All.mark()
+            } else if roots.lacks_contribution {
+                // What this host has shown may be all that is left of it, so it stays.
+                b""
             } else {
-                Unrestored::Shown
-            };
-            left.mark()
+                Unrestored::Shown.mark()
+            }
         });
         let active = ActiveLease {
             confirmed: lease.lease().root_snapshot,

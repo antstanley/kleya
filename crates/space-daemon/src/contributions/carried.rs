@@ -52,9 +52,7 @@ impl Carried {
     /// Read them from a snapshot.
     pub fn read(bundle: &SnapshotBundle) -> Result<Self> {
         let mut carried = Self::default();
-        let root = bundle.header.linked_tree.as_ref();
-        let entries = root.and_then(|root| bundle.directories.get(root));
-        for entry in entries.into_iter().flatten() {
+        for entry in bundle.linked_entries()? {
             let InodePayload::Dir { children_blake3 } = &entry.payload else {
                 continue;
             };

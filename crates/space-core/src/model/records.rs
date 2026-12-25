@@ -876,16 +876,33 @@ pub struct SnapshotHeader {
     pub parent_snapshot: Option<Blake3Digest>,
     /// Root directory `children_blake3` digest.
     pub root_tree: Blake3Digest,
-    /// Digest of a directory that belongs to the workspace but lies outside `ws/<ws>/`: its Git
-    /// worktree state, its current commit and the contribution of its writer. Only a
-    /// `LeasedWorkspace` snapshot has one.
+    /// Digest of the whole contribution of the writer of a workspace: its current commit, and what
+    /// it adds to `repo/` and `artifacts/`. Whoever has read all `parts` gets this digest, or has
+    /// not got all of it. Only a `LeasedWorkspace` snapshot has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_tree: Option<Blake3Digest>,
-    /// Snapshots whose files belong to this one as well, in ascending order. Only a `UnionCas`
-    /// snapshot has any: most of its files never change, so not each one has to list them again.
+    /// Digest of the directory with the Git worktree state of the workspace, which is only for its
+    /// next holder. `files_part` lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_tree: Option<Blake3Digest>,
+    /// Whether the writer has a contribution that it could neither store nor take from the snapshot
+    /// before. Nobody may take that for a contribution without branches and files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lacks_contribution: bool,
+    /// Digest of the directory with that part of the contribution which this snapshot lists itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_tree: Option<Blake3Digest>,
+    /// Snapshot that lists the files of the workspace, `root_tree` and `worktree_tree`. Every
+    /// `LeasedWorkspace` snapshot that is no part has one, so that other hosts can read a
+    /// contribution without that list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_part: Option<Blake3Digest>,
+    /// Snapshots whose files belong to this one as well, in ascending order: files of the slice for
+    /// `UnionCas`, and of the contribution for `LeasedWorkspace`. Most of them never change, so not
+    /// each snapshot has to list them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Blake3Digest>,
-    /// Whether this is such a part. It has none itself, and no record can name it.
+    /// Whether this is a part of another snapshot. It has none itself, and no record can name it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_part: bool,
     /// Unix creation timestamp.
@@ -914,11 +931,11 @@ impl SnapshotHeader {
         if !is_sorted
             || self.parts.len() > LISTING_PARTS_MAX
             || (has_parts && self.is_part)
-            || ((has_parts || self.is_part) && self.slice != SliceKind::UnionCas)
+            || ((has_parts || self.is_part) && self.slice == SliceKind::Coord)
         {
             return Err(SpaceError::Validation {
                 reason: format!(
-                    "only a union-cas snapshot can have parts: at most {LISTING_PARTS_MAX}, in \
+                    "a coord snapshot has no parts, and others at most {LISTING_PARTS_MAX}, in \
                      order, that have none themselves"
                 ),
             });
@@ -931,11 +948,20 @@ impl SnapshotHeader {
                             .into(),
                     });
                 }
+                self.validate_listings()?;
             }
             SliceKind::UnionCas | SliceKind::Coord => {
-                if self.linked_tree.is_some() {
+                let only_of_workspaces = [
+                    self.linked_tree,
+                    self.worktree_tree,
+                    self.listed_tree,
+                    self.files_part,
+                ];
+                if self.lacks_contribution || only_of_workspaces.iter().any(Option::is_some) {
                     return Err(SpaceError::Validation {
-                        reason: "only a leased-workspace snapshot can have a linked_tree".into(),
+                        reason: "only a leased-workspace snapshot can have a linked_tree, \
+                                 worktree_tree, listed_tree or files_part, or lack a contribution"
+                            .into(),
                     });
                 }
                 if self.workspace.is_some() || self.epoch != 0 {
@@ -951,6 +977,51 @@ impl SnapshotHeader {
             }
         }
         Ok(())
+    }
+
+    /// Check which listings the snapshot of a workspace, or a part of it, names.
+    fn validate_listings(&self) -> Result<()> {
+        let invalid = |reason: &str| {
+            Err(SpaceError::Validation {
+                reason: reason.into(),
+            })
+        };
+        if self.lacks_contribution && self.linked_tree.or(self.worktree_tree).is_some() {
+            return invalid("a snapshot that lacks its contribution names none");
+        }
+        if self.is_part {
+            let others = self.linked_tree.or(self.listed_tree).or(self.files_part);
+            return if others.is_none() && !self.lacks_contribution {
+                Ok(())
+            } else {
+                invalid("a part of a leased-workspace snapshot names only its own directories")
+            };
+        }
+        let Some(files) = &self.files_part else {
+            return invalid("a leased-workspace snapshot requires a files_part");
+        };
+        if self.parts.binary_search(files).is_ok() {
+            return invalid("the files_part of a snapshot is none of its other parts");
+        }
+        let is_listed = self.listed_tree.is_some() || !self.parts.is_empty();
+        if self.linked_tree.is_some() != is_listed {
+            return invalid("a linked_tree requires a listed_tree or parts, and they require it");
+        }
+        Ok(())
+    }
+
+    /// Every snapshot that this one consists of beside itself. What needs or keeps this one needs
+    /// or keeps them all.
+    pub fn all_parts(&self) -> impl Iterator<Item = &Blake3Digest> {
+        self.parts.iter().chain(&self.files_part)
+    }
+
+    /// Roots of the directories that this object lists itself.
+    pub fn own_trees(&self) -> impl Iterator<Item = &Blake3Digest> {
+        let is_split = self.slice == SliceKind::LeasedWorkspace && !self.is_part;
+        let files = (!is_split).then_some(&self.root_tree);
+        let state = self.worktree_tree.iter().filter(move |_| !is_split);
+        files.into_iter().chain(state).chain(&self.listed_tree)
     }
 }
 

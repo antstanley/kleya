@@ -21,6 +21,7 @@ use crate::{
     snapshot_sync::{stage_file, stage_files},
 };
 use space_core::{
+    crypto::SnapshotRoots,
     merkle::SnapshotBundle,
     model::{Blake3Digest, InodePayload, UnpublishedArea, WorkspaceName},
     shared::{
@@ -418,8 +419,11 @@ fn worktree_head(bundle: &SnapshotBundle, linked: &LinkedFiles<'_>) -> Result<Op
     let Some(root) = &linked.worktree else {
         return Ok(None);
     };
-    let entries = bundle.directories.get(root).into_iter().flatten();
-    let head = entries.into_iter().find(|entry| entry.name == "HEAD");
+    let entries = bundle.directories.get(root);
+    let entries = entries.ok_or_else(|| SpaceError::Validation {
+        reason: format!("snapshot missing directory {root}"),
+    })?;
+    let head = entries.iter().find(|entry| entry.name == "HEAD");
     let content = head.map(super::apply::inline_content).transpose()?;
     Ok(content.and_then(|content| RefValue::from_file(&content)))
 }
@@ -562,7 +566,8 @@ fn change_all(
         paths: conflicts.into_values().collect(),
     };
     Copies::add(change, store, copies)?;
-    note_restored(change, plan, bundle.header.linked_tree.is_some())?;
+    let has_linked = SnapshotRoots::from(&bundle.header).has_linked();
+    note_restored(change, plan, has_linked)?;
     Ok(Step::Done)
 }
 

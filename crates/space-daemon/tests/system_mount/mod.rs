@@ -74,6 +74,9 @@ async fn stored_content(t: &Timed, name: &str) -> Option<Vec<u8>> {
     let (_, lease) = t.stored_lease().await;
     let key = s3_keys::snapshot(&lease.root_snapshot);
     let sealed = t.store.get(&key).await.unwrap()?;
+    let top = decode_snapshot(&t.auth.keys, &sealed.bytes).unwrap();
+    let key = s3_keys::snapshot(&top.header.files_part.unwrap());
+    let sealed = t.store.get(&key).await.unwrap()?;
     let bundle = decode_snapshot(&t.auth.keys, &sealed.bytes).unwrap();
     let files = &bundle.directories[&bundle.header.root_tree];
     let file = files.iter().find(|entry| entry.name == name)?;

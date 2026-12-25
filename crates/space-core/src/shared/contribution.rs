@@ -1,8 +1,9 @@
-//! What a workspace snapshot holds beside the files of the workspace, in its `linked_tree`.
+//! What a workspace snapshot holds beside the files of the workspace: its contribution, in
+//! `linked_tree`, and `repo/.git/worktrees/<ws>/` with branch, index and rebase, in
+//! `worktree_tree`. The latter is only for the next holder of the workspace.
 //!
-//! | Path in the tree | Content |
+//! | Path in `linked_tree` | Content |
 //! |---|---|
-//! | `worktree/` | `repo/.git/worktrees/<ws>/`, with branch, index and rebase |
 //! | `head` | The current commit of the workspace |
 //! | `repo/` | Objects, branches and `jj` operations, at their paths below `repo/` |
 //! | `artifacts/` | Artifacts |
@@ -19,15 +20,13 @@ use super::{
 use crate::{
     artifacts::{is_transient, RESERVED_ARTIFACTS_DIR},
     error::{Result, SpaceError},
-    limits::{LINKED_DEPTH_MAX, LINKED_FILES_MAX},
+    limits::{CONTRIBUTION_BYTES_MAX, LINKED_DEPTH_MAX, LINKED_FILES_MAX},
     merkle::SnapshotBundle,
     model::{Blake3Digest, InodeEntry, InodePayload, WorkspaceName},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Directory of the linked tree with the files of the workspace's Git worktree.
-pub const LINKED_WORKTREE: &str = "worktree";
 /// File of the linked tree that names the workspace's current commit.
 pub const LINKED_HEAD: &str = "head";
 /// Directory of the linked tree with files of the repository.
@@ -65,10 +64,57 @@ pub struct LinkedFiles<'a> {
     pub operations: BTreeMap<String, &'a InodeEntry>,
     /// Heads among the operations of `jj`.
     pub operation_heads: BTreeSet<String>,
-    /// Root of `worktree/`. It is only for the next holder of the workspace.
+    /// Root of the worktree state. It is only for the next holder of the workspace.
     pub worktree: Option<Blake3Digest>,
     /// Root of `artifacts/`.
     pub artifacts: Option<Blake3Digest>,
+}
+
+/// Every file below the directory `root` with its path below it, in byte order.
+///
+/// Directories are shared by digest, so a small snapshot can describe a tree of any size. More than
+/// [`LINKED_FILES_MAX`] entries, [`LINKED_DEPTH_MAX`] levels, or [`CONTRIBUTION_BYTES_MAX`] in all
+/// paths together are an error.
+pub fn files_below<'a>(
+    directories: &'a BTreeMap<Blake3Digest, Vec<InodeEntry>>,
+    root: &Blake3Digest,
+) -> Result<Vec<(String, &'a InodeEntry)>> {
+    let (mut files, mut seen, mut path_bytes) = (Vec::new(), 0_usize, 0_usize);
+    let mut open = vec![(*root, String::new(), 1)];
+    while let Some((digest, prefix, depth)) = open.pop() {
+        let entries = directories.get(&digest);
+        let entries = entries.ok_or_else(|| SpaceError::Validation {
+            reason: format!("snapshot missing directory {digest}"),
+        })?;
+        seen = seen.saturating_add(entries.len());
+        if seen > LINKED_FILES_MAX || depth > LINKED_DEPTH_MAX {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "a linked tree has more than {LINKED_FILES_MAX} files or \
+                     {LINKED_DEPTH_MAX} levels"
+                ),
+            });
+        }
+        for entry in entries {
+            path_bytes += prefix.len() + entry.name.len();
+            if path_bytes > CONTRIBUTION_BYTES_MAX {
+                return Err(SpaceError::PayloadTooLarge {
+                    kind: "paths of a linked tree",
+                    bytes: path_bytes,
+                    max: CONTRIBUTION_BYTES_MAX,
+                });
+            }
+            let path = format!("{prefix}{}", entry.name);
+            if let InodePayload::Dir { children_blake3 } = &entry.payload {
+                open.push((*children_blake3, format!("{path}/"), depth + 1));
+            } else {
+                files.push((path, entry));
+            }
+        }
+    }
+    assert!(files.len() <= LINKED_FILES_MAX);
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
 }
 
 const fn is_file(entry: &InodeEntry) -> bool {
@@ -88,39 +134,23 @@ fn inline_text(entry: &InodeEntry) -> Option<String> {
 }
 
 impl SnapshotBundle {
-    /// Every file below the directory `root` with its path below it, in byte order.
-    ///
-    /// Directories are shared by digest, so a small snapshot can describe a tree of any size. More
-    /// than [`LINKED_FILES_MAX`] entries, or [`LINKED_DEPTH_MAX`] levels, are an error.
+    /// Every file below the directory `root` with its path below it, in byte order. See
+    /// [`files_below`].
     pub fn files_below(&self, root: &Blake3Digest) -> Result<Vec<(String, &InodeEntry)>> {
-        let (mut files, mut seen) = (Vec::new(), 0_usize);
-        let mut open = vec![(*root, String::new(), 1)];
-        while let Some((digest, prefix, depth)) = open.pop() {
-            let entries = self.directories.get(&digest);
-            let entries = entries.ok_or_else(|| SpaceError::Validation {
-                reason: format!("snapshot missing directory {digest}"),
-            })?;
-            seen = seen.saturating_add(entries.len());
-            if seen > LINKED_FILES_MAX || depth > LINKED_DEPTH_MAX {
-                return Err(SpaceError::Validation {
-                    reason: format!(
-                        "a linked tree has more than {LINKED_FILES_MAX} files or \
-                         {LINKED_DEPTH_MAX} levels"
-                    ),
-                });
-            }
-            for entry in entries {
-                let path = format!("{prefix}{}", entry.name);
-                if let InodePayload::Dir { children_blake3 } = &entry.payload {
-                    open.push((*children_blake3, format!("{path}/"), depth + 1));
-                } else {
-                    files.push((path, entry));
-                }
-            }
-        }
-        assert!(files.len() <= LINKED_FILES_MAX);
-        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        Ok(files)
+        files_below(&self.directories, root)
+    }
+
+    /// The entries of the root of the contribution. If it has one that was not put together, that
+    /// is an error: nothing may look as if it had no branches or files because they were not read.
+    pub fn linked_entries(&self) -> Result<&[InodeEntry]> {
+        let Some(root) = &self.header.linked_tree else {
+            return Ok(&[]);
+        };
+        let entries = self.directories.get(root);
+        let entries = entries.ok_or_else(|| SpaceError::Validation {
+            reason: format!("the contribution {root} of a snapshot was not read"),
+        })?;
+        Ok(entries)
     }
 
     /// The files below `root`, the root of `artifacts/`, that another host may have as well.
@@ -135,8 +165,8 @@ impl SnapshotBundle {
         Ok(files)
     }
 
-    /// The files below `root`, the root of `worktree/`, that the next holder of `workspace` may
-    /// have. Git follows links and runs programs that it finds in some others.
+    /// The files below `root`, the root of the worktree state, that the next holder of `workspace`
+    /// may have. Git follows links and runs programs that it finds in some others.
     pub fn worktree_files(
         &self,
         workspace: &WorkspaceName,
@@ -151,12 +181,14 @@ impl SnapshotBundle {
         Ok(files)
     }
 
-    /// The usable parts of the linked tree. Whatever else is in it is left out.
+    /// The usable parts of the linked tree. Whatever else is in it is left out. A contribution that
+    /// was not read is an error, see [`Self::linked_entries`].
     pub fn linked_files(&self) -> Result<LinkedFiles<'_>> {
-        let mut linked = LinkedFiles::default();
-        let root = self.header.linked_tree.as_ref();
-        let entries = root.and_then(|root| self.directories.get(root));
-        for entry in entries.into_iter().flatten() {
+        let mut linked = LinkedFiles {
+            worktree: self.header.worktree_tree,
+            ..LinkedFiles::default()
+        };
+        for entry in self.linked_entries()? {
             let InodePayload::Dir { children_blake3 } = &entry.payload else {
                 if entry.name == LINKED_HEAD {
                     linked.head =
@@ -165,7 +197,6 @@ impl SnapshotBundle {
                 continue;
             };
             match entry.name.as_str() {
-                LINKED_WORKTREE => linked.worktree = Some(*children_blake3),
                 LINKED_ARTIFACTS => linked.artifacts = Some(*children_blake3),
                 LINKED_REPO => {
                     for (path, entry) in self.files_below(children_blake3)? {

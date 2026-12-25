@@ -17,7 +17,7 @@ use crate::{
         ATTACH_RESTORE_WAIT, CONTRIBUTION_PASS_GAP, CONTRIBUTION_RETRY_MAX, REPO_TOOL_TIMEOUT,
         TEARDOWN_PUBLISH_TIMEOUT,
     },
-    snapshot_sync::fetch_bundle,
+    snapshot_sync::{empty_workspace_digest, SnapshotSource, Trust, Wanted},
 };
 use space_core::{
     access::KnownAccess,
@@ -25,13 +25,12 @@ use space_core::{
     crypto::{s3_keys, AttachSubkeys, SpaceDomainKeys},
     leases::WorkspaceLeaseManager,
     limits::SHARED_POLL_SECONDS,
-    merkle::{decode_snapshot, SnapshotBundle},
     model::{Blake3Digest, SpaceConfig, SpaceGrant, StoreCopyWindow, WorkspaceName},
     ports::ObjectStore,
     shared::LinkedFiles,
     Result, SpaceError,
 };
-use space_nfs::{crash_point, SpaceVfs};
+use space_nfs::{beside_tasks, crash_point, SpaceVfs};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
@@ -202,23 +201,11 @@ impl ApplyJob {
         }
         Ok(found)
     }
+}
 
-    /// Read a snapshot that this host knows by its digest.
-    async fn own_snapshot(&self, digest: &Blake3Digest) -> Result<SnapshotBundle> {
-        let key = s3_keys::snapshot(digest);
-        let stored = self.store.get(&key).await?;
-        let stored = stored.ok_or_else(|| SpaceError::NotFound { key })?;
-        let actual = Blake3Digest::hash(&stored.bytes);
-        if actual != *digest {
-            return Err(SpaceError::IntegrityMismatch {
-                expected: digest.to_hex(),
-                actual: actual.to_hex(),
-            });
-        }
-        let bundle = decode_snapshot(&self.domain_keys, &stored.bytes)?;
-        bundle.validate_merkle()?;
-        Ok(bundle)
-    }
+/// Whether the bucket has a snapshot with this digest.
+fn is_stored(snapshot: &Blake3Digest) -> bool {
+    *snapshot != empty_workspace_digest()
 }
 
 /// What is shown of a workspace: its snapshot, and the linked tree of that.
@@ -356,9 +343,16 @@ impl SpaceDaemon {
         let Some(lease) = job.lease_at(key).await? else {
             return Ok(None);
         };
-        let Some(bundle) = self.fetch_contribution(job, &lease).await? else {
+        let named = lease.snapshot();
+        if !is_stored(named.digest()) {
             return Ok(None);
-        };
+        }
+        let authority = job.authority();
+        let trust = Trust::Named(&authority, &named);
+        let source = self.snapshot_source(job).await;
+        let top = source.read_top(&trust).await?;
+        let stored = source.read_parts(&trust, top, Wanted::Contribution).await?;
+        let bundle = beside_tasks(|| stored.contribution())?;
         let linked = bundle.linked_files()?;
         let installed = job.applier.install(&bundle, &linked, Large::Fetch).await?;
         debug_assert!(!installed.lacks_large);
@@ -436,14 +430,42 @@ impl SpaceDaemon {
         if shown.is_some_and(|(before, _)| before == snapshot.as_bytes()) {
             return Ok(Shown::default());
         }
-        let bundle = self.fetch_contribution(job, &lease).await?;
-        let linked_root = bundle.as_ref().and_then(|it| it.header.linked_tree);
+        let (authority, named) = (job.authority(), lease.snapshot());
+        let trust = Trust::Named(&authority, &named);
+        let source = self.snapshot_source(job).await;
+        let top = if is_stored(snapshot) {
+            Some(source.read_top(&trust).await?)
+        } else {
+            None
+        };
+        if top
+            .as_ref()
+            .is_some_and(|top| top.header.lacks_contribution)
+        {
+            // What is shown may be all that is left of it.
+            return Err(SpaceError::Conflict {
+                reason: format!(
+                    "the host that has workspace '{workspace}' could not store its contribution, \
+                     and the one before is lost"
+                ),
+            });
+        }
+        let linked_root = top.as_ref().and_then(|top| top.header.linked_tree);
         let record = applied_record(snapshot, linked_root.as_ref());
         if shown.is_some_and(|(_, linked)| linked == &record[DIGEST_BYTES..]) {
             // Only files of the workspace have changed.
             job.applier.note_applied(name, record).await?;
             return Ok(Shown::default());
         }
+        // Nothing here changes before all parts are read and are what the snapshot says.
+        let bundle = match top {
+            Some(top) => {
+                let stored = source.read_parts(&trust, top, Wanted::Contribution);
+                let stored = stored.await?;
+                Some(beside_tasks(|| stored.contribution())?)
+            }
+            None => None,
+        };
         let linked = match &bundle {
             Some(bundle) => bundle.linked_files()?,
             None => LinkedFiles::default(),
@@ -457,17 +479,8 @@ impl SpaceDaemon {
         Ok(shown)
     }
 
-    async fn fetch_contribution(
-        &self,
-        job: &ApplyJob,
-        lease: &AcceptedLease,
-    ) -> Result<Option<SnapshotBundle>> {
-        let (store, authority) = (job.store.as_ref(), job.authority());
-        let bundle = fetch_bundle(&self.mesh, store, &authority, lease).await?;
-        if let Some(bundle) = &bundle {
-            bundle.validate_merkle()?;
-        }
-        Ok(bundle)
+    async fn snapshot_source<'a>(&'a self, job: &'a ApplyJob) -> SnapshotSource<'a> {
+        SnapshotSource::with_peers(&self.mesh, &self.content, job.store.as_ref()).await
     }
 
     /// Take over the contribution of each held workspace that still has that of its last holder.
@@ -500,7 +513,11 @@ impl SpaceDaemon {
         left: Unrestored,
     ) -> Result<Option<String>> {
         // While it is not taken over, every snapshot of the workspace has the same linked tree.
-        let bundle = Arc::new(job.own_snapshot(confirmed).await?);
+        let source = SnapshotSource::new(&self.content, job.store.as_ref());
+        let trust = Trust::Known(&job.domain_keys, *confirmed);
+        let top = source.read_top(&trust).await?;
+        let stored = source.read_parts(&trust, top, Wanted::All).await?;
+        let bundle = Arc::new(beside_tasks(|| stored.whole())?);
         let linked = bundle.linked_files()?;
         let mut held: BTreeSet<WorkspaceName> = job.held.keys().cloned().collect();
         held.remove(workspace);

@@ -217,7 +217,7 @@ async fn a_tree_that_is_as_it_was_is_not_stored_again() {
     on.host.write(FILE, &content(1)).await;
     on.until_clean().await;
     assert_eq!(on.host.line.count(Op::Put, "packlets/"), 0);
-    assert_eq!(on.host.line.count(Op::Put, "snapshots/"), 1);
+    assert_eq!(on.host.line.count(Op::Put, "snapshots/"), SNAPSHOT_OBJECTS);
     assert_ne!(on.lab.stored_lease().await.unwrap(), lease);
     on.end().await;
 }
@@ -376,7 +376,7 @@ async fn workspaces_are_flushed_side_by_side_and_a_slow_one_holds_up_no_other() 
     }
     // Attaching writes a lease of its own, so begin only now.
     sleep(INTERVAL_MIN).await;
-    let (gate, begun) = hold_uploads(&on.host.line, "snapshots/");
+    let (gate, begun) = hold_uploads(&on.host.line, "packlets/");
     for (seed, name) in (0..).zip(&names) {
         on.host.write(&format!("{name}/file"), &content(seed)).await;
     }
@@ -681,9 +681,11 @@ async fn only_files_up_to_the_limit_are_in_the_listing() {
     }
     let digest = host.flush().await.unwrap();
     assert_eq!(lab.committed_files().await.unwrap(), expected);
-    let object = lab.disk.get(&s3_keys::snapshot(&digest)).await.unwrap();
-    let bundle = decode_snapshot(&lab.seen(), &object.unwrap().bytes).unwrap();
-    let entries = &bundle.directories[&bundle.header.root_tree];
+    let (disk, keys) = (lab.disk.as_ref(), lab.seen());
+    let top = listing_of(disk, &keys, &digest).await.unwrap();
+    let files = listing_of(disk, &keys, &top.header.files_part.unwrap()).await;
+    let files = files.unwrap();
+    let entries = &files.directories[&top.header.root_tree];
     let inline: Vec<bool> = entries
         .iter()
         .map(|entry| matches!(entry.payload, InodePayload::Inline { .. }))

@@ -33,6 +33,7 @@ pub mod record_time;
 pub mod shared;
 pub mod slice_roots;
 pub mod slices;
+pub mod snapshot_parts;
 pub mod vcs;
 
 pub use error::{RecordTimeReason, Result, SpaceError, SpaceExitCode};

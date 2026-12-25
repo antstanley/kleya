@@ -1,26 +1,44 @@
 //! Loads stored snapshots, and stages their trees for a sparse `SpaceVfs`.
 
-use crate::{limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh};
+use crate::{
+    content::ContentStore,
+    limits::{SNAPSHOT_PARTS_AT_ONCE, SNAPSHOT_PEER_WAIT, SNAPSHOT_TREE_DEPTH_MAX},
+    mesh::{Mesh, PeerClient},
+    packlets::{all_done, lock, Reader},
+};
+use async_trait::async_trait;
 use space_core::{
     authority::{AcceptedLease, NamedSnapshot, RecordAuthority},
-    crypto::{s3_keys, verify_snapshot_header, SnapshotRoots},
+    crypto::{s3_keys, verify_snapshot_header, SnapshotRoots, SpaceDomainKeys},
+    limits::SNAPSHOT_DECOMPRESSED_BYTES_MAX,
     merkle::{decode_snapshot, SnapshotBundle},
-    model::{Blake3Digest, InodeEntry, InodePayload},
+    model::{Blake3Digest, InodeEntry, InodePayload, SnapshotHeader},
     ports::ObjectStore,
     record_time::RecordTime,
+    snapshot_parts::StoredSnapshot,
     Result, SpaceError,
 };
-use space_nfs::Staged;
-use std::collections::{BTreeMap, BTreeSet};
+use space_nfs::{beside_tasks, Staged};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, PoisonError,
+    },
+};
+use tokio::time::timeout;
 
 pub use space_core::merkle::{empty_workspace_digest, EMPTY_WORKSPACE_SEED};
 
 /// Mode of the root directory of a workspace, which no snapshot records.
 const WORKSPACE_DIR_MODE: u32 = 0o755;
 
-/// Stage the tree of an already-decoded [`SnapshotBundle`]. Nobody sees it until it is published.
+/// No index of a peer.
+const NO_PEER: usize = usize::MAX;
+
+/// Stage the files of the workspace of a verified snapshot. Nobody sees them until they are
+/// published.
 pub fn stage_bundle(bundle: &SnapshotBundle) -> Result<Staged> {
-    bundle.validate_merkle()?;
     stage_dir(bundle, &bundle.header.root_tree, WORKSPACE_DIR_MODE, 0)
 }
 
@@ -120,70 +138,305 @@ pub struct LoadedSnapshot {
     pub chunks: BTreeSet<Blake3Digest>,
 }
 
-/// Fetch, decrypt and verify the snapshot of `lease`, and stage its tree.
-///
-/// Peers and the store are equal sources of the bytes: what counts is that they have the digest
-/// named by an accepted lease and that the header matches that lease.
+/// Fetch, decrypt and verify the snapshot of `lease` with all its parts, and stage its tree.
 pub async fn load_snapshot(
-    mesh: &Mesh,
-    store: &dyn ObjectStore,
+    source: &SnapshotSource<'_>,
     authority: &RecordAuthority<'_>,
     lease: &AcceptedLease,
 ) -> Result<LoadedSnapshot> {
-    let Some(bundle) = fetch_bundle(mesh, store, authority, lease).await? else {
+    let named = lease.snapshot();
+    if *named.digest() == empty_workspace_digest() {
         return Ok(LoadedSnapshot {
             tree: Staged::dir(WORKSPACE_DIR_MODE, BTreeMap::new()),
             roots: None,
             chunks: BTreeSet::new(),
         });
-    };
-    Ok(LoadedSnapshot {
-        tree: stage_bundle(&bundle)?,
-        roots: Some((&bundle.header).into()),
-        chunks: bundle.chunk_digests(),
+    }
+    let trust = Trust::Named(authority, &named);
+    let top = source.read_top(&trust).await?;
+    let stored = source.read_parts(&trust, top, Wanted::All).await?;
+    beside_tasks(|| {
+        let whole = stored.whole()?;
+        Ok(LoadedSnapshot {
+            tree: stage_bundle(&whole)?,
+            roots: Some((&whole.header).into()),
+            chunks: whole.chunk_digests(),
+        })
     })
 }
 
-/// Fetch, decrypt and verify the snapshot of `lease`, or return `None` for a workspace that has no
-/// snapshot yet.
-pub async fn fetch_bundle(
-    mesh: &Mesh,
-    store: &dyn ObjectStore,
-    authority: &RecordAuthority<'_>,
-    lease: &AcceptedLease,
-) -> Result<Option<SnapshotBundle>> {
-    let named = lease.snapshot();
-    if *named.digest() == empty_workspace_digest() {
-        return Ok(None);
-    }
-    fetch_named(mesh, store, authority, &named).await.map(Some)
+/// Why a snapshot is the right one.
+pub enum Trust<'a> {
+    /// An accepted record names it, and its header has to match that.
+    Named(&'a RecordAuthority<'a>, &'a NamedSnapshot),
+    /// This host has stored or verified the snapshot with this digest before.
+    Known(&'a SpaceDomainKeys, Blake3Digest),
 }
 
-/// Fetch, decrypt and verify a snapshot that an accepted record names, from a peer or the store.
+impl Trust<'_> {
+    const fn digest(&self) -> &Blake3Digest {
+        match self {
+            Self::Named(_, named) => named.digest(),
+            Self::Known(_, digest) => digest,
+        }
+    }
+
+    /// Open the snapshot, whose digest was compared.
+    fn open(&self, bytes: &[u8]) -> Result<SnapshotBundle> {
+        match self {
+            Self::Named(authority, named) => open_named_snapshot(authority, named, None, bytes),
+            Self::Known(keys, _) => decode_snapshot(keys, bytes),
+        }
+    }
+
+    /// Open a part of the snapshot with this header.
+    fn open_part(
+        &self,
+        top: &SnapshotHeader,
+        digest: &Blake3Digest,
+        bytes: &[u8],
+    ) -> Result<SnapshotBundle> {
+        let Self::Named(authority, named) = self else {
+            return self.open(bytes);
+        };
+        let mut parts = named.parts(top).into_iter();
+        let part = parts.find(|part| part.digest() == digest);
+        let part = part.ok_or_else(|| SpaceError::Validation {
+            reason: format!("snapshot {} has no part {digest}", named.digest()),
+        })?;
+        open_named_snapshot(authority, &part, None, bytes)
+    }
+}
+
+/// Which parts of the snapshot of a workspace are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// Those of the contribution. Who only shows that does not need the list of the files.
+    Contribution,
+    /// All of them.
+    All,
+}
+
+/// Another host, which may have a snapshot in its memory.
+#[async_trait]
+trait SnapshotPeer: Send + Sync {
+    async fn fetch_snapshot(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>>;
+
+    /// Do without this peer for a while.
+    fn let_rest(&self);
+
+    /// Whether that still applies.
+    fn is_resting(&self) -> bool;
+}
+
+#[async_trait]
+impl SnapshotPeer for PeerClient {
+    async fn fetch_snapshot(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+        Self::fetch_snapshot(self, digest).await
+    }
+
+    fn let_rest(&self) {
+        Self::let_rest(self);
+    }
+
+    fn is_resting(&self) -> bool {
+        Self::is_resting(self)
+    }
+}
+
+/// Where sealed snapshots are read from: the memory of this host, its peers, and the store.
+///
+/// All are equal sources of the bytes: what counts is that they have the digest that is asked for.
+pub struct SnapshotSource<'a> {
+    content: &'a ContentStore,
+    peers: Vec<Arc<dyn SnapshotPeer>>,
+    /// The peer that had the last object. It probably has the others as well.
+    helpful: AtomicUsize,
+    store: &'a dyn ObjectStore,
+}
+
+impl<'a> SnapshotSource<'a> {
+    /// Read from the peers of `mesh` as well.
+    pub async fn with_peers(
+        mesh: &Mesh,
+        content: &'a ContentStore,
+        store: &'a dyn ObjectStore,
+    ) -> Self {
+        let mut source = Self::new(content, store);
+        for peer in mesh.peers().await {
+            source.peers.push(peer);
+        }
+        source
+    }
+
+    /// Read from this host and the store.
+    #[must_use]
+    pub const fn new(content: &'a ContentStore, store: &'a dyn ObjectStore) -> Self {
+        Self {
+            content,
+            peers: Vec::new(),
+            helpful: AtomicUsize::new(0),
+            store,
+        }
+    }
+
+    /// Fetch the `.snap` with this digest. The bytes are compared with it.
+    ///
+    /// The peers come first, which saves requests to the store. But nobody waits for one that does
+    /// not answer: after [`SNAPSHOT_PEER_WAIT`] the store is asked as well.
+    async fn fetch(&self, digest: &Blake3Digest) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.content.kept_snapshot(digest) {
+            return Ok(bytes);
+        }
+        let asked = AtomicUsize::new(NO_PEER);
+        let mut from_peers = Box::pin(self.fetch_from_peers(digest, &asked));
+        match timeout(SNAPSHOT_PEER_WAIT, &mut from_peers).await {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => return self.fetch_stored(digest).await,
+            Err(_) => {}
+        }
+        let mut from_store = Box::pin(self.fetch_stored(digest));
+        let stored = tokio::select! {
+            found = &mut from_peers => return match found {
+                Some(bytes) => Ok(bytes),
+                None => from_store.await,
+            },
+            stored = &mut from_store => stored,
+        };
+        if stored.is_ok() {
+            if let Some(late) = self.peers.get(asked.load(Ordering::Relaxed)) {
+                late.let_rest();
+            }
+            return stored;
+        }
+        // The store does not have it either, so what is left is to wait for the peers.
+        match from_peers.await {
+            Some(bytes) => Ok(bytes),
+            None => stored,
+        }
+    }
+
+    /// Ask one peer after the other. `asked` is the one that is asked now.
+    async fn fetch_from_peers(
+        &self,
+        digest: &Blake3Digest,
+        asked: &AtomicUsize,
+    ) -> Option<Vec<u8>> {
+        let first = self.helpful.load(Ordering::Relaxed);
+        for at in 0..self.peers.len() {
+            let at = (first + at) % self.peers.len();
+            if self.peers[at].is_resting() {
+                continue;
+            }
+            asked.store(at, Ordering::Relaxed);
+            let fetched = self.peers[at].fetch_snapshot(digest).await;
+            // One that sends something else is no reason to do without the snapshot.
+            let bytes = fetched.ok().flatten();
+            if let Some(bytes) = bytes.filter(|bytes| Blake3Digest::hash(bytes) == *digest) {
+                self.helpful.store(at, Ordering::Relaxed);
+                return Some(bytes);
+            }
+        }
+        asked.store(NO_PEER, Ordering::Relaxed);
+        None
+    }
+
+    async fn fetch_stored(&self, digest: &Blake3Digest) -> Result<Vec<u8>> {
+        let key = s3_keys::snapshot(digest);
+        let stored = self.store.get(&key).await?;
+        let bytes = stored.ok_or(SpaceError::NotFound { key })?.bytes;
+        let actual = Blake3Digest::hash(&bytes);
+        if actual != *digest {
+            return Err(SpaceError::IntegrityMismatch {
+                expected: digest.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Fetch, decrypt and verify a snapshot without its parts. Its header says which it has.
+    pub async fn read_top(&self, trust: &Trust<'_>) -> Result<SnapshotBundle> {
+        let digest = trust.digest();
+        let bytes = self.fetch(digest).await?;
+        let top = beside_tasks(|| trust.open(&bytes))?;
+        if let Some(workspace) = &top.header.workspace {
+            // Parts that are kept of the snapshot before stay if this one has them as well.
+            let objects = [digest].into_iter().chain(top.header.all_parts());
+            let objects: Vec<Blake3Digest> = objects.copied().collect();
+            let new = BTreeMap::from([(*digest, bytes)]);
+            self.content.keep_snapshot(workspace, &objects, new);
+        }
+        Ok(top)
+    }
+
+    /// Fetch, decrypt and verify the parts of the snapshot `top` of a workspace. One that cannot be
+    /// read is an error.
+    pub(crate) async fn read_parts(
+        &self,
+        trust: &Trust<'_>,
+        top: SnapshotBundle,
+        wanted: Wanted,
+    ) -> Result<StoredSnapshot> {
+        let files_part = top.header.files_part.filter(|_| wanted == Wanted::All);
+        let names: Vec<Blake3Digest> = top.header.parts.iter().copied().chain(files_part).collect();
+        let objects = [trust.digest()].into_iter().chain(top.header.all_parts());
+        let objects: Vec<Blake3Digest> = objects.copied().collect();
+        let workspace = top.header.workspace.clone();
+        let stored = Mutex::new(StoredSnapshot::new(top)?);
+        let (open, sealed) = (Mutex::new(names.clone()), Mutex::new(Sealed::default()));
+        let read_all = || async {
+            loop {
+                let Some(digest) = lock(&open).pop() else {
+                    return Ok(());
+                };
+                let bytes = self.fetch(&digest).await?;
+                beside_tasks(|| {
+                    let mut stored = lock(&stored);
+                    let part = trust.open_part(stored.header(), &digest, &bytes)?;
+                    stored.add(digest, part)
+                })?;
+                if files_part != Some(digest) {
+                    lock(&sealed).add(digest, bytes);
+                }
+            }
+        };
+        let readers = 0..names.len().min(SNAPSHOT_PARTS_AT_ONCE);
+        let readers = readers.map(|_| -> Reader<'_> { Box::pin(read_all()) });
+        all_done(readers.collect()).await?;
+        if let Some(workspace) = &workspace {
+            let sealed = std::mem::take(&mut lock(&sealed).objects);
+            self.content.keep_snapshot(workspace, &objects, sealed);
+        }
+        Ok(stored.into_inner().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Sealed parts, as many of them as the memory for snapshots can take.
+#[derive(Default)]
+struct Sealed {
+    objects: BTreeMap<Blake3Digest, Vec<u8>>,
+    size: usize,
+}
+
+impl Sealed {
+    fn add(&mut self, digest: Blake3Digest, bytes: Vec<u8>) {
+        let size = self.size.saturating_add(bytes.len());
+        if size <= SNAPSHOT_DECOMPRESSED_BYTES_MAX {
+            self.size = size;
+            self.objects.insert(digest, bytes);
+        }
+    }
+}
+
+/// Fetch, decrypt and verify a snapshot of a shared slice, or a part of one, from a peer or the
+/// store.
 pub async fn fetch_named(
-    mesh: &Mesh,
-    store: &dyn ObjectStore,
+    source: &SnapshotSource<'_>,
     authority: &RecordAuthority<'_>,
     named: &NamedSnapshot,
 ) -> Result<SnapshotBundle> {
-    let snap_digest = named.digest();
-    let mut snap_bytes = None;
-    for peer in mesh.peers().await {
-        if let Ok(Some(bytes)) = peer.fetch_snapshot(snap_digest).await {
-            snap_bytes = Some(bytes);
-            break;
-        }
-    }
-    if snap_bytes.is_none() {
-        let key = s3_keys::snapshot(snap_digest);
-        snap_bytes = store.get(&key).await?.map(|obj| obj.bytes);
-    }
-    let Some(bytes) = snap_bytes else {
-        return Err(SpaceError::NotFound {
-            key: s3_keys::snapshot(snap_digest),
-        });
-    };
-    open_named_snapshot(authority, named, None, &bytes)
+    source.read_top(&Trust::Named(authority, named)).await
 }
 
 /// Decode a snapshot after checking its digest and its header against the record that names it.
@@ -212,3 +465,6 @@ pub fn open_named_snapshot(
     )?;
     Ok(bundle)
 }
+
+#[cfg(test)]
+mod tests;

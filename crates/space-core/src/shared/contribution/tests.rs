@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    crypto::{sign_snapshot_header, HybridSigningKeyPair, SnapshotRoots},
+    crypto::{sign_snapshot_header, HybridSigningKeyPair, SnapshotContent, SnapshotRoots},
     merkle::hash_directory,
     model::{IrohEndpointId, SliceKind},
     shared::read_refs,
@@ -60,13 +60,31 @@ fn directory(all: &mut Directories, files: &[(&str, &str)]) -> Blake3Digest {
     digest
 }
 
+/// A snapshot that was put together. Files below `worktree/` are the state of the worktree, and the
+/// others are contributed.
 fn bundle(files: Option<&[(&str, &str)]>) -> SnapshotBundle {
     let mut directories = Directories::new();
     let signer = HybridSigningKeyPair::from_seeds([1; 32], [2; 32]).unwrap();
     let author = IrohEndpointId::from_bytes([3; 32]);
+    let (mut state, mut linked) = (Vec::new(), Vec::new());
+    for (path, content) in files.unwrap_or_default() {
+        match path.strip_prefix("worktree/") {
+            Some(path) => state.push((path, *content)),
+            None => linked.push((*path, *content)),
+        }
+    }
     let roots = SnapshotRoots {
         root_tree: directory(&mut directories, &[]),
-        linked_tree: files.map(|files| directory(&mut directories, files)),
+        linked_tree: files.map(|_| directory(&mut directories, &linked)),
+        worktree_tree: (!state.is_empty()).then(|| directory(&mut directories, &state)),
+        lacks_contribution: false,
+    };
+    let content = SnapshotContent {
+        roots,
+        listed_tree: roots.linked_tree,
+        files_part: Some(Blake3Digest::hash(b"files")),
+        parts: Vec::new(),
+        is_part: false,
     };
     let slice = SliceKind::LeasedWorkspace;
     let space = signer.space_id();
@@ -78,7 +96,7 @@ fn bundle(files: Option<&[(&str, &str)]>) -> SnapshotBundle {
         1,
         1,
         None,
-        roots,
+        content,
         1,
         author,
         None,
@@ -157,6 +175,16 @@ fn a_snapshot_without_or_with_an_unusable_linked_tree_gives_nothing() {
 }
 
 #[test]
+fn a_contribution_that_was_not_read_is_no_empty_one() {
+    let mut bundle = bundle(Some(&[("head", "a commit"), ("repo/.git/packed-refs", "")]));
+    assert!(bundle.linked_files().unwrap().refs.is_some());
+    let root = bundle.header.linked_tree.unwrap();
+    bundle.directories.remove(&root).unwrap();
+    assert!(bundle.linked_files().is_err());
+    assert!(bundle.linked_entries().is_err());
+}
+
+#[test]
 fn a_tree_that_repeats_itself_ends_at_a_limit() {
     let nested = |levels: usize, width: usize| {
         let mut directories = Directories::new();
@@ -199,6 +227,32 @@ fn a_linked_tree_has_a_limit_of_entries() {
     };
     assert_eq!(files_with(0), Some(LINKED_FILES_MAX - (WIDTH - 1)));
     assert_eq!(files_with(1), None);
+}
+
+/// Long names of directories count again for each file below them.
+#[test]
+fn a_linked_tree_has_a_limit_of_all_paths_together() {
+    const NAME: usize = 250;
+    let files_with = |size: usize| {
+        let inner: Vec<InodeEntry> = (0..1_000)
+            .map(|at| file_entry(&format!("{at:0NAME$}"), "x"))
+            .collect();
+        let digest = hash_directory(&inner).unwrap();
+        // The name itself, and that with a slash before each of the files.
+        let each = NAME + inner.len() * (NAME + 1 + NAME);
+        let dirs = (0..size / each).map(|at| directory_entry(format!("{at:0NAME$}"), digest));
+        let rest = size % each;
+        let files = (0..rest / NAME).map(|at| file_entry(&format!("{at:x>NAME$}"), "x"));
+        let last = file_entry(&"y".repeat(rest % NAME), "x");
+        let outer: Vec<InodeEntry> = dirs.chain(files).chain([last]).collect();
+        let root = Blake3Digest::hash(b"root");
+        let directories = Directories::from([(digest, inner), (root, outer)]);
+        files_below(&directories, &root).map(|files| files.len())
+    };
+    assert!(files_with(CONTRIBUTION_BYTES_MAX - 1).is_ok());
+    assert!(files_with(CONTRIBUTION_BYTES_MAX).is_ok_and(|count| count < LINKED_FILES_MAX));
+    let refused = files_with(CONTRIBUTION_BYTES_MAX + 1);
+    assert!(matches!(refused, Err(SpaceError::PayloadTooLarge { .. })));
 }
 
 #[test]

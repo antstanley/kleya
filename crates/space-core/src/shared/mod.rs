@@ -37,6 +37,7 @@ mod heads;
 mod listing;
 mod lost;
 mod names;
+mod parts;
 mod paths;
 mod ref_merge;
 mod refs;
@@ -50,13 +51,14 @@ pub use config::{
 };
 pub use contribution::{
     contributed_branches, encode_branches, shown_refs, ContributedBranches, ContributedPack,
-    LinkedFiles, LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO, LINKED_WORKTREE,
+    LinkedFiles, LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO,
 };
 pub use git_files::{index_objects, named_objects, pack_objects};
 pub use heads::{merge_heads, Head, HeadMerge};
 pub use listing::{Listing, ListingTree};
 pub use lost::take_lost;
 pub use names::{edit_names, EditedNames, Given, NameEdit, NameEditError, SeenPaths};
+pub use parts::{ContributionListing, DividedContribution};
 pub use paths::{conflict_name, merge_paths, PathChange, PathMerge, PathMergeInput, SharedEntry};
 pub use ref_merge::{
     merge_refs, merge_refs_of_limited_writer, Ancestry, AncestryQuestion, RefBases, RefChange,
