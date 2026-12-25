@@ -10,6 +10,7 @@ mod moves;
 mod narrow;
 mod parts;
 mod publication;
+mod quarantines;
 mod replaced;
 mod unmounts;
 

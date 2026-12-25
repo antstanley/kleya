@@ -22,7 +22,7 @@ use space_core::{
     authority::{Accepted, RecordAuthority},
     crypto::AttachSubkeys,
     model::{
-        short_reason, Blake3Digest, IrohEndpointId, QuarantineContent, QuarantineId,
+        short_reason, Blake3Digest, InodePayload, IrohEndpointId, QuarantineContent, QuarantineId,
         QuarantineInfo, QuarantineName, QuarantinePage, QuarantineRecord, RestoreReport,
         ShownCommits, SpaceConfig, SpaceIpcResponse, StoreCopyWindow, StoredQuarantine,
         WorkspaceName,
@@ -617,9 +617,17 @@ async fn keep_artifacts(vfs: &SpaceVfs, name: &str) -> Result<Option<String>> {
     beside_tasks(|| {
         vfs.change_shared(|change| {
             for path in change.files(&format!("{CONTRIBUTED_ARTIFACTS}/{name}"))? {
-                if let Some(ino) = change.ino(&path)? {
-                    found.insert(path, ino);
-                }
+                let inode = change.inode(&path)?;
+                // That of a small file is part of its entry.
+                let is_in_chunks = |payload: &InodePayload| {
+                    use InodePayload::{Chunked, SingleChunk};
+                    matches!(payload, SingleChunk { .. } | Chunked { .. })
+                };
+                let inode = inode.filter(|inode| {
+                    let payload = inode.remote_payload.as_ref();
+                    payload.is_some_and(is_in_chunks)
+                });
+                found.extend(inode.map(|inode| (path, inode.ino)));
             }
             Ok(None::<()>)
         })

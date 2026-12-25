@@ -98,12 +98,12 @@ fn a_crash_during_a_restore_leaves_all_edits_or_none() {
         assert_eq!(host.tree("ws/dev").await, Some(host.committed().await));
         // Now nothing depends on the quarantine.
         assert_ok(&host.delete(&listed[0]).await);
-        let later = host.clock.now_unix() + 2 * GC_RETENTION_SECONDS;
-        host.clock.set(later);
-        host.collect_garbage().await;
-        assert_eq!(host.tree("ws/dev").await, Some(host.committed().await));
+        let kept = host.committed().await;
         let ended = host.unmount(false, false).await;
         assert!(!is_retained(&ended), "{ended:?}");
+        host.clock.advance(2 * GC_RETENTION_SECONDS);
+        host.collect_garbage().await;
+        assert_eq!(host.committed().await, kept);
         host.stop().await;
     });
 }
