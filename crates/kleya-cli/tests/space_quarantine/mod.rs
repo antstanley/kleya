@@ -171,9 +171,9 @@ impl Host {
     }
 }
 
-fn restored(report: RestoreReport) -> Option<SpaceIpcResponse> {
+fn restored(report: RestoreReport) -> SpaceIpcResponse {
     let report = Box::new(report);
-    Some(SpaceIpcResponse::QuarantineRestored { report })
+    SpaceIpcResponse::QuarantineRestored { report }
 }
 
 fn json(text: &str) -> serde_json::Value {
@@ -211,7 +211,7 @@ async fn a_list_has_every_page_and_names_what_is_wrong_on_stderr() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_names_each_file_and_asks_for_what_was_listed() {
-    let host = Host::serve(restored(report()));
+    let host = Host::serve(Some(restored(report())));
     let (code, stdout, stderr) = host.run(&["restore", "demo", OWN]).await;
     assert_eq!(code, 0, "{stderr}");
     let lines: Vec<&str> = stdout.lines().collect();
@@ -269,7 +269,7 @@ async fn a_restore_that_is_not_safe_yet_is_a_failure() {
         (unstored, "kleya space ws flush demo main"),
         (incomplete, "the content of 1 files"),
     ] {
-        let host = Host::serve(restored(report));
+        let host = Host::serve(Some(restored(report)));
         let (code, stdout, stderr) = host.run(&["restore", "demo", OWN]).await;
         assert_eq!(code, 74, "{stderr}");
         assert!(stderr.contains(part), "{stderr}");

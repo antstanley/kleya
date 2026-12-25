@@ -490,7 +490,7 @@ async fn files_without_edits_may_be_missing() {
         lab.clock.advance(2 * DAY);
         lab.gc().await.unwrap();
     };
-    let (_lab, a, b) = fenced_late(0xC8, collect).await;
+    let (_lab, a, b) = Box::pin(fenced_late(0xC8, collect)).await;
     // The base went before there was a record that names it.
     let listed = b.listed().await;
     assert_eq!(listed.content, QuarantineContent::Incomplete);
@@ -584,7 +584,7 @@ async fn a_deletion_that_was_cut_short_can_be_repeated() {
     let refused = a.ask_restore(&listed, "agent-1", false).await;
     assert_eq!(code_of(&refused), SpaceIpcErrorCode::NotFound);
     assert_eq!(a.delete_listed(&left).await, SpaceIpcResponse::Ok);
-    assert!(a.list().await.quarantines.is_empty());
+    assert_eq!(a.list().await.quarantines, []);
     assert!(!a.is_store_kept().await);
     a.stop().await;
 }
@@ -602,7 +602,7 @@ async fn who_may_delete_the_quarantine_of_another_host() {
     assert_eq!(code_of(&refused), SpaceIpcErrorCode::Unauthorized);
     assert_eq!(b.listed().await, listed);
     assert_eq!(b.delete_listed(&listed).await, SpaceIpcResponse::Ok);
-    assert!(b.list().await.quarantines.is_empty());
+    assert_eq!(b.list().await.quarantines, []);
     // The host that made the edits still has them.
     let left = a.listed().await;
     assert!(left.is_own && left.is_local && left.stored.is_none());
