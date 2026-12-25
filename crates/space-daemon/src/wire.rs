@@ -974,7 +974,7 @@ async fn serve_snapshot<W: AsyncWrite + Unpin>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use space_core::{
         crypto::sign_space_grant, fakes::first_access, limits::KEY_GENERATIONS_MAX,
@@ -1050,6 +1050,18 @@ mod tests {
             async move { dialer_handshake(&mut sa, &a.auth, &b.endpoint, &cb_a, now).await },
             async move { listener_handshake(&mut sb, &b.auth, &a.endpoint, &cb_b, now).await },
         )
+    }
+
+    /// What both ends of a session have after the handshake. Their grants end at `expires`.
+    pub(crate) async fn session_pair(now: u64, expires: u64) -> (SessionCrypto, SessionCrypto) {
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[3; 32], KeyId::FIRST));
+        let (a, b) = (
+            peer(&root, &keys, 0xA1, expires),
+            peer(&root, &keys, 0xB2, expires),
+        );
+        let (dialer, listener) = handshake_pair(&a, &b, [5; 32], [5; 32], now).await;
+        (dialer.unwrap(), listener.unwrap())
     }
 
     #[tokio::test]

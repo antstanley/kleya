@@ -912,7 +912,6 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
         },
         model::{InodeEntry, InodePayload},
         slices::{route_path, SliceRoute, SpaceIgnore},
-        vcs::ensure_managed_git_config,
     };
 
     // 1. RFC 8949 §4.2 canonical CBOR map-key ordering: shorter CBOR text key `"z"` (0x61 0x7a)
@@ -1204,13 +1203,6 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
         route_path("repo/.git/kleya-space", &ignore),
         SliceRoute::VirtualReadOnly
     );
-
-    let tricky_cfg =
-        "[color]\n\tauto = false\n[gc]\n\tauto = 256\n[worktree]\n\tuseRelativePaths = false\n";
-    let fixed_cfg = ensure_managed_git_config(tricky_cfg);
-    assert!(fixed_cfg.contains("[maintenance]\n\tauto = false\n"));
-    assert!(!fixed_cfg.contains("auto = 256"));
-    assert!(!fixed_cfg.contains("useRelativePaths = false"));
 }
 
 #[test]

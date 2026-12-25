@@ -242,7 +242,15 @@ pub const FLUSH_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval at which the daemon looks for flushed files whose local extents can be given up.
 pub const RECLAIM_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Least time between two looks for contributions, however many peers announce one.
+/// Longest time that sending an announcement to one peer takes. The session of a peer that does not
+/// take it by then ends: a part of the frame may be on its way, and nothing can follow that.
+pub const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Least time between two looks at the bucket that peers have asked for, however many of them
+/// announce something.
+pub const ANNOUNCEMENT_GAP: Duration = Duration::from_secs(1);
+
+/// Least time between two looks for contributions, whatever calls for them.
 pub const CONTRIBUTION_PASS_GAP: Duration = Duration::from_secs(1);
 
 /// Longest wait before a contribution that could not be applied is tried again.
@@ -329,6 +337,9 @@ const _: () = assert!(EARLY_WRITE_BACK_PAUSE.as_secs() < EARLY_WRITE_BACK_LEAD_S
 const _: () = assert!(CONTRIBUTION_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
 const _: () = assert!(SHARED_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
 const _: () = assert!(2 * SHARED_FIRST_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(ANNOUNCEMENT_GAP.as_secs() < SHARED_POLL_SECONDS);
+// A command that revokes credentials waits for it.
+const _: () = assert!(2 * ANNOUNCE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(SHARED_POLL_SECONDS < CONTRIBUTION_RETRY_MAX.as_secs());
 const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * TEARDOWN_PUBLISH_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());

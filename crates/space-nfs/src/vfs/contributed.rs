@@ -123,6 +123,11 @@ impl SharedChange<'_> {
         Ok(self.find(path)?.map(|inode| inode.ino))
     }
 
+    /// Mode of what is at `path`, if there is something.
+    pub fn mode(&self, path: &str) -> Result<Option<u32>> {
+        Ok(self.find(path)?.map(|inode| inode.mode))
+    }
+
     /// How a snapshot stores the file at `path`, if that is known and the file has not changed
     /// since.
     pub fn stored_as(&self, path: &str) -> Result<Option<InodePayload>> {

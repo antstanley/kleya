@@ -100,7 +100,7 @@ impl Lab {
         self.host_with(workspaces, false).await
     }
 
-    /// `follows` says whether it looks for contributions by itself.
+    /// `follows` says whether it looks for contributions and claims by itself.
     async fn host_with(&self, workspaces: &[&str], follows: bool) -> Host {
         let node = Node::new().await;
         let mount = node.tmp.path().join("mnt");
@@ -114,6 +114,7 @@ impl Lab {
             Arc::new(SystemMounts),
         );
         options.follows_contributions = follows;
+        options.heartbeats_on_request = !follows;
         let daemon = run::start(options, CancellationToken::new()).unwrap();
         let script =
             "mkdir -p home && printf '[user]\\nname = \"Kleya\"\\nemail = \"k@example.com\"\

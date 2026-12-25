@@ -398,5 +398,10 @@ async fn a_daemon_looks_by_itself_with_a_new_grant_and_once_the_store_is_back() 
     host.line.clear();
     assert!(host.poll().await);
     comes_to_show(&host, &["one", "two"]).await;
+
+    // A peer has stored something, whatever it is.
+    claim(&other, "three").await.unwrap();
+    host.daemon().daemon().content().announced().notify_one();
+    comes_to_show(&host, &["one", "three", "two"]).await;
     stop_all([host, other]).await;
 }

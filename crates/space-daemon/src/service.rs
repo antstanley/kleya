@@ -151,6 +151,7 @@ fn stopped(what: &str) -> SpaceError {
 }
 
 mod access;
+mod announced;
 mod attach;
 mod contribute;
 mod durable;
