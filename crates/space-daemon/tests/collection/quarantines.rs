@@ -1,0 +1,716 @@
+//! Single quarantines: what is listed of them, how their edits come back to a workspace, and what
+//! is left once one is deleted.
+
+use super::*;
+use space_core::model::{
+    QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome, RestoreReport,
+};
+
+/// Answer to a request for quarantines.
+struct Listed {
+    quarantines: Vec<QuarantineInfo>,
+    refused: Vec<String>,
+}
+
+impl Host {
+    async fn list(&self) -> Listed {
+        let request = SpaceIpcRequest::ListQuarantines {
+            ipc_version: IPC_VERSION_V1,
+            name: None,
+            after: None,
+        };
+        match self.ipc(request).await {
+            SpaceIpcResponse::Quarantines {
+                quarantines,
+                more: false,
+                refused,
+                refused_count,
+            } => {
+                assert_eq!(refused.len() as u64, refused_count);
+                Listed {
+                    quarantines,
+                    refused: refused.into_iter().map(|refused| refused.key).collect(),
+                }
+            }
+            other => panic!("expected quarantines, got {other:?}"),
+        }
+    }
+
+    /// Those of this host.
+    async fn own(&self) -> Vec<QuarantineInfo> {
+        let mut listed = self.list().await.quarantines;
+        listed.retain(|listed| listed.is_own);
+        listed
+    }
+
+    /// The only quarantine there is.
+    async fn listed(&self) -> QuarantineInfo {
+        let mut listed = self.list().await.quarantines;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        listed.remove(0)
+    }
+
+    async fn ask_restore(&self, of: &QuarantineInfo, ws: &str, dry_run: bool) -> SpaceIpcResponse {
+        self.ipc(SpaceIpcRequest::RestoreQuarantine {
+            ipc_version: IPC_VERSION_V1,
+            id: of.id.clone(),
+            snapshot: of.stored.as_ref().unwrap().snapshot,
+            workspace: WorkspaceName::new(ws).unwrap(),
+            dry_run,
+        })
+        .await
+    }
+
+    async fn restore(&self, of: &QuarantineInfo, dry_run: bool) -> RestoreReport {
+        match self.ask_restore(of, "agent-1", dry_run).await {
+            SpaceIpcResponse::QuarantineRestored { report } => *report,
+            other => panic!("expected a report, got {other:?}"),
+        }
+    }
+
+    async fn delete(&self, id: &QuarantineId, snapshot: Option<Blake3Digest>) -> SpaceIpcResponse {
+        self.ipc(SpaceIpcRequest::DeleteQuarantine {
+            ipc_version: IPC_VERSION_V1,
+            id: id.clone(),
+            snapshot,
+        })
+        .await
+    }
+
+    async fn delete_listed(&self, listed: &QuarantineInfo) -> SpaceIpcResponse {
+        let stored = listed.stored.as_ref();
+        self.delete(&listed.id, stored.map(|stored| stored.snapshot))
+            .await
+    }
+
+    /// Files of the workspace.
+    async fn files(&self) -> Files {
+        let vfs = self.daemon().daemon().vfs().await.unwrap();
+        let mut open = vec![(self.find("agent-1").await.unwrap(), String::new())];
+        let mut found = Files::new();
+        while let Some((directory, prefix)) = open.pop() {
+            for (name, inode) in vfs.store().get_dirents(directory).unwrap() {
+                let path = format!("{prefix}{name}");
+                match self.read(&format!("agent-1/{path}")).await {
+                    Some(bytes) => drop(found.insert(path, bytes)),
+                    None => open.push((inode, format!("{path}/"))),
+                }
+            }
+        }
+        found
+    }
+
+    async fn is_store_kept(&self) -> bool {
+        match self.unmount().await {
+            SpaceIpcResponse::Unmounted { store_retained, .. } => store_retained,
+            other => panic!("expected the end of the mount, got {other:?}"),
+        }
+    }
+}
+
+fn code_of(response: &SpaceIpcResponse) -> SpaceIpcErrorCode {
+    match response {
+        SpaceIpcResponse::Error { code, .. } => *code,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+fn is_conflict_of(response: &SpaceIpcResponse, part: &str) -> bool {
+    let SpaceIpcResponse::Error { reason, .. } = response else {
+        panic!("expected an error, got {response:?}");
+    };
+    reason.contains(part)
+}
+
+/// Outcomes by path, with `*` for the host in the name of a copy.
+fn outcomes(report: &RestoreReport) -> Vec<(String, String)> {
+    let outcome = |result: &RestoreOutcome| match result {
+        RestoreOutcome::Written => "written".to_owned(),
+        RestoreOutcome::Kept => "kept".to_owned(),
+        RestoreOutcome::Beside { copy } => {
+            let (before, after) = copy.split_once(".conflict-").unwrap();
+            let rest = after.find('/').map_or("", |at| &after[at..]);
+            format!("{before}.conflict-*{rest}")
+        }
+        RestoreOutcome::Missing => "missing".to_owned(),
+    };
+    let files = report.files.iter();
+    files
+        .map(|file| (file.path.clone(), outcome(&file.result)))
+        .collect()
+}
+
+/// Two hosts: the first has edits in quarantine, and the second holds the workspace with others.
+async fn fenced(seed: u8) -> (Arc<Lab>, Host, Host) {
+    let lab = Lab::new(seed).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.hold(false).await;
+    // Each one gets a packlet of its own.
+    for (number, name) in [(1, "same"), (2, "ours"), (3, "both"), (4, "theirs")] {
+        a.write(&format!("agent-1/{name}"), &content(number)).await;
+        a.flush().await.unwrap();
+    }
+    a.write("agent-1/dir/dropped", &content(5)).await;
+    a.write("agent-1/small", b"small").await;
+    a.flush().await.unwrap();
+    b.hold(true).await;
+    b.write("agent-1/both", &content(13)).await;
+    b.write("agent-1/theirs", &content(14)).await;
+    b.write("agent-1/blocked", b"a file").await;
+    b.flush().await.unwrap();
+
+    a.write("agent-1/ours", &content(22)).await;
+    a.write("agent-1/both", &content(23)).await;
+    a.write("agent-1/small", b"other").await;
+    a.write("agent-1/new", &content(26)).await;
+    a.write("agent-1/blocked/deep", &content(27)).await;
+    a.remove("agent-1/dir/dropped").await;
+    let err = a.flush().await.unwrap_err();
+    assert!(matches!(err, SpaceError::LeaseFenced { .. }), "{err}");
+    (lab, a, b)
+}
+
+/// The names of `fenced` that the other host does not have, and where each one goes.
+const OUTCOMES: [(&str, &str); 6] = [
+    ("blocked/deep", "blocked.conflict-*/deep"),
+    ("both", "both.conflict-*"),
+    ("dir/dropped", "kept"),
+    ("new", "written"),
+    ("ours", "written"),
+    ("small", "written"),
+];
+
+fn expected_outcomes() -> Vec<(String, String)> {
+    let all = OUTCOMES.iter();
+    all.map(|(path, outcome)| ((*path).to_owned(), (*outcome).to_owned()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_come_back_beside_the_work_of_the_new_holder() {
+    let (lab, a, b) = fenced(0xC1).await;
+    let (of_a, of_b) = (a.listed().await, b.listed().await);
+    assert!(of_a.is_own && of_a.is_local && !of_b.is_own && !of_b.is_local);
+    assert_eq!((&of_a.id, &of_a.stored), (&of_b.id, &of_b.stored));
+    for listed in [&of_a, &of_b] {
+        assert_eq!(listed.id.name.to_string(), "agent-1@epoch-1");
+        assert_eq!(listed.content, QuarantineContent::Complete);
+        assert_eq!((listed.files, listed.edited), (Some(7), Some(6)));
+        assert_eq!(listed.bytes, Some(6 * 5_000 + 5));
+        assert_eq!((listed.has_contribution, &listed.problem), (false, &None));
+    }
+
+    a.hold(true).await;
+    let before = a.files().await;
+    let preview = a.restore(&of_a, true).await;
+    assert_eq!(outcomes(&preview), expected_outcomes());
+    assert!(preview.knows_base && preview.snapshot.is_none());
+    assert_eq!(a.files().await, before);
+
+    let done = a.restore(&of_a, false).await;
+    assert_eq!(done.files, preview.files);
+    let counts = (done.written, done.beside, done.kept, done.unchanged);
+    assert_eq!(counts, (3, 2, 1, 0));
+    assert_eq!((&done.not_stored, &done.commits), (&None, &None));
+    let short = of_a.id.host.short_hex();
+    let mut expected = before;
+    expected.insert("ours".into(), content(22));
+    expected.insert(format!("both.conflict-{short}"), content(23));
+    expected.insert("small".into(), b"other".to_vec());
+    expected.insert("new".into(), content(26));
+    expected.insert(format!("blocked.conflict-{short}/deep"), content(27));
+    assert_eq!(a.files().await, expected);
+    assert_eq!(lab.committed_files().await.unwrap(), expected);
+    let lease = lab.stored_lease().await.unwrap();
+    assert_eq!(done.snapshot, Some(lease.root_snapshot));
+
+    // It stays until somebody deletes it, and restoring it again changes nothing.
+    assert_eq!(a.listed().await, of_a);
+    let again = a.restore(&of_a, false).await;
+    assert_eq!((again.unchanged, again.kept, again.total()), (5, 1, 1));
+    assert_eq!((again.changes_nothing(), again.snapshot), (true, None));
+    assert_eq!(a.files().await, expected);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The host that made the edits can be gone. What it had shown is not needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_host_restores_into_the_workspace_that_it_holds() {
+    let (lab, a, b) = fenced(0xC2).await;
+    a.stop().await;
+    let listed = b.listed().await;
+    let done = b.restore(&listed, false).await;
+    assert_eq!(outcomes(&done), expected_outcomes());
+    let copy = format!("agent-1/both.conflict-{}", listed.id.host.short_hex());
+    assert_eq!(b.read(&copy).await, Some(content(23)));
+    assert_eq!(b.read("agent-1/both").await, Some(content(13)));
+    // Now it may go, and everything that was restored stays.
+    let files = b.files().await;
+    assert_eq!(b.delete_listed(&listed).await, SpaceIpcResponse::Ok);
+    lab.clock.advance(2 * DAY);
+    lab.gc().await.unwrap();
+    assert_eq!(lab.committed_files().await.unwrap(), files);
+    assert_eq!(lab.recover_check().await, []);
+    b.stop().await;
+}
+
+/// Another workspace has none of the files, so all that were edited get their own names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_can_go_to_another_workspace() {
+    let (_lab, a, b) = fenced(0xC3).await;
+    let listed = a.listed().await;
+    let (other, refused) = (WorkspaceName::new("rescue").unwrap(), "rescue");
+    let not_held = a.ask_restore(&listed, refused, false).await;
+    assert_eq!(code_of(&not_held), SpaceIpcErrorCode::NotFound);
+    assert_eq!(a.attach(&other, false).await, SpaceIpcResponse::Ok);
+    let SpaceIpcResponse::QuarantineRestored { report } =
+        a.ask_restore(&listed, "rescue", false).await
+    else {
+        panic!("not restored");
+    };
+    assert_eq!((report.written, report.beside, report.kept), (5, 0, 0));
+    assert_eq!(a.read("rescue/blocked/deep").await, Some(content(27)));
+    assert_eq!(a.read("rescue/same").await, None);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_that_were_not_stored_yet_are_never_replaced() {
+    let (lab, a, b) = fenced(0xC4).await;
+    let listed = a.listed().await;
+    a.hold(true).await;
+    a.write("agent-1/ours", &content(32)).await;
+    a.write("agent-1/new", &content(36)).await;
+    // The same edit again needs no copy, although no snapshot had it.
+    a.write("agent-1/small", b"other").await;
+    // A program writes while the content is on its way.
+    let vfs = a.daemon().daemon().vfs().await.unwrap();
+    let directory = a.find("agent-1").await.unwrap();
+    let done = Arc::new(Mutex::new(false));
+    let chunk = lab.packlet_with(&content(27)).await;
+    a.line.before_each(move |request| {
+        let (vfs, done) = (Arc::clone(&vfs), Arc::clone(&done));
+        let is_due = request.key == chunk && !std::mem::replace(&mut *done.lock().unwrap(), true);
+        async move {
+            if is_due {
+                write_in(&vfs, directory, "late", &content(40))
+                    .await
+                    .unwrap();
+            }
+            Act::Go
+        }
+    });
+    let report = a.restore(&listed, false).await;
+    a.line.clear();
+    let short = listed.id.host.short_hex();
+    assert_eq!((report.written, report.beside, report.unchanged), (0, 4, 1));
+    let files = a.files().await;
+    for (name, number) in [("ours", 32), ("new", 36), ("both", 13)] {
+        assert_eq!(files[name], content(number), "{name}");
+        let copy = &files[&format!("{name}.conflict-{short}")];
+        assert_eq!(
+            *copy,
+            content(if name == "new" { 26 } else { number % 10 + 20 })
+        );
+    }
+    assert_eq!(lab.committed_files().await.unwrap(), files);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_cannot_be_stored_says_so_and_keeps_both() {
+    let (lab, a, b) = fenced(0xC5).await;
+    let listed = a.listed().await;
+    a.hold(true).await;
+    a.line.before_each(|request| async move {
+        if request.op == Op::Put {
+            Act::Fail
+        } else {
+            Act::Go
+        }
+    });
+    let report = a.restore(&listed, false).await;
+    assert_eq!((report.written, report.snapshot), (3, None));
+    let reason = report.not_stored.unwrap();
+    assert!(reason.contains("connection cut"), "{reason}");
+    a.line.clear();
+    assert_eq!(a.listed().await, listed);
+    let files = a.files().await;
+    a.flush().await.unwrap();
+    assert_eq!(lab.committed_files().await.unwrap(), files);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A file whose content is gone is named, and does not hold up the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quarantine_that_has_lost_something_says_what() {
+    let (lab, a, b) = fenced(0xC6).await;
+    let listed = b.listed().await;
+    let whole = lab.backup().await;
+    lab.delete(&lab.packlet_with(&content(22)).await).await;
+    let damaged = b.listed().await;
+    assert_eq!(damaged.content, QuarantineContent::Incomplete);
+    assert_eq!(damaged.files, listed.files);
+    let before = b.files().await;
+    let preview = b.restore(&listed, true).await;
+    assert_eq!((preview.missing, preview.written), (4, 1));
+    let done = b.restore(&listed, false).await;
+    assert_eq!((&done.files, done.unchanged), (&preview.files, 0));
+    let after = b.files().await;
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "the only edit that is left was no new file"
+    );
+    assert_eq!(after["small"], b"other");
+    lab.restore(&whole).await;
+    assert_eq!(b.listed().await, listed);
+
+    // Without its snapshot nothing is known of it but the record.
+    let digest = listed.stored.as_ref().unwrap().snapshot;
+    lab.delete(&s3_keys::snapshot(&digest)).await;
+    let damaged = b.listed().await;
+    assert_eq!(damaged.content, QuarantineContent::Incomplete);
+    assert_eq!((damaged.files, damaged.edited), (None, None));
+    assert!(damaged.problem.is_some());
+    assert_eq!(damaged.stored, listed.stored);
+
+    // A store that does not answer is another matter.
+    b.line.before_each(|request| async move {
+        if request.key.starts_with("snapshots/") {
+            Act::Fail
+        } else {
+            Act::Go
+        }
+    });
+    assert_eq!(b.listed().await.content, QuarantineContent::Unknown);
+    b.line.before_each(|request| async move {
+        if request.key.starts_with("quarantine/") {
+            Act::Fail
+        } else {
+            Act::Go
+        }
+    });
+    let request = SpaceIpcRequest::ListQuarantines {
+        ipc_version: IPC_VERSION_V1,
+        name: None,
+        after: None,
+    };
+    assert_eq!(code_of(&b.ipc(request).await), SpaceIpcErrorCode::Io);
+    b.line.clear();
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The base has to stay for as long as the quarantine, or every file would count as edited. Its
+/// content need not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_keeps_the_list_of_the_files_from_which_edits_were_made() {
+    let (lab, a, b) = fenced(0xC7).await;
+    let listed = a.listed().await;
+    let replaced = Blake3Digest::hash(&content(2));
+    let base = lab.keys("snapshots/").await;
+    // The new holder drops what it had from the first host.
+    b.remove("agent-1/ours").await;
+    b.flush().await.unwrap();
+    for _ in 0..2 {
+        lab.clock.advance(2 * DAY);
+        lab.gc().await.unwrap();
+    }
+    assert!(lab.keys("snapshots/").await.len() < base.len());
+    assert!(!lab.chunks().await.contains_key(&replaced));
+    assert_eq!(
+        b.listed().await,
+        QuarantineInfo {
+            is_own: false,
+            is_local: false,
+            ..listed.clone()
+        }
+    );
+    let report = b.restore(&listed, true).await;
+    assert!(report.knows_base);
+    assert_eq!(outcomes(&report), expected_outcomes());
+
+    // Once it is deleted, nothing of it stays.
+    let digest = listed.stored.as_ref().unwrap().snapshot;
+    assert_eq!(a.delete_listed(&listed).await, SpaceIpcResponse::Ok);
+    lab.clock.advance(2 * DAY);
+    lab.gc().await.unwrap();
+    assert!(!lab
+        .keys("snapshots/")
+        .await
+        .contains(&s3_keys::snapshot(&digest)));
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A host with an edit in quarantine, whose other file was gone from the bucket by then.
+async fn fenced_late(seed: u8, loses: impl AsyncFnOnce(&Lab)) -> (Arc<Lab>, Host, Host) {
+    let lab = Lab::new(seed).await;
+    let (mut a, b) = (lab.host().await, lab.host().await);
+    a.hold(false).await;
+    a.write("agent-1/dropped", &content(1)).await;
+    a.flush().await.unwrap();
+    a.write("agent-1/edited", &content(2)).await;
+    a.flush().await.unwrap();
+    a.rehydrate().await;
+    lab.clock.advance(2 * DAY);
+    b.hold(true).await;
+    b.remove("agent-1/dropped").await;
+    b.flush().await.unwrap();
+    loses(&lab).await;
+    a.write("agent-1/edited", &content(12)).await;
+    let err = a.flush().await.unwrap_err();
+    assert!(matches!(err, SpaceError::LeaseFenced { .. }), "{err}");
+    (lab, a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_file_without_edits_is_not_needed() {
+    let lose = async |lab: &Lab| lab.delete(&lab.packlet_with(&content(1)).await).await;
+    let (_lab, a, b) = fenced_late(0xD8, lose).await;
+    let listed = b.listed().await;
+    assert_eq!(listed.content, QuarantineContent::Edits);
+    assert_eq!((listed.files, listed.edited), (Some(2), Some(1)));
+    let done = b.restore(&listed, false).await;
+    assert_eq!((done.written, done.total()), (1, 1));
+    assert_eq!(b.read("agent-1/edited").await, Some(content(12)));
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A file that was not edited can be gone if the host learned late that it had lost the workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_without_edits_may_be_missing() {
+    let collect = async |lab: &Lab| {
+        lab.clock.advance(2 * DAY);
+        lab.gc().await.unwrap();
+    };
+    let (_lab, a, b) = fenced_late(0xC8, collect).await;
+    // The base went before there was a record that names it.
+    let listed = b.listed().await;
+    assert_eq!(listed.content, QuarantineContent::Incomplete);
+    assert_eq!((listed.files, listed.edited), (Some(2), None));
+    let report = b.restore(&listed, true).await;
+    assert!(!report.knows_base);
+    let expected = [("dropped", "missing"), ("edited", "edited.conflict-*")];
+    let expected = expected.map(|(path, outcome)| (path.to_owned(), outcome.to_owned()));
+    assert_eq!(outcomes(&report), expected);
+    assert_eq!(b.restore(&listed, false).await.files, report.files);
+    let copy = format!("agent-1/edited.conflict-{}", listed.id.host.short_hex());
+    assert_eq!(b.read(&copy).await, Some(content(12)));
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_the_last_quarantine_frees_the_store() {
+    let (lab, mut a, b) = fenced(0xC9).await;
+    let listed = a.listed().await;
+    // A second one.
+    a.hold(true).await;
+    a.write("agent-1/again", &content(50)).await;
+    b.hold(true).await;
+    a.flush().await.unwrap_err();
+    let all = a.own().await;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], listed);
+    let digest = all[1].stored.as_ref().unwrap().snapshot;
+    let refused = a.delete(&listed.id, Some(digest)).await;
+    assert!(is_conflict_of(&refused, "replaced"), "{refused:?}");
+    let refused = a.delete(&listed.id, None).await;
+    assert!(is_conflict_of(&refused, "not listed"), "{refused:?}");
+    assert_eq!(a.own().await, all);
+
+    let records = lab.keys("quarantine/").await.len();
+    assert_eq!(a.delete_listed(&listed).await, SpaceIpcResponse::Ok);
+    assert_eq!(a.own().await, all[1..]);
+    assert_eq!(a.quarantined_files().await.len(), 1);
+    assert_eq!(lab.keys("quarantine/").await.len(), records - 1);
+    let gone = a.delete_listed(&listed).await;
+    assert_eq!(code_of(&gone), SpaceIpcErrorCode::NotFound);
+    assert!(a.is_store_kept().await);
+    a.daemon.take().unwrap().shutdown().await.unwrap();
+    a.start().await;
+    assert_eq!(a.own().await, all[1..]);
+    assert_eq!(a.delete_listed(&all[1]).await, SpaceIpcResponse::Ok);
+    assert_eq!(a.quarantined_files().await, Vec::<Files>::new());
+    assert!(!a.is_store_kept().await);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deletion_that_was_cut_short_can_be_repeated() {
+    let (lab, a, b) = fenced(0xCA).await;
+    let listed = a.listed().await;
+    a.line.before_each(|request| async move {
+        if request.op == Op::Delete {
+            Act::Fail
+        } else {
+            Act::Go
+        }
+    });
+    assert_eq!(
+        code_of(&a.delete_listed(&listed).await),
+        SpaceIpcErrorCode::Io
+    );
+    a.line.clear();
+    assert_eq!(a.listed().await, listed);
+    a.line.before_each(|request| async move {
+        if request.op == Op::Delete {
+            Act::LoseAnswer
+        } else {
+            Act::Go
+        }
+    });
+    assert_eq!(
+        code_of(&a.delete_listed(&listed).await),
+        SpaceIpcErrorCode::Io
+    );
+    a.line.clear();
+    assert_eq!(lab.keys("quarantine/").await, Vec::<String>::new());
+    // The tree is still here, and its files were counted.
+    let left = a.listed().await;
+    assert!(left.is_local && left.stored.is_none());
+    assert_eq!((left.files, left.bytes), (listed.files, listed.bytes));
+    assert_eq!(left.content, QuarantineContent::Unknown);
+    b.stop().await;
+    a.hold(true).await;
+    let refused = a.ask_restore(&listed, "agent-1", false).await;
+    assert_eq!(code_of(&refused), SpaceIpcErrorCode::NotFound);
+    assert_eq!(a.delete_listed(&left).await, SpaceIpcResponse::Ok);
+    assert!(a.list().await.quarantines.is_empty());
+    assert!(!a.is_store_kept().await);
+    a.stop().await;
+}
+
+/// The other host may be the only one that knows of its edits, so not everybody decides on them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_may_delete_the_quarantine_of_another_host() {
+    let (lab, a, b) = fenced(0xCB).await;
+    let listed = b.listed().await;
+    let mut limited = lab.idle_host().await;
+    limited.limited_to = vec![lab.ws.clone()];
+    limited.start().await;
+    assert_eq!(limited.listed().await, listed);
+    let refused = limited.delete_listed(&listed).await;
+    assert_eq!(code_of(&refused), SpaceIpcErrorCode::Unauthorized);
+    assert_eq!(b.listed().await, listed);
+    assert_eq!(b.delete_listed(&listed).await, SpaceIpcResponse::Ok);
+    assert!(b.list().await.quarantines.is_empty());
+    // The host that made the edits still has them.
+    let left = a.listed().await;
+    assert!(left.is_own && left.is_local && left.stored.is_none());
+    assert_eq!(a.quarantined_files().await.len(), 1);
+    assert!(a.is_store_kept().await);
+    for host in [a, b, limited] {
+        host.stop().await;
+    }
+}
+
+/// A grant for one workspace is enough for the quarantines of that one, and of no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limited_grant_covers_its_own_quarantines_only() {
+    let lab = Lab::new(0xCC).await;
+    let mut a = lab.idle_host().await;
+    a.limited_to = vec![lab.ws.clone()];
+    a.start().await;
+    let b = lab.host().await;
+    a.hold(false).await;
+    a.write("agent-1/ours", &content(1)).await;
+    b.hold(true).await;
+    a.flush().await.unwrap_err();
+    let listed = a.listed().await;
+    a.limited_to = vec![WorkspaceName::new("agent-2").unwrap()];
+    assert_eq!(a.deliver_grant().await, SpaceIpcResponse::Ok);
+    for refused in [
+        a.ask_restore(&listed, "agent-1", false).await,
+        a.delete_listed(&listed).await,
+    ] {
+        assert_eq!(code_of(&refused), SpaceIpcErrorCode::Unauthorized);
+    }
+    a.limited_to = vec![lab.ws.clone()];
+    assert_eq!(a.deliver_grant().await, SpaceIpcResponse::Ok);
+    a.hold(true).await;
+    assert_eq!(a.restore(&listed, false).await.written, 1);
+    assert_eq!(a.delete_listed(&listed).await, SpaceIpcResponse::Ok);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A record that cannot be read is not a quarantine that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_records_are_named_and_pages_go_on_after_the_last_entry() {
+    let (lab, a, b) = fenced(0xCD).await;
+    let key = format!("quarantine/{:064x}.sealed", 1);
+    let any = PutCondition::Unconditional;
+    lab.disk.put(&key, b"noise".to_vec(), any).await.unwrap();
+    let all = a.list().await;
+    assert_eq!((all.quarantines.len(), all.refused), (1, vec![key]));
+    let id = all.quarantines[0].id.clone();
+    let ask = |name, after| {
+        a.ipc(SpaceIpcRequest::ListQuarantines {
+            ipc_version: IPC_VERSION_V1,
+            name,
+            after,
+        })
+    };
+    let count = |response| match response {
+        SpaceIpcResponse::Quarantines { quarantines, .. } => quarantines.len(),
+        other => panic!("expected quarantines, got {other:?}"),
+    };
+    assert_eq!(count(ask(None, Some(id.clone())).await), 0);
+    assert_eq!(count(ask(Some(id.name.clone()), None).await), 1);
+    let other = "agent-1@epoch-2".parse().unwrap();
+    assert_eq!(count(ask(Some(other), None).await), 0);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The other host takes the workspace again before the restore, or while it fetches files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_into_a_lost_workspace_changes_nothing_or_ends_in_quarantine() {
+    for (seed, is_late) in [(0xCE, false), (0xCF, true)] {
+        let (lab, a, b) = fenced(seed).await;
+        let listed = a.listed().await;
+        a.hold(true).await;
+        let b = Arc::new(b);
+        if is_late {
+            let snapshot = listed.stored.as_ref().unwrap().snapshot;
+            let key = s3_keys::snapshot(&snapshot);
+            let taker = Mutex::new(Some(Arc::clone(&b)));
+            a.line.before_each(move |request| {
+                let is_due = request.key == key;
+                let taker = is_due.then(|| taker.lock().unwrap().take()).flatten();
+                async move {
+                    if let Some(taker) = taker {
+                        taker.hold(true).await;
+                    }
+                    Act::Go
+                }
+            });
+        } else {
+            b.hold(true).await;
+        }
+        let fenced = a.ask_restore(&listed, "agent-1", false).await;
+        assert_eq!(code_of(&fenced), SpaceIpcErrorCode::Fenced, "{fenced:?}");
+        a.line.clear();
+        let all = a.own().await;
+        assert_eq!(all[0], listed);
+        let edited: Vec<_> = all[1..].iter().map(|one| one.edited).collect();
+        assert_eq!(edited, [Some(if is_late { 5 } else { 0 })]);
+        let theirs = lab.committed_files().await.unwrap();
+        assert_eq!(theirs["ours"], content(2));
+        let refused = a.ask_restore(&listed, "agent-1", false).await;
+        assert_eq!(code_of(&refused), SpaceIpcErrorCode::Fenced);
+        assert_eq!(a.own().await, all);
+        a.stop().await;
+        let b = Arc::into_inner(b).expect("nobody else has it");
+        b.stop().await;
+    }
+}

@@ -52,7 +52,11 @@ enum Fetched {
 
 /// The content of files by their paths.
 #[derive(Default)]
-pub(crate) struct Contents(BTreeMap<String, Fetched>);
+pub(crate) struct Contents {
+    here: BTreeMap<String, Fetched>,
+    /// Files whose content is nowhere.
+    missing: BTreeSet<String>,
+}
 
 /// Where a file goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +67,8 @@ enum Place {
     Own,
     /// This path, beside what has its own.
     Beside(String),
+    /// None, because its content is gone.
+    Nowhere,
 }
 
 /// Whether the workspace still has `file` as it is at a path, or may have changed it.
@@ -80,11 +86,12 @@ fn is_unchanged(here: &StoredInode, file: &SnapshotFile) -> bool {
 }
 
 impl Restore<'_> {
-    /// Say what would be done, and change nothing.
-    pub(crate) fn preview(&self) -> Result<RestoreReport> {
+    /// Say what would be done if the content of the files at `missing` is gone. This changes
+    /// nothing.
+    pub(crate) fn preview(&self, missing: &BTreeSet<String>) -> Result<RestoreReport> {
         let mut report = RestoreReport::default();
         self.vfs.change_shared(|change| {
-            let places = self.places(change)?;
+            let places = self.places(change, missing)?;
             report = self.report(change, &places)?;
             Ok(None::<()>)
         })?;
@@ -93,13 +100,13 @@ impl Restore<'_> {
 
     /// Bring the content that the workspace lacks to this host.
     pub(crate) async fn fetch_missing(&self, contents: &mut Contents) -> Result<()> {
-        let missing = beside_tasks(|| self.missing(&contents.0))?;
-        self.fetch(missing, &mut contents.0).await
+        let wanted = beside_tasks(|| self.wanted(contents))?;
+        self.fetch(wanted, contents).await
     }
 
     /// Drop what was fetched and not needed after all.
     pub(crate) fn discard(&self, contents: Contents) -> Result<()> {
-        for content in contents.0.into_values() {
+        for content in contents.here.into_values() {
             if let Fetched::Object(object) = content {
                 self.vfs.drop_object(&object)?;
             }
@@ -107,37 +114,37 @@ impl Restore<'_> {
         Ok(())
     }
 
-    /// Edited files that the workspace lacks and that are not in `fetched`.
-    fn missing(&self, fetched: &BTreeMap<String, Fetched>) -> Result<Vec<String>> {
-        let mut missing = Vec::new();
+    /// Edited files that the workspace lacks and that nobody has looked for yet.
+    fn wanted(&self, contents: &Contents) -> Result<Vec<String>> {
+        let mut wanted = Vec::new();
         self.vfs.change_shared(|change| {
-            let places = self.places(change)?;
-            let places = places
-                .into_iter()
-                .filter(|(_, place)| *place != Place::There);
-            missing.extend(places.map(|(path, _)| path.to_owned()));
+            for (path, place) in self.places(change, &contents.missing)? {
+                let has_place = matches!(place, Place::Own | Place::Beside(_));
+                if has_place && !contents.here.contains_key(path) {
+                    wanted.push(path.to_owned());
+                }
+            }
             Ok(None::<()>)
         })?;
-        missing.retain(|path| !fetched.contains_key(path));
-        Ok(missing)
+        Ok(wanted)
     }
 
     /// Give each file its name, or return `None` if one that is needed is not in `contents`,
     /// because the workspace has changed. It is not durable yet.
     pub(crate) fn apply(&self, contents: &mut Contents) -> Result<Option<RestoreReport>> {
-        let fetched = &mut contents.0;
+        let Contents { here, missing } = contents;
         let mut used = Vec::new();
         let mut report = None;
         self.vfs.change_shared(|change| {
-            let places = self.places(change)?;
+            let places = self.places(change, missing)?;
             let done = self.report(change, &places)?;
             for (path, place) in &places {
                 let to = match place {
-                    Place::There => continue,
+                    Place::There | Place::Nowhere => continue,
                     Place::Own => path,
                     Place::Beside(copy) => copy.as_str(),
                 };
-                let Some(content) = fetched.get(*path) else {
+                let Some(content) = here.get(*path) else {
                     return Ok(None);
                 };
                 self.put(change, &self.full(to), path, content)?;
@@ -152,7 +159,7 @@ impl Restore<'_> {
         })?;
         if report.is_some() {
             for path in used {
-                fetched.remove(&path);
+                here.remove(&path);
             }
         }
         Ok(report)
@@ -192,13 +199,20 @@ impl Restore<'_> {
     }
 
     /// Where each edited file goes.
-    fn places(&self, change: &SharedChange<'_>) -> Result<Vec<(&str, Place)>> {
+    fn places(
+        &self,
+        change: &SharedChange<'_>,
+        missing: &BTreeSet<String>,
+    ) -> Result<Vec<(&str, Place)>> {
         let mut taken = BTreeSet::new();
         let mut places = Vec::with_capacity(self.edits.changed.len());
         for path in &self.edits.changed {
-            let place = self.place(change, path, &taken)?;
+            let place = match self.place(change, path, &taken)? {
+                Place::Own | Place::Beside(_) if missing.contains(path) => Place::Nowhere,
+                place => place,
+            };
             match &place {
-                Place::There => {}
+                Place::There | Place::Nowhere => {}
                 Place::Own => drop(taken.insert(path.clone())),
                 Place::Beside(copy) => drop(taken.insert(copy.clone())),
             }
@@ -264,6 +278,7 @@ impl Restore<'_> {
                     report.unchanged += 1;
                     continue;
                 }
+                Place::Nowhere => RestoreOutcome::Missing,
                 Place::Own => RestoreOutcome::Written,
                 Place::Beside(copy) => RestoreOutcome::Beside { copy: copy.clone() },
             };
@@ -289,11 +304,7 @@ impl Restore<'_> {
     }
 
     /// Bring the content of the files at `paths` to this host.
-    async fn fetch(
-        &self,
-        paths: Vec<String>,
-        fetched: &mut BTreeMap<String, Fetched>,
-    ) -> Result<()> {
+    async fn fetch(&self, paths: Vec<String>, contents: &mut Contents) -> Result<()> {
         let mut waiting = paths.into_iter();
         let mut fetching = JoinSet::new();
         let mut failed = None;
@@ -311,17 +322,12 @@ impl Restore<'_> {
             };
             // After a failure the others are waited for, because what they have stored is dropped.
             match done.map_err(std::io::Error::other)? {
-                (path, Ok(content)) => drop(fetched.insert(path, content)),
-                (path, Err(error)) => drop(failed.get_or_insert((path, error))),
+                (path, Ok(Some(content))) => drop(contents.here.insert(path, content)),
+                (path, Ok(None)) => drop(contents.missing.insert(path)),
+                (_, Err(error)) => drop(failed.get_or_insert(error)),
             }
         }
-        match failed {
-            None => Ok(()),
-            Some((path, SpaceError::NotFound { key })) => Err(SpaceError::NotFound {
-                key: format!("content of '{path}' in the quarantine ({key})"),
-            }),
-            Some((_, error)) => Err(error),
-        }
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -350,21 +356,22 @@ fn wrong_size() -> SpaceError {
     }
 }
 
-async fn fetch_file(vfs: &SpaceVfs, file: &SnapshotFile) -> Result<Fetched> {
+/// Bring the content of `file` here. `None` says that a part of it is nowhere.
+async fn fetch_file(vfs: &SpaceVfs, file: &SnapshotFile) -> Result<Option<Fetched>> {
     if file.chunks().is_empty() {
-        return small(file).map(|_| Fetched::Here);
+        return small(file).map(|_| Some(Fetched::Here));
     }
     let mut object = beside_tasks(|| vfs.begin_object())?;
     let copied = copy_chunks(vfs, file, &mut object).await;
-    if let Err(error) = copied {
+    if !matches!(copied, Ok(true)) {
         beside_tasks(|| vfs.drop_object(&object))?;
-        return Err(error);
     }
-    Ok(Fetched::Object(object))
+    Ok(copied?.then_some(Fetched::Object(object)))
 }
 
-/// Copy the content of `file` chunk by chunk, because it need not fit into memory.
-async fn copy_chunks(vfs: &SpaceVfs, file: &SnapshotFile, object: &mut NewObject) -> Result<()> {
+/// Copy the content of `file` chunk by chunk, because it need not fit into memory. Returns `false`
+/// if a chunk is nowhere.
+async fn copy_chunks(vfs: &SpaceVfs, file: &SnapshotFile, object: &mut NewObject) -> Result<bool> {
     let chunks = file.chunks();
     let mut buffer: Vec<u8> = Vec::new();
     let mut copied = 0;
@@ -373,11 +380,7 @@ async fn copy_chunks(vfs: &SpaceVfs, file: &SnapshotFile, object: &mut NewObject
         vfs.flights().prefetch(&ahead.copied().collect::<Vec<_>>());
         let chunk = match vfs.flights().read_for_flush(digest).await {
             Ok(Some(chunk)) => chunk,
-            Ok(None) => {
-                return Err(SpaceError::NotFound {
-                    key: format!("chunk {digest}"),
-                })
-            }
+            Ok(None) => return Ok(false),
             Err(error) => return Err(SpaceError::Io(std::io::Error::other(error))),
         };
         copied += chunk.len() as u64;
@@ -388,7 +391,7 @@ async fn copy_chunks(vfs: &SpaceVfs, file: &SnapshotFile, object: &mut NewObject
     }
     append(vfs, object, &buffer)?;
     if copied == file.size {
-        Ok(())
+        Ok(true)
     } else {
         Err(wrong_size())
     }

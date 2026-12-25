@@ -108,7 +108,12 @@ fn a_report_that_only_names_deleted_files_changes_nothing() {
         path: "a".into(),
         result: RestoreOutcome::Kept,
     });
+    report.add(RestoredFile {
+        path: "gone".into(),
+        result: RestoreOutcome::Missing,
+    });
     assert!(report.changes_nothing());
+    assert_eq!((report.kept, report.missing, report.total()), (1, 1, 2));
     report.add(RestoredFile {
         path: "b".into(),
         result: RestoreOutcome::Beside {

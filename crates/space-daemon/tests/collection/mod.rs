@@ -67,6 +67,7 @@ mod narrow;
 mod orders;
 mod parts;
 mod publishing;
+mod quarantines;
 mod recover;
 mod recover_shared;
 mod shared;

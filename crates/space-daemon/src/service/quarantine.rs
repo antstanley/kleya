@@ -386,7 +386,8 @@ impl SpaceDaemon {
             edits: &edits,
         };
         if request.dry_run {
-            let report = beside_tasks(|| restore.preview())?;
+            let missing = self.missing_files(&job, &tree, &edits.changed).await?;
+            let report = beside_tasks(|| restore.preview(&missing))?;
             return Ok((job, tree, report));
         }
         let mut contents = Contents::default();
@@ -398,6 +399,25 @@ impl SpaceDaemon {
         }
         let report = done?;
         Ok((job, tree, report))
+    }
+
+    /// Those of `paths` whose content is neither on this host nor in the bucket.
+    async fn missing_files(
+        &self,
+        job: &Job,
+        tree: &QuarantinedTree,
+        paths: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let wanted = tree.chunks(Some(paths));
+        let mut missing = self.hydrator.missing_in_store(&wanted).await?;
+        beside_tasks(|| {
+            missing.retain(|digest| !job.vfs.store().has_cached_chunk(digest));
+        });
+        let is_missing = |path: &&String| {
+            let file = tree.files.get(*path);
+            file.is_some_and(|file| file.chunks().iter().any(|chunk| missing.contains(chunk)))
+        };
+        Ok(paths.iter().filter(is_missing).cloned().collect())
     }
 
     async fn write_files(

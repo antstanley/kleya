@@ -195,6 +195,8 @@ pub fn short_reason(reason: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum RestoreOutcome {
+    /// Its content is neither in the bucket nor on a host that can be reached.
+    Missing,
     /// The workspace has something else at its path, which stays. The file is beside it.
     Beside {
         /// Path of the file in the workspace.
@@ -220,6 +222,8 @@ pub struct RestoredFile {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreReport {
+    /// Files whose content is gone.
+    pub missing: u64,
     /// Files that have their path.
     pub written: u64,
     /// Files beside another one.
@@ -228,7 +232,7 @@ pub struct RestoreReport {
     pub kept: u64,
     /// Files that the workspace has already, at their path or beside it.
     pub unchanged: u64,
-    /// The files, those beside another one first. There is room for only so many.
+    /// The files, those that need a look first. There is room for only so many.
     pub files: Vec<RestoredFile>,
     /// Whether the snapshot is known from which the host started. Without it, each file that the
     /// workspace has in another version counts as edited on both sides.
@@ -262,6 +266,7 @@ impl RestoreReport {
             RestoreOutcome::Written => &mut self.written,
             RestoreOutcome::Beside { .. } => &mut self.beside,
             RestoreOutcome::Kept => &mut self.kept,
+            RestoreOutcome::Missing => &mut self.missing,
         };
         *count += 1;
         let bytes = self.bytes + json_bytes(&file);
@@ -274,7 +279,7 @@ impl RestoreReport {
     /// Files that have a result, listed or not.
     #[must_use]
     pub const fn total(&self) -> u64 {
-        self.written + self.beside + self.kept
+        self.written + self.beside + self.kept + self.missing
     }
 
     /// Whether the workspace gets nothing.
