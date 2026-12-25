@@ -212,6 +212,49 @@ async fn a_kept_store_is_named_on_stderr_and_is_no_failure() {
     assert_eq!(stderr, "");
 }
 
+/// `answer` of a daemon that has noted something about mounts that have ended.
+fn with_notes(mut answer: SpaceIpcResponse) -> SpaceIpcResponse {
+    let (SpaceIpcResponse::Status {
+        stuck_mount,
+        lost_writes,
+        ..
+    }
+    | SpaceIpcResponse::Unmounted {
+        stuck_mount,
+        lost_writes,
+        ..
+    }) = &mut answer
+    else {
+        panic!("{answer:?} has no notes");
+    };
+    *stuck_mount = Some("a program still waits".into());
+    *lost_writes = Some("not all was stored\u{1b}[2J".into());
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_ended_mounts_have_left_is_said_on_stderr() {
+    let host = Host::new();
+    let last = with_notes(unmounted(false, Some(DurabilityStatus::default())));
+    host.serve(with_notes(status(false, None)), last);
+    for args in [&["status", "demo"][..], &["unmount", "demo"]] {
+        let (code, stdout, stderr) = host.run(args).await;
+        assert_eq!(code, 0, "{stderr}");
+        for note in ["a program still waits", "not all was stored"] {
+            assert!(stderr.contains(note) && !stdout.contains(note), "{stderr}");
+        }
+        assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    }
+    let (code, stdout, _) = host.run(&["status", "demo", "--json"]).await;
+    let shown: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        (code, &shown["data"]["stuck_mount"]),
+        (0, &"a program still waits".into())
+    );
+    let said = shown["data"]["lost_writes"].as_str().unwrap();
+    assert!(said.starts_with("not all was stored"), "{said}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unmount_that_is_refused_fails() {
     let host = Host::new();
