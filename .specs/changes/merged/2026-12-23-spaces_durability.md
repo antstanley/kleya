@@ -432,6 +432,7 @@ Test crash paths with a real child process and `SIGKILL`, not a dropped future. 
 ## What was built differently
 
 - **Step 4.** There is no spool. A flush pins the extents that it reads, so a program that writes to such a file gets new ones and does not wait, and no second copy is needed. The gap also counts repeated attempts after a slow `.snap`.
+- **Step 4 and D1.** The snapshot is divided into [parts](../../spaces/specs/03-sparse-storage-and-s3.md#snapshots-in-parts), so that other hosts need not read the list of the files, and parts of the contribution that have not changed are not stored again. The list of the files is one part, which a flush stores in full when a file has changed.
 - **Step 4 and D8.** `INLINE_FILE_BYTES_MAX` is 1,024 and not 512.
 - **Step 5.** A quarantine refers to the chunks of reclaimed files in the last snapshot and does not upload them again. Nothing is reclaimed on a host whose rules never read from S3.
 - **Step 1.** The chunk cache is deleted only when the daemon ends in order, and never the chunks that only it has.
@@ -468,7 +469,7 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 - **Method:** Replay the recorded writes against a local store with shaped bandwidth. Then replay constant writes, the worst case. Count objects, bytes and flushes, and report the bytes kept for 24 hours. Assert that listings take at most a quarter of the connection; that is a test of the code, not of the design.
 - **Achieved:** Keep the limits.
 - **Not achieved:** Store directory listings as separate objects, so that only changed ones upload, and propose that as its own change before step 4 ships. If only the larger workspace fails, the smaller one can ship first with its limit documented.
-- **Result:** **Achieved in simulated time, and in short runs in real time.** Measured on 2026-12-24 with synthetic edits, because no recorded sessions were available: *constant* changes one file every 200 ms, *session* changes 1 to 5 files every 20 to 40 seconds and 200 files every tenth time. 20 Mbit/s up, a round trip of 50 ms, a store in memory. The gap between flushes leaves fewer than the 1,000 samples that a 99th percentile should have.
+- **Result:** **Achieved in simulated time and in short runs in real time. With the real programs and 100,000 files in a Git worktree, achieved only with the tolerance decided below.** Measured on 2026-12-24 with synthetic edits, because no recorded sessions were available: *constant* changes one file every 200 ms, *session* changes 1 to 5 files every 20 to 40 seconds and 200 files every tenth time. 20 Mbit/s up, a round trip of 50 ms, a store in memory. The gap between flushes leaves fewer than the 1,000 samples that a 99th percentile should have.
 
   | Files | Edits | Simulated | Flushes | Flush, 99th percentile | Oldest edit, 99th percentile | Listings' share |
   |---|---|---|---|---|---|---|
@@ -477,16 +478,20 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
   | 100,000 | constant | 2 h | 237 | 4.14 s | 34.2 s | 11.2 % |
   | 100,000 | session | 8 h | 963 | 4.11 s | 4.5 s | 11.3 % |
 
-  In real time on a quiet machine with 32 cores (2026-12-25, one run each, with nothing else on it):
+  In real time on a quiet machine with 32 cores (2026-12-25, three runs for each row, with nothing else on it, before snapshots were divided into parts):
 
   | Files | Edits | Real time | Flushes | Slowest flush | Oldest edit | Listings' share |
   |---|---|---|---|---|---|---|
-  | 10,000 | constant | 10 min | 19 | 1.29 s | 31.3 s | 1.2 % |
-  | 10,000 | session | 10 min | 20 | 1.17 s | 10.0 s | 1.3 % |
-  | 100,000 | constant | 15 min | 29 | 6.27 s | 36.3 s | 12.0 % |
-  | 100,000 | session | 15 min | 30 | 6.17 s | 6.8 s | 12.5 % |
+  | 10,000 | constant | 3 × 10 min | 57 | 1.29 s | 31.4 s | 1.2 % |
+  | 10,000 | session | 3 × 10 min | 60 | 1.19 s | 10.0 s | 1.3 % |
+  | 100,000 | constant | 3 × 15 min | 87 | 6.27 s | 36.3 s | 12.0 % |
+  | 100,000 | session | 3 × 15 min | 90 | 6.20 s | 6.8 s | 12.5 % |
 
-  All of them met both goals. These are too few flushes for a 99th percentile, so the table has the slowest. On the shared machine, seven runs of an hour each had given 3.0 to 51 seconds for the flush, and only one met the goal of 10. The oldest edit was 5.1 to 75.5 seconds old there, and four met the goal of 45. The quiet runs suggest that the load caused this. The limits were kept. **Not run:** recorded sessions, and 8 hours in real time.
+  All 12 runs met both goals. With snapshots in parts, one more run of 15 minutes for each kind of edits with 100,000 files met them too: the slowest flush took 6.35 and 6.29 seconds, about 0.1 more than before, because it stores two objects one after the other instead of one. These are too few flushes for a 99th percentile, so the table has the slowest. On the shared machine, seven runs of an hour each had given 3.0 to 51 seconds for the flush, and only one met the goal of 10. The oldest edit was 5.1 to 75.5 seconds old there, and four met the goal of 45. The quiet runs suggest that the load caused this.
+
+  *With the real programs (2026-12-25):* one agent committed every 3 seconds in a Git worktree of 100,000 files, through the kernel mount, with a real S3 bucket and a connection limited to 20 Mbit/s. The slowest of 27 flushes took **10.07 seconds, which misses the goal of 10**. With snapshots in parts it was 10.09 seconds, also of 27. The oldest edit was about 40 seconds old, and listings took 24 % of the connection, so these two goals were met. The list of all files has 17.5 MB there, twice as much as in the runs above, because of longer names and the state of the worktree. Uploading it takes 7.5 seconds, and each flush with a changed file stores it again.
+
+  *Decision (2026-12-25, after the measurement):* the owner accepts a tolerance of 10 % on the 10 seconds on a connection of 20 Mbit/s, so up to 11 seconds. Both runs are within it. The goal itself and all limits in the code stay as they are. **Not run:** recorded sessions, and 8 hours in real time.
 
 ### D2. Length of the quiet period
 
@@ -627,6 +632,7 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 - *Seconds, not milliseconds, between flushes.* **Keep the 350 ms quiet period but flush at most every 10 s.** Each flush costs at least three writes and a check of what it stored, and `.snap` lists the whole tree. On a healthy connection, losing a host then costs roughly the last 30 seconds of edits plus upload time.
 - *Small files leave the listing.* **Inline only files of up to 512 bytes.** Every flush uploads the listing again, but a chunk only once. A digest and its framing take about 100 bytes, so tiny files are still cheaper inline, and a packlet filled with files just over the limit keeps its header within `PACKLET_HEADER_DECOMPRESSED_BYTES_MAX`. The cost is one fetch when such a file is first read. The listing takes about 200 bytes for each file, so a workspace of more than about 300,000 files still cannot be flushed.
 - *Pace flushes by upload time.* **Wait four times as long as the last `.snap` took to upload.** That follows both the size of the workspace and the speed of the connection, which a limit on size alone would not. The cost is that edits in a large workspace on a slow connection are stored up to 5 minutes later. Several busy workspaces on one host each take their own quarter.
+- *A tolerance on slow connections.* **On a connection of 20 Mbit/s, a flush may take 10 % longer than the goal of 10 seconds.** Only a very large workspace needs that, and its oldest edit is still stored within 45 seconds. The cost of meeting the goal there would be a list of files that is divided as well ([D1](#d1-cost-of-whole-tree-snapshots)).
 - *Heartbeats read.* **Check the lease instead of rewriting it.** A rewrite changes the ETag that a long flush depends on, which would make the flush repeat, and moves the lease mark every 20 seconds. The cost is that other hosts cannot see when an idle holder was last alive.
 - *Pause rather than fence at the strict limit.* **Resume by itself if nobody took over.** The limit bounds how long two hosts can diverge; it does not mean that the lease was lost.
 - *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
@@ -637,5 +643,6 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 
 - How soon is a laptop online again after waking, and is a hold of 5 seconds enough ([D5](#d5-waking-from-sleep))?
 - Does an agent notice by itself that its workspace is paused or fenced ([D7](#d7-an-agent-in-a-fenced-workspace))?
+- Should the list of the files be divided too, so that a flush stores only the directories that have changed ([D1](#d1-cost-of-whole-tree-snapshots))?
 - Does stable data survive a power failure on APFS ([D4](#d4-what-a-sync-guarantees))?
 - How do the limits do in recorded work instead of synthetic edits ([D1](#d1-cost-of-whole-tree-snapshots), [D2](#d2-length-of-the-quiet-period))?

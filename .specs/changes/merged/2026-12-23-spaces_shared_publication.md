@@ -613,7 +613,8 @@ Steps 1 and 2 fix the lost-commit problem and can ship alone; until step 3, a ho
 - **Grants.** `kleya space attach --node` also says what a new grant takes away, and the Node stores the edits of workspaces that are left out before the grant takes effect.
 - **Git configuration.** The managed settings are corrected in every existing repository, at each mount and with each look for contributions. The format of a repository stays if Git would refuse it afterwards, and a config without `core.repositoryformatversion`, such as an empty one, counts as lost and not as one whose settings were deleted.
 - **Announcements.** They are sent in the background, so that no flush or publication waits for a peer. The session of a peer that has not taken one after 5 seconds ends, and so does one on which a message was cut off. Every announcement starts the look for contributions, shared slices and claims.
-- **Reading an announced contribution.** A host still reads the whole snapshot of the workspace. [P5](#p5-cost-of-checking-contributions) shows what that costs with a large checkout.
+- **Snapshots in parts (P5).** The snapshot of a workspace is a small signed object that names [parts](../../spaces/specs/03-sparse-storage-and-s3.md#snapshots-in-parts). Other hosts read it and the parts of the contribution that are new to them, and never the list of the files. The signed digest covers the whole contribution, however it is divided. A snapshot says if it lacks its contribution, and other hosts then go on to show what they had. A contribution is limited to 128 MiB.
+- **Slow peers.** If the peers have not sent a snapshot after 5 seconds, the bucket is asked as well. A peer that was slower than the bucket is then left out for 60 seconds. Snapshots of shared slices are read from the bucket only.
 
 Reviews of the finished code found these faults, which this document did not foresee. They were corrected before release, each with a test unless noted:
 
@@ -627,7 +628,7 @@ Reviews of the finished code found these faults, which this document did not for
 
 Two limits remain. Each creation, rename or removal in `shared/` takes time in proportion to the number of files there: 0.23 seconds with 10,000 files and 1.1 to 1.25 with 50,000, one at a time. And a narrower grant does not revoke the one that it replaces, which counts until it expires.
 
-**Not tested:** claims and exclusive creation between two Macs, 10 hours of publications in one Space, and P5 with a machine of its own for each host.
+**Not tested:** claims and exclusive creation between two Macs, 10 hours of publications in one Space, and P5 with a machine of its own for each host and over real connections.
 
 ---
 
@@ -694,22 +695,23 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 - **Method:** Run limited daemons against a local store with 100 Mbit/s. Include one agent that adds a file of 500 MiB.
 - **Achieved:** Check everything, as written.
 - **Not achieved:** Check and show only objects that a contributed ref reaches, smallest commits first, and fetch objects above a size limit when a merge needs them.
-- **Result:** **Open.** The time is achieved if the agents have small checkouts, and missed if each has all 100,000 files. The bytes are missed for small commits. 10 agents, in a repository with 100,000 files and 50,000 commits, 100 Mbit/s for each host.
-  - *Time on a busy machine (2026-12-24, no peers):* the 99th percentile was 326 seconds. After objects and packs over 10 MiB were moved beside the passes and packs already checked were remembered, it was 119.5 seconds, with 30 commits for each agent and a large file of 100 MiB.
-  - *Time on a quiet machine (2026-12-25):* each host had its own processes, network namespace, connection and kernel mount on one machine with 32 cores, with a real S3 bucket. The table has the 99th percentile for commits without a large file below them, on all other hosts and on one that holds no workspace. The goal is 75 seconds.
+- **Result:** **The time is achieved. The bytes are achieved in the runs with the large file, and missed for small commits alone.** Measured on 2026-12-25 with 10 agents that commit and one host that holds no workspace, in a repository with 100,000 files and 50,000 commits. All 11 hosts ran on one machine with 32 cores and nothing else on it. Each had its own processes, network namespace, kernel mount and connection, which was limited to 100 Mbit/s. The store was a real S3 bucket.
+  - *Time:* the first runs missed the goal of 75 seconds with full checkouts, because each contribution came with the whole snapshot of its workspace, which lists every file. Snapshots were then [divided into parts](../../spaces/specs/03-sparse-storage-and-s3.md#snapshots-in-parts). The table has the 99th percentile for commits without the large file below them, on all other hosts and, in brackets, on the one without a workspace.
 
-    | Files checked out by each agent | Snapshot | A commit every | Peers, so announcements | All hosts | One without a workspace |
+    | Files checked out by each agent | A commit every | Peers, so announcements | Before | With parts | Slowest with parts |
     |---|---|---|---|---|---|
-    | 2,000 | 0.7 MB | 6 s | no | 44.2 s | 44.4 s |
-    | 2,000 | 0.7 MB | 6 s | yes | 17.4 s | 17.9 s |
-    | 100,000 | 17.7 MB | 6 s | no | 87.6 s | 78.9 s |
-    | 100,000 | 17.7 MB | 12 s | no | 75.0 s | 72.9 s |
-    | 100,000 | 17.7 MB | 12 s | yes | 85.8 s | 77.9 s |
+    | 2,000 | 6 s | no | 44.2 s (44.4 s) | 43.9 s (43.3 s) | 73.7 s |
+    | 2,000 | 6 s | yes | 17.4 s (17.9 s) | 14.5 s (13.6 s) | 22.5 s |
+    | 100,000 | 6 s | no | 87.6 s (78.9 s) | 56.0 s (50.7 s) | 98.3 s |
+    | 100,000 | 12 s | no | 75.0 s (72.9 s) | 48.0 s (46.6 s) | 50.7 s |
+    | 100,000 | 12 s | yes | 85.8 s (77.9 s) | 17.9 s (17.2 s) | 27.3 s |
 
-    The agents made 100 commits each at the higher rate and 50 at the lower. With full checkouts, the load of 11 hosts on one machine has a part in the times, but at least 15 seconds of each pass are transfer.
-  - *Cause:* each contribution comes with the whole snapshot of its workspace, which lists every file. With announcements, the other hosts fetch it from the agent, and that slowed down the agent's own uploads: 10.3 seconds instead of 2.8 for a snapshot at the 99th percentile.
-  - *The large file* took 149 to 168 seconds. The 49 commits on top of it in the same branch became visible after it, since Git cannot show them without it. Counted with them, the 99th percentile with small checkouts and without peers is 127 seconds.
-  - *Bytes (2026-12-25):* with small checkouts, a host received 1.31 times the size of the new objects without peers and 1.88 times with them, where the goal was 2, but most of that size is the large file. Without it, about 12 MB of new chunks cost about 215 MB. With full checkouts it was 2 GB.
+    The agents made 100 commits each at the higher rate and 50 at the lower. Each row is one run before and one after. No commit was lost.
+  - *What was measured:* "with parts" is that change before its last corrections, which limit the size of a contribution and ask the bucket beside a peer that does not answer. Two rows were repeated with the merged change, one run each: 100,000 files and a commit every 6 seconds without peers gave 56.4 seconds (51.2, slowest 62.6), and a commit every 12 seconds with peers 17.7 seconds (17.0, slowest 26.7). "Before" also lacks the publication of shared slices, whose effect was not measured by itself.
+  - *The slowest commit* of all, 98.3 seconds, met refs that a Git command had locked, and was tried again a whole round later.
+  - *The large file* of 500 MiB, which one agent added in the runs with 2,000 files, took up to 162 seconds without peers. The commits on top of it in the same branch became visible after it, since Git cannot show them without it.
+  - *Bytes:* in the runs with the large file, the host without a workspace received 1.08 times the size of the new objects without peers and 1.19 times with them, where the goal is 2. Most of that size is the large file. In the run with full checkouts, a commit every 12 seconds and no peers, it received 76 MB for 5.9 MB of new chunks, where it had been 2 GB before. The snapshots have 5.3 MB of that and the headers of packlets 29.4 MB. The rest is leases of 24 KB each, other records, requests and protocol.
+  - *A busy machine (2026-12-24, no peers):* the 99th percentile was 326 seconds. After objects and packs over 10 MiB were moved beside the passes and packs already checked were remembered, it was 119.5 seconds, with 30 commits for each agent and a large file of 100 MiB.
 
 ### P6. Polling for changes
 
@@ -789,4 +791,4 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 **Open questions**
 
 - Does exclusive creation have one winner between two macOS hosts ([P7](#p7-exclusive-creation-through-the-mount))?
-- Should a host fetch only the parts of a snapshot that have changed? Small commits in a large workspace otherwise cost many times their size ([P5](#p5-cost-of-checking-contributions)).
+- Can small commits cost other hosts less? They still receive many times the size of the new objects, mostly because they read the header of every packlet, also of those that hold only files of workspaces ([P5](#p5-cost-of-checking-contributions)).
