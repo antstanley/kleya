@@ -197,7 +197,7 @@ impl NamedSnapshot {
     /// as this one.
     #[must_use]
     pub fn parts(&self, hdr: &SnapshotHeader) -> Vec<Self> {
-        let parts = hdr.parts.iter();
+        let parts = hdr.all_parts();
         let part = |digest: &Blake3Digest| Self {
             digest: *digest,
             is_part: true,

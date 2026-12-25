@@ -981,6 +981,9 @@ struct SnapshotHeaderBody<'a> {
     parent_snapshot: &'a Option<Blake3Digest>,
     root_tree: &'a Blake3Digest,
     linked_tree: &'a Option<Blake3Digest>,
+    worktree_tree: &'a Option<Blake3Digest>,
+    listed_tree: &'a Option<Blake3Digest>,
+    files_part: &'a Option<Blake3Digest>,
     parts: &'a [Blake3Digest],
     is_part: bool,
     created_at: u64,
@@ -989,7 +992,8 @@ struct SnapshotHeaderBody<'a> {
     grant: &'a Option<SpaceGrant>,
 }
 
-/// Root directories of a snapshot.
+/// Root directories of a snapshot. Two snapshots with the same ones hold the same, however their
+/// listings are divided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotRoots {
@@ -997,6 +1001,17 @@ pub struct SnapshotRoots {
     pub root_tree: Blake3Digest,
     /// [`SnapshotHeader::linked_tree`]
     pub linked_tree: Option<Blake3Digest>,
+    /// [`SnapshotHeader::worktree_tree`]
+    pub worktree_tree: Option<Blake3Digest>,
+}
+
+impl SnapshotRoots {
+    /// Whether there is anything beside the files of the workspace, which its next holder takes
+    /// over.
+    #[must_use]
+    pub const fn has_linked(&self) -> bool {
+        self.linked_tree.is_some() || self.worktree_tree.is_some()
+    }
 }
 
 impl From<&SnapshotHeader> for SnapshotRoots {
@@ -1004,6 +1019,7 @@ impl From<&SnapshotHeader> for SnapshotRoots {
         Self {
             root_tree: header.root_tree,
             linked_tree: header.linked_tree,
+            worktree_tree: header.worktree_tree,
         }
     }
 }
@@ -1013,6 +1029,7 @@ impl From<Blake3Digest> for SnapshotRoots {
         Self {
             root_tree,
             linked_tree: None,
+            worktree_tree: None,
         }
     }
 }
@@ -1020,8 +1037,12 @@ impl From<Blake3Digest> for SnapshotRoots {
 /// Everything that a snapshot holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotContent {
-    /// Its own directories.
+    /// Its root directories.
     pub roots: SnapshotRoots,
+    /// [`SnapshotHeader::listed_tree`]
+    pub listed_tree: Option<Blake3Digest>,
+    /// [`SnapshotHeader::files_part`]
+    pub files_part: Option<Blake3Digest>,
     /// [`SnapshotHeader::parts`]
     pub parts: Vec<Blake3Digest>,
     /// [`SnapshotHeader::is_part`]
@@ -1032,6 +1053,8 @@ impl<T: Into<SnapshotRoots>> From<T> for SnapshotContent {
     fn from(roots: T) -> Self {
         Self {
             roots: roots.into(),
+            listed_tree: None,
+            files_part: None,
             parts: Vec::new(),
             is_part: false,
         }
@@ -1055,12 +1078,15 @@ pub fn sign_snapshot_header(
 ) -> Result<SnapshotHeader> {
     let SnapshotContent {
         roots,
+        listed_tree,
+        files_part,
         parts,
         is_part,
     } = content.into();
     let SnapshotRoots {
         root_tree,
         linked_tree,
+        worktree_tree,
     } = roots;
     let signer_public_key = signer.public_key().clone();
     let payload = canonical_cbor(&SnapshotHeaderBody {
@@ -1072,6 +1098,9 @@ pub fn sign_snapshot_header(
         parent_snapshot: &parent_snapshot,
         root_tree: &root_tree,
         linked_tree: &linked_tree,
+        worktree_tree: &worktree_tree,
+        listed_tree: &listed_tree,
+        files_part: &files_part,
         parts: &parts,
         is_part,
         created_at,
@@ -1089,6 +1118,9 @@ pub fn sign_snapshot_header(
         parent_snapshot,
         root_tree,
         linked_tree,
+        worktree_tree,
+        listed_tree,
+        files_part,
         parts,
         is_part,
         created_at,
@@ -1170,6 +1202,9 @@ fn verify_header_authority(
         parent_snapshot: &hdr.parent_snapshot,
         root_tree: &hdr.root_tree,
         linked_tree: &hdr.linked_tree,
+        worktree_tree: &hdr.worktree_tree,
+        listed_tree: &hdr.listed_tree,
+        files_part: &hdr.files_part,
         parts: &hdr.parts,
         is_part: hdr.is_part,
         created_at: hdr.created_at,

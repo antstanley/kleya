@@ -48,7 +48,8 @@ pub struct SnapshotBundle {
 }
 
 impl SnapshotBundle {
-    /// Digests of every chunk that this snapshot names, in `SingleChunk` files and in manifests.
+    /// Digests of every chunk that this object names, in `SingleChunk` files and in manifests. Its
+    /// parts name others.
     #[must_use]
     pub fn chunk_digests(&self) -> BTreeSet<Blake3Digest> {
         let entries = self.directories.values().flatten();
@@ -63,16 +64,12 @@ impl SnapshotBundle {
     /// Verify full Merkle integrity of header, directory tables, and chunk manifests.
     pub fn validate_merkle(&self) -> Result<()> {
         self.header.validate_shape()?;
-        if !self.directories.contains_key(&self.header.root_tree) {
-            return Err(SpaceError::Validation {
-                reason: "SnapshotBundle.directories missing header.root_tree".into(),
-            });
-        }
-        let linked = self.header.linked_tree.as_ref();
-        if linked.is_some_and(|linked| !self.directories.contains_key(linked)) {
-            return Err(SpaceError::Validation {
-                reason: "SnapshotBundle.directories missing header.linked_tree".into(),
-            });
+        for root in self.header.own_trees() {
+            if !self.directories.contains_key(root) {
+                return Err(SpaceError::Validation {
+                    reason: format!("SnapshotBundle.directories lacks the root directory {root}"),
+                });
+            }
         }
         for (expected_dir_b3, entries) in &self.directories {
             for pair in entries.windows(2) {
@@ -407,8 +404,9 @@ pub fn decode_snapshot(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<SnapshotB
 mod tests {
     use super::*;
     use crate::{
-        crypto::{sign_snapshot_header, HybridSigningKeyPair},
+        crypto::{sign_snapshot_header, HybridSigningKeyPair, SnapshotContent, SnapshotRoots},
         model::{IrohEndpointId, SliceKind, WorkspaceName},
+        snapshot_parts::files_content,
     };
 
     #[test]
@@ -483,8 +481,9 @@ mod tests {
         let author = IrohEndpointId::from_bytes([3; 32]);
         let (space, slice) = (signer.space_id(), SliceKind::LeasedWorkspace);
         let workspace = Some(WorkspaceName::new("large").unwrap());
+        let files = files_content(root_tree.into());
         let header = sign_snapshot_header(
-            &signer, space, slice, workspace, 1, 1, None, root_tree, 1, author, None,
+            &signer, space, slice, workspace, 1, 1, None, files, 1, author, None,
         );
         SnapshotBundle {
             header: header.unwrap(),
@@ -513,13 +512,20 @@ mod tests {
         let sign = |slice, linked_tree| {
             let is_workspace = slice == SliceKind::LeasedWorkspace;
             let workspace = is_workspace.then(|| WorkspaceName::new("main").unwrap());
-            let roots = crate::crypto::SnapshotRoots {
-                root_tree: empty,
-                linked_tree,
+            let content = SnapshotContent {
+                roots: SnapshotRoots {
+                    root_tree: empty,
+                    linked_tree,
+                    worktree_tree: None,
+                },
+                listed_tree: linked_tree,
+                files_part: is_workspace.then_some(empty),
+                parts: Vec::new(),
+                is_part: false,
             };
             let (space, epoch) = (signer.space_id(), u64::from(is_workspace));
             sign_snapshot_header(
-                &signer, space, slice, workspace, epoch, 1, None, roots, 1, author, None,
+                &signer, space, slice, workspace, epoch, 1, None, content, 1, author, None,
             )
         };
         assert!(sign(SliceKind::Coord, Some(empty)).is_err());

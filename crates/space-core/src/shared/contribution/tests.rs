@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    crypto::{sign_snapshot_header, HybridSigningKeyPair, SnapshotRoots},
+    crypto::{sign_snapshot_header, HybridSigningKeyPair, SnapshotContent, SnapshotRoots},
     merkle::hash_directory,
     model::{IrohEndpointId, SliceKind},
     shared::read_refs,
@@ -60,13 +60,30 @@ fn directory(all: &mut Directories, files: &[(&str, &str)]) -> Blake3Digest {
     digest
 }
 
+/// A snapshot that was put together. Files below `worktree/` are the state of the worktree, and the
+/// others are contributed.
 fn bundle(files: Option<&[(&str, &str)]>) -> SnapshotBundle {
     let mut directories = Directories::new();
     let signer = HybridSigningKeyPair::from_seeds([1; 32], [2; 32]).unwrap();
     let author = IrohEndpointId::from_bytes([3; 32]);
+    let (mut state, mut linked) = (Vec::new(), Vec::new());
+    for (path, content) in files.unwrap_or_default() {
+        match path.strip_prefix("worktree/") {
+            Some(path) => state.push((path, *content)),
+            None => linked.push((*path, *content)),
+        }
+    }
     let roots = SnapshotRoots {
         root_tree: directory(&mut directories, &[]),
-        linked_tree: files.map(|files| directory(&mut directories, files)),
+        linked_tree: files.map(|_| directory(&mut directories, &linked)),
+        worktree_tree: (!state.is_empty()).then(|| directory(&mut directories, &state)),
+    };
+    let content = SnapshotContent {
+        roots,
+        listed_tree: roots.linked_tree,
+        files_part: Some(Blake3Digest::hash(b"files")),
+        parts: Vec::new(),
+        is_part: false,
     };
     let slice = SliceKind::LeasedWorkspace;
     let space = signer.space_id();
@@ -78,7 +95,7 @@ fn bundle(files: Option<&[(&str, &str)]>) -> SnapshotBundle {
         1,
         1,
         None,
-        roots,
+        content,
         1,
         author,
         None,
@@ -154,6 +171,16 @@ fn a_snapshot_without_or_with_an_unusable_linked_tree_gives_nothing() {
     let files = [("head", "main"), ("repo", "a file"), ("worktree", "a file")];
     let bundle = bundle(Some(&files));
     assert_eq!(bundle.linked_files().unwrap(), LinkedFiles::default());
+}
+
+#[test]
+fn a_contribution_that_was_not_read_is_no_empty_one() {
+    let mut bundle = bundle(Some(&[("head", "a commit"), ("repo/.git/packed-refs", "")]));
+    assert!(bundle.linked_files().unwrap().refs.is_some());
+    let root = bundle.header.linked_tree.unwrap();
+    bundle.directories.remove(&root).unwrap();
+    assert!(bundle.linked_files().is_err());
+    assert!(bundle.linked_entries().is_err());
 }
 
 #[test]

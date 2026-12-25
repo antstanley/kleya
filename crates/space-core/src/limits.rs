@@ -194,6 +194,17 @@ pub const LEFT_OUT_NAMES_MAX: usize = 256;
 pub const LINKED_FILES_MAX: usize = 1_000_000;
 /// Directory levels in such a part.
 pub const LINKED_DEPTH_MAX: usize = 64;
+/// Encoded size of the files that a workspace snapshot lists itself of its contribution, from which
+/// on they become a part of it, in bytes (32 KiB). Other hosts read that much with each flush. What
+/// changes all the time never becomes a part, and may take more.
+pub const CONTRIBUTION_TAIL_BYTES: usize = 32_768;
+/// Encoded size from which on a part of a contribution is of the middle size, in bytes (512 KiB).
+pub const CONTRIBUTION_PART_MIDDLE_BYTES: usize = 524_288;
+/// Encoded size from which on a part of a contribution stays as it is, in bytes (2 MiB).
+pub const CONTRIBUTION_PART_LARGE_BYTES: usize = 2_097_152;
+/// Parts of a contribution of the small and of the middle size each, at most. One more, and all of
+/// that size are put together. So their number grows slowly, and each file is stored a few times.
+pub const CONTRIBUTION_PARTS_MERGE: usize = 16;
 /// Largest list of a repository's refs, in the format of `packed-refs`, in bytes (64 MiB).
 pub const SHARED_REFS_BYTES_MAX: usize = 67_108_864;
 /// Maximum number of lost files listed by one `kleya space recover --ws`.
@@ -477,6 +488,14 @@ const _: () = assert!(REF_COMPONENT_BYTES_MAX + ".lock".len() == FILE_NAME_BYTES
 const _: () = assert!(REF_COMPONENT_BYTES_MAX < REF_NAME_BYTES_MAX);
 const _: () = assert!(SLICE_CAS_ATTEMPTS_MAX < ROOT_HISTORY_MAX);
 const _: () = assert!(4 * LISTING_PART_BYTES <= SNAPSHOT_DECOMPRESSED_BYTES_MAX);
+const _: () = assert!(CONTRIBUTION_TAIL_BYTES < CONTRIBUTION_PART_MIDDLE_BYTES);
+const _: () = assert!(CONTRIBUTION_PART_MIDDLE_BYTES < CONTRIBUTION_PART_LARGE_BYTES);
+const _: () = assert!(2 * CONTRIBUTION_PART_LARGE_BYTES <= LISTING_PART_BYTES);
+// Merging the small ones gives a part of the next size.
+const _: () =
+    assert!(CONTRIBUTION_PARTS_MERGE * CONTRIBUTION_TAIL_BYTES >= CONTRIBUTION_PART_MIDDLE_BYTES);
+// Those of `repo/` and of `artifacts/` count apart.
+const _: () = assert!(4 * CONTRIBUTION_PARTS_MERGE < LISTING_PARTS_MAX);
 const _: () = assert!(GIT_OID_HEX_LEN == 2 * 20 && JJ_ID_HEX_LEN == 2 * 64);
 // A few objects with invented generations do not hide the real ones.
 const _: () = assert!(4 * KEY_GENERATIONS_MAX <= ACCESS_UNLISTED_MAX);

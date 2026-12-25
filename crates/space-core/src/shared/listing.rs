@@ -232,7 +232,7 @@ impl Listing {
     }
 }
 
-const fn manifest_of(entry: &SharedEntry) -> Option<Blake3Digest> {
+pub(super) const fn manifest_of(entry: &SharedEntry) -> Option<Blake3Digest> {
     match entry {
         SharedEntry::File {
             payload: InodePayload::Chunked { manifest_blake3 },
@@ -308,14 +308,14 @@ fn all_entries(bundle: &SnapshotBundle) -> Result<Vec<(String, &InodeEntry)>> {
 
 /// A directory that is being put together.
 #[derive(Default)]
-struct Node<'a> {
+pub(super) struct Node<'a> {
     /// `None` for a directory that has no entry of its own.
     entry: Option<&'a SharedEntry>,
     children: BTreeMap<String, Node<'a>>,
 }
 
 impl<'a> Node<'a> {
-    fn put(&mut self, path: &str, entry: &'a SharedEntry) -> Result<()> {
+    pub(super) fn put(&mut self, path: &str, entry: &'a SharedEntry) -> Result<()> {
         let in_file = || SpaceError::Validation {
             reason: format!("a listing has '{path}' in a file"),
         };
@@ -336,7 +336,7 @@ impl<'a> Node<'a> {
     }
 
     /// Add this directory after those in it, and return its digest.
-    fn store(
+    pub(super) fn store(
         self,
         directories: &mut BTreeMap<Blake3Digest, Vec<InodeEntry>>,
     ) -> Result<Blake3Digest> {
