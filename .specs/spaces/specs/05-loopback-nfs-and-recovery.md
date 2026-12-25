@@ -284,7 +284,7 @@ If one is not, or if that cannot be told, for example because the snapshot canno
 1. Read the record again, and stop if it does not name the snapshot that the user has seen. Delete it. What only its snapshot needs is garbage from then on.
 2. In one transaction, delete the tree in `ws/.quarantine/`, if this host has it, and what a restore has shown in `repo/` and `artifacts/`. If Git has locked those refs, the daemon tries again for up to 2 seconds. If it was the last tree, the store is no longer [retained](#retained-local-store) for it.
 
-Refs that this host shows of a quarantine that another host deletes stay until the local store is deleted.
+If another host deletes the quarantine, or this one does while a restore of it is still running, what the restore has shown stays until the local store is deleted.
 
 After a crash or failure between the two, the list shows the quarantine as `here`, and the same command finishes. The other order could leave a record for whose edits the user has lost the tree, and would need the network last. What was restored before belongs to its workspace and does not depend on the quarantine.
 

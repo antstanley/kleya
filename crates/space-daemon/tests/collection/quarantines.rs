@@ -6,7 +6,7 @@ use space_core::model::{
     QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome, RestoreReport, RestoredFile,
 };
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -835,16 +835,19 @@ async fn a_restore_into_a_lost_workspace_changes_nothing_or_ends_in_quarantine()
 async fn edits_are_stored_while_a_restore_fetches_files() {
     let (lab, a, b) = fenced(0xE5).await;
     let listed = b.listed().await;
-    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let stalled = Mutex::new(Some((Arc::clone(&reached), Arc::clone(&go_on))));
+    let reached = Arc::new(Notify::new());
+    let (go_on, may_go_on) = watch::channel(false);
+    let stalled = Arc::clone(&reached);
+    let stored = lab.keys("packlets/").await;
     b.line.before_each(move |request| {
-        let is_content =
-            matches!(request.op, Op::Get | Op::Range) && request.key.starts_with("packlets/");
-        let stall = is_content.then(|| stalled.lock().unwrap().take()).flatten();
+        // A flush reads what it has uploaded itself.
+        let is_content = matches!(request.op, Op::Get | Op::Range) && stored.contains(&request.key);
+        let (reached, mut may_go_on) = (Arc::clone(&stalled), may_go_on.clone());
         async move {
-            if let Some((reached, go_on)) = stall {
+            // Repetitions wait too, so the restore cannot get past this.
+            if is_content {
                 reached.notify_one();
-                go_on.notified().await;
+                may_go_on.wait_for(|may| *may).await.unwrap();
             }
             Act::Go
         }
@@ -855,7 +858,7 @@ async fn edits_are_stored_while_a_restore_fetches_files() {
         let flushed = tokio::time::timeout(PATIENCE, b.flush()).await;
         flushed.expect("the restore does not hold it up").unwrap();
         assert_eq!(lab.committed_files().await.unwrap()["ours"], content(41));
-        go_on.notify_one();
+        go_on.send(true).unwrap();
     };
     let (report, ()) = tokio::join!(b.restore(&listed, false), edit);
     let files = b.files().await;
@@ -866,4 +869,47 @@ async fn edits_are_stored_while_a_restore_fetches_files() {
     assert_eq!(lab.committed_files().await.unwrap(), files);
     a.stop().await;
     b.stop().await;
+}
+
+/// Several users of a host can do the same at once. The second restore finds the files of the
+/// first, and a deletion meanwhile takes nothing from the workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_for_one_quarantine_at_the_same_time_lose_nothing() {
+    for (seed, is_deleted) in [(0xE6, false), (0xE7, true)] {
+        let (lab, a, b) = fenced(seed).await;
+        let listed = b.listed().await;
+        let deleted = async {
+            if is_deleted {
+                assert_eq!(b.delete_listed(&listed).await, SpaceIpcResponse::Ok);
+            }
+        };
+        let (one, other, ()) = tokio::join!(
+            b.ask_restore(&listed, "agent-1", false),
+            b.ask_restore(&listed, "agent-1", false),
+            deleted
+        );
+        let mut done = Vec::new();
+        for answer in [one, other] {
+            match answer {
+                SpaceIpcResponse::QuarantineRestored { report } => done.push(report),
+                refused => {
+                    assert!(is_deleted, "{refused:?}");
+                    assert_eq!(code_of(&refused), SpaceIpcErrorCode::NotFound);
+                }
+            }
+        }
+        let files = b.files().await;
+        let copies = files.keys().filter(|path| path.contains(".conflict-"));
+        if done.is_empty() {
+            assert_eq!(copies.count(), 0);
+        } else {
+            assert_eq!(copies.count(), 2);
+            let written: u64 = done.iter().map(|report| report.written).sum();
+            assert_eq!(written, 3);
+        }
+        b.flush().await.unwrap();
+        assert_eq!(lab.committed_files().await.unwrap(), files);
+        a.stop().await;
+        b.stop().await;
+    }
 }
