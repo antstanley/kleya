@@ -2,6 +2,7 @@
 //! and `ControlFrame` broadcast.
 
 use crate::{
+    announcements::Announcements,
     bus::{
         close_sessions, from_bus_digest, from_bus_endpoint, register, report_authenticated,
         space_descriptor, unregister, DialedSession, KleyadSockets, SharedSession,
@@ -9,7 +10,8 @@ use crate::{
     content::ContentStore,
     limits::{
         ANNOUNCE_TIMEOUT, BUS_RECONNECT_MAX, BUS_RECONNECT_MIN, FETCH_TIMEOUT, HANDSHAKE_TIMEOUT,
-        INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, OUTBOUND_PEERS_MAX, SNAPSHOT_PEER_REST,
+        INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, LAST_ANNOUNCEMENTS_TIMEOUT,
+        OUTBOUND_PEERS_MAX, SNAPSHOT_PEER_REST,
     },
     packlets::lock,
     wire::{
@@ -270,6 +272,7 @@ pub struct Mesh {
     registered: Mutex<Option<[u8; 32]>>,
     registrations: AtomicU64,
     content: Arc<ContentStore>,
+    announcements: Announcements,
     clock: Arc<dyn Clock>,
 }
 
@@ -296,6 +299,7 @@ impl Mesh {
             registered: Mutex::new(None),
             registrations: AtomicU64::new(0),
             content,
+            announcements: Announcements::default(),
             clock,
         }))
     }
@@ -884,6 +888,38 @@ impl Mesh {
         Ok((crypto, writer, frames))
     }
 
+    /// Have peers told about something that is stored, without waiting for them.
+    pub fn announce_soon(&self, frame: ControlFrame) {
+        self.announcements.add(frame);
+    }
+
+    /// Send what [`Self::announce_soon`] is given, for ever. Whoever ends this ends the sessions
+    /// as well, because a frame may be sent only in part.
+    pub async fn send_announcements(&self) {
+        loop {
+            self.announcements.wanted().notified().await;
+            self.send_waiting().await;
+        }
+    }
+
+    /// Send the announcements that are left before the sessions end, for
+    /// [`LAST_ANNOUNCEMENTS_TIMEOUT`] at most.
+    pub async fn send_last_announcements(&self) {
+        let sent = timeout(LAST_ANNOUNCEMENTS_TIMEOUT, self.send_waiting()).await;
+        if sent.is_err() {
+            debug!("not every peer was told what is stored; they find it by themselves");
+        }
+    }
+
+    async fn send_waiting(&self) {
+        let _turn = self.announcements.turn().await;
+        while let Some(frame) = self.announcements.take() {
+            if let Err(error) = self.announce(&frame).await {
+                debug!(%error, "peers are not told what is stored; they find it by themselves");
+            }
+        }
+    }
+
     /// Broadcast an encrypted [`ControlFrame`] to every authenticated live peer, returning the
     /// number of sessions that accepted it.
     ///
@@ -1021,6 +1057,59 @@ mod tests {
             tokio::time::advance(tick).await;
             assert!(!rest.is_on());
         }
+    }
+
+    #[tokio::test]
+    async fn what_waits_is_sent_before_the_sessions_end_unless_a_peer_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = Mesh::new(
+            KleyadSockets::in_run_dir(dir.path()),
+            SpaceName::new("alpha").unwrap(),
+            dir.path().join("alpha.sock"),
+            Arc::new(ContentStore::new()),
+            Arc::new(FakeClock::new(NOW)),
+        )
+        .unwrap();
+        let (session, stream, crypto) = inbound_session().await;
+        lock(&mesh.inbound).insert("reading".to_owned(), session);
+        // On macOS, the buffer of a socket has less room than many heads need.
+        let heads = |character: &str, count| ControlFrame::AnnounceOpHeads {
+            added: vec![OpId::new(character.repeat(128)).unwrap(); count],
+            removed: vec![],
+        };
+        let mut opener = crypto.opener(stream, ROLE_CONTROL, 0);
+        let sending = Arc::clone(&mesh);
+        let sending = tokio::spawn(async move { sending.send_announcements().await });
+        mesh.announce_soon(heads("a", 256));
+        let received = opener.recv(CONTROL_FRAME_BYTES_MAX).await.unwrap();
+        assert_eq!(decode_control(&received.unwrap()).unwrap(), heads("a", 256));
+        // The peer can have the whole frame before the sender has finished with it.
+        drop(mesh.announcements.turn().await);
+        sending.abort();
+        let _ = sending.await;
+
+        mesh.announce_soon(heads("b", 1));
+        mesh.send_last_announcements().await;
+        let received = opener.recv(CONTROL_FRAME_BYTES_MAX).await.unwrap();
+        assert_eq!(decode_control(&received.unwrap()).unwrap(), heads("b", 1));
+
+        // From here on, nobody reads.
+        let mut sent = 0;
+        let last = loop {
+            let began = Instant::now();
+            mesh.announce_soon(heads("c", 256));
+            assert!(
+                began.elapsed() < ANNOUNCE_TIMEOUT,
+                "whoever announces waits"
+            );
+            mesh.send_last_announcements().await;
+            sent += 1;
+            assert!(sent < 1_000);
+            if began.elapsed() >= LAST_ANNOUNCEMENTS_TIMEOUT {
+                break began.elapsed();
+            }
+        };
+        assert!(last < ANNOUNCE_TIMEOUT, "{last:?}");
     }
 
     #[tokio::test]

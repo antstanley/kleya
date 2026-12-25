@@ -20,13 +20,7 @@ async fn a_host_looks_by_itself_after_the_mount_and_an_announcement() {
     let first = a.sh(HEAD).await;
     let b = lab.host_with(&[], true).await;
     b.prints(MAIN, &first).await;
-    let since = Instant::now();
-    for host in [&a, &b] {
-        while host.daemon.daemon().mesh().online_peer_count().await != 1 {
-            assert!(since.elapsed() < STEP_LIMIT, "the hosts do not connect");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
+    connect(&a, &b).await;
     a.sh(COMMIT_TWO).await;
     let second = a.sh(HEAD).await;
     a.sh("set -o noclobber; echo mine > shared/claims/task")

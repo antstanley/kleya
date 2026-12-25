@@ -29,8 +29,8 @@ use space_core::{
     limits::{LISTING_PARTS_MAX, SLICE_CAS_ATTEMPTS_MAX},
     merkle::{encode_snapshot, SnapshotBundle},
     model::{
-        Blake3Digest, IrohEndpointId, SharedSlice, SpaceConfig, SpaceGrant, StoreCopyWindow,
-        WorkspaceName,
+        Blake3Digest, ControlFrame, IrohEndpointId, SharedSlice, SpaceConfig, SpaceGrant,
+        StoreCopyWindow, WorkspaceName,
     },
     ports::{ObjectStore, PutCondition, RootMarkStore as _},
     record_time::StoreTime,
@@ -688,6 +688,14 @@ impl SliceJob {
         let root = self
             .write_root(slice, position.clone(), place, (&mut *cache, progress))
             .await?;
+        self.mesh.announce_soon(ControlFrame::AnnounceSnapshot {
+            slice: slice.kind(),
+            workspace: None,
+            epoch: 0,
+            seq,
+            snapshot_b3: digest,
+            inline_small_tree: None,
+        });
         cache.suspects.clear();
         cache.parts.extend(new);
         cache.stored = Some(StoredSlice {

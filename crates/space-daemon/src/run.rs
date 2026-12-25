@@ -31,6 +31,7 @@ pub struct RunningDaemon {
     follow_task: Option<JoinHandle<()>>,
     share_task: Option<JoinHandle<()>>,
     announced_task: JoinHandle<()>,
+    announcing_task: JoinHandle<()>,
     reclaim_task: JoinHandle<()>,
     claims_task: JoinHandle<()>,
     instance_lock: Flock<File>,
@@ -89,6 +90,8 @@ impl RunningDaemon {
         self.daemon.stop_heartbeats();
         let _ = self.heartbeat_task.await;
         let res = self.daemon.shutdown_cleanup().await;
+        // Until then, what the teardown stores is announced as well.
+        self.announcing_task.abort();
         let retained = self.daemon.retained_store();
         drop(self.instance_lock);
         res.map(|()| retained)
@@ -215,6 +218,8 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let share_task = sharing.map(tokio::spawn);
     let announced = Arc::clone(&daemon).follow_announcements(shutdown.clone());
     let announced_task = tokio::spawn(announced);
+    let mesh = Arc::clone(daemon.mesh());
+    let announcing_task = tokio::spawn(async move { mesh.send_announcements().await });
     let reclaiming = Arc::clone(&daemon).reclaim_in_background(shutdown.clone());
     let reclaim_task = tokio::spawn(reclaiming);
     Ok(RunningDaemon {
@@ -230,6 +235,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         follow_task,
         share_task,
         announced_task,
+        announcing_task,
         reclaim_task,
         claims_task,
         instance_lock,

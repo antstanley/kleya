@@ -246,6 +246,13 @@ pub const RECLAIM_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// take it by then ends: a part of the frame may be on its way, and nothing can follow that.
 pub const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a daemon that gives up the Space goes on telling its peers what it has stored.
+pub const LAST_ANNOUNCEMENTS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Most replaced heads among the operations of `jj` that one announcement names, so that it fits
+/// into a frame. Peers find all of them in the bucket.
+pub const ANNOUNCED_REMOVALS_MAX: usize = 256;
+
 /// Least time between two looks at the bucket that peers have asked for, however many of them
 /// announce something.
 pub const ANNOUNCEMENT_GAP: Duration = Duration::from_secs(1);
@@ -315,6 +322,7 @@ const _: () = assert!(
     2 * (OS_UNMOUNT_TIMEOUT_SECONDS + OS_MOUNT_TABLE_TIMEOUT_SECONDS)
         + NFS_REVOKE_DRAIN_SECONDS
         + CLAIM_TIMEOUT_SECONDS
+        + LAST_ANNOUNCEMENTS_TIMEOUT.as_secs()
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2
 );
@@ -338,6 +346,10 @@ const _: () = assert!(CONTRIBUTION_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
 const _: () = assert!(SHARED_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
 const _: () = assert!(2 * SHARED_FIRST_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(ANNOUNCEMENT_GAP.as_secs() < SHARED_POLL_SECONDS);
+// An id has at most 128 characters and three bytes before them; the names of the fields take less
+// than 1,024 bytes.
+const _: () =
+    assert!((JJ_HEADS_MAX + ANNOUNCED_REMOVALS_MAX) * (3 + 128) + 1_024 <= CONTROL_FRAME_BYTES_MAX);
 // A command that revokes credentials waits for it.
 const _: () = assert!(2 * ANNOUNCE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(SHARED_POLL_SECONDS < CONTRIBUTION_RETRY_MAX.as_secs());

@@ -28,6 +28,7 @@ impl SpaceDaemon {
     /// Wake everything that polls the bucket for the changes of other hosts.
     fn look_now(&self) {
         self.contributions.wanted.notify_one();
+        self.publications.ask();
         self.claims.wake();
     }
 }

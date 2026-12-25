@@ -33,6 +33,7 @@ examine_globs = [
     "crates/space-core/src/shared/*.rs",
     "crates/space-core/src/slice_roots.rs",
     "crates/space-core/src/snapshot_parts.rs",
+    "crates/space-core/src/vcs.rs",
     "crates/space-daemon/src/flush_pace.rs",
     "crates/space-daemon/src/claims/board.rs",
     "crates/space-daemon/src/gc/claims.rs",

@@ -7,11 +7,11 @@ use super::{
 };
 use crate::{
     contributions::{repository::find, restore::operation_heads, tools::check_jj, trial::Trial},
-    limits::JJ_HEADS_MAX,
+    limits::{ANNOUNCED_REMOVALS_MAX, JJ_HEADS_MAX},
 };
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
-    model::{Blake3Digest, OpId},
+    model::{Blake3Digest, ControlFrame, OpId},
     op_heads::OpHeadManager,
     shared::{merge_heads, Bases, Head, HeadMerge},
     vcs::JJ_GIT_TARGET_POINTER,
@@ -185,15 +185,20 @@ impl SliceJob {
         self.vfs().store().synced().await?;
         let manager = OpHeadManager::new(self.authority(), self.store.as_ref());
         let workspace = self.held.first();
-        for id in publish {
+        for id in &publish {
             let (signer, grant) = (&self.signer, Some(&self.grant));
-            manager.publish(signer, grant, &id, workspace).await?;
+            manager.publish(signer, grant, id, workspace).await?;
             crash_point();
         }
-        for id in retract {
-            manager.retract(&id).await?;
+        for id in &retract {
+            manager.retract(id).await?;
             crash_point();
         }
+        let removed = retract.into_iter().take(ANNOUNCED_REMOVALS_MAX).collect();
+        self.mesh.announce_soon(ControlFrame::AnnounceOpHeads {
+            added: publish,
+            removed,
+        });
         Ok(())
     }
 

@@ -730,7 +730,7 @@ pub fn correct_config(vfs: &SpaceVfs) -> Result<()> {
         if after == before || change.exists(&format!("{path}.lock"))? {
             return Ok(None);
         }
-        let mode = change.mode(&path)?.unwrap_or(FILE_MODE);
+        let mode = change.inode(&path)?.map_or(FILE_MODE, |inode| inode.mode);
         change.put(&path, Staged::local(mode, after)).map(Some)
     });
     if corrected?.is_some() {

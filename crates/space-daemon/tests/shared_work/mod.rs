@@ -335,6 +335,17 @@ impl Host {
     }
 }
 
+/// Wait until two hosts are peers. They find each other by themselves.
+async fn connect(a: &Host, b: &Host) {
+    let since = Instant::now();
+    for host in [a, b] {
+        while host.daemon.daemon().mesh().online_peer_count().await != 1 {
+            assert!(since.elapsed() < STEP_LIMIT, "the hosts do not connect");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 /// Create the repository, and a worktree in `ws/agent-1` with one commit on `main`.
 const GIT_REPOSITORY: &str = "
     git init -q --bare repo/.git
