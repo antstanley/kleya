@@ -299,6 +299,13 @@ where
     read(store, T::NAME)
 }
 
+/// Whether this host had shared settings in its Git config at the last pass.
+pub fn has_shared_config(store: &EncryptedLocalStore) -> Result<bool> {
+    let known: SliceBases<CoordBases> = read_slice(store)?;
+    let has_any = known.bases.config.names().next().is_some();
+    Ok(has_any)
+}
+
 /// Whether this host is writing the first roots of the Space.
 pub fn is_creating(vfs: &SpaceVfs) -> Result<bool> {
     let noted = vfs.store().get_meta(CREATING)?;

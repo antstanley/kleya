@@ -19,7 +19,9 @@ mod paths;
 mod slice;
 mod union;
 
-pub use bases::{put_scope, scope, CoordBases, CoordRefs, SharedNames, UnionBases};
+pub use bases::{
+    has_shared_config, put_scope, scope, CoordBases, CoordRefs, SharedNames, UnionBases,
+};
 pub use coord::CoordOutcome;
 pub use local::LocalShared;
 pub use names::{NameChange, NameStep};

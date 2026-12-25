@@ -27,6 +27,7 @@ use space_core::{
         PathMergeInput, RefChange, RefFiles, RefMap, RefMerge, RefMergeInput, RefName, RefValue,
         RepoPath, SharedConfig, SharedEntry, SliceBases, SHOWN_REMOTE,
     },
+    vcs::ensure_managed_git_config,
     Result, SpaceError,
 };
 use space_nfs::{crash_point, FlushedFile, SharedChange, SpaceVfs, Staged};
@@ -544,7 +545,7 @@ impl SliceJob {
                 outcome.unreadable.clone_from(&repo.refs.unreadable);
                 outcome.waiting = apply_refs(vfs, &merge.refs, &held, &incomplete, is_published)?;
                 if let Some(config) = config {
-                    apply_config(vfs, &merge.config, &repo.config_file, config)?;
+                    apply_config(vfs, &merge.config, &repo.config_file, &config)?;
                 }
                 apply_tables(vfs, &merge.tables)?;
             }
@@ -650,14 +651,15 @@ fn apply_refs(
 }
 
 /// Replace the config, unless somebody has changed it since it was read. It is then merged again
-/// by the next pass.
-fn apply_config(vfs: &SpaceVfs, merge: &ConfigMerge, before: &[u8], after: Vec<u8>) -> Result<()> {
+/// by the next pass. If the file had been lost, it is one of a repository afterwards.
+fn apply_config(vfs: &SpaceVfs, merge: &ConfigMerge, before: &[u8], after: &[u8]) -> Result<()> {
     let path = format!("{GIT_DIR}/config");
     let changed = vfs.change_shared(|change| {
         let is_same = change.read(&path)?.unwrap_or_default() == before;
         if !is_same || change.exists(&format!("{path}.lock"))? {
             return Ok(None);
         }
+        let after = ensure_managed_git_config(after);
         change.put(&path, Staged::local(FILE_MODE, after))?;
         update(
             change,

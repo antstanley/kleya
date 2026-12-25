@@ -1,7 +1,7 @@
 //! Shows what another host contributes: objects first, and then the names that lead to them.
 
 use super::{objects::ObjectCheck, tools::RepoTools};
-use crate::snapshot_sync::stage_files;
+use crate::{publication::has_shared_config, snapshot_sync::stage_files};
 use space_core::{
     limits::{
         CONTRIBUTED_OBJECT_MEMORY_BYTES, LOCAL_EXTENT_BYTES, REPO_FILE_BYTES_MAX,
@@ -14,7 +14,7 @@ use space_core::{
         ContributedPack, LinkedFiles, Oid, RefName, RefValue, SharedEntry, MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
-    vcs::ensure_managed_git_config,
+    vcs::{ensure_managed_git_config, is_repository_config},
     Result, SpaceError,
 };
 use space_nfs::{storage::Contributed, NewObject, SharedChange, SpaceVfs, Staged};
@@ -719,9 +719,10 @@ pub fn create_repository(vfs: &SpaceVfs) -> Result<()> {
 /// Give `repo/.git/config` the settings that every host has, if it lacks one or has another value.
 /// A program may have changed them, or replaced the repository.
 ///
-/// While Git writes the file itself, it is left for the next time. So is an empty file: a program
-/// may be about to write it, and only while it is empty does it say that its settings were lost and
-/// not deleted. Publications give them back.
+/// While Git writes the file itself, it is left for the next time. An empty file is left alone,
+/// since a program may be about to write it. So is one that has lost the settings that this host
+/// shared: with the managed ones it would look as if the others had been deleted. The next pass
+/// over the shared data gives them back.
 pub fn correct_config(vfs: &SpaceVfs) -> Result<()> {
     let path = format!("{GIT_DIR}/config");
     let corrected = vfs.change_shared(|change| {
@@ -729,6 +730,9 @@ pub fn correct_config(vfs: &SpaceVfs) -> Result<()> {
         let Some(before) = before.filter(|content| !content.is_empty()) else {
             return Ok(None);
         };
+        if !is_repository_config(&before) && has_shared_config(vfs.store())? {
+            return Ok(None);
+        }
         let after = ensure_managed_git_config(&before);
         if after == before || change.exists(&format!("{path}.lock"))? {
             return Ok(None);

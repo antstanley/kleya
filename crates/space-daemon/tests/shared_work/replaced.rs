@@ -96,7 +96,13 @@ async fn a_config_that_is_gone_or_empty_removes_no_key_of_others() {
     }
     let lab = Lab::new(0xA2);
     let (a, b) = sharing_git(&lab).await;
-    for damage in [": > repo/.git/config", "rm repo/.git/config"] {
+    for damage in [
+        ": > repo/.git/config",
+        "rm repo/.git/config",
+        "echo > repo/.git/config",
+        "printf '# mine\\n[core]\\n[remote \"origin\"]\\n' > repo/.git/config",
+        "printf '[user]\\n\\tname = Zoe\\n' > repo/.git/config",
+    ] {
         a.sh(damage).await;
         // The managed settings do not make another config of it.
         a.follow().await;
@@ -104,7 +110,14 @@ async fn a_config_that_is_gone_or_empty_removes_no_key_of_others() {
         b.exchange().await;
         b.prints(URL, "https://example.com/x").await;
         a.prints(URL, "https://example.com/x").await;
+        a.prints("git -C repo/.git config gc.auto", "0").await;
     }
+    a.prints("git -C repo/.git config user.name", "Zoe").await;
+    // What the user deletes from a whole config goes everywhere.
+    a.sh("git -C repo/.git remote remove origin").await;
+    a.exchange().await;
+    b.exchange().await;
+    b.prints("git -C repo/.git remote", "").await;
     a.stop().await;
     b.stop().await;
 }

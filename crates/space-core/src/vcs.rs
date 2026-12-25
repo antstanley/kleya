@@ -109,11 +109,12 @@ const _: () = assert!(FORMAT_SETTINGS < MANAGED_GIT_CONFIG.len());
 /// Return `existing`, a Git config file, with the managed settings: a value that differs is
 /// replaced where it is, and a setting that is missing, or that an included file could change, is
 /// added at the end, where it counts most. Everything else stays as it is, and a file that has them
-/// all is returned unchanged.
+/// all is returned unchanged. The result [is of a repository](is_repository_config).
 #[must_use]
 pub fn ensure_managed_git_config(existing: &[u8]) -> Vec<u8> {
     let mut seen = [false; MANAGED_GIT_CONFIG.len()];
-    let keeps_format = has_other_format(existing);
+    let format = RepositoryFormat::read(existing);
+    let keeps_format = format.is_other();
     if keeps_format {
         seen[..FORMAT_SETTINGS].fill(true);
     }
@@ -144,10 +145,15 @@ pub fn ensure_managed_git_config(existing: &[u8]) -> Vec<u8> {
         out.extend_from_slice(headers);
         out.extend_from_slice(setting);
     }
-    if seen.contains(&false) {
+    let lacks_version = keeps_format && format.version.is_none();
+    if lacks_version || seen.contains(&false) {
         // Whatever is added must not become a part of the last value.
         while last_at < out.len() && !logical_line(&out[last_at..]).1 {
             out.push(b'\n');
+        }
+        if lacks_version {
+            // Without one, Git takes it for this one.
+            out.extend_from_slice(b"[core]\n\trepositoryformatversion = 0\n");
         }
         add_missing_settings(&mut out, seen);
     }
@@ -161,23 +167,46 @@ fn add_missing_settings(config: &mut Vec<u8>, seen: [bool; MANAGED_GIT_CONFIG.le
     }
 }
 
-/// Whether the repository with this config has a format that is not known here: a later version, or
-/// an extension that Git would refuse once the version is 1.
-fn has_other_format(config: &[u8]) -> bool {
-    let (mut version, mut has_other_extension) = (0, false);
-    let mut lines = ConfigLines::new(config);
-    while let Some((_, setting)) = lines.next() {
-        let key = setting_name(setting).to_ascii_lowercase();
-        if lines.section == b"core" && key == b"repositoryformatversion" {
-            let value = value_and_comment(setting).0.unwrap_or_default();
-            let value = std::str::from_utf8(&value).unwrap_or_default();
-            version = value.parse::<u64>().unwrap_or(0);
-        } else if lines.section == b"extensions" && !key.is_empty() {
-            let is_known = GIT_EXTENSIONS.iter().any(|known| known.as_bytes() == key);
-            has_other_extension |= !is_known;
+/// Whether `config` has the format version, which Git writes into the config of every repository.
+///
+/// A file without it, such as an empty one or one with nothing but comments, has lost what was in
+/// it. What it lacks was not deleted on purpose.
+#[must_use]
+pub fn is_repository_config(config: &[u8]) -> bool {
+    RepositoryFormat::read(config).version.is_some()
+}
+
+/// What the config of a repository says of its format.
+#[derive(Default)]
+struct RepositoryFormat {
+    version: Option<u64>,
+    /// Whether it has an extension that Git would refuse once the version is 1.
+    has_other_extension: bool,
+}
+
+impl RepositoryFormat {
+    fn read(config: &[u8]) -> Self {
+        let mut format = Self::default();
+        let mut lines = ConfigLines::new(config);
+        while let Some((_, setting)) = lines.next() {
+            let key = setting_name(setting).to_ascii_lowercase();
+            if lines.section == b"core" && key == b"repositoryformatversion" {
+                let value = value_and_comment(setting).0.unwrap_or_default();
+                let value = std::str::from_utf8(&value).unwrap_or_default();
+                format.version = Some(value.parse().unwrap_or(0));
+            } else if lines.section == b"extensions" && !key.is_empty() {
+                let is_known = GIT_EXTENSIONS.iter().any(|known| known.as_bytes() == key);
+                format.has_other_extension |= !is_known;
+            }
         }
+        format
     }
-    version > 1 || version == 0 && has_other_extension
+
+    /// Whether it is not known here: a later version, or one that has to stay 0.
+    fn is_other(&self) -> bool {
+        let version = self.version.unwrap_or(0);
+        version > 1 || version == 0 && self.has_other_extension
+    }
 }
 
 /// The lines of a Git config file. One whose value goes on in the next line ends with the value.
@@ -454,16 +483,41 @@ mod tests {
     }
 
     #[test]
+    fn only_a_config_with_the_format_version_is_of_a_repository() {
+        for lost in [
+            "",
+            "\n",
+            " \t\r\n\n",
+            "# all gone\n; [core] repositoryformatversion = 1\n",
+            "[core]\n[remote \"origin\"]\n",
+            "[user]\n\tname = Zoe\n",
+            "[core \"x\"]\n\trepositoryformatversion = 1\n",
+            "[extensions]\n\tmine = x\n",
+        ] {
+            assert!(!is_repository_config(lost.as_bytes()), "{lost:?}");
+            let corrected = ensure_managed_git_config(lost.as_bytes());
+            assert!(is_repository_config(&corrected), "{lost:?}");
+            assert!(corrected.starts_with(lost.as_bytes()));
+        }
+        for whole in [MANAGED, "[CORE]\n\trepositoryFormatVersion = 0\n"] {
+            assert!(is_repository_config(whole.as_bytes()), "{whole:?}");
+        }
+    }
+
+    #[test]
     fn a_format_that_is_not_known_stays() {
         let rest = "[worktree]\n\tuseRelativePaths = true\n[gc]\n\tauto = 0\n\
                     [maintenance]\n\tauto = false\n";
         for other in [
             "[core]\n\trepositoryformatversion = 2\n",
             "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tmine = x\n",
-            "[extensions]\n\trelativeWorktrees = false\n\tmine\n",
         ] {
             assert_eq!(managed(other), format!("{other}{rest}"));
         }
+        let other = "[extensions]\n\trelativeWorktrees = false\n\tmine\n";
+        let expected = format!("{other}[core]\n\trepositoryformatversion = 0\n{rest}");
+        assert_eq!(managed(other), expected);
+        assert_eq!(managed(&expected), expected);
         // Another number is no version.
         let number = "[core]\n\tcompression = 9\n[x]\n\trepositoryformatversion = 9\n";
         assert_eq!(managed(number), format!("{number}{MANAGED}"));

@@ -281,7 +281,9 @@ async fn a_peer_sends_many_small_chunks_for_one_request() {
     assert!(asked < CHUNKS / 2, "{asked}");
     let (_, sources, _) = hydrator.inner.status().await;
     let at_peer = sources.iter().find(|at| at.source != ChunkSourceId::S3);
-    assert_eq!(at_peer.unwrap().hits, CHUNKS as u64);
+    // A flight can ask for its chunk just as the request of another one takes it along.
+    let twice = at_peer.unwrap().hits - CHUNKS as u64;
+    assert!(twice <= asked as u64, "{twice}");
     b.stop().await;
     a.stop().await;
 }
