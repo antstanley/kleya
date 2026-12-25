@@ -24,6 +24,8 @@ Resizing the terminal no longer breaks a `kleya connect` or `kleya node harness 
 
 A Space no longer hangs while it is unmounted if your `PATH` has a directory in that Space, for example of an activated virtual environment.
 
+A mount of a Space that lost its server can no longer make a later one report a failed write on Linux. If the new mount got the same port, `kleya space ws release` could fail once although nothing was lost.
+
 A Node that your host controls can no longer open sessions with a `kleya-noded` on your host. Only the controller of a host can.
 
 **Unmount and remount your Spaces after updating `kleyad`.** `kleyad` now gives a peer that has not authenticated only 64 KiB of buffer, one stream and a short time to do so, and closes the connection otherwise. It ignores a source for up to a minute after 1,024 failed dials. A `kleya-spaced` from an earlier release does not report its peers as authenticated, so a Space mounted before the update keeps working for you but serves no peers, which read from S3 instead, until you [mount it again](docs/spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).

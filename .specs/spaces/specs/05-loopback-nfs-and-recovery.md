@@ -1,6 +1,6 @@
 # 05 — Loopback NFSv3 Server and Split-Brain Recovery
 
-**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
 
 `space-nfs` exposes the mounted Space to the host kernel through one local endpoint that multiplexes ONC-RPC `MOUNT` version 3 and `NFS` version 3 without contacting `rpcbind`: a TCP socket on `127.0.0.1:<ephemeral>` on Linux, and a `0600` Unix stream socket at `<run>/nfs/<space>.sock` inside a `0700` directory on macOS. It serves the slices and recovery rules from [`01-domain-model.md`](01-domain-model.md) and [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md) to the user running `kleya-spaced` and to no other user.
 
@@ -76,6 +76,8 @@ The owner is the effective uid of `kleya-spaced`. If the file system of the stat
 `MNT` accepts uid 0 or the owner. No parse failure yields a uid. The metadata procedures stay open to root because mounting, unmounting and `statfs` use them.
 
 **File handles.** A handle is 32 bytes: the 8-byte inode number and a 24-byte keyed `BLAKE3` tag under a random key held by one server instance. A wrong length returns `NFS3ERR_BADHANDLE`; a wrong tag returns `NFS3ERR_STALE`. Handles are unforgeable but not secret, since both operating systems can show a mount's root handle to other local users. Possession of a handle therefore grants nothing.
+
+**File system id.** The `fsid` in all attributes is a random number that one server instance chooses. If the `fsid`, the port and the mount options of two mounts are the same, Linux makes them one, with one cache. A mount whose server is gone keeps what it could not send. If a new server gets its port, the kernel sends the old data there, where the old file handles are refused with `NFS3ERR_STALE`. With an `fsid` of its own the new mount does not get that error, which would otherwise let a write-back of the new mount fail, and with it a release. macOS does not look at the `fsid` of an `NFSv3` server. Neither the handles nor the `fsid` have to outlast a server, because each mount uses only the server that it was made for. Inode numbers are part of the local store and stay the same when it is opened again.
 
 **Ownership and modes.** Every object belongs to the owner's uid and gid. `CREATE3`, `MKDIR3` and `SYMLINK3` ignore requested ownership. `SETATTR3` accepts a uid or gid equal to the current value and otherwise returns `NFS3ERR_PERM` without applying any attribute; `PATHCONF` reports `chown_restricted = true`. Modes are masked to `0o1777` in every mutation, when a snapshot is hydrated and when one is written, so setuid and setgid bits never enter or leave a Space.
 

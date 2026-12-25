@@ -309,31 +309,10 @@ pub struct Tap {
 impl Tap {
     /// Listen on the same kind of endpoint as `server`. A socket is put into `dir`.
     pub fn start(dir: &Path, server: &NfsAddress) -> Self {
-        let log = Log::default();
-        let (cut, watched) = watch::channel(0);
-        let link = Link {
-            server: server.clone(),
-            log: Arc::clone(&log),
-            cut: watched,
-            started: Instant::now(),
-        };
+        let (link, log, cut) = Link::to(server);
         let address = match server {
             #[cfg(target_os = "linux")]
-            NfsAddress::Tcp(_) => {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                listener.set_nonblocking(true).unwrap();
-                let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
-                    panic!("not an IPv4 address");
-                };
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                tokio::spawn(async move {
-                    while let Ok((client, _)) = listener.accept().await {
-                        client.set_nodelay(true).unwrap();
-                        tokio::spawn(link.clone().carry(client, None));
-                    }
-                });
-                NfsAddress::Tcp(address)
-            }
+            NfsAddress::Tcp(_) => NfsAddress::Tcp(link.listen_on(0)),
             NfsAddress::Unix(_) => {
                 let path = dir.join("tap.sock");
                 let listener = UnixListener::bind(&path).unwrap();
@@ -349,6 +328,18 @@ impl Tap {
         Self { address, log, cut }
     }
 
+    /// Listen on a port that an earlier server had.
+    #[cfg(target_os = "linux")]
+    pub fn on_port(port: u16, server: &NfsAddress) -> Self {
+        assert_ne!(port, 0);
+        let (link, log, cut) = Link::to(server);
+        let address = NfsAddress::Tcp(link.listen_on(port));
+        Self { address, log, cut }
+    }
+
+    pub fn timed(&self) -> Vec<(Duration, Seen)> {
+        self.log.lock().unwrap().clone()
+    }
     /// Everything that was seen so far.
     pub fn seen(&self) -> Vec<Seen> {
         let log = self.log.lock().unwrap();
@@ -417,6 +408,35 @@ struct Link {
 }
 
 impl Link {
+    fn to(server: &NfsAddress) -> (Self, Log, watch::Sender<u32>) {
+        let log = Log::default();
+        let (cut, watched) = watch::channel(0);
+        let link = Self {
+            server: server.clone(),
+            log: Arc::clone(&log),
+            cut: watched,
+            started: Instant::now(),
+        };
+        (link, log, cut)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn listen_on(self, port: u16) -> std::net::SocketAddrV4 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            panic!("not an IPv4 address");
+        };
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                client.set_nodelay(true).unwrap();
+                tokio::spawn(self.clone().carry(client, None));
+            }
+        });
+        address
+    }
+
     fn note(&self, seen: Seen) {
         let at = self.started.elapsed();
         self.log.lock().unwrap().push((at, seen));

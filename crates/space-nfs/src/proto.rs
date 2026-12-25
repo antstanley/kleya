@@ -225,6 +225,24 @@ impl NfsTime3 {
     }
 }
 
+/// The `fsid` in the attributes of everything that one server instance serves.
+///
+/// Linux gives two mounts of the same address and port the same superblock if their `fsid` is the
+/// same as well. A mount whose server is gone, and whose port another server has got, would then
+/// share its cache, its unsent writes and their errors with the new mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSystemId(u64);
+
+impl FileSystemId {
+    /// Choose an id that no other instance has.
+    pub fn random() -> Result<Self> {
+        // Never 0, which could be taken for no id.
+        let id = u64::from_be_bytes(random_bytes()?) | 1;
+        assert_ne!(id, 0);
+        Ok(Self(id))
+    }
+}
+
 /// `fattr3` file attribute structure (RFC 1813 section 2.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FAttr3 {
@@ -254,7 +272,7 @@ pub struct FAttr3 {
 
 impl FAttr3 {
     /// Encode `fattr3` into XDR.
-    pub fn encode(&self, w: &mut XdrWriter) {
+    pub fn encode(&self, w: &mut XdrWriter, fsid: FileSystemId) {
         w.write_u32(self.ftype as u32);
         w.write_u32(self.mode & MODE_MASK);
         w.write_u32(self.nlink);
@@ -265,8 +283,7 @@ impl FAttr3 {
         // specdata3 (rdev): major=0, minor=0
         w.write_u32(0);
         w.write_u32(0);
-        // fsid
-        w.write_u64(1);
+        w.write_u64(fsid.0);
         w.write_u64(self.fileid);
         self.atime.encode(w);
         self.mtime.encode(w);
@@ -321,7 +338,7 @@ impl WccData {
     };
 
     /// Encode `wcc_data` (`pre_op_attr` + `post_op_attr`) into XDR.
-    pub fn encode(&self, w: &mut XdrWriter) {
+    pub fn encode(&self, w: &mut XdrWriter, fsid: FileSystemId) {
         match self.before {
             Some(pre) => {
                 w.write_bool(true);
@@ -329,16 +346,16 @@ impl WccData {
             }
             None => w.write_bool(false),
         }
-        encode_post_op_attr(w, self.after.as_ref());
+        encode_post_op_attr(w, fsid, self.after.as_ref());
     }
 }
 
 /// Encode `post_op_attr` (`bool` + optional `fattr3`).
-pub fn encode_post_op_attr(w: &mut XdrWriter, attr: Option<&FAttr3>) {
+pub fn encode_post_op_attr(w: &mut XdrWriter, fsid: FileSystemId, attr: Option<&FAttr3>) {
     match attr {
         Some(a) => {
             w.write_bool(true);
-            a.encode(w);
+            a.encode(w, fsid);
         }
         None => w.write_bool(false),
     }
