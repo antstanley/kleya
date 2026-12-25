@@ -719,11 +719,14 @@ pub fn create_repository(vfs: &SpaceVfs) -> Result<()> {
 /// Give `repo/.git/config` the settings that every host has, if it lacks one or has another value.
 /// A program may have changed them, or replaced the repository.
 ///
-/// While Git writes the file itself, it is left for the next time.
+/// While Git writes the file itself, it is left for the next time. So is an empty file: a program
+/// may be about to write it, and only while it is empty does it say that its settings were lost and
+/// not deleted. Publications give them back.
 pub fn correct_config(vfs: &SpaceVfs) -> Result<()> {
     let path = format!("{GIT_DIR}/config");
     let corrected = vfs.change_shared(|change| {
-        let Some(before) = change.read(&path)? else {
+        let before = change.read(&path)?;
+        let Some(before) = before.filter(|content| !content.is_empty()) else {
             return Ok(None);
         };
         let after = ensure_managed_git_config(&before);

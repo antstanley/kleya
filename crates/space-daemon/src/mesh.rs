@@ -893,8 +893,7 @@ impl Mesh {
         self.announcements.add(frame);
     }
 
-    /// Send what [`Self::announce_soon`] is given, for ever. Whoever ends this ends the sessions
-    /// as well, because a frame may be sent only in part.
+    /// Send what [`Self::announce_soon`] is given, for ever.
     pub async fn send_announcements(&self) {
         loop {
             self.announcements.wanted().notified().await;
@@ -903,7 +902,8 @@ impl Mesh {
     }
 
     /// Send the announcements that are left before the sessions end, for
-    /// [`LAST_ANNOUNCEMENTS_TIMEOUT`] at most.
+    /// [`LAST_ANNOUNCEMENTS_TIMEOUT`] at most. If the Space goes on after all, the next
+    /// announcement ends the sessions of peers that have got only a part of one.
     pub async fn send_last_announcements(&self) {
         let sent = timeout(LAST_ANNOUNCEMENTS_TIMEOUT, self.send_waiting()).await;
         if sent.is_err() {
@@ -923,7 +923,7 @@ impl Mesh {
     /// Broadcast an encrypted [`ControlFrame`] to every authenticated live peer, returning the
     /// number of sessions that accepted it.
     ///
-    /// Takes [`ANNOUNCE_TIMEOUT`] at most. The session of a peer that does not read then ends.
+    /// Takes [`ANNOUNCE_TIMEOUT`] at most. The session of a peer that cannot be told by then ends.
     pub async fn announce(&self, frame: &ControlFrame) -> Result<usize> {
         let encoded: Arc<[u8]> = encode_control(frame)?.into();
         let mut sends = JoinSet::new();
@@ -931,10 +931,11 @@ impl Mesh {
             let encoded = Arc::clone(&encoded);
             sends.spawn(async move {
                 let sent = timeout(ANNOUNCE_TIMEOUT, peer.send_control(&encoded)).await;
-                if sent.is_err() {
+                let is_sent = matches!(sent, Ok(Ok(())));
+                if !is_sent {
                     peer.reader.abort();
                 }
-                (matches!(sent, Ok(Ok(()))), None)
+                (is_sent, None)
             });
         }
         for (session_id, session) in self.live_inbound() {
@@ -947,17 +948,16 @@ impl Mesh {
                         None => false,
                     }
                 };
-                let sent = timeout(ANNOUNCE_TIMEOUT, write).await;
-                let late = sent.is_err().then_some((session_id, session));
-                (sent.unwrap_or(false), late)
+                let is_sent = timeout(ANNOUNCE_TIMEOUT, write).await.unwrap_or(false);
+                (is_sent, (!is_sent).then_some((session_id, session)))
             });
         }
         let mut delivered = 0;
         while let Some(sent) = sends.join_next().await {
-            let (is_sent, late) = sent.map_err(std::io::Error::other)?;
+            let (is_sent, failed) = sent.map_err(std::io::Error::other)?;
             delivered += usize::from(is_sent);
-            if let Some((session_id, session)) = late {
-                debug!(peer = %session.peer, "a peer does not read; its session ends");
+            if let Some((session_id, session)) = failed {
+                debug!(peer = %session.peer, "a peer cannot be told; its session ends");
                 self.drop_inbound(&session_id, &session);
             }
         }
@@ -1110,6 +1110,12 @@ mod tests {
             }
         };
         assert!(last < ANNOUNCE_TIMEOUT, "{last:?}");
+        // The teardown may have failed, and the Space goes on. Nothing can follow half a frame.
+        assert!(lock(&mesh.inbound).contains_key("reading"));
+        let began = Instant::now();
+        assert_eq!(mesh.announce(&heads("d", 1)).await.unwrap(), 0);
+        assert!(began.elapsed() < ANNOUNCE_TIMEOUT);
+        assert!(lock(&mesh.inbound).is_empty());
     }
 
     #[tokio::test]

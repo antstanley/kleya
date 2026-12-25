@@ -98,11 +98,37 @@ async fn a_config_that_is_gone_or_empty_removes_no_key_of_others() {
     let (a, b) = sharing_git(&lab).await;
     for damage in [": > repo/.git/config", "rm repo/.git/config"] {
         a.sh(damage).await;
+        // The managed settings do not make another config of it.
+        a.follow().await;
         a.try_exchange().await;
         b.exchange().await;
         b.prints(URL, "https://example.com/x").await;
         a.prints(URL, "https://example.com/x").await;
     }
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Each host has the managed settings for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrected_config_is_no_change_for_others() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xA4);
+    let (a, b) = sharing_git(&lab).await;
+    let roots = lab.store.list("roots/").await.unwrap();
+    assert_eq!(roots.len(), 2);
+    a.sh("git config --file repo/.git/config gc.auto 5; echo '# mine' >> repo/.git/config")
+        .await;
+    a.exchange().await;
+    a.follow().await;
+    a.exchange().await;
+    a.prints("git -C repo/.git config gc.auto", "0").await;
+    a.sh("grep -q '# mine' repo/.git/config").await;
+    assert_eq!(a.shared().await.state, SharedPublicationState::Clean);
+    assert_eq!(lab.store.list("roots/").await.unwrap(), roots);
+    a.prints(URL, "https://example.com/x").await;
     a.stop().await;
     b.stop().await;
 }

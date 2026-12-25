@@ -289,6 +289,8 @@ pub struct SealedWriter<W> {
     aad: [u8; STREAM_AAD_BYTES],
     counter: u64,
     finished: bool,
+    /// Whether a frame was perhaps written only in part. Nothing can follow it.
+    is_cut: bool,
 }
 
 impl<W: AsyncWrite + Unpin> SealedWriter<W> {
@@ -299,6 +301,7 @@ impl<W: AsyncWrite + Unpin> SealedWriter<W> {
             aad: stream_aad(role, stream_id),
             counter: 0,
             finished: false,
+            is_cut: false,
         }
     }
 
@@ -306,13 +309,20 @@ impl<W: AsyncWrite + Unpin> SealedWriter<W> {
         if self.finished {
             return Err(wire_err("sealed stream already finished"));
         }
+        if self.is_cut {
+            return Err(wire_err("an earlier frame was not written to its end"));
+        }
         let nonce = frame_nonce(self.counter);
         self.counter = self
             .counter
             .checked_add(1)
             .ok_or_else(|| wire_err("frame counter exhausted"))?;
         let sealed = seal_aead(&self.key, &nonce, &self.aad, plaintext)?;
-        write_frame(&mut self.inner, &sealed).await
+        // It stays so if this fails, or if the caller does not wait for its end.
+        self.is_cut = true;
+        write_frame(&mut self.inner, &sealed).await?;
+        self.is_cut = false;
+        Ok(())
     }
 
     /// Seal and send one non-empty plaintext frame.
@@ -980,7 +990,8 @@ pub(crate) mod tests {
         crypto::sign_space_grant, fakes::first_access, limits::KEY_GENERATIONS_MAX,
         model::GrantRole,
     };
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, time::Duration};
+    use tokio::time::timeout;
 
     struct Peer {
         endpoint: IrohEndpointId,
@@ -1062,6 +1073,27 @@ pub(crate) mod tests {
         );
         let (dialer, listener) = handshake_pair(&a, &b, [5; 32], [5; 32], now).await;
         (dialer.unwrap(), listener.unwrap())
+    }
+
+    #[tokio::test]
+    async fn nothing_follows_a_frame_that_was_written_in_part() {
+        let (crypto, _) = session_pair(2_000, 2_060).await;
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut writer = crypto.sealer(near, ROLE_CONTROL, 0);
+        writer.send(b"one").await.unwrap();
+        let long = [7; 1_024];
+        let cut = timeout(Duration::from_millis(50), writer.send(&long)).await;
+        assert!(cut.is_err());
+        let sent = timeout(Duration::from_secs(5), writer.send(b"two")).await;
+        assert!(sent
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("to its end"));
+        drop(writer);
+        let mut received = Vec::new();
+        far.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), 64);
     }
 
     #[tokio::test]

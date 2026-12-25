@@ -88,77 +88,71 @@ const MANAGED_GIT_CONFIG: [(&str, &str, &str); 5] = [
     ("gc", "auto", "0"),
     ("maintenance", "auto", "false"),
 ];
+/// How many of them say what format the repository has. Git does not look for these in included
+/// files.
+const FORMAT_SETTINGS: usize = 2;
+/// Extensions with which a repository of format version 0 can become one of version 1. Git ignores
+/// any other in version 0, and refuses the repository in version 1.
+const GIT_EXTENSIONS: [&str; 9] = [
+    "noop",
+    "noop-v1",
+    "preciousobjects",
+    "partialclone",
+    "worktreeconfig",
+    "objectformat",
+    "compatobjectformat",
+    "refstorage",
+    "relativeworktrees",
+];
+const _: () = assert!(FORMAT_SETTINGS < MANAGED_GIT_CONFIG.len());
 
 /// Return `existing`, a Git config file, with the managed settings: a value that differs is
-/// replaced where it is, and a setting that is missing is added at the end, where it counts most.
-/// Everything else stays as it is, and a file that has them all is returned unchanged.
+/// replaced where it is, and a setting that is missing, or that an included file could change, is
+/// added at the end, where it counts most. Everything else stays as it is, and a file that has them
+/// all is returned unchanged.
 #[must_use]
 pub fn ensure_managed_git_config(existing: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(existing.len());
-    let mut section = Vec::new();
     let mut seen = [false; MANAGED_GIT_CONFIG.len()];
-    let mut goes_on = LineEnd::Complete;
-    let mut is_quoted = false;
-    for line in existing.split_inclusive(|byte| *byte == b'\n') {
-        match std::mem::replace(&mut goes_on, LineEnd::Complete) {
-            LineEnd::Complete => {}
-            // It is a part of the value before it, whatever it looks like.
-            before @ (LineEnd::GoesOn | LineEnd::GoesOnReplaced) => {
-                if before == LineEnd::GoesOn {
-                    out.extend_from_slice(line);
-                }
-                if goes_on_after(line, &mut is_quoted) {
-                    goes_on = before;
-                }
+    let keeps_format = has_other_format(existing);
+    if keeps_format {
+        seen[..FORMAT_SETTINGS].fill(true);
+    }
+    let mut out = Vec::with_capacity(existing.len());
+    let mut lines = ConfigLines::new(existing);
+    let mut last_at = 0;
+    while let Some((headers, setting)) = lines.next() {
+        last_at = out.len();
+        if matches!(lines.section.as_slice(), b"include" | b"includeif\"") {
+            seen[FORMAT_SETTINGS..].fill(false);
+        }
+        let managed = managed_setting(&lines.section, setting);
+        let managed = managed.filter(|at| !keeps_format || *at >= FORMAT_SETTINGS);
+        let (value, comment) = value_and_comment(setting);
+        if let Some(at) = managed {
+            seen[at] = true;
+            let (_, key, right) = MANAGED_GIT_CONFIG[at];
+            if value.as_deref() != Some(right.as_bytes()) {
+                out.extend_from_slice(headers);
+                out.extend_from_slice(if headers.is_empty() { b"\t" } else { b"\n\t" });
+                let space = if comment.is_empty() { "" } else { " " };
+                out.extend_from_slice(format!("{key} = {right}{space}").as_bytes());
+                out.extend_from_slice(comment);
+                out.push(b'\n');
                 continue;
             }
         }
-        is_quoted = false;
-        let header_len = section_header(line, &mut section);
-        let (header, setting) = line.split_at(header_len);
-        let Some(at) = managed_setting(&section, setting) else {
-            out.extend_from_slice(line);
-            if goes_on_after(setting, &mut is_quoted) {
-                goes_on = LineEnd::GoesOn;
-            }
-            continue;
-        };
-        seen[at] = true;
-        let (_, key, value) = MANAGED_GIT_CONFIG[at];
-        if setting_value(setting) == value.as_bytes() {
-            out.extend_from_slice(line);
-            continue;
-        }
-        if !header.is_empty() {
-            out.extend_from_slice(header);
-            out.push(b'\n');
-        }
-        out.extend_from_slice(format!("\t{key} = {value}\n").as_bytes());
-        if goes_on_after(setting, &mut is_quoted) {
-            goes_on = LineEnd::GoesOnReplaced;
-        }
+        out.extend_from_slice(headers);
+        out.extend_from_slice(setting);
     }
     if seen.contains(&false) {
-        if !out.is_empty() && !out.ends_with(b"\n") {
-            out.push(b'\n');
-        }
-        if goes_on != LineEnd::Complete {
-            // An empty line ends the last value, which would take in the first added line.
+        // Whatever is added must not become a part of the last value.
+        while last_at < out.len() && !logical_line(&out[last_at..]).1 {
             out.push(b'\n');
         }
         add_missing_settings(&mut out, seen);
     }
+    assert!(existing.is_empty() || out.len() > last_at);
     out
-}
-
-/// Whether the value of a line ends with it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LineEnd {
-    Complete,
-    /// The next line belongs to the value.
-    GoesOn,
-    /// The next line belongs to a value that was replaced.
-    GoesOnReplaced,
 }
 
 fn add_missing_settings(config: &mut Vec<u8>, seen: [bool; MANAGED_GIT_CONFIG.len()]) {
@@ -167,12 +161,82 @@ fn add_missing_settings(config: &mut Vec<u8>, seen: [bool; MANAGED_GIT_CONFIG.le
     }
 }
 
-/// Length of the section header at the beginning of `line`, whose name is then in `section`, or 0
-/// if there is none. Sections with a subsection have no managed settings and get no name.
-fn section_header(line: &[u8], section: &mut Vec<u8>) -> usize {
+/// Whether the repository with this config has a format that is not known here: a later version, or
+/// an extension that Git would refuse once the version is 1.
+fn has_other_format(config: &[u8]) -> bool {
+    let (mut version, mut has_other_extension) = (0, false);
+    let mut lines = ConfigLines::new(config);
+    while let Some((_, setting)) = lines.next() {
+        let key = setting_name(setting).to_ascii_lowercase();
+        if lines.section == b"core" && key == b"repositoryformatversion" {
+            let value = value_and_comment(setting).0.unwrap_or_default();
+            let value = std::str::from_utf8(&value).unwrap_or_default();
+            version = value.parse::<u64>().unwrap_or(0);
+        } else if lines.section == b"extensions" && !key.is_empty() {
+            let is_known = GIT_EXTENSIONS.iter().any(|known| known.as_bytes() == key);
+            has_other_extension |= !is_known;
+        }
+    }
+    version > 1 || version == 0 && has_other_extension
+}
+
+/// The lines of a Git config file. One whose value goes on in the next line ends with the value.
+struct ConfigLines<'a> {
+    rest: &'a [u8],
+    /// Name of the section that the last line belongs to, in small letters, and with a `"` behind
+    /// it if it has a subsection. Such a section has no managed settings.
+    section: Vec<u8>,
+}
+
+impl<'a> ConfigLines<'a> {
+    const fn new(config: &'a [u8]) -> Self {
+        Self {
+            rest: config,
+            section: Vec::new(),
+        }
+    }
+
+    /// The headers of sections at the beginning of the next line, and what follows them.
+    fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let (line, rest) = self.rest.split_at(logical_line(self.rest).0);
+        assert!(!line.is_empty());
+        self.rest = rest;
+        let mut headers_len = 0;
+        while let Some(len) = section_header(&line[headers_len..], &mut self.section) {
+            headers_len += len;
+        }
+        Some(line.split_at(headers_len))
+    }
+}
+
+/// Length of the first line of `config` with everything that belongs to its value, and whether it
+/// is complete, so that nothing that follows can belong to it.
+fn logical_line(config: &[u8]) -> (usize, bool) {
+    let (mut is_quoted, mut is_escaped, mut is_comment) = (false, false, false);
+    for (at, byte) in config.iter().enumerate() {
+        match byte {
+            b'\r' if config.get(at + 1) == Some(&b'\n') => {}
+            b'\n' if !is_escaped => return (at + 1, true),
+            _ if is_escaped => is_escaped = false,
+            _ if is_comment => {}
+            b'\\' => is_escaped = true,
+            b'"' => is_quoted = !is_quoted,
+            b'#' | b';' if !is_quoted => is_comment = true,
+            _ => {}
+        }
+    }
+    (config.len(), false)
+}
+
+/// Length of the section header at the beginning of `line`, if there is one. Its name is then in
+/// `section`.
+fn section_header(line: &[u8], section: &mut Vec<u8>) -> Option<usize> {
     let start = line.len() - line.trim_ascii_start().len();
     if line.get(start) != Some(&b'[') {
-        return 0;
+        return None;
     }
     let (mut is_quoted, mut is_escaped) = (false, false);
     for (at, byte) in line.iter().enumerate().skip(start + 1) {
@@ -181,52 +245,71 @@ fn section_header(line: &[u8], section: &mut Vec<u8>) -> usize {
             b'\\' if is_quoted => is_escaped = true,
             b'"' => is_quoted = !is_quoted,
             b']' if !is_quoted => {
+                let name = &line[start + 1..at];
+                let end = name.iter().position(|byte| *byte == b'"');
                 section.clear();
-                let name = line[start + 1..at].trim_ascii();
-                if !name.contains(&b'"') {
-                    section.extend(name.to_ascii_lowercase());
-                }
-                return at + 1;
+                section.extend(name[..end.unwrap_or(name.len())].trim_ascii());
+                section.make_ascii_lowercase();
+                section.extend(end.map(|_| b'"'));
+                return Some(at + 1);
             }
             _ => {}
         }
     }
-    0
+    None
+}
+
+/// Name of the setting in `line`, or nothing if it has none.
+fn setting_name(line: &[u8]) -> &[u8] {
+    let line = line.trim_ascii_start();
+    let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'-';
+    let end = line.iter().position(|byte| !is_name(byte));
+    &line[..end.unwrap_or(line.len())]
 }
 
 /// Which managed setting `line` of `section` has, if it has one.
 fn managed_setting(section: &[u8], line: &[u8]) -> Option<usize> {
-    let line = line.trim_ascii_start();
-    let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'-';
-    let end = line.iter().position(|byte| !is_name(byte));
-    let name = &line[..end.unwrap_or(line.len())];
+    let name = setting_name(line);
     MANAGED_GIT_CONFIG.iter().position(|(of, key, _)| {
         section == of.as_bytes() && name.eq_ignore_ascii_case(key.as_bytes())
     })
 }
 
-/// What stands behind the `=` of `line`, with a comment if there is one.
-fn setting_value(line: &[u8]) -> &[u8] {
-    let equals = line.iter().position(|byte| *byte == b'=');
-    equals.map_or(&[], |at| line[at + 1..].trim_ascii())
-}
-
-/// Whether the value in `line` goes on in the next one. A comment ends with its line. `is_quoted`
-/// says whether the line begins, and then whether it ends, inside of quotes.
-fn goes_on_after(line: &[u8], is_quoted: &mut bool) -> bool {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let mut is_escaped = false;
-    for byte in line {
+/// The value of the setting in `line` as Git reads it, or `None` if it has no `=`, and the comment
+/// behind it.
+fn value_and_comment(line: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
+    let name_end = line.len() - line.trim_ascii_start().len() + setting_name(line).len();
+    let line = line[name_end..].trim_ascii_start();
+    let (has_value, line) = match line.strip_prefix(b"=") {
+        Some(line) => (true, line),
+        None => (false, line),
+    };
+    // Spaces count between other characters, or in quotes.
+    let (mut value, mut value_len) = (Vec::new(), 0);
+    let (mut is_quoted, mut is_escaped, mut comment) = (false, false, &line[..0]);
+    for (at, byte) in line.iter().enumerate() {
         match byte {
-            _ if is_escaped => is_escaped = false,
-            b'\\' => is_escaped = true,
-            b'"' => *is_quoted = !*is_quoted,
-            b'#' | b';' if !*is_quoted => return false,
-            _ => {}
+            b'\r' if line.get(at + 1) == Some(&b'\n') => continue,
+            b'\n' if !is_escaped => break,
+            b'\\' if !is_escaped => is_escaped = true,
+            b'"' if !is_escaped => is_quoted = !is_quoted,
+            b'#' | b';' if !is_escaped && !is_quoted => {
+                comment = line[at..].trim_ascii_end();
+                break;
+            }
+            b'\n' => is_escaped = false,
+            byte if byte.is_ascii_whitespace() && !is_quoted && value.is_empty() => {}
+            byte => {
+                value.push(*byte);
+                if is_quoted || is_escaped || !byte.is_ascii_whitespace() {
+                    value_len = value.len();
+                }
+                is_escaped = false;
+            }
         }
     }
-    is_escaped
+    value.truncate(value_len);
+    (has_value.then_some(value), comment)
 }
 
 #[cfg(test)]
@@ -288,12 +371,20 @@ mod tests {
             ),
             (
                 "[gc]\n\tauto = 1\n\tauto = 2 # more\n",
-                "[gc]\n\tauto = 0\n\tauto = 0\n",
+                "[gc]\n\tauto = 0\n\tauto = 0 # more\n",
             ),
             (
                 "[gc]\n\tauto = 1 # \\\n\tpruneExpire = now\n",
-                "[gc]\n\tauto = 0\n\tpruneExpire = now\n",
+                "[gc]\n\tauto = 0 # \\\n\tpruneExpire = now\n",
             ),
+            (
+                "[gc]\n\tauto = 2\\\n5 ; seldom\r\n",
+                "[gc]\n\tauto = 0 ; seldom\n",
+            ),
+            ("[gc]\n\tauto # x = 0\n", "[gc]\n\tauto = 0 # x = 0\n"),
+            ("[gc]\n\tauto = \" 0\"\n", "[gc]\n\tauto = 0\n"),
+            // Only the last one counts.
+            ("[a] [gc] auto = 5\n", "[a] [gc]\n\tauto = 0\n"),
             // The name of the branch has a bracket, and only a comment ends in a backslash.
             (
                 "[branch \"a\\\"]\"] x = 1 ; \\\n[gc]\n\tauto = 5\n",
@@ -314,12 +405,59 @@ mod tests {
             "[alias]\n\tx = \"!f() { \\\n[gc] \\\nauto = 1\"\n",
             "[branch \"a]\\\"b\"]\n\tauto = 1\n[gc]\n\t# auto = 1\n",
             "[alias]\n\tx = \"\\\"; \\\n[gc] # \\\nauto = 1 \\\nauto = 1\"\n",
+            "[gc] [a] auto = 1\n",
         ] {
             let expected = format!("{not_one}{rest}[gc]\n\tauto = 0\n");
             assert_eq!(managed(&format!("{not_one}{rest}")), expected);
         }
         // A right value stays, however it is written.
-        let compact = format!("{rest}[gc]\nauto=0\n");
-        assert_eq!(managed(&compact), compact);
+        for right in [
+            "[gc]\nauto=0\n",
+            "[gc]\r\n\tauto = 0\r\n",
+            "[gc]\n\tauto = \"0\" ; never\n",
+            "[gc] auto = \\\n0",
+        ] {
+            let right = format!("{rest}{right}");
+            assert_eq!(managed(&right), right);
+        }
+    }
+
+    #[test]
+    fn a_setting_counts_only_behind_the_files_that_are_included() {
+        let last = "[worktree]\n\tuseRelativePaths = true\n[gc]\n\tauto = 0\n\
+                    [maintenance]\n\tauto = false\n";
+        for include in [
+            "[include]\n\tpath = more\n",
+            "[IncludeIf \"gitdir:~/x\"] path = more\n",
+        ] {
+            let before = format!("{MANAGED}{include}");
+            assert_eq!(managed(&before), format!("{before}{last}"));
+            let behind = format!("{include}{MANAGED}");
+            assert_eq!(managed(&behind), behind);
+        }
+    }
+
+    #[test]
+    fn a_format_that_is_not_known_stays() {
+        let rest = "[worktree]\n\tuseRelativePaths = true\n[gc]\n\tauto = 0\n\
+                    [maintenance]\n\tauto = false\n";
+        for other in [
+            "[core]\n\trepositoryformatversion = 2\n",
+            "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tmine = x\n",
+            "[extensions]\n\trelativeWorktrees = false\n\tmine\n",
+        ] {
+            assert_eq!(managed(other), format!("{other}{rest}"));
+        }
+        // Git has accepted this one.
+        let one = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tnew = x\n";
+        let expected = format!("{one}[extensions]\n\trelativeWorktrees = true\n{rest}");
+        assert_eq!(managed(one), expected);
+        for known in GIT_EXTENSIONS
+            .iter()
+            .filter(|it| **it != "relativeworktrees")
+        {
+            let config = format!("[extensions]\n\t{known} = x\n");
+            assert_eq!(managed(&config), format!("{config}{MANAGED}"));
+        }
     }
 }

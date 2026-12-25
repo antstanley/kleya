@@ -248,6 +248,44 @@ async fn peers_look_at_once_when_shared_data_or_a_jj_operation_is_announced() {
     b.stop().await;
 }
 
+/// Whoever looks because of an announcement and changes nothing announces nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_that_have_the_same_announce_nothing_more() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xBA);
+    let (a, b) = (
+        lab.host_with(&[], true).await,
+        lab.host_with(&[], true).await,
+    );
+    connect(&a, &b).await;
+    a.attach("agent-1", false).await;
+    b.attach("agent-2", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh("cd ws/agent-1; jj git export --quiet; echo a > ../../shared/a")
+        .await;
+    b.sh("echo b > shared/b").await;
+    a.prints("cat shared/b", "b").await;
+    b.prints("cat shared/a; git -C repo/.git rev-parse topic", &{
+        a.sh("cat shared/a; git -C repo/.git rev-parse topic").await
+    })
+    .await;
+    let told = || [&a, &b].map(|host| host.daemon.daemon().content().control_log().len());
+    let (mut before, mut since, began) = (told(), Instant::now(), Instant::now());
+    assert!(before.iter().all(|count| *count > 0), "{before:?}");
+    // Longer than a flush, a publication and the pauses between them take.
+    while since.elapsed() < KNOWN_BEFORE_LIMIT {
+        assert!(began.elapsed() < 4 * KNOWN_BEFORE_LIMIT, "{:?}", told());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if told() != before {
+            (before, since) = (told(), Instant::now());
+        }
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
 /// The heads wait for the files of the workspaces, but not until nobody changes any.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn operations_of_a_busy_workspace_are_published() {
