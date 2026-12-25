@@ -1,4 +1,5 @@
-//! Shows the commits, branches and artifacts of a quarantine, and finds those that nothing else has.
+//! Shows the commits, branches and artifacts of a quarantine, and finds those that nothing else
+//! has.
 
 use super::{Job, QuarantinedTree};
 use crate::{

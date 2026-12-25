@@ -168,19 +168,23 @@ async fn programs_find_the_files_and_commits_of_a_quarantine() {
     b.prints("tail -n 1 artifacts/numbers", "5000").await;
     b.prints("cat ws/agent-1/one.txt.conflict-*", "mine").await;
 
-    // On the host that had them, the tree goes, and its own commits and artifacts stay.
-    let left = a.quarantine().await;
-    let tree = format!("ls ws/.quarantine/{}/", left.id.name);
-    a.prints(&tree, "link\none.txt\nrun\ntwo.txt").await;
-    assert_eq!(a.delete(&left, false).await, SpaceIpcResponse::Ok);
-    a.prints("ls ws/.quarantine", "").await;
-    a.prints(
-        "git -C repo/.git rev-parse topic; cat artifacts/report.txt",
-        &format!("{lost}\nbuilt"),
-    )
-    .await;
+    delete_where_it_was_made(&a, &lost).await;
     a.stop().await;
     b.stop().await;
+}
+
+/// On the host that had them, the tree goes, and its own commits and artifacts stay.
+async fn delete_where_it_was_made(host: &Host, topic: &str) {
+    let left = host.quarantine().await;
+    let tree = format!("ls ws/.quarantine/{}/", left.id.name);
+    host.prints(&tree, "link\none.txt\nrun\ntwo.txt").await;
+    assert_eq!(host.delete(&left, false).await, SpaceIpcResponse::Ok);
+    host.prints("ls ws/.quarantine", "").await;
+    host.prints(
+        "git -C repo/.git rev-parse topic; cat artifacts/report.txt",
+        &format!("{topic}\nbuilt"),
+    )
+    .await;
 }
 
 /// A program has a file open that a restore replaces, and writes to it when that is over. The

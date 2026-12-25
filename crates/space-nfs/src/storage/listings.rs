@@ -98,6 +98,11 @@ mod tests {
         assert_eq!(tx.set_entry(90, "c", Some(3)).unwrap(), None);
         assert_eq!(tx.set_entry(90, "c", Some(4)).unwrap(), Some(3));
         assert_eq!(tx.entry(90, "a").unwrap(), None);
+        // The row is only stored once, however many entries change.
+        assert_eq!(
+            tx.stored_dirents(90).unwrap(),
+            entries(&[("a", 1), ("b", 2)])
+        );
         // Whoever reads or replaces the whole directory agrees with that.
         let expected = entries(&[("b", 2), ("c", 4)]);
         assert_eq!(tx.dirents(90).unwrap(), expected);

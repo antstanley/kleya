@@ -443,8 +443,8 @@ impl SpaceDaemon {
                 continue;
             };
             crash_point();
-            // A program can have written to a file just before that was replaced. If the kernel does
-            // not send it now, a later flush finds it.
+            // A program can have written to a file just before that was replaced. If the kernel
+            // does not send it now, a later flush finds it.
             if let Err(error) = self.write_back_mounted(mounted_at).await {
                 warn!(%error, "the last writes to replaced files may still have to come");
             }

@@ -31,7 +31,7 @@ kleya space artifact list <name> [--json]
 kleya space artifact get <name> <key> <dest>
 kleya space quarantine list <name> [--json]
 kleya space quarantine restore <name> <ws>@epoch-<E> [--host <endpoint_id>] [--ws <ws>] [--dry-run] [--json]
-kleya space quarantine delete <name> <ws>@epoch-<E> [--host <endpoint_id>] [--yes]
+kleya space quarantine delete <name> <ws>@epoch-<E> [--host <endpoint_id>] [--yes] [--discard-commits]
 kleya space creds sync <name> --preset <preset>... [--persist-s3] [--node <handle>]
 kleya space creds revoke <name> [--node <handle>]
 kleya space verify-commit <name> <rev> [--json]
@@ -127,9 +127,9 @@ The answer to `list-quarantines` has at most `QUARANTINE_PAGE_BYTES_MAX` of entr
 | `kept` | The host had deleted the file, and the workspace keeps it |
 | `written` | The file is at its path |
 
-`--dry-run` flushes the workspace, decides in the same way and changes no file. `--json` emits `JsonData`. The command exits `74`, after printing the result, if the restored files could not be stored in the bucket, or if a file is `missing`, so that a script does not go on to delete the quarantine. It exits `75` if this host has found that another one took the workspace, and `3` if it does not hold it.
+`--dry-run` flushes the workspace, decides in the same way and changes no file. `--json` emits `JsonData`. The command exits `74`, after printing the result, if the restored files could not be stored in the bucket, if a file is `missing`, or if not all commits, branches and artifacts are shown, so that a script does not go on to delete the quarantine. It exits `75` if this host has found that another one took the workspace, and `3` if it does not hold it.
 
-**`quarantine delete`** deletes one quarantine, here and in the bucket. It asks first. The question names the quarantine, the Space, the workspace, the epoch, the host, and the number of files, edits and bytes that are lost. It defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing.
+**`quarantine delete`** deletes one quarantine, here and in the bucket. It asks first. The question names the quarantine, the Space, the workspace, the epoch, the host, and the number of files, edits and bytes that are lost. It defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing. With `--yes` nobody is told that commits, branches or artifacts are lost. The command is then [refused](05-loopback-nfs-and-recovery.md#restoring-and-deleting-a-quarantine) with exit `2` if this host has some of them nowhere else, unless `--discard-commits` is given too. After a confirmed question it sends `discard_commits` itself.
 
 `restore-quarantine` and `delete-quarantine` name the snapshot that the list has shown. If the record names another one by now, they change nothing. An interrupt ends only the wait of a command with exit `130`, and says that the daemon can still finish.
 

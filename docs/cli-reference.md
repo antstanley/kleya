@@ -485,7 +485,7 @@ Prints or empties `<mountpoint>/scratch` for a mounted Space.
 ```text
 kleya space quarantine list <NAME> [--json]
 kleya space quarantine restore <NAME> <QUARANTINE> [--host <HOST>] [--ws <WS>] [--dry-run] [--json]
-kleya space quarantine delete <NAME> <QUARANTINE> [--host <HOST>] [--yes]
+kleya space quarantine delete <NAME> <QUARANTINE> [--host <HOST>] [--yes] [--discard-commits]
 ```
 
 Works on edits that a host made to a workspace which another one had taken over. See [quarantine recovery](spaces.md#getting-edits-back-from-a-quarantine). `<QUARANTINE>` is `<ws>@epoch-<N>`, as `list` prints it. The Space has to be mounted or attached on this host.
@@ -515,10 +515,10 @@ Works on edits that a host made to a workspace which another one had taken over.
 | `missing` | The content of the file is gone |
 
 - `--dry-run` prints the same and changes no file.
-- Exits `74`, after printing the result, if a file is `missing` or if the restored files are not stored in the bucket yet. Keep the quarantine until `kleya space ws flush` succeeds.
+- Exits `74`, after printing the result, if a file is `missing`, if the restored files are not stored in the bucket yet, or if not all commits and artifacts are shown. Keep the quarantine until `kleya space ws flush` succeeds, or until another `restore` shows the commits.
 - Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
 
-`delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. That of another host needs `--host` and a grant for the whole Space.
+`delete` deletes one quarantine on this host and in the bucket, and asks first. Without `--yes` and a terminal it exits `10`. With `--yes`, it exits `2` and deletes nothing if the quarantine has commits, branches or artifacts that this host has nowhere else, or if that cannot be told. Merge the branches and copy the artifacts that `restore` shows, or add `--discard-commits`. That of another host needs `--host` and a grant for the whole Space.
 
 `--host` takes the ID of a host or its first 8 or more characters. `list --json` prints whole IDs. Ctrl-C ends the wait with status `130`, but the daemon can still finish.
 

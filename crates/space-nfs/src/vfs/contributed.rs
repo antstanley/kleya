@@ -353,9 +353,9 @@ impl SharedChange<'_> {
     }
 
     /// Give `path`, at which there is nothing, to a file that has no name.
-    pub(super) fn name_again(&mut self, path: &str, inode: StoredInode) -> Result<()> {
+    pub(super) fn name_again(&mut self, path: &str, inode: &StoredInode) -> Result<()> {
         self.insert(path, false, |change, place| {
-            change.tx.put_inode(&inode)?;
+            change.tx.put_inode(inode)?;
             change.places.insert(inode.ino, place);
             Ok(inode.ino)
         })

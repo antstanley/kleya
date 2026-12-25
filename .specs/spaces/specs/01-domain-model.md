@@ -106,6 +106,10 @@
 | `RESTORED_PATHS_BYTES_MAX` | `32_768` | Files that the answer to `restore-quarantine` names, as it encodes them (32 KiB). It counts all |
 | `RESTORE_FETCHES_MAX` / `RESTORE_CHUNKS_AHEAD` | `8` / `8` | Files that a restore fetches at the same time, and chunks of each that it asks for ahead (`space-daemon`) |
 | `RESTORE_ATTEMPTS_MAX` | `5` | How often a restore looks again at files that programs change meanwhile (`space-daemon`) |
+| `REPLACED_KEPT_SECONDS` | `600` | How long programs can still write to a file that a restore has replaced (`space-nfs`) |
+| `CONFLICT_NAMES_MAX` | `1_024` | Conflict names that are tried for one file (`space-nfs`) |
+| `TX_LISTINGS_MAX` | `256` | Directories that one transaction of the local store keeps decoded (`space-nfs`) |
+| `QUARANTINE_LOST_NAMED_MAX` | `5` | Branches and artifacts that the refusal to delete a quarantine names (`space-daemon`) |
 | `QUARANTINE_REFS_ATTEMPTS_MAX` / `QUARANTINE_REFS_PAUSE` | `20` / `100 ms` | How often the deletion of a quarantine waits for a Git command that has locked the refs, and for how long (`space-daemon`) |
 | `ARTIFACT_STAGED_AGE_MAX_SECONDS` | `86_400` | Time since its last write after which the unfinished file of an `artifact publish` that no longer runs may be deleted (24 h) |
 | `ARTIFACT_UNSTORED_BYTES_MAX` | `4_194_304` | Bytes of an artifact that `publish` or `get` writes before it has them stored, so that Ctrl-C does not wait for more (`kleya-core`, 4 MiB) |

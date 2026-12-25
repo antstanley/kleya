@@ -650,6 +650,7 @@ kleya space quarantine delete work main@epoch-3
 - A file goes to its path if the workspace has nothing there, or still has the version that the edit started from.
 - Otherwise the present file stays, and yours is put beside it as `<file>.conflict-<host>`. Compare the two and delete the copy.
 - Files that you had deleted are named, and stay.
+- If a program has a file open that `restore` replaces and still writes to it within 10 minutes, its version gets the path back, and the restored one is put beside it.
 
 Restore into another workspace with `--ws <WS>` if you want to look at the edits on their own. A workspace without the other files then gets only those that were edited.
 
@@ -657,7 +658,7 @@ Restore into another workspace with `--ws <WS>` if you want to look at the edits
 
 To restore the edits of another host, give its first characters from the list with `--host`. Any host that holds a workspace can do this. To delete the quarantine of another host, your grant has to be [for the whole Space](#what-a-node-may-change). The other host may still have its own copy, but files there that it did not edit can become unreadable.
 
-Deleting a quarantine also deletes the refs and artifacts below its name. Files and branches that you have made from them stay.
+Deleting a quarantine also deletes the refs and artifacts below its name, and ignored files in `ws/.quarantine/`, which only this host has. Files and branches that you have made from them stay. In a script, `delete --yes` therefore stops if some of the commits are in no branch of this host, or if an artifact is not in `artifacts/` and stored. Add `--discard-commits` if you do not need them.
 
 See [Troubleshooting — Exit code 75 (`LeaseFenced`) recovery](troubleshooting.md#exit-code-75-leasefenced-recovery) for step-by-step recovery commands.
 

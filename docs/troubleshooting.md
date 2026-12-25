@@ -252,7 +252,7 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
    ```
    Commits that this host has not stored yet go out with the next workspace that it attaches, so attach one and wait for `state=clean` in the `shared` line of `kleya space status <SPACE>`. See [Getting edits back from a quarantine](spaces.md#getting-edits-back-from-a-quarantine) for what happens to each file, to commits, and to quarantines of a host that is gone.
 
-If `restore` exits `74`, its message says what is missing: either the restored files are not in the bucket yet, so keep the quarantine until `kleya space ws flush` succeeds, or the content of a file is gone from the bucket. In the second case, look for it in `ws/.quarantine/` on the host that made the edits before you delete anything.
+If `restore` exits `74`, its message says what is missing: the restored files are not in the bucket yet, so keep the quarantine until `kleya space ws flush` succeeds; or its commits and artifacts are not all shown, so repeat the command once the named problem is solved; or the content of a file is gone from the bucket. In that case, look for it in `ws/.quarantine/` on the host that made the edits before you delete anything.
 
 ### `Ref was in a conflicted state from the last import`
 

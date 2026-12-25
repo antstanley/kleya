@@ -253,24 +253,38 @@ A quarantine tree always contains every edit that no confirmed snapshot of the f
 | Nothing at that path, or still the version of the base | Goes to its path |
 | Another version, a directory, or a file where the path has a directory | Goes to a [conflict name](02-namespace-and-vcs.md#coordination-in-shared) beside it, `<name>.conflict-<host>`, with the fenced host in it. If a file is in the place of a directory, the directory gets that name. If the same content is there already, nothing is to be done |
 
+Files that can have their own path get it first. A conflict name is then one that neither the workspace nor another restored file has, also not for a directory on the way.
+
 A file that was edited since the last flush, or whose upload has not been confirmed, never counts as the version of the base. Files that the fenced host had deleted are only named. So a restore deletes nothing and replaces only content that the fenced host had seen. Empty directories are not restored. Repeating a restore makes no second copy.
 
-**Steps.** A restore holds the turn of its workspace, so no flush runs beside it.
+**Steps.**
 
 1. Read the record, the snapshot and the base.
-2. Bring the content of the files that are needed to this host, as objects of the local store without a name, `RESTORE_FETCHES_MAX` files at a time. If one cannot be reached, the restore fails here and nothing has changed. One whose content is gone is reported as `missing` and does not hold up the others.
-3. Have the kernel write back what programs have written, and check that the workspace is still held.
+2. Bring the content of the files that are needed to this host, as objects of the local store without a name, `RESTORE_FETCHES_MAX` files at a time. Edits of the workspace are flushed as usual meanwhile. If a file cannot be reached, the restore fails here and nothing has changed. One whose content is gone is reported as `missing` and does not hold up the others.
+3. Take the turn of the workspace, so that no flush runs beside the next steps. Have the kernel write back what programs have written, and check that the workspace is still held.
 4. In one transaction, compare again, give each file its name, and mark the workspace as edited. If a program has changed a file so that content is needed that was not fetched, begin again at step 2, up to `RESTORE_ATTEMPTS_MAX` times.
-5. Sync the local store and flush the workspace.
+5. Have the kernel write back again, and settle the files that were replaced (below).
+6. Sync the local store and flush the workspace.
+
+**Late writes.** Between steps 3 and 4 a program can write to a file that is about to be replaced, and the server learns of that only when the kernel sends it. A replaced file therefore stays in the local store without a name for `REPLACED_KEPT_SECONDS`. Programs that have it open can go on reading and writing it. If one has written to it or changed its mode, the file gets its path back and the restored one goes to a conflict name beside it. If a program has changed or moved the restored file as well, or something else has the path, the late version gets the conflict name. This is decided in step 5, at the capture of each later snapshot of the workspace, and when the store is opened, so no snapshot and no crash loses such a write. A file that nobody has written to is deleted at the first of these moments after its time is over. The report has the outcome of step 5. A later one is only logged. The list of these files is stored in the transaction of step 4. A replaced file that has other hard links is not in it, because it stays under those names. A program that writes only after that time to a file that it opened before the restore gets an error.
 
 A crash before step 4 leaves the workspace as it was, and the objects without a name are deleted when the store is opened. A crash after it leaves all files, which are edits like any other. If the flush fails, the answer says so. The files are then on this host only until a later flush succeeds. If the flush finds that another host has taken the workspace, the restored files go to a quarantine of their own. The quarantine that was restored stays in every case.
 
 **Commits.** The files at `.git` and `.jj/` in the workspace, its index, its `HEAD` and the state of `jj` stay those of the present workspace. They say from which commit a tree was made, and the tree of the workspace is still made from its own. The commits, branches and operation heads that the quarantine has, its [contribution](02-namespace-and-vcs.md#contributions), are shown at `refs/remotes/space/<ws>@epoch-<E>/`, and the artifacts of another host's quarantine at `artifacts/.ws/<ws>@epoch-<E>/`, by the rules for a contribution. No branch is moved. The content of those artifacts is stored with them. If that fails, for example because the Space is not mounted, the report says why, and the files are restored all the same.
 
+**Commits that would be lost.** What a restore shows of commits, branches and artifacts is only on this host, is no edit, and goes when the quarantine is deleted. So before a deletion the daemon looks whether this host has them elsewhere:
+
+- the `HEAD` and each branch of the contribution has to be in the history of a ref of this host outside of `refs/remotes/space/`;
+- each artifact has to be in `artifacts/` with the same content, as a snapshot stores it.
+
+If one is not, or if that cannot be told, for example because the snapshot cannot be read or the Space is not mounted, the deletion is refused with the names of up to `QUARANTINE_LOST_NAMED_MAX` of them, and nothing has changed. A request with `discard_commits` skips this. A quarantine without a record is not checked, because its commits were never in question or an earlier deletion has got this far.
+
 **Deleting.** The daemon reads the access record first, as before every write. Then, under the turn of the workspace:
 
 1. Read the record again, and stop if it does not name the snapshot that the user has seen. Delete it. What only its snapshot needs is garbage from then on.
 2. In one transaction, delete the tree in `ws/.quarantine/`, if this host has it, and what a restore has shown in `repo/` and `artifacts/`. If Git has locked those refs, the daemon tries again for up to 2 seconds. If it was the last tree, the store is no longer [retained](#retained-local-store) for it.
+
+Refs that this host shows of a quarantine that another host deletes stay until the local store is deleted.
 
 After a crash or failure between the two, the list shows the quarantine as `here`, and the same command finishes. The other order could leave a record for whose edits the user has lost the tree, and would need the network last. What was restored before belongs to its workspace and does not depend on the quarantine.
 
@@ -312,6 +326,7 @@ A host may delete its own quarantines under any grant that may write the workspa
 - *Restore beside, never over.* **Write only where the workspace still has what the lost edit started from.** The new holder's work is as valuable as the lost one, and a merge of contents needs the user's tools and judgement. A new workspace for each restore would also be safe, but would leave the user to compare two whole trees. It is still possible with `--ws`.
 - *Report deletions.* **Do not repeat them.** A deletion can be repeated by hand in a moment, and a wrong one is hard to notice.
 - *The user deletes.* **A restore leaves the quarantine.** Only the user can tell whether the result is what was wanted.
+- *Ask for commits separately.* **`--yes` alone does not delete commits that are nowhere else.** A script that restores and then deletes would otherwise lose them although both commands succeed, because a restore moves no branch.
 - *Restore from the bucket.* **Do not read the tree in `ws/.quarantine/`.** One way then serves the quarantines of all hosts, and equal content is recognised by its digest.
 - *Quarantine before the tree changes.* **Confirm the stored quarantine first, and then replace the tree and note it in one transaction.** A crash then leaves either the whole tree of edits or the finished replacement, and nothing in between has to be told apart.
 - *Suspend on grant expiry.* **Unmount and drop the local key, but keep the encrypted store.** Access ends with the grant, and unflushed edits remain recoverable by re-attaching. The ML-KEM-768 key is replaced and not kept, because key bundles sealed for it would give the dropped keys back.

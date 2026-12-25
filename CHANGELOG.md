@@ -79,7 +79,7 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 
 - `list` shows the quarantines of all hosts, also of one that is gone, what is in them, and whether all of it can be read.
 - `restore` brings the edited files back to a workspace that you hold. If somebody has changed a file since, that version stays, and yours is put beside it as `<file>.conflict-<host>`. The commits and branches of the quarantine appear below `space/<ws>@epoch-<N>/`. `--dry-run` shows what would happen.
-- `delete` deletes one quarantine on this host and in the bucket, and asks first. After the last one, `kleya space unmount` deletes the local store as usual.
+- `delete` deletes one quarantine on this host and in the bucket, and asks first. With `--yes`, it refuses to delete commits or artifacts that this host has nowhere else, unless you add `--discard-commits`. After the last one, `kleya space unmount` deletes the local store as usual.
 - `kleya space gc` now keeps the list of files that the edits in a quarantine started from.
 
 **Edits in a Space are now stored in the bucket while you work.** They were uploaded only when you released a workspace or unmounted the Space, so losing the host lost all of them. Now each workspace is [stored in the background](docs/spaces.md#when-edits-are-stored), usually within half a minute, and later in a large workspace or on a slow connection. Programs do not wait for it.

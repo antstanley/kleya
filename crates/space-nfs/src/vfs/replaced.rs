@@ -195,7 +195,7 @@ impl SharedChange<'_> {
         }
         inode.nlink = 1;
         inode.ctime_ns = self.change.now.max(inode.ctime_ns.saturating_add(1));
-        self.name_again(&name, inode)?;
+        self.name_again(&name, &inode)?;
         self.mark(&[EditMark::Workspace(file.workspace.clone())])?;
         Ok(Returned {
             path: file.path.clone(),

@@ -318,7 +318,7 @@ impl Restore<'_> {
     ) -> Result<Place> {
         let file = self.file(path)?;
         let rest = path.strip_prefix(blocked).unwrap_or_default();
-        assert!(path.len() == blocked.len() + rest.len());
+        assert_eq!(path.len(), blocked.len() + rest.len());
         for number in 1..=CONFLICT_NAMES_MAX {
             let copy = format!("{}{rest}", conflict_name(blocked, self.host, number));
             let full = self.full(&copy);

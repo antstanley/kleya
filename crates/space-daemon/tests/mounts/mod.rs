@@ -128,7 +128,9 @@ impl FakeMounts {
     /// Do the late writes that are due. A program has their files open since before.
     async fn write_to_open_files(&self) {
         let mut late = std::mem::take(&mut self.host().late);
-        late.iter_mut().for_each(|write| write.write_backs -= 1);
+        for write in &mut late {
+            write.write_backs -= 1;
+        }
         let (due, later) = late.into_iter().partition(|write| write.write_backs == 0);
         self.host().late = later;
         let due: Vec<LateWrite> = due;
