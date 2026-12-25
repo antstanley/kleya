@@ -54,6 +54,7 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
     SpaceIpcResponse::Unmounted {
         store_retained,
         durability,
+        stuck_mount: None,
     }
 }
 

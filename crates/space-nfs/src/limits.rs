@@ -26,6 +26,21 @@ pub const PEER_ROW_BYTES_MAX: usize = 1_024;
 pub const OS_MOUNT_TIMEOUT_SECONDS: u64 = 20;
 /// Limit on writing back and unmounting a mountpoint, and again on forcing it, in seconds.
 pub const OS_UNMOUNT_TIMEOUT_SECONDS: u64 = 10;
+/// Limit on removing the mount of a daemon that has ended without unmounting, in seconds.
+///
+/// `umount -f` of macOS waits 10 s for the server that is gone before it removes the mount.
+pub const OS_LEFT_UNMOUNT_TIMEOUT_SECONDS: u64 = 15;
+/// Times that the waiting calls of a mount are ended before it is removed, where the kernel cannot
+/// be told to refuse all calls.
+pub const FORCE_ATTEMPTS_MAX: usize = 8;
+/// Pause before a mount is forced again, in milliseconds.
+pub const FORCE_PAUSE_MS: u64 = 250;
+/// Limit on finding out whether a mount has a server, in milliseconds.
+pub const SERVER_PROBE_TIMEOUT_MS: u64 = 1_000;
+/// Time that programs have to let go of a mount that was removed by force, in milliseconds.
+pub const STUCK_MOUNT_SETTLE_MS: u64 = 1_000;
+/// Pause between two looks at whether they have, in milliseconds.
+pub const STUCK_MOUNT_POLL_MS: u64 = 50;
 /// Limit on ending a mount command that has exceeded its own limit, in milliseconds.
 pub const OS_COMMAND_KILL_TIMEOUT_MS: u64 = 500;
 /// Limit on reading the mount table after an unmount, for which macOS runs a command, in seconds.
@@ -135,6 +150,10 @@ const _: () = assert!(CACHE_EVICT_STEP_CHUNKS > 0);
 const _: () = assert!(OS_MOUNT_TABLE_TIMEOUT_SECONDS < OS_MOUNT_PREPARE_TIMEOUT_SECONDS);
 // Time is left for the mount command, which shares its limit with the reading before it.
 const _: () = assert!(2 * OS_MOUNT_PREPARE_TIMEOUT_SECONDS < OS_MOUNT_TIMEOUT_SECONDS);
+// Apple's 10 s, and time to list the mounts before and after.
+const _: () = assert!(OS_LEFT_UNMOUNT_TIMEOUT_SECONDS > 10 + OS_MOUNT_TABLE_TIMEOUT_SECONDS);
+const _: () =
+    assert!(2 * FORCE_ATTEMPTS_MAX as u64 * FORCE_PAUSE_MS < 1_000 * OS_UNMOUNT_TIMEOUT_SECONDS);
 const _: () = assert!(CACHE_FILE_LOCKS > 0 && CACHE_FILE_LOCKS <= 256);
 const _: () = assert!(CACHE_SPACE_POLL_MS < CACHE_SPACE_SETTLE_MS);
 const _: () = assert!(CACHE_EVICT_RETRY_BYTES >= space_core::limits::CHUNK_MAX_BYTES as u64);

@@ -121,13 +121,24 @@ fn read_answer(space: &str, answer: SpaceIpcResponse) -> Result<Option<Kept>> {
         SpaceIpcResponse::Unmounted {
             store_retained,
             durability,
-        } => Ok(Kept::new(store_retained, durability)),
+            stuck_mount,
+        } => {
+            hint_stuck(stuck_mount.as_deref());
+            Ok(Kept::new(store_retained, durability))
+        }
         SpaceIpcResponse::Error { code, reason } => {
             Err(map_space_ipc_error(code, space, None, reason))
         }
         _ => Err(Error::Io(io::Error::other(
             "unexpected SpaceIpcResponse to Unmount",
         ))),
+    }
+}
+
+/// Say what a mount that was removed by force can still make wait, and how to end that.
+pub(super) fn hint_stuck(stuck_mount: Option<&str>) {
+    if let Some(stuck_mount) = stuck_mount {
+        output::hint(stuck_mount);
     }
 }
 
@@ -331,6 +342,7 @@ mod tests {
             durability,
             hydration: None,
             grant: None,
+            stuck_mount: None,
         };
         let edited = || {
             Some(status(

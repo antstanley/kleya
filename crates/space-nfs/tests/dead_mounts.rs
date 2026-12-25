@@ -2,7 +2,7 @@
 //!
 //! See `support/kernel.rs` for what these tests need. The programs that use such a mount are
 //! processes of their own, because one that waits for a server that is gone cannot be ended.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -12,11 +12,16 @@
 
 mod support;
 
-use space_core::model::WorkspaceName;
+use space_core::model::{SpaceName, WorkspaceName};
+#[cfg(target_os = "linux")]
+use space_nfs::proto::NfsStat3;
 use space_nfs::{
-    mount_space, proto::NfsStat3, MountRequest, NfsAddress, NfsEndpoint, NfsServer,
-    NfsServerHandle, OfflineChunkHydrator, SpaceVfs,
+    force_unmount_space, is_space_left_mounted, limits::OS_LEFT_UNMOUNT_TIMEOUT_SECONDS,
+    mount_space, MountRequest, NfsAddress, NfsEndpoint, NfsServer, NfsServerHandle,
+    OfflineChunkHydrator, OwnMount, SpaceVfs, StuckMount,
 };
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -24,12 +29,19 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use support::kernel::{run_ok, text, unmount, Tap};
 use support::{
-    kernel::{blocking, can_mount, run_ok, MountGuard, Tap},
+    kernel::{blocking, can_mount, MountGuard},
     private_dir, space,
 };
 
 const NAME: &str = "kleya-dead";
+/// File that the program writes.
+const LATE: &str = "late.txt";
+/// Times that a test begins again if the kernel has sent what it was to keep.
+const ATTEMPTS_MAX: usize = 10;
+const LEFT_LIMIT: Duration = Duration::from_secs(OS_LEFT_UNMOUNT_TIMEOUT_SECONDS);
 /// Longest wait for something that has to happen.
 const PATIENCE: Duration = Duration::from_secs(40);
 /// Opens the file in its first argument, writes to it, says so and keeps it open.
@@ -44,9 +56,78 @@ struct Served {
     server: NfsServerHandle,
     mountpoint: PathBuf,
     // Unmounts before the directories are removed.
+    guard: MountGuard,
+    mount_dir: tempfile::TempDir,
+    state_dir: tempfile::TempDir,
+}
+
+/// Ends all calls of a mount with the test, also of one that no path leads to any more. A test
+/// that fails would otherwise leave a program behind that hangs with every `sync` on the host.
+#[cfg(target_os = "linux")]
+struct Volume {
+    /// The kernel's row for it, with the number that only this server has as its file system id.
+    row: String,
+}
+
+#[cfg(target_os = "linux")]
+const VOLUMES: &str = "/proc/fs/nfsfs/volumes";
+
+#[cfg(target_os = "linux")]
+impl Volume {
+    /// Number of the device that the kernel has made for the mount.
+    fn device(&self) -> &str {
+        self.row.split_whitespace().nth(3).unwrap_or_default()
+    }
+
+    fn of(mount: &Served) -> Self {
+        let device = mount.device();
+        let volumes = fs::read_to_string(VOLUMES).unwrap();
+        let mut rows = volumes.lines();
+        let row = rows.find(|row| row.split_whitespace().nth(3) == Some(device.as_str()));
+        let row = row.expect("the kernel does not list the mount").to_owned();
+        Self { row }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let volumes = fs::read_to_string(VOLUMES).unwrap_or_default();
+        if !volumes.lines().any(|row| row == self.row) {
+            return;
+        }
+        let switch = format!("/sys/fs/nfs/{}/shutdown", self.device());
+        let mut command = Command::new("sudo");
+        let command = command.args(["-n", "sh", "-c", "echo 1 > \"$1\"", "sh", &switch]);
+        let _ = command.stderr(Stdio::null()).status();
+    }
+}
+
+/// What a server that is gone has left.
+struct Mount {
+    space: SpaceName,
+    mountpoint: PathBuf,
+    #[cfg(target_os = "linux")]
+    address: NfsAddress,
+    #[cfg(target_os = "linux")]
+    volume: Volume,
     _guard: MountGuard,
-    _mount_dir: tempfile::TempDir,
-    _state_dir: tempfile::TempDir,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl Mount {
+    async fn force(&self) -> Option<StuckMount> {
+        let own = OwnMount {
+            space: &self.space,
+            mountpoint: &self.mountpoint,
+            token: None,
+        };
+        let started = Instant::now();
+        let forced = force_unmount_space(own, LEFT_LIMIT).await;
+        eprintln!("forced unmount: {forced:?} after {:?}", started.elapsed());
+        assert!(!is_space_left_mounted(&self.space, &self.mountpoint).await);
+        forced.unwrap()
+    }
 }
 
 impl Served {
@@ -55,16 +136,20 @@ impl Served {
         let vfs = space(state_dir.path(), NAME, Arc::new(OfflineChunkHydrator));
         let dev = WorkspaceName::new("dev").unwrap();
         vfs.activate_workspace_lease(&dev).unwrap();
-        let server = NfsServer::bind(NfsEndpoint::LoopbackTcp, Arc::clone(&vfs)).await;
+        #[cfg(target_os = "linux")]
+        let endpoint = NfsEndpoint::LoopbackTcp;
+        #[cfg(not(target_os = "linux"))]
+        let endpoint = NfsEndpoint::UnixSocket(state_dir.path().join("nfs.sock"));
+        let server = NfsServer::bind(endpoint, Arc::clone(&vfs)).await;
         let mountpoint = mount_dir.path().join("mnt");
         fs::create_dir(&mountpoint).unwrap();
         Self {
             vfs,
             server: server.unwrap(),
-            _guard: MountGuard::new(&mountpoint),
+            guard: MountGuard::new(&mountpoint),
             mountpoint,
-            _mount_dir: mount_dir,
-            _state_dir: state_dir,
+            mount_dir,
+            state_dir,
         }
     }
 
@@ -82,7 +167,50 @@ impl Served {
         self.mountpoint.join("ws/dev").join(name)
     }
 
+    fn own<'a>(&'a self, space: &'a SpaceName, token: Option<&'a str>) -> OwnMount<'a> {
+        OwnMount {
+            space,
+            mountpoint: &self.mountpoint,
+            token,
+        }
+    }
+
+    /// Start, mount, and let the server go while a program has something that the kernel has not
+    /// sent.
+    async fn abandoned() -> (Mount, Holder) {
+        for _ in 0..ATTEMPTS_MAX {
+            let served = Self::start().await;
+            served.mount(served.server.address()).await;
+            #[cfg(target_os = "linux")]
+            let volume = Volume::of(&served);
+            let mut program = Holder::of(&served.file(LATE)).await;
+            #[cfg(target_os = "linux")]
+            let address = served.server.address().clone();
+            served.server.shutdown().await;
+            let file = served.vfs.lookup_rel_path(&format!("ws/dev/{LATE}"));
+            let stored = served.vfs.getattr(file.unwrap().unwrap()).unwrap();
+            let mount = Mount {
+                space: served.vfs.space_name().clone(),
+                mountpoint: served.mountpoint,
+                #[cfg(target_os = "linux")]
+                address,
+                #[cfg(target_os = "linux")]
+                volume,
+                _guard: served.guard,
+                _dirs: [served.mount_dir, served.state_dir],
+            };
+            if stored.size == 0 {
+                return (mount, program);
+            }
+            // Somebody else on this host has called `sync`.
+            drop(mount);
+            program.end().await;
+        }
+        panic!("the kernel sends everything at once");
+    }
+
     /// Number of the device that the kernel has made for the mount, which stands for its caches.
+    #[cfg(target_os = "linux")]
     fn device(&self) -> String {
         let table = fs::read_to_string("/proc/self/mountinfo").unwrap();
         let at = self.mountpoint.to_str().unwrap();
@@ -142,28 +270,129 @@ fn can_run() -> bool {
     has_python
 }
 
+/// The program has written something that the kernel can no longer send, so a mount that is only
+/// detached would keep it, and every `sync` on the host, waiting for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_can_be_ended_once_its_dead_mount_was_removed_by_force() {
+    if !can_run() {
+        return;
+    }
+    let (mount, mut program) = Served::abandoned().await;
+    assert_eq!(mount.force().await, None);
+    // It has not noticed anything yet.
+    assert!(program.0.try_wait().unwrap().is_none());
+    program.end().await;
+    // Nothing is mounted there any more, which is no failure.
+    assert_eq!(mount.force().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_dead_mount_of_the_space_is_removed_by_force() {
+    if !can_run() {
+        return;
+    }
+    let served = Served::start().await;
+    served.mount(served.server.address()).await;
+    let note = served.file("note.txt");
+    let path = note.clone();
+    blocking(move || fs::write(path, b"kept").unwrap()).await;
+    let (own, other) = (served.vfs.space_name(), SpaceName::new("other").unwrap());
+
+    let refused = force_unmount_space(served.own(own, None), LEFT_LIMIT).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("still runs"), "{refused}");
+    // Mounts of another Space or server are not what is asked for, which is therefore gone.
+    let wrong = "0".repeat(served.server.export_token().len());
+    for foreign in [served.own(&other, None), served.own(own, Some(&wrong))] {
+        assert_eq!(
+            force_unmount_space(foreign, LEFT_LIMIT).await.unwrap(),
+            None
+        );
+    }
+    let kept = blocking(move || fs::read(note).unwrap()).await;
+    assert_eq!(kept, b"kept");
+
+    let token = Some(served.server.export_token());
+    let forced = force_unmount_space(served.own(own, token), LEFT_LIMIT).await;
+    assert_eq!(forced.unwrap(), None);
+    assert!(!is_space_left_mounted(own, &served.mountpoint).await);
+    served.server.shutdown().await;
+}
+
+/// Users may have the right to run `mount` and `umount` only. Then the kernel still gives up what
+/// the program has written, and the user hears of the program.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_can_be_ended_although_the_kernel_cannot_be_told_to_refuse_calls() {
+    if !can_run() {
+        return;
+    }
+    let dir = private_dir();
+    let sudo = dir.path().join("sudo");
+    let script = "#!/bin/sh\nfor word; do [ \"$word\" = tee ] && exit 1; done\n\
+                  exec /usr/bin/sudo \"$@\"\n";
+    fs::write(&sudo, script).unwrap();
+    fs::set_permissions(&sudo, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let output = command
+        .args(["--exact", WITHOUT_TEE, "--ignored", "--nocapture"])
+        .env("PATH", format!("{}:{path}", dir.path().display()))
+        .output();
+    let output = output.await.unwrap();
+    let (said, errors) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{said}{errors}");
+    assert!(said.contains("1 passed"), "{said}");
+}
+
+#[cfg(target_os = "linux")]
+const WITHOUT_TEE: &str = "without_the_right_to_run_tee";
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "another test runs it, with a sudo that refuses tee"]
+async fn without_the_right_to_run_tee() {
+    let (mount, mut program) = Served::abandoned().await;
+    let stuck = mount.force().await.expect("the program still has its file");
+    assert!(stuck.is_in_use());
+    let said = stuck.to_string();
+    assert!(said.contains(mount.mountpoint.to_str().unwrap()), "{said}");
+    let has_switch = Path::new("/sys/fs/nfs").exists();
+    assert!(
+        said.contains("sudo tee /sys/fs/nfs/") || !has_switch,
+        "{said}"
+    );
+    program.end().await;
+    let started = Instant::now();
+    while stuck.is_in_use() {
+        assert!(started.elapsed() < PATIENCE, "the kernel keeps the mount");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The kernel goes on sending what a dead mount had cached to whoever has its port by now.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_error_of_a_dead_mount_does_not_reach_the_next_one_on_its_port() {
     if !can_run() {
         return;
     }
-    let old = Served::start().await;
-    old.mount(old.server.address()).await;
-    let mut program = Holder::of(&old.file("late.txt")).await;
-    let old_device = old.device();
+    let (old, mut program) = Served::abandoned().await;
     let at = old.mountpoint.display().to_string();
-    let NfsAddress::Tcp(address) = old.server.address().clone() else {
+    let NfsAddress::Tcp(address) = &old.address else {
         panic!("not a port");
     };
-    old.server.shutdown().await;
     // The program keeps the mount alive, but its path no longer leads there.
     run_ok("sudo", &["-n", "umount", "-l", &at]).await;
 
     let new = Served::start().await;
     let tap = Tap::on_port(address.port(), new.server.address());
     new.mount(&tap.address).await;
-    assert_ne!(new.device(), old_device, "both mounts share their caches");
+    assert_ne!(
+        new.device(),
+        old.volume.device(),
+        "both mounts share their caches"
+    );
     let note = new.file("note.txt");
     blocking(move || fs::write(note, b"new").unwrap()).await;
     // With shared caches, this would send what the program has written, and report its error.
@@ -180,6 +409,6 @@ async fn an_error_of_a_dead_mount_does_not_reach_the_next_one_on_its_port() {
     for _ in 0..2 {
         run_ok("sync", &["-f", &mountpoint]).await;
     }
-    support::kernel::unmount(&new.mountpoint).await;
+    unmount(&new.mountpoint).await;
     new.server.shutdown().await;
 }

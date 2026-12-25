@@ -11,14 +11,23 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{
-    limits::{NFS_REVOKE_DRAIN_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS},
-    NfsServerHandle,
+    limits::{
+        NFS_REVOKE_DRAIN_SECONDS, OS_LEFT_UNMOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
+    },
+    NfsServerHandle, OwnMount, StuckMount,
 };
-use std::{collections::BTreeSet, io, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::Path,
+    sync::{MutexGuard, PoisonError},
+    time::Duration,
+};
 use tokio::time::{timeout, Instant};
 use tracing::{info, warn};
 
 const UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
+const LEFT_UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_LEFT_UNMOUNT_TIMEOUT_SECONDS);
 const REVOKE_DRAIN: Duration = Duration::from_secs(NFS_REVOKE_DRAIN_SECONDS);
 
 /// How a teardown that was asked for differs from the plain one.
@@ -141,7 +150,8 @@ impl SpaceDaemon {
                 Err(err) => {
                     warn!(error = %err, "forcing the unmount of a Space whose grant has ended");
                     server.revoke().await;
-                    suspended.still_mounted = self.force_unmount(mountpoint).await.is_err();
+                    let forced = self.force_unmount(mountpoint, Some(&server)).await;
+                    suspended.still_mounted = forced.is_err();
                     // It goes on answering, so that open files fail and do not hang.
                     suspended.nfs = Some(server);
                 }
@@ -171,6 +181,7 @@ impl SpaceDaemon {
         Ok(SpaceIpcResponse::Unmounted {
             store_retained: self.store_dir.has_store(),
             durability,
+            stuck_mount: self.stuck_mount(),
         })
     }
 
@@ -346,7 +357,7 @@ impl SpaceDaemon {
         warn!(error = %err, "forcing the unmount");
         server.revoke().await;
         let since = Instant::now();
-        let _ = self.force_unmount(mountpoint).await;
+        let _ = self.force_unmount(mountpoint, Some(&server)).await;
         attached.sync_watch();
         Ok(Some(RevokedServer { server, since }))
     }
@@ -360,7 +371,7 @@ impl SpaceDaemon {
             return Err(unmount_timed_out());
         }
         let os_mounts = &self.options.os_mounts;
-        os_mounts.unmount(mountpoint, false, left).await
+        os_mounts.unmount(mountpoint, left).await
     }
 
     /// Have the kernel send what programs have written to `mountpoint`.
@@ -400,15 +411,45 @@ impl SpaceDaemon {
         }
     }
 
-    /// Force the unmount, and log if even that fails.
-    pub(super) async fn force_unmount(&self, mountpoint: &Path) -> Result<()> {
-        let os_mounts = &self.options.os_mounts;
-        let forced = os_mounts.unmount(mountpoint, true, UNMOUNT_LIMIT).await;
-        if let Err(err) = &forced {
-            let mountpoint = mountpoint.display();
-            warn!(%mountpoint, error = %err, "the mountpoint could not be force-unmounted");
+    /// Remove the mount of `server` by force, or one that an earlier daemon has left if there is
+    /// no server. Log if that fails, or if programs can still wait for it.
+    pub(super) async fn force_unmount(
+        &self,
+        mountpoint: &Path,
+        server: Option<&NfsServerHandle>,
+    ) -> Result<()> {
+        let mount = OwnMount {
+            space: &self.options.space,
+            mountpoint,
+            token: server.map(NfsServerHandle::export_token),
+        };
+        let limit = if server.is_some() {
+            UNMOUNT_LIMIT
+        } else {
+            LEFT_UNMOUNT_LIMIT
+        };
+        let mountpoint = mountpoint.display();
+        let stuck = self.options.os_mounts.force_unmount(mount, limit).await;
+        let stuck = stuck.inspect_err(
+            |err| warn!(%mountpoint, error = %err, "the mountpoint could not be force-unmounted"),
+        )?;
+        if let Some(stuck) = &stuck {
+            warn!("{stuck}");
         }
-        forced
+        *self.noted_stuck_mount() = stuck;
+        Ok(())
+    }
+
+    fn noted_stuck_mount(&self) -> MutexGuard<'_, Option<StuckMount>> {
+        let noted = self.stuck_mount.lock();
+        noted.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a mount that was removed by force can still make wait, for as long as it does.
+    pub(super) fn stuck_mount(&self) -> Option<String> {
+        let mut noted = self.noted_stuck_mount();
+        noted.take_if(|stuck| !stuck.is_in_use());
+        noted.as_ref().map(ToString::to_string)
     }
 
     /// Steps 3 and 4: flush every leased workspace, then release what is confirmed.
@@ -482,7 +523,8 @@ impl SpaceDaemon {
         }
         if let Some(mountpoint) = suspended.mountpoint.as_ref() {
             if suspended.still_mounted {
-                let _ = self.force_unmount(mountpoint).await;
+                let server = suspended.nfs.as_ref();
+                let _ = self.force_unmount(mountpoint, server).await;
             }
         }
         if let Some(server) = suspended.nfs.take() {

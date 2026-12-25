@@ -1,6 +1,8 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
-use super::{grants::describe_access, map_space_ipc_error, send_local_space_ipc, utc};
+use super::{
+    grants::describe_access, map_space_ipc_error, send_local_space_ipc, unmount::hint_stuck, utc,
+};
 use crate::{bus::is_invalid_reply, envelope::print_json_data, output};
 use kleya_core::{Error, Result};
 use kleya_ipc::spaces_state_dir;
@@ -62,6 +64,7 @@ fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Resu
             "durability": null,
             "hydration": null,
             "grant": null,
+            "stuck_mount": null,
         }))?;
     } else {
         output::line(format_args!(
@@ -107,6 +110,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         durability,
         hydration,
         grant,
+        stuck_mount,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -134,6 +138,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
             "durability": durability,
             "hydration": hydration,
             "grant": grant.as_deref().map(grant_json),
+            "stuck_mount": stuck_mount,
         }))?;
         return Ok(0);
     }
@@ -160,6 +165,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
     if let Some(hydration) = hydration {
         print_hydration(&hydration)?;
     }
+    hint_stuck(stuck_mount.as_deref());
     Ok(0)
 }
 
@@ -245,6 +251,18 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
          last_flush={last_flush}{error}",
         status.workspace, status.state, status.unflushed_files, status.unflushed_bytes
     )
+}
+
+/// Say what is left of an earlier mount that was removed by force to mount the Space. That the
+/// daemon does not answer is no reason to fail, because the Space is mounted.
+pub(super) async fn warn_of_stuck_mount(space: &SpaceName) {
+    let request = SpaceIpcRequest::Status {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let answer = send_local_space_ipc(space.as_str(), &request).await;
+    if let Ok(SpaceIpcResponse::Status { stuck_mount, .. }) = answer {
+        hint_stuck(stuck_mount.as_deref());
+    }
 }
 
 /// Say which parts of the repository do not travel with a released workspace. That the daemon does

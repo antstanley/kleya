@@ -94,6 +94,7 @@ fn kept(answer: SpaceIpcResponse) -> Option<DurabilityStatus> {
     let SpaceIpcResponse::Unmounted {
         store_retained,
         durability,
+        ..
     } = answer
     else {
         panic!("expected the end of an unmount, got {answer:?}");
@@ -133,6 +134,7 @@ async fn assert_only_the_store_is_reported(t: &Timed, daemon: &RunningDaemon) {
         durability: None,
         hydration: None,
         grant: None,
+        stuck_mount: None,
     };
     assert_eq!(send(daemon, &STATUS).await, expected);
 }
@@ -158,6 +160,7 @@ async fn local_commits_survive_a_clean_unmount_and_the_next_mount() {
     let ended = SpaceIpcResponse::Unmounted {
         store_retained: true,
         durability: None,
+        stuck_mount: None,
     };
     assert_eq!(send(&daemon, &unmount(PLAIN)).await, ended);
     assert!(daemon.wait().await.unwrap().is_some());
@@ -334,6 +337,7 @@ async fn discard_needs_no_key() {
     let ended = SpaceIpcResponse::Unmounted {
         store_retained: false,
         durability: None,
+        stuck_mount: None,
     };
     assert_eq!(send(&daemon, &unmount(DISCARD)).await, ended);
     assert_eq!(daemon.wait().await.unwrap(), None);
@@ -527,6 +531,7 @@ fn kept_without_key(answer: &SpaceIpcResponse) -> Option<()> {
     let SpaceIpcResponse::Unmounted {
         store_retained,
         durability: None,
+        ..
     } = answer
     else {
         panic!("expected the end of an unmount, got {answer:?}");

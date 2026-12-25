@@ -1280,6 +1280,11 @@
             "grant": {
               "$ref": "#/$defs/SpaceGrant",
               "description": "The grant that the Space is attached under. Absent if it has ended."
+            },
+            "stuck_mount": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
             }
           }
         },
@@ -1294,6 +1299,11 @@
             "durability": {
               "$ref": "#/$defs/DurabilityStatus",
               "description": "What the local store had when it was closed. Absent if the daemon never had a key for it, or could not read it."
+            },
+            "stuck_mount": {
+              "type": "string",
+              "minLength": 1,
+              "description": "What a mount that was removed by force can still make wait, and how to end that. Absent once no program uses that mount."
             }
           }
         },

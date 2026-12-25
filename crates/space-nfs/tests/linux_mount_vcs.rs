@@ -347,9 +347,7 @@ mod linux_e2e {
         .await
         .unwrap();
 
-        unmount_space(&mountpoint, false, UNMOUNT_LIMIT)
-            .await
-            .unwrap();
+        unmount_space(&mountpoint, UNMOUNT_LIMIT).await.unwrap();
         server.shutdown().await;
     }
 }

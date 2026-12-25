@@ -65,6 +65,7 @@ async fn a_forced_unmount_keeps_commits_that_cannot_be_stored() {
     let SpaceIpcResponse::Unmounted {
         store_retained,
         durability,
+        ..
     } = unmounted
     else {
         panic!("a forced unmount failed: {unmounted:?}");

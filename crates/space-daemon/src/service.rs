@@ -47,7 +47,7 @@ use space_core::{
     record_time::{attestation_too_late, RecordTime, StoreTime},
     Result, SpaceError,
 };
-use space_nfs::{crash_point, EncryptedLocalStore, NfsAddress, SpaceVfs};
+use space_nfs::{crash_point, EncryptedLocalStore, NfsAddress, SpaceVfs, StuckMount};
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -352,6 +352,8 @@ pub struct SpaceDaemon {
     /// Held from when a new grant is about to replace the last one until it has. Comes before
     /// turns and `state`.
     attaching: Mutex<()>,
+    /// What the last mount that was removed by force has left.
+    stuck_mount: std::sync::Mutex<Option<StuckMount>>,
     state: Mutex<DaemonState>,
 }
 
@@ -403,6 +405,7 @@ impl SpaceDaemon {
             flushes: Flushes::default(),
             teardown: Mutex::new(()),
             attaching: Mutex::new(()),
+            stuck_mount: std::sync::Mutex::default(),
             state: Mutex::new(DaemonState::default()),
         }))
     }
@@ -823,6 +826,7 @@ impl SpaceDaemon {
             durability: durability.map(|durability| durability.status),
             hydration,
             grant,
+            stuck_mount: self.stuck_mount(),
         })
     }
 
@@ -842,6 +846,7 @@ impl SpaceDaemon {
             durability: None,
             hydration: None,
             grant: None,
+            stuck_mount: self.stuck_mount(),
         })
     }
 

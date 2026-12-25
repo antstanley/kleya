@@ -24,6 +24,8 @@ Resizing the terminal no longer breaks a `kleya connect` or `kleya node harness 
 
 A Space no longer hangs while it is unmounted if your `PATH` has a directory in that Space, for example of an activated virtual environment.
 
+**A program can no longer hang for good on a Space that was unmounted by force.** On Linux, a program with unsaved data on such a mount could not be killed, and every `sync` on the host hung with it. This happened after `kleya space unmount --force`, at the end of a grant and after a crash of `kleya-spaced`. The program now gets an I/O error at once. That needs Linux 6.5 and the right to run `tee` with `sudo`; otherwise Kleya has the kernel give up the data and [tells you](docs/troubleshooting.md#programs-or-sync-hang-after-a-space-was-unmounted-by-force) if a program still waits. `kleya space status --json` has it as `stuck_mount`. On macOS, `kleya space mount` now waits long enough to remove the mount that a crashed `kleya-spaced` has left. A mount whose server still runs is not removed by force.
+
 A mount of a Space that lost its server can no longer make a later one report a failed write on Linux. If the new mount got the same port, `kleya space ws release` could fail once although nothing was lost.
 
 A Node that your host controls can no longer open sessions with a `kleya-noded` on your host. Only the controller of a host can.

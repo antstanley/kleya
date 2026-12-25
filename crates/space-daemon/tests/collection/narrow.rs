@@ -148,6 +148,7 @@ async fn a_workspace_that_is_left_out_without_edits_does_not_hold_up_an_unmount(
     let SpaceIpcResponse::Unmounted {
         store_retained,
         durability,
+        ..
     } = unmounted
     else {
         panic!("nothing is missing from the bucket, but got {unmounted:?}");

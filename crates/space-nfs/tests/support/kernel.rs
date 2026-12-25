@@ -167,6 +167,8 @@ impl Drop for MountGuard {
 
 /// Unmount whatever is there, within [`FORCE_LIMIT`].
 fn force_unmount(mountpoint: &Path) {
+    #[cfg(target_os = "linux")]
+    refuse_calls(mountpoint);
     let mut command = if cfg!(target_os = "macos") {
         let mut command = std::process::Command::new("/sbin/umount");
         command.arg("-f");
@@ -191,6 +193,22 @@ fn force_unmount(mountpoint: &Path) {
     let _ = child.kill();
 }
 
+/// Have Linux refuse all calls of the mount, so that no program waits for its server for ever.
+#[cfg(target_os = "linux")]
+fn refuse_calls(mountpoint: &Path) {
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let at = mountpoint.to_str().unwrap();
+    let rows = table.lines().filter(|row| row.contains(" - nfs "));
+    let mut fields = rows.map(|row| row.split(' ').collect::<Vec<_>>());
+    let Some(row) = fields.find(|fields| fields[4] == at) else {
+        return;
+    };
+    let switch = format!("/sys/fs/nfs/{}/shutdown", row[2]);
+    let mut command = std::process::Command::new("sudo");
+    let command = command.args(["-n", "sh", "-c", "echo 1 > \"$1\"", "sh", &switch]);
+    let _ = command.stderr(Stdio::null()).status();
+}
+
 fn show_mounts() {
     if let Ok(table) = std::process::Command::new("mount").output() {
         let table = text(&table.stdout);
@@ -206,7 +224,7 @@ pub async fn mount_table() -> String {
 
 /// Unmount without force, which must work.
 pub async fn unmount(mountpoint: &Path) {
-    unmount_space(mountpoint, false, Duration::from_secs(10))
+    unmount_space(mountpoint, Duration::from_secs(10))
         .await
         .unwrap();
     // It also says yes if a busy machine takes too long to list its mounts.

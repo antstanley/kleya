@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -167,6 +167,11 @@
 | `PEER_LOOKUP_TIMEOUT_MS` | `1_000` | Limit on identifying a connecting socket's owner on Linux |
 | `OS_MOUNT_TIMEOUT_SECONDS` | `20` | Limit on the operating system's mount command, with the check of the mountpoint before it |
 | `OS_UNMOUNT_TIMEOUT_SECONDS` | `10` | Limit on writing back and unmounting a mountpoint, and again on forcing it |
+| `OS_LEFT_UNMOUNT_TIMEOUT_SECONDS` | `15` | Limit on removing the mount that an earlier daemon has left |
+| `SERVER_PROBE_TIMEOUT_MS` | `1_000` | Limit on finding out whether a mount still has a server |
+| `FORCE_ATTEMPTS_MAX` | `8` | Times that the calls of a mount are ended before it is removed by force, if the kernel cannot be told to refuse them |
+| `FORCE_PAUSE_MS` | `250` | Pause between two of these |
+| `STUCK_MOUNT_SETTLE_MS` | `1_000` | Time that programs have to let go of a mount that was removed by force |
 | `NFS_REVOKE_DRAIN_SECONDS` | `2` | Shortest time a revoked server answers `NFS3ERR_STALE` before a forced teardown closes it |
 | `EXPORT_PATH_BYTES_MAX` | `1_024` | Longest export path in a `MNT` call |
 | `PEER_LOOKUP_ATTEMPTS_MAX` | `3` | Readings of `/proc/net/tcp` for one connection |

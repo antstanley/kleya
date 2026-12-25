@@ -13,10 +13,12 @@ mod support;
 
 use space_core::model::WorkspaceName;
 use space_nfs::{
+    force_unmount_space,
+    limits::OS_LEFT_UNMOUNT_TIMEOUT_SECONDS,
     mount_space, prepare_mountpoint,
     proto::{mount_proc, nfs_proc, NfsStat3, MOUNT_PROGRAM, NFS_PROGRAM},
     unmount_space, ColdReadPolicy, MountRequest, NfsAddress, NfsEndpoint, NfsServer,
-    NfsServerHandle, SpaceVfs, Writes,
+    NfsServerHandle, OwnMount, SpaceVfs, Writes,
 };
 use std::{
     collections::BTreeSet,
@@ -32,7 +34,7 @@ use support::{
     gated_space,
     kernel::{
         blocking, can_mount, mount_table, run, run_as, run_ok, text, unmount, MountGuard, Seen,
-        Tap, ESTALE, FORCE_LIMIT,
+        Tap, ESTALE,
     },
     owner_uid, private_dir, RpcClient,
 };
@@ -496,9 +498,15 @@ async fn a_mount_without_a_server_is_named_and_not_touched() {
         "{found}"
     );
     let started = Instant::now();
-    let forced = unmount_space(&mountpoint, true, FORCE_LIMIT).await;
+    let left = OwnMount {
+        space: vfs.space_name(),
+        mountpoint: &mountpoint,
+        token: None,
+    };
+    let limit = Duration::from_secs(OS_LEFT_UNMOUNT_TIMEOUT_SECONDS);
+    let forced = force_unmount_space(left, limit).await;
     eprintln!("forced unmount: {forced:?} after {:?}", started.elapsed());
-    forced.unwrap();
+    assert_eq!(forced.unwrap(), None);
     prepare_mountpoint(vfs.space_name(), &mountpoint)
         .await
         .unwrap();
@@ -726,7 +734,7 @@ async fn a_forced_teardown_keeps_written_data_and_ends_open_files_with_estale() 
     let kept = space.stored("open.txt").await;
     assert_eq!(text(&kept), "not synced", "the write-back ended too early");
 
-    let busy = unmount_space(&space.mountpoint, false, UNMOUNT_LIMIT).await;
+    let busy = unmount_space(&space.mountpoint, UNMOUNT_LIMIT).await;
     let busy = busy.unwrap_err().to_string();
     assert!(busy.contains("the mountpoint is busy"), "{busy}");
     let mut file = blocking(move || {
@@ -745,9 +753,12 @@ async fn a_forced_teardown_keeps_written_data_and_ends_open_files_with_estale() 
     })
     .await;
     assert_eq!(failure.raw_os_error(), Some(ESTALE), "{failure}");
-    unmount_space(&space.mountpoint, true, UNMOUNT_LIMIT)
-        .await
-        .unwrap();
+    let own = OwnMount {
+        space: space.vfs.space_name(),
+        mountpoint: &space.mountpoint,
+        token: Some(space.server.export_token()),
+    };
+    force_unmount_space(own, UNMOUNT_LIMIT).await.unwrap();
     let read = blocking(move || {
         let started = Instant::now();
         (file.read(&mut [0; 1]), started.elapsed())
@@ -873,7 +884,7 @@ async fn a_server_that_starts_a_command_answers_what_the_command_waits_for() {
     let limit = Duration::from_secs(30);
     let mountpoint = space.mountpoint.clone();
     // As in the daemon, on the thread that also serves.
-    let busy = tokio::spawn(async move { unmount_space(&mountpoint, false, limit).await });
+    let busy = tokio::spawn(async move { unmount_space(&mountpoint, limit).await });
     let busy = tokio::time::timeout(2 * limit, busy).await;
     let busy = busy
         .expect("nothing goes on")

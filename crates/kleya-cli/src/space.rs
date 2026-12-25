@@ -212,6 +212,7 @@ pub async fn run_space(
                 space_cfg.space_name,
                 mp.display()
             ))?;
+            status::warn_of_stuck_mount(&space_cfg.space_name).await;
             Ok(0)
         }
         SpaceCommand::Unmount {
@@ -1176,6 +1177,7 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
             SpaceIpcResponse::Unmounted {
                 store_retained,
                 durability,
+                ..
             } => match unmount::Kept::new(store_retained, durability) {
                 None => return RemoteUnmount::Confirmed { left: None },
                 Some(kept) if kept.has_every_edit_stored() => {
@@ -1710,6 +1712,7 @@ mod tests {
         SpaceIpcResponse::Unmounted {
             store_retained,
             durability: status,
+            stuck_mount: None,
         }
     }
 

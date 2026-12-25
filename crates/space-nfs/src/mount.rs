@@ -17,10 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     time::timeout,
 };
+
+mod forced;
+pub use forced::{force_unmount_space, OwnMount, StuckMount};
 
 /// Most symbolic links that are followed to find a mountpoint.
 const MOUNTPOINT_LINKS_MAX: usize = 8;
@@ -146,16 +149,12 @@ pub async fn prepare_mountpoint(space: &SpaceName, mountpoint: &Path) -> Result<
     let table = table.ok_or_else(|| io_error("the mount table cannot be read"))?;
     let path = resolve_mountpoint(mountpoint, &table);
     let export = format!(":/{space}/");
-    if rows_at(&table, &path).any(|row| row.contains(&export)) {
-        let command = if cfg!(target_os = "linux") {
-            "sudo umount -f -l"
-        } else {
-            "umount -f"
-        };
-        let path = path.display();
+    let left = rows_at(&table, &path).filter(|row| row.contains(&export));
+    if let Some(row) = left.last() {
         return Err(io_error(&format!(
-            "an earlier mount of space '{space}' is still at '{path}'; remove it with: \
-             {command} '{path}'"
+            "an earlier mount of space '{space}' is still at '{}'; remove it with: {}",
+            path.display(),
+            forced::removal_command(row, &path)
         )));
     }
     fs::create_dir_all(&path)?;
@@ -200,12 +199,12 @@ fn unmount_command(mountpoint: &Path, force: bool) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Unmount `mountpoint` within `limit`, or `force` it although files on it are open.
+/// Unmount `mountpoint` within `limit`, unless files on it are open.
 ///
 /// Succeeds as well if nothing is mounted there any more.
-pub async fn unmount_space(mountpoint: &Path, force: bool, limit: Duration) -> Result<()> {
+pub async fn unmount_space(mountpoint: &Path, limit: Duration) -> Result<()> {
     assert!(!limit.is_zero());
-    let Err(failure) = run_command(&mut unmount_command(mountpoint, force)?, limit).await else {
+    let Err(failure) = run_command(&mut unmount_command(mountpoint, false)?, limit).await else {
         return Ok(());
     };
     if !is_mounted(mountpoint, None).await {
@@ -250,14 +249,33 @@ async fn run_command(
     cmd: &mut Command,
     limit: Duration,
 ) -> std::result::Result<(), CommandFailure> {
+    run_with_input(cmd, &[], limit).await
+}
+
+/// The same for a command that reads `input`, which has to fit into a pipe.
+async fn run_with_input(
+    cmd: &mut Command,
+    input: &[u8],
+    limit: Duration,
+) -> std::result::Result<(), CommandFailure> {
+    assert!(input.len() <= OS_COMMAND_OUTPUT_BYTES_MAX);
     let kill_limit = Duration::from_millis(OS_COMMAND_KILL_TIMEOUT_MS);
-    cmd.stdin(Stdio::null())
+    let stdin = if input.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    cmd.stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .env("LC_ALL", "C")
         .kill_on_drop(true);
     let mut child = beside_tasks(|| cmd.spawn())?;
     let mut errors = tokio::spawn(read_start(child.stderr.take()));
+    if let Some(mut stdin) = child.stdin.take() {
+        // A command that ends without reading it says why by its status.
+        let _ = stdin.write_all(input).await;
+    }
     let Ok(status) = timeout(limit, child.wait()).await else {
         errors.abort();
         let _ = child.start_kill();
@@ -523,7 +541,7 @@ mod tests {
         assert!(!is_mounted(dir.path(), None).await);
         assert!(is_mounted(Path::new("/"), None).await || cfg!(target_os = "macos"));
         let limit = Duration::from_secs(20);
-        unmount_space(dir.path(), false, limit).await.unwrap();
+        unmount_space(dir.path(), limit).await.unwrap();
     }
 
     #[test]

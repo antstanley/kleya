@@ -6,7 +6,7 @@ use space_core::{model::SpaceName, Result, SpaceError};
 use space_daemon::os_mount::{OsMounts, SystemMounts, WrittenBack};
 use space_nfs::{
     proto::{nfs_proc, NFS_PROGRAM},
-    MountRequest, NfsAddress, NfsEndpoint,
+    MountRequest, NfsAddress, NfsEndpoint, OwnMount, StuckMount,
 };
 use std::{
     io,
@@ -181,22 +181,42 @@ impl OsMounts for FakeMounts {
         Ok(written)
     }
 
-    async fn unmount(&self, _mountpoint: &Path, force: bool, limit: Duration) -> Result<()> {
+    async fn unmount(&self, _mountpoint: &Path, limit: Duration) -> Result<()> {
         assert!(!limit.is_zero());
-        self.host()
-            .log
-            .push(if force { "force" } else { "unmount" });
+        self.host().log.push("unmount");
         let _ended = self.unmounting.lock().await;
         let mut host = self.host();
-        if force && host.refuse_force {
-            return Err(failure("force refused"));
-        }
-        if host.busy && !force {
+        if host.busy {
             let busy = io::Error::new(io::ErrorKind::ResourceBusy, "the mountpoint is busy");
             return Err(SpaceError::Io(busy));
         }
         host.mounted = None;
         self.left.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn force_unmount(
+        &self,
+        mount: OwnMount<'_>,
+        limit: Duration,
+    ) -> Result<Option<StuckMount>> {
+        assert!(!limit.is_zero());
+        self.host().log.push("force");
+        let _ended = self.unmounting.lock().await;
+        let mut host = self.host();
+        if host.refuse_force {
+            return Err(failure("force refused"));
+        }
+        // The daemon names its server while it has one, so that no other mount is removed.
+        let mounted = host.mounted.take();
+        let is_left = self.left.swap(false, Ordering::SeqCst);
+        match mount.token {
+            Some(token) => assert_eq!(mounted.unwrap().token, token),
+            None => assert!(
+                is_left,
+                "a mount without a server is one of an earlier daemon"
+            ),
+        }
+        Ok(None)
     }
 }

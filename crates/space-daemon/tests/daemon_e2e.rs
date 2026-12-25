@@ -2213,6 +2213,7 @@ fn unmounted_clean() -> SpaceIpcResponse {
     SpaceIpcResponse::Unmounted {
         store_retained: false,
         durability: Some(DurabilityStatus::default()),
+        stuck_mount: None,
     }
 }
 
