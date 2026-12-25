@@ -141,10 +141,10 @@ async fn a_write_back_without_an_end_is_cut_off_and_the_user_is_told() {
     let mountpoint = t.mountpoint.as_ref().unwrap().display().to_string();
     assert!(lost.contains(&mountpoint), "{lost}");
     assert!(lost.contains("took too long"), "{lost}");
+    node.mounts.forget_dirty();
     drop(never);
 
     // Whoever mounts the Space again hears of it, too.
-    node.mounts.forget_dirty();
     assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
     assert_eq!(status(&daemon).await, (true, Some(lost)));
     assert!(t.has_file(&daemon, "edit.txt").await);

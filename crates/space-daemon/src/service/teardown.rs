@@ -23,7 +23,7 @@ use std::{
     collections::BTreeSet,
     io,
     path::Path,
-    sync::{atomic::Ordering, MutexGuard, PoisonError},
+    sync::{atomic::Ordering, Arc, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::time::{timeout, Instant};
@@ -137,14 +137,13 @@ impl SpaceDaemon {
             _ => return None,
         };
         self.contributions.in_use.close().await;
-        let os_mounts = &self.options.os_mounts;
         let in_time = || until.saturating_duration_since(Instant::now());
         let too_late = || Some("it took too long".to_owned());
         let mut last = LastWrites::default();
         // macOS says so once it has begun to send. Its unmount then waits for the rest.
         let mut is_sent = cfg!(target_os = "linux");
-        match timeout(in_time(), os_mounts.write_back(&mountpoint)).await {
-            Ok(Ok(written)) => self.note_refusal(written),
+        match timeout(in_time(), self.write_back_and_note(&mountpoint)).await {
+            Ok(Ok(())) => {}
             Ok(Err(error)) => (is_sent, last.lost) = (false, Some(error.to_string())),
             Err(_) => (is_sent, last.lost) = (false, too_late()),
         }
@@ -153,7 +152,7 @@ impl SpaceDaemon {
             last.lost = last.lost.or_else(|| too_late().filter(|_| !is_sent));
             return Some(last);
         }
-        match os_mounts.unmount(&mountpoint, left).await {
+        match self.options.os_mounts.unmount(&mountpoint, left).await {
             Ok(()) => last.is_unmounted = true,
             // All that was written before has been sent.
             Err(SpaceError::Io(err)) if err.kind() == io::ErrorKind::ResourceBusy => {}
@@ -163,13 +162,21 @@ impl SpaceDaemon {
         Some(last)
     }
 
-    /// Remember that the server has refused what programs have written shortly before the end of
-    /// the grant. Linux says so only once, maybe to a request that then gives up waiting.
-    fn note_refusal(&self, written: WrittenBack) {
-        if written == WrittenBack::PartlyRefused {
-            warn!("some of what programs have written to the Space was refused");
-            self.has_refused_writes.store(true, Ordering::SeqCst);
-        }
+    /// Write back shortly before or after the end of a grant, and remember if the server has
+    /// refused something. Linux says so only once, so this goes on if the caller gives up.
+    async fn write_back_and_note(&self, mountpoint: &Path) -> Result<()> {
+        let os_mounts = Arc::clone(&self.options.os_mounts);
+        let has_refused_writes = Arc::clone(&self.has_refused_writes);
+        let mountpoint = mountpoint.to_path_buf();
+        let writing_back = tokio::spawn(async move {
+            if os_mounts.write_back(&mountpoint).await? == WrittenBack::PartlyRefused {
+                warn!("some of what programs have written to the Space was refused");
+                has_refused_writes.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let written = writing_back.await;
+        written.map_err(|err| SpaceError::Io(io::Error::other(err)))?
     }
 
     /// Have the kernel send what programs have written if the grant ends soon, so that less is
@@ -191,8 +198,8 @@ impl SpaceDaemon {
         };
         let Some(mountpoint) = mountpoint else { return };
         let limit = Duration::from_secs(EARLY_WRITE_BACK_LEAD_SECONDS);
-        match timeout(limit, self.options.os_mounts.write_back(&mountpoint)).await {
-            Ok(Ok(written)) => self.note_refusal(written),
+        match timeout(limit, self.write_back_and_note(&mountpoint)).await {
+            Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(%error, "the mount was not written back before the grant ends"),
             Err(_) => warn!("the mount was not written back before the grant ends"),
         }

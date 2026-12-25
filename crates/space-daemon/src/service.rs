@@ -361,7 +361,7 @@ pub struct SpaceDaemon {
     /// What programs have written before the end of a grant and could not be stored.
     lost_writes: std::sync::Mutex<Option<String>>,
     /// Whether the server has refused some of it.
-    has_refused_writes: AtomicBool,
+    has_refused_writes: Arc<AtomicBool>,
     /// What mounts that were removed by force have left, the oldest first.
     stuck_mounts: std::sync::Mutex<Vec<StuckMount>>,
     state: Mutex<DaemonState>,
@@ -417,7 +417,7 @@ impl SpaceDaemon {
             attaching: Mutex::new(()),
             suspending: Mutex::new(()),
             lost_writes: std::sync::Mutex::default(),
-            has_refused_writes: AtomicBool::new(false),
+            has_refused_writes: Arc::default(),
             stuck_mounts: std::sync::Mutex::default(),
             state: Mutex::new(DaemonState::default()),
         }))
