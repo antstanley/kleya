@@ -82,7 +82,7 @@ Admission to the tunnel does not make a peer's data authoritative. Every snapsho
 
 - **They are hints.** Both make the receiver look in the store for contributions, shared slices and claims at once instead of at its next poll, and at most once in `ANNOUNCEMENT_GAP`. What a frame says is not used.
 - **They hold up nobody.** Whoever stores something leaves the announcement to a task of its own and goes on. Of several that wait, only the newest about the same workspace, slice or heads is sent.
-- **A peer that does not read** loses its session. An announcement goes to all peers at the same time and takes at most `ANNOUNCE_TIMEOUT`.
+- **A peer that does not read** loses its session. An announcement goes to all peers at the same time and takes at most `ANNOUNCE_TIMEOUT`. A session on which a frame could not be sent in full ends as well, because nothing can follow the part that was sent. The next refresh of the peers dials it again.
 - **At a teardown,** what the last flushes and publications have stored is announced before the sessions end, for at most `LAST_ANNOUNCEMENTS_TIMEOUT`. A peer that is not told finds it at its next poll.
 
 ---

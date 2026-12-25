@@ -261,7 +261,7 @@ With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@sp
 
 **When another host attaches the workspace**, it goes on where the last one stopped: with the files, the branch, what was staged, an unfinished rebase, and the history of `jj operation log`. If both hosts have changed a branch differently, yours stays and the other one is kept as `space-diverged/<branch>-<host>`. An artifact with other content becomes `<name>.conflict-<host>`. `kleya space status` lists both until you delete them. If the operations of `jj` on both hosts exclude each other, yours stay. Then make a new `jj` workspace from the branch that you need. Work that had no bookmark is at `space-diverged/<ws>-<host>`. The repositories of submodules stay on their host. On the new one, Git fails with `not a git repository` until you delete the file `.git` in the directory of each submodule and run `git submodule update --init`.
 
-This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installed where `kleya-spaced` runs. A repository with SHA-256 objects or the `reftable` format, and a partial or shallow clone, stay on their host. `status` says why.
+This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installed where `kleya-spaced` runs. Older versions of Git refuse the repository of a Space with `unknown repository extension found: relativeworktrees`. A repository with SHA-256 objects or the `reftable` format, and a partial or shallow clone, stay on their host. `status` says why.
 
 ### Merging the work of several agents
 

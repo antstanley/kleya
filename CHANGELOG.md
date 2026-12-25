@@ -109,7 +109,7 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - `kleya space ws release` and `kleya space unmount` store the commits too, and fail if they cannot. The Space then stays mounted, so that you can repair the repository. `unmount --force` keeps the commits on the host instead.
 - `kleya space status` shows when commits were last stored and applied, copies of branches that differed, and what stays on the host, such as tags and stashes. `--json` adds `durability.shared`.
 - `jj` 0.39.0 or newer is needed to share `jj` bookmarks and operations.
-- `kleya-spaced` now keeps the Git settings that a Space needs in every existing repository, and adds the format version and the extension for worktrees with relative paths. Your other settings stay as they are.
+- `kleya-spaced` now keeps the Git settings that a Space needs in every existing repository, and adds the format version and the extension for worktrees with relative paths. Your other settings and your comments stay as they are. **Git older than 2.48 refuses a repository with this extension**, so update Git on every host that uses the Space.
 - A connected host that reads slowly or not at all no longer holds up the storing of your edits. If it has not taken a message after 5 seconds, its connection ends, and it finds the changes in the bucket.
 - [One agent can merge the work of the others](docs/spaces.md#merging-the-work-of-several-agents) on a Node of its own.
 - On macOS, `git worktree add` now works in a Space. It failed with `Permission denied`.

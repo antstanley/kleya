@@ -468,14 +468,14 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 - **Method:** Replay the recorded writes against a local store with shaped bandwidth. Then replay constant writes, the worst case. Count objects, bytes and flushes, and report the bytes kept for 24 hours. Assert that listings take at most a quarter of the connection; that is a test of the code, not of the design.
 - **Achieved:** Keep the limits.
 - **Not achieved:** Store directory listings as separate objects, so that only changed ones upload, and propose that as its own change before step 4 ships. If only the larger workspace fails, the smaller one can ship first with its limit documented.
-- **Result:** **Achieved in simulated time, and in short runs in real time.** Measured on 2026-12-24 with synthetic edits, because no recorded sessions were available: *constant* changes one file every 200 ms, *session* changes 1 to 5 files every 20 to 40 seconds and 200 files every tenth time. 20 Mbit/s up, a round trip of 50 ms, a store in memory.
+- **Result:** **Achieved in simulated time, and in short runs in real time.** Measured on 2026-12-24 with synthetic edits, because no recorded sessions were available: *constant* changes one file every 200 ms, *session* changes 1 to 5 files every 20 to 40 seconds and 200 files every tenth time. 20 Mbit/s up, a round trip of 50 ms, a store in memory. The gap between flushes leaves fewer than the 1,000 samples that a 99th percentile should have.
 
-  | Files | Edits | Simulated | Flush, 99th percentile | Oldest edit, 99th percentile | Listings' share |
-  |---|---|---|---|---|---|
-  | 10,000 | constant | 8 h | 1.07 s | 31.1 s | 1.2 % |
-  | 10,000 | session | 8 h | 1.08 s | 1.5 s | 1.1 % |
-  | 100,000 | constant | 2 h | 4.14 s | 34.2 s | 11.2 % |
-  | 100,000 | session | 8 h | 4.11 s | 4.5 s | 11.3 % |
+  | Files | Edits | Simulated | Flushes | Flush, 99th percentile | Oldest edit, 99th percentile | Listings' share |
+  |---|---|---|---|---|---|---|
+  | 10,000 | constant | 8 h | 951 | 1.07 s | 31.1 s | 1.2 % |
+  | 10,000 | session | 8 h | 963 | 1.08 s | 1.5 s | 1.1 % |
+  | 100,000 | constant | 2 h | 237 | 4.14 s | 34.2 s | 11.2 % |
+  | 100,000 | session | 8 h | 963 | 4.11 s | 4.5 s | 11.3 % |
 
   In real time on a quiet machine with 32 cores (2026-12-25, one run each, with nothing else on it):
 
