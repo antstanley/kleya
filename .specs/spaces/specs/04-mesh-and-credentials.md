@@ -1,6 +1,6 @@
 # 04 — End-to-End Peer Tunnel over `kleyad`, Key Management and Attached Credentials
 
-**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../11-credentials-and-sso.md`](../../11-credentials-and-sso.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
 
@@ -70,7 +70,20 @@ A grant for a Node is limited to the workspaces named with `--ws`, at most `GRAN
    - `0x03 FETCH_SNAPSHOT`: streams `.snap` bytes directly from the lease-holder before S3 packlet flush completes.
    - Opening a stream (`BusRequest::OpenStream` through claim) always runs to completion in a daemon-owned task, even when the requester has gone away; an unwanted stream is then dropped. Cancelling midway would leave a `StreamReady` reply queued on the shared session socket for the next caller. Once claimed, a stream can be cancelled at any time by dropping it. If `kleyad` does not answer within `HYDRATION_ATTEMPT_TIMEOUT_MS`, or the exchange breaks off, the peer session ends, because the reply could still arrive. The peer is then dialed again as after any session that has ended.
 
-Admission to the tunnel does not make a peer's data authoritative. `AnnounceSnapshot` and `AnnounceOpHeads` make the receiver look in the store at once instead of at its next poll. Announcements are hints, and every snapshot or chunk is accepted only by a digest reached from a record accepted from the store.
+Admission to the tunnel does not make a peer's data authoritative. Every snapshot or chunk is accepted only by a digest reached from a record accepted from the store.
+
+### Announcements
+
+| Frame | Sent after |
+|---|---|
+| `AnnounceSnapshot` for `leased-workspace` | A flush has stored a new lease |
+| `AnnounceSnapshot` for `union-cas` or `coord` | A new root is confirmed, also by a request in `shared/`. `workspace` is `null` and `epoch` is 0 |
+| `AnnounceOpHeads` | Records of `jj` operation heads were stored or deleted. It names at most `ANNOUNCED_REMOVALS_MAX` deleted ones |
+
+- **They are hints.** Both make the receiver look in the store for contributions, shared slices and claims at once instead of at its next poll, and at most once in `ANNOUNCEMENT_GAP`. What a frame says is not used.
+- **They hold up nobody.** Whoever stores something leaves the announcement to a task of its own and goes on. Of several that wait, only the newest about the same workspace, slice or heads is sent.
+- **A peer that does not read** loses its session. An announcement goes to all peers at the same time and takes at most `ANNOUNCE_TIMEOUT`.
+- **At a teardown,** what the last flushes and publications have stored is announced before the sessions end, for at most `LAST_ANNOUNCEMENTS_TIMEOUT`. A peer that is not told finds it at its next poll.
 
 ---
 

@@ -42,6 +42,9 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Merged
 
+- [Durable Spaces edits](changes/merged/2026-12-23-spaces_durability.md)
+- [Parallel, adaptive and configurable Spaces hydration](changes/merged/2026-12-23-spaces_hydration.md)
+- [Publish shared Spaces data between hosts](changes/merged/2026-12-23-spaces_shared_publication.md)
 - [Pluggable Spaces distributed workspace filesystem (`kleya-spaced`)](changes/merged/2026-12-17-kleya_space.md)
 - [Pluggable Nodes execution service (`kleya-noded`)](changes/merged/2026-12-21-pluggable_nodes_service.md)
 - [Unified CLI (`kleya`) and capability management](changes/merged/2026-12-21-unified_cli_and_capabilities.md)

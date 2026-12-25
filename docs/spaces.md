@@ -216,7 +216,7 @@ kleya space ws attach work agent-1 --takeover
 - **If two hosts change a branch at once**, and neither commit contains the other, the one that is stored first keeps the name. The other is at `space-diverged/<branch>-<host>` on every host. Merge it into the branch, and it disappears. With `git` and `jj` together, [use one of these two ways](#merging-a-branch-that-has-diverged).
 - **A branch that you have checked out never moves under your files.** If another host has moved it, the new value is at `space-shared/<branch>`. Merge or rebase onto it when you want it.
 - **If two hosts change the same file** in `shared/`, or publish different artifacts under one name, the second one is kept as `<name>.conflict-<host>`.
-- **It usually takes less than a minute** to reach other hosts, as described [below](#commits-of-other-hosts). No workspace is needed.
+- **It usually takes less than a minute** to reach other hosts. Those that are connected hear of a change as soon as it is stored, and the others look every 30 seconds. No workspace is needed.
 - Stashes, hooks, and settings such as remotes stay on their host, and so does an artifact that was written directly to its path. Write it under another name and rename it, or use `kleya space artifact publish`.
 
 `kleya space status` shows when shared data was last stored and received, and lists the copies.
@@ -262,6 +262,40 @@ With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@sp
 **When another host attaches the workspace**, it goes on where the last one stopped: with the files, the branch, what was staged, an unfinished rebase, and the history of `jj operation log`. If both hosts have changed a branch differently, yours stays and the other one is kept as `space-diverged/<branch>-<host>`. An artifact with other content becomes `<name>.conflict-<host>`. `kleya space status` lists both until you delete them. If the operations of `jj` on both hosts exclude each other, yours stay. Then make a new `jj` workspace from the branch that you need. Work that had no bookmark is at `space-diverged/<ws>-<host>`. The repositories of submodules stay on their host. On the new one, Git fails with `not a git repository` until you delete the file `.git` in the directory of each submodule and run `git submodule update --init`.
 
 This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installed where `kleya-spaced` runs. A repository with SHA-256 objects or the `reftable` format, and a partial or shallow clone, stay on their host. `status` says why.
+
+### Merging the work of several agents
+
+**Let one agent on a Node of its own merge what the others commit.** The others need access to their own workspace only. The merging agent needs [access to the whole Space](#what-a-node-may-change), because it moves a [branch that all hosts share](#branches-that-all-hosts-share):
+
+```bash
+kleya space attach work --node agent-1 --ws agent-1              # one Node for each agent
+kleya space attach work --node merger --ws merge --shared-write  # the one that merges
+```
+
+It fetches nothing. The commits of the others appear in its repository by themselves:
+
+```bash
+cd ~/space/work/ws/merge
+git switch main
+git branch -r --list 'space/*'
+git merge space/agent-1/feature    # `main` then moves on every host
+```
+
+With `jj`:
+
+```bash
+jj git import
+jj new main agent-1/feature@space -m "merge"
+jj bookmark set main
+jj git export
+```
+
+- **Run nothing else on that Node.** Everything that uses the Space there has full access, not only the merging agent.
+- **Do not build or test the work of other agents there.** Let a Node with access to one workspace do that, and let the merging agent act on the result.
+- **Use one merging Node for each branch.** Two do no harm, but if they move the branch differently, both results are kept and someone has to [merge them](#merging-a-branch-that-has-diverged).
+- **Renew its access before it ends**, after 24 hours unless you set another time: `kleya space attach work --node merger --ws merge --shared-write --grant-ttl-hours 720`. That is the longest time. Repeat all options, because without `--shared-write` the Node loses full access. `kleya node harness --space` does not renew access that is still valid.
+
+An agent that only assigns or follows work does not need `--shared-write`. It can use [`shared/claims/`](#claiming-tasks-in-sharedclaims) without it, but cannot change other files in `shared/`.
 
 ### When edits are stored
 
@@ -315,7 +349,7 @@ mv shared/result.tmp shared/result
 
 - **Creating a file exclusively, `mkdir`, links, renames and removals are decided by the bucket**, so of several hosts exactly one succeeds. The others get the error of a local disk, such as `File exists` or `No such file or directory`, or on macOS `Permission denied`. When the command returns, the change is stored, and what others find under a new name is complete. That takes a few tenths of a second.
 - They fail with `Input/output error` if the bucket does not answer within 10 seconds or you are offline. The change can still have taken effect, so look before you repeat it.
-- **Changes of the content** of a file are stored in the background, usually within half a minute, and also work offline. With tens of thousands of files in `shared/`, each creation or removal takes a second or more, so keep large collections in `artifacts/` or a workspace. Appending to one file from several hosts makes `.conflict-` copies: give each agent a file of its own.
+- **Changes of the content** of a file are stored in the background, usually within half a minute, and also work offline. Connected hosts then get them at once, and others within another 30 seconds. With tens of thousands of files in `shared/`, each creation or removal takes a second or more, so keep large collections in `artifacts/` or a workspace. Appending to one file from several hosts makes `.conflict-` copies: give each agent a file of its own.
 
 To let agents choose tasks, use claims, which end with the access of the host. A file in the rest of `shared/` stays until somebody removes it.
 
@@ -702,7 +736,7 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes the quarantine and whatever else is on this host only, so rescue that first. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
 
-**After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
+**After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. This was tested with ext4 and XFS on Linux, and not on macOS. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
 
 ### When the grant expires
 
