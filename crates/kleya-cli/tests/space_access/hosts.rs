@@ -3,16 +3,20 @@
 use super::{revoke, Bench, Machine, Out, ROTATE};
 use crate::bench::{finish, Member};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::CapabilityName;
+use kleya_core::{Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint};
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
-    BusResponse, CoreErrorCode, CoreFrame, HostBindingState, PrivateUnixListener,
-    KLEYAD_SOCKET_NAME,
+    BusResponse, CoreErrorCode, CoreFrame, HostBindingState, PrivateUnixListener, StreamClaimToken,
+    StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
+use node_core::NodeFrame;
+use serde_json::json;
 use space_core::model::{
     KeyId, LeaseMode, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+    WorkspaceName,
 };
 use std::{collections::BTreeMap, sync::Arc};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn refused() -> SpaceIpcResponse {
     SpaceIpcResponse::Error {
@@ -63,12 +67,12 @@ fn kleyad(
     })
 }
 
-fn said(answer: &SpaceIpcResponse) -> BusResponse {
+pub fn said(answer: &SpaceIpcResponse) -> BusResponse {
     let payload_b64 = B64.encode(serde_json::to_vec(answer).unwrap());
     reply(CoreFrame::CapabilityControlReply { payload_b64 })
 }
 
-fn reply(frame: CoreFrame) -> BusResponse {
+pub fn reply(frame: CoreFrame) -> BusResponse {
     BusResponse::RemoteCoreReply {
         frame,
         node_revision: "rev".into(),
@@ -137,6 +141,14 @@ async fn the_daemon_on_this_host_is_told_too() {
     }
 }
 
+/// The answer of a Node that does not run the Space.
+pub fn not_attached() -> BusResponse {
+    reply(CoreFrame::Error {
+        code: CoreErrorCode::NotFound,
+        reason: "no such capability".into(),
+    })
+}
+
 /// Run `kleya space mount` with a daemon that refuses the first `refusals` grants, and do
 /// `between` before each refusal. Returns the grants too.
 async fn mount<F: std::future::Future<Output = ()>>(
@@ -156,10 +168,16 @@ async fn mount<F: std::future::Future<Output = ()>>(
             let answer = match read_frame(&mut stream).await.unwrap() {
                 SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
                 SpaceIpcRequest::AttachGrant {
-                    grant, lease_mode, ..
+                    grant,
+                    workspace,
+                    lease_mode,
+                    ..
                 } => {
                     // An operator's machine is often offline.
                     assert_eq!(lease_mode, Some(LeaseMode::Optimistic));
+                    // It could sign any grant, so --ws does not limit its own.
+                    assert_eq!(workspace, Some(WorkspaceName::new("main").unwrap()));
+                    assert!(grant.allows_shared_write());
                     grants.push(*grant);
                     if grants.len() > refusals {
                         SpaceIpcResponse::Ok
@@ -174,7 +192,14 @@ async fn mount<F: std::future::Future<Output = ()>>(
         }
     };
     let mountpoint = machine.path("mount").display().to_string();
-    let args = ["mount", "alpha", "--mountpoint", &mountpoint];
+    let args = [
+        "mount",
+        "alpha",
+        "--ws",
+        "main",
+        "--mountpoint",
+        &mountpoint,
+    ];
     let out = tokio::select! {
         out = machine.run(&args) => out,
         () = daemon => unreachable!(),
@@ -214,91 +239,230 @@ async fn a_grant_is_made_again_only_if_a_newer_record_does_not_end_it() {
     assert!(!bench.is_ended(&bob).await);
 }
 
-/// Run a command that attaches the Space on a Node, whose `kleyad` answers `started` to the
-/// request to start the daemon and serves nothing but the attachment. Returns what the Node was
-/// asked, in order, and the lease modes that it was given.
-async fn attach_on_node(
-    started: CoreFrame,
-    args: &[&str],
-) -> (Out, Vec<&'static str>, Vec<Option<LeaseMode>>) {
-    let bench = Bench::new().await;
-    let (machine, member) = (&bench.machine, bench.member().await);
-    machine.bind("box-1", &member, HostBindingState::Paired);
-    let listener = PrivateUnixListener::bind(machine.path("run").join(KLEYAD_SOCKET_NAME));
-    let listener = listener.unwrap();
-    let (mut asked, mut modes) = (Vec::new(), Vec::new());
-    let kleyad = async {
-        loop {
-            let mut stream = listener.accept().await;
-            let _hello: BusHello = read_frame(&mut stream).await.unwrap();
-            while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
-                let BusRequest::RemoteCoreRequest { frame, .. } = request else {
-                    panic!("unexpected request {request:?}");
-                };
-                let answer = match frame {
-                    CoreFrame::EnableCapability { instance, .. } => {
-                        assert_eq!(instance, "alpha");
-                        asked.push("start");
-                        reply(started.clone())
-                    }
-                    CoreFrame::CapabilityControl { payload_b64, .. } => {
-                        let payload = B64.decode(payload_b64).unwrap();
-                        match serde_json::from_slice(&payload).unwrap() {
-                            SpaceIpcRequest::EnrollInfo { .. } => {
-                                asked.push("enroll");
-                                said(&member.enroll_info())
-                            }
-                            SpaceIpcRequest::AttachGrant { lease_mode, .. } => {
-                                asked.push("attach");
-                                modes.push(lease_mode);
-                                said(&SpaceIpcResponse::Ok)
-                            }
-                            other => panic!("unexpected request {other:?}"),
+/// A Node whose `kleyad` serves nothing but one Space, for one command.
+pub struct FakeNode {
+    /// Its answer to the request to start the daemon.
+    pub started: CoreFrame,
+    /// Its answers when it is asked for the status, the last of them again and again.
+    pub statuses: Vec<BusResponse>,
+}
+
+/// What a [`FakeNode`] was asked, in order, and what it was given.
+#[derive(Debug, Default)]
+pub struct Asked {
+    pub requests: Vec<&'static str>,
+    pub grants: Vec<SpaceGrant>,
+    /// The workspaces that it was to attach, and their modes.
+    pub attached: Vec<(Option<WorkspaceName>, Option<LeaseMode>)>,
+}
+
+impl FakeNode {
+    pub fn new(status: BusResponse) -> Self {
+        Self {
+            started: CoreFrame::Ok,
+            statuses: vec![status],
+        }
+    }
+
+    fn answer_space(
+        &mut self,
+        member: &Member,
+        request: SpaceIpcRequest,
+        asked: &mut Asked,
+    ) -> BusResponse {
+        match request {
+            SpaceIpcRequest::Status { .. } => {
+                asked.requests.push("status");
+                if self.statuses.len() > 1 {
+                    self.statuses.remove(0)
+                } else {
+                    self.statuses[0].clone()
+                }
+            }
+            SpaceIpcRequest::EnrollInfo { .. } => {
+                asked.requests.push("enroll");
+                said(&member.enroll_info())
+            }
+            SpaceIpcRequest::AttachGrant {
+                grant,
+                workspace,
+                lease_mode,
+                ..
+            } => {
+                asked.requests.push("attach");
+                asked.grants.push(*grant);
+                asked.attached.push((workspace, lease_mode));
+                said(&SpaceIpcResponse::Ok)
+            }
+            SpaceIpcRequest::WsAttach {
+                workspace,
+                mode,
+                takeover,
+                ..
+            } => {
+                assert!(!takeover);
+                asked.requests.push("ws attach");
+                asked.attached.push((Some(workspace), mode));
+                said(&SpaceIpcResponse::Ok)
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
+    /// Run `kleya <args>`, for which the Node is `box-1` with `member` on it.
+    pub async fn run(self, bench: &Bench, member: &Member, args: &[&str]) -> (Out, Asked) {
+        let machine = &bench.machine;
+        machine.bind("box-1", member, HostBindingState::Paired);
+        self.serve(machine, member, None, args).await
+    }
+
+    /// Run `kleya launch <flags>`, which gets `box-2` with `member` on it.
+    pub async fn launch(self, bench: &Bench, member: &Member, flags: &[&str]) -> (Out, Asked) {
+        let node = json!({
+            "provider": "mock", "scope": "lab", "node_id": "box-2", "name": "box-2",
+            "state": "running", "managed": true,
+        });
+        let answers = [
+            json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+            json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
+            json!({"kind": "node", "id": 0, "node": node}),
+        ];
+        let answers = answers.map(|answer| format!("read -r _; echo '{answer}'\n"));
+        bench.add_program("kleya-node-mock", &answers.concat());
+        let machine = &bench.machine;
+        let streams = machine.path("run").join(KLEYAD_STREAMS_SOCKET_NAME);
+        let streams = PrivateUnixListener::bind(streams).unwrap();
+        let args = [&["--provider", "mock", "launch"], flags].concat();
+        self.serve(machine, member, Some(streams), &args).await
+    }
+
+    /// Be the local `kleyad` while `kleya <args>` runs. With `streams`, the Node is a new one.
+    async fn serve(
+        mut self,
+        machine: &Machine,
+        member: &Member,
+        streams: Option<PrivateUnixListener>,
+        args: &[&str],
+    ) -> (Out, Asked) {
+        let listener = PrivateUnixListener::bind(machine.path("run").join(KLEYAD_SOCKET_NAME));
+        let (listener, mut asked) = (listener.unwrap(), Asked::default());
+        let kleyad = async {
+            loop {
+                let mut stream = listener.accept().await;
+                let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+                while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
+                    if let (Some(streams), false) = (&streams, is_for_space(&request)) {
+                        let answer = answer_launch(member, request);
+                        write_frame(&mut stream, &answer).await.unwrap();
+                        if matches!(answer, BusResponse::StreamReady { .. }) {
+                            say_ready(streams).await;
                         }
+                        continue;
                     }
-                    // The program that a harness runs is not started here.
-                    CoreFrame::Park => {
-                        asked.push("run");
-                        break;
-                    }
-                    other => panic!("unexpected frame {other:?}"),
-                };
-                write_frame(&mut stream, &answer).await.unwrap();
+                    let BusRequest::RemoteCoreRequest { frame, .. } = request else {
+                        panic!("unexpected request {request:?}");
+                    };
+                    let answer = match frame {
+                        CoreFrame::EnableCapability { instance, .. } => {
+                            assert_eq!(instance, "alpha");
+                            asked.requests.push("start");
+                            reply(self.started.clone())
+                        }
+                        CoreFrame::CapabilityControl { payload_b64, .. } => {
+                            let payload = B64.decode(payload_b64).unwrap();
+                            let request = serde_json::from_slice(&payload).unwrap();
+                            self.answer_space(member, request, &mut asked)
+                        }
+                        // The program that a harness runs is not started here.
+                        CoreFrame::Park => {
+                            asked.requests.push("run");
+                            break;
+                        }
+                        other => panic!("unexpected frame {other:?}"),
+                    };
+                    write_frame(&mut stream, &answer).await.unwrap();
+                }
+            }
+        };
+        let out = tokio::select! {
+            out = finish(machine.kleya(args).spawn().unwrap()) => out,
+            () = kleyad => unreachable!(),
+        };
+        (out, asked)
+    }
+}
+
+/// Whether a request is about the Space on a Node, and not about the Node.
+fn is_for_space(request: &BusRequest) -> bool {
+    let BusRequest::RemoteCoreRequest { frame, .. } = request else {
+        return false;
+    };
+    matches!(
+        frame,
+        CoreFrame::EnableCapability { .. } | CoreFrame::CapabilityControl { .. }
+    )
+}
+
+/// What `kleyad` answers until the Node that was just launched is ready.
+fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
+    let hex = |digit: &str| Blake3Digest::new(digit.repeat(64)).unwrap();
+    let endpoint = CoreEndpoint::new(member.endpoint.to_hex()).unwrap();
+    match request {
+        BusRequest::HostInfo => BusResponse::HostInfo {
+            endpoint_id: CoreEndpoint::new("a".repeat(64)).unwrap(),
+            pqc_digest: hex("4"),
+            fingerprint: hex("5"),
+            revision: "rev".into(),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+        },
+        BusRequest::RemoteCoreRequest { mut binding, .. } => {
+            assert_eq!(binding.host_id, "box-2");
+            binding.node_endpoint = Some(endpoint);
+            (binding.node_pqc, binding.pairing_key) = (Some(hex("2")), Some(hex("3")));
+            binding.state = HostBindingState::Paired;
+            BusResponse::RemoteCoreReply {
+                frame: CoreFrame::Parked,
+                node_revision: "rev".into(),
+                binding: Some(binding),
             }
         }
-    };
-    let out = tokio::select! {
-        out = finish(machine.kleya(args).spawn().unwrap()) => out,
-        () = kleyad => unreachable!(),
-    };
-    (out, asked, modes)
+        BusRequest::DialPeer { peer, .. } => {
+            assert_eq!(peer, endpoint);
+            BusResponse::SessionOpened {
+                session_id: "session-1".into(),
+                peer,
+                channel_binding: hex("6"),
+                verified_peer_pqc: Some(hex("2")),
+            }
+        }
+        BusRequest::OpenStream { session_id, .. } => BusResponse::StreamReady {
+            session_id,
+            stream_id: 0,
+            direction: StreamDirection::Bi,
+            role: None,
+            claim_token: StreamClaimToken::from_bytes(&[7; 32]),
+        },
+        BusRequest::CloseSession { .. } => BusResponse::Ok,
+        other => panic!("unexpected request {other:?}"),
+    }
 }
 
-const ATTACH: [&str; 5] = ["space", "attach", "alpha", "--node", "box-1"];
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_node_starts_the_daemon_before_it_gets_a_grant() {
-    let (out, asked, modes) = attach_on_node(CoreFrame::Ok, &ATTACH).await;
-    out.exits(0);
-    assert_eq!(asked, ["start", "enroll", "attach"]);
-    // A Node that loses its network is usually about to be replaced.
-    assert_eq!(modes, [Some(LeaseMode::Strict)]);
-
-    let failed = CoreFrame::Error {
-        code: CoreErrorCode::Io,
-        reason: "cannot restart kleya-spaced@alpha.service: a reason".into(),
-    };
-    let (out, asked, _) = attach_on_node(failed, &ATTACH).await;
-    let out = out.exits(74);
-    assert!(out.stderr.contains("kleya-spaced@alpha.service: a reason"));
-    assert_eq!(asked, ["start"]);
-}
-
-/// It leaves a workspace that the Node holds in its mode.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_harness_attaches_without_a_lease_mode() {
-    let args = ["node", "harness", "box-1", "--space", "alpha", "--", "true"];
-    let (_, asked, modes) = attach_on_node(CoreFrame::Ok, &args).await;
-    assert_eq!(asked, ["start", "enroll", "attach", "run"]);
-    assert_eq!(modes, [None]);
+/// Be the `kleya-noded` that is asked whether its Node is ready.
+async fn say_ready(streams: &PrivateUnixListener) {
+    let mut stream = streams.accept().await;
+    let mut token = [0; 32];
+    stream.read_exact(&mut token).await.unwrap();
+    assert_eq!(token, [7; 32]);
+    stream.write_all(&[0]).await.unwrap();
+    // Both have the same revision.
+    let mut revision = vec![0; usize::from(stream.read_u8().await.unwrap())];
+    stream.read_exact(&mut revision).await.unwrap();
+    let length = u8::try_from(revision.len()).unwrap();
+    stream.write_all(&[length]).await.unwrap();
+    stream.write_all(&revision).await.unwrap();
+    let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
+    assert!(matches!(asked, NodeFrame::Check));
+    let ready = NodeFrame::Ready { ready: true };
+    write_frame(&mut stream, &ready).await.unwrap();
 }

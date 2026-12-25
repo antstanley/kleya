@@ -176,9 +176,17 @@ fuser -vm ~/space/work    # Linux
 
 `--force` unmounts anyway. What the system has not written back by then is lost. Everything else is stored or [kept on this host](spaces.md#what-stays-on-a-host).
 
+### `name each workspace that the node may change with --ws`
+
+`kleya space attach --node` exits `2` without `--ws` and `--shared-write`. Name each workspace, for example `--ws agent-1 --ws agent-2`, or give the Node [full access](spaces.md#what-a-node-may-change) with `--shared-write`. The message names the workspaces that the Node says it holds. Check that list before you use it.
+
+### A workspace on a Node is read-only after an attach
+
+The last `kleya space attach` did not name it. Repeat the command with a `--ws` for each workspace that the Node is to change. Nothing is lost: the Node has stored the edits or [kept them](spaces.md#what-a-node-may-change).
+
 ### A Space is no longer mounted
 
-Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint` and without `--ws`, or `kleya space attach <NAME> --node <HANDLE>` for a Space on a Node. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
+Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint`. For a Space on a Node, run `kleya space attach <NAME> --node <HANDLE>` with a `--ws` for each workspace that the Node had, or with `--shared-write` if it had that. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
 
 A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
 
@@ -264,10 +272,10 @@ Edits that were not flushed stay encrypted on this host. After a new grant they 
 
 ### `this host has not received the keys of generation ...`
 
-The keys of the Space were changed and this host was left out, for example because its record in the bucket was damaged or it was attached at the same moment. It can still read what it could read before, and keeps your edits, but cannot store them. On a machine with the root key, attach the Space again, which changes nothing else:
+The keys of the Space were changed and this host was left out, for example because its record in the bucket was damaged or it was attached at the same moment. It can still read what it could read before, and keeps your edits, but cannot store them. On a machine with the root key, attach the Space again, with the options that the host had before (`kleya space members` shows its workspaces):
 
 ```bash
-kleya space attach <SPACE> --node <NODE>
+kleya space attach <SPACE> --node <NODE> --ws <WS>
 # or, if this is that machine
 kleya space mount <SPACE>
 ```

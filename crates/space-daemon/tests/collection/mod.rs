@@ -60,6 +60,7 @@ mod flush;
 mod gc;
 mod heartbeats;
 mod kept;
+mod narrow;
 mod orders;
 mod recover;
 

@@ -25,7 +25,7 @@ use space_core::{
     leases::WorkspaceLeaseManager,
     limits::SHARED_POLL_SECONDS,
     merkle::{decode_snapshot, SnapshotBundle},
-    model::{Blake3Digest, SpaceConfig, StoreCopyWindow, WorkspaceName},
+    model::{Blake3Digest, SpaceConfig, SpaceGrant, StoreCopyWindow, WorkspaceName},
     ports::ObjectStore,
     shared::LinkedFiles,
     Result, SpaceError,
@@ -140,6 +140,7 @@ impl Contributions {
 /// What a pass uses of an attachment while the state of the daemon is not locked.
 struct ApplyJob {
     config: SpaceConfig,
+    grant: SpaceGrant,
     subkeys: AttachSubkeys,
     domain_keys: Arc<SpaceDomainKeys>,
     known: KnownAccess,
@@ -169,11 +170,15 @@ impl ApplyJob {
         manager.fetch_at(key).await
     }
 
-    /// Held workspaces whose contribution is still that of the last holder.
+    /// Held workspaces whose contribution is still that of the last holder, and that the grant
+    /// permits. This host could not store again what it takes over of another one.
     fn unrestored(&self) -> Result<Vec<(WorkspaceName, Blake3Digest)>> {
         let store = self.applier.vfs().store();
         let mut found = Vec::new();
         for (workspace, confirmed) in &self.held {
+            if !self.grant.allows_workspace_write(workspace) {
+                continue;
+            }
             if Unrestored::read(store, workspace)?.is_some() {
                 found.push((workspace.clone(), *confirmed));
             }
@@ -215,6 +220,7 @@ impl AttachedSpace {
         let held = held.map(|(workspace, active)| (workspace.clone(), active.confirmed));
         Some(ApplyJob {
             config: self.config.clone(),
+            grant: self.grant.clone(),
             subkeys: self.subkeys.clone(),
             domain_keys: Arc::new(self.subkeys.domain_keys.clone()),
             known: self.known.clone(),
@@ -355,8 +361,11 @@ impl SpaceDaemon {
         // A workspace that was held here meanwhile is applied anew when it no longer is.
         seen.retain(|key, _| found.iter().any(|object| object.key == *key));
         self.contributions.report().errors.retain(|what, _| {
-            let is_held = WorkspaceName::new(what).is_ok_and(|it| job.held.contains_key(&it));
-            is_held || seen.contains_key(what)
+            let is_own = |it: WorkspaceName| {
+                // Nothing is taken over for one that the grant does not permit.
+                job.held.contains_key(&it) && job.grant.allows_workspace_write(&it)
+            };
+            WorkspaceName::new(what).is_ok_and(is_own) || seen.contains_key(what)
         });
         let fetched = std::mem::take(&mut self.contributions.large().fetched);
         for object in found {
@@ -540,10 +549,11 @@ impl SpaceDaemon {
             }
             self.try_write_back(&mounted_at).await?;
             for workspace in waiting {
-                let is_wanted = self
-                    .lock_attached()
-                    .await?
-                    .wants_to_contribute(&workspace)?;
+                let is_wanted = {
+                    let attached = self.lock_attached().await?;
+                    attached.wants_to_contribute(&workspace)?
+                        && !attached.left_out_and_stored()?.contains(&workspace)
+                };
                 if is_wanted {
                     self.flush_workspace(&workspace).await?;
                     self.check_contributed(&workspace, false).await?;

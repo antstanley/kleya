@@ -109,7 +109,8 @@ Launch a cloud Node via the active `kleya-node-<provider>` compute plugin (`node
 kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
              [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
              [--enrollment secret|fingerprint] [--machine <FILE>] [--remote-job <FILE>]
-             [--space <SPACE> [--ws <WS>] [--lease-mode strict|optimistic] [--site <LABEL>]]
+             [--space <SPACE> [--ws <WS>] [--shared-write] [--lease-mode strict|optimistic]
+             [--site <LABEL>]]
 ```
 
 | Flag | Default | Description |
@@ -125,7 +126,8 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
 | `--machine <FILE>` | Unset | Apply a `RemoteMachine` JSON document (<= 1 MiB) after readiness |
 | `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` |
 | `--space <SPACE>` | Unset | Attach a configured Space to the launched Node in a single pass (also enables `"spaces"` on first boot) |
-| `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space` |
+| `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. The Node can change no other |
+| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
@@ -220,7 +222,8 @@ Runs a single program (`1..=256` literal arguments) on the Node with separate st
 ### `kleya node harness`
 
 ```text
-kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>] [--site <LABEL>]] -- <ARGV>...
+kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>] [--shared-write] [--site <LABEL>]]
+                   -- <ARGV>...
 ```
 
 Supervises a coding harness on a Node until it exits or disconnects. Returns the child's exit code.
@@ -228,8 +231,9 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | Flag | Default | Description |
 |---|---|---|
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
-| `--space <SPACE>` | Unset | Attach `<SPACE>` (24h TTL) before starting the harness. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
-| `--ws <WS>` | Unset (requires `--space`) | Workspace to attach inside `--space` |
+| `--space <SPACE>` | Unset | Attach `<SPACE>` before starting the harness. If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
+| `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. A new grant lets the Node change no other |
+| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
 ### `kleya node terminal`
@@ -371,12 +375,12 @@ kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|o
                   [--site <LABEL>]
 ```
 
-Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again without `--ws` to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
+Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
 
 | Flag | Default | Description |
 |---|---|---|
 | `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory |
-| `--ws <WS>` | Unset | Optional workspace to attach immediately on mount |
+| `--ws <WS>` | Unset | Workspace to attach at once. It does not limit this machine to that workspace |
 | `--lease-mode <MODE>` | `optimistic` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes) of `--ws`: `optimistic` stays writable offline, `strict` is read-only after 120 seconds without S3 |
 | `--site <LABEL>` | `hydration.local_site` | Site of this machine for [rules about sources](spaces.md#choosing-sources-yourself) |
 
@@ -401,7 +405,7 @@ Edits that are not stored in the bucket are [kept on the host](spaces.md#what-st
 kleya space status <NAME> [--json]
 ```
 
-Shows Space name, `space_id`, mount state, mountpoint, online peer count, and leased workspaces, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept.
+Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept.
 
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
@@ -429,7 +433,7 @@ If there is something to say about `repo/` and `artifacts/`, a line starting wit
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
 
-`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), and `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant).
+`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant), and `grant` (`role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` if the Space has no live grant).
 
 ### `kleya space ws`
 
@@ -448,16 +452,20 @@ kleya space ws list <NAME> [--json]
 ### `kleya space attach`
 
 ```text
-kleya space attach <NAME> --node <NODE> [--ws <WS>] [--mountpoint <PATH>]
-                   [--lease-mode strict|optimistic] [--grant-ttl-hours <HOURS>] [--site <LABEL>]
+kleya space attach <NAME> --node <NODE> (--ws <WS>... | --shared-write [--ws <WS>])
+                   [--mountpoint <PATH>] [--lease-mode strict|optimistic]
+                   [--grant-ttl-hours <HOURS>] [--site <LABEL>]
 ```
 
 Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and delivers it to a paired remote Node over `kleyad`. It first reads the [access record](spaces.md#removing-a-member) from the bucket, so the machine you run it on needs the root key, `kleya-spaced` and access to the bucket.
 
+The new grant replaces the one that the Node has, with the options you give this time. stderr says what the Node loses by that. The last grant is [not revoked](spaces.md#what-a-node-may-change). Without `--ws` and `--shared-write` the command exits `2`, signs nothing and names the workspaces that the Node says it holds.
+
 | Flag | Default | Description |
 |---|---|---|
 | `--node <NODE>` | Required | Paired Node name or host ID |
-| `--ws <WS>` | Unset | Workspace to attach on the Node |
+| `--ws <WS>` | Required without `--shared-write` | Workspace that the Node may change. Repeat it for each one, up to 64. The first one is attached; with `--shared-write`, give at most one |
+| `--shared-write` | Off | Do not limit the Node to workspaces that you name, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
 | `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
 | `--lease-mode <MODE>` | `strict` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes): `strict` or `optimistic` |
 | `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
@@ -586,10 +594,10 @@ The check reads two small ranges of every packlet and no file content: about 262
 kleya space members <NAME> [--json]
 ```
 
-Lists the hosts that have access to a Space: endpoint ID, Node name if this machine has paired the host, role, workspaces, expiry of the grant, and whether the host has the current keys. Needs the root key; the Space need not be mounted. At most 256 hosts are listed, then the total. `--json` emits `JsonList`.
+Lists the hosts that have access to a Space: endpoint ID, Node name if this machine has paired the host, role, workspaces that it may change (`shared-write` for the whole Space), expiry of the grant, and whether the host has the current keys. Needs the root key; the Space need not be mounted. At most 256 hosts are listed, then the total. `--json` emits `JsonList`.
 
 ```text
-member=3f9c0a…e1 node=dev role=writer workspaces=all expires=2026-12-23T14:02:11Z current_keys=true
+member=3f9c0a…e1 node=dev role=writer workspaces=agent-1 expires=2026-12-23T14:02:11Z current_keys=true
 members=1 listed=1
 ```
 

@@ -51,8 +51,8 @@ kleya daemon <status | stop | fingerprint>
 kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
 kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--market spot|on-demand]
              [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap] [--enrollment secret|fingerprint]
-             [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--lease-mode strict|optimistic]
-             [--site LABEL]] [--connect]
+             [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
+             [--lease-mode strict|optimistic] [--site LABEL]] [--connect]
 kleya list [--provider NAME] [--json]
 kleya connect HANDLE [--provider NAME]
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
@@ -73,7 +73,7 @@ kleya completions <shell>
 
 ### `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate`
 
-- `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`), waits for `Running`, enrolls over `kleya/core/1` via `kleyad`, optionally attaches a Space (`--space SPACE --ws WS`), applies `--machine`, runs `--remote-job`, and opens a `kleya/node/1` shell on `--connect`. `--enrollment` defaults to `secret`; `--enrollment fingerprint` avoids cloud secret delivery setup. See [`06-launch-and-connect.md`](06-launch-and-connect.md) and [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md).
+- `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`), waits for `Running`, enrolls over `kleya/core/1` via `kleyad`, optionally attaches a Space (`--space SPACE`), applies `--machine`, runs `--remote-job`, and opens a `kleya/node/1` shell on `--connect`. `--enrollment` defaults to `secret`; `--enrollment fingerprint` avoids cloud secret delivery setup. Without `--shared-write`, the grant is limited to `--ws`, which defaults to `main`. `--shared-write` without `--space` is a usage error. `kleya node harness --space` takes the same `[--ws WS] [--shared-write]` with the same default, and [keeps a live grant](spaces/specs/04-mesh-and-credentials.md#what-a-grant-for-a-node-allows) that covers it. See [`06-launch-and-connect.md`](06-launch-and-connect.md) and [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md).
 - `kleya list [--provider NAME] [--json]` lists managed `ProviderNode` records from the selected compute plugin.
 - `kleya connect HANDLE` opens an interactive `kleya/node/1` PTY login shell via `kleyad` (requires a local terminal).
 - `kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]` unmounts the Node's Spaces, then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If a Space does not confirm that its edits are stored, it asks once more, for at most 60 seconds, before it terminates the Node. `--yes` skips the first question and `--discard-unflushed` the second. Refusal exits with `UserAborted` (10). See [Terminate](06-launch-and-connect.md#terminate).

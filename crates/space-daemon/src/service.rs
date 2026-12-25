@@ -150,6 +150,7 @@ mod flush;
 mod flusher;
 mod heartbeat;
 mod keep;
+mod narrow;
 mod release;
 mod state;
 mod takeover;
@@ -348,6 +349,9 @@ pub struct SpaceDaemon {
     flushes: Flushes,
     /// Held for a whole teardown, which locks `state` only at times.
     teardown: Mutex<()>,
+    /// Held from when a new grant is about to replace the last one until it has. Comes before
+    /// turns and `state`.
+    attaching: Mutex<()>,
     state: Mutex<DaemonState>,
 }
 
@@ -398,6 +402,7 @@ impl SpaceDaemon {
             contributions: Contributions::default(),
             flushes: Flushes::default(),
             teardown: Mutex::new(()),
+            attaching: Mutex::new(()),
             state: Mutex::new(DaemonState::default()),
         }))
     }
@@ -802,6 +807,11 @@ impl SpaceDaemon {
                 cache: local.cache_status(),
             })
         });
+        let grant = match &state.space {
+            SpaceState::Attached(space) => Some(Box::new(space.grant.clone())),
+            // It has ended, or was never here.
+            SpaceState::Suspended(_) | SpaceState::Detached => None,
+        };
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -812,6 +822,7 @@ impl SpaceDaemon {
             store_retained: matches!(state.space, SpaceState::Suspended(_)),
             durability: durability.map(|durability| durability.status),
             hydration,
+            grant,
         })
     }
 
@@ -830,6 +841,7 @@ impl SpaceDaemon {
             store_retained: true,
             durability: None,
             hydration: None,
+            grant: None,
         })
     }
 

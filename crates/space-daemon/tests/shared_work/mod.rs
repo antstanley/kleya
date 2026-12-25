@@ -6,6 +6,7 @@
 
 mod following;
 mod moves;
+mod narrow;
 mod unmounts;
 
 use super::{
@@ -31,7 +32,7 @@ use space_daemon::{
     ipc::ipc_request, os_mount::SystemMounts, run, run::RunningDaemon, worker::execute_worker,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
@@ -98,16 +99,7 @@ impl Lab {
         );
         options.follows_contributions = follows;
         let daemon = run::start(options, CancellationToken::new()).unwrap();
-        let ipc_version = IPC_VERSION_V1;
-        let enroll = SpaceIpcRequest::EnrollInfo { ipc_version };
-        let enroll = ipc_request(daemon.control_socket(), &enroll).await.unwrap();
-        let (role, from, until) = (GrantRole::Writer, T0 - 10, T0 + 10 * 86_400);
-        let workspaces = workspaces.iter().map(|workspace| name(workspace)).collect();
-        let mut attach =
-            build_custom_attach_request(&self.auth, &enroll, role, workspaces, from, until);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
-            *mountpoint = Some(mount.display().to_string());
-        }
+        let attach = self.grant_for(&daemon, &mount, workspaces).await;
         let attached = ipc_request(daemon.control_socket(), &attach).await;
         assert_eq!(attached.unwrap(), SpaceIpcResponse::Ok);
         let script =
@@ -126,6 +118,26 @@ impl Lab {
 }
 
 impl Lab {
+    /// The request that gives a daemon a grant for `workspaces`, or for all if there are none.
+    async fn grant_for(
+        &self,
+        daemon: &RunningDaemon,
+        mount: &Path,
+        workspaces: &[&str],
+    ) -> SpaceIpcRequest {
+        let (ipc_version, now) = (IPC_VERSION_V1, self.clock.now_unix());
+        let enroll = SpaceIpcRequest::EnrollInfo { ipc_version };
+        let enroll = ipc_request(daemon.control_socket(), &enroll).await.unwrap();
+        let (role, from, until) = (GrantRole::Writer, now - 10, now + 10 * 86_400);
+        let workspaces = workspaces.iter().map(|workspace| name(workspace)).collect();
+        let mut attach =
+            build_custom_attach_request(&self.auth, &enroll, role, workspaces, from, until);
+        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
+            *mountpoint = Some(mount.display().to_string());
+        }
+        attach
+    }
+
     /// Delete everything that nothing has needed for longer than it is kept.
     async fn collect_garbage(&self) -> u64 {
         self.clock.advance(2 * GC_RETENTION_SECONDS);

@@ -158,6 +158,10 @@ pub const SIGNING_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// the client within [`IPC_TIMEOUT`].
 pub const HAND_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Limit on flushing the workspaces that a new grant leaves out, in all. The attach that brings
+/// the grant has to end within [`IPC_TIMEOUT`], and what is not stored by then stays on the host.
+pub const LEFT_OUT_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Limit on each request with which a host reads the access record.
 ///
 /// All of a host's reads wait for each other, so one that is never answered must not last.
@@ -242,6 +246,8 @@ const _: () = assert!(PEER_REDIAL_BACKOFF_MAX.as_secs() < PEER_SESSION_STEADY.as
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * HAND_BACK_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () =
+    assert!(OS_UNMOUNT_TIMEOUT_SECONDS + LEFT_OUT_FLUSH_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(ACCESS_READ_TIMEOUT.as_secs() < ACCESS_POLL_SECONDS);
 // Two attempts have time to fail before the last one.
 const _: () = assert!(

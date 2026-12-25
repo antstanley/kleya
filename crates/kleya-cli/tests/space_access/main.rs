@@ -5,6 +5,7 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
 
 mod bench;
+mod grants;
 mod hosts;
 mod interrupted;
 mod lost;
@@ -134,7 +135,7 @@ async fn members_lists_who_has_access_and_saves_the_newest_record() {
         lines.find(|line| line.contains(hex)).unwrap().to_owned()
     };
     let of_alice = line(&alice.endpoint.to_hex());
-    assert!(of_alice.contains("node=box-1 role=writer workspaces=all expires="));
+    assert!(of_alice.contains("node=box-1 role=writer workspaces=shared-write expires="));
     assert!(of_alice.ends_with("current_keys=true"));
     let of_bob = line(&bob.endpoint.to_hex());
     assert!(of_bob.contains("node=- ") && of_bob.ends_with("current_keys=false"));
@@ -152,6 +153,7 @@ async fn members_lists_who_has_access_and_saves_the_newest_record() {
     let of_alice = item(alice.endpoint.to_hex());
     assert_eq!(of_alice["node"], "box-1");
     assert_eq!(of_alice["current_keys"], true);
+    assert_eq!(of_alice["shared_write"], true);
     assert_eq!(item(bob.endpoint.to_hex())["node"], serde_json::Value::Null);
 
     // A record that may belong to a member and cannot be read is named, and changes the exit.

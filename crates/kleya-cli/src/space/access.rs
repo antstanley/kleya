@@ -3,7 +3,9 @@
 //! "Revoking access and rotating keys" in `06-ipc-and-daemon.md` specifies the steps and exits.
 
 use super::{
-    ask_space_on_node, confirm_on_terminal, map_space_err, mint_worker_authority,
+    ask_space_on_node, confirm_on_terminal,
+    grants::describe_access,
+    map_space_err, mint_worker_authority,
     owner::{overtaken, unexpected, Owner, Query},
     parse_ws_name, send_local_space_ipc, utc, NodeAnswer,
 };
@@ -23,8 +25,8 @@ use space_core::{
     },
     model::{
         worker::{LeaseFailureReason, UnreleasedLease, WorkerRequest, WorkerResponse},
-        AccessMember, IrohEndpointId, KeyId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-        SpaceMember, UndeliveredMember, UndeliveredReason, WorkspaceName,
+        AccessMember, GrantRole, IrohEndpointId, KeyId, SpaceIpcErrorCode, SpaceIpcRequest,
+        SpaceIpcResponse, SpaceMember, UndeliveredMember, UndeliveredReason, WorkspaceName,
     },
 };
 use std::{collections::BTreeSet, time::Duration};
@@ -100,6 +102,7 @@ pub(super) async fn run_members(
         node: nodes.name(&found.endpoint_id).map(str::to_owned),
         role: found.role,
         workspaces: found.workspaces.clone(),
+        shared_write: found.role == GrantRole::Writer && found.workspaces.is_empty(),
         expires_at: found.expires_at,
         current_keys: found.key_id == current && found.member_keys_digest.is_some(),
     };
@@ -131,16 +134,7 @@ pub(super) async fn run_members(
 }
 
 fn print_member(member: &SpaceMember) -> Result<()> {
-    let workspaces: Vec<&str> = member
-        .workspaces
-        .iter()
-        .map(WorkspaceName::as_str)
-        .collect();
-    let workspaces = if workspaces.is_empty() {
-        "all".to_owned()
-    } else {
-        workspaces.join(",")
-    };
+    let workspaces = describe_access(&member.workspaces, member.role);
     output::line(format_args!(
         "member={} node={} role={} workspaces={workspaces} expires={} current_keys={}",
         member.endpoint_id,

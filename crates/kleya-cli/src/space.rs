@@ -59,6 +59,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod exec;
+mod grants;
 mod lost_record;
 mod node_access;
 mod owner;
@@ -68,12 +69,15 @@ mod unmount;
 
 pub(crate) use access::Change;
 use access::INTERRUPTED;
+pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub(crate) use unmount::unmount_at;
 
 /// Instance by which a Node knows a capability that has no instances of its own.
 const CAPABILITY_INSTANCE: &str = "default";
+/// Lifetime of a grant for which the operator has not chosen one.
+const GRANT_TTL_HOURS: u64 = 24;
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
 /// Longest `kleya-spaced worker` response in bytes (16 MiB). A plan of `recover --ws` can list
@@ -233,26 +237,20 @@ pub async fn run_space(
             name,
             node,
             ws,
+            shared_write,
             mountpoint,
             lease_mode,
             grant_ttl_hours,
             site,
         } => {
-            let binding = BindingStore::open_default()?.resolve_trusted(&node)?;
-            attach_remote_space(
-                cfg,
-                &name,
-                &binding,
-                ws.as_deref(),
-                mountpoint.as_deref(),
-                Some(map_lease_mode(lease_mode)),
+            let options = |scope| AttachOptions {
+                mountpoint,
+                scope,
+                lease_mode: Some(map_lease_mode(lease_mode)),
                 grant_ttl_hours,
                 site,
-                cancel,
-            )
-            .await?;
-            output::line(format_args!("attached space '{name}' to node '{node}'"))?;
-            Ok(0)
+            };
+            grants::run_attach(cfg, &name, &node, (&ws, shared_write), options, cancel).await
         }
         SpaceCommand::Scratch { action } => run_space_scratch(action).await,
         SpaceCommand::Artifact { action } => artifact::run(action, cancel).await,
@@ -755,14 +753,28 @@ enum AttachHost<'a> {
 }
 
 /// What the operator wants to be attached there.
-struct AttachOptions {
-    mountpoint: Option<String>,
-    workspace: Option<WorkspaceName>,
+pub(crate) struct AttachOptions {
+    pub(crate) mountpoint: Option<String>,
+    /// What the grant allows, and the workspace to attach.
+    pub(crate) scope: Scope,
     /// `None` leaves a held workspace in its mode, and attaches another as `strict`.
-    lease_mode: Option<LeaseMode>,
-    grant_ttl_hours: u64,
+    pub(crate) lease_mode: Option<LeaseMode>,
+    pub(crate) grant_ttl_hours: u64,
     /// Label for the grant.
-    site: Option<SiteLabel>,
+    pub(crate) site: Option<SiteLabel>,
+}
+
+impl AttachOptions {
+    /// To enter a Space on a Node. A workspace that it holds keeps its mode.
+    pub(crate) const fn to_enter(scope: Scope, site: Option<SiteLabel>) -> Self {
+        Self {
+            mountpoint: None,
+            scope,
+            lease_mode: None,
+            grant_ttl_hours: GRANT_TTL_HOURS,
+            site,
+        }
+    }
 }
 
 /// Label for the grant of this host: the flag, or what the configuration of the Space says.
@@ -781,33 +793,37 @@ async fn mount_local_space(
     site: Option<SiteLabel>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name)?;
     // The daemon has another working directory. It creates the mountpoint itself, because only it
     // can tell whether an earlier mount there still has a server.
     let mountpoint = std::path::absolute(mountpoint)?;
     let options = AttachOptions {
         mountpoint: Some(mountpoint.display().to_string()),
-        workspace,
+        scope: Scope::of_owner(workspace),
         lease_mode: Some(lease_mode),
-        grant_ttl_hours: 24,
+        grant_ttl_hours: GRANT_TTL_HOURS,
         site: local_site(site, &owner.config),
     };
-    attach_space(cfg, owner, AttachHost::Local, &options, cancel).await
+    attach_space(cfg, &mut owner, AttachHost::Local, &options, cancel)
+        .await
+        .map(drop)
 }
 
 /// Read the access record, sign a grant that takes account of it, and send grant and keys.
 ///
 /// The daemon refuses them if the access record has changed since. They are then made again,
 /// unless the new record ends the grant: someone has just revoked this member.
+///
+/// Returns the grant, and what the access record says by which it was made.
 async fn attach_space(
     cfg: &ParsedConfig,
-    mut owner: Owner,
+    owner: &mut Owner,
     host: AttachHost<'_>,
     options: &AttachOptions,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<(SpaceGrant, AccessState)> {
     let name = owner.config.space_name.clone();
-    let workspace = options.workspace.as_ref().map(WorkspaceName::as_str);
+    let workspace = options.scope.attached().map(WorkspaceName::as_str);
     let mut current = owner.current(cancel).await?;
     if let AttachHost::Node(binding) = host {
         check_can_run_on_node(name.as_str())?;
@@ -829,7 +845,7 @@ async fn attach_space(
             AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
         };
         check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
-        let (grant, request) = build_attach_grant_request(&owner, &current, enrolled, options)?;
+        let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
             let member = &grant.member;
             output::hint(format_args!(
@@ -851,12 +867,13 @@ async fn attach_space(
             }
         );
         if !refused {
-            return expect_space_ok(name.as_str(), workspace, reply);
+            expect_space_ok(name.as_str(), workspace, reply)?;
+            return Ok((grant, current.state));
         }
         let now = owner.current(cancel).await?;
         let is_same = now.state.key_id() == current.state.key_id();
         if is_same || now.state.revocations().ended_at(&grant).is_some() {
-            return expect_space_ok(name.as_str(), workspace, reply);
+            return expect_space_ok(name.as_str(), workspace, reply).and(Err(overtaken()));
         }
         current = now;
     }
@@ -976,31 +993,6 @@ async fn start_local_space(
     ))))
 }
 
-/// Mint a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and deliver it
-/// over `kleyad`'s `CoreFrame::CapabilityControl` to a paired remote Node.
-#[allow(clippy::too_many_arguments)]
-pub async fn attach_remote_space(
-    cfg: &ParsedConfig,
-    space_name: &str,
-    binding: &HostBinding,
-    workspace: Option<&str>,
-    mountpoint: Option<&str>,
-    lease_mode: Option<LeaseMode>,
-    grant_ttl_hours: u64,
-    site: Option<SiteLabel>,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let options = AttachOptions {
-        mountpoint: mountpoint.map(str::to_owned),
-        workspace: workspace.map(parse_ws_name).transpose()?,
-        lease_mode,
-        grant_ttl_hours,
-        site,
-    };
-    let owner = Owner::open(cfg, space_name)?;
-    attach_space(cfg, owner, AttachHost::Node(binding), &options, cancel).await
-}
-
 /// Mint a signed `SpaceGrant` and wrap the current keys under the daemon's `ML-KEM-768`
 /// encapsulation key bound to it.
 fn build_attach_grant_request(
@@ -1031,7 +1023,7 @@ fn build_attach_grant_request(
         endpoint_id,
         member_public_key,
         GrantRole::Writer,
-        options.workspace.iter().cloned().collect(),
+        options.scope.signed(),
         now,
         now.saturating_add(ttl_secs),
     )
@@ -1045,7 +1037,7 @@ fn build_attach_grant_request(
         mlkem768_ciphertext_b64: wrapped.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
         mountpoint: options.mountpoint.clone(),
-        workspace: options.workspace.clone(),
+        workspace: options.scope.attached().cloned(),
         lease_mode: options.lease_mode,
     };
     request.validate().map_err(map_space_err)?;
@@ -1876,7 +1868,7 @@ mod tests {
         let current = owner.current_of(&AccessHeads::join(None, None, &[], &first))?;
         let options = AttachOptions {
             mountpoint: Some("/home/dev/space/demo".into()),
-            workspace: Some(WorkspaceName::new("main").unwrap()),
+            scope: Scope::to_enter(None, false)?,
             lease_mode: Some(LeaseMode::Strict),
             grant_ttl_hours: 12,
             site: Some(SiteLabel::new("home").unwrap()),
@@ -1892,6 +1884,7 @@ mod tests {
         };
         assert_eq!(grant.space_id, root.space_id());
         assert_eq!(grant.site, options.site);
+        assert_eq!(grant.workspaces, [WorkspaceName::new("main").unwrap()]);
         let recovered =
             open_attach_subkeys(&kem, &grant, &mlkem768_ciphertext_b64, &sealed_subkeys_b64)
                 .unwrap();

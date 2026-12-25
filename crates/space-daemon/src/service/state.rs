@@ -25,7 +25,11 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{NfsServerHandle, SpaceVfs};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio::time::Instant;
 
 #[derive(Default)]
@@ -84,6 +88,8 @@ pub(super) fn not_attached(space: &SpaceName) -> SpaceError {
 pub(super) struct AttachedSpace {
     pub(super) config: SpaceConfig,
     pub(super) grant: SpaceGrant,
+    /// The grant that is about to replace the one above. Programs edit only what both permit.
+    pub(super) next_grant: Option<SpaceGrant>,
     /// Keys of the newest generation that this host has received, and of all before it.
     pub(super) subkeys: AttachSubkeys,
     /// The access record that has taken effect here.
@@ -163,6 +169,8 @@ pub(super) struct SuspendedSpace {
     pub(super) nfs: Option<NfsServerHandle>,
     /// Whether forcing the unmount failed as well.
     pub(super) still_mounted: bool,
+    /// Workspaces of which the bucket had everything and that the last grant did not permit.
+    pub(super) settled: BTreeSet<WorkspaceName>,
 }
 
 impl SuspendedSpace {
@@ -222,6 +230,18 @@ impl AttachedSpace {
         }
     }
 
+    /// Fail unless the grant permits changing `workspace`, and also the one that is about to
+    /// replace it.
+    pub(super) fn check_permitted(&self, workspace: &WorkspaceName) -> Result<()> {
+        let mut grants = std::iter::once(&self.grant).chain(&self.next_grant);
+        if grants.all(|grant| grant.allows_workspace_write(workspace)) {
+            return Ok(());
+        }
+        Err(SpaceError::Unauthorized {
+            reason: format!("SpaceGrant does not permit writing workspace '{workspace}'"),
+        })
+    }
+
     /// Make a held workspace writable, unless the grant does not permit it or another host has
     /// taken it.
     pub(super) fn let_edit(&self, workspace: &WorkspaceName) -> Result<()> {
@@ -229,7 +249,7 @@ impl AttachedSpace {
             .leases
             .get(workspace)
             .is_some_and(|active| !active.is_superseded);
-        if is_held && self.grant.allows_workspace_write(workspace) {
+        if is_held && self.check_permitted(workspace).is_ok() {
             self.vfs.activate_workspace_lease(workspace)?;
         }
         Ok(())

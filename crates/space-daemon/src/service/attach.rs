@@ -38,7 +38,7 @@ use space_nfs::{
     EncryptedLocalStore, LeaseGate, MountRequest, NfsServer, SharedClaims, SpaceVfs,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -102,6 +102,26 @@ impl SpaceDaemon {
         let (mountpoint, workspace) = (request.mountpoint.clone(), request.workspace.clone());
         let lease_mode = request.lease_mode;
         let access = self.open_access(request).await?;
+        // Another grant could let programs edit what this one is about to leave out.
+        let _alone = self.attaching.lock().await;
+        let used = match self.store_left_out(&access.grant).await {
+            Ok(()) => Box::pin(self.use_access(access, mountpoint, workspace, lease_mode)).await,
+            Err(err) => Err(err),
+        };
+        if used.is_err() {
+            self.go_on_with_grant().await;
+        }
+        used
+    }
+
+    /// Replace what this daemon holds of the Space by `access`, mount it and attach `workspace`.
+    async fn use_access(
+        &self,
+        access: Access,
+        mountpoint: Option<PathBuf>,
+        workspace: Option<WorkspaceName>,
+        lease_mode: Option<LeaseMode>,
+    ) -> Result<SpaceIpcResponse> {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let state = &mut *guard;
@@ -527,6 +547,7 @@ impl SpaceDaemon {
             durability: None,
             nfs: None,
             still_mounted,
+            settled: BTreeSet::new(),
         })
     }
 
@@ -700,11 +721,7 @@ impl SpaceDaemon {
         mode: Option<LeaseMode>,
         takeover: bool,
     ) -> Result<Held> {
-        if !attached.grant.allows_workspace_write(workspace) {
-            return Err(SpaceError::Unauthorized {
-                reason: format!("SpaceGrant does not permit writing workspace '{workspace}'"),
-            });
-        }
+        attached.check_permitted(workspace)?;
         self.prepare_write(attached).await?;
         attached.verify_grant(self.options.clock.now_unix())?;
         if attached.leases.contains_key(workspace) {
@@ -797,7 +814,7 @@ impl SpaceDaemon {
     /// Make every held workspace writable that the grant permits, and the others read-only.
     ///
     /// The others stay in the lease list, because their edits may not be flushed.
-    fn apply_grant_to_leases(&self, attached: &mut AttachedSpace) -> Result<()> {
+    pub(super) fn apply_grant_to_leases(&self, attached: &mut AttachedSpace) -> Result<()> {
         let held: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
         for workspace in &held {
             let permitted = attached.grant.allows_workspace_write(workspace);
@@ -913,6 +930,7 @@ fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
     existing.marks.keep_newer(&settings.marks)?;
     existing.config = access.config;
     existing.grant = access.grant;
+    existing.next_grant = None;
     existing.subkeys = access.subkeys;
     existing.known = access.followed.known();
     existing.followed = access.followed;
@@ -943,6 +961,7 @@ impl SpaceDaemon {
             presence_updated_at: Some(access.presence_updated_at),
             presence_tried_at: None,
             grant: access.grant,
+            next_grant: None,
             known: access.followed.known(),
             followed: access.followed,
             has_joined: false,

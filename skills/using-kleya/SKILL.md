@@ -129,11 +129,15 @@ kleya space ws release work agent-1
 
 # Attach and mount a Space on a paired remote Node (mints a bounded SpaceGrant + ML-KEM-768 subkeys)
 kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
+# A Node can change only the workspaces named with --ws (repeat it for more). --shared-write lets it change the
+# whole Space: use it only if the user asks for it. Every attach replaces the last grant, so repeat all options
+kleya space attach work --node dev --ws agent-1 --ws agent-2
+kleya space members work     # what each host may change
 
 # Label where a host is, for the `hydration` rules in ~/.config/kleya/spaces/work.json (optional; by default the
 # fastest source is used). Rules and labels take effect at the next mount or attach
 kleya space mount work --site home
-kleya space attach work --node dev --site aws-eu-west-1
+kleya space attach work --node dev --ws agent-1 --site aws-eu-west-1
 
 # Publish & retrieve immutable artifacts. Do not write to artifacts/<key> directly: only `publish`
 # or a rename into place makes a file an artifact.
@@ -280,7 +284,7 @@ kleya node provider list [--json]
 kleya node provider enable|disable <provider>
 kleya node provider update [<provider>]
 kleya launch [--name <n>] [--instance-type <t>] [--market spot|on-demand]
-             [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--lease-mode strict|optimistic] [--site <l>]]
+             [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--shared-write] [--lease-mode strict|optimistic] [--site <l>]]
              [--machine <f>] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
 kleya list [--json]
 kleya connect <handle>

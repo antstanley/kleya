@@ -13,7 +13,7 @@ mod support;
 
 use space_core::model::WorkspaceName;
 use space_nfs::{
-    is_space_mounted, mount_space, prepare_mountpoint,
+    mount_space, prepare_mountpoint,
     proto::{mount_proc, nfs_proc, NfsStat3, MOUNT_PROGRAM, NFS_PROGRAM},
     unmount_space, ColdReadPolicy, MountRequest, NfsAddress, NfsEndpoint, NfsServer,
     NfsServerHandle, SpaceVfs, Writes,
@@ -31,8 +31,8 @@ use support::{
     gate::Switch,
     gated_space,
     kernel::{
-        blocking, can_mount, run, run_as, run_ok, text, unmount, MountGuard, Seen, Tap, ESTALE,
-        FORCE_LIMIT,
+        blocking, can_mount, mount_table, run, run_as, run_ok, text, unmount, MountGuard, Seen,
+        Tap, ESTALE, FORCE_LIMIT,
     },
     owner_uid, private_dir, RpcClient,
 };
@@ -396,11 +396,17 @@ async fn mount_as_another_user(socket: &Path, used_token: &str) {
         );
         let tried = run_as("nobody", &script, socket).await;
         eprintln!("mount of another user: {tried:?}");
-        let mounted = is_space_mounted(Path::new(&dir)).await;
+        let table = mount_table().await;
         run("sudo", &["-n", "umount", "-f", &dir]).await;
         assert!(!tried.status.success(), "the file could be read");
         assert!(!text(&tried.stdout).contains("private"));
-        assert!(!mounted, "the server gave another user a mount");
+        // The owner may not have mounted yet, but the root is always there.
+        assert!(table.contains(" on / "), "no mount table: {table}");
+        let (_, name) = dir.rsplit_once('/').unwrap();
+        assert!(
+            !table.contains(name),
+            "the server gave another user a mount: {table}"
+        );
     }
     run("sudo", &["-n", "rmdir", &dir]).await;
 }

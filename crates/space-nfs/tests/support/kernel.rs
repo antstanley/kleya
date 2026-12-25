@@ -199,6 +199,11 @@ fn show_mounts() {
     }
 }
 
+/// What is mounted on this host. Listing it can take long on a busy machine.
+pub async fn mount_table() -> String {
+    run_ok("mount", &[]).await
+}
+
 /// Unmount without force, which must work.
 pub async fn unmount(mountpoint: &Path) {
     unmount_space(mountpoint, false, Duration::from_secs(10))

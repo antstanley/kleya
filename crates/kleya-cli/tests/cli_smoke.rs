@@ -56,6 +56,36 @@ fn unified_subcommands_parse_and_legacy_flags_are_rejected() {
 }
 
 #[test]
+fn full_access_needs_a_space_and_an_attach_takes_several_workspaces() {
+    let full = "--shared-write";
+    for accepted in [
+        &["kleya", "launch", "--space", "demo", full][..],
+        &["kleya", "launch", "--space", "demo", "--ws", "a", full][..],
+        &[
+            "kleya", "node", "harness", "dev", "--space", "demo", full, "--", "sh",
+        ][..],
+        &["kleya", "space", "attach", "demo", "--node", "dev", full][..],
+    ] {
+        let parsed = Cli::try_parse_from(accepted).expect("parses");
+        assert!(format!("{parsed:?}").contains("shared_write: true"));
+    }
+    let several = [
+        "kleya", "space", "attach", "demo", "--node", "dev", "--ws", "a", "--ws", "b",
+    ];
+    let parsed = format!("{:?}", Cli::try_parse_from(several).expect("parses"));
+    assert!(parsed.contains(r#"ws: ["a", "b"]"#), "{parsed}");
+    assert!(parsed.contains("shared_write: false"), "{parsed}");
+    for refused in [
+        &["kleya", "launch", full][..],
+        &["kleya", "node", "harness", "dev", full, "--", "sh"][..],
+        &["kleya", "space", "mount", "demo", full][..],
+    ] {
+        let refused = Cli::try_parse_from(refused).unwrap_err();
+        assert_eq!(refused.exit_code(), 2, "{refused}");
+    }
+}
+
+#[test]
 fn a_site_is_a_label_and_needs_a_space() {
     let site = "aws-eu-west-1";
     for accepted in [

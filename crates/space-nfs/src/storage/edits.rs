@@ -50,6 +50,8 @@ pub struct EditLedger {
     left_out: BTreeSet<String>,
     /// Workspaces whose confirmed snapshot has not the contribution that it should have.
     behind: BTreeSet<WorkspaceName>,
+    /// Workspaces whose confirmed snapshot still has branches that another one holds from now on.
+    outdated: BTreeSet<WorkspaceName>,
     /// Workspaces that this host took over at some time together with branches that no snapshot of
     /// the contributor has yet.
     taken_over: BTreeMap<WorkspaceName, u64>,
@@ -113,7 +115,7 @@ impl EditLedger {
 
     /// Forget a workspace whose tree is no longer this host's own.
     pub fn forget(&mut self, workspace: &WorkspaceName) -> bool {
-        let was_behind = self.behind.remove(workspace);
+        let was_behind = self.behind.remove(workspace) | self.outdated.remove(workspace);
         self.taken_over.remove(workspace);
         self.give_areas_back(workspace) | self.workspaces.remove(workspace).is_some() | was_behind
     }
@@ -164,7 +166,7 @@ impl EditLedger {
             self.taken_over.remove(other);
         }
         let outdated = before.into_iter().chain(stored);
-        self.behind
+        self.outdated
             .extend(outdated.filter(|before| before != workspace));
         self.left_out = left_out;
     }
@@ -196,12 +198,20 @@ impl EditLedger {
             self.behind.insert(workspace.clone());
         } else {
             self.behind.remove(workspace);
+            self.outdated.remove(workspace);
         }
     }
 
-    /// Whether the confirmed snapshot of `workspace` lacks something that it should contribute.
+    /// Whether the confirmed snapshot of `workspace` is to be replaced for what it contributes.
     #[must_use]
     pub fn is_behind(&self, workspace: &WorkspaceName) -> bool {
+        self.lacks_contribution(workspace) || self.outdated.contains(workspace)
+    }
+
+    /// Whether the confirmed snapshot of `workspace` lacks something that it should contribute.
+    /// One that only has branches which another snapshot has newer lacks nothing.
+    #[must_use]
+    pub fn lacks_contribution(&self, workspace: &WorkspaceName) -> bool {
         self.behind.contains(workspace)
     }
 
@@ -210,7 +220,7 @@ impl EditLedger {
     #[must_use]
     pub fn wants_contribution(&self, workspace: &WorkspaceName, is_contributor: bool) -> bool {
         let is_new = self.contributor.as_ref().is_some_and(|it| it != workspace);
-        self.behind.contains(workspace) || is_contributor && (is_new || self.has_uncontributed())
+        self.is_behind(workspace) || is_contributor && (is_new || self.has_uncontributed())
     }
 
     /// Whether a snapshot can take up changes of the shared areas.
@@ -350,10 +360,28 @@ mod tests {
             ledger.wants_contribution(&two, false),
             "it has outdated ones"
         );
+        assert!(!ledger.lacks_contribution(&two));
         ledger.set_behind(&two, false);
         assert!(!ledger.wants_contribution(&two, false));
         ledger.set_behind(&two, true);
+        assert!(ledger.lacks_contribution(&two) && ledger.is_behind(&two));
         assert!(ledger.forget(&two) && !ledger.wants_contribution(&two, false));
+    }
+
+    /// Whoever cannot store a workspace any more has to know whether something of it is missing.
+    #[test]
+    fn a_new_contributor_does_not_hide_what_the_last_one_lacks() {
+        let [one, two] = ["one", "two"].map(|name| WorkspaceName::new(name).unwrap());
+        let mut ledger = EditLedger::default();
+        ledger.confirm_areas(&two, 1, BTreeSet::new());
+        ledger.set_behind(&two, true);
+        ledger.confirm_areas(&one, 2, BTreeSet::new());
+        assert!(ledger.lacks_contribution(&two));
+        ledger.confirm_areas(&two, 3, BTreeSet::new());
+        ledger.set_behind(&two, false);
+        assert!(!ledger.is_behind(&two));
+        assert!(ledger.is_behind(&one) && !ledger.lacks_contribution(&one));
+        assert!(ledger.forget(&one) && !ledger.is_behind(&one) && !ledger.forget(&one));
     }
 
     #[test]

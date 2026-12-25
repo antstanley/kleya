@@ -248,17 +248,18 @@ impl AttachedSpace {
         flushing: &BTreeSet<WorkspaceName>,
         applied: &ApplyReport,
     ) -> Result<Durability> {
-        let (vfs, leases, fenced) = (&self.vfs, &self.leases, &self.fenced);
-        let mut durability =
-            Durability::read(vfs, leases, fenced, applied, |workspace, active| {
-                if flushing.contains(workspace) {
-                    WorkspaceFlushState::Flushing
-                } else if active.last_error.is_some() {
-                    WorkspaceFlushState::Failing
-                } else {
-                    WorkspaceFlushState::Pending
-                }
-            })?;
+        let (vfs, fenced) = (&self.vfs, &self.fenced);
+        let settled: BTreeSet<WorkspaceName> = self.left_out_and_stored()?.into_iter().collect();
+        let held = (&self.leases, &settled);
+        let mut durability = Durability::read(vfs, held, fenced, applied, |workspace, active| {
+            if flushing.contains(workspace) {
+                WorkspaceFlushState::Flushing
+            } else if active.last_error.is_some() {
+                WorkspaceFlushState::Failing
+            } else {
+                WorkspaceFlushState::Pending
+            }
+        })?;
         let shared = &mut durability.status.shared;
         let is_flushing = self.contributor().is_some_and(|it| flushing.contains(it));
         if shared.is_pending() && is_flushing {
@@ -277,10 +278,14 @@ pub(super) struct Durability {
 }
 
 impl Durability {
-    /// `waiting` tells the state of a workspace with unflushed edits.
+    /// `waiting` tells the state of a workspace with unflushed edits. The bucket has everything of
+    /// those in `settled`, and the grant does not permit storing them again.
     pub(super) fn read(
         vfs: &SpaceVfs,
-        leases: &BTreeMap<WorkspaceName, ActiveLease>,
+        (leases, settled): (
+            &BTreeMap<WorkspaceName, ActiveLease>,
+            &BTreeSet<WorkspaceName>,
+        ),
         fenced: &BTreeMap<WorkspaceName, Fence>,
         applied: &ApplyReport,
         waiting: impl Fn(&WorkspaceName, &ActiveLease) -> WorkspaceFlushState,
@@ -326,7 +331,7 @@ impl Durability {
         let status = DurabilityStatus {
             workspaces,
             unpublished_areas: edits.unpublished().into_iter().collect(),
-            shared: shared_status(vfs, &edits, leases, applied)?,
+            shared: shared_status(vfs, &edits, (leases, settled), applied)?,
         };
         let must_retain = !leases.is_empty()
             || edits.unflushed().next().is_some()
@@ -344,10 +349,16 @@ impl Durability {
 fn shared_status(
     vfs: &SpaceVfs,
     edits: &EditLedger,
-    leases: &BTreeMap<WorkspaceName, ActiveLease>,
+    (leases, settled): (
+        &BTreeMap<WorkspaceName, ActiveLease>,
+        &BTreeSet<WorkspaceName>,
+    ),
     applied: &ApplyReport,
 ) -> Result<SharedPublicationStatus> {
-    let held = || leases.iter().filter(|(_, active)| !active.is_superseded);
+    let is_its = |(name, active): &(&WorkspaceName, &ActiveLease)| {
+        !active.is_superseded && !settled.contains(*name)
+    };
+    let held = || leases.iter().filter(is_its);
     // Without a workspace, nothing of this host is published.
     let is_waiting = held().next().is_some() && edits.has_uncontributed()
         || held().any(|(workspace, _)| edits.is_behind(workspace));

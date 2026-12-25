@@ -319,6 +319,8 @@ pub struct SpaceMember {
     pub role: GrantRole,
     /// Workspaces in its grant; empty if the grant is not limited.
     pub workspaces: Vec<WorkspaceName>,
+    /// Whether its grant lets it change every workspace and what all hosts share.
+    pub shared_write: bool,
     /// Expiry of its grant.
     pub expires_at: u64,
     /// Whether it holds the current keys.
