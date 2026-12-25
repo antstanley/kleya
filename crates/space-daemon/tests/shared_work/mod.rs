@@ -53,10 +53,12 @@ struct Lab {
 
 /// A host with a mounted Space.
 struct Host {
+    // Unmounts before the directory that holds the mountpoint is removed. After a failure, that
+    // would wait for the server for ever if this thread is the one that runs it.
+    _guard: MountGuard,
     node: Node,
     mount: PathBuf,
     daemon: RunningDaemon,
-    _guard: MountGuard,
 }
 
 fn name(workspace: &str) -> WorkspaceName {
