@@ -4,6 +4,7 @@
 mod artifacts;
 mod capture;
 mod claims;
+mod containers;
 mod contributed;
 mod edit_times;
 mod keep;
@@ -824,15 +825,7 @@ impl SpaceVfs {
         // Linux keeps a refusal until the file changes, and would go on refusing to open it once
         // a pause has ended. So only the change itself is told of a hold or a pause.
         let writable = self.check_names(&names, WriteKind::Permission).is_ok()
-            || matches!(
-                names[0].as_str(),
-                "" | "repo"
-                    | "ws"
-                    | "repo/.git"
-                    | "repo/.git/worktrees"
-                    | "repo/.jj"
-                    | "repo/.jj/repo"
-            );
+            || Self::is_container(ino, &names);
         let allowed = if writable {
             access3::ALL_RW
         } else {
@@ -1325,7 +1318,8 @@ impl SpaceVfs {
             return Err(refused(NfsStat3::Inval));
         }
         let names = self.names_of(ino);
-        self.check_change_allowed(&names).map_err(refused)?;
+        self.check_attributes_allowed(ino, &names)
+            .map_err(refused)?;
         let keeps_owner = sattr.uid.is_none_or(|uid| uid == inode.uid)
             && sattr.gid.is_none_or(|gid| gid == inode.gid);
         if !keeps_owner {

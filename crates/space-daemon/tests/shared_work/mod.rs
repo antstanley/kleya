@@ -236,6 +236,13 @@ impl Host {
         }
     }
 
+    /// Content that the server has at `path`, whatever the kernel remembers.
+    async fn served(&self, path: &str) -> Option<Vec<u8>> {
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        let file = vfs.lookup_rel_path(path).unwrap()?;
+        Some(vfs.read(file, 0, 8192).await.unwrap().data)
+    }
+
     /// Store the workspace with what it contributes.
     async fn publish(&self, workspace: &str) {
         self.flush(workspace).await;
@@ -361,6 +368,57 @@ async fn commits_reach_a_host_that_holds_nothing() {
     b.prints(refs, names).await;
     a.stop().await;
     b.stop().await;
+}
+
+/// Create `new/two.txt` with an attribute, which the client keeps in `new/._two.txt`. The directory
+/// is a new one, because Apple's client creates no `._` file in one that it has just listed. And the
+/// attribute is a real one: when `two.txt` is created, macOS 26 removes a `._two.txt` that is not
+/// in its format.
+#[cfg(target_os = "macos")]
+const ATTRIBUTES: &str = "
+    echo two > \"$HOME/two.txt\"
+    xattr -w user.kleya kept \"$HOME/two.txt\"
+    mkdir ws/agent-1/new
+    cp \"$HOME/two.txt\" ws/agent-1/new/";
+#[cfg(not(target_os = "macos"))]
+const ATTRIBUTES: &str = "
+    mkdir ws/agent-1/new
+    echo kept > ws/agent-1/new/._two.txt
+    echo two > ws/agent-1/new/two.txt";
+
+/// macOS keeps the extended attributes of `<name>` in a file `._<name>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attributes_of_macos_move_with_a_workspace_and_are_not_committed() {
+    if !can_mount() {
+        return;
+    }
+    let tools = [
+        (GIT_REPOSITORY, "git add -A; git ls-files --cached"),
+        (JJ_REPOSITORY, "jj file list"),
+    ];
+    for (repository, tracked) in tools {
+        let lab = Lab::new(0xD9);
+        let (a, b) = (lab.host().await, lab.host().await);
+        a.attach("agent-1", false).await;
+        a.sh(repository).await;
+        a.sh(ATTRIBUTES).await;
+        let path = "ws/agent-1/new/._two.txt";
+        let content = a.served(path).await;
+        assert!(content.is_some());
+        let tracked = a.sh(&format!("cd ws/agent-1; {tracked}")).await;
+        assert!(tracked.contains("new/two.txt"), "{tracked}");
+        assert!(!tracked.contains("._"), "{tracked}");
+        assert_eq!(a.served(path).await, content);
+        a.release("agent-1").await;
+        b.attach("agent-1", false).await;
+        assert_eq!(b.served(path).await, content);
+        let shown = b
+            .try_sh(&format!("cat {path}; ls -la ws/agent-1/new"))
+            .await;
+        eprintln!("the mount of the other host: {shown:?}");
+        a.stop().await;
+        b.stop().await;
+    }
 }
 
 /// The one thread of this runtime answers the kernel, so nothing may wait on it for a command that

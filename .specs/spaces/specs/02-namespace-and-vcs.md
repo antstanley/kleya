@@ -1,6 +1,6 @@
 # 02 — Logical Namespace and Version Control Semantics
 
-**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
 
 Every host mounts a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
 
@@ -47,7 +47,11 @@ Every host mounts a Space as a single directory tree divided into the four consi
 
 Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns `NFS3ERR_ACCES`. All checkouts reside under `ws/<ws>/`.
 
-`repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any.
+Nothing can be created in the mount root and in `ws/` either (`NFS3ERR_ROFS`). The mode and the times of these directories, `repo/`, `repo/.git/`, `repo/.git/worktrees/`, `repo/.jj/` and `repo/.jj/repo/` can be set all the same, because `cp` sets those of the directory that it copies into and fails if it cannot. They stay on the host and decide nothing.
+
+`repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any. Its `info/exclude` has the pattern `._*`.
+
+**Extended attributes of macOS.** NFSv3 has none, so the macOS client keeps those of `<name>` in a file `._<name>` beside it, and renames and removes that with the file. For the server it is a file like any other. In a workspace it is stored and moves with it, so the attributes do too. In `artifacts/` it is published when it is renamed with its file. In `repo/` it stays on the host, except in the directory of a worktree, and in `shared/` as well. Git and `jj` do not add it by themselves because of `info/exclude`, which stays on each host. The mount root, `ws/`, `repo/` and `shared/claims/` cannot hold such files, so attributes cannot be set on what is directly in them, such as `ws/<ws>/` itself.
 
 **What is published.** `kleya-spaced` publishes `ws/<ws>/`, except `LocalScratch` paths. From `repo/` and `artifacts/` it publishes a [contribution](#contributions) with each workspace that the host leases. Each file in `shared/claims/` is a stored record that every host sees, as described [below](#coordination-in-shared). The rest of `shared/` stays on the host that wrote it, and so does what a contribution leaves out. An area is **unpublished** while it holds a change that no confirmed snapshot has, except for changes that a contribution leaves out without naming them, such as reflogs. The local store of a Space with an unpublished area is [retained](05-loopback-nfs-and-recovery.md#retained-local-store) when the Space is unmounted. `kleya space status`, `unmount` and `kleya terminate` name these areas, and `ws release` warns if `repo/` is one.
 

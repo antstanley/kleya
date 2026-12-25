@@ -282,5 +282,6 @@ A quarantine tree always contains every edit that no confirmed snapshot of the f
 
 **Open questions**
 
+- `sync(2)` of macOS returns once the kernel has begun to send. If a workspace is released, fenced or paused while a program has a file open there, what that program has not synced itself can arrive when the workspace is already read-only, and is then refused. A clean unmount and the end of a grant are not affected, because an unmount that is not forced waits for all writes.
 - After a crash, a Linux kernel mount keeps retrying its old port, which another local process could bind, until the next attach removes the mount. So does a mount that was forced while a process had a file open, until that process ends, if the kernel could not be told to refuse its calls. Removing the mount as soon as `kleya-spaced` starts again would shorten that window, but the mountpoint is recorded inside the encrypted store. On macOS the directory of the socket belongs to the owner.
 - Another local user can slow new connections on Linux by opening many of their own, since each needs an owner lookup. Is a limit on refused connections worth adding? An established mount is unaffected.

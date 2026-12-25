@@ -252,6 +252,8 @@ If every write in a Space fails with `Input/output error` while files can still 
 
 If `kleya space status <space> --json` or the output of `kleya space unmount` has `lost_writes`, the grant ended before everything that programs had written was saved. Tell the user what it says, and do not report that work as done. If it has `stuck_mount`, programs can still wait for a mount that was removed by force. Show the user the command that the message gives. It needs `sudo`, so do not run it without asking.
 
+On macOS, `cp -R` into a Space can copy everything and still exit with status 1 and `unable to copy extended attributes`. Repeat it with `cp -X`.
+
 ## Exit codes & reactions
 
 | Code | Meaning | Action |

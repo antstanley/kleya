@@ -920,6 +920,81 @@ async fn whatever_is_written_before_a_sync_is_stored() {
     space.server.shutdown().await;
 }
 
+/// Directories below which programs copy whole trees, also into the directory itself.
+const COPY_TARGETS: [&str; 6] = [
+    "ws/dev",
+    "repo/.git",
+    "repo/.jj/repo",
+    "repo/.git/objects",
+    "artifacts",
+    "shared",
+];
+
+/// `cp` sets the mode and the times of the directory that it copies into. On macOS 15, it does so
+/// without being asked to keep them, and as `copyfile` of every release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_can_be_copied_into_every_directory_of_a_space() {
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    let root = space.mountpoint.display();
+    let make = format!("cd {root}; mkdir -p repo/.jj/repo ws/dev/made/sub; echo x > ws/dev/made/f");
+    run_ok("bash", &["-ec", &make]).await;
+    for target in COPY_TARGETS {
+        for cp in ["cp -R", "cp -Rp"] {
+            let script = format!("cd {root}; {cp} ws/dev/made/. {target}/; cat {target}/f");
+            assert_eq!(run_ok("bash", &["-ec", &script]).await, "x\n", "{target}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let script = "import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); \
+                 r = c.copyfile(sys.argv[1].encode(), sys.argv[2].encode(), None, 4); \
+                 sys.exit(r and f'errno {ctypes.get_errno()}')";
+            let (from, to) = (format!("{root}/ws/dev/made"), format!("{root}/{target}"));
+            run_ok("python3", &["-c", script, &from, &to]).await;
+        }
+    }
+    for target in ["", "ws", "repo"] {
+        let script = format!("cd {root}; echo x > ./{target}/f");
+        let refused = run("bash", &["-ec", &script]).await;
+        assert!(!refused.status.success(), "{target}");
+    }
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}
+
+/// macOS keeps the attributes of a file on a mount in another file, `._<name>`, and moves and
+/// removes that along with it.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extended_attributes_go_with_their_file() {
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    let outside = space.socket_dir.path().join("file");
+    fs::write(&outside, "x").unwrap();
+    let outside = outside.display();
+    run_ok("xattr", &["-w", "user.kleya", "kept", &outside.to_string()]).await;
+    let root = space.mountpoint.display();
+    run_ok("mkdir", &["-p", &format!("{root}/repo/.jj/repo")]).await;
+    for target in COPY_TARGETS {
+        // Nothing lists the directory: Apple's client creates no `._` file in one that it has
+        // just listed as a whole, and reports `EPERM` without asking the server.
+        let script = format!(
+            "cd {root}/{target}; cp {outside} copied; xattr -p user.kleya copied; \
+             mv copied moved; xattr -p user.kleya moved; test -f ._moved; test ! -e ._copied"
+        );
+        let shown = run_ok("bash", &["-ec", &script]).await;
+        assert_eq!(shown, "kept\nkept\n", "{target}");
+        if target != "artifacts" {
+            let script = format!("cd {root}/{target}; rm moved; test ! -e ._moved");
+            run_ok("bash", &["-ec", &script]).await;
+        }
+    }
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_workspace_can_be_used_again_right_after_a_pause() {
     let Some(space) = Served::mounted(true).await else {

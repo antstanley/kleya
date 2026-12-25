@@ -45,6 +45,9 @@ pub(super) const GIT_DIR: &str = "repo/.git";
 /// The config of a new repository. Git adds what its worktrees need.
 const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\
                           \tbare = true\n";
+/// `info/exclude` of a new repository. macOS keeps extended attributes of `<name>` on a mount in a
+/// file `._<name>` beside it. They stay with the files of a workspace, but `jj` would commit them.
+const NEW_EXCLUDE: &str = "# Extended attributes of macOS\n._*\n";
 
 /// Packs that need not be asked about again, because all of their objects were found here.
 ///
@@ -654,8 +657,10 @@ pub fn create_repository(vfs: &SpaceVfs) -> Result<()> {
         }
         let file = |content: &str| Staged::local(FILE_MODE, content.as_bytes().to_vec());
         let dir = || Staged::dir(DIR_MODE, BTreeMap::new());
+        let info = BTreeMap::from([("exclude".to_owned(), file(NEW_EXCLUDE))]);
         let entries = [
             ("config", file(&ensure_managed_git_config(NEW_CONFIG))),
+            ("info", Staged::dir(DIR_MODE, info)),
             ("objects", dir()),
             ("refs", dir()),
             // It makes the directory a repository.
