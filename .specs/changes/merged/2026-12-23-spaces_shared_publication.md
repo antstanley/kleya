@@ -708,7 +708,8 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 
     The agents made 100 commits each at the higher rate and 50 at the lower. Each row is one run before and one after. No commit was lost.
   - *What was measured:* "with parts" is that change before its last corrections, which limit the size of a contribution and ask the bucket beside a peer that does not answer. Two rows were repeated with the merged change, one run each: 100,000 files and a commit every 6 seconds without peers gave 56.4 seconds (51.2, slowest 62.6), and a commit every 12 seconds with peers 17.7 seconds (17.0, slowest 26.7). "Before" also lacks the publication of shared slices, whose effect was not measured by itself.
-  - *The slowest commit* of all, 98.3 seconds, met refs that a Git command had locked, and was tried again a whole round later.
+  - *Locked refs:* the slowest commit of all took 98.3 seconds. A Git command had locked the refs of the receiving host, and the contribution was tried again only in the next round. A single commit can therefore take about 100 seconds.
+  - *Memory:* the runs with 100,000 files had `MALLOC_ARENA_MAX=4` in the environment. The largest daemon then had 1.2 to 1.4 GB. Without it, daemons grew to 5 to 6 GB within 15 minutes, because glibc keeps freed memory. Kleya now [sets this limit itself](../../spaces/specs/06-ipc-and-daemon.md#daemon-lifecycle-and-unmounted-worker-mode) when it starts the daemon on Linux.
   - *The large file* of 500 MiB, which one agent added in the runs with 2,000 files, took up to 162 seconds without peers. The commits on top of it in the same branch became visible after it, since Git cannot show them without it.
   - *Bytes:* in the runs with the large file, the host without a workspace received 1.08 times the size of the new objects without peers and 1.19 times with them, where the goal is 2. Most of that size is the large file. In the run with full checkouts, a commit every 12 seconds and no peers, it received 76 MB for 5.9 MB of new chunks, where it had been 2 GB before. The snapshots have 5.3 MB of that and the headers of packlets 29.4 MB. The rest is leases of 24 KB each, other records, requests and protocol.
   - *A busy machine (2026-12-24, no peers):* the 99th percentile was 326 seconds. After objects and packs over 10 MiB were moved beside the passes and packs already checked were remembered, it was 119.5 seconds, with 30 commits for each agent and a large file of 100 MiB.
@@ -791,4 +792,5 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 **Open questions**
 
 - Does exclusive creation have one winner between two macOS hosts ([P7](#p7-exclusive-creation-through-the-mount))?
+- Should a contribution be tried again sooner if a Git command had locked the refs ([P5](#p5-cost-of-checking-contributions))?
 - Can small commits cost other hosts less? They still receive many times the size of the new objects, mostly because they read the header of every packlet, also of those that hold only files of workspaces ([P5](#p5-cost-of-checking-contributions)).

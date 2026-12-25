@@ -253,7 +253,7 @@ git merge space/agent-1/feature
 
 With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@space` and `agent-1/head@space`.
 
-- **It usually takes less than a minute.** The commit is stored with the next [flush of the workspace](#when-edits-are-stored), at the latest after about 30 seconds. Other hosts hear of it at once if they are connected, and otherwise look every 30 seconds. Large objects take as long as they need to download.
+- **It usually takes less than a minute.** The commit is stored with the next [flush of the workspace](#when-edits-are-stored), at the latest after about 30 seconds. Other hosts hear of it at once if they are connected, and otherwise look every 30 seconds. Large objects take as long as they need to download. If a Git command is changing branches on the other host at that moment, the commit appears there only after the next look, which can take more than a minute and a half in all.
 - **Such a host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.
 - **It moves no branch of yours.** You decide what of its work you merge.
 - **Artifacts** of other hosts are in `artifacts/.ws/<ws>/`, which is read-only. A file reaches other hosts once it is renamed into place: write it under another name, such as `artifacts/.report.tmp`, and then `mv` it. One written directly to its path may be incomplete, so it stays on its host.
@@ -602,6 +602,10 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 Each Space caches the file content it has fetched, encrypted, up to `cache_max_gib` (20 GiB by default). When the cache is full, the content that was not used for the longest time makes room. The cache also leaves 5 % of its disk free, or 10 GiB if that is less, and shrinks below its limit if other programs need the space.
 
 `df` shows the disk that holds the Space's local store and counts the cache as free. A file that you change is kept on the disk outside the cache until 10 minutes after its last change is stored in the bucket. Then its content moves to the cache, and is fetched again when it is needed after that. If the disk fills up, files that are stored in the bucket make room at once. If that is not enough, writes fail with [`No space left on device`](troubleshooting.md#no-space-left-on-device-inside-a-space), and files can still be read.
+
+### Memory of `kleya-spaced`
+
+With a full checkout of 100,000 files on each of ten busy hosts, `kleya-spaced` used up to 1.4 GB of memory. On Linux, Kleya starts it with `MALLOC_ARENA_MAX=4`, because it can otherwise grow to 5 to 6 GB on a machine with many processors. To use another value, set the variable before `kleya space mount` starts the daemon. A Node that was launched with an earlier release does not have this limit. Launch it again, or run `sudo systemctl edit kleya-spaced@.service` there and add `Environment=MALLOC_ARENA_MAX=4` below `[Service]`. It takes effect when the daemon of the Space next starts.
 
 ### Epoch fencing (`ExitCode::75`) & `ws/.quarantine/`
 

@@ -16,7 +16,7 @@ use kleya_core::{
         encode::encode_user_data,
         render::{render as render_devbox, BootstrapVars},
     },
-    limits::SPACE_STOP_TIMEOUT_SECONDS,
+    limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX, SPACE_STOP_TIMEOUT_SECONDS},
     remote::Enrollment,
 };
 use node_core::{NodeDaemonConfig, NodeKind, NodeLaunchSpec, NodeReadinessProbe};
@@ -176,6 +176,7 @@ Wants=network-online.target
 [Service]
 User=ec2-user
 WorkingDirectory=/home/ec2-user
+Environment={MALLOC_ARENAS_VARIABLE}={SPACE_MALLOC_ARENAS_MAX}
 ExecStart=/opt/kleya/bin/kleya-spaced serve --system-node --space %i
 Restart=on-failure
 RestartSec=5s
@@ -469,6 +470,10 @@ mod tests {
         let unit = script.split("SPACED_UNIT").nth(1).unwrap();
         let stop = format!("\nTimeoutStopSec={SPACE_STOP_TIMEOUT_SECONDS}s\n");
         assert!(unit.contains(&stop), "{unit}");
+        assert!(
+            unit.contains("\nEnvironment=MALLOC_ARENA_MAX=4\n"),
+            "{unit}"
+        );
         assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
         assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(render_encoded_user_data(&spec, &cfg).is_ok());

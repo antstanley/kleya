@@ -111,6 +111,7 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - `jj` 0.39.0 or newer is needed to share `jj` bookmarks and operations.
 - `kleya-spaced` now keeps the Git settings that a Space needs in every existing repository, and adds the format version and the extension for worktrees with relative paths. Your other settings and your comments stay as they are. **Git older than 2.48 refuses a repository with this extension**, so update Git on every host that uses the Space.
 - A connected host that reads slowly or not at all no longer holds up the storing of your edits. If it has not taken a message after 5 seconds, its connection ends, and it finds the changes in the bucket.
+- `kleya-spaced` takes much less memory on Linux machines with many processors: 1.2 to 1.4 GB instead of 5 to 6 GB with 100,000 files checked out. Nodes that are already launched [need a setting for that](docs/spaces.md#memory-of-kleya-spaced).
 - [One agent can merge the work of the others](docs/spaces.md#merging-the-work-of-several-agents) on a Node of its own.
 - On macOS, `git worktree add` now works in a Space. It failed with `Permission denied`.
 - On macOS, reading files in a workspace no longer causes flushes. Programs that map files into memory, such as `git` and `jj`, made them count as edited.
