@@ -1,7 +1,7 @@
 //! The edits and commits of a quarantine come back through the mount, for programs that use it.
 
 use super::*;
-use space_core::model::{QuarantineInfo, RestoreReport};
+use space_core::model::{LocalStoreRecord, QuarantineInfo, RestoreReport};
 
 impl Host {
     async fn quarantine(&self) -> QuarantineInfo {
@@ -234,6 +234,46 @@ async fn a_program_can_still_write_to_a_file_that_was_replaced() {
     let expected =
         format!("idle.txt\nopen.txt\nopen.txt.conflict-{short}\n3000\nlate\ntheirs\ntheirs");
     b.prints(files, &expected).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A host that has lost its local store finds its own artifacts only in the quarantine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_without_its_store_gets_its_own_artifacts_back() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEC);
+    let (mut a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh("echo base > ws/agent-1/one.txt").await;
+    a.flush("agent-1").await;
+    b.attach("agent-1", true).await;
+    a.sh("echo mine > ws/agent-1/one.txt
+         echo built > artifacts/.part; mv artifacts/.part artifacts/report.txt")
+        .await;
+    let fenced = Box::pin(a.daemon.daemon().flush_workspace(&name("agent-1"))).await;
+    fenced.unwrap_err();
+
+    let store = LocalStoreRecord::store_dir(&a.node.state_dir(), &lab.auth.config.space_name);
+    let ended = a.daemon.shutdown().await;
+    ended.unwrap();
+    assert!(store.exists(), "it has a quarantine");
+    std::fs::remove_dir_all(store).unwrap();
+    a.daemon = lab.start_daemon(&a.node, false);
+    a.grant(&lab, &["agent-1", "agent-2"]).await;
+    a.attach("agent-1", true).await;
+
+    let listed = a.quarantine().await;
+    assert!(listed.is_own && !listed.is_local, "{listed:?}");
+    let commits = a.restore(&listed).await.commits.expect("it has artifacts");
+    assert_eq!(commits.problem, None);
+    let shown = format!(
+        "cat ws/agent-1/one.txt artifacts/.ws/{}/report.txt",
+        listed.id.name
+    );
+    a.prints(&shown, "mine\nbuilt").await;
     a.stop().await;
     b.stop().await;
 }
