@@ -179,7 +179,37 @@ kleya launch --name worker \
   --connect
 ```
 
+stderr says what the launch waits for. Times count from the start of the command, and a reason that stays the same is repeated once a minute:
+
+```text
+launched: id=i-0123456789abcdef0 name=dev provider=aws scope=123456789012/us-west-1
+running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+paired: 1 min 40 s; waiting until the Node is ready
+waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
+waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
+```
+
+stdout gets `ready: id=<id> name=<name>` as soon as the Node is ready, before step 2, and `connect with: kleya connect <name>` at the end unless `--connect` is given. With `--no-wait-bootstrap` or `--enrollment fingerprint` the first line is `running: id=<id> name=<name>` instead, because nothing is known about the bootstrap yet.
+
+A failed bootstrap ends the launch at once with exit `8`, and so does a Node of another version with exit `74`. The Node keeps running in both cases. See [A Node that is not ready](#a-node-that-is-not-ready).
+
 Use `--no-wait-bootstrap` only when you want `launch` to return immediately after EC2 reports `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`).
+
+### A Node that is not ready
+
+`kleya-noded` does no work before its Node is ready. Every command then fails with exit `8` and the reason, for example:
+
+```text
+the Node is not ready: cloud-init failed in stage 'modules-final': <first error>
+```
+
+Add `--ignore-readiness` to `kleya node exec` or `kleya connect` to look at such a Node, which has no SSH. The reason is then only printed on stderr:
+
+```bash
+kleya node exec dev --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log
+```
+
+The flag also passes over the check that SSH is off, and the Node can be half installed, so use it to examine a Node and not to work on it. If the bootstrap has failed, fix the cause, end the Node with `kleya terminate dev` and launch another: `cloud-init` does not run it again.
 
 ## Bare-metal, macOS, and container Nodes
 

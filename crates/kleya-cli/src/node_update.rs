@@ -276,15 +276,18 @@ impl NodeUpdate {
         output::hint(format_args!(
             "pushed kleyad, waiting for the Node, at most {CORE_UPDATE_CONFIRM_SECONDS_MAX} s"
         ));
-        await_revision(LOCAL_REVISION, async || match self.park().await? {
+        self.bus.announces_waits = false;
+        let returned = await_revision(LOCAL_REVISION, async || match self.park().await? {
             Ok(revision) => Ok(Some(revision)),
-            Err(failure) if matches!(failure.code, BusErrorCode::Io | BusErrorCode::Stale) => {
+            Err(failure) if is_passing(failure.code) => {
                 tracing::debug!(reason = failure.reason, "the Node is not back yet");
                 Ok(None)
             }
             Err(failure) => Err(failure.into()),
         })
-        .await
+        .await;
+        self.bus.announces_waits = true;
+        returned
     }
 
     async fn update_noded(&mut self, noded: &Payload) -> Result<()> {
@@ -322,6 +325,12 @@ impl NodeUpdate {
             Err(failure) => Err(failure.into()),
         }
     }
+}
+
+/// Whether a Node that restarts can be the cause of a failure.
+fn is_passing(code: BusErrorCode) -> bool {
+    use BusErrorCode::{Io, NoAnswer, Stale};
+    matches!(code, Io | NoAnswer | Stale)
 }
 
 /// Repeat `attempt` until it yields `wanted`, for less than [`CONFIRM_LIMIT`]. `Ok(None)` is an

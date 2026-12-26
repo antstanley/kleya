@@ -131,6 +131,16 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
+stderr has one line for each stage and says at least once a minute what the launch waits for. stdout has the result:
+
+| Launch | stdout |
+|---|---|
+| Waited until the Node was ready | `ready: id=<id> name=<name>`, then `connect with: kleya connect <name>` unless `--connect` is given |
+| `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
+| `--enrollment fingerprint` | `running: id=<id> name=<name>` |
+
+`ready:` is printed before the Space, the machine settings and the job, so it stays if one of them fails. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
+
 ### `kleya list`
 
 ```text
@@ -139,13 +149,15 @@ kleya list [--json]
 
 Lists Kleya-managed Nodes from the active compute provider plugin. With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `state`, `managed`, `summary`).
 
+If paired Nodes of that provider are missing from the answer, stderr names up to 10 of them. They are in another region or account, or were ended without `kleya`.
+
 ### `kleya connect`
 
 ```text
-kleya connect <HANDLE>
+kleya connect <HANDLE> [--ignore-readiness]
 ```
 
-Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleyad` (requires a local TTY). Returns the remote shell's exit code. Resolves local paired bindings first (no compute plugin required for bare-metal/macOS Nodes).
+Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleyad` (requires a local TTY). Returns the remote shell's exit code. Resolves local paired bindings first (no compute plugin required for bare-metal/macOS Nodes). `--ignore-readiness` opens the shell also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
 
 ### `kleya terminate`
 
@@ -214,10 +226,10 @@ Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optio
 ### `kleya node exec`
 
 ```text
-kleya node exec <HANDLE> -- <ARGV>...
+kleya node exec <HANDLE> [--pty] [--ignore-readiness] -- <ARGV>...
 ```
 
-Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code.
+Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code. `--ignore-readiness` runs it also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
 
 ### `kleya node harness`
 
@@ -762,11 +774,11 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
-| `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
+| `8` | `CloudInitFailed` | The Node is not ready, its bootstrap has failed, or it did not become ready within 15 minutes. The text has the Node's reason |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
 | `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
-| `74` | `Io` | Local I/O, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
+| `74` | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |

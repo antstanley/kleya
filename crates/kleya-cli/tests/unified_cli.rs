@@ -33,6 +33,7 @@ use std::{
 };
 
 mod display_text;
+mod launch_progress;
 mod on_terminal;
 mod space_exec;
 mod space_quarantine;
@@ -1864,6 +1865,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
             node_answers(CoreFrame::Parked, "old-rev"),
             node_answers(CoreFrame::Ok, "old-rev"),
             node_fails(BusErrorCode::Io),
+            node_fails(BusErrorCode::NoAnswer),
             node_fails(BusErrorCode::Stale),
             node_answers(CoreFrame::Parked, new),
             node_answers(CoreFrame::Ok, new),
@@ -1877,6 +1879,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
     let kinds = [
         "park",
         "install-core",
+        "park",
         "park",
         "park",
         "park",

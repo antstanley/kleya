@@ -62,10 +62,10 @@ pub fn assert_escaped(shown: &str) {
     }
 }
 
-struct Host {
-    tmp: tempfile::TempDir,
-    bin_dir: PathBuf,
-    run_dir: PathBuf,
+pub struct Host {
+    pub tmp: tempfile::TempDir,
+    pub bin_dir: PathBuf,
+    pub run_dir: PathBuf,
     cfg_path: PathBuf,
 }
 
@@ -81,7 +81,7 @@ fn shown(output: Output) -> Shown {
 }
 
 impl Host {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
         save_paired_binding(&tmp.path().join("bindings"));
         Self {
@@ -92,7 +92,7 @@ impl Host {
         }
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", self.tmp.path())
@@ -107,7 +107,7 @@ impl Host {
     }
 
     /// Let the compute provider `mock` answer every request with `reply`.
-    fn provider(&self, reply: &str) {
+    pub fn provider(&self, reply: &str) {
         let file = self.tmp.path().join("reply");
         fs::write(&file, format!("{reply}\n")).unwrap();
         let script = format!("while read -r _; do cat '{}'; done", file.display());

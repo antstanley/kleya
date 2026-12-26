@@ -176,9 +176,10 @@ impl SessionContext {
         if last.as_deref() == refusal {
             return;
         }
-        match refusal {
-            Some(reason) => tracing::info!(reason, "this Node is not ready"),
-            None => tracing::info!("this Node is ready"),
+        if let Some(reason) = refusal {
+            tracing::info!(reason, "this Node is not ready");
+        } else {
+            tracing::info!("this Node is ready");
         }
         *last = refusal.map(str::to_owned);
     }

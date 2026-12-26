@@ -58,6 +58,7 @@ kleya launch --name worker \
   --connect
 ```
 
+- stdout has `ready: id=... name=...` only when the Node is ready. `running: ...` (with `--no-wait-bootstrap` or `--enrollment fingerprint`) says nothing about its bootstrap. stderr says what the launch waits for.
 - Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN`, `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and pinned `kleya-enroll-aws`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
@@ -106,6 +107,8 @@ kleya list                 # plain table of managed Nodes in active provider/reg
 kleya list --json          # versioned {"version":"1","items":[...]} JSON envelope
 kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces first
 ```
+
+`kleya list` shows one region of one account. If stderr says `paired, but not in this answer`, those Nodes can still run and cost money: tell the user, and list their region with `--region`.
 
 **Never pass `--yes` to `kleya terminate` unless the user explicitly authorized non-interactive termination in this turn.** Termination is irreversible.
 
@@ -276,7 +279,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | Often spot capacity; retry, change `--instance-type`, or pass `--market on-demand` |
-| `8` | Bootstrap readiness failed / timed out (15m) | Verify pinned artifact URLs/SHA-256 and outbound access on the Node |
+| `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, verify pinned artifact URLs/SHA-256 and outbound access, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
 | `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
@@ -303,7 +306,7 @@ kleya launch [--name <n>] [--instance-type <t>] [--market spot|on-demand]
              [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--shared-write] [--lease-mode strict|optimistic] [--site <l>]]
              [--machine <f>] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
 kleya list [--json]
-kleya connect <handle>
+kleya connect <handle> [--ignore-readiness]
 kleya terminate <handle> [--yes] [--discard-unflushed]
 kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
 kleya node revoke <handle> [--spaces] [--json]   # works when the Node is offline

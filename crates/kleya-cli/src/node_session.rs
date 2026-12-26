@@ -203,11 +203,12 @@ struct Opened {
 
 /// Open a session with a Node that is ready.
 pub(crate) async fn open_ready_session(
+    bus: KleyadBus,
     cfg: &ParsedConfig,
     binding: &HostBinding,
     cancel: &CancellationToken,
 ) -> std::result::Result<NodeSession, Refusal> {
-    let opened = open_node_session(cfg, binding, cancel).await?;
+    let opened = open_node_session(bus, cfg, binding, cancel).await?;
     let (mut bus, id, ctrl) = opened.session;
     if let Some(refusal) = opened.refusal {
         let _ = bus.close_session(&id).await;
@@ -222,7 +223,8 @@ pub(crate) async fn open_verified_node_session(
     binding: &HostBinding,
     cancel: &CancellationToken,
 ) -> Result<NodeSession> {
-    let opened = open_ready_session(cfg, binding, cancel).await;
+    let bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    let opened = open_ready_session(bus, cfg, binding, cancel).await;
     opened.map_err(Error::from)
 }
 
@@ -236,7 +238,8 @@ pub(crate) async fn open_session_to_run(
     if !ignore_readiness {
         return open_verified_node_session(cfg, binding, cancel).await;
     }
-    let opened = open_node_session(cfg, binding, cancel).await?;
+    let bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    let opened = open_node_session(bus, cfg, binding, cancel).await?;
     if let Some(refusal) = opened.refusal {
         output::hint(refusal);
     }
@@ -275,12 +278,11 @@ async fn ask_readiness(
 
 /// Open a session and ask whether the Node is ready.
 async fn open_node_session(
+    mut bus: KleyadBus,
     cfg: &ParsedConfig,
     binding: &HostBinding,
     cancel: &CancellationToken,
 ) -> Result<Opened> {
-    let paths = resolve_runtime_paths()?;
-    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus, cancel).await?;
     let peer = active_binding
         .node_endpoint
@@ -369,7 +371,7 @@ mod tests {
             assert_eq!(node.await.unwrap(), code.is_none());
             let error = agreed.err();
             assert_eq!(error.as_ref().map(code_for), code);
-            let text = error.map(|e| e.to_string()).unwrap_or_default();
+            let text = error.map_or_else(String::new, |e| e.to_string());
             for part in [NODE, OURS, "kleya node update box-1"] {
                 assert_eq!(text.contains(part), code.is_some(), "{text}");
             }

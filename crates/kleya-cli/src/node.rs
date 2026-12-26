@@ -5,7 +5,7 @@ use crate::{
     bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
-        resolve_runtime_paths, KleyadBus, RemoteAnswer, LOCAL_REVISION,
+        resolve_runtime_paths, KleyadBus,
     },
     cap::map_core_error,
     clap_args::{
@@ -13,10 +13,9 @@ use crate::{
         NodeKindArg, ProviderCommand,
     },
     envelope::{print_json_list, ProviderPluginStatus},
-    node_revoke,
-    node_session::{
-        mismatch_allowed, open_session_to_run, open_verified_node_session, revision_mismatch,
-    },
+    launch_wait::{self, pair_and_wait, Progress, WaitEnd},
+    missing_nodes, node_revoke,
+    node_session::{open_session_to_run, open_verified_node_session},
     node_update::{self, UpdateFiles},
     output,
     plugin::{
@@ -52,19 +51,17 @@ use std::{
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
     net::UnixStream,
     process::Command,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
-const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_mins(15);
-const BOOTSTRAP_POLL_MIN: Duration = Duration::from_millis(200);
-const BOOTSTRAP_POLL_MAX: Duration = Duration::from_secs(2);
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const COPY_BUF_BYTES: usize = 256 * 1024;
 const PIPE_CHUNK_BYTES: usize = 16 * 1024;
@@ -212,9 +209,10 @@ pub async fn run_list(
         cli.region.as_deref(),
         cli.profile.as_deref(),
     );
-    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let nodes = client.list(None, pcfg, cancel).await?;
     let _ = client.shutdown().await;
+    let missing = missing_nodes::hint(&provider, &nodes);
     if args.json {
         print_json_list(&nodes)?;
     } else {
@@ -227,6 +225,9 @@ pub async fn run_list(
                 &n.summary.as_deref().unwrap_or("-"),
             ])?;
         }
+    }
+    if let Some(missing) = missing {
+        output::hint(missing);
     }
     Ok(0)
 }
@@ -264,6 +265,7 @@ pub async fn run_launch(
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
+    let started = Instant::now();
     validate_launch_flags(args)?;
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
@@ -392,14 +394,18 @@ pub async fn run_launch(
         .await?;
     let _ = client.shutdown().await;
 
-    let handle = running
-        .name
-        .as_deref()
-        .unwrap_or_else(|| running.node_id.as_str());
-    // The Node is set up whether or not anybody reads this.
-    let shown = output::line(format_args!("ready: id={} name={handle}", running.node_id));
-
+    let started = Started {
+        node: &running,
+        handle: running
+            .name
+            .as_deref()
+            .unwrap_or_else(|| running.node_id.as_str()),
+        since: started,
+    };
     if enrollment == Enrollment::Fingerprint {
+        let handle = started.handle;
+        // The hints are shown whether or not anybody reads this.
+        let shown = started.say("running");
         output::hint(
             "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
         );
@@ -410,69 +416,113 @@ pub async fn run_launch(
         return Ok(0);
     }
     if args.no_wait_bootstrap {
-        shown?;
-        output::line(format_args!("connect with: kleya connect {handle}"))?;
+        started.say("running")?;
+        started.say_how_to_connect()?;
         return Ok(0);
     }
-
-    let status = finish_launch_bootstrap(
-        args,
-        cfg,
-        &store,
-        pending,
-        pcfg,
-        handle,
-        machine_bytes.as_deref(),
-        job_bundle.as_ref(),
-        cancel,
-    )
-    .await?;
-    if status == 0 {
-        shown?;
-    }
-    Ok(status)
+    let setup = Setup {
+        machine: machine_bytes.as_deref(),
+        job: job_bundle.as_ref(),
+    };
+    finish_launch_bootstrap(args, cfg, &store, pending, pcfg, &started, &setup, cancel).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A Node that this command has launched and that now runs.
+struct Started<'a> {
+    node: &'a ProviderNode,
+    /// How the operator names it.
+    handle: &'a str,
+    /// When the command began.
+    since: Instant,
+}
+
+impl Started<'_> {
+    /// Print the line that scripts read.
+    fn say(&self, state: &str) -> Result<()> {
+        let (id, name) = (&self.node.node_id, self.handle);
+        output::line(format_args!("{state}: id={id} name={name}"))
+    }
+
+    fn say_how_to_connect(&self) -> Result<()> {
+        output::line(format_args!("connect with: kleya connect {}", self.handle))
+    }
+}
+
+/// What a new Node gets when it is ready, apart from a Space.
+struct Setup<'a> {
+    machine: Option<&'a [u8]>,
+    job: Option<&'a (Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// Wait until the Node is ready, say so and set it up.
+#[allow(clippy::too_many_arguments)] // Each comes from another part of the command.
 async fn finish_launch_bootstrap(
     args: &LaunchArgs,
     cfg: &ParsedConfig,
     store: &BindingStore,
     pending: HostBinding,
     pcfg: serde_json::Value,
-    handle: &str,
-    machine_bytes: Option<&[u8]>,
-    job_bundle: Option<&(Vec<u8>, Option<Vec<u8>>)>,
+    started: &Started<'_>,
+    setup: &Setup<'_>,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let deadline = Instant::now() + BOOTSTRAP_READY_BUDGET;
     let host_id = pending.host_id.clone();
-    let binding =
-        enroll_and_wait_node_ready(cfg, store, pending, pcfg, Some(handle), deadline, cancel)
-            .await
-            .map_err(|e| map_launch_wait_cancel(e, &host_id))?;
+    let mut progress = Progress::node_runs(started.since);
+    let handle = started.handle;
+    let waited = pair_and_wait(cfg, store, pending, pcfg, handle, &mut progress, cancel).await;
+    let binding = match waited {
+        Ok(binding) => binding,
+        Err(WaitEnd::Failed(e)) => return Err(map_launch_wait_cancel(e, &host_id)),
+        Err(WaitEnd::GaveUp { error, can_examine }) => {
+            return Ok(launch_wait::explain(&error, handle, can_examine));
+        }
+    };
+    // The Node is set up whether or not anybody reads this.
+    let shown = started.say("ready");
+    let status = set_up_node(args, cfg, &binding, setup, cancel).await?;
+    if status != 0 {
+        return Ok(status);
+    }
+    shown?;
+    if !args.connect {
+        started.say_how_to_connect()?;
+    }
+    Ok(0)
+}
 
+/// Attach the Space, apply the machine settings, run the job and open the shell that `args` ask
+/// for, and return the exit code.
+async fn set_up_node(
+    args: &LaunchArgs,
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    setup: &Setup<'_>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    assert_eq!(binding.state, HostBindingState::Paired);
     if let Some(space_name) = args.space.as_deref() {
+        output::hint(format_args!("attaching space '{space_name}'"));
         let mode = to_space_lease_mode(args.lease_mode.unwrap_or(LeaseModeArg::Strict));
         let scope = Scope::to_enter(args.ws.as_deref(), args.shared_write)?;
         let mut options = AttachOptions::to_enter(scope, args.site.clone());
         options.lease_mode = Some(mode);
-        space::attach_new_node(cfg, space_name, &binding, &options, cancel).await?;
+        space::attach_new_node(cfg, space_name, binding, &options, cancel).await?;
     }
-    if let Some(bytes) = machine_bytes {
-        run_node_configure(cfg, &binding, bytes, cancel).await?;
+    if let Some(bytes) = setup.machine {
+        output::hint("applying machine settings");
+        run_node_configure(cfg, binding, bytes, cancel).await?;
     }
-    if let Some((job_bytes, script_bytes)) = job_bundle {
-        let status =
-            run_node_apply(cfg, &binding, job_bytes, script_bytes.as_deref(), cancel).await?;
+    if let Some((job_bytes, script_bytes)) = setup.job {
+        output::hint("running the job");
+        let script = script_bytes.as_deref();
+        let status = run_node_apply(cfg, binding, job_bytes, script, cancel).await?;
         if status != 0 {
             return Ok(status);
         }
     }
     if args.connect {
-        return run_node_shell(cfg, &binding, false, cancel).await;
+        return run_node_shell(cfg, binding, false, cancel).await;
     }
-    output::line(format_args!("connect with: kleya connect {handle}"))?;
     Ok(0)
 }
 
@@ -485,93 +535,6 @@ fn map_launch_wait_cancel(err: Error, host_id: &str) -> Error {
             |instance| Error::Cancelled { instance },
         ),
         other => other,
-    }
-}
-
-async fn enroll_and_wait_node_ready(
-    cfg: &ParsedConfig,
-    store: &BindingStore,
-    mut binding: HostBinding,
-    pcfg: serde_json::Value,
-    alias: Option<&str>,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> Result<HostBinding> {
-    let mut backoff = BOOTSTRAP_POLL_MIN;
-    let paths = resolve_runtime_paths()?;
-    while binding.state == HostBindingState::Pending {
-        if cancel.is_cancelled() {
-            return Err(Error::UserAborted);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::CloudInitFailed {
-                status: "timed out waiting for Node kleya/core/1 enrollment".into(),
-            });
-        }
-        let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-        let opts = RemoteCoreOptions {
-            provider_config: Some(pcfg.clone()),
-            // `kleya node update` needs a paired Node.
-            allow_revision_mismatch: true,
-            ..RemoteCoreOptions::default()
-        };
-        let fut = bus.try_remote_core(binding.clone(), CoreFrame::Park, opts);
-        let attempt = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(Error::UserAborted),
-            res = fut => res,
-        };
-        match attempt {
-            Ok(Ok(RemoteAnswer {
-                binding: Some(updated),
-                node_revision,
-                ..
-            })) if updated.state == HostBindingState::Paired => {
-                store.save(&updated, alias)?;
-                binding = updated;
-                if node_revision != LOCAL_REVISION && !mismatch_allowed() {
-                    let host_id = &binding.host_id;
-                    let local = LOCAL_REVISION;
-                    return Err(revision_mismatch("kleyad", host_id, &node_revision, local));
-                }
-                break;
-            }
-            _ => {
-                sleep_cancellable(backoff, cancel).await?;
-                backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
-            }
-        }
-    }
-
-    backoff = BOOTSTRAP_POLL_MIN;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(Error::UserAborted);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::CloudInitFailed {
-                status: "timed out waiting for Node bootstrap readiness".into(),
-            });
-        }
-        match open_verified_node_session(cfg, &binding, cancel).await {
-            Ok((mut bus, session_id, _ctrl)) => {
-                let _ = bus.close_session(&session_id).await;
-                return Ok(binding);
-            }
-            Err(e @ (Error::UserAborted | Error::RevisionMismatch { .. })) => return Err(e),
-            Err(_) => {
-                sleep_cancellable(backoff, cancel).await?;
-                backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
-            }
-        }
-    }
-}
-
-async fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> Result<()> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::UserAborted),
-        () = tokio::time::sleep(duration) => Ok(()),
     }
 }
 

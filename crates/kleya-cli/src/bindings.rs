@@ -109,6 +109,13 @@ impl BindingStore {
         Ok(())
     }
 
+    /// The first name that was given to the Node `host_id`, if any.
+    pub fn name_of(&self, host_id: &str) -> Result<Option<String>> {
+        let mut aliases = self.load_aliases()?.into_iter();
+        let found = aliases.find(|(_, id)| id == host_id);
+        Ok(found.map(|(name, _)| name))
+    }
+
     /// Mark every paired binding of the machine behind `binding` as revoked. Goes on after a
     /// failure and returns the first one. Changes nothing for a binding that was never paired.
     pub fn revoke_machine(&self, binding: &HostBinding) -> Result<()> {

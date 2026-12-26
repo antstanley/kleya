@@ -658,6 +658,8 @@ pub enum BusErrorCode {
     Stale,
     /// The remote `kleyad` has another build revision, so it was not asked.
     RevisionMismatch,
+    /// No connection with the remote Node was reached in time, so it has not acted.
+    NoAnswer,
     /// Transport or local I/O error.
     Io,
 }

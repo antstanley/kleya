@@ -787,8 +787,8 @@ impl DaemonCoreHandler {
         }
 
         Err((
-            BusErrorCode::Io,
-            "timed out waiting for authenticated kleya/core/1 session".into(),
+            BusErrorCode::NoAnswer,
+            "no connection with the Node was reached in time".into(),
         ))
     }
 

@@ -126,6 +126,12 @@ pub const NODE_REVISION_REFUSAL_SECONDS: u64 = 3;
 /// CLI: wait for a Node to say whether it is ready. Its slowest probe asks systemd for six units,
 /// with 5 s for each.
 pub const NODE_READY_REPLY_SECONDS_MAX: u64 = 45;
+/// CLI: `kleya launch` says at least this often why it still waits.
+pub const LAUNCH_PROGRESS_SECONDS: u64 = 60;
+/// CLI: a command says after this time that it waits for a Node to answer.
+pub const NODE_WAIT_HINT_SECONDS: u64 = 3;
+/// CLI: paired Nodes that `kleya list` names because the answer of the provider lacks them.
+pub const LIST_MISSING_NODES_MAX: usize = 10;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -173,6 +179,9 @@ const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
 const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
 const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS);
+const _: () = assert!(LAUNCH_PROGRESS_SECONDS < CLOUD_INIT_TIMEOUT_SECONDS);
+const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODE_READY_REPLY_SECONDS_MAX);
+const _: () = assert!(LIST_MISSING_NODES_MAX > 0);
 
 #[cfg(test)]
 mod tests {
