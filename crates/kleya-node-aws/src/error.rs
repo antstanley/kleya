@@ -30,6 +30,34 @@ pub enum AwsPluginError {
     /// Required SSM parameter was not found or had no value.
     #[error("ssm parameter not found: {0}")]
     SsmMissing(String),
+    /// AWS has no room for the instance now. Nothing was started.
+    #[error("{0}")]
+    Capacity(String),
+    /// A quota of the account is reached. Nothing was started.
+    #[error("{0}")]
+    Quota(String),
+    /// A step failed after or before another one, so the operator has to know what is left.
+    #[error("{state}: {source}")]
+    Unfinished {
+        /// What exists now, and what to do about it.
+        state: String,
+        /// Why the step failed.
+        source: Box<AwsPluginError>,
+    },
+    /// The Node is terminated, but its spot request had started another instance before.
+    #[error(
+        "{ended} is terminated and its spot request has ended, but the request had already \
+         started {other} in its place, which still costs money. If you do not need it, run: \
+         {way_on}"
+    )]
+    Replaced {
+        /// The instance that is terminated.
+        ended: String,
+        /// The instance that is still there.
+        other: String,
+        /// The command that terminates it.
+        way_on: String,
+    },
     /// Upstream AWS SDK failure with flattened cause chain.
     #[error("aws sdk: {}", causes(.0))]
     Sdk(#[source] BoxError),
@@ -41,16 +69,30 @@ impl AwsPluginError {
         Self::Sdk(Box::new(err))
     }
 
+    /// Say what this failure leaves behind.
+    #[must_use]
+    pub fn leaving(self, state: String) -> Self {
+        Self::Unfinished {
+            state,
+            source: Box::new(self),
+        }
+    }
+
     /// Map this error to a stable `node-provider/v1` [`ProviderErrorCode`].
     #[must_use]
-    pub const fn code(&self) -> ProviderErrorCode {
+    pub fn code(&self) -> ProviderErrorCode {
         match self {
             Self::ConfigInvalid(_) => ProviderErrorCode::ConfigInvalid,
             Self::NotFound(_) | Self::SsmMissing(_) => ProviderErrorCode::NotFound,
             Self::Timeout(_) => ProviderErrorCode::Timeout,
             Self::Unmanaged(_) => ProviderErrorCode::Unmanaged,
             Self::Cancelled(_) => ProviderErrorCode::Cancelled,
-            Self::MissingField(_) | Self::Sdk(_) => ProviderErrorCode::Provider,
+            Self::Capacity(_) => ProviderErrorCode::Capacity,
+            Self::Quota(_) => ProviderErrorCode::Quota,
+            Self::Unfinished { source, .. } => source.code(),
+            Self::Replaced { .. } | Self::MissingField(_) | Self::Sdk(_) => {
+                ProviderErrorCode::Provider
+            }
         }
     }
 
@@ -144,6 +186,21 @@ mod tests {
             AwsPluginError::MissingField("id").code(),
             ProviderErrorCode::Provider
         );
+        assert_eq!(
+            AwsPluginError::Capacity("full".into()).code(),
+            ProviderErrorCode::Capacity
+        );
+        assert_eq!(
+            AwsPluginError::Quota("reached".into()).code(),
+            ProviderErrorCode::Quota
+        );
+    }
+
+    #[test]
+    fn a_failure_that_leaves_something_keeps_its_code_and_cause() {
+        let err = AwsPluginError::Timeout("late".into()).leaving("the Node still runs".into());
+        assert_eq!(err.code(), ProviderErrorCode::Timeout);
+        assert_eq!(err.sanitized_message(), "the Node still runs: late");
     }
 
     #[test]

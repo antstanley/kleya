@@ -634,6 +634,96 @@ done
     );
 }
 
+/// `kleya launch --dry-run` with a plugin that keeps the request in `request` and gives `reply`.
+fn dry_launch(reply: &str, args: &[&str]) -> (std::process::Output, String) {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let request = tmp.path().join("request");
+    let script = format!(
+        "read -r line\nprintf '%s' \"$line\" > '{}'\necho '{reply}'\n",
+        request.display()
+    );
+    write_exec(&bin_dir.join("kleya-node-mock"), &script);
+    let out = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(["--provider", "mock", "launch", "--dry-run"])
+        .args(["--enrollment", "fingerprint"])
+        .args(args)
+        .output()
+        .unwrap();
+    (out, fs::read_to_string(request).unwrap_or_default())
+}
+
+#[test]
+fn launch_passes_the_disk_on_and_refuses_a_size_out_of_range() {
+    let planned = r#"{"kind":"launched","id":1,"dry_run_summary":"plan","node":null}"#;
+    for (size, sent) in [("1", 1), ("200", 200), ("65536", 65_536)] {
+        let (out, request) = dry_launch(planned, &["--disk", size]);
+        assert_eq!(out.status.code(), Some(0), "{size}");
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["spec"]["disk_gib"], sent);
+    }
+    let (out, request) = dry_launch(planned, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!request.contains("disk_gib"), "{request}");
+
+    for size in ["0", "65537", "-1", "100GB"] {
+        let disk = format!("--disk={size}");
+        let (out, request) = dry_launch(planned, &[&disk]);
+        assert_eq!(out.status.code(), Some(2), "{size}");
+        assert_eq!(request, "", "the plugin was started for {size}");
+    }
+}
+
+#[test]
+fn capacity_and_quota_have_exit_codes_of_their_own() {
+    for (code, status) in [("capacity", 71), ("quota", 72), ("provider", 70)] {
+        let reply =
+            format!(r#"{{"kind":"error","id":1,"code":"{code}","message":"the reason of AWS"}}"#);
+        let (out, _) = dry_launch(&reply, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{code}: {stderr}");
+        assert!(stderr.contains("the reason of AWS"), "{stderr}");
+        assert_eq!(out.stdout, b"");
+    }
+}
+
+#[test]
+fn an_interrupted_termination_says_that_it_may_have_happened() {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let asked = tmp.path().join("asked");
+    let script = format!(
+        "read -r line\necho '{}'\nread -r line\ntouch '{}'\nread -r line\n",
+        r#"{"kind":"node","id":1,"node":{"provider":"mock","scope":"lab","node_id":"node-1","name":"one","state":"running","managed":true}}"#,
+        asked.display()
+    );
+    write_exec(&bin_dir.join("kleya-node-mock"), &script);
+    let child = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(["--provider", "mock", "terminate", "node-1", "--yes"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !asked.exists() {
+        assert!(std::time::Instant::now() < deadline, "never asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(10), "{stderr}");
+    assert!(
+        stderr.contains("the Node may be gone all the same") && stderr.contains("kleya list"),
+        "{stderr}"
+    );
+}
+
 /// The units of a Node whose `kleyad` may change none of them.
 struct NoUnits;
 

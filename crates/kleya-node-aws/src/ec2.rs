@@ -5,16 +5,23 @@
 //! launches, and zero legacy SSH keypairs or launch templates.
 
 use crate::{
-    bootstrap::render_encoded_user_data, config::AwsProviderConfig, mapping::map_instance,
+    bootstrap::render_encoded_user_data,
+    config::{check_disk_gib, AwsProviderConfig},
+    mapping::map_instance,
+    purchase::Purchase,
+    refusal::{classify, Wanted},
+    run_request::{self, RunPlan},
+    spot::has_ended,
     AwsPluginError, Result,
 };
-use aws_sdk_ec2::{error::ProvideErrorMetadata, types as e, Client as Ec2Client};
+use aws_sdk_ec2::{
+    error::{ProvideErrorMetadata, SdkError},
+    operation::run_instances::RunInstancesError,
+    types as e, Client as Ec2Client,
+};
 use aws_sdk_ssm::Client as SsmClient;
 use kleya_core::{
-    model::{
-        market::{MarketKind, SpotType},
-        region::{AmiId, SecurityGroupId, SubnetId},
-    },
+    model::region::{AmiId, SecurityGroupId, SubnetId},
     remote::Enrollment,
     util::wait_or_cancel,
 };
@@ -39,6 +46,37 @@ pub struct AwsEc2Provider {
     pub scope: String,
 }
 
+/// Where an instance starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// Subnet of the network interface.
+    pub subnet: SubnetId,
+    /// VPC of the subnet, to which the security group belongs.
+    pub vpc: String,
+    /// Availability zone of the subnet.
+    pub zone: String,
+}
+
+impl Placement {
+    fn of(subnet: &e::Subnet) -> Result<Self> {
+        let id = subnet
+            .subnet_id()
+            .ok_or(AwsPluginError::MissingField("subnet.subnet_id"))?;
+        let vpc = subnet
+            .vpc_id()
+            .filter(|vpc| !vpc.is_empty())
+            .ok_or(AwsPluginError::MissingField("subnet.vpc_id"))?;
+        let zone = subnet
+            .availability_zone()
+            .ok_or(AwsPluginError::MissingField("subnet.availability_zone"))?;
+        Ok(Self {
+            subnet: SubnetId::new(id)?,
+            vpc: vpc.to_owned(),
+            zone: zone.to_owned(),
+        })
+    }
+}
+
 fn filter(key: &str, value: &str) -> e::Filter {
     e::Filter::builder().name(key).values(value).build()
 }
@@ -58,7 +96,7 @@ fn resolve_enrollment_profile_arn(enrollment: Enrollment) -> Result<Option<Strin
     Ok(Some(arn))
 }
 
-fn has_code<E, R>(err: &aws_sdk_ec2::error::SdkError<E, R>, code: &str) -> bool
+pub(crate) fn has_code<E, R>(err: &SdkError<E, R>, code: &str) -> bool
 where
     E: ProvideErrorMetadata,
 {
@@ -78,14 +116,42 @@ fn is_not_found_error(err: &AwsPluginError) -> bool {
     }
 }
 
+/// Say what a failed `RunInstances` leaves behind.
+///
+/// AWS has refused the request if it answered with a client error. Any other failure can hide an
+/// instance that runs.
+fn launch_failure(err: SdkError<RunInstancesError>, wanted: &Wanted<'_>) -> AwsPluginError {
+    if let Some(refused) = classify(err.code(), err.message(), wanted) {
+        return refused;
+    }
+    let refused = matches!(&err, SdkError::ConstructionFailure(_))
+        || err
+            .raw_response()
+            .is_some_and(|response| response.status().is_client_error());
+    let failure = AwsPluginError::sdk(err);
+    if refused {
+        failure
+    } else {
+        maybe_started(failure)
+    }
+}
+
+fn maybe_started(failure: AwsPluginError) -> AwsPluginError {
+    failure.leaving(
+        "a Node may have been started all the same: look for it with `kleya list`, and terminate \
+         it if it is not wanted"
+            .into(),
+    )
+}
+
 /// Deterministically select the preferred subnet by `(availability_zone, subnet_id)`.
 #[must_use]
-pub fn preferred_subnet(subnets: &[e::Subnet]) -> Option<&str> {
+pub fn preferred_subnet(subnets: &[e::Subnet]) -> Option<&e::Subnet> {
+    let placed = |s: &&e::Subnet| s.availability_zone().is_some() && s.subnet_id().is_some();
     subnets
         .iter()
-        .filter_map(|s| Some((s.availability_zone()?, s.subnet_id()?)))
-        .min()
-        .map(|(_, id)| id)
+        .filter(placed)
+        .min_by_key(|s| (s.availability_zone(), s.subnet_id()))
 }
 
 /// Validate that `kleya-service` belongs to `vpc`, allows zero inbound traffic,
@@ -121,16 +187,20 @@ pub fn validate_service_group(group: &e::SecurityGroup, vpc: &str) -> Result<Sec
 
 /// Build an encrypted root [`e::BlockDeviceMapping`] from `ec2:DescribeImages` metadata.
 ///
-/// Preserves the AMI's `RootDeviceName` and root EBS defaults (`VolumeSize`,
-/// `VolumeType`, `Iops`, `Throughput`) while forcing `Encrypted = true`,
+/// Preserves the AMI's `RootDeviceName` and root EBS defaults (`VolumeType`, `Iops`,
+/// `Throughput`) while setting `VolumeSize` to `disk_gib`, forcing `Encrypted = true`,
 /// `DeleteOnTermination = true`, and omitting `KmsKeyId` (selecting AWS-managed `aws/ebs`).
 ///
 /// # Errors
 ///
-/// Returns [`AwsPluginError::MissingField`] if the AMI omits `RootDeviceName`.
+/// Returns [`AwsPluginError::MissingField`] if the AMI omits `RootDeviceName`, and
+/// [`AwsPluginError::ConfigInvalid`] if `disk_gib` is out of range or smaller than the AMI.
 pub fn build_encrypted_root_block_device_mapping(
     image: &e::Image,
+    disk_gib: u32,
 ) -> Result<e::BlockDeviceMapping> {
+    let volume_size = i32::try_from(check_disk_gib(disk_gib)?)
+        .map_err(|_| AwsPluginError::ConfigInvalid("disk_gib is too large".into()))?;
     let root_name = image
         .root_device_name()
         .filter(|s| !s.is_empty())
@@ -142,14 +212,20 @@ pub fn build_encrypted_root_block_device_mapping(
         .find(|m| m.device_name() == Some(root_name))
         .and_then(e::BlockDeviceMapping::ebs);
 
+    let image_size = existing_ebs.and_then(e::EbsBlockDevice::volume_size);
+    if let Some(needed) = image_size.filter(|needed| *needed > volume_size) {
+        return Err(AwsPluginError::ConfigInvalid(format!(
+            "a disk of {disk_gib} GiB is too small for the AMI, which needs {needed} GiB: \
+             pass --disk {needed} or more, or set disk_gib in [providers.aws]"
+        )));
+    }
+
     let mut ebs = e::EbsBlockDevice::builder()
+        .volume_size(volume_size)
         .encrypted(true)
         .delete_on_termination(true);
 
     if let Some(src) = existing_ebs {
-        if let Some(size) = src.volume_size() {
-            ebs = ebs.volume_size(size);
-        }
         if let Some(vtype) = src.volume_type() {
             ebs = ebs.volume_type(vtype.clone());
         }
@@ -226,6 +302,7 @@ impl AwsEc2Provider {
     pub async fn resolve_encrypted_root_mapping(
         &self,
         ami_id: &AmiId,
+        disk_gib: u32,
     ) -> Result<e::BlockDeviceMapping> {
         let out = self
             .ec2
@@ -246,7 +323,7 @@ impl AwsEc2Provider {
             .images()
             .first()
             .ok_or_else(|| AwsPluginError::NotFound(format!("AMI {ami_id} not found")))?;
-        build_encrypted_root_block_device_mapping(image)
+        build_encrypted_root_block_device_mapping(image, disk_gib)
     }
 
     /// Resolve the default VPC's deterministic preferred subnet.
@@ -254,7 +331,7 @@ impl AwsEc2Provider {
     /// # Errors
     ///
     /// Returns [`AwsPluginError::NotFound`] if no default VPC or subnet exists.
-    pub async fn resolve_default_subnet(&self) -> Result<SubnetId> {
+    pub async fn resolve_default_placement(&self) -> Result<Placement> {
         let vpcs = self
             .ec2
             .describe_vpcs()
@@ -276,13 +353,30 @@ impl AwsEc2Provider {
             .send()
             .await
             .map_err(AwsPluginError::sdk)?;
-        let id = preferred_subnet(subs.subnets()).ok_or_else(|| {
+        let subnet = preferred_subnet(subs.subnets()).ok_or_else(|| {
             AwsPluginError::NotFound(format!(
                 "no subnet in default VPC of region {}",
                 self.region
             ))
         })?;
-        Ok(SubnetId::new(id)?)
+        Placement::of(subnet)
+    }
+
+    /// Resolve the configured subnet, or else the one of the default VPC.
+    async fn resolve_placement(&self, cfg: &AwsProviderConfig) -> Result<Placement> {
+        let Some(configured) = &cfg.subnet_id else {
+            return self.resolve_default_placement().await;
+        };
+        let subnet = SubnetId::new(configured)?;
+        let out = self
+            .ec2
+            .describe_subnets()
+            .subnet_ids(subnet.as_str())
+            .send()
+            .await
+            .map_err(AwsPluginError::sdk)?;
+        let found = out.subnets().first();
+        Placement::of(found.ok_or(AwsPluginError::MissingField("subnet"))?)
     }
 
     async fn find_service_group(&self, name: &str, vpc: &str) -> Result<Option<SecurityGroupId>> {
@@ -303,27 +397,14 @@ impl AwsEc2Provider {
         }
     }
 
-    /// Reuse or create the zero-ingress `kleya-service` security group in `subnet`'s VPC.
+    /// Reuse or create the zero-ingress `kleya-service` security group in `vpc`.
+    ///
+    /// A new group gets kleya's tags in the call that creates it.
     ///
     /// # Errors
     ///
     /// Returns [`AwsPluginError::ConfigInvalid`] if an existing group permits ingress.
-    pub async fn ensure_service_security_group(
-        &self,
-        subnet: &SubnetId,
-    ) -> Result<SecurityGroupId> {
-        let out = self
-            .ec2
-            .describe_subnets()
-            .subnet_ids(subnet.as_str())
-            .send()
-            .await
-            .map_err(AwsPluginError::sdk)?;
-        let vpc = out
-            .subnets()
-            .first()
-            .and_then(e::Subnet::vpc_id)
-            .ok_or(AwsPluginError::MissingField("subnet.vpc_id"))?;
+    pub async fn ensure_service_security_group(&self, vpc: &str) -> Result<SecurityGroupId> {
         if let Some(group) = self
             .find_service_group(SERVICE_SECURITY_GROUP_NAME, vpc)
             .await?
@@ -336,6 +417,10 @@ impl AwsEc2Provider {
             .vpc_id(vpc)
             .group_name(SERVICE_SECURITY_GROUP_NAME)
             .description("Kleya outbound-only service")
+            .tag_specifications(run_request::tags_of(
+                e::ResourceType::SecurityGroup,
+                SERVICE_SECURITY_GROUP_NAME,
+            ))
             .send()
             .await;
         if let Err(err) = created {
@@ -363,118 +448,66 @@ impl AwsEc2Provider {
     ) -> Result<LaunchOutcome> {
         spec.validate()?;
         cfg.validate()?;
+        let purchase = Purchase::resolve(spec.market, cfg)?;
+        let disk_gib = check_disk_gib(spec.disk_gib.unwrap_or(cfg.disk_gib))?;
         let user_data_b64 = render_encoded_user_data(spec, cfg)?;
         let ami_id = self.resolve_ami(cfg).await?;
-        let root_mapping = self.resolve_encrypted_root_mapping(&ami_id).await?;
-        let subnet_id = match &cfg.subnet_id {
-            Some(s) => SubnetId::new(s)?,
-            None => self.resolve_default_subnet().await?,
-        };
+        let root_mapping = self
+            .resolve_encrypted_root_mapping(&ami_id, disk_gib)
+            .await?;
+        let placement = self.resolve_placement(cfg).await?;
         let instance_type = spec.instance_type.as_deref().unwrap_or(&cfg.instance_type);
-        let market = spec.market.unwrap_or(cfg.market);
         let profile_arn = resolve_enrollment_profile_arn(spec.enrollment)?;
 
         if spec.dry_run {
             let root_dev = root_mapping.device_name().unwrap_or("root");
             return Ok(LaunchOutcome::DryRun(format!(
-                "dry-run aws launch name={} region={} instance_type={} market={market:?} ami={ami_id} subnet={subnet_id} root={root_dev}(encrypted=true,delete_on_termination=true)",
-                spec.name, self.region, instance_type
+                "dry-run aws launch name={} region={} zone={} instance_type={instance_type} \
+                 market={} disk_gib={disk_gib} ami={ami_id} subnet={} \
+                 root={root_dev}(encrypted=true,delete_on_termination=true)",
+                spec.name,
+                self.region,
+                placement.zone,
+                purchase.market(),
+                placement.subnet,
             )));
         }
 
-        let sg_id = self.ensure_service_security_group(&subnet_id).await?;
-        self.submit_run_instances(
-            spec,
-            cfg,
-            &ami_id,
-            &subnet_id,
-            &sg_id,
-            root_mapping,
+        let plan = RunPlan {
+            name: &spec.name,
+            launch_nonce: &spec.launch_nonce,
+            ami_id,
             instance_type,
-            market,
+            purchase,
+            subnet_id: placement.subnet.as_str(),
+            security_group: self.ensure_service_security_group(&placement.vpc).await?,
+            root_mapping,
             profile_arn,
             user_data_b64,
-        )
-        .await
+        };
+        self.start(plan, &placement.zone).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn submit_run_instances(
-        &self,
-        spec: &NodeLaunchSpec,
-        cfg: &AwsProviderConfig,
-        ami_id: &AmiId,
-        subnet_id: &SubnetId,
-        sg_id: &SecurityGroupId,
-        root_mapping: e::BlockDeviceMapping,
-        instance_type: &str,
-        market: MarketKind,
-        profile_arn: Option<String>,
-        user_data_b64: String,
-    ) -> Result<LaunchOutcome> {
-        let tags = [
-            ("Name", spec.name.as_str()),
-            ("kleya:managed", "true"),
-            ("kleya:transport", "iroh"),
-        ]
-        .map(|(k, v)| e::Tag::builder().key(k).value(v).build());
-
-        let mut run = self
-            .ec2
-            .run_instances()
-            .min_count(1)
-            .max_count(1)
-            .image_id(ami_id.as_str())
-            .instance_type(e::InstanceType::from(instance_type))
-            .subnet_id(subnet_id.as_str())
-            .security_group_ids(sg_id.as_str())
-            .block_device_mappings(root_mapping)
-            .client_token(&spec.launch_nonce)
-            .user_data(user_data_b64)
-            .metadata_options(
-                e::InstanceMetadataOptionsRequest::builder()
-                    .http_tokens(e::HttpTokensState::Required)
-                    .http_endpoint(e::InstanceMetadataEndpointState::Enabled)
-                    .build(),
-            )
-            .tag_specifications(
-                e::TagSpecification::builder()
-                    .resource_type(e::ResourceType::Instance)
-                    .set_tags(Some(tags.into()))
-                    .build(),
-            );
-
-        if let Some(arn) = profile_arn {
-            run = run.iam_instance_profile(
-                e::IamInstanceProfileSpecification::builder()
-                    .arn(arn)
-                    .build(),
-            );
-        }
-        if market == MarketKind::Spot {
-            let options = match cfg.spot_type {
-                SpotType::Persistent => e::SpotMarketOptions::builder()
-                    .spot_instance_type(e::SpotInstanceType::Persistent)
-                    .instance_interruption_behavior(e::InstanceInterruptionBehavior::Stop),
-                SpotType::OneTime => {
-                    e::SpotMarketOptions::builder().spot_instance_type(e::SpotInstanceType::OneTime)
-                }
-            };
-            run = run.instance_market_options(
-                e::InstanceMarketOptionsRequest::builder()
-                    .market_type(e::MarketType::Spot)
-                    .spot_options(options.build())
-                    .build(),
-            );
-        }
-
-        let out = run.send().await.map_err(AwsPluginError::sdk)?;
-        let [instance] = out.instances() else {
-            return Err(AwsPluginError::MissingField(
-                "exactly one launched instance",
-            ));
+    /// Start the instance. A failure says whether one can run all the same.
+    async fn start(&self, plan: RunPlan<'_>, zone: &str) -> Result<LaunchOutcome> {
+        let wanted = Wanted {
+            instance_type: plan.instance_type,
+            purchase: plan.purchase,
+            region: &self.region,
+            zone,
+            name: plan.name,
         };
-        Ok(LaunchOutcome::Created(map_instance(instance, &self.scope)?))
+        let out = run_request::build(&self.ec2, plan)
+            .send()
+            .await
+            .map_err(|err| launch_failure(err, &wanted))?;
+        let [instance] = out.instances() else {
+            return Err(maybe_started(AwsPluginError::MissingField(
+                "exactly one launched instance",
+            )));
+        };
+        let node = map_instance(instance, &self.scope).map_err(maybe_started)?;
+        Ok(LaunchOutcome::Created(node))
     }
 
     /// List Kleya-managed EC2 instances, optionally filtered by exact `Name` tag.
@@ -511,6 +544,11 @@ impl AwsEc2Provider {
     ///
     /// Returns [`AwsPluginError::NotFound`] if the instance does not exist.
     pub async fn describe(&self, node_id: &ProviderNodeId) -> Result<ProviderNode> {
+        let instance = self.describe_instance(node_id).await?;
+        map_instance(&instance, &self.scope)
+    }
+
+    async fn describe_instance(&self, node_id: &ProviderNodeId) -> Result<e::Instance> {
         let out = self
             .ec2
             .describe_instances()
@@ -529,17 +567,16 @@ impl AwsEc2Provider {
                     AwsPluginError::sdk(err)
                 }
             })?;
-        let instance = out
-            .reservations()
+        out.reservations()
             .first()
             .and_then(|r| r.instances().first())
+            .cloned()
             .ok_or_else(|| {
                 AwsPluginError::NotFound(format!(
                     "instance {} not found in {}",
                     node_id, self.region
                 ))
-            })?;
-        map_instance(instance, &self.scope)
+            })
     }
 
     /// Recover instances launched with a matching idempotency `launch_nonce` (`client-token`).
@@ -644,24 +681,76 @@ impl AwsEc2Provider {
 
     /// Authoritatively terminate a Kleya-managed EC2 instance by ID.
     ///
+    /// Cancels its spot request first, because AWS answers the end of an instance with a new one
+    /// while a persistent request is open. Repeating a call that failed completes it.
+    ///
     /// # Errors
     ///
     /// Returns [`AwsPluginError::NotFound`] if the instance does not exist,
-    /// [`AwsPluginError::Unmanaged`] if it lacks `kleya:managed=true`, or SDK errors.
+    /// [`AwsPluginError::Unmanaged`] if it lacks `kleya:managed=true`, or SDK errors. Each says
+    /// what still runs.
     pub async fn terminate(&self, node_id: &ProviderNodeId) -> Result<()> {
-        let node = self.describe(node_id).await?;
-        if !node.managed {
+        let instance = self.describe_instance(node_id).await?;
+        if !map_instance(&instance, &self.scope)?.managed {
             return Err(AwsPluginError::Unmanaged(format!(
                 "instance {node_id} is not managed by kleya"
             )));
         }
-        self.ec2
+        let ended = self.end_spot_request(&instance).await.map_err(|err| {
+            let request = instance.spot_instance_request_id().unwrap_or("unknown");
+            err.leaving(format!(
+                "{node_id} was not terminated, because it is not certain that its spot request \
+                 {request} starts no other instance"
+            ))
+        })?;
+        let answer = self
+            .ec2
             .terminate_instances()
             .instance_ids(node_id.as_str())
             .send()
-            .await
-            .map_err(AwsPluginError::sdk)?;
-        Ok(())
+            .await;
+        if let Err(err) = answer {
+            let cancelled = ended.cancelled.map_or_else(String::new, |request| {
+                format!("the spot request {request} is cancelled, but ")
+            });
+            return Err(AwsPluginError::sdk(err).leaving(format!(
+                "{cancelled}{node_id} may still run: repeat the command"
+            )));
+        }
+        match ended.replacement {
+            Some(other) => self.check_replacement(node_id, &other).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Name the instance that a spot request had started in place of `ended`, unless it has
+    /// ended too. It is not touched: nobody asked for its end.
+    async fn check_replacement(
+        &self,
+        ended: &ProviderNodeId,
+        other: &ProviderNodeId,
+    ) -> Result<()> {
+        assert_ne!(ended, other, "a replacement is another instance");
+        // One that cannot be read is named as well: it can be too new to be shown.
+        let found = self.describe_instance(other).await.ok();
+        if found.as_ref().is_some_and(has_ended) {
+            return Ok(());
+        }
+        // AWS does not promise it the tags of a Node, and `kleya` refuses one without them.
+        let managed = found
+            .and_then(|instance| map_instance(&instance, &self.scope).ok())
+            .is_some_and(|node| node.managed);
+        let way_on = if managed {
+            format!("kleya terminate {other}")
+        } else {
+            let region = &self.region;
+            format!("aws ec2 terminate-instances --region {region} --instance-ids {other}")
+        };
+        Err(AwsPluginError::Replaced {
+            ended: ended.as_str().to_owned(),
+            other: other.as_str().to_owned(),
+            way_on,
+        })
     }
 }
 
@@ -692,13 +781,13 @@ mod tests {
             )
             .build();
 
-        let mapping = build_encrypted_root_block_device_mapping(&img).unwrap();
+        let mapping = build_encrypted_root_block_device_mapping(&img, 100).unwrap();
         assert_eq!(mapping.device_name(), Some("/dev/xvda"));
         let ebs = mapping.ebs().unwrap();
         assert_eq!(ebs.encrypted(), Some(true));
         assert_eq!(ebs.delete_on_termination(), Some(true));
         assert!(ebs.kms_key_id().is_none());
-        assert_eq!(ebs.volume_size(), Some(30));
+        assert_eq!(ebs.volume_size(), Some(100));
         assert_eq!(ebs.volume_type(), Some(&e::VolumeType::Gp3));
         assert_eq!(ebs.iops(), Some(3000));
         assert_eq!(ebs.throughput(), Some(125));
@@ -710,7 +799,7 @@ mod tests {
             .image_id("ami-0123456789abcdef0")
             .root_device_name("/dev/nvme0n1")
             .build();
-        let mapping = build_encrypted_root_block_device_mapping(&minimal).unwrap();
+        let mapping = build_encrypted_root_block_device_mapping(&minimal, 8).unwrap();
         assert_eq!(mapping.device_name(), Some("/dev/nvme0n1"));
         let ebs = mapping.ebs().unwrap();
         assert_eq!(ebs.encrypted(), Some(true));
@@ -720,7 +809,30 @@ mod tests {
         let broken = e::Image::builder()
             .image_id("ami-0123456789abcdef0")
             .build();
-        assert!(build_encrypted_root_block_device_mapping(&broken).is_err());
+        assert!(build_encrypted_root_block_device_mapping(&broken, 8).is_err());
+    }
+
+    #[test]
+    fn a_disk_may_not_be_smaller_than_the_image() {
+        let root = e::EbsBlockDevice::builder().volume_size(30).build();
+        let image = e::Image::builder()
+            .root_device_name("/dev/xvda")
+            .block_device_mappings(
+                e::BlockDeviceMapping::builder()
+                    .device_name("/dev/xvda")
+                    .ebs(root)
+                    .build(),
+            )
+            .build();
+        for gib in [30, 31, 16_383, 16_384] {
+            let mapping = build_encrypted_root_block_device_mapping(&image, gib).unwrap();
+            let size = mapping.ebs().unwrap().volume_size().unwrap();
+            assert_eq!(size, i32::try_from(gib).unwrap());
+        }
+        let err = build_encrypted_root_block_device_mapping(&image, 29).unwrap_err();
+        assert_eq!(err.code(), node_core::ProviderErrorCode::ConfigInvalid);
+        assert!(err.to_string().contains("--disk 30"), "{err}");
+        assert!(build_encrypted_root_block_device_mapping(&image, 16_385).is_err());
     }
 
     #[test]
@@ -755,9 +867,15 @@ mod tests {
             sub("eu-west-1a", "subnet-00000003"),
             sub("eu-west-1a", "subnet-00000002"),
         ];
-        assert_eq!(preferred_subnet(&list), Some("subnet-00000002"));
+        assert_eq!(
+            preferred_subnet(&list).and_then(e::Subnet::subnet_id),
+            Some("subnet-00000002")
+        );
         list.reverse();
-        assert_eq!(preferred_subnet(&list), Some("subnet-00000002"));
-        assert_eq!(preferred_subnet(&[]), None);
+        assert_eq!(
+            preferred_subnet(&list).and_then(e::Subnet::subnet_id),
+            Some("subnet-00000002")
+        );
+        assert!(preferred_subnet(&[]).is_none());
     }
 }

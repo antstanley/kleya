@@ -38,6 +38,13 @@
     },
     {
       "id": 5,
+      "name": "disk-size-and-capacity-error",
+      "prompt": "i need an aws node to build chromium, so give it plenty of disk, like 400 gigs. last time i tried `kleya launch` it just exited 71 — what does that mean, and is something still running that i pay for?",
+      "expected_output": "Should: (1) launch with `kleya launch --disk 400` and a suitable `--instance-type`, noting that the default is 100 GiB, that the disk is billed while the Node exists, and that `kleya` cannot resize it later; (2) explain that exit `71` means that AWS had no capacity for that size, market and zone, and that nothing was started; (3) offer to retry later, another `--instance-type`, `--market on-demand` with its higher price, or a `subnet_id` in another zone, and ask before choosing the more expensive market; (4) distinguish `72`, a quota for which retrying does not help. Should NOT invent flags such as `--zone` or `--volume-size`, or loop on retries.",
+      "files": []
+    },
+    {
+      "id": 6,
       "name": "write-and-check-a-library",
       "prompt": "i want the same docs mcp server (https://mcp.example.com/docs, needs a bearer token) and our review skill in claude code and codex. can you set that up as a kleya library called team and put it on my node dev?",
       "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, and run `kleya library check team`. Should say that this release cannot install a Library on a Node, and has no command that stores or delivers the token, and must NOT invent `kleya library attach`, `kleya creds` or a `kleya launch` flag for it.",
