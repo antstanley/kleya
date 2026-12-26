@@ -16,9 +16,11 @@
 
 3. Run `kleya space mount <name>`. It goes on with the store where it is, and `kleya` no longer needs the variable. To move the store elsewhere, change the line and run `kleya space store move <name>`.
 
-If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again.
+If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again. Edits in it that were not in the bucket are then in quarantine, because the first mount has taken their workspace over. The mount names them, and `kleya space quarantine restore` brings them back.
 
 **A mount right after an unmount works.** `kleya space mount` failed with `did not start within 5s` if the `kleya-spaced` of the unmounted Space had not quite ended. It now waits for that one. If `kleya-spaced` cannot start, the command says why at once.
+
+**Edits in quarantine are named.** If edits of a host are in `ws/.quarantine/` and not restored, `kleya space mount`, `ws attach`, `attach --node`, `node harness --space` and `status` now say so on stderr, with the commands that [bring them back](docs/spaces.md#getting-edits-back-from-a-quarantine). `status --json` has them as `quarantines`. Only `unmount` mentioned a quarantine until now.
 
 `kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
 

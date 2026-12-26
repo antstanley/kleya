@@ -142,6 +142,7 @@ async fn assert_only_the_store_is_reported(t: &Timed, node: &Node, daemon: &Runn
         stuck_mount: None,
         lost_writes: None,
         store_dir: Some(node.place().display().to_string()),
+        quarantines: None,
     };
     assert_eq!(send(daemon, &STATUS).await, expected);
 }

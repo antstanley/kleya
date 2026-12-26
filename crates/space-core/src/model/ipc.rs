@@ -17,6 +17,7 @@ use crate::{
         mount_support::MountSupport,
         quarantine::{
             QuarantineId, QuarantineInfo, QuarantineName, RefusedQuarantine, RestoreReport,
+            UnrestoredQuarantines,
         },
         records::{HybridSigningPublicKey, SealedCredentials, SpaceConfig, SpaceGrant},
     },
@@ -461,6 +462,10 @@ pub enum SpaceIpcResponse {
         /// The place of the local store. A daemon of an earlier version does not send it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         store_dir: Option<String>,
+        /// Quarantines of this host that are not restored. Absent while the Space is not attached,
+        /// and from a daemon of an earlier version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quarantines: Option<UnrestoredQuarantines>,
     },
     /// Answer to [`SpaceIpcRequest::UseStoreDir`]. Places are paths of `<dir>/<space>`.
     StorePlace {
@@ -627,10 +632,18 @@ impl SpaceIpcResponse {
             }
             Self::CommitVerified { author, .. } => author.validate()?,
             Self::Status {
-                durability: Some(durability),
+                durability,
+                quarantines,
                 ..
+            } => {
+                durability
+                    .as_ref()
+                    .map_or(Ok(()), DurabilityStatus::validate)?;
+                quarantines
+                    .as_ref()
+                    .map_or(Ok(()), UnrestoredQuarantines::validate)?;
             }
-            | Self::Unmounted {
+            Self::Unmounted {
                 durability: Some(durability),
                 ..
             } => durability.validate()?,

@@ -394,6 +394,7 @@ mod tests {
             stuck_mount: None,
             lost_writes: None,
             store_dir: None,
+            quarantines: None,
         };
         let edited = || {
             Some(status(

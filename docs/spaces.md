@@ -667,6 +667,7 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    ```
    This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there may be no quarantine. `ws/<ws>/` then shows the other host's version.
 3. The quarantine stays, on this host and in the bucket, also after an unmount or a restart, until you delete it.
+4. Every `kleya space mount`, `ws attach` and `attach` names the quarantines of that host that you have not restored, with the command that brings each back. `kleya space status` does too.
 
 The quarantine always has every edit that was not stored in the workspace before the other host took it. Files without such edits can be only references to the last snapshot that your host stored, which the other host started from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
 

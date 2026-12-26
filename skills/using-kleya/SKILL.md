@@ -287,6 +287,8 @@ If `kleya space mount` exits `2` because the local store is not where the config
 
 If every write in a Space fails with `Input/output error` while files can still be read, the disk that holds the local store has reported an error, and Kleya calls nothing stored any more. Tell the user. Do not repeat the writes or use `--discard`. Once the disk is fine, `kleya space unmount <space> --offline` and a new mount bring back what was synced before the error.
 
+If a mount or an attach says on stderr that edits are in quarantine, or `quarantines.count` in `kleya space status <space> --json` is not `0`, a workspace lacks edits that were made on this host. They are not lost. Tell the user, and bring them back with the `kleya space quarantine restore` commands that the message gives, after a look with `--dry-run`. Files that somebody has changed since stay, and yours are put beside them.
+
 If `kleya space status <space> --json` or the output of `kleya space unmount` has `lost_writes`, the grant ended before everything that programs had written was saved. Tell the user what it says, and do not report that work as done. If it has `stuck_mount`, programs can still wait for a mount that was removed by force. Show the user the command that the message gives. It needs `sudo`, so do not run it without asking.
 
 On macOS, `cp -R` into a Space can copy everything and still exit with status 1 and `unable to copy extended attributes`. Repeat it with `cp -X`.

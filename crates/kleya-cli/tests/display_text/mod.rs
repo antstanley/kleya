@@ -428,6 +428,7 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         stuck_mount: None,
         lost_writes: None,
         store_dir: None,
+        quarantines: None,
     };
     let args = ["space", "status", "demo", "--json"];
     let (code, out, err) = host.ask_space(value(&status), &args[..3]).await;

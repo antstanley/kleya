@@ -432,6 +432,7 @@ async fn run_space_ws(action: SpaceWsCommand, cancel: &CancellationToken) -> Res
             output::line(format_args!(
                 "attached workspace '{ws_name}' in space '{space_name}'"
             ))?;
+            status::after_attach(&space_name).await;
             Ok(0)
         }
         SpaceWsCommand::Flush { name, ws } => {

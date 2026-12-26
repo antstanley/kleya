@@ -15,7 +15,7 @@ use space_core::{
     model::{
         Blake3Digest, QuarantineContent, QuarantineId, QuarantineInfo, QuarantineName,
         RefusedQuarantine, RestoreOutcome, RestoreReport, RestoredFile, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, WorkspaceName,
+        SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceName,
     },
 };
 use std::io;
@@ -66,6 +66,90 @@ pub(super) async fn run(action: SpaceQuarantineCommand, cancel: &CancellationTok
             };
             deletion.run(&quarantine, host.as_deref(), cancel).await
         }
+    }
+}
+
+/// What a host says of its own quarantines that are not restored.
+#[derive(Debug, Default)]
+pub(super) struct Unrestored {
+    names: Vec<QuarantineName>,
+    /// How many there are. `None` if there is something, and the daemon is of an earlier version,
+    /// which cannot say what.
+    count: Option<u64>,
+    held: Vec<WorkspaceName>,
+}
+
+impl Unrestored {
+    /// `None` if there is nothing to say.
+    pub(super) fn of(status: &SpaceIpcResponse) -> Option<Self> {
+        let SpaceIpcResponse::Status {
+            leased_workspaces: held,
+            durability,
+            quarantines,
+            ..
+        } = status
+        else {
+            return None;
+        };
+        let held = held.clone();
+        if let Some(all) = quarantines {
+            return (all.count > 0).then(|| Self {
+                names: all.names.clone(),
+                count: Some(all.count),
+                held,
+            });
+        }
+        let areas = &durability.as_ref()?.unpublished_areas;
+        let has_any = areas.contains(&UnpublishedArea::Quarantine);
+        has_any.then(|| Self {
+            held,
+            ..Self::default()
+        })
+    }
+
+    /// Say that the edits are not in their workspace, and how to get them there. `node` is the
+    /// one that has them, if that is not this host.
+    pub(super) fn hint(&self, space: &SpaceName, node: Option<&str>) {
+        for line in self.lines(space, node) {
+            output::hint(line);
+        }
+    }
+
+    fn lines(&self, space: &SpaceName, node: Option<&str>) -> Vec<String> {
+        let list = format!("`kleya space quarantine list {space}`");
+        let restore = format!("kleya space quarantine restore {space}");
+        let (on, there) = match node {
+            Some(node) => (format!(" on node '{node}'"), " there"),
+            None => (String::new(), ""),
+        };
+        let Some(count) = self.count else {
+            return vec![format!(
+                "space '{space}'{on} has edits in quarantine, in ws/.quarantine/ and not in their \
+                 workspace. {list}{there} shows them, and `{restore} <QUARANTINE>`{there} brings \
+                 them back"
+            )];
+        };
+        let named: Vec<String> = self.names.iter().map(|name| format!("'{name}'")).collect();
+        let others = count.saturating_sub(u64::try_from(named.len()).unwrap_or(u64::MAX));
+        let others = match others {
+            0 => String::new(),
+            _ => format!(" and {others} more"),
+        };
+        let first = format!(
+            "space '{space}'{on} has edits in quarantine that are not restored: {}{others}. They \
+             are in ws/.quarantine/, and not in their workspace. {list}{there} shows them",
+            named.join(", ")
+        );
+        let ways = self.names.iter().map(|name| {
+            let workspace = &name.workspace;
+            let before = match node {
+                _ if self.held.contains(workspace) => String::new(),
+                Some(node) => format!("attach '{workspace}' to node '{node}', then "),
+                None => format!("`kleya space ws attach {space} {workspace}`, then "),
+            };
+            format!("to bring '{name}' back: {before}`{restore} {name}`{there}")
+        });
+        std::iter::once(first).chain(ways).collect()
     }
 }
 

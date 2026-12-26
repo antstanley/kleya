@@ -4,6 +4,7 @@ use super::{
     grants::describe_access,
     map_space_ipc_error,
     place::{both_places, Setting},
+    quarantine::Unrestored,
     send_local_space_ipc,
     unmount::hint_each,
     utc,
@@ -138,6 +139,7 @@ fn print_store(
             "grant": null,
             "stuck_mount": null,
             "lost_writes": null,
+            "quarantines": null,
         }))
     } else {
         output::line(format_args!(
@@ -177,6 +179,7 @@ fn print_status(
     places: &Places,
     json: bool,
 ) -> Result<()> {
+    let unrestored = Unrestored::of(&status);
     let SpaceIpcResponse::Status {
         space_name,
         space_id,
@@ -191,6 +194,7 @@ fn print_status(
         stuck_mount,
         lost_writes,
         store_dir: _,
+        quarantines,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -222,6 +226,7 @@ fn print_status(
             "grant": grant.as_deref().map(grant_json),
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
+            "quarantines": quarantines,
         }))?;
         return Ok(());
     }
@@ -250,6 +255,9 @@ fn print_status(
         print_hydration(&hydration)?;
     }
     hint_each([stuck_mount, lost_writes]);
+    if let Some(unrestored) = unrestored {
+        unrestored.hint(space, None);
+    }
     Ok(())
 }
 
@@ -337,15 +345,23 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
     )
 }
 
+/// What a daemon says once it has mounted the Space.
+#[derive(Default)]
+pub(super) struct Mounted {
+    /// The place of its local store.
+    pub(super) store_dir: Option<String>,
+    pub(super) unrestored: Option<Unrestored>,
+}
+
 /// Say what the daemon has noted about earlier mounts, to somebody who has mounted the Space.
 ///
-/// That the daemon does not answer is no reason to fail, because the Space is mounted. Returns the
-/// place of its local store.
-pub(super) async fn after_mount(space: &SpaceName) -> Option<String> {
+/// That the daemon does not answer is no reason to fail, because the Space is mounted.
+pub(super) async fn after_mount(space: &SpaceName) -> Mounted {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
     let answer = send_local_space_ipc(space.as_str(), &request).await;
+    let unrestored = answer.as_ref().ok().and_then(Unrestored::of);
     let Ok(SpaceIpcResponse::Status {
         stuck_mount,
         lost_writes,
@@ -353,10 +369,25 @@ pub(super) async fn after_mount(space: &SpaceName) -> Option<String> {
         ..
     }) = answer
     else {
-        return None;
+        return Mounted::default();
     };
     hint_each([stuck_mount, lost_writes]);
-    store_dir
+    Mounted {
+        store_dir,
+        unrestored,
+    }
+}
+
+/// Say which edits of this host are in quarantine, to somebody who has attached a workspace.
+pub(super) async fn after_attach(space: &SpaceName) {
+    let request = SpaceIpcRequest::Status {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let answer = send_local_space_ipc(space.as_str(), &request).await;
+    let unrestored = answer.ok().as_ref().and_then(Unrestored::of);
+    if let Some(unrestored) = unrestored {
+        unrestored.hint(space, None);
+    }
 }
 
 /// Say which parts of the repository do not travel with a released workspace. That the daemon does

@@ -913,3 +913,67 @@ async fn requests_for_one_quarantine_at_the_same_time_lose_nothing() {
         b.stop().await;
     }
 }
+
+impl Host {
+    /// Quarantines that the status names as not restored.
+    async fn unrestored(&self) -> Vec<String> {
+        let ipc_version = IPC_VERSION_V1;
+        match self.ipc(SpaceIpcRequest::Status { ipc_version }).await {
+            SpaceIpcResponse::Status {
+                quarantines: Some(all),
+                ..
+            } => {
+                assert_eq!(all.names.len() as u64, all.count);
+                all.names.iter().map(ToString::to_string).collect()
+            }
+            other => panic!("expected a status with quarantines, got {other:?}"),
+        }
+    }
+}
+
+/// Only this host is told of it, until everything is back, and also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_names_a_quarantine_until_it_is_restored() {
+    let (lab, mut a, b) = fenced(0xF6).await;
+    let listed = a.listed().await;
+    let name = [listed.id.name.to_string()];
+    assert_eq!(a.unrestored().await, name);
+    assert_eq!(b.unrestored().await, [""; 0]);
+    // What another host restores does not say that this one has it.
+    let side = WorkspaceName::new("side").unwrap();
+    assert_eq!(b.attach(&side, false).await, SpaceIpcResponse::Ok);
+    let restored = b.ask_restore(&listed, "side", false).await;
+    assert!(matches!(
+        restored,
+        SpaceIpcResponse::QuarantineRestored { .. }
+    ));
+    assert_eq!(a.unrestored().await, name);
+
+    a.hold(true).await;
+    a.restore(&listed, true).await;
+    assert_eq!(a.unrestored().await, name);
+    a.crash().await;
+    a.start().await;
+    a.hold(false).await;
+    assert_eq!(a.unrestored().await, name);
+
+    // A restore that is not stored leaves the only copy in the workspace of this host.
+    a.line.before_each(|request| async move {
+        if request.op == Op::Put {
+            Act::Fail
+        } else {
+            Act::Go
+        }
+    });
+    assert!(a.restore(&listed, false).await.not_stored.is_some());
+    assert_eq!(a.unrestored().await, name);
+    a.line.clear();
+    assert!(a.restore(&listed, false).await.is_complete());
+    assert_eq!(a.unrestored().await, [""; 0]);
+    a.deliver_grant().await;
+    assert_eq!(a.unrestored().await, [""; 0]);
+    assert_eq!(a.listed().await.id, listed.id);
+    a.stop().await;
+    b.stop().await;
+    drop(lab);
+}

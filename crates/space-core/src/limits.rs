@@ -425,6 +425,8 @@ pub const ARTIFACT_PAGE_BYTES_MAX: usize = 32_768;
 pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 /// Refused records that one answer with quarantines names.
 pub const REFUSED_QUARANTINES_MAX: usize = 16;
+/// Quarantines that a status names of those that are not restored.
+pub const UNRESTORED_QUARANTINES_MAX: usize = 16;
 /// Longest reason in an answer about a quarantine, in characters.
 pub const QUARANTINE_REASON_CHARS_MAX: usize = 256;
 /// Longest reason why a host cannot mount a Space, in characters.

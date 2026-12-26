@@ -5,6 +5,7 @@ use crate::{
     bench::{finish, Bench, Out},
     nfs_client::RpcClient,
     on_terminal::OnTerminal,
+    store_move::{read, write},
 };
 use async_trait::async_trait;
 use kleya_core::CapabilityName;
@@ -270,6 +271,58 @@ async fn a_new_store_is_named() {
     has(&out, &[&format!("{made}{place} (volume '")]);
     assert!(!out.stderr.contains("XDG_STATE_HOME"), "{out:?}");
     assert!(has_store(&site.disk(0)) && !has_store(&site.state()));
+}
+
+/// The store of an earlier version is found only after a new one has taken the workspace. The user
+/// follows what is printed, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_that_a_mount_finds_in_quarantine_are_named_until_they_are_back() {
+    let mut site = Site::new().await;
+    site.mount().await.exits(0);
+    write(&site, "ws/main/edit.txt", b"mine").await;
+    site.unmount_offline().await;
+    stop(&mut site).await;
+    let below = as_earlier_version(&site).join("kleya/spaces");
+    site.serve();
+    let out = site.mount().await.exits(0);
+    let ways = [
+        "does not have are then in quarantine",
+        "`kleya space quarantine list alpha`",
+        "`kleya space quarantine restore alpha <QUARANTINE>`",
+    ];
+    has(&out, &ways);
+    assert_eq!(site.status().await["quarantines"]["count"], 0);
+    site.run(&["unmount", "alpha"]).await.exits(0);
+    site.restart().await;
+
+    site.set_dir(&below);
+    let name = "main@epoch-1";
+    let restore = format!("to bring '{name}' back: `kleya space quarantine restore alpha {name}`");
+    let lines = [
+        "space 'alpha' has edits in quarantine that are not restored: 'main@epoch-1'. ",
+        "`kleya space quarantine list alpha`",
+        &restore,
+    ];
+    let out = site.mount().await.exits(0);
+    has(&out, &["goes on with what an earlier version"]);
+    has(&out, &lines);
+    assert_eq!(out.stdout.lines().count(), 1, "{out:?}");
+    // Also by a mount that finds it there, by an attach, and by a status.
+    has(&site.mount().await.exits(0), &lines);
+    has(
+        &site.run(&["ws", "attach", "alpha", "main"]).await.exits(0),
+        &lines,
+    );
+    has(&site.run(&["status", "alpha"]).await.exits(0), &lines);
+    let known = &site.status().await["quarantines"];
+    assert_eq!(*known, serde_json::json!({ "names": [name], "count": 1 }));
+
+    let args = ["quarantine", "restore", "alpha", name];
+    site.run(&args).await.exits(0);
+    assert_eq!(read(&site, "ws/main/edit.txt").await, b"mine");
+    let out = site.mount().await.exits(0);
+    assert!(!out.stderr.contains("quarantine"), "{out:?}");
+    assert_eq!(site.status().await["quarantines"]["count"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -672,6 +725,7 @@ pub fn older_status() -> SpaceIpcResponse {
         stuck_mount: None,
         lost_writes: None,
         store_dir: None,
+        quarantines: None,
     }
 }
 

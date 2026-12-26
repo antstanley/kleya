@@ -94,7 +94,7 @@ The first way has `--config` with the file, unless it is the one that `kleya` fi
 
 ```text
 made a new local store for space 'work' at '/Users/me/.config/kleya/spaces/work' (volume '/', apfs, 212 GiB free)
-if an earlier version of Kleya kept a store of it on this host with XDG_STATE_HOME set, that one is still there. To use it, unmount the Space without --offline, set spaces.work.store_dir to '<XDG_STATE_HOME>/kleya/spaces', and mount again
+if an earlier version of Kleya kept a store of it on this host with XDG_STATE_HOME set, that one is still there. To use it, unmount the Space without --offline, set spaces.work.store_dir to '<XDG_STATE_HOME>/kleya/spaces', and mount again. Edits there that the bucket does not have are then in quarantine, if their workspace has been attached with another store since, as by this mount: `kleya space quarantine list work` shows them, and `kleya space quarantine restore work <QUARANTINE>` brings them back
 ```
 
 The place in the first line is the `store_dir` that `Status` has after the attach. If two commands with different settings mount a Space without a store at the same moment, one store is made, at the place that the later comparison has recorded. The command whose setting names another place says so in a warning, and leaves the volume out of its first line.
@@ -202,6 +202,17 @@ A quarantine is named `<ws>@epoch-<E>`, after the workspace and the epoch of the
 `complete` and `edits` are certain for as long as the record exists. The daemon finds the packlet of each chunk in its index, and then lists `packlets/` to see that each of these is there. It does not read the chunks. stderr names what is wrong with an entry, and up to `REFUSED_QUARANTINES_MAX` records that the daemon does not accept, with the reason and the number of all. If a record cannot be reached, the command fails, because the list would not be whole. `--json` emits `JsonList`.
 
 The answer to `list-quarantines` has at most `QUARANTINE_PAGE_BYTES_MAX` of entries, in the order of their identifiers. The next request names the last one. Snapshots are read only for the entries of one answer. `list-quarantines` can name one quarantine, which is how the other two commands find theirs.
+
+**Edits that are not in their workspace are named.** Whoever finds the workspace without them would think that they are lost. After every `kleya space mount`, `ws attach` and `attach --node`, and a `kleya node harness --space`, `kleya` asks for the status and says on stderr which quarantines of that host are not restored, whether this attach or an earlier one has moved the edits there. `kleya space status` says it too:
+
+```text
+space 'work' has edits in quarantine that are not restored: 'main@epoch-3'. They are in ws/.quarantine/, and not in their workspace. `kleya space quarantine list work` shows them
+to bring 'main@epoch-3' back: `kleya space quarantine restore work main@epoch-3`
+```
+
+If the host does not hold the workspace, the second line begins with the command that attaches it. For a Node, both lines name the Node and say that the commands are to be run there. `Status` has them as `quarantines` while the Space is attached: up to `UNRESTORED_QUARANTINES_MAX` names, and the number of all. `status --json` has the same, and `null` if it is not known. A daemon of an earlier version does not send it. If that one has the area `quarantine` in its status, `kleya` gives the commands without a name.
+
+A quarantine counts as restored once a restore on the same host, to any workspace, has ended with exit `0` and without `--dry-run`. The daemon notes that in the local store. If it crashes before that, the quarantine goes on being named, and another restore makes no second copy.
 
 **`quarantine restore`** brings edits back to a workspace that this host holds, by default the one that the quarantine is of. It prints one row for each edited file, up to `RESTORED_PATHS_BYTES_MAX` of them, those that need a look first, and then the numbers of all:
 

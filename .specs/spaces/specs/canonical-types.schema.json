@@ -1277,6 +1277,22 @@
         "host": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
       }
     },
+    "UnrestoredQuarantines": {
+      "description": "Quarantines of one host whose edits no restore there has brought back completely.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["names", "count"],
+      "properties": {
+        "names": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/QuarantineName" },
+          "description": "The first of them, in order."
+        },
+        "count": { "type": "integer", "minimum": 0, "description": "How many there are." }
+      }
+    },
     "QuarantineInfo": {
       "description": "One quarantine, as kleya space quarantine list shows it.",
       "type": "object",
@@ -1624,6 +1640,10 @@
               "type": "string",
               "minLength": 1,
               "description": "The place of the local store, <dir>/<space>. A daemon of an earlier version does not send it."
+            },
+            "quarantines": {
+              "$ref": "#/$defs/UnrestoredQuarantines",
+              "description": "Quarantines of this host that are not restored. Absent while the Space is not attached, and from a daemon of an earlier version."
             },
             "durability": {
               "$ref": "#/$defs/DurabilityStatus",

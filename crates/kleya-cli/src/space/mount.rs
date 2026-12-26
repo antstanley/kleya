@@ -59,7 +59,10 @@ pub(super) async fn run(
     ))?;
     let now = status::after_mount(&space).await;
     if let Some(chosen) = chosen {
-        place::report_attached(&space, &setting, &chosen, now.as_deref());
+        place::report_attached(&space, &setting, &chosen, now.store_dir.as_deref());
+    }
+    if let Some(unrestored) = now.unrestored {
+        unrestored.hint(&space, None);
     }
     Ok(0)
 }

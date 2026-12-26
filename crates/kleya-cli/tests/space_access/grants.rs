@@ -9,7 +9,8 @@ use kleya_ipc::{BusErrorCode, BusResponse, CoreFrame, HostBindingState};
 use space_core::{
     model::{
         DurabilityStatus, LeaseMode, SharedPublicationState, SharedPublicationStatus, SpaceGrant,
-        SpaceIpcResponse, SpaceName, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
+        SpaceIpcResponse, SpaceName, UnrestoredQuarantines, WorkspaceDurability,
+        WorkspaceFlushState, WorkspaceName,
     },
     ports::Clock as _,
 };
@@ -52,6 +53,7 @@ fn suspended(bench: &Bench) -> BusResponse {
         hydration: None,
         grant: None,
         store_dir: None,
+        quarantines: None,
     })
 }
 
@@ -110,6 +112,7 @@ fn space_status(
         hydration: None,
         grant: grant.map(Box::new),
         store_dir: None,
+        quarantines: None,
     }
 }
 
@@ -222,11 +225,8 @@ async fn a_harness_gets_a_grant_for_one_workspace() {
     ];
     for (flags, limit, attached) in cases {
         let (_, asked) = harness(&bench, &member, not_attached(), flags).await;
-        let mut requests = vec!["status", "start", "enroll", "attach", "run"];
-        if !limit.is_empty() {
-            // The Node may have had edits of other workspaces.
-            requests.insert(4, "status");
-        }
+        // The Node may have had edits of other workspaces, or put some into quarantine.
+        let requests = ["status", "start", "enroll", "attach", "status", "run"];
         assert_eq!(asked.requests, requests);
         assert_eq!(asked.grants[0].workspaces, names(limit));
         // It leaves a workspace that the Node holds in its mode.
@@ -384,6 +384,7 @@ async fn a_harness_does_not_go_by_a_grant_that_gives_nothing() {
         hydration: None,
         grant: Some(Box::new(good)),
         store_dir: None,
+        quarantines: None,
     };
     let (_, asked) = harness(&bench, &member, said(&unmounted), &["--shared-write"]).await;
     assert_eq!(asked.grants.len(), 1);
@@ -473,11 +474,14 @@ async fn an_attach_does_not_say_more_of_left_out_workspaces_than_it_knows() {
         assert!(!out.stderr.contains(NOT_STORED), "{out:?}");
     }
 
-    // Nothing is left out, so there is nothing to ask.
+    // Nothing is left out, so there is nothing to say.
     let node = FakeNode::new(status_of(&bench, None, &["main"], &["main"]));
     let args = [&ATTACH[..], &["--ws", "main"]].concat();
     let (out, asked) = node.run(&bench, &member, &args).await;
-    assert_eq!(asked.requests, ["status", "start", "enroll", "attach"]);
+    assert_eq!(
+        asked.requests,
+        ["status", "start", "enroll", "attach", "status"]
+    );
     assert_eq!(out.exits(0).stderr, "");
 }
 
@@ -505,5 +509,46 @@ async fn a_launched_node_gets_a_grant_for_one_workspace() {
         assert_eq!(asked.grants[0].site.is_some(), flags.contains(&"--site"));
         let strict = Some(LeaseMode::Strict);
         assert_eq!(asked.attached, [(Some(ws(attached)), strict)]);
+    }
+}
+
+/// The edits are on the Node, and so are the commands that bring them back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attach_names_quarantines_of_the_node() {
+    let (bench, member) = scene().await;
+    let ends = bench.clock.now_unix() + 20 * DAY;
+    let grant = bench.grant(&member, &["main"], None, ends).await;
+    let mut status = space_status(&bench, Some(grant), &["main"], &[]);
+    let SpaceIpcResponse::Status { quarantines, .. } = &mut status else {
+        unreachable!("it is a status");
+    };
+    *quarantines = Some(UnrestoredQuarantines {
+        names: vec![
+            "main@epoch-3".parse().unwrap(),
+            "old@epoch-1".parse().unwrap(),
+        ],
+        count: 5,
+    });
+    let lines = [
+        "space 'alpha' on node 'box-1' has edits in quarantine that are not restored: \
+         'main@epoch-3', 'old@epoch-1' and 3 more. ",
+        "`kleya space quarantine list alpha` there",
+        "to bring 'main@epoch-3' back: `kleya space quarantine restore alpha main@epoch-3` there",
+        "to bring 'old@epoch-1' back: attach 'old' to node 'box-1', then `kleya space quarantine \
+         restore alpha old@epoch-1` there",
+    ];
+    let mut node = FakeNode::new(status_of(&bench, None, &[], &[]));
+    node.statuses.push(said(&status));
+    let args = [&ATTACH[..], &["--ws", "main"]].concat();
+    let (out, _) = node.run(&bench, &member, &args).await;
+    let out = out.exits(0);
+    for line in lines {
+        assert!(out.stderr.contains(line), "no '{line}' in {out:#?}");
+    }
+    // Also if the Node keeps the grant that it has.
+    let (out, asked) = harness(&bench, &member, said(&status), &[]).await;
+    assert_eq!(asked.grants, []);
+    for line in lines {
+        assert!(out.stderr.contains(line), "no '{line}' in {out:#?}");
     }
 }

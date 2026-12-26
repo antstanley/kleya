@@ -349,7 +349,11 @@ pub(super) fn report_attached(
                 "if an earlier version of Kleya kept a store of it on this host with \
                  XDG_STATE_HOME set, that one is still there. To use it, unmount the Space \
                  without --offline, set spaces.{space}.store_dir to \
-                 '<XDG_STATE_HOME>/kleya/spaces', and mount again"
+                 '<XDG_STATE_HOME>/kleya/spaces', and mount again. Edits there that the bucket \
+                 does not have are then in quarantine, if their workspace has been attached with \
+                 another store since, as by this mount: `kleya space quarantine list {space}` \
+                 shows them, and `kleya space quarantine restore {space} <QUARANTINE>` brings \
+                 them back"
             ));
         }
     }

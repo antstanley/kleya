@@ -6,8 +6,8 @@
 
 use super::{
     ask_space_on_node, attach_space, check_can_run_on_node, expect_space_ok, now_unix,
-    parse_space_name, parse_ws_name, send_remote_space_ipc, utc, AttachHost, AttachOptions,
-    NodeAnswer, Owner,
+    parse_space_name, parse_ws_name, quarantine::Unrestored, send_remote_space_ipc, utc,
+    AttachHost, AttachOptions, NodeAnswer, Owner,
 };
 use crate::{bindings::BindingStore, output};
 use kleya_core::{Error, ParsedConfig, Result};
@@ -150,6 +150,7 @@ struct Found {
     workspaces: Vec<WorkspaceDurability>,
     /// Whether some branches, commits or artifacts are on that Node only, if it says so.
     has_unstored_commits: bool,
+    unrestored: Option<Unrestored>,
 }
 
 impl Found {
@@ -271,6 +272,7 @@ impl<'a> Attaching<'a> {
                 return Ok(Err("the Space is not attached there".to_owned()));
             }
         };
+        let unrestored = Unrestored::of(&answer);
         Ok(match answer {
             SpaceIpcResponse::Status {
                 mounted,
@@ -290,6 +292,7 @@ impl<'a> Attaching<'a> {
                     .as_ref()
                     .is_some_and(|all| all.shared.is_pending()),
                 workspaces: durability.map_or_else(Vec::new, |all| all.workspaces),
+                unrestored,
             }),
             SpaceIpcResponse::Error { reason, .. } => Err(reason),
             _ => Err("the answer cannot be read".to_owned()),
@@ -369,6 +372,7 @@ impl<'a> Attaching<'a> {
             allowed(grant),
             utc(grant.expires_at)
         ));
+        self.report_quarantines(Some(found));
         Ok(true)
     }
 
@@ -401,10 +405,22 @@ impl<'a> Attaching<'a> {
             let before = self.live_grant(owner, access.revocations(), found, new.issued_at);
             self.report_lost(before, &new);
         }
-        if new.allows_shared_write() {
-            return Ok(());
+        // With a grant, the Node knows what it holds and what became of the edits.
+        let now = match self.ask_status().await {
+            Err(Error::UserAborted) => return Err(Error::UserAborted),
+            answer => answer.ok().and_then(std::result::Result::ok),
+        };
+        self.report_quarantines(now.as_ref());
+        if !new.allows_shared_write() {
+            self.report_left_out(&new, found, now);
         }
-        self.report_left_out(&new, found).await
+        Ok(())
+    }
+
+    fn report_quarantines(&self, found: Option<&Found>) {
+        if let Some(unrestored) = found.and_then(|found| found.unrestored.as_ref()) {
+            unrestored.hint(&self.space, Some(self.node));
+        }
     }
 
     fn report_lost(&self, before: Option<&SpaceGrant>, new: &SpaceGrant) {
@@ -421,7 +437,8 @@ impl<'a> Attaching<'a> {
     }
 
     /// Say what has become of workspaces that the Node holds and `new` does not permit.
-    async fn report_left_out(&self, new: &SpaceGrant, before: Option<Found>) -> Result<()> {
+    /// `before` is what it said before it had the grant, and `after` since.
+    fn report_left_out(&self, new: &SpaceGrant, before: Option<Found>, after: Option<Found>) {
         let left_out = |found: &Found| -> Vec<WorkspaceName> {
             let held = found.held.iter();
             let left_out = held.filter(|workspace| !new.allows_workspace_write(workspace));
@@ -429,13 +446,8 @@ impl<'a> Attaching<'a> {
         };
         let known = before.as_ref().filter(|found| !found.is_suspended);
         if known.is_some_and(|found| left_out(found).is_empty()) {
-            return Ok(());
+            return;
         }
-        // With a grant, the Node knows what it holds and what became of the edits.
-        let after = match self.ask_status().await {
-            Err(Error::UserAborted) => return Err(Error::UserAborted),
-            answer => answer.ok().and_then(std::result::Result::ok),
-        };
         // What it said of the edits before is out of date.
         let forget_edits = |found: Found| Found {
             workspaces: Vec::new(),
@@ -443,7 +455,7 @@ impl<'a> Attaching<'a> {
             ..found
         };
         let Some(found) = after.or_else(|| before.map(forget_edits)) else {
-            return Ok(());
+            return;
         };
         let left_out = left_out(&found);
         for workspace in left_out.iter().take(NAMED_WORKSPACES_MAX) {
@@ -473,7 +485,6 @@ impl<'a> Attaching<'a> {
                  workspace that it is to change",
             );
         }
-        Ok(())
     }
 }
 

@@ -25,12 +25,12 @@ use commits::{check_commits_are_kept, show_contribution, shown_commits};
 use space_core::{
     access::KnownAccess,
     authority::{Accepted, RecordAuthority},
-    crypto::AttachSubkeys,
+    crypto::{canonical_cbor, AttachSubkeys},
     model::{
         short_reason, Blake3Digest, IrohEndpointId, QuarantineContent, QuarantineId,
         QuarantineInfo, QuarantineName, QuarantinePage, QuarantineRecord, RestoreReport,
         ShownCommits, SpaceConfig, SpaceIpcResponse, StoreCopyWindow, StoredQuarantine,
-        WorkspaceName,
+        UnpublishedArea, UnrestoredQuarantines, WorkspaceName,
     },
     ports::ObjectStore,
     Result, SpaceError,
@@ -45,6 +45,9 @@ use std::{
 use tracing::{info, warn};
 
 mod commits;
+
+/// Name of the note in the local store that says which quarantines of this host are restored.
+const RESTORED: &str = "restored-quarantines";
 
 /// What a client asks to be restored.
 pub(super) struct RestoreRequest {
@@ -118,18 +121,51 @@ impl Job {
 
     /// Trees in the quarantine directory of this host.
     fn local_trees(&self) -> Result<BTreeSet<QuarantineId>> {
-        let mut names = Vec::new();
-        self.vfs.change_shared(|change| {
-            names = change.names(QUARANTINE_PATH)?;
-            Ok(None::<()>)
-        })?;
-        let names = names.iter().filter_map(|name| name.parse().ok());
+        let names = local_names(&self.vfs)?.into_iter();
         let own = |name: QuarantineName| QuarantineId {
             name,
             host: self.host_endpoint,
         };
         Ok(names.map(own).collect())
     }
+}
+
+/// Names of the trees in the quarantine directory of this host.
+fn local_names(vfs: &SpaceVfs) -> Result<BTreeSet<QuarantineName>> {
+    let mut names = BTreeSet::new();
+    vfs.change_shared(|change| {
+        names = names_in(change)?;
+        Ok(None::<()>)
+    })?;
+    Ok(names)
+}
+
+fn names_in(change: &SharedChange<'_>) -> Result<BTreeSet<QuarantineName>> {
+    let names = change.names(QUARANTINE_PATH)?;
+    Ok(names.iter().filter_map(|name| name.parse().ok()).collect())
+}
+
+/// The quarantines that [`note_restored`] has noted.
+fn read_restored(stored: Option<Vec<u8>>) -> Result<BTreeSet<QuarantineName>> {
+    let names = stored.map(|bytes| ciborium::from_reader(bytes.as_slice()));
+    let names = names.transpose().map_err(|err| SpaceError::Serialization {
+        reason: format!("the note of restored quarantines is damaged: {err}"),
+    })?;
+    Ok(names.unwrap_or_default())
+}
+
+/// Note that everything in the quarantine `name` of this host has been restored, so that nobody is
+/// told to do that. The note of one that is deleted goes with the next.
+fn note_restored(vfs: &SpaceVfs, name: &QuarantineName) -> Result<()> {
+    vfs.change_shared(|change| {
+        let mut restored = read_restored(change.meta(RESTORED)?)?;
+        restored.insert(name.clone());
+        let local = names_in(change)?;
+        restored.retain(|name| local.contains(name));
+        change.put_meta(RESTORED, &canonical_cbor(&restored)?)?;
+        Ok(Some(()))
+    })?;
+    Ok(())
 }
 
 /// Fail unless `record` names the snapshot that the user has seen.
@@ -162,6 +198,19 @@ impl AttachedSpace {
             host_endpoint: self.host_endpoint,
             applier: self.mounted_at().map(|_| applier()),
         }
+    }
+
+    /// Quarantines of this host whose edits no restore has brought back completely.
+    pub(super) fn unrestored_quarantines(&self) -> Result<UnrestoredQuarantines> {
+        let store = self.vfs.store();
+        let quarantine = UnpublishedArea::Quarantine;
+        if !store.edits()?.unpublished().contains(&quarantine) {
+            return Ok(UnrestoredQuarantines::default());
+        }
+        let restored = read_restored(store.get_meta(RESTORED)?)?;
+        let mut names = local_names(&self.vfs)?;
+        names.retain(|name| !restored.contains(name));
+        Ok(UnrestoredQuarantines::of(names))
     }
 
     /// Fail unless the grant permits files in `workspace`, and this host still holds it.
@@ -359,6 +408,12 @@ impl SpaceDaemon {
                 }
             }
             report.commits = self.show_commits(&request.id, &job, &tree).await;
+            if job.is_own(&request.id) && report.is_complete() {
+                let noted = beside_tasks(|| note_restored(&job.vfs, &request.id.name));
+                if let Err(error) = noted {
+                    warn!(%error, "a restored quarantine goes on being named as if it were not");
+                }
+            }
             info!(quarantine = %request.id, %workspace, "restored a quarantine");
         }
         Ok(SpaceIpcResponse::QuarantineRestored {

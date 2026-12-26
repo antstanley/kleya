@@ -45,6 +45,7 @@ pub use mount_support::MountSupport;
 pub use quarantine::{
     short_reason, QuarantineContent, QuarantineId, QuarantineInfo, QuarantineName, QuarantinePage,
     RefusedQuarantine, RestoreOutcome, RestoreReport, RestoredFile, ShownCommits, StoredQuarantine,
+    UnrestoredQuarantines,
 };
 pub use records::{
     ChunkRef, ClaimRecord, ClaimState, CommitAttestation, CommitSigningCert, ControlFrame,

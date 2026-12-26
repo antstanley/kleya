@@ -951,6 +951,10 @@ impl SpaceDaemon {
                 cache: local.cache_status(),
             })
         });
+        let quarantines = match &state.space {
+            SpaceState::Attached(space) => Some(space.unrestored_quarantines()?),
+            SpaceState::Suspended(_) | SpaceState::Detached => None,
+        };
         let grant = match &state.space {
             SpaceState::Attached(space) => Some(Box::new(space.grant.clone())),
             // It has ended, or was never here.
@@ -970,6 +974,7 @@ impl SpaceDaemon {
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
             store_dir: Some(self.shown_place()),
+            quarantines,
         })
     }
 
@@ -992,6 +997,7 @@ impl SpaceDaemon {
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
             store_dir: Some(self.shown_place()),
+            quarantines: None,
         })
     }
 

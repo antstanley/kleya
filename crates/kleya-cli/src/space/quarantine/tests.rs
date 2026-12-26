@@ -114,3 +114,45 @@ fn the_question_says_what_is_lost_and_where() {
     mine.files = None;
     assert!(question(&space(), &mine).contains("cannot be read"));
 }
+
+#[test]
+fn a_daemon_of_an_earlier_version_does_not_say_which_quarantines_there_are() {
+    let space = SpaceName::new("demo").unwrap();
+    let status = |areas: Option<Vec<UnpublishedArea>>, quarantines| SpaceIpcResponse::Status {
+        space_name: space.clone(),
+        space_id: space_core::model::SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]),
+        mounted: true,
+        mountpoint: None,
+        leased_workspaces: Vec::new(),
+        online_peers: 0,
+        store_retained: false,
+        durability: areas.map(|unpublished_areas| space_core::model::DurabilityStatus {
+            unpublished_areas,
+            ..space_core::model::DurabilityStatus::default()
+        }),
+        hydration: None,
+        grant: None,
+        stuck_mount: None,
+        lost_writes: None,
+        store_dir: None,
+        quarantines,
+    };
+    let quarantine = || Some(vec![UnpublishedArea::Repo, UnpublishedArea::Quarantine]);
+    let lines = Unrestored::of(&status(quarantine(), None)).unwrap();
+    let lines = lines.lines(&space, None);
+    let expected = "space 'demo' has edits in quarantine, in ws/.quarantine/ and not in their \
+                    workspace. `kleya space quarantine list demo` shows them, and `kleya space \
+                    quarantine restore demo <QUARANTINE>` brings them back";
+    assert_eq!(lines, [expected]);
+
+    // A daemon that knows them is believed: all that are there may be restored.
+    let none = Some(space_core::model::UnrestoredQuarantines::default());
+    for nothing in [
+        status(quarantine(), none),
+        status(Some(vec![UnpublishedArea::Repo]), None),
+        status(None, None),
+        SpaceIpcResponse::Ok,
+    ] {
+        assert!(Unrestored::of(&nothing).is_none(), "{nothing:?}");
+    }
+}

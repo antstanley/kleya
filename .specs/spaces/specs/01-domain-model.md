@@ -102,6 +102,7 @@
 | `ARTIFACT_PAGE_BYTES_MAX` | `32_768` | Keys in one answer to `list-artifacts`, as the answer encodes them (32 KiB) |
 | `QUARANTINE_PAGE_BYTES_MAX` | `32_768` | Entries in one answer to `list-quarantines`, as the answer encodes them (32 KiB) |
 | `REFUSED_QUARANTINES_MAX` | `16` | Refused records that the last of these answers names. It counts all |
+| `UNRESTORED_QUARANTINES_MAX` | `16` | Quarantines of the host that are not restored and that a status names. It counts all |
 | `QUARANTINE_REASON_CHARS_MAX` | `256` | Characters of a reason in an answer about quarantines |
 | `COPY_PROBE_TIMEOUT_SECONDS` | `5` | Trial whether the host can mount |
 | `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
