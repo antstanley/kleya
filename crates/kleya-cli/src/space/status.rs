@@ -154,14 +154,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         }))?;
         return Ok(0);
     }
-    let store = match flushed {
-        _ if !store_retained => String::new(),
-        Some(flushed) => format!(
-            " store=retained unflushed_edits={}",
-            unflushed_edits(flushed)
-        ),
-        None => " store=retained".to_owned(),
-    };
+    let store = store_field(store_retained, flushed);
     output::line(format_args!(
         "space={space_name} id={space_id} mounted={mounted} mountpoint={} peers={online_peers} \
          leased={}{store}",
@@ -182,6 +175,18 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
     }
     hint_each([stuck_mount, lost_writes]);
     Ok(0)
+}
+
+/// What the first line says about a local store that is still there.
+fn store_field(is_retained: bool, flushed: Option<bool>) -> String {
+    match flushed {
+        _ if !is_retained => String::new(),
+        Some(flushed) => format!(
+            " store=retained unflushed_edits={}",
+            unflushed_edits(flushed)
+        ),
+        None => " store=retained".to_owned(),
+    }
 }
 
 fn print_durability(durability: &DurabilityStatus) -> Result<()> {
