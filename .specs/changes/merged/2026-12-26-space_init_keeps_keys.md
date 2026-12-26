@@ -1,6 +1,6 @@
 # Change: `kleya space init` never replaces a Space
 
-**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, error model
+**Status:** Merged · **Merged:** 2026-12-26 · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, error model
 
 `kleya space init <name>` will refuse if this host already has a configuration, a root key or an access record of that name, and will only ever create these files. Today a second `init` replaces the root key and the `SpaceId` without a word.
 
@@ -16,8 +16,8 @@
 
 | Canonical page | Nature of change |
 |---|---|
-| [`.specs/spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Define what `init` refuses, the order in which it creates, and the way on after an interruption; three decisions |
-| [`.specs/07-error-model.md`](../07-error-model.md) | Exit code of the refusal |
+| [`.specs/spaces/specs/06-ipc-and-daemon.md`](../../spaces/specs/06-ipc-and-daemon.md) | Define what `init` refuses, the order in which it creates, and the way on after an interruption; three decisions |
+| [`.specs/07-error-model.md`](../../07-error-model.md) | Exit code of the refusal |
 
 No type changes. User documentation: `docs/spaces.md`, `docs/cli-reference.md`, `docs/configuration.md`, `docs/troubleshooting.md` and `skills/using-kleya/SKILL.md`.
 

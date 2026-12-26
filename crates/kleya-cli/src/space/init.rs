@@ -307,7 +307,10 @@ fn has_keychain_item(service: &str) -> Result<bool> {
         .limit(1)
         .search();
     let found = found.map(|items| items.len());
-    read_keychain_search(service, found.map_err(|e| e.code()))
+    read_keychain_search(
+        service,
+        found.map_err(security_framework::base::Error::code),
+    )
 }
 
 #[cfg(not(target_os = "macos"))]

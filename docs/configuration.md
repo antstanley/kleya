@@ -138,7 +138,7 @@ kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-spaced-a
 | `author_template` | `null` | Optional `{ author_name, author_email }` for commits |
 | `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
 
-When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory).
+When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory). `kleya space init` creates the configuration and the key and never replaces them, so edit this file to change a setting.
 
 ### Hydration rules
 

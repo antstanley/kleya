@@ -354,6 +354,8 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
                  [--author-name <NAME> --author-email <EMAIL>]
 ```
 
+Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`, whatever the options are. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+
 | Flag | Default | Description |
 |---|---|---|
 | `--bucket <BUCKET>` | Required | S3-compatible bucket name |
