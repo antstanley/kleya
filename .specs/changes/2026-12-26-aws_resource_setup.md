@@ -2,7 +2,7 @@
 
 **Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** cli, nodes
 
-`kleya node provider setup aws` will create everything that kleya needs in an AWS account and region, and `kleya node provider teardown aws` will remove it. Both show a plan and ask before they change anything. Launches will find these resources by name and ownership tag, so the two `KLEYA_AWS_ENROLLMENT_*` variables go away, and `kleya` will read the SHA-256 pins of its own release by itself. The backends that use these resources are specified in [More AWS compute backends for Nodes](2026-12-26-aws_compute_backends.md).
+`kleya node provider setup aws` will create everything that kleya needs in an AWS account and region, and `kleya node provider teardown aws` will remove it. Both show a plan and ask before they change anything. Launches will find these resources by name and check their ownership tags, so the two `KLEYA_AWS_ENROLLMENT_*` variables go away, and `kleya` will read the SHA-256 pins of its own release by itself. The backends that use these resources are specified in [More AWS compute backends for Nodes](2026-12-26-aws_compute_backends.md).
 
 ---
 
@@ -62,27 +62,28 @@ A new section before "Node revocation":
 >                                      [--account ID] [--dry-run] [--yes] [--json]
 > ```
 >
-> `--profile` and `--region` are the global flags. With them, no config file is needed. The words "bucket" and "account" mean what the provider says they mean; a provider without setup answers `config-invalid`, and the command exits `2`.
+> `--profile` and `--region` are the global flags. With them, no config file is needed. `--region` is the region of the Nodes, and `--space-region` that of the Space bucket. The words "bucket" and "account" mean what the provider says they mean; a provider without setup answers `config-invalid`, and the command exits `2`.
 >
 > 1. **Plan.** `kleya` starts the plugin and sends `setup-plan`. The plugin reads the account and answers with a `SetupPlan`: the account and region, the caller, and one `SetupStep` for each resource, in the order in which they are carried out. Reading changes nothing.
 > 2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep`, `delete` and `conflict`. Steps that cost money while idle say so.
 > 3. **Stop on conflict.** A plan with a `conflict` is never applied. The command exits `2` and names each resource, why it is not kleya's, and what the operator can do.
-> 4. **Confirm.** The question names the account, the region and the number of changes, and defaults to no. `--yes` answers it, but only if the account is pinned by `--account` or `[providers.<name>] account_id`. A plan without changes asks nothing and exits `0`.
-> 5. **Apply.** `kleya` sends one `setup-step` for each step that is not `keep`, in order, and prints a line on stderr when it is done. A step that answers `pending` is sent again after `SETUP_STEP_POLL_SECONDS` (5), for at most `SETUP_STEP_WAIT_SECONDS_MAX` (1,800).
+> 4. **Confirm.** The question names the account, the region and the number of changes, and defaults to no. `--yes` answers it, but only if the account is pinned by `--account` or `[providers.<name>] account_id`. A plan without changes asks nothing and exits `0`. Without a terminal and without `--yes` the command exits `2` and changes nothing.
+> 5. **Apply.** `kleya` sends one `setup-step` for each step that is not `keep`, in order, and prints a line on stderr when it is done. A step that finds its work already done, because another operator was faster, is done too. A step that answers `pending` is sent again after `SETUP_STEP_POLL_SECONDS` (5), for at most `SETUP_STEP_WAIT_SECONDS_MAX` (1,800).
 > 6. **Finish.** `setup` prints what to run next, for example `kleya space init work --bucket … --prefix work --region …`. `teardown` names everything that it kept and what that costs.
 >
 > **Pinned account.** `--account` and `account_id` must agree if both are given. The plugin compares the pin with `sts:GetCallerIdentity` before any other call and refuses a difference with `config-invalid`. `account_id` also applies to `launch`, `list` and `terminate`.
 >
 > **Interruption and failure.** The first step that fails ends the command. It names the step, says what has been done, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that AWS has already accepted takes effect.
 >
-> **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages, and names them. Without `--delete-enrollment-key` it keeps the key. It never deletes a Space bucket unless `--delete-space-bucket` names it, and never one that holds an object: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else.
+> **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a Space bucket unless `--delete-space-bucket` names it, and never one that holds an object: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and does not accept the two `--delete-*` flags.
 >
-> **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step. It is printed also when a step failed. Everything else goes to stderr.
+> **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 
 ### `cli/specs/01-command-tree.md` → Decisions (Add)
 
 > - *Plan, then ask, then apply.* **The plan is made by the plugin and shown by `kleya`.** Only the plugin has the cloud SDK. Only `kleya` has the terminal. One plugin process serves the whole command, so the plan that is applied is the one that was shown.
 > - *One request for each step.* **`node-provider/v1` has one reply for each request.** Progress and SIGINT then work without a new kind of message.
+> - *No lock between operators.* **Two setups may run at once.** Each step reads the resource again, and every create call either fails for the second caller or, for the KMS key, leaves a spare that the same step removes. A lock would need a resource of its own and a rule for a holder that died.
 > - *`--yes` needs a pinned account.* **A script must say which account it means.** On a terminal the question shows the account. Without the question nobody would see that a profile points elsewhere.
 
 ### `cli/specs/02-capability-lifecycle.md` → First-boot digests (Add)
@@ -104,7 +105,7 @@ A new section after "Release binaries":
 > - *`kleya` resolves the digests.* **Not the plugin.** `kleya` already has the release client, and every provider gets the digests without one of its own.
 > - *Trust in `SHA256SUMS`.* **The same as in `blake3.sum`: TLS to the release host.** The digests are as good as the update path and no better. Checking the Sigstore bundle would improve both and is a separate change.
 
-### `nodes/specs/05-compute-provider-plugins.md` → Wire protocol (Modify)
+### `nodes/specs/05-compute-provider-plugins.md` → Wire protocol (`node-provider/v1`) (Modify)
 
 Current text:
 
@@ -116,7 +117,7 @@ New text:
 > | `setup-plan` | Reads what exists and returns the `SetupPlan` for a `SetupSpec`. Changes nothing. An optional method: a provider without it answers `config-invalid` | `setup-plan` |
 > | `setup-step` | Carries out one step of the plan that this process returned last. Checks the resource again first | `setup-step` |
 
-### `nodes/specs/05-compute-provider-plugins.md` → Reference AWS provider (Modify)
+### `nodes/specs/05-compute-provider-plugins.md` → Reference AWS provider (`kleya-node-aws`) (Modify)
 
 Current text, in "Provider configuration":
 
@@ -132,7 +133,7 @@ Current text, in "Bootstrap & secret enrollment":
 
 New text:
 
-> KMS symmetric key check) and `enrollment-seal` (KMS `Encrypt` bound to `ec2:SourceInstanceArn` encryption context). The key and instance profile are those that the configuration names, or else those that [setup](#aws-resources) made. If they do not exist or lack kleya's tags, `enrollment-preflight` answers `config-invalid` with the `kleya node provider setup aws` command to run.
+> KMS symmetric key check) and `enrollment-seal` (KMS `Encrypt` bound to `ec2:SourceInstanceArn` encryption context). The key and instance profile are those that the configuration names, or else those that [setup](#aws-resources) made. The plugin reads the tags of the key, the role and the instance profile before it hands one to an instance: a role of the same name from somebody else could give a Node rights that nobody meant it to have. If one does not exist or lacks kleya's tags, `enrollment-preflight` answers `config-invalid` with the `kleya node provider setup aws` command to run.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → AWS resources (Add)
 
@@ -142,7 +143,7 @@ A new section after "Reference AWS provider":
 >
 > `kleya-node-aws` creates resources through direct API calls. There is one setup for each account and region, shared by all operators of that account. Names are fixed, so every host finds them without a state file.
 >
-> `<hash>` is the first 12 hexadecimal digits of `BLAKE3("kleya setup v1" || account || region)`. `<grant>` is the same length of `BLAKE3(bucket || "/" || prefix)`. IAM names contain the region because IAM is global.
+> `<hash>` is the first 12 hexadecimal digits of `BLAKE3("kleya setup v1" || account || region)`. `<grant>` is the same length of `BLAKE3(bucket || "/" || prefix)`. `<region>` is always the region of the Nodes, also in the name and tags of a bucket that lies in another one. IAM names contain the region because IAM is global.
 >
 > | Component | Resource | Name | Made for |
 > |---|---|---|---|
@@ -154,29 +155,32 @@ A new section after "Reference AWS provider":
 > | Space storage | S3 bucket in `--space-region` | `kleya-spaces-<region>-<hash>` | `--space` |
 > | Space access | Inline policy `kleya-space-<grant>` | On the Node role | `--space`, `--space-access` |
 >
-> Other backends add components of their own. The `kleya-service` security group belongs to a VPC, so the launch creates it, and teardown deletes every one that is tagged.
+> Other backends add components of their own. The `kleya-service` security group belongs to a VPC, so the launch creates it, with the tags, in the call that makes it. Teardown deletes every group of that name with the tags. A group from an earlier version of kleya has none. The launch goes on using it if it admits nothing, and teardown names it as kept.
 >
-> **Which components.** `--backend` names the backends to set up and may be repeated. Without it, setup takes the configured `backend`. A backend that is already set up stays. `--space NAME` creates the bucket if it is missing and gives Nodes access to the prefix `NAME/`. `--space-access BUCKET/PREFIX` gives access to a bucket that exists already, in any region and from any source. `--space-region` defaults to the region of the Nodes.
+> **Which components.** `--backend` names the backends to set up and may be repeated. Without it, setup takes the configured `backend`. A backend that is already set up stays. `--space NAME` creates the bucket if it is missing and gives Nodes access to the prefix `NAME/`. `--space-access BUCKET/PREFIX` gives access to a bucket that exists already, in any region and from any source. `--space-region` defaults to the region of the Nodes. A bucket that exists is found without the flag, because the plugin asks S3 where it lies; a flag that names another region is a `conflict`. A second Node region that shares the Spaces of the first uses `--space-access` with its bucket. `--space` there would create a bucket of its own.
 >
 > ### Ownership
 >
-> Every resource that can carry tags gets `kleya:managed=true`, `kleya:setup=v1` and `kleya:region=<region>`, in the call that creates it where AWS allows that. S3 does not, so the bucket is tagged by the next call.
+> Every resource that can carry tags gets `kleya:managed=true`, `kleya:setup=v1` and `kleya:region=<region>`, in the call that creates it. KMS, IAM, S3 and EC2 all accept tags there, so an interruption never leaves a resource whose owner is unknown.
 >
 > | Found under the name | Step |
 > |---|---|
 > | Nothing | `create` |
 > | A resource with the three tags, as specified | `keep` |
 > | A resource with the three tags that differs in a field that setup owns | `update`, naming the fields |
-> | A resource without the tags, or with those of another region | `conflict` |
-> | A key that is scheduled for deletion, with the tags | `update`: cancel the deletion |
+> | A resource without the tags, or with those of another region | `conflict`. The message gives the AWS CLI command that adds the tags and so hands the resource over |
+> | A resource with a higher version in `kleya:setup` | `conflict`: a newer kleya made it, and this one must be updated |
+> | A key with the tags that is disabled or scheduled for deletion | `update`: cancel the deletion, which leaves the key disabled, and enable it |
+> | No alias, but a key with the tags | `update`: use the oldest such key and create the alias |
+> | The alias on a key without the tags | `conflict` |
+> | An instance profile with another role in it | `conflict` |
 > | A bucket name that belongs to another account | `conflict` |
-> | An empty bucket of this account under that name, without tags | `conflict`. It can be the rest of an interrupted setup, and the message gives the `aws s3api put-bucket-tagging` command that adopts it |
 >
 > Setup compares and changes only the fields that it owns. Tags and policies that others added stay. Inline policies are owned through their role and their name. Every S3 call carries the expected bucket owner. Reads page to the end. An answer that cannot be read, or access that is denied, is an error and never counts as "nothing".
 >
 > ### Specified state
 >
-> - **Bucket:** all four public access blocks, `BucketOwnerEnforced`, default encryption `SSE-S3`, a bucket policy that denies requests without TLS, and one lifecycle rule that ends unfinished multipart uploads after `MULTIPART_ABORT_DAYS` (7). No rule expires objects, because [Spaces relies on that](../../spaces/specs/03-sparse-storage-and-s3.md#assumptions-and-open-questions). Versioning stays off.
+> - **Bucket:** all four public access blocks, `BucketOwnerEnforced`, default encryption `SSE-S3`, a bucket policy that denies requests without TLS, versioning on, and lifecycle rules that end unfinished multipart uploads after `MULTIPART_ABORT_DAYS` (7), and delete versions `SPACE_VERSION_DAYS` (14) after something replaced or deleted them, with the delete markers that remain. No rule expires a current object, because [Spaces relies on that](../../spaces/specs/03-sparse-storage-and-s3.md#assumptions-and-open-questions).
 > - **Key policy:** the default one, which leaves access to IAM policies of the account.
 > - **Trust policy of the Node role:** `sts:AssumeRole` for `ec2.<dns-suffix>` alone.
 > - **Partition:** ARNs take the partition from the caller's ARN.
@@ -222,27 +226,35 @@ A new section after "Reference AWS provider":
 > }
 > ```
 >
-> The role has at most `SPACE_GRANTS_MAX` (16) such policies, within the 10,240 characters that IAM allows for one role. All Nodes of a region share the role. A Node can therefore read, overwrite and delete the stored objects of every Space that the role reaches, also of one that is not attached to it. Without the keys of that Space it cannot read their content.
+> The role has at most `SPACE_GRANTS_MAX` (16) such policies. IAM allows 10,240 characters, without white space, for all inline policies of a role, and long names reach that earlier. The planner counts them, also those that others added, and answers `config-invalid` before anything changes. Bucket and prefix take only the characters of [`SpaceAccess`](canonical-types.schema.json), so neither can put a wildcard or a policy variable into a policy.
+>
+> **What a hostile Node can do.** All Nodes of a region share the role. Each can read, overwrite and delete the stored objects of every Space that the role reaches, also of one that is not attached to it. Without the keys of that Space it cannot read their content or forge a record, but it can make the Space unusable. In the bucket that setup made, the versions remain, because no policy of kleya allows `s3:DeleteObjectVersion` or a change of the bucket. An administrator can restore them for `SPACE_VERSION_DAYS`. For a bucket from elsewhere, `setup` says on stderr if versioning is off or cannot be read. The role reaches no other AWS service apart from `kms:Decrypt` on envelopes sealed for the calling instance.
 >
 > ### Applying and removing
 >
 > - **Order.** A resource is created after everything that it refers to, and deleted before it. IAM needs the role removed from the instance profile and its inline policies deleted first.
-> - **Check again.** Before a step changes something, the plugin reads the resource again. If the action would now be another one, the step answers `conflict` and changes nothing.
-> - **IAM takes time.** A new role or profile can be unknown to other services for some seconds. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60). `launch` does the same for `Invalid IAM Instance Profile`.
+> - **Check again.** Before a step changes something, the plugin reads the resource again. If it is already as the step would leave it, the step answers `done`. If another action would now be needed, it answers `conflict` and changes nothing.
+> - **Two operators at once.** `EntityAlreadyExists`, `AlreadyExistsException`, `BucketAlreadyOwnedByYou` and `OperationAborted` lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step schedules the deletion of its own key and takes the one behind the alias.
+> - **IAM takes time.** A new role or profile can be unknown to other services for some seconds. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60). `launch` does the same for `Invalid IAM Instance Profile`. A step that waits longer fails and can be repeated.
 > - **The first error counts.** A failure to clean up is reported beside it and does not replace it.
-> - **The key.** `--delete-enrollment-key` schedules deletion after `KMS_DELETION_WINDOW_DAYS` (30) and deletes the alias. Until then, `setup` can cancel it. A kept key costs about one US dollar a month, and teardown says so.
-> - **The bucket.** With `--delete-space-bucket NAME`, teardown reads one page of the bucket. Any object, version or unfinished upload makes the step a `conflict`. An empty bucket is deleted with `DeleteBucket`, which S3 itself refuses if an object has arrived since.
+> - **The key.** `--delete-enrollment-key` schedules deletion after `KMS_DELETION_WINDOW_DAYS` (30) and then deletes the alias. It does so for every key with the three tags. Until then, `setup` can cancel it. A kept key costs about one US dollar a month, and teardown says so.
+> - **The bucket.** With `--delete-space-bucket NAME`, teardown reads one page of the bucket. Any object, version, delete marker or unfinished upload makes the step a `conflict`. The policies that name the bucket go first, so that no Node keeps rights to a name that somebody else could take. An empty bucket is deleted with `DeleteBucket`, which S3 itself refuses if an object has arrived since.
+> - **Security groups.** An instance that is still shutting down holds its group. `DependencyViolation` is therefore `pending`. If it lasts, the step fails, and the next teardown goes on from there.
+> - **Things that others added.** A role with an attached managed policy, or in another instance profile, is a `conflict` in a teardown plan. Setup did not put them there.
 > - **Resources already gone** count as deleted.
 >
 > ### Permissions of the operator
 >
 > Launching needs far less than setting up, so `docs/aws-setup.md` has a policy for each. The setup policy limits IAM to `role/kleya-*` and `instance-profile/kleya-*`, S3 to `kleya-*` buckets, and `iam:PassRole` to `role/kleya-*` with `iam:PassedToService`.
 >
+> **Setup is for administrators.** Whoever may create a role, write its policy and pass it to an instance can give an instance any right in the account. No limit on names changes that. The launch policy has none of these rights: it passes only `role/kleya-node-<region>`, only to EC2. Someone with it can start a Node under that role and so reach the same Spaces as any other Node.
+>
 > | Task | Actions |
 > |---|---|
-> | Both | `sts:GetCallerIdentity` |
-> | Plan | `kms:DescribeKey`, `kms:ListResourceTags`, `kms:GetKeyRotationStatus`, `iam:GetRole`, `iam:GetRolePolicy`, `iam:ListRolePolicies`, `iam:GetInstanceProfile`, `s3:ListBucket`, `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads` and the `s3:GetBucket*`, `s3:GetEncryptionConfiguration`, `s3:GetLifecycleConfiguration` reads, `ec2:DescribeInstances`, `ec2:DescribeSecurityGroups` |
-> | Apply | `kms:CreateKey`, `kms:CreateAlias`, `kms:EnableKeyRotation`, `kms:TagResource`, `kms:CancelKeyDeletion`, `iam:CreateRole`, `iam:TagRole`, `iam:UpdateAssumeRolePolicy`, `iam:PutRolePolicy`, `iam:CreateInstanceProfile`, `iam:TagInstanceProfile`, `iam:AddRoleToInstanceProfile`, `iam:PassRole`, `s3:CreateBucket`, `s3:PutBucketTagging`, `s3:PutBucketPublicAccessBlock`, `s3:PutBucketOwnershipControls`, `s3:PutBucketPolicy`, `s3:PutEncryptionConfiguration`, `s3:PutLifecycleConfiguration` |
+> | All | `sts:GetCallerIdentity` |
+> | Launch, list and terminate on `ec2` | `ec2:DescribeImages`, `ec2:DescribeInstances`, `ec2:DescribeVpcs`, `ec2:DescribeSubnets`, `ec2:DescribeSecurityGroups`, `ec2:CreateSecurityGroup`, `ec2:RunInstances`, `ec2:CreateTags` with `ec2:CreateAction`, `ec2:TerminateInstances` with `aws:ResourceTag/kleya:managed`, `ssm:GetParameter` on the public AL2023 parameters, `iam:GetInstanceProfile`, `iam:GetRole`, `iam:PassRole`, `kms:DescribeKey`, `kms:ListResourceTags` and `kms:Encrypt` on the key, and once in an account `iam:CreateServiceLinkedRole` for `spot.amazonaws.com` |
+> | Plan | `kms:DescribeKey`, `kms:ListKeys`, `kms:ListAliases`, `kms:ListResourceTags`, `kms:GetKeyRotationStatus`, `iam:GetRole`, `iam:GetRolePolicy`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies`, `iam:ListInstanceProfilesForRole`, `iam:GetInstanceProfile`, `s3:ListBucket`, `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads` and the `s3:GetBucket*`, `s3:GetEncryptionConfiguration`, `s3:GetLifecycleConfiguration`, `s3:ListTagsForResource` reads, `ec2:DescribeInstances`, `ec2:DescribeSecurityGroups` |
+> | Apply | `kms:CreateKey`, `kms:CreateAlias`, `kms:EnableKeyRotation`, `kms:TagResource`, `kms:CancelKeyDeletion`, `kms:EnableKey`, `kms:ScheduleKeyDeletion` for a spare key, `iam:CreateRole`, `iam:TagRole`, `iam:UpdateAssumeRolePolicy`, `iam:PutRolePolicy`, `iam:CreateInstanceProfile`, `iam:TagInstanceProfile`, `iam:AddRoleToInstanceProfile`, `iam:PassRole`, `s3:CreateBucket`, `s3:TagResource`, `s3:PutBucketVersioning`, `s3:PutBucketPublicAccessBlock`, `s3:PutBucketOwnershipControls`, `s3:PutBucketPolicy`, `s3:PutEncryptionConfiguration`, `s3:PutLifecycleConfiguration` |
 > | Remove | `iam:RemoveRoleFromInstanceProfile`, `iam:DeleteInstanceProfile`, `iam:DeleteRolePolicy`, `iam:DeleteRole`, `kms:DeleteAlias`, `kms:ScheduleKeyDeletion`, `s3:DeleteBucket`, `ec2:DeleteSecurityGroup` |
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Decisions (Add)
@@ -250,8 +262,9 @@ A new section after "Reference AWS provider":
 > - *`kleya-node-aws` creates the bucket too.* **One plugin owns the whole graph.** The Node role must name the bucket, the MicroVM backend needs a bucket of its own, and `kleya` may not link the S3 SDK. `kleya-spaced` has that SDK, but would then need IAM or a second plan. The plugin never reads or writes an object of a Space.
 > - *No state file.* **Names and tags say what exists.** A state file can be lost, can disagree with the account, and would have to be shared between operators.
 > - *Tags before names.* **A resource without kleya's tags is never changed or deleted, whatever its name.** The operator can tag it and thereby hand it over.
+> - *Versions in the Space bucket.* **On, for 14 days.** A Node can delete everything that the shared role reaches, and nothing else in this design brings it back. Fourteen days leave time to notice. What `kleya space gc` removes and what a lease replaces cost storage for that long.
 > - *Direct API calls.* **No CloudFormation.** The graph has about ten resources. A stack would add its own failure states and another set of permissions.
-> - *One Node role for a region.* **Not one for each Space or Node.** A role for each launch would need `iam:CreateRole` in the hands of everyone who launches.
+> - *One Node role for a region.* **Not one for each Space or Node.** A role for each launch would put `iam:CreateRole`, and with it the whole account, in the hands of everyone who launches.
 > - *Fixed names for resources, configured ARNs for others.* **The environment variables are gone.** Two ways to say the same thing are enough.
 
 ### `02-cli-surface.md` → Capability and update environment variables (Modify)
@@ -313,11 +326,11 @@ New text:
 
 After the paragraph on updating binaries:
 
-> `kleya node provider setup` and `teardown` use the existing categories. A plan with a conflict, an account that differs from the pinned one, `--yes` without a pinned account, and a teardown while Nodes remain return `ConfigInvalid` (2). Declining the question returns `UserAborted` (10). A step that AWS refuses returns `PluginFailed` (70), also if earlier steps succeeded. A step that is not finished within its limit returns `NodeWaitTimeout` (6). SIGINT returns `Cancelled` (130). `0` means that everything in the plan is in place, or for `--dry-run` that a plan without conflicts could be made.
+> `kleya node provider setup` and `teardown` use the existing categories. A plan or step with a conflict, an account that differs from the pinned one, `--yes` without a pinned account, no terminal without `--yes`, and a teardown while Nodes remain return `ConfigInvalid` (2). Declining the question returns `UserAborted` (10). A step that AWS refuses returns `PluginFailed` (70), also if earlier steps succeeded. A step that is not finished within its limit returns `NodeWaitTimeout` (6). SIGINT returns `Cancelled` (130). `0` means that everything in the plan is in place, or for `--dry-run` that a plan without conflicts could be made.
 
 ### `08-testing.md` → Regression coverage (Add)
 
-> - Exercise setup and teardown against a fake AWS backend that rejects any call that the test does not expect: an empty account, a second run that changes nothing, a failure after each step followed by a run that completes, each kind of conflict, a wrong account, a resource that changes between plan and step, and a teardown with Nodes, with a filled bucket and with a kept key.
+> - Exercise setup and teardown against a fake AWS backend that rejects any call that the test does not expect: an empty account, a second run that changes nothing, two runs at once with every order of their calls to KMS, IAM and S3, two regions in one account, a failure after each step followed by a run that completes, each kind of conflict, a wrong account, a resource that changes between plan and step, and a teardown with Nodes, with a filled bucket and with a kept key.
 
 ### `00-overview.md` → Non-goals (Modify)
 
@@ -360,12 +373,13 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
         "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
       }
     },
+    "BucketName": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$" },
     "SpaceAccess": {
       "type": "object",
       "additionalProperties": false,
       "required": ["bucket", "prefix"],
       "properties": {
-        "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+        "bucket": { "$ref": "#/$defs/BucketName" },
         "prefix": { "type": "string", "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$", "maxLength": 256 }
       }
     },
@@ -392,7 +406,7 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
         "space_region": { "type": ["string", "null"], "minLength": 1 },
         "space_access": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/SpaceAccess" } },
         "release_artifacts": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/ReleaseArtifact" } },
-        "delete_space_bucket": { "type": ["string", "null"], "minLength": 3, "maxLength": 63 },
+        "delete_space_bucket": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/BucketName" }] },
         "delete_enrollment_key": { "type": "boolean" }
       },
       "if": { "properties": { "direction": { "const": "setup" } } },
@@ -441,10 +455,11 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
       "description": "The data of kleya node provider setup|teardown --json.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["direction", "dry_run", "plan", "outcomes"],
+      "required": ["direction", "dry_run", "result", "plan", "outcomes"],
       "properties": {
         "direction": { "enum": ["setup", "teardown"] },
         "dry_run": { "type": "boolean" },
+        "result": { "enum": ["planned", "done", "conflict", "declined", "failed", "cancelled"] },
         "plan": { "$ref": "#/$defs/SetupPlan" },
         "outcomes": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/SetupStepOutcome" } }
       }
@@ -496,7 +511,7 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
 }
 ```
 
-`ProviderErrorCode` gains `conflict`, which the plugin answers when a step no longer matches its plan. `kleya` maps it to `ConfigInvalid` (2).
+`ProviderErrorCode` gains `conflict`, which the plugin answers when a step no longer matches its plan. `kleya` maps it to `ConfigInvalid` (2). In `SetupReport.outcomes` that step is `failed`.
 
 ---
 
@@ -514,6 +529,8 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
 | `IAM_PROPAGATION_SECONDS_MAX` | 60 | `kleya-node-aws` |
 | `KMS_DELETION_WINDOW_DAYS` | 30 | `kleya-node-aws` |
 | `MULTIPART_ABORT_DAYS` | 7 | `kleya-node-aws` |
+| `SPACE_VERSION_DAYS` | 14 | `kleya-node-aws` |
+| `ROLE_INLINE_POLICY_CHARS_MAX` | 10,240 | `kleya-node-aws` |
 
 A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX` (65,536). The plugin measures the encoded plan and shortens `detail`, never `name`.
 
@@ -521,8 +538,10 @@ A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX`
 
 **AWS details.**
 
-- `CreateBucket` takes no `LocationConstraint` in `us-east-1`. `BucketAlreadyOwnedByYou` leads to a new reading, and `BucketAlreadyExists` is a conflict.
-- `CreateKey` has no client token. If the reply is lost, the next run would create a second key. The plugin therefore looks for an enabled key with the three tags and no alias before it creates one. It creates the alias in the same step.
+- `CreateBucket` takes no `LocationConstraint` in `us-east-1`. There it answers a second call by the owner with success, not with `BucketAlreadyOwnedByYou`. A new reading of the tags therefore follows every `CreateBucket`. `BucketAlreadyExists` is a conflict.
+- `CreateBucket` takes tags in `CreateBucketConfiguration`, which needs `s3:TagResource`. `aws-sdk-s3` 1.165 has the field.
+- `CreateKey` has no client token. If the reply is lost, the next run would create a second key. The plugin therefore reads `ListKeys` and the tags of each key before it creates one. A key that it may not read is not kleya's, and is the one exception to the rule on denied access. It creates the alias in the same step.
+- `CancelKeyDeletion` leaves the key `Disabled`, so `EnableKey` follows.
 - Bucket calls go to a client of the bucket's region.
 
 **Cancellation.** The plugin handles `cancel` during a wait for IAM as it does during `wait-running`.
@@ -533,22 +552,22 @@ A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX`
 
 | PR | Content | Needs | Test without AWS |
 |---|---|---|---|
-| S1 | `SetupSpec`, `SetupPlan` and the two methods in `node-core`; `setup` and `teardown` in `kleya-cli` | — | Fake plugin binary: plan, conflict, decline, pending, failure, SIGINT, JSON |
-| S2 | `release_artifacts`: resolve `SHA256SUMS`, pass it, use it in `render_node_bootstrap` | — | Local HTTPS release server, bootstrap snapshots |
-| S3 | Planner, KMS and IAM resources, account pin, lookup in `enrollment-preflight`, end of the variables | S1 | Planner tests, fake backend, Floci |
-| S4 | Bucket and Space access | S3 | Planner tests, fake backend, Floci |
-| S5 | Teardown | S3, S4 | Fake backend, Floci |
-| S6 | `docs/aws-setup.md`, the other pages, skill and evals | S2–S5 | Links, skill package check |
+| S1 | Digests: `release_artifacts`, resolve `SHA256SUMS`, use it in `render_node_bootstrap` | — | Local HTTPS release server, bootstrap snapshots |
+| S2 | `setup` for EC2: `SetupSpec`, `SetupPlan`, the two methods, `kleya node provider setup`, planner, KMS and IAM, tags on the security group, account pin, lookup in `enrollment-preflight`, end of the variables | — | Fake plugin binary: plan, conflict, decline, pending, failure, SIGINT, JSON. Planner tests, fake backend, Floci |
+| S3 | Bucket and Space access | S2 | Planner tests, fake backend, Floci |
+| S4 | `kleya node provider teardown` | S3 | Fake backend, Floci |
 
-S1 and S2 can start at once. The backends change adds components to the planner after S3. Each PR applies the blocks above that it implements to the canonical pages.
+S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits for the backends change, whose Fargate and MicroVM parts add components to the planner after S2. Each PR brings its part of the documentation, the skill and the evals, and applies the blocks above that it implements to the canonical pages.
 
 ### Tests
 
-- **Planner:** each row of the ownership table, the order of creation and deletion, and `SPACE_GRANTS_MAX` − 1, exactly, and + 1.
-- **Policies:** snapshots of each document for the partitions `aws` and `aws-us-gov`.
+- **Planner:** each row of the ownership table, the order of creation and deletion.
+- **Boundaries:** one below, exactly at and one above `SPACE_GRANTS_MAX`, `SETUP_STEPS_MAX`, `ROLE_INLINE_POLICY_CHARS_MAX`, `RELEASE_SUMS_BYTES_MAX`, and the lengths of a bucket name (3 and 63) and a prefix (256). The two waits, `SETUP_STEP_WAIT_SECONDS_MAX` and `IAM_PROPAGATION_SECONDS_MAX`, run on a paused clock.
+- **Names:** a bucket or prefix with `*`, `?`, `${` or a quotation mark is refused before the plugin starts.
+- **Policies:** snapshots of each document for the partitions `aws`, `aws-cn` and `aws-us-gov`.
 - **Fake backend:** the cases listed for `08-testing.md`.
 - **Floci:** set up, set up again, launch with `--enrollment secret`, tear down. Whether the pinned image supports the IAM, KMS and S3 calls used here is unchecked. A call that it lacks stays with the fake backend.
-- **Live, opt-in**, in `docs/e2e-aws.md`: set up an empty region with the bucket in another, launch, attach a Space, write, terminate, tear down, and look for anything left with `resourcegroupstaggingapi get-resources --tag-filters Key=kleya:managed`. IAM roles do not appear there and are listed by name.
+- **Live, opt-in**, in `docs/e2e-aws.md`: set up an empty region with the bucket in another, launch, attach a Space, write, read a file that does not exist, terminate, tear down, and look for anything left with `resourcegroupstaggingapi get-resources --tag-filters Key=kleya:managed`. IAM roles do not appear there and are listed by name.
 
 ---
 
@@ -569,6 +588,7 @@ S1 and S2 can start at once. The backends change adds components to the planner 
 - The operator who runs `setup` may create IAM roles. Where that is not allowed, an administrator runs it, or creates the resources and gives the two ARNs.
 - `SHA256SUMS` of a release lists the raw Linux executables, as the release workflow writes it today.
 - No other program uses the names `kleya-*` in the account.
+- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
 - `BLAKE3` of an account ID is not secret. The bucket name lets someone who already guesses the account confirm it, which AWS does not treat as a secret either.
 
 **Decisions**
@@ -577,10 +597,13 @@ S1 and S2 can start at once. The backends change adds components to the planner 
 - *`node provider setup`, not `kleya setup`.* **It belongs to a provider.** Another provider can offer the same command with its own resources.
 - *Fail forward.* **No rollback of finished steps.** Undoing creates further ways to fail, and a second run completes the work.
 - *Config file.* **`setup` does not write one.** It prints the lines for `[providers.aws]`. Editing a file that can have four formats and comments would need more code than it saves typing, and nothing in it is required.
+- *Setup rights are administrator rights.* **Said plainly, not hidden behind name patterns.** A permissions boundary on every role would narrow them, but the administrator would have to create the boundary by hand first, which is the work that setup takes over.
 - *Bucket access by prefix.* **Each Space has its own statement.** The role then reaches only what the operator named.
 
 **Open questions**
 
 - Should `launch --space` check that the Node role reaches the bucket and prefix of the Space before it starts a Node? Recommended: yes, as a follow-up. Without it, a missing grant shows only when the Space is attached, minutes later.
 - Should each Space have its own role, so that a Node cannot delete objects of a Space that is not attached to it? Recommended: not now. It needs a role for each combination of Spaces, or session credentials that `kleya` mints for each grant, which `ScopedS3Credentials` already has a place for.
+- Is 14 days of versions right? They cost storage for what `kleya space gc` removes and for each replaced lease, and they are the only way back after a hostile Node or a mistake. Recommended: yes. Measure the cost with a real Space in PR S3.
+- Should buckets use the account regional namespace of S3? Nobody else could then take the name first, which today makes setup answer `conflict`. But the name would contain the account ID, and bucket names appear in configuration files, logs and bug reports. Recommended: no.
 - Should `setup` verify the Sigstore bundle of `SHA256SUMS`? Recommended: treat it together with `blake3.sum` in a change of its own.

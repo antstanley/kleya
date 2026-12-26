@@ -56,7 +56,7 @@ User documentation changes in the same delivery: [`docs/nodes.md`](../../docs/no
 
 ## Proposed changes
 
-### `nodes/specs/05-compute-provider-plugins.md` → Wire protocol (Modify)
+### `nodes/specs/05-compute-provider-plugins.md` → Wire protocol (`node-provider/v1`) (Modify)
 
 Current text:
 
@@ -93,7 +93,7 @@ A new section after "Wire protocol":
 >
 > **Errors.** `capacity` means that the provider has no room now, and that the same request may succeed later, elsewhere, with another size or in another market. `quota` means that a limit of the account is reached, and names the limit and its code. The plugin uses each only for an error of the provider that means this and nothing else.
 
-### `nodes/specs/05-compute-provider-plugins.md` → Reference AWS provider (Modify)
+### `nodes/specs/05-compute-provider-plugins.md` → Reference AWS provider (`kleya-node-aws`) (Modify)
 
 Current text:
 
@@ -276,7 +276,7 @@ A new section after "One-shot workload enrollment helper":
 >
 > **On a MicroVM the endpoint stays open.** AWS has no way to change it while the VM runs. Whoever may call `lambda:CreateMicrovmAuthToken` for it can reach any port on which a program listens, on all addresses. This is the one Node without a closed inbound side. The program behind the hooks and the one on port 8476 end when they are no longer needed. `docs/nodes.md` tells operators to bind servers to `127.0.0.1`.
 
-### `core/specs/01-identity-and-enrollment.md` → One-shot workload enrollment helper (Modify)
+### `core/specs/01-identity-and-enrollment.md` → One-shot workload enrollment helper (`enroll-provider/v1`) (Modify)
 
 Current text:
 
