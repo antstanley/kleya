@@ -3,7 +3,11 @@
 //! The content of a name that is gone may be on the disk under another one, after a rename, a copy
 //! or a `git repack`. So names go only from a store that has everything new the pass has seen. As
 //! long as one new file waits, none is given up. A file that can never be stored does not hold up
-//! the others for ever: it keeps only its own former name, which its inode number tells.
+//! the others for ever: it keeps only its own former name, which its inode number tells. Only for
+//! objects of Git that is not enough, because a pack has the content of all that it replaces.
+//!
+//! A file can move from one tree to another. So each tree is judged together with the others: do
+//! each step for all trees before the next one, and find all removals before the first is made.
 
 use super::{disk::ancestors, Change, Comparison, NotedFiles, Part, TreeRules};
 use std::collections::BTreeSet;
@@ -11,6 +15,8 @@ use std::collections::BTreeSet;
 /// The two comparisons of a pass for one tree, and what became of the second.
 #[derive(Debug, Clone, Copy)]
 pub struct Proof<'a> {
+    /// The rules of the tree.
+    pub rules: TreeRules<'a>,
     /// What the store has noted now.
     pub noted: &'a NotedFiles,
     /// Comparison with the first listing.
@@ -21,6 +27,8 @@ pub struct Proof<'a> {
     /// gone or [replaced](Change::was_replaced) when they were to be read. For those of the first,
     /// see [`Comparison::has_seen`].
     pub unstored: &'a [Change],
+    /// The other trees of the pass. What is in their own `others` does not count.
+    pub others: &'a [Proof<'a>],
 }
 
 /// New and changed files of the second listing.
@@ -123,53 +131,72 @@ impl<'a> Proof<'a> {
     /// `refs_are_stored` is [`super::PassOrder::may_remove_objects`]: without that, the refs in the
     /// store may still need an object that is gone.
     #[must_use]
-    pub fn confirm_removals(&self, rules: TreeRules<'_>, refs_are_stored: bool) -> Removals {
-        let into_files: Vec<&Change> = {
-            let turned = self.second.turned.iter();
-            turned
-                .filter(|change| !change.state.kind.is_dir())
-                .collect()
+    pub fn confirm_removals(&self, refs_are_stored: bool) -> Removals {
+        let gone = self.gone(refs_are_stored);
+        let mut others = self.others.iter();
+        let others_wait = others.any(|other| {
+            let gone = other.gone(refs_are_stored);
+            other.into_files(&gone).is_none()
+        });
+        let into_files = self.into_files(&gone);
+        let (false, false, Some(into_files)) = (self.waits(), others_wait, into_files) else {
+            let deferred = self.turned_into_files().cloned().collect();
+            return Removals {
+                deferred,
+                ..Removals::default()
+            };
         };
-        let wait = || Removals {
-            deferred: into_files.iter().copied().cloned().collect(),
-            ..Removals::default()
-        };
-        if self.waits() {
-            return wait();
+        let remove = in_order(self.rules, &gone, &into_files);
+        assert!(remove.len() <= gone.len());
+        Removals {
+            into_files,
+            remove,
+            deferred: Vec::new(),
         }
-        let gone = self.gone(rules, refs_are_stored);
+    }
+
+    fn turned_into_files(&self) -> impl Iterator<Item = &'a Change> {
+        let turned = self.second.turned.iter();
+        turned.filter(|change| !change.state.kind.is_dir())
+    }
+
+    /// The directories to exchange. `None` if one of them is not proven: it is a new file that
+    /// waits then, and may be what another name has lost.
+    fn into_files(&self, gone: &BTreeSet<&str>) -> Option<Vec<IntoFile>> {
         let before = paths_of(&self.first.turned);
-        let mut result = Removals::default();
-        for change in &into_files {
+        let exchange = |change: &Change| {
             let below: Vec<&str> = names_below(self.noted, &change.path).collect();
             let is_proven = before.contains(change.path.as_str())
                 && below.iter().all(|path| gone.contains(path));
-            if !is_proven {
-                // It is a new file that waits, and may be what another name has lost.
-                return wait();
-            }
-            result.into_files.push(IntoFile {
-                change: (*change).clone(),
+            is_proven.then(|| IntoFile {
+                change: change.clone(),
                 removed: below.into_iter().rev().map(str::to_owned).collect(),
-            });
-        }
-        result.remove = in_order(rules, &gone, &result.into_files);
-        assert!(result.remove.len() <= gone.len());
-        result
+            })
+        };
+        self.turned_into_files().map(exchange).collect()
+    }
+
+    /// Whether the store lacks a new file of any tree.
+    fn waits(&self) -> bool {
+        self.lacks_file() || self.others.iter().any(Self::lacks_file)
     }
 
     /// Whether the store lacks a file that is new under its name. One that the store has noted
     /// under this name is only out of date there.
-    fn waits(&self) -> bool {
+    fn lacks_file(&self) -> bool {
         self.unstored.iter().any(|change| {
             let noted = self.noted.get(&change.path);
             noted.is_none_or(|noted| noted.state.ino != change.state.ino)
         })
     }
 
-    /// Inode numbers of the files that cannot be stored at all.
+    /// Inode numbers of the files of any tree that cannot be stored at all.
     fn kept(&self) -> BTreeSet<u64> {
-        &self.first.unstorable | &self.second.unstorable
+        let all = std::iter::once(self).chain(self.others);
+        let both = all.flat_map(|tree| [tree.first, tree.second]);
+        both.flat_map(|listing| &listing.unstorable)
+            .copied()
+            .collect()
     }
 
     /// Whether the file noted at `path`, or a directory that led to it, is one of `kept`. A
@@ -182,15 +209,17 @@ impl<'a> Proof<'a> {
         })
     }
 
-    fn gone(&self, rules: TreeRules<'_>, refs_are_stored: bool) -> BTreeSet<&'a str> {
+    fn gone(&self, refs_are_stored: bool) -> BTreeSet<&'a str> {
+        let lacks_object = self.first.lacks_object || self.second.lacks_object;
+        let may_remove_objects = refs_are_stored && !lacks_object;
         let (kept, second) = (self.kept(), self.second);
         let before: BTreeSet<&str> = self.first.gone.iter().map(String::as_str).collect();
         let both = second.gone.iter().map(String::as_str).filter(|path| {
-            let is_object = rules.part(path) == Part::Object;
+            let is_object = self.rules.part(path) == Part::Object;
             before.contains(path)
                 && self.noted.contains_key(*path)
                 && !self.is_kept(&kept, path)
-                && (refs_are_stored || !is_object)
+                && (may_remove_objects || !is_object)
         });
         let mut gone: BTreeSet<&str> = both.collect();
         // A directory stays with any name below it. That comes after it, so before it here.

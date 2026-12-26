@@ -1,6 +1,6 @@
 //! Which part of a pass is responsible for a path.
 
-use super::CopyProblemReason;
+use super::{disk::ancestors, CopyProblemReason};
 use crate::slices::SpaceIgnore;
 
 /// What a pass does with a path.
@@ -14,7 +14,8 @@ pub enum Part {
     GitState,
     /// The daemon writes it, and what programs change there does not count.
     Daemon,
-    /// Neither listed nor stored, such as ignored directories and the locks of Git.
+    /// Neither listed nor stored, such as ignored directories and the locks of Git. So is
+    /// everything below it, whose absence from a listing means nothing.
     Skipped,
     /// Nothing is stored there, and what appears is a problem.
     Foreign(CopyProblemReason),
@@ -35,7 +36,7 @@ impl TreeRules<'_> {
     pub fn part(&self, path: &str) -> Part {
         match self {
             Self::Workspace(_) if is_at(path, ".jj") => Part::Foreign(CopyProblemReason::Jj),
-            Self::Workspace(ignore) if ignore.is_ignored(path) => Part::Skipped,
+            Self::Workspace(ignore) if is_ignored(ignore, path) => Part::Skipped,
             Self::Workspace(_) => Part::File,
             Self::Repository if path == ".git" => Part::File,
             Self::Repository => path
@@ -44,14 +45,20 @@ impl TreeRules<'_> {
         }
     }
 
-    /// Whether `listing_has` says of the directories without which a listing proves nothing that
-    /// they are there. The caller has checked the root of the tree.
-    pub(super) fn is_whole(self, listing_has: impl Fn(&str) -> bool) -> bool {
+    /// The directories and then the files without which a listing proves nothing. For Git, a
+    /// directory that lacks one of them is no repository. The caller has checked the root of the
+    /// tree.
+    pub(super) const fn needed(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
-            Self::Workspace(_) => true,
-            Self::Repository => listing_has(".git"),
+            Self::Workspace(_) => (&[], &[]),
+            Self::Repository => (&[".git/objects", ".git/refs"], &[".git/HEAD"]),
         }
     }
+}
+
+/// Some patterns match only the last name of a path, but no pass enters an ignored directory.
+fn is_ignored(ignore: &SpaceIgnore, path: &str) -> bool {
+    ignore.is_ignored(path) || ancestors(path).any(|dir| ignore.is_ignored(dir))
 }
 
 fn is_at(path: &str, dir: &str) -> bool {
@@ -59,9 +66,14 @@ fn is_at(path: &str, dir: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Whether Git calls a lock like this. No ref and no worktree can have such a name.
+pub(super) fn is_lock_name(name: &str) -> bool {
+    let ending = name.rsplit_once('.').map(|(_, ending)| ending);
+    ending == Some("lock")
+}
+
 /// `path` is below `.git/`.
 fn git_part(path: &str) -> Part {
-    let name = path.rsplit('/').next().unwrap_or(path);
     if is_at(path, "kleya-space") {
         return Part::Daemon;
     }
@@ -70,14 +82,12 @@ fn git_part(path: &str) -> Part {
         return Part::Daemon;
     }
     // A hook can come with files of any name.
-    let is_lock = name
-        .rsplit_once('.')
-        .is_some_and(|(_, ending)| ending == "lock");
+    let is_lock = path == "packed-refs.new" || path.split('/').any(is_lock_name);
     if is_lock && !is_at(path, "hooks") {
         return Part::Skipped;
     }
     if is_at(path, "objects") {
-        return if is_unfinished_or_derived(path, name) {
+        return if is_unfinished_or_derived(path) {
             Part::Skipped
         } else {
             Part::Object
@@ -98,9 +108,10 @@ fn git_part(path: &str) -> Part {
 }
 
 /// Whether Git has not finished the file, which is in `objects/`, or can make it again.
-fn is_unfinished_or_derived(path: &str, name: &str) -> bool {
-    name.starts_with("tmp_")
-        || name.starts_with(".tmp-")
+fn is_unfinished_or_derived(path: &str) -> bool {
+    // `git fetch` and `git receive-pack` collect new objects in a directory `tmp_objdir-*`.
+    let is_unfinished = |name: &str| name.starts_with("tmp_") || name.starts_with(".tmp-");
+    path.split('/').any(is_unfinished)
         || is_at(path, "objects/info/commit-graph")
         || is_at(path, "objects/info/commit-graphs")
 }
@@ -143,6 +154,7 @@ mod tests {
             (".git/HEAD.lock", Part::Skipped),
             (".git/packed-refs", Part::GitState),
             (".git/packed-refs.lock", Part::Skipped),
+            (".git/packed-refs.new", Part::Skipped),
             (".git/refs", Part::GitState),
             (".git/refs/heads/a", Part::GitState),
             (".git/refs/heads/a.lock", Part::Skipped),
@@ -165,6 +177,8 @@ mod tests {
             (".git/objects/pack/pack-1.pack", Part::Object),
             (".git/objects/pack/tmp_pack_x", Part::Skipped),
             (".git/objects/pack/.tmp-1-pack-x.pack", Part::Skipped),
+            (".git/objects/tmp_objdir-incoming-x", Part::Skipped),
+            (".git/objects/tmp_objdir-incoming-x/ab/cd", Part::Skipped),
             (".git/objects/info/commit-graph", Part::Skipped),
             (".git/objects/info/commit-graphs/x", Part::Skipped),
             (".git/objects/info/alternates", Part::Object),

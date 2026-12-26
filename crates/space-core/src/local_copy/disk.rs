@@ -96,6 +96,16 @@ pub enum Found {
     },
 }
 
+impl Found {
+    /// Its inode number, if that is known.
+    pub(super) const fn ino(&self) -> Option<u64> {
+        match self {
+            Self::Seen(state) => Some(state.ino),
+            Self::Hidden { ino, .. } => *ino,
+        }
+    }
+}
+
 /// The names of one tree, relative to its root, without the root. What could not be listed must be
 /// in it as [`Found::Hidden`]: a name that is missing here counts as missing on the disk.
 pub type Listing = BTreeMap<String, Found>;

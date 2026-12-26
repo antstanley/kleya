@@ -55,7 +55,8 @@ pub struct CopyProblem {
     pub reason: CopyProblemReason,
 }
 
-/// The first problems by name, and the number of all.
+/// The first problems by name, and the number of all. Files whose content would be lost are named
+/// before others.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CopyProblems {
     named: Vec<CopyProblem>,
@@ -69,13 +70,34 @@ impl CopyProblems {
     pub fn add(&mut self, problem: CopyProblem) {
         self.count = self.count.saturating_add(1);
         self.loses_content |= problem.reason.loses_content();
-        let bytes = self.named_bytes.saturating_add(problem.path.len());
-        if self.named.len() < COPY_PROBLEMS_MAX && bytes <= COPY_PROBLEMS_BYTES_MAX {
-            self.named_bytes = bytes;
+        if problem.reason.loses_content() {
+            self.make_room(problem.path.len());
+        }
+        if self.has_room(problem.path.len()) {
+            self.named_bytes += problem.path.len();
             self.named.push(problem);
         }
         assert!(self.named.len() as u64 <= self.count);
         assert!(self.named_bytes <= COPY_PROBLEMS_BYTES_MAX);
+    }
+
+    fn has_room(&self, bytes: usize) -> bool {
+        let bytes = self.named_bytes.saturating_add(bytes);
+        self.named.len() < COPY_PROBLEMS_MAX && bytes <= COPY_PROBLEMS_BYTES_MAX
+    }
+
+    /// Give up names of files without content, the last ones first, if that makes room.
+    fn make_room(&mut self, bytes: usize) {
+        let losing = self.named.iter().filter(|p| p.reason.loses_content());
+        let (count, taken) = losing.fold((0, 0), |(n, sum), p| (n + 1, sum + p.path.len()));
+        if count >= COPY_PROBLEMS_MAX || bytes > COPY_PROBLEMS_BYTES_MAX - taken {
+            return;
+        }
+        while !self.has_room(bytes) {
+            let last = self.named.iter().rposition(|p| !p.reason.loses_content());
+            let Some(last) = last else { return };
+            self.named_bytes -= self.named.remove(last).path.len();
+        }
     }
 
     /// Those that there was room for.
@@ -136,6 +158,27 @@ mod tests {
             // Also if there was no room for its name.
             assert!(problems.loses_content());
         }
+    }
+
+    #[test]
+    fn a_file_whose_content_is_lost_is_named_before_a_socket() {
+        let mut problems = CopyProblems::default();
+        for _ in 0..COPY_PROBLEMS_MAX {
+            problems.add(problem(100, CopyProblemReason::NoContent));
+        }
+        problems.add(problem(1, CopyProblemReason::Unreadable));
+        assert_eq!(problems.named().len(), COPY_PROBLEMS_MAX);
+        let last = problems.named().last().map(|problem| problem.reason);
+        assert_eq!(last, Some(CopyProblemReason::Unreadable));
+        // A long name takes the room of several, and only of those.
+        problems.add(problem(
+            COPY_PROBLEMS_BYTES_MAX - 1,
+            CopyProblemReason::TooLarge,
+        ));
+        assert_eq!(problems.named().len(), 2);
+        problems.add(problem(2, CopyProblemReason::Changing));
+        assert_eq!(problems.named().len(), 2);
+        assert_eq!(problems.count(), COPY_PROBLEMS_MAX as u64 + 3);
     }
 
     #[test]

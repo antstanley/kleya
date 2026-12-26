@@ -79,15 +79,17 @@ fn prove(known: Files<'_>, first: Files<'_>, second: Files<'_>, unstored: &[&str
         .collect();
     let (noted, first, second) = (&known, &first, &second);
     let proof = Proof {
+        rules,
         noted,
         first,
         second,
         unstored: &unstored,
+        others: &[],
     };
     let dirs = proof.confirm_dirs();
     let waiting = [&unstored[..], &dirs.deferred].concat();
     let unstored = waiting.as_slice();
-    let rest = Proof { unstored, ..proof }.confirm_removals(rules, true);
+    let rest = Proof { unstored, ..proof }.confirm_removals(true);
     let path = |change: &Change| change.path.clone();
     let files = rest
         .into_files
@@ -135,10 +137,12 @@ fn a_new_file_takes_no_name_that_the_second_listing_cannot_give_away() {
         let (first, second) = (&compared(first), &compared(second));
         let (noted, unstored) = (&known, &[][..]);
         let proof = Proof {
+            rules,
             noted,
             first,
             second,
             unstored,
+            others: &[],
         };
         let changes = proof.confirm_changes();
         assert!(changes.store.iter().any(|change| change.path == "n"));
@@ -169,8 +173,10 @@ fn no_name_goes_while_a_new_file_waits() {
         first: &both,
         second: &both,
         unstored: &both.changed,
+        rules,
+        others: &[],
     };
-    assert_eq!(proof.confirm_removals(rules, true).remove, ["d/b"]);
+    assert_eq!(proof.confirm_removals(true).remove, ["d/b"]);
 }
 
 #[test]
@@ -272,12 +278,19 @@ fn one_exchange_that_waits_holds_up_the_others() {
 fn objects_go_last_and_only_after_the_refs() {
     let known = noted(&[
         (".git", 'd', 1),
+        (".git/HEAD", 'f', 6),
         (".git/hooks", 'd', 2),
         (".git/objects", 'd', 3),
         (".git/objects/aa", 'f', 4),
+        (".git/refs", 'd', 7),
         (".git/z", 'f', 5),
     ]);
-    let found = listing(&[(".git", 'd', 1), (".git/objects", 'd', 3)]);
+    let found = listing(&[
+        (".git", 'd', 1),
+        (".git/HEAD", 'f', 6),
+        (".git/objects", 'd', 3),
+        (".git/refs", 'd', 7),
+    ]);
     let rules = TreeRules::Repository;
     let both = compare(rules, &known, &found, PassPurpose::Awaited).unwrap();
     let proof = Proof {
@@ -285,8 +298,137 @@ fn objects_go_last_and_only_after_the_refs() {
         first: &both,
         second: &both,
         unstored: &[],
+        rules,
+        others: &[],
     };
-    let removed = |refs_are_stored| proof.confirm_removals(rules, refs_are_stored).remove;
+    let removed = |refs_are_stored| proof.confirm_removals(refs_are_stored).remove;
     assert_eq!(removed(true), [".git/z", ".git/hooks", ".git/objects/aa"]);
     assert_eq!(removed(false), [".git/z", ".git/hooks"]);
+}
+
+/// A repository with one pack.
+const REPOSITORY: Files<'_> = &[
+    (".git", 'd', 1),
+    (".git/HEAD", 'f', 2),
+    (".git/objects", 'd', 3),
+    (".git/objects/pack", 'd', 4),
+    (".git/objects/pack/1.pack", 'f', 5),
+    (".git/refs", 'd', 6),
+];
+
+#[test]
+fn no_object_goes_while_another_one_cannot_be_stored() {
+    let known = noted(REPOSITORY);
+    // `git repack -ad` has put everything into a pack that is too large.
+    let mut found = listing(REPOSITORY);
+    found.remove(".git/objects/pack/1.pack");
+    let whole = found.clone();
+    let mut large = state('f', 9);
+    large.size = crate::limits::FILE_BYTES_MAX + 1;
+    found.insert(".git/objects/pack/2.pack".into(), Found::Seen(large));
+    let rules = TreeRules::Repository;
+    let compared = |found| compare(rules, &known, found, PassPurpose::Awaited).unwrap();
+    let old = vec![".git/objects/pack/1.pack".to_owned()];
+    for (first, second, removed) in [
+        (&whole, &whole, old),
+        (&found, &found, vec![]),
+        (&whole, &found, vec![]),
+        (&found, &whole, vec![]),
+    ] {
+        let (first, second) = (&compared(first), &compared(second));
+        let (noted, unstored) = (&known, &[][..]);
+        let proof = Proof {
+            rules,
+            noted,
+            first,
+            second,
+            unstored,
+            others: &[],
+        };
+        assert_eq!(proof.confirm_removals(true).remove, removed);
+    }
+}
+
+#[test]
+fn ignored_names_go_with_their_directory() {
+    // A mount has stored them, or they were not ignored then.
+    let known: Files<'_> = &[
+        ("d", 'd', 1),
+        ("d/target", 'd', 2),
+        ("d/target/a", 'f', 3),
+        ("x", 'f', 4),
+    ];
+    let gone = prove(known, &[], &[], &[]);
+    assert_eq!(gone.remove, ["x", "d/target/a", "d/target", "d"]);
+    let file: Files<'_> = &[("d", 'f', 5)];
+    let exchanged = prove(known, file, file, &[]);
+    let below = vec!["d/target/a".to_owned(), "d/target".to_owned()];
+    assert_eq!(exchanged.files, [("d".to_owned(), below)]);
+    assert_eq!(
+        (exchanged.remove, exchanged.deferred.len()),
+        (vec!["x".to_owned()], 0)
+    );
+    // As long as it is there, nothing is known of them.
+    let left: Files<'_> = &[("d", 'd', 1), ("x", 'f', 4)];
+    assert_eq!(prove(known, left, left, &[]).remove, [""; 0]);
+}
+
+#[test]
+fn a_file_that_was_moved_to_where_nothing_is_stored_keeps_its_former_name() {
+    let known: Files<'_> = &[("a", 'f', 1), ("b", 'f', 2)];
+    let moved: Files<'_> = &[(".jj", 'd', 3), (".jj/a", 'f', 1)];
+    assert_eq!(prove(known, moved, moved, &[]).remove, ["b"]);
+}
+
+#[test]
+fn nothing_goes_from_one_tree_while_something_waits_in_another() {
+    let ignore = SpaceIgnore::with_defaults();
+    let rules = TreeRules::Workspace(&ignore);
+    // `a` was moved to the other workspace, as `b`. There it is new, or has taken the place of a
+    // directory, or cannot be read.
+    let (here, there) = (
+        noted(&[("a", 'f', 1), ("c", 'f', 2)]),
+        noted(&[("b", 'd', 3)]),
+    );
+    let compared = |known: &NotedFiles, files: Files<'_>| {
+        compare(rules, known, &listing(files), PassPurpose::Awaited).unwrap()
+    };
+    let now: Files<'_> = &[("a", 'd', 4)];
+    let gone = &compared(&here, now);
+    let new: Files<'_> = &[("b", 'd', 3), ("n", 'f', 1)];
+    let turned: Files<'_> = &[("b", 'f', 1)];
+    let hidden: Files<'_> = &[("b", 'd', 3), ("n", 'h', 1)];
+    let before: Files<'_> = &[("b", 'd', 3)];
+    for (first, second, is_stored, dirs, removed) in [
+        (new, new, true, 1, 1),
+        (new, new, false, 0, 0),
+        (turned, turned, true, 1, 1),
+        (before, turned, true, 1, 0),
+        (hidden, hidden, true, 0, 1),
+    ] {
+        let (first, second) = (&compared(&there, first), &compared(&there, second));
+        let unstored = if is_stored { &[][..] } else { &second.changed };
+        let other = Proof {
+            rules,
+            noted: &there,
+            first,
+            second,
+            unstored,
+            others: &[],
+        };
+        let proof = Proof {
+            rules,
+            noted: &here,
+            first: gone,
+            second: gone,
+            unstored: &[],
+            others: &[other],
+        };
+        assert_eq!(proof.confirm_dirs().into_dirs.len(), dirs, "{second:?}");
+        assert_eq!(
+            proof.confirm_removals(true).remove.len(),
+            removed,
+            "{second:?}"
+        );
+    }
 }

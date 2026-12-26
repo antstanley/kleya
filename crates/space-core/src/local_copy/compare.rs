@@ -1,8 +1,8 @@
 //! What a listing of the disk has that the store has not, and the reverse.
 
 use super::{
-    disk::ancestors, CopyProblem, CopyProblemReason, DiskKind, DiskState, Found, Listing, Noted,
-    NotedFiles, Part, TreeRules,
+    disk::ancestors, rules::is_lock_name, CopyProblem, CopyProblemReason, DiskKind, DiskState,
+    Found, Listing, Noted, NotedFiles, Part, TreeRules,
 };
 use crate::{
     error::{Result, SpaceError},
@@ -49,7 +49,9 @@ pub struct Comparison {
     pub unsettled: Vec<Change>,
     /// Directories that are something else now, and the reverse. See [`super::Proof`].
     pub turned: Vec<Change>,
-    /// What is below a name in `turned`, which the store cannot take before that name has turned.
+    /// What the store cannot take yet: names below one in `turned`, before that has turned, and
+    /// names below a directory that the store gets only with the [state of Git](Part::GitState),
+    /// such as submodules of a new worktree.
     pub below_turned: Vec<Change>,
     /// Noted names that the disk lacks. One listing proves nothing: see [`super::Proof`].
     pub gone: Vec<String>,
@@ -57,6 +59,8 @@ pub struct Comparison {
     pub problems: Vec<CopyProblem>,
     /// Inode numbers of files that exist and cannot be stored.
     pub(super) unstorable: BTreeSet<u64>,
+    /// Whether one of them is among the objects of Git. It can be a pack that has replaced others.
+    pub(super) lacks_object: bool,
     /// Inode numbers of everything in the listing.
     seen: BTreeSet<u64>,
     /// Whether a noted file has lost its name to another one, and is not seen elsewhere.
@@ -68,7 +72,8 @@ impl Comparison {
     /// renamed during the listing may have been in none of the places where it was looked for.
     #[must_use]
     pub fn needs_second_listing(&self) -> bool {
-        self.is_file_missing || !self.gone.is_empty() || !self.turned.is_empty()
+        let has_turned = !self.turned.is_empty() || !self.below_turned.is_empty();
+        self.is_file_missing || !self.gone.is_empty() || has_turned
     }
 
     /// Whether the listing has a file with this inode number, under any name. One that kept
@@ -126,16 +131,28 @@ pub fn compare(
     check_whole(rules, found)?;
     let mut result = Comparison::default();
     let mut turned_dirs: BTreeSet<&str> = BTreeSet::new();
-    for (path, found) in found {
-        let state = match (rules.part(path), look(found)) {
-            (Part::GitState | Part::Daemon | Part::Skipped, _) => continue,
+    for (path, entry) in found {
+        let part = rules.part(path);
+        let state = match (part, look(entry)) {
+            (Part::GitState | Part::Daemon, _) => continue,
+            (Part::Skipped, _) => {
+                if is_no_lock(rules, path, entry) {
+                    result.add_unstorable(path, CopyProblemReason::UnsupportedName, entry.ino());
+                }
+                continue;
+            }
             (Part::Foreign(reason), _) => {
-                result.add_problem(path, reason);
+                // What is below a foreign directory is not named beside it.
+                let above = ancestors(path).find(|dir| found.contains_key(*dir));
+                if above.is_none_or(|dir| !matches!(rules.part(dir), Part::Foreign(_))) {
+                    result.add_problem(path, reason);
+                }
+                result.unstorable.extend(entry.ino());
                 continue;
             }
             (_, Look::Kept(reason, ino)) => {
-                result.add_problem(path, reason);
-                result.unstorable.extend(ino);
+                result.add_unstorable(path, reason, ino);
+                result.lacks_object |= part == Part::Object;
                 continue;
             }
             (_, Look::Nothing) => {
@@ -148,7 +165,8 @@ pub fn compare(
             path: path.clone(),
             state,
         };
-        if ancestors(path).any(|dir| turned_dirs.contains(dir)) {
+        let is_below_turned = ancestors(path).any(|dir| turned_dirs.contains(dir));
+        if is_below_turned || waits_for_git(rules, noted, path) {
             result.below_turned.push(change);
         } else if turns(noted.get(path), &state) {
             turned_dirs.insert(path);
@@ -157,13 +175,8 @@ pub fn compare(
             result.add(noted.get(path), change, purpose);
         }
     }
-    let is_compared = |path: &str| matches!(rules.part(path), Part::File | Part::Object);
-    let gone = noted.keys().filter(|path| is_compared(path));
-    result.gone = gone
-        .filter(|path| is_absent(found, path))
-        .cloned()
-        .collect();
-    result.seen = inodes(found);
+    result.gone = gone(rules, noted, found);
+    result.seen = found.values().filter_map(Found::ino).collect();
     let mut names = result.changed.iter();
     result.is_file_missing = names.any(|change| {
         let noted = noted.get(&change.path);
@@ -172,7 +185,53 @@ pub fn compare(
     Ok(result)
 }
 
+/// The noted names that the listing lacks and this comparison is responsible for.
+fn gone(rules: TreeRules<'_>, noted: &NotedFiles, found: &Listing) -> Vec<String> {
+    let is_compared = |path: &str| matches!(rules.part(path), Part::File | Part::Object);
+    // The state of Git goes before the submodules of its worktrees, and leaves their directories.
+    let submodules = noted.keys().filter(|path| rules.part(path) == Part::File);
+    let holders: BTreeSet<&str> = submodules
+        .flat_map(|path| ancestors(path))
+        .filter(|dir| rules.part(dir) == Part::GitState)
+        .collect();
+    let is_gone = |path: &str| match rules.part(path) {
+        Part::File | Part::Object => true,
+        Part::GitState => holders.contains(path),
+        // Nobody looks for it, but it cannot be there without the directory that led to it.
+        Part::Skipped => ancestors(path).any(|dir| is_compared(dir) && !is_dir(found, dir)),
+        Part::Daemon | Part::Foreign(_) => false,
+    };
+    let names = noted.keys().filter(|path| is_absent(found, path));
+    names.filter(|path| is_gone(path)).cloned().collect()
+}
+
+fn is_dir(found: &Listing, path: &str) -> bool {
+    matches!(found.get(path), Some(Found::Seen(state)) if state.kind.is_dir())
+}
+
+/// Whether a directory has the name of a lock of Git, such as a submodule can have. Locks are
+/// files, so it has content that is not stored.
+fn is_no_lock(rules: TreeRules<'_>, path: &str, found: &Found) -> bool {
+    let is_repository = matches!(rules, TreeRules::Repository);
+    let is_dir = matches!(found, Found::Seen(state) if state.kind.is_dir());
+    let name = path.rsplit('/').next();
+    let is_below_other = ancestors(path).any(|dir| rules.part(dir) == Part::Skipped);
+    is_repository && is_dir && name.is_some_and(is_lock_name) && !is_below_other
+}
+
+/// Whether a directory above `path` comes to the store only with the state of Git, and is not
+/// there yet.
+fn waits_for_git(rules: TreeRules<'_>, noted: &NotedFiles, path: &str) -> bool {
+    let is_noted = |dir: &str| noted.get(dir).is_some_and(|n| n.state.kind.is_dir());
+    ancestors(path).any(|dir| rules.part(dir) == Part::GitState && !is_noted(dir))
+}
+
 impl Comparison {
+    fn add_unstorable(&mut self, path: &str, reason: CopyProblemReason, ino: Option<u64>) {
+        self.add_problem(path, reason);
+        self.unstorable.extend(ino);
+    }
+
     fn add_problem(&mut self, path: &str, reason: CopyProblemReason) {
         let path = path.to_owned();
         self.problems.push(CopyProblem { path, reason });
@@ -193,11 +252,20 @@ impl Comparison {
 }
 
 fn check_whole(rules: TreeRules<'_>, found: &Listing) -> Result<()> {
-    if rules.is_whole(|path| matches!(found.get(path), Some(Found::Seen(s)) if s.kind.is_dir())) {
+    let (dirs, files) = rules.needed();
+    let is_hidden = |path: &str| matches!(found.get(path), Some(Found::Hidden { .. }));
+    let has_root = matches!(rules, TreeRules::Workspace(_)) || is_dir(found, ".git");
+    let has_dirs = dirs
+        .iter()
+        .all(|path| is_dir(found, path) || is_hidden(path));
+    let has_files = files
+        .iter()
+        .all(|path| found.contains_key(*path) && !is_dir(found, path));
+    if has_root && has_dirs && has_files {
         return Ok(());
     }
     Err(SpaceError::Validation {
-        reason: "the repository of the local copy is not there; nothing was taken over".into(),
+        reason: "the repository of the local copy is not complete; nothing was taken over".into(),
     })
 }
 
@@ -213,21 +281,13 @@ fn has_to_be_reread(noted: &Noted, purpose: PassPurpose) -> bool {
     purpose == PassPurpose::Awaited && is_file && !noted.is_settled
 }
 
-/// Inode numbers of everything in a listing.
-fn inodes(found: &Listing) -> BTreeSet<u64> {
-    let ino = |found: &Found| match found {
-        Found::Seen(state) => Some(state.ino),
-        Found::Hidden { ino, .. } => *ino,
-    };
-    found.values().filter_map(ino).collect()
-}
-
 /// How the state of Git in the store becomes that on the disk. All of it goes into one transaction,
 /// first `remove` and then `store`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitStateChange {
     /// Names that are gone, or have turned from a directory into a file or the reverse. What is
-    /// below a directory comes before it.
+    /// below a directory comes before it. A directory below which the store has something else,
+    /// such as submodules of a worktree, is not among them. [`super::Removals`] has it later.
     pub remove: Vec<String>,
     /// New and changed files, and those that have to be read once more. Parents come first.
     pub store: Vec<Change>,
@@ -245,24 +305,23 @@ pub fn git_state_change(
     purpose: PassPurpose,
 ) -> Result<GitStateChange> {
     let rules = TreeRules::Repository;
-    if !matches!(found.get(".git/HEAD"), Some(Found::Seen(_))) {
+    let head = found.get(".git/HEAD");
+    if !matches!(head, Some(Found::Seen(state)) if !state.kind.is_dir()) {
         return Err(SpaceError::Validation {
             reason: "the repository of the local copy has no HEAD; nothing was taken over".into(),
         });
     }
     let is_state = |path: &str| rules.part(path) == Part::GitState;
     let mut result = GitStateChange::default();
-    let mut removed = BTreeSet::new();
-    for (path, noted) in noted.iter().filter(|(path, _)| is_state(path)) {
-        let turned = match found.get(path).map(look) {
-            Some(Look::File(state)) => turns(Some(noted), state),
-            _ => is_absent(found, path),
-        };
-        if turned {
-            removed.insert(path.as_str());
-        }
-    }
+    let (removed, held) = removed_state(noted, found);
     for (path, found) in found.iter().filter(|(path, _)| is_state(path)) {
+        if held.contains(path.as_str()) {
+            result.problems.push(CopyProblem {
+                path: path.clone(),
+                reason: CopyProblemReason::Changing,
+            });
+            continue;
+        }
         let state = match look(found) {
             Look::File(state) => *state,
             Look::Kept(reason, _) => {
@@ -287,6 +346,35 @@ pub fn git_state_change(
     }
     result.remove = removed.into_iter().rev().map(str::to_owned).collect();
     Ok(result)
+}
+
+/// The names that leave the state of Git, and the directories that would, but still have something
+/// below them that is not part of it.
+fn removed_state<'a>(
+    noted: &'a NotedFiles,
+    found: &Listing,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    let rules = TreeRules::Repository;
+    let (mut removed, mut held) = (BTreeSet::new(), BTreeSet::new());
+    for (path, noted) in noted {
+        let is_removed = match rules.part(path) {
+            Part::GitState => match found.get(path).map(look) {
+                Some(Look::File(state)) => turns(Some(noted), state),
+                _ => is_absent(found, path),
+            },
+            // It goes with its directory, which comes before it.
+            Part::Skipped => ancestors(path).any(|dir| removed.contains(dir)),
+            _ => false,
+        };
+        if is_removed {
+            removed.insert(path.as_str());
+        } else {
+            held.extend(ancestors(path).filter(|dir| removed.contains(dir)));
+        }
+    }
+    removed.retain(|path| !held.contains(path));
+    assert!(removed.is_disjoint(&held));
+    (removed, held)
 }
 
 #[cfg(test)]

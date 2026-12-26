@@ -230,7 +230,9 @@ fn a_repository_that_is_gone_deletes_nothing() {
     };
     assert!(look(&Listing::new()).is_err());
     assert!(look(&listing(&[(".git", file(1))])).is_err());
-    assert_eq!(look(&listing(&git[..3])).unwrap(), [".git/objects/aa"]);
+    let mut without = listing(&git);
+    without.remove(".git/objects/aa");
+    assert_eq!(look(&without).unwrap(), [".git/objects/aa"]);
     assert_eq!(look(&listing(&git)).unwrap().len(), 0);
 
     let state = |found: &Listing| git_state_change(&known, found, PassPurpose::Background);
@@ -281,4 +283,171 @@ fn the_state_of_git_changes_as_one() {
         reasons,
         [CopyProblemReason::NoContent, CopyProblemReason::Unreadable]
     );
+}
+
+/// What makes `.git/` a repository for Git.
+fn repository() -> Vec<(&'static str, DiskState)> {
+    vec![
+        (".git", dir(1)),
+        (".git/HEAD", file(2)),
+        (".git/objects", dir(3)),
+        (".git/refs", dir(4)),
+    ]
+}
+
+#[test]
+fn a_repository_that_was_emptied_deletes_nothing() {
+    // `repo/` is read-only, so `rm -rf repo/.git` leaves an empty directory.
+    let mut known = repository();
+    known.push((".git/config", file(5)));
+    let look = |found: &Listing| {
+        compare(
+            TreeRules::Repository,
+            &noted(&known),
+            found,
+            PassPurpose::Awaited,
+        )
+        .map(|compared| compared.gone)
+    };
+    assert_eq!(look(&listing(&repository())).unwrap(), [".git/config"]);
+    for missing in [".git", ".git/HEAD", ".git/objects", ".git/refs"] {
+        let mut found = listing(&repository());
+        found.remove(missing);
+        assert!(look(&found).is_err(), "{missing}");
+        // It is there, and the problem names it.
+        found.insert(missing.into(), hidden(None));
+        assert_eq!(look(&found).is_err(), missing == ".git", "{missing}");
+    }
+    let mut found = listing(&repository());
+    found.insert(".git/HEAD".into(), Found::Seen(dir(2)));
+    assert!(look(&found).is_err());
+    let state = git_state_change(&noted(&known), &found, PassPurpose::Awaited);
+    assert!(state.is_err());
+}
+
+#[test]
+fn a_submodule_waits_for_its_worktree() {
+    let mut now = repository();
+    now.extend([
+        (".git/worktrees", dir(5)),
+        (".git/worktrees/w", dir(6)),
+        (".git/worktrees/w/modules", dir(7)),
+        (".git/worktrees/w/modules/s", file(8)),
+    ]);
+    let look = |known: &[(&str, DiskState)]| {
+        let known = noted(known);
+        compare(
+            TreeRules::Repository,
+            &known,
+            &listing(&now),
+            PassPurpose::Background,
+        )
+        .unwrap()
+    };
+    let modules = [".git/worktrees/w/modules", ".git/worktrees/w/modules/s"];
+    let before = look(&now[..5]);
+    assert!(before.changed.is_empty() && before.needs_second_listing());
+    assert_eq!(paths(&before.below_turned), modules);
+    let after = look(&now[..6]);
+    assert_eq!(paths(&after.changed), modules);
+    assert!(after.below_turned.is_empty() && !after.needs_second_listing());
+}
+
+#[test]
+fn a_directory_of_git_goes_after_what_is_below_it() {
+    let mut known = repository();
+    known.extend([
+        (".git/refs/remotes", dir(5)),
+        (".git/refs/remotes/space", dir(6)),
+        (".git/refs/remotes/space/a", file(7)),
+        (".git/worktrees", dir(8)),
+        (".git/worktrees/v", dir(9)),
+        (".git/worktrees/v/index.lock", file(10)),
+        (".git/worktrees/w", dir(11)),
+        (".git/worktrees/w/HEAD", file(12)),
+        (".git/worktrees/w/modules", dir(13)),
+        (".git/worktrees/w/modules/s", file(14)),
+    ]);
+    let known = noted(&known);
+    let change = |found: &Listing| git_state_change(&known, found, PassPurpose::Awaited).unwrap();
+    // `git pack-refs` has removed the empty directory of the daemon's refs, and a worktree went.
+    let mut found = repository();
+    let quiet = change(&listing(&found));
+    assert_eq!(
+        quiet.remove,
+        [
+            ".git/worktrees/w/HEAD",
+            ".git/worktrees/v/index.lock",
+            ".git/worktrees/v",
+        ]
+    );
+    let compared = compare(
+        TreeRules::Repository,
+        &known,
+        &listing(&found),
+        PassPurpose::Awaited,
+    );
+    // The rest of the worktree is for two listings to prove.
+    assert_eq!(
+        compared.unwrap().gone,
+        [
+            ".git/worktrees",
+            ".git/worktrees/w",
+            ".git/worktrees/w/modules",
+            ".git/worktrees/w/modules/s",
+        ]
+    );
+    // A file in the place of such a directory has to wait.
+    found.push((".git/refs/remotes", file(15)));
+    let turned = change(&listing(&found));
+    assert!(!turned.remove.contains(&".git/refs/remotes".to_owned()));
+    assert!(!paths(&turned.store).contains(&".git/refs/remotes"));
+    let problem = &turned.problems[0];
+    assert_eq!(problem.path, ".git/refs/remotes");
+    assert_eq!(problem.reason, CopyProblemReason::Changing);
+}
+
+#[test]
+fn what_is_in_an_ignored_directory_is_not_gone() {
+    // The pattern names files by their ending, and a pass does not enter such a directory.
+    let ignore = SpaceIgnore::from_patterns(["*.tmp"]);
+    let known = noted(&[("a.tmp", dir(1)), ("a.tmp/b", file(2)), ("c", file(3))]);
+    let found = listing(&[("a.tmp", dir(1))]);
+    let rules = TreeRules::Workspace(&ignore);
+    let result = compare(rules, &known, &found, PassPurpose::Awaited).unwrap();
+    assert_eq!(result.gone, ["c"]);
+}
+
+#[test]
+fn a_foreign_directory_is_named_once() {
+    let mut found = listing(&[
+        (".jj", dir(1)),
+        (".jj/repo", dir(2)),
+        (".jj/repo/a", file(3)),
+    ]);
+    found.insert("z".into(), hidden(None));
+    let problems = quiet(&NotedFiles::new(), &found).problems;
+    let named: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(named, [".jj", "z"]);
+}
+
+#[test]
+fn a_directory_with_the_name_of_a_lock_is_named() {
+    let mut now = repository();
+    now.extend([
+        (".git/index.lock", file(5)),
+        (".git/modules", dir(6)),
+        (".git/modules/s.lock", dir(7)),
+        (".git/modules/s.lock/t.lock", dir(8)),
+    ]);
+    let found = listing(&now);
+    let rules = TreeRules::Repository;
+    let result = compare(rules, &noted(&now[..4]), &found, PassPurpose::Awaited).unwrap();
+    assert_eq!(paths(&result.changed), [".git/modules"]);
+    let problem = CopyProblem {
+        path: ".git/modules/s.lock".into(),
+        reason: CopyProblemReason::UnsupportedName,
+    };
+    assert_eq!(result.problems, [problem]);
+    assert!(result.unstorable.contains(&7));
 }
