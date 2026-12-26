@@ -327,12 +327,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > - *Credentials as environment variables.* **Not a Kleya process between the harness and its servers.** Such a process could give each server only its own secret, but it would have to carry HTTP for remote servers and run for as long as the harness, and programs of the same user could still read its memory.
 > - *Copies, not symlinks.* **Each skill is written twice if `claude-code` is selected.** Only some harnesses document that they follow symlinks.
 >
-> 
-- *Local files only.* **Do not fetch skills and plugins from Git.** A submodule or a copy gives the same result, and a fetch needs a lock file, a cache, update commands and a hardened `git`. It can be added if operators maintain many foreign sources.
-- *Cursor gets the skills only.* **No adapter for `cursor-agent`.** Its vendor calls it the legacy CLI, and it reads `~/.agents/skills/` already.
-- *No API key without an expiry.* **Keep the rule of the session contract for MCP servers.** A key that is stolen from a Node would work until someone revokes it. The cost is that servers of vendors that issue only such keys cannot be used on Nodes. Dedicated items with an expiry that are rotated work.
-
-**Open questions**
+> **Open questions**
 >
 > - (None at this stage.)
 
@@ -892,6 +887,8 @@ Read on 2026-12-26. The implementer should read them again, because these produc
 - *Credentials are a separate step.* **No option on `launch` or `attach`.** The consent would have to come before a launch and the grant up to 25 minutes after it, or an unattended launch would wait for an answer. One command does it for new and for existing Nodes.
 - *Credentials over `kleya/core/1`.* **Not over `kleya/node/1`.** The former has the post-quantum key exchange and already carries the credentials of a Space.
 - *Reuse exit codes.* **No new code.** `1` already means that a change is in force and a step is left.
+- *Local files only.* **Do not fetch skills and plugins from Git.** A submodule or a copy gives the same result, and a fetch needs a lock file, a cache, update commands and a hardened `git`. It can be added if operators maintain many foreign sources.
+- *No API key without an expiry.* **Keep the rule of the session contract for MCP servers.** A key that is stolen from a Node would work until someone revokes it. The cost is that servers of vendors that issue only such keys cannot be used on Nodes, unless the operator keeps a dedicated item with an expiry and rotates it.
 
 **Open questions**
 
