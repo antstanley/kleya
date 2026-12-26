@@ -161,7 +161,7 @@ A new section after "Reference AWS provider":
 >
 > - **Resources.** [Setup](#aws-resources) with `--backend fargate` creates the ECS cluster `kleya` with the capacity providers `FARGATE` and `FARGATE_SPOT`, the log group `/kleya/fargate/<region>` with a retention of `FARGATE_LOG_RETENTION_DAYS` (7), and the execution role `kleya-fargate-<region>`, which may only create streams and put events in that group. The task has no task role, and therefore no AWS credentials.
 > - **Task definition.** The launch registers it in the family `kleya-node-<arch>`, with kleya's tags and `kleya:digest`, the `BLAKE3` of its content. If the newest revision has the same digest, it is used again. It has one container `node`, `initProcessEnabled`, a stop timeout of 120 seconds, and the log driver `awslogs` with the stream prefix `kleya`.
-> - **Image.** `public.ecr.aws/amazonlinux/amazonlinux:2023`, unless `fargate.image` names another image based on Amazon Linux 2023. Nobody builds or hosts an image for kleya. The container's command is the [start script](../../05-bootstrap-rendering.md#containers), which installs the packages and the pinned binaries at every start. An operator who wants a faster start gives an image with the tools installed and sets `install_dev_tools = false`.
+> - **Image.** `public.ecr.aws/amazonlinux/amazonlinux:2023`, unless `fargate.image` names another image based on Amazon Linux 2023. Nobody builds or hosts an image for kleya. The container's command is the [start script](../../05-bootstrap-rendering.md#containers), which installs the development environment of the EC2 bootstrap and the pinned binaries at every start. That takes minutes of billed time. With `fargate.image` the script leaves the development environment to that image and installs only what kleya needs.
 > - **Run.** `RunTask` with the size, `ephemeralStorage` and public configuration as overrides, `launch_nonce` as `clientToken` and `startedBy`, a public address in a public subnet, and the zero-ingress `kleya-service` group. Any entry in `failures` is an error although the call succeeded.
 > - **Size.** The vCPU and memory pairs that Fargate documents, from `0.25vcpu-0.5gb` to `32vcpu-244gb`. The default quota of a new account is 6 vCPU for each market, which one default Node of 4 vCPU nearly fills.
 > - **Spot.** AWS sends `SIGTERM` two minutes before it takes the task. The supervisor stops the daemons, and the Node is gone. There is no fallback to on-demand.
@@ -401,7 +401,7 @@ A new section after "Template body":
 >
 > Fargate and MicroVM Nodes use the same assets without systemd, `cloud-init` or the SSH units. `kleya-node-aws` renders two scripts:
 >
-> - **Install**, as root: the packages, the account `ec2-user` with the `sudo` rights of the EC2 image, the development tools if `install_dev_tools` is set, the pinned binaries including `kleya-enroll-aws`, `kleyad-restore`, `kleyad-unconfirmed`, and `supervise.json`.
+> - **Install**, as root: the packages, the account `ec2-user` with the `sudo` rights of the EC2 image, the [development environment](#template-body) unless `fargate.image` is set, the pinned binaries including `kleya-enroll-aws`, `kleyad-restore`, `kleyad-unconfirmed`, and `supervise.json`.
 > - **Start**: `kleya-enroll-aws identify`, then `exec kleyad supervise`.
 >
 > On Fargate the container's command runs both. A failed installation ends the container, so the task stops with that status and never enrolls. On a MicroVM the `Dockerfile` runs the first, and the second is the `ENTRYPOINT`.
