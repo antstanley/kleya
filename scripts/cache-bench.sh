@@ -5,9 +5,10 @@
 #   cache-bench.sh setup                     fetch projects and tools, needs the network
 #   cache-bench.sh install [TOOL...]         row 1: installs with an empty and a restored cache
 #   cache-bench.sh mount [TOOL...]           row 2: the same with the project in $MOUNT_DIR
-#   cache-bench.sh seed                      row 3: fill the directories of sccache, once
-#   cache-bench.sh compiled PLACE CASE...    row 3: PLACE is local or mount, CASE is none,
-#                                            empty, same or older
+#   cache-bench.sh seed [same] [older]       row 3: fill the directories of sccache, once
+#   cache-bench.sh compiled PLACE CASE...    row 3: PLACE is local or mount. CASE is none, empty,
+#                                            same (restored from a build of the same commit in
+#                                            another directory), same-path or older
 #   cache-bench.sh edits                     row 4: rebuilds after edits, with and without the
 #                                            caching of incremental crates
 #   cache-bench.sh restore-all               row 5: all directories at once
@@ -21,6 +22,8 @@
 #   MOUNT_DIR   directory inside a mounted Space for rows 2 and 3. It must be ignored by Git and
 #               by the Space (below target/), and is emptied
 #   RUNS        runs of each case, default 3
+#   BUILD_ARGS  what cargo builds, default --workspace. target/ then takes 3.5 GiB
+#   PROC_MACROS 0 leaves procedural macros out of the directory of sccache, default 1
 #   OLDER       commit for the case "older", default: the last one a week before HEAD
 #   STANDIN_URL public object in the region of the host. A restore reads as many bytes from it
 #               as the directory has, because the script writes to no bucket. "none" for no reads
@@ -35,6 +38,8 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 BENCH_DIR=${BENCH_DIR:-/var/tmp/cache-bench}
 MOUNT_DIR=${MOUNT_DIR:-}
 RUNS=${RUNS:-3}
+BUILD_ARGS=${BUILD_ARGS:---workspace}
+PROC_MACROS=${PROC_MACROS:-1}
 RESULTS=$BENCH_DIR/results.tsv
 LOG=$BENCH_DIR/last.log
 
@@ -52,6 +57,8 @@ IV=$(printf '%032d' 7)
 
 TOOLS=(cargo npm pnpm uv pip)
 
+# Settings of the caller would move or change what is measured.
+unset CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS RUSTC_WRAPPER RUSTFLAGS UV_CACHE_DIR
 export CARGO_TERM_COLOR=never CARGO_NET_RETRY=5
 export NPM_CONFIG_UPDATE_NOTIFIER=false NPM_CONFIG_AUDIT=false NPM_CONFIG_FUND=false
 export PIP_DISABLE_PIP_VERSION_CHECK=1 UV_PYTHON_DOWNLOADS=never UV_NO_PROGRESS=1
@@ -156,6 +163,8 @@ pack_object() { # DIR OUT NUMBER
 
 restore() { # PACKED DEST
   mkdir -p "$2"
+  # First all directories, because several tar that make the same one can fail.
+  (cd "$2" && sed -n 's|/[^/]*$||p' "$1/files" | sort -u | tr '\n' '\0' | xargs -0 mkdir -p)
   STANDIN_URL=$(standin_url)
   export STANDIN_URL
   find "$1" -name '*.obj' | sort | xargs -P "$FETCHES" -n 1 "$SELF" _unpack-object "$2"
@@ -307,13 +316,18 @@ compiled_env() { # SCCACHE_DIR WORKSPACE
   export SCCACHE_BASEDIRS=$2:$BENCH_DIR/cargo-home
   export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH
   export SCCACHE_ALLOW_INCREMENTAL=${ALLOW_INCREMENTAL-cache}
+  if [ "$PROC_MACROS" = 1 ]; then export SCCACHE_CACHE_PROC_MACROS=1; fi
 }
 
 stop_sccache() {
   SCCACHE_SERVER_UDS=$BENCH_DIR/s.sock "$SCCACHE" --stop-server >/dev/null 2>&1 || true
 }
 
-build() { cargo build --workspace --locked --offline; }
+build() {
+  local args
+  read -ra args <<<"$BUILD_ARGS"
+  cargo build "${args[@]}" --locked --offline
+}
 
 hits() {
   "$SCCACHE" --show-stats --stats-format json | jq -r '.stats |
@@ -322,43 +336,46 @@ hits() {
 
 # Each directory is made at another path than the one that is built later, as on another host.
 seed() {
-  local which project
+  local which project name
   export CARGO_HOME=$BENCH_DIR/cargo-home
   mkdir -p "$CARGO_HOME"
-  for which in same older; do
+  for which in "$@"; do
+    name=compiled-$which-pm$PROC_MACROS
     project=$BENCH_DIR/project/cargo
     [ "$which" = same ] || project=$BENCH_DIR/project/older
     (cd "$project" && cargo fetch --locked)
-    rm -rf "$BENCH_DIR/seed-$which" "$BENCH_DIR/cache/compiled-$which"
+    rm -rf "$BENCH_DIR/seed-$which" "$BENCH_DIR/cache/$name"
     cp -R "$project" "$BENCH_DIR/seed-$which"
-    mkdir -p "$BENCH_DIR/cache/compiled-$which"
+    mkdir -p "$BENCH_DIR/cache/$name"
     (
-      compiled_env "$BENCH_DIR/cache/compiled-$which" "$BENCH_DIR/seed-$which"
+      compiled_env "$BENCH_DIR/cache/$name" "$BENCH_DIR/seed-$which"
       cd "$BENCH_DIR/seed-$which"
-      record 3 "seed $which" "$(seconds build)" "$(hits)"
+      record 3 "seed $which, macros $PROC_MACROS" "$(seconds build)" "$(hits)"
       stop_sccache
     )
-    du -sk "$BENCH_DIR/seed-$which/target"
+    echo "KiB in target/: $(du -sk "$BENCH_DIR/seed-$which/target" | cut -f 1)"
     rm -rf "$BENCH_DIR/seed-$which"
-    pack compiled "$BENCH_DIR/cache/compiled-$which" "$BENCH_DIR/packed/compiled-$which"
+    pack compiled "$BENCH_DIR/cache/$name" "$BENCH_DIR/packed/$name"
   done
 }
 
 compiled() { # PLACE CASE...
-  local place=$1 root=$BENCH_DIR case run work dir restore_s build_s note
+  local place=$1 root=$BENCH_DIR case run work dir packed restore_s build_s note
   shift
   if [ "$place" = mount ]; then need_mount && root=$MOUNT_DIR; fi
   export CARGO_HOME=$BENCH_DIR/cargo-home
-  work=$root/work-rust
   dir=$BENCH_DIR/cache/compiled-run
   for run in $(seq "$RUNS"); do
     for case in "$@"; do
+      work=$root/work-rust
+      [ "$case" != same-path ] || work=$BENCH_DIR/seed-same
       fresh_project cargo "$work"
       rm -rf "$dir" && mkdir -p "$dir"
       settle
       restore_s=0
+      packed=$BENCH_DIR/packed/compiled-${case%-path}-pm$PROC_MACROS
       case $case in
-        same | older) restore_s=$(seconds restore "$BENCH_DIR/packed/compiled-$case" "$dir") ;;
+        same | same-path | older) restore_s=$(seconds restore "$packed" "$dir") ;;
       esac
       cd "$work"
       if [ "$case" = none ]; then
@@ -367,15 +384,17 @@ compiled() { # PLACE CASE...
       else
         compiled_env "$dir" "$work"
         build_s=$(seconds build)
-        note="run $run, restore $restore_s, build $build_s, $(hits)"
+        note="restore $restore_s, build $build_s, $(hits)"
         stop_sccache
         unset RUSTC_WRAPPER
       fi
       cd "$BENCH_DIR"
-      record 3 "$place $case" "$(sum "$restore_s" "$build_s")" "$note"
+      rm -rf "$work"
+      record 3 "$place $case, macros $PROC_MACROS, $BUILD_ARGS" \
+        "$(sum "$restore_s" "$build_s")" "$note"
     done
   done
-  rm -rf "$work" "$dir"
+  rm -rf "$dir"
 }
 
 # Edits one line of space-core ten times. This repository turns incremental compilation off, so
@@ -412,7 +431,7 @@ restore_six() {
   local cache packed
   for cache in "${TOOLS[@]}" compiled; do
     packed=$BENCH_DIR/packed/$cache
-    [ "$cache" != compiled ] || packed=$packed-same
+    [ "$cache" != compiled ] || packed=$packed-same-pm$PROC_MACROS
     restore "$packed" "$BENCH_DIR/cache/all/$cache" &
   done
   wait
@@ -504,7 +523,7 @@ summary() {
 
 main() {
   local command=${1:-}
-  [ -n "$command" ] || { sed -n '2,36s/^# \{0,1\}//p' "$SELF" && exit 2; }
+  [ -n "$command" ] || { awk 'NR > 1 { if (!sub(/^# ?/, "")) exit; print }' "$SELF" && exit 2; }
   shift
   export BENCH_DIR
   export PNPM=${PNPM:-$BENCH_DIR/tools/node_modules/.bin/pnpm}
@@ -522,7 +541,10 @@ main() {
       [ $# != 0 ] || set -- npm pnpm pnpm-global uv uv-central pip
       install_rows 2 "$MOUNT_DIR" "$@"
       ;;
-    seed) seed ;;
+    seed)
+      [ $# != 0 ] || set -- same older
+      seed "$@"
+      ;;
     compiled) compiled "$@" ;;
     edits) edits ;;
     restore-all) restore_all ;;
