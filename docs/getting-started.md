@@ -25,13 +25,13 @@ curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --pre
 
 # Pin an exact version and include optional companion binaries
 curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- \
-  --version v0.1.0-rc.7 \
+  --version v0.1.0-rc.8 \
   --with spaces,aws
 ```
 
 Supported flags:
 
-- `--version <tag>` — install an explicit release tag (e.g. `v0.1.0-rc.7` or `0.1.0`).
+- `--version <tag>` — install an explicit release tag (e.g. `v0.1.0-rc.8` or `0.1.0`).
 - `--pre` — resolve the newest prerelease from `https://dl.kleya.dev/latest-prerelease.json` instead of `latest.json`.
 - `--with <list>` — comma-separated companion binaries to install alongside `kleya` and `kleyad`: `spaces` (`kleya-spaced`), `nodes` (`kleya-noded`), `aws` (`kleya-node-aws`), `enroll-aws` (`kleya-enroll-aws`), or `all`.
 - `--bin-dir <dir>` — override the destination directory (defaults to `/usr/local/bin` as root, otherwise `~/.local/bin`).
@@ -52,7 +52,7 @@ When `cosign` is installed, `install.sh` verifies Sigstore signatures for both `
 #### Verify `install.sh` before running it
 
 ```bash
-VERSION=v0.1.0-rc.7
+VERSION=v0.1.0-rc.8
 curl -fsSLO "https://dl.kleya.dev/releases/${VERSION}/install.sh"
 curl -fsSLO "https://dl.kleya.dev/releases/${VERSION}/install.sh.sigstore.bundle"
 cosign verify-blob \
@@ -84,7 +84,7 @@ Every release publishes signed archives and manifests under `https://dl.kleya.de
 Verify a manually downloaded archive with both `b3sum` and `cosign`:
 
 ```bash
-VERSION=v0.1.0-rc.7
+VERSION=v0.1.0-rc.8
 TARGET=aarch64-apple-darwin
 BASE="https://dl.kleya.dev/releases/${VERSION}"
 
@@ -175,12 +175,12 @@ market = "spot"
 ami_alias = "amazon-linux-2023-arm64"
 
 [providers.aws.artifacts.arm64]
-kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
-kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
-kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
+kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
+kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
+kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
 ```
 
-Copy the matching 64-hex SHA-256 digests from `https://dl.kleya.dev/releases/v0.1.0-rc.7/SHA256SUMS` (verify `SHA256SUMS.sigstore.bundle` with `cosign` first).
+Copy the matching 64-hex SHA-256 digests from `https://dl.kleya.dev/releases/v0.1.0-rc.8/SHA256SUMS` (verify `SHA256SUMS.sigstore.bundle` with `cosign` first).
 
 For quick setup without IAM/KMS configuration, use **fingerprint enrollment**:
 
