@@ -62,9 +62,15 @@ new.write_text(json.dumps(settings, indent=2))
 os.replace(new, path)
 KLEYA_ONBOARDED
 # A Node is of use without Codex, so neither a failure nor a stall may end the bootstrap.
-curl -fsSL --max-time 60 https://chatgpt.com/codex/install.sh |
-    PATH="$HOME/.local/bin:$PATH" CODEX_NON_INTERACTIVE=1 timeout 300 sh ||
+# The script runs only if it arrived whole. What a killed installer leaves can fill a disk.
+work=$(mktemp -d) &&
+    curl --proto '=https' -fsSL --max-time 60 -o "$work/install.sh" https://chatgpt.com/codex/install.sh &&
+    TMPDIR="$work" PATH="$HOME/.local/bin:$PATH" CODEX_NON_INTERACTIVE=1 \
+        timeout -k 10 300 sh "$work/install.sh" </dev/null || {
+    rm -rf ~/.codex/packages/standalone/releases/.staging.* || :
     echo 'kleya: warning: Codex was not installed' >&2
+}
+rm -rf "$work" || :
 
 KLEYA_USER_SETUP
 

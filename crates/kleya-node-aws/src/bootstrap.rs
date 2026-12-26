@@ -472,13 +472,18 @@ mod tests {
         let bin = home.join("stubs");
         std::fs::create_dir_all(&bin).unwrap();
         let curl = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*//claude.ai/*) {claude} ;;\n*//chatgpt.com/*) {codex} ;;\n\
-             *) exit 9 ;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n*//claude.ai/*) {claude} ;;\n*//chatgpt.com/*)\n\
+             while [ $# -gt 0 ] && [ \"$1\" != -o ]; do shift; done\n\
+             {{ {codex}; }} >\"${{2:-/dev/stdout}}\" ;;\n*) exit 9 ;;\nesac\n"
         );
-        for (name, text) in [
-            ("curl", curl.as_str()),
-            ("timeout", "#!/bin/sh\nshift\nexec \"$@\"\n"),
-        ] {
+        // macOS has no `timeout`. On Linux the real one runs, with one second for each limit.
+        let timeout = if cfg!(target_os = "linux") {
+            "#!/bin/sh\n[ \"$1 $2 $3\" = '-k 10 300' ] || { shift; exec /usr/bin/timeout 1 \"$@\"; }\n\
+             shift 3\nexec /usr/bin/timeout -k 1 1 \"$@\"\n"
+        } else {
+            "#!/bin/sh\nshift 3\nexec \"$@\"\n"
+        };
+        for (name, text) in [("curl", curl.as_str()), ("timeout", timeout)] {
             std::fs::write(bin.join(name), text).unwrap();
             let mode = std::fs::Permissions::from_mode(0o755);
             std::fs::set_permissions(bin.join(name), mode).unwrap();
@@ -511,7 +516,12 @@ mod tests {
         (finished, log)
     }
 
+    /// The settings, which must be whole and readable by their owner only.
     fn claude_settings(home: &std::path::Path) -> serde_json::Value {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert!(!home.join(".claude.json.kleya").exists());
+        let mode = home.join(".claude.json").metadata().unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
         serde_json::from_slice(&std::fs::read(home.join(".claude.json")).unwrap()).unwrap()
     }
 
@@ -546,6 +556,35 @@ mod tests {
             let expected = json!({"hasCompletedOnboarding": true});
             assert_eq!(claude_settings(home.path()), expected);
         }
+    }
+
+    /// The start of the script must not run alone, and it may have been cut anywhere.
+    #[test]
+    fn a_codex_installer_that_arrives_in_part_does_not_run() {
+        let home = tempfile::tempdir().unwrap();
+        let codex = "echo 'touch ~/ran'; exit 28";
+        let (finished, log) = install_harnesses(home.path(), "echo true", codex);
+        assert!(finished && log.contains(CODEX_WARNING), "{log}");
+        assert!(!home.path().join("ran").exists(), "{log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_installer_that_hangs_is_killed_and_leaves_nothing_large() {
+        const HANG_SECONDS: u64 = 12;
+        let home = tempfile::tempdir().unwrap();
+        let codex = format!(
+            "echo 'trap \"\" TERM; d=~/.codex/packages/standalone/releases; \
+             mkdir -p $d/.staging.1 $d/1; mktemp -d >~/work; sleep {HANG_SECONDS}'"
+        );
+        let begun = std::time::Instant::now();
+        let (finished, log) = install_harnesses(home.path(), "echo true", &codex);
+        assert!(begun.elapsed().as_secs() < HANG_SECONDS / 2, "{log}");
+        assert!(finished && log.contains(CODEX_WARNING), "{log}");
+        let releases = home.path().join(".codex/packages/standalone/releases");
+        assert!(releases.join("1").exists() && !releases.join(".staging.1").exists());
+        let work = std::fs::read_to_string(home.path().join("work")).unwrap();
+        assert!(!std::path::Path::new(work.trim()).exists(), "{work}");
     }
 
     #[test]
