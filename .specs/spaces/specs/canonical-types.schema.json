@@ -192,12 +192,7 @@
         "cache_max_gib": { "type": "integer", "minimum": 1, "maximum": 16384, "default": 20 },
         "commit_signing": { "type": "boolean", "default": true },
         "credential_sources": {
-          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionSources",
-          "propertyNames": {
-            "not": {
-              "pattern": "^mcp-"
-            }
-          }
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionSources"
         },
         "author_template": {
           "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/AuthorIdentity" }]

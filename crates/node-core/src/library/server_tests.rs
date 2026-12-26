@@ -20,7 +20,7 @@ fn of_plugin(value: Value) -> Result<()> {
 }
 
 fn token() -> Value {
-    json!({ "credential": "mcp-docs", "variable": "T" })
+    json!({ "credential": "docs" })
 }
 
 const WITHOUT_ANTIGRAVITY: [&str; 2] = ["codex", "claude-code"];
@@ -46,7 +46,7 @@ fn a_server_has_the_fields_of_one_kind() {
         json!({ "url": "https://a", "floating": false }),
         json!({ "command": "a", "type": "stdio" }),
         json!({ "command": "a", "env": { "A": 1 } }),
-        json!({ "command": "a", "env": { "A": { "credential": "github" } } }),
+        json!({ "command": "a", "env": { "A": { "variable": "T" } } }),
         json!({ "command": "a", "harnesses": [] }),
         json!({ "command": "a", "harnesses": ["codex", "codex"] }),
         json!({ "command": "a", "harnesses": ["cursor"] }),
@@ -179,6 +179,56 @@ fn secrets_must_be_credentials() {
 }
 
 #[test]
+fn a_credential_names_one_value() {
+    let env = |source: Value| own(json!({ "command": "a", "env": { "A": source } }));
+    let bearer = |source: Value| {
+        own(json!({ "url": "https://a", "bearer": source, "harnesses": ["codex"] }))
+    };
+    let with = |name: &str| json!({ "credential": name, "variable": "AWS_SESSION_TOKEN" });
+    for name in ["docs", "mcp-docs", "github", "gcp", "cloudflare"] {
+        env(json!({ "credential": name })).unwrap();
+        bearer(json!({ "credential": name })).unwrap();
+        let refused = env(with(name)).unwrap_err().to_string();
+        assert!(refused.contains("takes no variable"), "{refused}");
+        assert!(bearer(with(name)).is_err(), "{name}");
+    }
+    for name in ["aws", "azure"] {
+        env(with(name)).unwrap();
+        bearer(with(name)).unwrap();
+        let refused = env(json!({ "credential": name })).unwrap_err().to_string();
+        assert!(refused.contains("needs a variable"), "{refused}");
+    }
+    for name in ["agent", "git"] {
+        for source in [json!({ "credential": name }), with(name)] {
+            let refused = env(source).unwrap_err().to_string();
+            assert!(refused.contains("cannot use the preset"), "{refused}");
+        }
+    }
+}
+
+#[test]
+fn an_error_about_a_credential_never_repeats_it() {
+    const MARKER: &str = "sk-Marker";
+    let sources = [
+        json!(MARKER),
+        json!([MARKER]),
+        json!({ "credential": MARKER }),
+        json!({ "credential": "aws", "variable": MARKER }),
+        json!({ "credential": "docs", "variable": "Marker" }),
+        json!({ "credential": "docs", MARKER: "" }),
+    ];
+    for source in &sources {
+        let server = json!({ "url": "https://a", "bearer": source, "harnesses": ["codex"] });
+        let refused = own(server).unwrap_err().to_string();
+        assert!(!refused.contains("Marker"), "{refused}");
+    }
+    for source in &sources[1..] {
+        let refused = own(json!({ "command": "a", "env": { "A": source } })).unwrap_err();
+        assert!(!refused.to_string().contains("Marker"), "{refused}");
+    }
+}
+
+#[test]
 fn headers_are_set_once() {
     let with = |headers: Value, bearer: bool| {
         let mut server = json!({ "url": "https://a", "headers": headers });
@@ -277,7 +327,7 @@ fn credentials_are_listed_with_their_variables() {
     let server = server(json!({
         "url": "https://a",
         "headers": { "X-Key": token(), "X-Public": "1" },
-        "bearer": { "credential": "github", "variable": "GH_TOKEN" },
+        "bearer": { "credential": "github" },
     }));
     let server = server.unwrap();
     let found = server.credentials(&name).unwrap();
@@ -287,7 +337,7 @@ fn credentials_are_listed_with_their_variables() {
         .collect();
     let expected = [
         ("Authorization", "github", "KLEYA_MCP_DOCS__AUTHORIZATION"),
-        ("X-Key", "mcp-docs", "KLEYA_MCP_DOCS__X_KEY"),
+        ("X-Key", "docs", "KLEYA_MCP_DOCS__X_KEY"),
     ];
     assert_eq!(found, expected);
 }

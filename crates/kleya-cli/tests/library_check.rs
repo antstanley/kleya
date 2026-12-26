@@ -17,8 +17,9 @@ fn write(home: &Path, directory: &str, name: &str) {
     let manifest = format!(
         "version = 1\nname = \"{name}\"\n[skills.s]\npath = \"s\"\n\
          [mcp.docs]\nurl = \"https://mcp.example.com\"\nharnesses = [\"codex\"]\n\
-         bearer = {{ credential = \"mcp-docs\", variable = \"DOCS_TOKEN\" }}\n\
-         [mcp.local]\ncommand = \"serve\"\nargs = [\"a b\"]\nenv = {{ LEVEL = \"warn\" }}\n"
+         bearer = {{ credential = \"docs\" }}\n\
+         [mcp.local]\ncommand = \"serve\"\nargs = [\"a b\"]\nenv = {{ LEVEL = \"warn\", \
+         KEY = {{ credential = \"aws\", variable = \"AWS_SESSION_TOKEN\" }} }}\n"
     );
     fs::write(root.join("library.toml"), manifest).unwrap();
     fs::write(root.join("s/SKILL.md"), SKILL).unwrap();
@@ -54,7 +55,8 @@ fn a_valid_library_is_shown_as_text_and_as_json() {
         "library 'team' is valid",
         "skill\treview\tfrom skills/review",
         "server\tdocs\turl\thttps://mcp.example.com",
-        "server\tdocs\tcredential\tAuthorization from DOCS_TOKEN of mcp-docs",
+        "server\tdocs\tcredential\tAuthorization from docs",
+        "server\tlocal\tcredential\tKEY from AWS_SESSION_TOKEN of aws",
         "server\tdocs\tharnesses\tcodex",
         "server\tlocal\tcommand\t[\"serve\",\"a b\"]",
         "server\tlocal\tenv\tLEVEL=warn",

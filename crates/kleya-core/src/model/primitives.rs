@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::limits::{
     ALPN_BYTES_MAX, CAPABILITY_NAME_BYTES_MAX, HEX_DIGEST_BYTES, LIBRARY_NAME_BYTES_MAX,
-    PLUGIN_NAME_BYTES_MAX,
+    PLUGIN_NAME_BYTES_MAX, SECRET_NAME_BYTES_MAX,
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -31,6 +31,11 @@ static PLUGIN_NAME_RE: Lazy<Regex> =
 // Constant regex literal verified by `library_name_enforces_bounds_charset_and_reservation`.
 #[allow(clippy::expect_used, clippy::disallowed_methods)]
 static LIBRARY_NAME_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("static regex compiles"));
+
+// Constant regex literal verified by `secret_name_enforces_bounds_and_never_repeats_the_input`.
+#[allow(clippy::expect_used, clippy::disallowed_methods)]
+static SECRET_NAME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("static regex compiles"));
 
 /// Name that no Library, skill or MCP server can have, because Kleya uses it on a Node.
@@ -385,6 +390,60 @@ impl From<LibraryName> for String {
     }
 }
 
+/// Validated name of a stored secret or session preset (`^[a-z][a-z0-9-]{0,31}$`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SecretName(String);
+
+impl SecretName {
+    /// Validate the name of a secret, such as `npm`.
+    ///
+    /// The error never repeats `raw`, which can be the secret itself.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let raw = raw.into();
+        if !SECRET_NAME_RE.is_match(&raw) {
+            return Err(invalid(
+                "the name of a secret must match ^[a-z][a-z0-9-]{0,31}$. What was given is not \
+                 repeated, because it can be the secret itself",
+            ));
+        }
+        assert!((1..=SECRET_NAME_BYTES_MAX).contains(&raw.len()));
+        Ok(Self(raw))
+    }
+
+    /// Borrow the validated name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SecretName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SecretName {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for SecretName {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<SecretName> for String {
+    fn from(value: SecretName) -> Self {
+        value.0
+    }
+}
+
 /// Validated Kleya QUIC ALPN protocol identifier
 /// (`^kleya/(core|node|space|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -572,6 +631,28 @@ mod tests {
             let json = serde_json::to_string(bad).unwrap();
             assert!(serde_json::from_str::<LibraryName>(&json).is_err());
         }
+    }
+
+    #[test]
+    fn secret_name_enforces_bounds_and_never_repeats_the_input() {
+        for good in [
+            "a",
+            "npm",
+            "mcp-docs",
+            "a-1-",
+            &"a".repeat(31),
+            &"a".repeat(32),
+        ] {
+            assert_eq!(SecretName::new(good).unwrap().as_str(), good);
+        }
+        let long = "a".repeat(33);
+        for bad in ["", "1a", "-a", "Npm", "a_b", "a/b", "..", "a\n", &long] {
+            assert!(SecretName::new(bad).is_err(), "secret accepted {bad:?}");
+            let json = serde_json::to_string(bad).unwrap();
+            assert!(serde_json::from_str::<SecretName>(&json).is_err());
+        }
+        let refused = SecretName::new("sk-Marker").unwrap_err().to_string();
+        assert!(!refused.contains("Marker"), "{refused}");
     }
 
     #[test]

@@ -21,7 +21,6 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
     limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
     remote::{FILE_MAX, FRAME_MAX},
-    sources::{is_mcp_preset, SessionSources},
     CapabilityName, Error, ParsedConfig, Result,
 };
 use kleya_ipc::{
@@ -144,7 +143,7 @@ pub async fn run_space(
                 key_selector,
                 cache_max_gib,
                 commit_signing: !no_commit_signing,
-                credential_sources: space_sources(cfg),
+                credential_sources: cfg.credentials.clone(),
                 author_template,
                 hydration: None,
             };
@@ -605,23 +604,6 @@ async fn run_space_scratch(action: SpaceScratchCommand) -> Result<i32> {
     Ok(0)
 }
 
-/// The configured credential sources that a Space can use.
-fn space_sources(cfg: &ParsedConfig) -> SessionSources {
-    let mut sources = cfg.credentials.clone();
-    sources.retain(|preset, _| !is_mcp_preset(preset));
-    sources
-}
-
-/// Refuse a preset that only a Library uses, before anybody is asked for consent.
-fn refuse_mcp_presets(presets: &[String]) -> Result<()> {
-    if let Some(preset) = presets.iter().find(|preset| is_mcp_preset(preset)) {
-        return Err(Error::ConfigInvalid {
-            reason: format!("a Space cannot use the preset '{preset}', only a Library can"),
-        });
-    }
-    Ok(())
-}
-
 async fn run_space_creds(
     action: SpaceCredsCommand,
     cfg: &ParsedConfig,
@@ -634,10 +616,9 @@ async fn run_space_creds(
             persist_s3,
             node,
         } => {
-            refuse_mcp_presets(&presets)?;
             let mut owner = Owner::open(cfg, &name)?;
             let preset_refs: Vec<&str> = presets.iter().map(String::as_str).collect();
-            let mut sources = space_sources(cfg);
+            let mut sources = cfg.credentials.clone();
             sources.extend(owner.config.credential_sources.clone());
             let bin_dir = resolve_bin_dir(cfg).ok();
             let (packet, bytes) = session::authorize_presets(
@@ -1882,22 +1863,6 @@ mod tests {
     }
 
     #[test]
-    fn a_space_never_gets_the_presets_of_a_library() {
-        let raw: kleya_core::Config = serde_json::from_value(serde_json::json!({"credentials": {
-            "agent": {"provider": "macos-keychain", "selector": "dev", "identity": "alice"},
-            "mcp-docs": {"provider": "macos-keychain", "selector": "docs", "identity": "alice"},
-        }}))
-        .unwrap();
-        let sources = space_sources(&raw.parse().unwrap());
-        assert_eq!(sources.keys().collect::<Vec<_>>(), ["agent"]);
-
-        refuse_mcp_presets(&["agent".into(), "aws".into()]).unwrap();
-        let refused = refuse_mcp_presets(&["agent".into(), "mcp-docs".into()]).unwrap_err();
-        assert_eq!(crate::exit_code::code_for(&refused), 2);
-        assert!(refused.to_string().contains("mcp-docs"), "{refused}");
-    }
-
-    #[test]
     fn worker_and_ipc_io_errors_exit_74_and_keep_their_message() {
         for reason in [
             "garbage collection stopped after deleting 2 objects: at 'leases/ws-ab.sealed'",
@@ -1909,6 +1874,7 @@ mod tests {
             assert_eq!(crate::exit_code::code_for(&err), 74);
         }
     }
+    use kleya_core::sources::SessionSources;
     use space_core::access::AccessHeads;
     use space_core::crypto::{open_attach_subkeys, MlKem768KeyPair};
 

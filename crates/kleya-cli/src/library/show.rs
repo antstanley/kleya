@@ -104,10 +104,13 @@ fn print_server(name: &LibraryServerName, entry: &IndexedServer) -> Result<()> {
     }
     for credential in entry.server.credentials(name)? {
         let source = credential.source;
-        let text = format!(
-            "{} from {} of {}",
-            credential.name, source.variable, source.credential
-        );
+        let mut text = format!("{} from {}", credential.name, source.credential);
+        if let Some(variable) = &source.variable {
+            text = format!(
+                "{} from {variable} of {}",
+                credential.name, source.credential
+            );
+        }
         row("credential", &text)?;
     }
     if let Some(plugin) = &entry.plugin {

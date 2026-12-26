@@ -306,14 +306,17 @@
     "EnvName": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
     "HeaderName": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9]+([-_][A-Za-z0-9]+)*$"},
     "CredentialRef": {
-      "description": "A session preset and one of its variables.",
+      "description": "A stored secret or preset. variable selects a value of aws or azure.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["credential", "variable"],
+      "required": ["credential"],
       "properties": {
-        "credential": {"type": "string", "pattern": "^(github|aws|gcp|azure|cloudflare|mcp-[a-z0-9][a-z0-9-]{0,27})$"},
+        "credential": {"allOf": [{"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretName"}, {"not": {"enum": ["agent", "git"]}}]},
         "variable": {"$ref": "#/$defs/EnvName"}
-      }
+      },
+      "if": {"properties": {"credential": {"enum": ["aws", "azure"]}}},
+      "then": {"required": ["variable"]},
+      "else": {"properties": {"variable": false}}
     },
     "LibraryServer": {
       "description": "http is accepted for a loopback host only. bearer excludes an Authorization header.",

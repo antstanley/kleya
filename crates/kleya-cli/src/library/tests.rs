@@ -239,7 +239,7 @@ fn a_name_means_a_directory_of_the_operator() {
 fn the_json_says_what_a_library_contains() {
     let root = library();
     let server = "[mcp.docs]\nurl = \"https://a\"\nharnesses = [\"codex\"]\n\
-                  bearer = { credential = \"mcp-docs\", variable = \"T\" }\n";
+                  bearer = { credential = \"docs\" }\n";
     write(root.path(), "library.toml", &format!("{MANIFEST}{server}"));
     let (library, notes) = check(root.path()).unwrap();
     let data = serde_json::to_value(show::LibraryCheck::new(&library, notes)).unwrap();
@@ -247,7 +247,10 @@ fn the_json_says_what_a_library_contains() {
     assert_eq!(data["digest"], library.digest().as_str());
     assert_eq!(data["size"], library.bundle().len());
     assert_eq!(data["skills"], serde_json::json!(["review"]));
-    assert_eq!(data["servers"]["docs"]["bearer"]["credential"], "mcp-docs");
+    assert_eq!(
+        data["servers"]["docs"]["bearer"],
+        serde_json::json!({ "credential": "docs" })
+    );
     assert_eq!(
         data["servers"]["docs"]["harnesses"],
         serde_json::json!(["codex"])

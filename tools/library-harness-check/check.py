@@ -45,7 +45,7 @@ def write(path, text, mode=0o600):
 
 def write_library(root, log, port):
     """A Library with a skill, a neutral plugin and servers of every kind."""
-    token = '{ credential = "mcp-check", variable = "TOKEN" }'
+    token = '{ credential = "check" }'
     script = json.dumps(str(HERE / "server.py"))
     python = json.dumps(sys.executable)
     write(root / "library.toml", f"""

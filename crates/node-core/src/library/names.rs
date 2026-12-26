@@ -5,7 +5,7 @@ use super::limits::{
     LIBRARY_SERVER_NAME_BYTES_MAX, LIBRARY_SKILL_NAME_BYTES_MAX, LIBRARY_VARIABLE_BYTES_MAX,
 };
 use crate::config_invalid;
-use kleya_core::{model::primitives::LIBRARY_RESERVED_NAME, sources::is_mcp_preset, Result};
+use kleya_core::{model::primitives::LIBRARY_RESERVED_NAME, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -157,12 +157,6 @@ name!(
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
 );
-name!(
-    /// Session preset that can hold a credential of an MCP server.
-    CredentialPreset,
-    "credential (github, aws, gcp, azure, cloudflare or mcp-<name>)",
-    |raw| matches!(raw, "github" | "aws" | "gcp" | "azure" | "cloudflare") || is_mcp_preset(raw)
-);
 
 impl LibraryVariable {
     /// The variable for the environment variable or header `name` of `server`.
@@ -252,16 +246,6 @@ mod tests {
             &["X-Api_Key", "1"],
             &header,
         );
-    }
-
-    #[test]
-    fn credentials_name_a_preset_that_a_library_can_use() {
-        for good in ["github", "aws", "gcp", "azure", "cloudflare", "mcp-docs"] {
-            CredentialPreset::new(good).unwrap();
-        }
-        for bad in ["", "git", "agent", "mcp", "mcp-", "docs", "GITHUB"] {
-            assert!(CredentialPreset::new(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]

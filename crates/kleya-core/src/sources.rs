@@ -1,6 +1,6 @@
 //! Public, inert source bindings. Secret material stays in adapters.
 #![allow(missing_docs)]
-use crate::{limits::MCP_PRESET_NAME_BYTES_MAX, Error, Result};
+use crate::{Error, Result};
 use serde::{
     de::{MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -120,19 +120,6 @@ pub fn vault_host(uri: &str) -> Option<&str> {
         && parts.next().is_none())
     .then_some(domain)
 }
-/// Whether `preset` is `mcp-<name>`, which holds credentials for MCP servers of a Library.
-///
-/// Only a Library uses these presets. A Space refuses them.
-#[must_use]
-pub fn is_mcp_preset(preset: &str) -> bool {
-    preset.strip_prefix("mcp-").is_some_and(|name| {
-        name.len() <= MCP_PRESET_NAME_BYTES_MAX
-            && name.as_bytes().first().is_some_and(|b| *b != b'-')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    })
-}
 #[must_use]
 pub fn valid_identity(preset: &str, s: &str) -> bool {
     if s.is_empty()
@@ -168,7 +155,7 @@ pub fn valid_identity(preset: &str, s: &str) -> bool {
         "github" => label(s, 100) && !s.contains('.') && !s.ends_with('-'),
         "cloudflare" => hex_id(s),
         "agent" => true,
-        _ => is_mcp_preset(preset),
+        _ => false,
     }
 }
 impl SessionSource {
@@ -234,22 +221,6 @@ mod tests {
         }
     }
     #[test]
-    fn mcp_presets_have_a_bounded_name() {
-        for length in [1, 27, 28] {
-            let preset = format!("mcp-{}", "a".repeat(length));
-            assert!(is_mcp_preset(&preset) && valid_identity(&preset, "alice"));
-            assert!(crate::PluginName::new(preset).is_ok());
-        }
-        let long = format!("mcp-{}", "a".repeat(29));
-        for bad in [
-            "mcp", "mcp-", "mcp--a", "mcp-A", "mcp-a_b", "mcp-a.b", "MCP-a", &long,
-        ] {
-            assert!(!is_mcp_preset(bad), "{bad}");
-            assert!(!valid_identity(bad, "alice"), "{bad}");
-        }
-        assert!(is_mcp_preset("mcp-1-a-"));
-    }
-    #[test]
     fn provider_matrix() {
         let ids =
             "aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccc";
@@ -270,7 +241,6 @@ mod tests {
         ] {
             for (preset, identity) in [
                 ("agent", "alice"),
-                ("mcp-docs", "alice"),
                 ("git", "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
                 ("github", "alice"),
                 ("aws", "111122223333/Dev"),

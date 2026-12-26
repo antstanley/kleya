@@ -40,6 +40,12 @@
         "const": "kleya-library"
       }
     },
+    "SecretName": {
+      "type": "string",
+      "description": "Name of a secret that the operator has stored, or of a session preset.",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "maxLength": 32
+    },
     "AlpnName": {
       "type": "string",
       "description": "Validated Kleya QUIC ALPN protocol identifier.",
@@ -902,23 +908,14 @@
       "type": "object",
       "default": {},
       "propertyNames": {
-        "anyOf": [
-          {
-            "enum": [
-              "git",
-              "github",
-              "agent",
-              "aws",
-              "gcp",
-              "azure",
-              "cloudflare"
-            ]
-          },
-          {
-            "type": "string",
-            "description": "Preset that only the MCP servers of a Library use.",
-            "pattern": "^mcp-[a-z0-9][a-z0-9-]{0,27}$"
-          }
+        "enum": [
+          "git",
+          "github",
+          "agent",
+          "aws",
+          "gcp",
+          "azure",
+          "cloudflare"
         ]
       },
       "additionalProperties": {

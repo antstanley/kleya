@@ -14,8 +14,8 @@ fn tree(files: &[(&str, &str)]) -> LibraryTree {
     files.collect()
 }
 
-fn credential(preset: &str, variable: &str) -> Value {
-    serde_json::json!({ "credential": preset, "variable": variable })
+fn credential(name: &str) -> Value {
+    serde_json::json!({ "credential": name })
 }
 
 /// One Library that uses every feature.
@@ -27,14 +27,14 @@ fn everything() -> Library {
         "mcp": {
             "docs": {
                 "url": "https://mcp.example.com/docs",
-                "headers": { "X-Tenant": "public", "X-Api-Key": credential("mcp-docs", "KEY") },
-                "bearer": credential("mcp-docs", "DOCS_TOKEN"),
+                "headers": { "X-Tenant": "public", "X-Api-Key": credential("docs") },
+                "bearer": credential("docs"),
                 "harnesses": ["claude-code", "codex", "opencode", "grok"],
             },
             "issues": {
                 "command": "npx",
                 "args": ["-y", "@example/issues-mcp@2.1.0", "a 'b' \"c\" $(d) `e` $1"],
-                "env": { "LOG_LEVEL": "warn", "ISSUES_TOKEN": credential("github", "GH_TOKEN") },
+                "env": { "LOG_LEVEL": "warn", "ISSUES_TOKEN": credential("github") },
             },
             "plain": { "command": "plain-mcp" },
             "local": { "url": "http://localhost:8080/mcp", "headers": { "X-Tenant": "public" } },
@@ -44,7 +44,7 @@ fn everything() -> Library {
             "deploy": {
                 "path": "deploy",
                 "omit": ["hooks", "extensions", "mcp.old"],
-                "mcp": { "deploy-api": { "env": { "API_TOKEN": credential("mcp-deploy", "T") } } },
+                "mcp": { "deploy-api": { "env": { "API_TOKEN": credential("deploy") } } },
             },
         },
     });
@@ -198,7 +198,7 @@ fn the_launcher_passes_hostile_values_on_unchanged() {
         "mcp": { "a": {
             "command": "sh",
             "args": ["-c", print, "sh", argument],
-            "env": { "TOKEN": credential("mcp-a", "T") },
+            "env": { "TOKEN": credential("a") },
             "cwd": "my work",
         }},
     });

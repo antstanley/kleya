@@ -25,8 +25,7 @@ pub use bundle::{Library, LibraryPayload};
 pub use index::{IndexedFile, IndexedServer, LibraryIndex};
 pub use manifest::{LibraryManifest, PluginEntry, ServerSettings, SkillEntry};
 pub use names::{
-    CredentialPreset, EnvName, HarnessId, HeaderName, LibraryLabel, LibraryServerName,
-    LibraryVariable, SkillName,
+    EnvName, HarnessId, HeaderName, LibraryLabel, LibraryServerName, LibraryVariable, SkillName,
 };
 pub use paths::{is_ignored, safe_path, IGNORED_NAMES};
 pub use report::{LibraryItem, LibraryItemState, LibraryOutcome, LibraryReport};

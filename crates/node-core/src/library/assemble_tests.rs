@@ -170,7 +170,7 @@ fn a_plugin_gives_its_skills_and_servers() {
         "api": { "type": "stdio", "command": "./bin/api", "cwd": "./data" },
         "web": { "type": "streamable-http", "url": "https://a", "headers": { "X-A": "1" } },
     }));
-    let token = json!({ "credential": "github", "variable": "GH_TOKEN" });
+    let token = json!({ "credential": "github" });
     let entry = json!({ "mcp": {
         "api": { "env": { "A": token }, "harnesses": ["codex"] },
         "web": { "bearer": token, "harnesses": ["codex", "grok"] },
@@ -242,7 +242,7 @@ fn settings_of_a_plugin_replace_nothing() {
         "api": { "type": "stdio", "command": "a", "env": { "A": "1" } },
         "web": { "type": "streamable-http", "url": "https://a", "headers": { "X-A": "1" } },
     }));
-    let token = json!({ "credential": "github", "variable": "GH_TOKEN" });
+    let token = json!({ "credential": "github" });
     for (name, settings) in [
         ("other", json!({})),
         ("api", json!({ "env": { "A": token } })),
@@ -413,7 +413,7 @@ fn every_count_is_bounded() {
         build(&json!({ "mcp": Value::Object(all.collect()) }), None, None)
     };
     let credentials = |count: usize| {
-        let token = json!({ "credential": "github", "variable": "GH_TOKEN" });
+        let token = json!({ "credential": "github" });
         let env = (0..count).map(|at| (format!("A{at}"), token.clone()));
         let server = json!({ "command": "a", "env": Value::Object(env.collect()) });
         build(&json!({ "mcp": { "a": server } }), None, None)

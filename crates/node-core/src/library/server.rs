@@ -3,31 +3,82 @@
 use super::{
     limits::{LIBRARY_ARGS_MAX, LIBRARY_COMMAND_CHARS_MAX, LIBRARY_ENV_MAX, LIBRARY_HEADERS_MAX},
     literal::{self, Placeholders, PLUGIN_DATA, PLUGIN_ROOT},
-    names::{
-        CredentialPreset, EnvName, HarnessId, HeaderName, LibraryLabel, LibraryServerName,
-        LibraryVariable,
-    },
+    names::{EnvName, HarnessId, HeaderName, LibraryLabel, LibraryServerName, LibraryVariable},
     paths::safe_path,
     pinned,
 };
 use crate::config_invalid;
-use kleya_core::Result;
+use kleya_core::{Result, SecretName};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// A session preset and one of its variables.
+/// A secret that the operator has stored, or a session preset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawCredential")]
 pub struct CredentialRef {
-    /// The session preset.
-    pub credential: CredentialPreset,
-    /// The variable of the preset that holds the value.
-    pub variable: EnvName,
+    /// The name of the secret or preset.
+    pub credential: SecretName,
+    /// Which of the values of `aws` or `azure`. Any other name stands for one value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable: Option<EnvName>,
+}
+
+/// The one form of a credential. Its errors never repeat the input, which can be the secret itself.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a credential must be { credential = \"NAME\" } with the name of a stored secret or \
+                 preset (a-z, 0-9 and -, a letter first, at most 32), and a variable only for aws \
+                 and azure"
+)]
+enum RawCredential {
+    Table(CredentialTable),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialTable {
+    credential: SecretName,
+    variable: Option<EnvName>,
+}
+
+impl From<RawCredential> for CredentialRef {
+    fn from(RawCredential::Table(raw): RawCredential) -> Self {
+        Self {
+            credential: raw.credential,
+            variable: raw.variable,
+        }
+    }
+}
+
+impl CredentialRef {
+    /// Refuse the presets that no server can use, and a missing or needless `variable`.
+    fn validate(&self) -> Result<()> {
+        let name = self.credential.as_str();
+        match (name, &self.variable) {
+            ("agent" | "git", _) => Err(config_invalid(format!(
+                "an MCP server cannot use the preset '{name}'"
+            ))),
+            ("aws" | "azure", None) => Err(config_invalid(format!(
+                "the credential '{name}' has several values and needs a variable"
+            ))),
+            ("aws" | "azure", Some(_)) | (_, None) => Ok(()),
+            // The variable is not repeated, because it can be the secret itself.
+            (_, Some(_)) => Err(config_invalid(format!(
+                "the credential '{name}' stands for one value and takes no variable"
+            ))),
+        }
+    }
 }
 
 /// The value of an environment variable or header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "a value must be text, or { credential = \"NAME\" } with the name of a stored \
+                 secret or preset (a-z, 0-9 and -, a letter first, at most 32), and a variable \
+                 only for aws and azure"
+)]
 pub enum Setting {
     /// Public text.
     Literal(String),
@@ -267,7 +318,9 @@ impl LibraryServer {
                 check_headers(headers, bearer.is_some())?;
             }
         }
-        self.credentials(name)?;
+        for credential in self.credentials(name)? {
+            credential.source.validate()?;
+        }
         self.check_harnesses()
     }
 
