@@ -130,16 +130,9 @@ pub async fn execute_worker(
     req.validate()?;
     let store = store_override.as_ref();
     match req {
-        WorkerRequest::InitCheck {
-            config,
-            subkeys,
-            is_repeat,
-        } => run_init_check(&config, &subkeys, is_repeat, store).await,
-        WorkerRequest::Init {
-            config,
-            manifest,
-            subkeys,
-        } => run_init(&config, &manifest, &subkeys, store).await,
+        WorkerRequest::InitCheck { .. } | WorkerRequest::Init { .. } => {
+            run_init_request(&req, store).await
+        }
         WorkerRequest::AccessRead {
             config,
             subkeys,
@@ -264,6 +257,23 @@ async fn run_opened(
         | WorkerRequest::AccessSearch { .. }
         | WorkerRequest::AccessReplace { .. } => Err(SpaceError::Validation {
             reason: "this request does not start from the current access record".into(),
+        }),
+    }
+}
+
+/// Execute a request of `kleya space init`, which begins without an access record.
+async fn run_init_request(
+    req: &WorkerRequest,
+    store: Option<&Arc<dyn ObjectStore>>,
+) -> Result<WorkerResponse> {
+    let (config, subkeys) = req.space();
+    match req {
+        WorkerRequest::InitCheck { is_repeat, .. } => {
+            run_init_check(config, subkeys, *is_repeat, store).await
+        }
+        WorkerRequest::Init { manifest, .. } => run_init(config, manifest, subkeys, store).await,
+        _ => Err(SpaceError::Validation {
+            reason: "this request is not one of `kleya space init`".into(),
         }),
     }
 }

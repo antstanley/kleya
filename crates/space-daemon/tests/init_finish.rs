@@ -251,7 +251,7 @@ async fn outcome(put: End, get: End) -> (Result<WorkerResponse>, Duration, bool)
 #[tokio::test(start_paused = true)]
 async fn an_upload_counts_as_stored_only_if_the_manifest_is_seen() {
     for put in [End::Lost, End::Repeated] {
-        let (answer, _, is_stored) = outcome(put, End::Done).await;
+        let (answer, _, is_stored) = Box::pin(outcome(put, End::Done)).await;
         assert!(matches!(answer, Ok(WorkerResponse::Ok)), "{answer:?}");
         assert!(is_stored);
     }
@@ -263,7 +263,7 @@ async fn an_upload_counts_as_stored_only_if_the_manifest_is_seen() {
         (End::Repeated, End::Silent, true),
         (End::Silent, End::Silent, false),
     ] {
-        let (answer, took, is_stored) = outcome(put, get).await;
+        let (answer, took, is_stored) = Box::pin(outcome(put, get)).await;
         let failure = answer.unwrap_err();
         let is_unknown = matches!(failure, SpaceError::Storage { .. });
         assert!(is_unknown, "{put:?} {get:?}: {failure}");

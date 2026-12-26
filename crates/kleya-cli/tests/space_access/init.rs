@@ -144,7 +144,7 @@ async fn many_init_at_once_make_one_space() {
         assert_eq!(out.stdout, "");
     }
     // One that comes while another has yet to store the manifest finishes the same Space.
-    assert!(!created.is_empty());
+    assert_ne!(created.len(), 0);
     assert!(uploads.load(Ordering::SeqCst) >= created.len());
 
     let left = files(&machine);
@@ -201,7 +201,7 @@ async fn after_a_failed_upload_the_same_command_finishes_with_the_same_key() {
     let expected = [&options[..], &["--config", &config]].concat();
     let printed = printed_command(&out);
     assert_eq!(printed, expected);
-    assert!(bench.objects().await.is_empty());
+    assert_eq!(bench.objects().await.len(), 0);
 
     // Until the store can be reached, nothing changes.
     let kept = files(&machine);
