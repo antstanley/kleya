@@ -25,6 +25,6 @@ pub use config::{CapabilitiesCfg, Config, ProviderConfigMap};
 pub use error::{Error, Result};
 pub use json_envelope::{JsonData, JsonList};
 pub use model::primitives::{
-    AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId, PluginName,
+    AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId, LibraryName, PluginName,
 };
 pub use parsed_config::ParsedConfig;

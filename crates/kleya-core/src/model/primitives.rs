@@ -2,7 +2,8 @@
 
 use crate::error::{Error, Result};
 use crate::limits::{
-    ALPN_BYTES_MAX, CAPABILITY_NAME_BYTES_MAX, HEX_DIGEST_BYTES, PLUGIN_NAME_BYTES_MAX,
+    ALPN_BYTES_MAX, CAPABILITY_NAME_BYTES_MAX, HEX_DIGEST_BYTES, LIBRARY_NAME_BYTES_MAX,
+    PLUGIN_NAME_BYTES_MAX,
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -26,6 +27,14 @@ static CAPABILITY_NAME_RE: Lazy<Regex> =
 #[allow(clippy::expect_used, clippy::disallowed_methods)]
 static PLUGIN_NAME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("static regex compiles"));
+
+// Constant regex literal verified by `library_name_enforces_bounds_charset_and_reservation`.
+#[allow(clippy::expect_used, clippy::disallowed_methods)]
+static LIBRARY_NAME_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("static regex compiles"));
+
+/// Name that no Library, skill or MCP server can have, because Kleya uses it on a Node.
+pub const LIBRARY_RESERVED_NAME: &str = "kleya-library";
 
 // Constant regex literal verified by `alpn_name_enforces_canonical_grammar`.
 #[allow(clippy::expect_used, clippy::disallowed_methods)]
@@ -322,6 +331,60 @@ impl From<PluginName> for String {
     }
 }
 
+/// Validated name of a Library (`^[a-z][a-z0-9-]{0,31}$`, but not `kleya-library`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LibraryName(String);
+
+impl LibraryName {
+    /// Validate the name of a Library, such as `team`.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let raw = raw.into();
+        if !LIBRARY_NAME_RE.is_match(&raw) {
+            return Err(invalid(format!(
+                "library name '{raw}' must match ^[a-z][a-z0-9-]{{0,31}}$"
+            )));
+        }
+        if raw == LIBRARY_RESERVED_NAME {
+            return Err(invalid(format!("the name '{raw}' is reserved")));
+        }
+        assert!((1..=LIBRARY_NAME_BYTES_MAX).contains(&raw.len()));
+        Ok(Self(raw))
+    }
+
+    /// Borrow the validated name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for LibraryName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for LibraryName {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for LibraryName {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<LibraryName> for String {
+    fn from(value: LibraryName) -> Self {
+        value.0
+    }
+}
+
 /// Validated Kleya QUIC ALPN protocol identifier
 /// (`^kleya/(core|node|space|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -485,6 +548,29 @@ mod tests {
         for bad in ["", "1abc", "-abc", "Aws", "my_cap", &"a".repeat(33)] {
             assert!(CapabilityName::new(bad).is_err(), "cap accepted {bad}");
             assert!(PluginName::new(bad).is_err(), "plugin accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn library_name_enforces_bounds_charset_and_reservation() {
+        for good in ["a", "team", "a-1-", &"a".repeat(31), &"a".repeat(32)] {
+            assert_eq!(LibraryName::new(good).unwrap().as_str(), good);
+        }
+        let long = "a".repeat(33);
+        for bad in [
+            "",
+            "1a",
+            "-a",
+            "Team",
+            "a_b",
+            "a/b",
+            "a\n",
+            "kleya-library",
+            &long,
+        ] {
+            assert!(LibraryName::new(bad).is_err(), "library accepted {bad:?}");
+            let json = serde_json::to_string(bad).unwrap();
+            assert!(serde_json::from_str::<LibraryName>(&json).is_err());
         }
     }
 

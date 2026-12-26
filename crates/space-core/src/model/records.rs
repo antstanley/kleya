@@ -285,6 +285,15 @@ impl SpaceConfig {
         if let Some(hydration) = &self.hydration {
             hydration.validate()?;
         }
+        let mut presets = self.credential_sources.keys();
+        if presets.any(|preset| kleya_core::sources::is_mcp_preset(preset)) {
+            return Err(SpaceError::Validation {
+                reason:
+                    "credential_sources cannot hold an mcp-<name> preset, which only a Library \
+                         uses"
+                        .into(),
+            });
+        }
         kleya_core::sources::validate(&self.credential_sources).map_err(|e| {
             SpaceError::Validation {
                 reason: e.to_string(),
@@ -1339,5 +1348,26 @@ impl ControlFrame {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_sources_refuse_the_presets_of_a_library() {
+        let config = |preset: &str| {
+            let source = r#"{"provider":"macos-keychain","selector":"dev","identity":"alice"}"#;
+            let text = format!(
+                r#"{{"space_name":"demo","space_id":"{}","bucket":"b","prefix":"",
+                    "key_store":"file","credential_sources":{{"{preset}":{source}}}}}"#,
+                "a".repeat(64)
+            );
+            serde_json::from_str::<SpaceConfig>(&text).unwrap()
+        };
+        config("agent").validate().unwrap();
+        let refused = config("mcp-docs").validate().unwrap_err();
+        assert!(refused.to_string().contains("mcp-<name>"), "{refused}");
     }
 }
