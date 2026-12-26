@@ -98,7 +98,7 @@ A new page with the usual header, this text, and a closing block made of the ass
 >
 > **`log`** writes what is kept of stdout and stderr to the same streams of `kleya`, unchanged. With `--follow` it goes on until the task ends, and then says on stderr how it ended. It exits `0` for a task with any status. If the connection ends, it exits `74`, and the task goes on.
 >
-> **`wait`** waits for the end, writes the output like `log`, and exits as `exec` would have: with the status of the program, or `77` after [memory ran out](../nodes/specs/03-process-io-and-terminals.md). It writes nothing before the end. For a [harness that Kleya knows](#what-needs-knowledge-of-a-harness), stdout has only the final report. A task that has ended can be waited for again, with the same result, until it is removed. If the connection ends, `wait` connects again for up to `TASK_WAIT_RECONNECT_SECONDS`, counted from each loss without the time in which the machine slept, and then exits `74`.
+> **`wait`** waits for the end, writes the output like `log`, and exits as `exec` would have: with the status of the program, or `77` after [memory ran out](../nodes/specs/03-process-io-and-terminals.md). It writes nothing before the end. For a harness that Kleya knows (see below), stdout has only the final report. A task that has ended can be waited for again, with the same result, until it is removed. If the connection ends, `wait` connects again for up to `TASK_WAIT_RECONNECT_SECONDS`, counted from each loss without the time in which the machine slept, and then exits `74`.
 >
 > **`stop`** sends `SIGTERM` to the process group of the program, after `TASK_STOP_GRACE_SECONDS` `SIGKILL`, and then ends what is left of the task. It exits `0` once that is done, also if the task had ended before. `wait` gives the status that the program ended with, mostly `143`.
 >
@@ -115,7 +115,7 @@ A new page with the usual header, this text, and a closing block made of the ass
 > | `lost` | The Node shut down or restarted, or the supervisor was killed, while the program ran. The output until then is there | `78` (`TaskLost`) |
 > | `unknown` | The record was written by another revision and cannot be read | `74`, with the directory to look at |
 >
-> What the program started itself ends with it. A build daemon that an agent has started does not outlive the task.
+> What the program started itself ends with it, such as a build daemon. Without control groups, a process that has left the process group of the program goes on.
 >
 > ## What a task survives
 >
@@ -153,7 +153,7 @@ A new page with the usual header, this text, and a closing block made of the ass
 >
 > If the output has no report in this form, for example because the harness failed at once or has changed its format, `wait` says so on stderr and writes the whole stdout. A report is therefore never missing silently.
 >
-> **`resume`** starts a new task with its own ID, in the same directory or workspace and with the same memory limit. The session of the harness goes on in it. It is refused (`2`) if the task still runs, if another task that runs has continued the same session, if stdin is a terminal or empty, if the first task got no input, because its prompt is then among the arguments and would be sent again, or if the output has no session ID. It works on the same Node only, since the harness keeps its sessions there, and not after `remove`.
+> **`resume`** starts a new task with its own ID, in the same directory or workspace and with the same memory limit. A workspace has to be attached and mounted, which `resume` does not do. The session of the harness goes on in it. It is refused (`2`) if the task still runs, if another task that runs has continued the same session, if stdin is a terminal or empty, if the first task got no input, because its prompt is then among the arguments and would be sent again, or if the output has no session ID. It works on the same Node only, since the harness keeps its sessions there, and not after `remove`.
 >
 > The Node supplies the recorded program and workspace, so `resume` sends only secrets that its command line names. If the workspace has `required_presets` that are not named, it is refused (`2`) and lists them. A Node could otherwise ask for the secrets of another workspace by changing the record.
 >
@@ -200,7 +200,7 @@ A new page with the usual header, this text, and a closing block made of the ass
 >
 > A Node can lie about its tasks, as it can about the output of any program. It cannot make `kleya` wait without end, except in `wait` and `log --follow`, which Ctrl-C ends. `kleya` reads at most `TASKS_RUNNING_MAX` + `TASKS_KEPT_MAX` tasks of a list and, unless it follows, at most 17 MiB of each stream. More is an invalid answer (`74`). Text in `list` is [escaped](../design-guidelines.md#text-from-other-hosts). Output and reports are written unchanged, like those of `exec`.
 
-### `.specs/nodes/README.md` → Table of pages (Add)
+### `.specs/nodes/README.md` → Kleya Nodes (`kleya-noded` and `node-provider/v1`) specifications (Add)
 
 > | `specs/07-tasks.md` | Programs that go on without the caller: start, output, result, stop, and sessions of harnesses |
 
@@ -273,7 +273,7 @@ Two lines of the command block:
 
 > | **Tasks** | `kleya task list\|log\|wait\|stop\|resume\|remove` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 
-### `.specs/cli/specs/02-capability-lifecycle.md` → Lifecycle subcommands (Modify)
+### `.specs/cli/specs/02-capability-lifecycle.md` → Local and remote lifecycle operations (Modify)
 
 Current text:
 
@@ -291,7 +291,7 @@ Current text:
 
 Becomes:
 
-> Before that, it asks a `paired` Node for its tasks, for at most `TERMINATE_TASKS_TIMEOUT_SECONDS` (5), and names on stderr those that run, or says that the Node did not answer. With `--yes` it names them and goes on. SIGINT at this question declines it (`10`). After a yes, the tasks are stopped like with `kleya task stop`, so that they do not keep a Space busy in step 2. One that cannot be stopped does not hold up the command.
+> Before that, it asks a `paired` Node for its tasks, for at most `TERMINATE_TASKS_TIMEOUT_SECONDS` (5), and names on stderr those that run, or says that the Node did not answer. With `--yes` it names them and goes on. SIGINT at this question declines it (`10`). After a yes, all tasks are stopped at the same time, like with `kleya task stop`, so that they do not keep a Space busy in step 2. One that cannot be stopped does not hold up the command.
 
 The question then looks like this:
 
@@ -309,7 +309,7 @@ After the paragraph on `exec`:
 
 ### `.specs/11-credentials-and-sso.md` → Secrets for programs (Add)
 
-This section is added by [Start an agent on a Node in one step](2026-12-26-node_agents.md). A row of its first table, and `TaskStart` in the list of requests that name a packet:
+This section is added by [Start an agent on a Node in one step](2026-12-26-node_agents.md). A row of its first table, and `task-start` in the list of requests that name a packet:
 
 > | `kleya node exec --detach`, `kleya node harness --detach`, `kleya task resume` | The program, for as long as it runs. The supervisor of the task forgets the values once it has started the program. `kleya task resume` does not add `required_presets` by itself and is refused if one is not named |
 
@@ -435,7 +435,7 @@ The global schema: `ExitCode` gets `78`, and `Error` gets the variant `TaskLost`
       "properties": {
         "node": { "type": "string" },
         "host_id": { "type": "string" },
-        "tasks": { "type": "array", "maxItems": 96, "items": { "$ref": "https://kleya.dev/schemas/nodes/canonical-types.schema.json#/$defs/TaskStatus" } },
+        "tasks": { "type": "array", "maxItems": 96, "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/TaskStatus" } },
         "error": { "type": "string" }
       },
       "oneOf": [{ "required": ["tasks"] }, { "required": ["error"] }]
@@ -520,7 +520,7 @@ The global schema: `ExitCode` gets `78`, and `Error` gets the variant `TaskLost`
 - *The record is on the Node.* **Not on the operator's machine.** `list` then also shows what was started before the machine was replaced, and there is nothing to keep in step. What the Node says decides about no secret.
 - *A paused workspace does not stop a task.* **Only a fenced one.** Hours of work are worth more than an early error, and writes to a paused workspace fail without harm.
 - *`terminate --yes` ends running tasks.* **It names them and goes on.** `--yes` means that nobody is there to answer. Edits in a Space are still protected by the second question.
-- *Two harnesses.* **Claude Code and Codex.** These are the ones on every launched Node. Everything else works for the others too.
+- *Two harnesses.* **Claude Code and Codex.** These are the ones that a launched Node will have. Everything else works for the others too.
 
 **Open questions**
 
