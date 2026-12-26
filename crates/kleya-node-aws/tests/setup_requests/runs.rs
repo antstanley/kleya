@@ -533,7 +533,39 @@ async fn a_spare_key_that_cannot_be_given_up_is_named_with_the_command() {
     let cancel = CancellationToken::new();
     let err = prepared.step("enrollment-key", &cancel).await.unwrap_err();
     let text = err.sanitized_message();
-    let command = "aws kms schedule-key-deletion --profile lab --region eu-west-1 --key-id key-2";
+    let command = "aws kms schedule-key-deletion --profile lab --region eu-west-1 --key-id key-2 \
+                   --pending-window-in-days 30";
     assert!(text.contains(command), "{text}");
     assert!(text.contains("costs money"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_race_no_second_key_is_made_while_kms_shows_none() {
+    let fake = FakeAws::default();
+    let (prepared, _) = fake.prepare(REGION).await.unwrap();
+    fake.with(|world| {
+        let other = world.add_key(REGION, own_tags(REGION));
+        world.key(&other).rotates = true;
+        world.aliases.insert(REGION.into(), other);
+        // KMS shows the alias to the call after the race alone, and no tags in the first two
+        // readings.
+        let unseen = Some(Fault::Refused("NotFoundException"));
+        let alias = [unseen, None, unseen];
+        world.faults.insert("DescribeKey", alias.into());
+        world.faults.insert("ListResourceTags", [unseen; 3].into());
+    });
+    let cancel = CancellationToken::new();
+    prepared.step("enrollment-key", &cancel).await.unwrap();
+    fake.with(|world| {
+        assert_eq!(
+            world.writes(),
+            [
+                "CreateKey",
+                "EnableKeyRotation",
+                "CreateAlias",
+                "ScheduleKeyDeletion"
+            ]
+        );
+        assert_eq!(world.keys.len(), 2, "one of the other setup, and the spare");
+    });
 }

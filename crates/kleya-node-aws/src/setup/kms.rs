@@ -297,9 +297,11 @@ async fn settle(kms: &Client, place: &Place, own: &str, patience: Patience<'_>) 
     Ok(Acted::LookAgain)
 }
 
+/// The window is named although it is the default: the documented policy allows only this one.
 fn give_up_command(place: &Place, id: &str) -> String {
     format!(
-        "aws kms schedule-key-deletion{} --region {} --key-id {id}",
+        "aws kms schedule-key-deletion{} --region {} --key-id {id} --pending-window-in-days \
+         {KMS_DELETION_WINDOW_DAYS}",
         place.profile_option(),
         place.region
     )
