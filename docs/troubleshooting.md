@@ -294,8 +294,9 @@ Two hosts have changed a branch, and `jj git export` does not write it until you
 - **You want to use that Space:** run `kleya space mount <name>`.
 - **You want other settings:** edit `~/.config/kleya/spaces/<name>.json`.
 - **You want a new Space:** choose another name.
-- **An earlier `init` did not finish**, for example because the bucket could not be reached: move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` refuses the prefix in that case, so put both files back. A key in the macOS keychain cannot be moved like this: choose another name.
-- **Only `<name>.key` is left:** put a copy of `<name>.json` back to use the Space.
+- **An earlier `init` did not finish**, for example because the bucket could not be reached or `kleya-spaced` was not installed: correct that, move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` refuses the prefix in that case, so put both files back. A key in the macOS keychain cannot be moved like this: choose another name.
+- **`<name>.json` is missing or cannot be used:** put a good copy of it back to use the Space.
+- **The root key is not where `<name>.json` says:** put your copy of the key back. A symbolic link does not count as a key. If an earlier `init` was interrupted before it stored a key, there is none to lose: move `<name>.json` to another directory and repeat `init`.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 

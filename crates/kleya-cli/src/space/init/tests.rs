@@ -83,7 +83,7 @@ fn the_advice_fits_what_is_left_of_the_space() {
     let (path, key) = (config_path(tmp.path(), name), key_path(tmp.path(), name));
     fs::rename(&key, tmp.path().join("kept")).unwrap();
     let keyless = refusal(refuse_existing(tmp.path(), name));
-    assert!(keyless.contains("alpha.key' is missing"), "{keyless}");
+    assert!(keyless.contains("root key is not in '"), "{keyless}");
     assert!(keyless.contains("was interrupted"), "{keyless}");
 
     fs::rename(tmp.path().join("kept"), &key).unwrap();
@@ -185,4 +185,96 @@ fn a_keychain_item_is_named_by_its_service() {
         listed,
         ["the keychain item of service 'dev.kleya.space.alpha'"]
     );
+}
+
+/// A directory that can be written to and not opened fails the last step, after the name exists.
+fn unsynced(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o300)).unwrap();
+    assert!(fs::File::open(dir).is_err(), "run this test without root");
+}
+
+fn readable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn files_that_may_not_be_on_the_disk_do_not_stay() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let (config, envelope) = space("alpha");
+    unsynced(tmp.path());
+    let whole = create_in(tmp.path(), &config, &envelope);
+    let key = create_key(tmp.path(), &config, &envelope);
+    readable(tmp.path());
+    assert_eq!(crate::exit_code::code_for(&whole.unwrap_err()), 74);
+    assert_eq!(crate::exit_code::code_for(&key.unwrap_err()), 74);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    // The name is free again.
+    create_in(tmp.path(), &config, &envelope).unwrap();
+}
+
+#[test]
+fn a_configuration_that_cannot_be_used_is_not_recommended() {
+    let name = SpaceName::new("alpha").unwrap();
+    let kinds: [fn(&Path); 3] = [
+        |path| symlink("/nonexistent/alpha.json", path).unwrap(),
+        |path| fs::create_dir(path).unwrap(),
+        |path| fs::write(path, b"{}").unwrap(),
+    ];
+    for make in kinds {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        make(&config_path(tmp.path(), &name));
+        let said = refusal(refuse_existing(tmp.path(), &name));
+        assert!(said.contains("alpha.json' cannot be used"), "{said}");
+        assert!(said.contains("do not delete a key"), "{said}");
+        assert!(!said.contains("kleya space mount"), "{said}");
+    }
+}
+
+#[test]
+fn a_link_in_place_of_the_key_is_no_key() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let (config, envelope) = space("alpha");
+    let name = &config.space_name;
+    create_in(tmp.path(), &config, &envelope).unwrap();
+    let key = key_path(tmp.path(), name);
+    fs::remove_file(&key).unwrap();
+    symlink("/nonexistent/alpha.key", &key).unwrap();
+    let said = refusal(refuse_existing(tmp.path(), name));
+    assert!(said.contains("root key is not in '"), "{said}");
+    assert!(!said.contains("kleya space mount"), "{said}");
+}
+
+#[test]
+fn the_advice_knows_the_keychain() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let (mut config, _) = space("alpha");
+    config.key_store = KeyStoreKind::MacosKeychain;
+    let name = &config.space_name;
+    let path = config_path(tmp.path(), name);
+    let service = keychain_service(name);
+    let mut existing = Existing {
+        config: Some(path.clone()),
+        key: None,
+        access: None,
+        keychain: None,
+    };
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let keyless = advice(tmp.path(), name, &existing);
+    assert!(keyless.contains(&service), "{keyless}");
+    assert!(!keyless.contains("kleya space mount"), "{keyless}");
+
+    existing.keychain = Some(service);
+    let whole = advice(tmp.path(), name, &existing);
+    assert!(whole.contains("kleya space mount alpha"), "{whole}");
+
+    // An item cannot be moved to another directory, so its name stays in use.
+    existing.config = None;
+    let unconfigured = advice(tmp.path(), name, &existing);
+    assert!(
+        unconfigured.contains("choose another name"),
+        "{unconfigured}"
+    );
+    assert!(!unconfigured.contains("directory"), "{unconfigured}");
 }

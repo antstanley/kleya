@@ -5,6 +5,7 @@ use space_core::{crypto::s3_keys, model::SpaceConfig, ports::ObjectStore as _};
 use std::{
     collections::BTreeMap,
     fs,
+    os::unix::fs::PermissionsExt as _,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -203,4 +204,36 @@ async fn a_prefix_that_holds_another_space_is_refused_and_not_changed() {
     let stored = bench.disk.get(key).await.unwrap().unwrap().bytes;
     assert_eq!(stored, manifest);
     bench.machine.run(&["members", "alpha"]).await.exits(0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_kleya_spaced_it_says_that_the_bucket_is_empty_and_how_to_go_on() {
+    let bench = Bench::new().await;
+    bench.disk.delete(s3_keys::manifest()).await.unwrap();
+    let machine = bench.new_host();
+    let usable = fs::read_to_string(machine.path("config.toml")).unwrap();
+    let empty = machine.path("empty-bin");
+    fs::create_dir(&empty).unwrap();
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o700)).unwrap();
+    let without = format!("[capabilities]\nbin_dir = \"{}\"\n", empty.display());
+    fs::write(machine.path("config.toml"), without).unwrap();
+
+    let out = machine.run(&AGAIN).await.exits(0);
+    assert!(out.stdout.contains("initialized space 'alpha'"), "{out:#?}");
+    let wanted = [
+        "nothing is in the bucket",
+        "kleya cap enable spaces",
+        "alpha.key'",
+    ];
+    for wanted in wanted {
+        assert!(out.stderr.contains(wanted), "{out:#?}");
+    }
+
+    // The way on that it names.
+    fs::write(machine.path("config.toml"), usable).unwrap();
+    move_away(&machine);
+    let out = machine.run(&AGAIN).await.exits(0);
+    assert_eq!(out.stderr, "");
+    let stored = bench.disk.get(s3_keys::manifest()).await.unwrap();
+    assert!(stored.is_some());
 }

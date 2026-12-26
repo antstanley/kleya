@@ -63,12 +63,25 @@ pub(super) async fn run_init(
     check_key_store(config.key_store)?;
     create_in(&dir, &config, &signer.to_key_envelope(&master_key))?;
 
-    if let Ok(spaced) = find_trusted_spaced(cfg) {
-        let stored = store_manifest(&spaced, &config, vcs, (&signer, &master_key), cancel).await;
-        if stored.is_err() {
-            output::hint(after_failed_upload(&dir, &config));
+    match find_trusted_spaced(cfg) {
+        Ok(spaced) => {
+            let root = (&signer, &*master_key);
+            let stored = store_manifest(&spaced, &config, vcs, root, cancel).await;
+            if stored.is_err() {
+                let kept = kept_and_way_on(&dir, &config);
+                output::hint(format_args!(
+                    "the new Space is not known to be in the bucket. {kept}"
+                ));
+            }
+            stored?;
         }
-        stored?;
+        Err(e) => {
+            let kept = kept_and_way_on(&dir, &config);
+            output::hint(format_args!(
+                "nothing is in the bucket yet, because kleya-spaced cannot be used: {e}. Correct \
+                 this first. {kept}"
+            ));
+        }
     }
     let (name, space_id) = (&config.space_name, &config.space_id);
     output::line(format_args!(
@@ -193,27 +206,55 @@ fn refuse_existing(dir: &Path, name: &SpaceName) -> Result<()> {
 }
 
 fn advice(dir: &Path, name: &SpaceName, existing: &Existing) -> String {
-    let (config, key) = (config_path(dir, name), key_path(dir, name));
-    let (config, key) = (config.display(), key.display());
-    let again = "move what is there to another directory and repeat this command";
+    let path = config_path(dir, name);
+    let path = path.display();
+    // A keychain item cannot be moved to a directory, so its name stays in use.
+    let new = if existing.keychain.is_some() {
+        "For a new Space, choose another name; do not delete a key"
+    } else {
+        "For a new Space, choose another name, or move what is there to another directory and \
+         repeat this command; do not delete a key"
+    };
     if existing.config.is_none() {
         return format!(
-            "To use that Space, put a copy of its configuration back at '{config}'. For a new \
-             Space, choose another name, or {again}; do not delete a key"
+            "To use that Space, put a copy of its configuration back at '{path}'. {new}"
         );
     }
-    let has_key_file = load_space_config_in(dir, name.as_str())
-        .is_ok_and(|config| config.key_store == KeyStoreKind::File);
-    if has_key_file && existing.key.is_none() {
+    let Ok(config) = load_space_config_in(dir, name.as_str()) else {
         return format!(
-            "Its root key '{key}' is missing. If you have a copy, put it back. If `kleya space \
-             init` was interrupted before it stored a key, {again}"
+            "Its configuration '{path}' cannot be used. To use that Space, put a good copy in its \
+             place. {new}"
+        );
+    };
+    if let Some(place) = missing_key(dir, &config, existing) {
+        return format!(
+            "Its root key is not in {place}. If you have a copy, put it back. If `kleya space \
+             init` was interrupted before it stored a key, there is none to lose. {new}"
         );
     }
     format!(
-        "To use it, run: kleya space mount {name}. To change its settings, edit '{config}'. For \
-         a new Space, choose another name"
+        "To use it, run: kleya space mount {name}. To change its settings, edit '{path}'. For a \
+         new Space, choose another name"
     )
+}
+
+/// Where the root key of `config` should be, if this host can see that it is not there.
+fn missing_key(dir: &Path, config: &SpaceConfig, existing: &Existing) -> Option<String> {
+    let name = &config.space_name;
+    let (is_there, place) = match config.key_store {
+        KeyStoreKind::File => {
+            let key = key_path(dir, name);
+            // Commands that read the key do not follow a link.
+            let is_there = fs::symlink_metadata(&key).is_ok_and(|key| key.is_file());
+            (is_there, format!("'{}'", key.display()))
+        }
+        KeyStoreKind::MacosKeychain => {
+            let place = format!("the keychain (service '{}')", keychain_service(name));
+            (existing.keychain.is_some(), place)
+        }
+        KeyStoreKind::Op | KeyStoreKind::WindowsCredentialManager => return None,
+    };
+    (!is_there).then_some(place)
 }
 
 /// Fail for a key store that [`create_key`] cannot write to.
@@ -362,25 +403,23 @@ async fn store_manifest(
     }
 }
 
-/// How to go on after an upload that failed, or whose answer was lost.
+/// What this host keeps of a Space whose manifest may not be in the bucket, and how to go on.
 ///
-/// The key is kept in any case, because the manifest may be in the bucket.
-fn after_failed_upload(dir: &Path, config: &SpaceConfig) -> String {
+/// The key is kept in any case, because the answer to a successful upload can be lost.
+fn kept_and_way_on(dir: &Path, config: &SpaceConfig) -> String {
     let name = &config.space_name;
     let (path, key) = (config_path(dir, name), key_path(dir, name));
-    let kept = "the new Space is not known to be in the bucket. This host keeps";
+    let path = path.display();
     if config.key_store == KeyStoreKind::File {
         return format!(
-            "{kept} its configuration '{}' and its root key '{}'. To try again with this name, \
-             move both to another directory first; do not delete them",
-            path.display(),
+            "This host keeps its configuration '{path}' and its root key '{}'. To try again with \
+             this name, move both to another directory first; do not delete them",
             key.display()
         );
     }
     format!(
-        "{kept} its configuration '{}' and its root key in the keychain (service '{}'). To try \
-         again, choose another name",
-        path.display(),
+        "This host keeps its configuration '{path}' and its root key in the keychain (service \
+         '{}'). To try again, choose another name",
         keychain_service(name)
     )
 }

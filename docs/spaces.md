@@ -89,7 +89,7 @@ What `init` does:
    - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
    - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
    - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
-3. Invokes `kleya-spaced worker` (if installed) to sign and upload the encrypted `manifest.sealed` to S3.
+3. Invokes `kleya-spaced worker` to upload the signed and encrypted `manifest.sealed` to S3. If `kleya-spaced` is not installed or cannot be used, `init` still exits `0`, but nothing is in the bucket. stderr then says why and how to go on.
 
 **Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket, whatever its other options are. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. If an earlier `init` did not finish, see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
 
