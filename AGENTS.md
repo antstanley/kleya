@@ -140,6 +140,7 @@ cargo deny check
 - **No mocking IPC or databases:** Use in-memory port fakes (`space-core::fakes`), fake stdio `node-provider/v1` binaries, and real loopback daemons (`kleyad`, `kleya-noded`, `kleya-spaced`, loopback `NFSv3`). Respect concurrency groups in [`.config/nextest.toml`](.config/nextest.toml).
 - **Snapshots (`insta`):** Bootstrap snapshots live in `crates/kleya-node-aws/`. Inspect changes with `cargo insta review`; never regenerate blindly.
 - **Mutation testing:** When adding domain validators or parsers, update [`.mutants.toml`](.mutants.toml) and verify with `cargo mutants`.
+- **Library adapters:** After a change to `node-core::library::harness`, run [`tools/library-harness-check/`](tools/library-harness-check/README.md) with real harnesses on a throwaway Node.
 - **Optional AWS emulator (Floci):** `crates/kleya-node-aws/tests/floci_node_lifecycle.rs` is `#[ignore]` and runs against local Docker Floci (advisory in CI). **Do not** provision real AWS resources or publish releases as routine verification.
 - **Non-Rust CI workflows:**
   - Changes to `skills/using-kleya/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, or `release-skill.yml` trigger [`.github/workflows/skill-package.yml`](.github/workflows/skill-package.yml). Keep `release-skill.yml` jobs at `contents: read`.
