@@ -186,7 +186,8 @@ fn foreign_in_store(place: &Path) -> std::io::Result<Option<String>> {
     match fs::symlink_metadata(&store) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Ok(meta) if !meta.is_dir() => return Err(ErrorKind::NotADirectory.into()),
-        looked => drop(looked?),
+        Ok(_) => {}
+        Err(err) => return Err(err),
     }
     let unfinished = format!("{LOCAL_STORE_RECORD_FILE}.tmp");
     let is_known = |name: &str| {
