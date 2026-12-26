@@ -36,8 +36,8 @@ pub use identifiers::{
     KeyId, KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
 };
 pub use ipc::{
-    validate_store_dir, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, StorePlaceState,
-    StoreVolume,
+    validate_store_dir, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, StoreMoveState,
+    StorePlaceState, StoreVolume,
 };
 pub use lease_mark::LeaseMark;
 pub use quarantine::{

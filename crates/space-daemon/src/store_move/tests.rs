@@ -1,0 +1,105 @@
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn begun() -> Arc<Move> {
+    Arc::new(Move::new(None, Progress::new("/place".into())))
+}
+
+fn state_of(answer: &SpaceIpcResponse) -> StoreMoveState {
+    match answer {
+        SpaceIpcResponse::StoreMove { state, .. } => *state,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A disk that takes a minute for whatever it is asked, unless the move is stopped.
+async fn slowly(work: Arc<Move>, was_stopped: Arc<AtomicBool>) -> Result<()> {
+    let slow = [
+        StoreMoveState::Checking,
+        StoreMoveState::Copying,
+        StoreMoveState::Comparing,
+        StoreMoveState::Deleting,
+    ];
+    for state in slow {
+        work.progress.show(state);
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if work.progress.stopped_by().is_some() {
+                was_stopped.store(true, Ordering::SeqCst);
+                return Err(busy());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_answers_in_time_in_each_state() {
+    let work = begun();
+    let was_stopped = Arc::new(AtomicBool::new(false));
+    let slow = slowly(Arc::clone(&work), Arc::clone(&was_stopped));
+    let carried = Arc::clone(&work);
+    let task = tokio::spawn(async move { carried.carry_out(slow).await });
+    let mut seen = Vec::new();
+    let end = loop {
+        let _following = work.follow();
+        let asked = Instant::now();
+        let end = work.wait().await;
+        assert!(asked.elapsed() < Duration::from_secs(STORE_MOVE_ANSWER_SECONDS));
+        if let Some(end) = end {
+            break end;
+        }
+        seen.push(state_of(&work.progress.answer()));
+    };
+    seen.dedup();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(state_of(&end), StoreMoveState::Done);
+    assert!(!was_stopped.load(Ordering::SeqCst));
+    task.await.unwrap();
+}
+
+/// Ask once, and again after `pause`. Returns whether the move was given up meanwhile.
+async fn is_given_up_after(pause: Duration) -> bool {
+    let work = begun();
+    let was_stopped = Arc::new(AtomicBool::new(false));
+    let slow = slowly(Arc::clone(&work), Arc::clone(&was_stopped));
+    let carried = Arc::clone(&work);
+    let task = tokio::spawn(async move { carried.carry_out(slow).await });
+    let following = work.follow();
+    // An open request keeps the move alive, however long it takes.
+    tokio::time::sleep(ABANDONED * 2).await;
+    assert!(!work.has_ended());
+    drop(following);
+    tokio::time::sleep(pause).await;
+    let _following = work.follow();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let is_given_up = work.has_ended();
+    assert_eq!(was_stopped.load(Ordering::SeqCst), is_given_up);
+    if let Some(end) = work.wait().await {
+        assert_eq!(state_of(&end), StoreMoveState::Cancelled);
+    }
+    task.abort();
+    is_given_up
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_for_which_nobody_asks_is_given_up() {
+    let second = Duration::from_secs(1);
+    assert!(!is_given_up_after(ABANDONED - second).await);
+    assert!(is_given_up_after(ABANDONED + second).await);
+    // Exactly then.
+    let last = Instant::now();
+    let followers = |open| Followers { open, last };
+    assert_eq!(followers(0).give_up_at(), Some(last + ABANDONED));
+    assert_eq!(followers(1).give_up_at(), None);
+}
+
+#[tokio::test]
+async fn a_failure_is_the_answer() {
+    let work = begun();
+    work.carry_out(async { Err(busy()) }).await;
+    let end = work.wait().await.unwrap();
+    assert!(matches!(end, SpaceIpcResponse::Error { .. }), "{end:?}");
+}

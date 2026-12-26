@@ -60,7 +60,7 @@ impl Settled {
 
 /// The rows of the table. Row 1, a record that cannot be read, is an error before that.
 #[derive(Debug, PartialEq, Eq)]
-enum Row {
+pub(super) enum Row {
     /// 2: the place has only got another path.
     HasAnotherPath(ChosenPlace),
     /// 3
@@ -390,7 +390,7 @@ pub(super) fn set_leftover(location: &mut StoreLocation, place: Option<StorePlac
 }
 
 /// Rows 11, 12 and 13.
-fn row_without_store(target: Target) -> Row {
+pub(super) fn row_without_store(target: Target) -> Row {
     match target {
         Target::Unusable(reason) => Row::Refused(reason),
         Target::At {

@@ -101,6 +101,8 @@ pub const STORE_BACKLOG_CHANGES_MAX: u64 = 1_024;
 pub const STORE_BACKLOG_EXTENTS_MAX: usize = 512;
 /// Extents that are synced at the same time. File systems sync them together.
 pub const STORE_SYNC_THREADS: usize = 16;
+/// Read at once when a store is copied or compared, in bytes (1 MiB).
+pub const STORE_COPY_BUFFER_BYTES: usize = 1_048_576;
 /// Memory for pages of the database that holds the cache's records, in bytes (4 MiB).
 pub const CACHE_RECORDS_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 /// Locks for the files of the cache, each for the chunks whose digests share a first byte modulo

@@ -27,7 +27,7 @@ use space_core::{
     },
     Result, SpaceError,
 };
-use space_nfs::{crash_point, EncryptedLocalStore};
+use space_nfs::{crash_point, full_disk_point, EncryptedLocalStore};
 use std::{
     fs::{self, DirBuilder, File, Permissions},
     io::{self, ErrorKind},
@@ -41,10 +41,12 @@ mod leftover;
 mod settle;
 mod takeover;
 mod target;
+mod transfer;
 mod volume;
 
 use leftover::text_of;
 pub(crate) use settle::{Setting, Settled, Wish};
+pub(crate) use transfer::{Progress, Stop};
 
 /// Lock in the state directory of a Space, and in the place of an earlier version.
 pub(crate) const LOCK_FILE: &str = "lock";
@@ -233,6 +235,7 @@ impl StoreDir {
         let own = self.default_place();
         DirBuilder::new().mode(0o700).recursive(true).create(&own)?;
         let path = own.join(STORE_LOCATION_FILE);
+        full_disk_point()?;
         replace_file(&path, &encoded(location)?)?;
         crash_point();
         Ok(())
@@ -247,7 +250,13 @@ impl StoreDir {
         if is_own || is_held || !(is_taken_over || place.join(LOCK_FILE).exists()) {
             return Ok(());
         }
-        let lock = crate::run::lock_in(place).map_err(|err| match err {
+        *held = Some((place.to_path_buf(), self.lock_earlier(place)?));
+        Ok(())
+    }
+
+    /// Take the lock of an earlier version in `place`.
+    fn lock_earlier(&self, place: &Path) -> Result<Flock<File>> {
+        crate::run::lock_in(place).map_err(|err| match err {
             SpaceError::Conflict { .. } => SpaceError::Validation {
                 reason: format!(
                     "a kleya-spaced of an earlier version still uses '{}'. Nothing was changed. \
@@ -257,9 +266,7 @@ impl StoreDir {
                 ),
             },
             other => other,
-        })?;
-        *held = Some((place.to_path_buf(), lock));
-        Ok(())
+        })
     }
 
     fn release_place(&self) {
@@ -290,6 +297,7 @@ fn new_place_id() -> Result<PlaceId> {
 /// Create the directory of an empty place, and then its marker.
 fn make_place(place: &ChosenPlace) -> Result<()> {
     let path = Path::new(&place.path);
+    full_disk_point()?;
     match DirBuilder::new().mode(0o700).create(path) {
         // An empty one, which was looked at before.
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
@@ -304,6 +312,7 @@ fn make_place(place: &ChosenPlace) -> Result<()> {
 fn write_marker(place: &ChosenPlace) -> Result<()> {
     let marker = StorePlaceMarker::new(place.place_id.clone());
     let path = Path::new(&place.path).join(STORE_PLACE_FILE);
+    full_disk_point()?;
     replace_file(&path, &encoded(&marker)?)?;
     crash_point();
     Ok(())

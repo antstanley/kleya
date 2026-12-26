@@ -38,7 +38,7 @@ pub mod xdr;
 
 pub use cache::{CacheStats, ChunkOrigin};
 pub use claims::{ClaimEdit, ClaimFile, ClaimMode, ClaimRefusal, DirChange, SharedClaims};
-pub use crash::crash_point;
+pub use crash::{crash_point, full_disk_point};
 pub use flights::{
     Changes, ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Rider,
     Unavailable,

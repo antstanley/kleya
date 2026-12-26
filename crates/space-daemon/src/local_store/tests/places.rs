@@ -10,16 +10,16 @@ use kleya_ipc::store_place::read_marker;
 use std::os::unix::fs::symlink;
 
 /// Names the directory that a child process gets as the setting.
-const SETTING_VAR: &str = "KLEYA_TEST_STORE_SETTING";
+pub(super) const SETTING_VAR: &str = "KLEYA_TEST_STORE_SETTING";
 
 /// Two directories for stores beside the state directory, on a volume that suits a store.
-struct Lab {
+pub(super) struct Lab {
     _tmp: tempfile::TempDir,
     root: PathBuf,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // Not in `/tmp`, which is a `tmpfs` on many hosts. The tests themselves are on a disk.
         let beside = std::env::current_exe().unwrap();
         let tmp = tempfile::tempdir_in(beside.parent().unwrap()).unwrap();
@@ -30,19 +30,19 @@ impl Lab {
         Self { _tmp: tmp, root }
     }
 
-    fn state(&self) -> PathBuf {
+    pub(super) fn state(&self) -> PathBuf {
         self.root.join("state")
     }
 
-    fn dir(&self) -> StoreDir {
+    pub(super) fn dir(&self) -> StoreDir {
         dir_in(&self.state())
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub(super) fn at(&self, path: &str) -> PathBuf {
         self.root.join(path)
     }
 
-    fn wish(&self, setting: Option<&str>) -> Result<Settled> {
+    pub(super) fn wish(&self, setting: Option<&str>) -> Result<Settled> {
         let dir = setting.map(|name| self.at(name));
         let setting = Setting::Is(dir.as_deref());
         self.dir().settle(Wish {
@@ -51,28 +51,28 @@ impl Lab {
         })
     }
 
-    fn attach(&self) -> Result<Settled> {
+    pub(super) fn attach(&self) -> Result<Settled> {
         let (setting, is_open) = (Setting::Unknown, false);
         self.dir().settle(Wish { setting, is_open })
     }
 
     /// Settle on a chosen place without a store.
-    fn choose(&self, name: &str) {
+    pub(super) fn choose(&self, name: &str) {
         let settled = self.wish(Some(name)).unwrap();
         assert!(settled.agrees() && !settled.has_store);
         assert_eq!(settled.place, self.at(name).join("alpha"));
     }
 
-    fn location(&self) -> StoreLocation {
+    pub(super) fn location(&self) -> StoreLocation {
         self.dir().location().unwrap().unwrap()
     }
 
-    fn listing(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+    pub(super) fn listing(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         content(&self.root)
     }
 
     /// Assert that `wish` is refused with every one of `parts`, and that nothing has changed.
-    fn assert_refused(&self, wish: impl Fn() -> Result<Settled>, parts: &[&str]) {
+    pub(super) fn assert_refused(&self, wish: impl Fn() -> Result<Settled>, parts: &[&str]) {
         let before = self.listing();
         let said = wish().unwrap_err();
         assert!(matches!(said, SpaceError::Validation { .. }), "{said}");
@@ -84,27 +84,27 @@ impl Lab {
     }
 }
 
-fn private(path: &Path) {
+pub(super) fn private(path: &Path) {
     fs::create_dir_all(path).unwrap();
     fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
 }
 
 /// Leave a store with an edit where the record says.
-fn leave_edit(dir: &StoreDir, value: &[u8]) {
+pub(super) fn leave_edit(dir: &StoreDir, value: &[u8]) {
     let local = open(dir).local;
     use_store(&local);
     edit(&local, value);
     local.seal().unwrap();
 }
 
-fn read_edit(dir: &StoreDir) -> Option<Vec<u8>> {
+pub(super) fn read_edit(dir: &StoreDir) -> Option<Vec<u8>> {
     let opened = open(dir);
     assert!(!opened.is_new);
     opened.local.store().get_meta("edit").unwrap()
 }
 
 /// Leave a store at the place `place`, as an earlier version does it: without a record.
-fn leave_earlier(place: &Path, value: &[u8]) {
+pub(super) fn leave_earlier(place: &Path, value: &[u8]) {
     let earlier = tempfile::tempdir_in(place.parent().unwrap()).unwrap();
     leave_edit(&dir_in(earlier.path()), value);
     let made = earlier.path().join("alpha");
@@ -117,7 +117,7 @@ fn leave_earlier(place: &Path, value: &[u8]) {
     fs::write(place.join(LOCK_FILE), "").unwrap();
 }
 
-fn marks_of(id: SpaceId, epoch: u64, name: char) -> String {
+pub(super) fn marks_of(id: SpaceId, epoch: u64, name: char) -> String {
     let mark = serde_json::json!({
         "epoch": epoch, "updated_at": 1, "root_snapshot": "0".repeat(64),
     });
@@ -661,6 +661,24 @@ fn a_store_that_is_given_up_is_not_deleted_if_it_is_missing() {
     assert!(!lab.dir().has_store() && lab.wish(Some("usb")).unwrap().agrees());
 }
 
+/// Have a child process do `what`, and end or fail at a step of it.
+pub(super) fn run_with_setting(
+    what: &str,
+    lab: &Lab,
+    name: &str,
+    (variable, step): (&str, u64),
+) -> std::process::ExitStatus {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "local_store::tests::crash_child"])
+        .env(CHILD_VAR, format!("{what}:{}", lab.state().display()))
+        .env(SETTING_VAR, lab.at(name))
+        .env(variable, step.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+}
+
 /// What a child process does: settle with the setting that it is given.
 pub(super) fn settle_child(dir: &StoreDir) {
     let setting = std::env::var_os(SETTING_VAR).map(PathBuf::from);
@@ -675,19 +693,21 @@ pub(super) fn settle_child(dir: &StoreDir) {
 /// Kill the process that settles on `name` at every step. Each time, `check` sees what is left,
 /// and then the same settling has to complete.
 fn at_every_settling(name: &str, prepare: impl Fn(&Lab), check: impl Fn(&Lab, u64)) -> u64 {
+    at_every_step_of("settle", name, prepare, check)
+}
+
+/// The same for any work of a child process, which gets the directory `name` as the setting.
+pub(super) fn at_every_step_of(
+    what: &str,
+    name: &str,
+    prepare: impl Fn(&Lab),
+    check: impl Fn(&Lab, u64),
+) -> u64 {
     use std::os::unix::process::ExitStatusExt;
     for step in 1.. {
         let lab = Lab::new();
         prepare(&lab);
-        let ended = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "local_store::tests::crash_child"])
-            .env(CHILD_VAR, format!("settle:{}", lab.state().display()))
-            .env(SETTING_VAR, lab.at(name))
-            .env(CRASH_AT_VAR, step.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
+        let ended = run_with_setting(what, &lab, name, (CRASH_AT_VAR, step));
         if ended.success() {
             return step - 1;
         }

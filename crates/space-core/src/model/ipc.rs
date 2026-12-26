@@ -84,6 +84,18 @@ pub enum SpaceIpcRequest {
         /// `store_dir` of the configuration for this Space. `None` means the default place.
         dir: Option<String>,
     },
+    /// Begin, follow or cancel a move of the local store to the place that the setting names.
+    /// Answered within `STORE_MOVE_ANSWER_SECONDS` with `store-move`, and repeated until that says
+    /// `done` or `cancelled`.
+    MoveStore {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// `store_dir` of the configuration for this Space. `None` means the default place.
+        dir: Option<String>,
+        /// Whether to stop, if the new place does not count yet.
+        #[serde(default)]
+        cancel: bool,
+    },
     /// Flush dirty snapshots, release leases (unless `offline`), and stop the daemon. Answered
     /// with `unmounted`.
     Unmount {
@@ -240,6 +252,7 @@ impl SpaceIpcRequest {
             | Self::AttachGrant { ipc_version, .. }
             | Self::Status { ipc_version }
             | Self::UseStoreDir { ipc_version, .. }
+            | Self::MoveStore { ipc_version, .. }
             | Self::Unmount { ipc_version, .. }
             | Self::WsAttach { ipc_version, .. }
             | Self::WsLease { ipc_version, .. }
@@ -300,7 +313,9 @@ impl SpaceIpcRequest {
                     reason: "payload_b64 must not be empty".into(),
                 });
             }
-            Self::UseStoreDir { dir: Some(dir), .. } => validate_store_dir(dir)?,
+            Self::UseStoreDir { dir: Some(dir), .. } | Self::MoveStore { dir: Some(dir), .. } => {
+                validate_store_dir(dir)?;
+            }
             Self::ExecEnv { sign_program, .. } => validate_sign_program(sign_program)?,
             Self::VerifyCommit { rev, .. } if rev.is_empty() => {
                 return Err(SpaceError::Validation {
@@ -349,6 +364,24 @@ pub enum StorePlaceState {
     Ready,
     /// A store has to be moved first. Nothing was changed.
     Differs,
+}
+
+/// How far a move of the local store is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreMoveState {
+    /// Both places are looked at. Nothing is new yet.
+    Checking,
+    /// Files are copied. The old store counts.
+    Copying,
+    /// The copy is read back from the disk. The old store counts.
+    Comparing,
+    /// What does not count any more is deleted: the old store, or a copy that was given up.
+    Deleting,
+    /// The store is at the place that the setting names.
+    Done,
+    /// The old store counts, and nothing is left of the copy.
+    Cancelled,
 }
 
 fn validate_sign_program(path: &str) -> Result<()> {
@@ -431,6 +464,23 @@ pub enum SpaceIpcResponse {
         /// The volume of `store_dir`. Absent if the state is `differs`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         volume: Option<StoreVolume>,
+    },
+    /// Answer to [`SpaceIpcRequest::MoveStore`].
+    StoreMove {
+        /// How far the move is.
+        state: StoreMoveState,
+        /// The place that counts now.
+        store_dir: String,
+        /// Bytes that were copied, or compared in that state.
+        done_bytes: u64,
+        /// Size of the files to copy. `0` if there is nothing to copy.
+        total_bytes: u64,
+        /// The volume of the new place. Absent until it is checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<StoreVolume>,
+        /// Path of an old store that could not be deleted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leftover: Option<String>,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {
@@ -567,6 +617,20 @@ impl SpaceIpcResponse {
                     reason: "a place of a local store must not be empty".into(),
                 });
             }
+            Self::StoreMove { store_dir, .. } if store_dir.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "a place of a local store must not be empty".into(),
+                });
+            }
+            Self::StoreMove {
+                done_bytes,
+                total_bytes,
+                ..
+            } if done_bytes > total_bytes => {
+                return Err(SpaceError::Validation {
+                    reason: "a move cannot have done more than there is to do".into(),
+                });
+            }
             Self::Error { reason, .. } if reason.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "error reason must not be empty".into(),
@@ -603,6 +667,41 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_move_names_a_place_and_is_never_ahead_of_itself() {
+        let request = |dir: &str| SpaceIpcRequest::MoveStore {
+            ipc_version: IPC_VERSION_V1,
+            dir: Some(dir.into()),
+            cancel: false,
+        };
+        assert!(request("/stores").validate().is_ok());
+        assert!(request("stores").validate().is_err());
+        let sent = r#"{"ipc_version":1,"kind":"move-store","dir":null}"#;
+        let read: SpaceIpcRequest = serde_json::from_str(sent).unwrap();
+        assert!(matches!(
+            read,
+            SpaceIpcRequest::MoveStore { cancel: false, .. }
+        ));
+
+        let answer = |store_dir: &str, done_bytes| SpaceIpcResponse::StoreMove {
+            state: StoreMoveState::Copying,
+            store_dir: store_dir.into(),
+            done_bytes,
+            total_bytes: 8,
+            volume: None,
+            leftover: None,
+        };
+        for (done_bytes, is_valid) in [(7, true), (8, true), (9, false)] {
+            assert_eq!(answer("/a", done_bytes).validate().is_ok(), is_valid);
+        }
+        assert!(answer("", 0).validate().is_err());
+        let sent = serde_json::to_value(answer("/a", 1)).unwrap();
+        assert_eq!(
+            (&sent["kind"], &sent["state"]),
+            (&"store-move".into(), &"copying".into())
+        );
     }
 
     #[test]

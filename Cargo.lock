@@ -4427,6 +4427,7 @@ dependencies = [
  "ciborium",
  "nix 0.31.4",
  "redb",
+ "rustix",
  "serde",
  "space-core",
  "tempfile",

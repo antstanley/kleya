@@ -28,6 +28,9 @@ tokio = { workspace = true, features = ["io-util", "net", "process", "rt-multi-t
 tracing = { workspace = true }
 zeroize = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 nix = { version = "0.31", features = ["signal"] }
 tempfile = "3"

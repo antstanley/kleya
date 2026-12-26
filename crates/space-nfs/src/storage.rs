@@ -1,6 +1,7 @@
 //! `k_local`-encrypted `redb` metadata store, `64 KiB` AEAD-sealed local upper extents,
 //! and encrypted `NVMe` chunk LRU cache.
 
+mod copy;
 mod decoded;
 pub(crate) mod disk;
 mod edits;
@@ -10,6 +11,7 @@ mod stable;
 mod tx;
 mod view;
 
+pub use copy::{Advance, StoreFiles};
 pub use edits::{EditLedger, EditMark, EditState};
 pub use pins::ExtentPin;
 pub use stable::{Change, SyncStats};
@@ -18,7 +20,7 @@ pub(crate) use view::lacks_inode;
 pub use view::{ExtentList, StoreView};
 
 use crate::{
-    cache::{CacheStats, ChunkCache, ChunkOrigin},
+    cache::{CacheStats, ChunkCache, ChunkOrigin, CACHE_DIR},
     crash_point,
     limits::STORE_RESERVE_FILE_BYTES,
     proto::{FAttr3, FType3, NfsTime3, SAttr3, VERF3_LEN},
@@ -577,7 +579,7 @@ impl EncryptedLocalStore {
         reserve: Reserve,
     ) -> Result<Self> {
         let upper_dir = state_dir.join(EXTENTS_DIR);
-        let cache_dir = state_dir.join("cache");
+        let cache_dir = state_dir.join(CACHE_DIR);
         for dir in [&upper_dir, &cache_dir] {
             make_dir(dir)?;
             restrict(dir, 0o700)?;

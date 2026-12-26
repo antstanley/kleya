@@ -90,6 +90,14 @@ impl RunningDaemon {
         let _ = self.claims_task.await;
         self.daemon.stop_heartbeats();
         let _ = self.heartbeat_task.await;
+        if !self.daemon.end_move().await {
+            // As in a crash, the next start deletes the unfinished copy. The process ends now, and
+            // until then nobody else may use the store.
+            self.announcing_task.abort();
+            let retained = self.daemon.retained_store();
+            std::mem::forget(self.instance_lock);
+            return Ok(retained);
+        }
         let res = self.daemon.shutdown_cleanup().await;
         // Until then, what the teardown stores is announced as well.
         self.announcing_task.abort();

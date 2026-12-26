@@ -2,9 +2,10 @@
 
 use super::attach::daemon_is_stopping;
 use super::{Setting, SpaceDaemon, SpaceState, StoreDir, Wish};
-use crate::local_store::Settled;
+use crate::{local_store::Settled, store_move::Move};
+use kleya_ipc::{is_system_runtime_dir, store_place::quoted};
 use space_core::{
-    model::{SpaceIpcResponse, StorePlaceState},
+    model::{LeaseMode, SiteLabel, SpaceIpcResponse, StorePlaceState},
     Result, SpaceError,
 };
 use std::{
@@ -26,7 +27,7 @@ impl SpaceDaemon {
     }
 
     /// The place, for a reply.
-    pub(super) fn shown_place(&self) -> String {
+    pub(crate) fn shown_place(&self) -> String {
         self.store_dir.place().display().to_string()
     }
 
@@ -72,6 +73,63 @@ impl SpaceDaemon {
             taken_over: settled.taken_over,
             volume: settled.volume,
         })
+    }
+
+    /// Move the store, unless this daemon has it open. Nobody else changes the store or its place
+    /// meanwhile.
+    pub(crate) async fn carry_out_move(&self, begun: Arc<Move>) -> Result<()> {
+        // In this order everywhere.
+        let _attaching = self.attaching.lock().await;
+        let _teardown = self.teardown.lock().await;
+        if let Some(reason) = self.why_store_is_open().await? {
+            let settled = self.settle(Setting::Is(begun.dir.clone())).await?;
+            if settled.agrees() {
+                return Ok(());
+            }
+            return Err(SpaceError::Validation { reason });
+        }
+        let _placing = self.placing.lock().await;
+        self.beside(move |store| store.transfer(begun.dir.as_deref(), &begun.progress))
+            .await
+    }
+
+    /// `None` unless this daemon has the store open. Otherwise how to unmount the Space, move the
+    /// store and mount the Space again as it was.
+    async fn why_store_is_open(&self) -> Result<Option<String>> {
+        let state = self.state.lock().await;
+        if state.ended || state.closing {
+            return Err(daemon_is_stopping());
+        }
+        let (how, mountpoint, lease_mode, site) = match &state.space {
+            SpaceState::Detached => return Ok(None),
+            SpaceState::Attached(space) => (
+                "mounted",
+                space.mountpoint.as_deref(),
+                space.lease_mode,
+                space.grant.site.as_ref(),
+            ),
+            SpaceState::Suspended(space) => (
+                "suspended",
+                space.mountpoint.as_deref(),
+                space.lease_mode,
+                None,
+            ),
+        };
+        let space = &self.options.space;
+        let again = if is_system_runtime_dir(&self.options.run_dir) {
+            format!(
+                "and on the machine that controls this Node, repeat the `kleya space attach \
+                 {space}` command"
+            )
+        } else {
+            let options = mount_options(mountpoint, lease_mode, site);
+            format!("  kleya space mount {space}{options}")
+        };
+        Ok(Some(format!(
+            "space '{space}' is {how}. Its local store can be moved once it is unmounted. No edit \
+             is lost by that:\n  kleya space unmount {space} --offline\n  kleya space store move \
+             {space}\n{again}"
+        )))
     }
 
     /// Get the place ready for an attach, which goes by the record alone, and refuse a mount that
@@ -122,5 +180,37 @@ impl SpaceDaemon {
             }
             this.is_tidying.store(false, Ordering::SeqCst);
         });
+    }
+}
+
+/// The options of the last mount, for a shell. The workspaces are in the store.
+fn mount_options(
+    mountpoint: Option<&Path>,
+    lease_mode: Option<LeaseMode>,
+    site: Option<&SiteLabel>,
+) -> String {
+    let mountpoint = mountpoint.map(|path| format!(" --mountpoint {}", quoted(path)));
+    let lease_mode = lease_mode.map(|mode| match mode {
+        LeaseMode::Optimistic => " --lease-mode optimistic".to_owned(),
+        LeaseMode::Strict => " --lease-mode strict".to_owned(),
+    });
+    let site = site.map(|site| format!(" --site {site}"));
+    let options = [mountpoint, lease_mode, site];
+    options.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_mounts_a_space_as_it_was() {
+        let site = SiteLabel::new("home").unwrap();
+        let mountpoint = Path::new("/Users/me/my 'own'");
+        assert_eq!(
+            mount_options(Some(mountpoint), Some(LeaseMode::Strict), Some(&site)),
+            r" --mountpoint '/Users/me/my '\''own'\''' --lease-mode strict --site home"
+        );
+        assert_eq!(mount_options(None, None, None), "");
     }
 }

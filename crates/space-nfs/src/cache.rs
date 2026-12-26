@@ -41,6 +41,8 @@ use std::{
 };
 use tracing::{debug, warn};
 
+/// Directory of the cache in a store.
+pub(crate) const CACHE_DIR: &str = "cache";
 /// Name of the database with the records, beside the files of the chunks.
 const RECORDS_FILE: &str = "index.redb";
 /// Extension of the files of the chunks.

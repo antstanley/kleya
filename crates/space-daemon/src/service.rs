@@ -24,6 +24,7 @@ use crate::{
     },
     snapshot_sync::empty_workspace_digest,
     sources::MeshHydrator,
+    store_move::Moves,
     store_time::{SigningTime, StoreClock},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -365,6 +366,8 @@ pub struct SpaceDaemon {
     /// Held while the record of its place is read or changed on another thread. Comes after
     /// `state`, and nothing else is locked after it.
     placing: Mutex<()>,
+    /// The move of the local store that is under way.
+    moves: Moves,
     /// Set while the daemon deletes what an interrupted change of the place has left.
     is_tidying: AtomicBool,
     /// Flushes under way. Their turns come before `state`.
@@ -421,6 +424,7 @@ impl SpaceDaemon {
             leases,
             store_dir,
             placing: Mutex::new(()),
+            moves: Moves::new(Weak::clone(this)),
             is_tidying: AtomicBool::new(false),
             options,
             member_signer,
@@ -591,14 +595,33 @@ impl SpaceDaemon {
     async fn end_grant_before(&self, request: &SpaceIpcRequest) {
         if !matches!(
             request,
-            SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
+            SpaceIpcRequest::RefreshAccess { .. }
+                | SpaceIpcRequest::WsLease { .. }
+                | SpaceIpcRequest::MoveStore { .. }
         ) {
             self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         }
     }
 
+    /// Fail if the local store is being moved and `request` would open it or end the daemon.
+    fn check_not_moving(&self, request: &SpaceIpcRequest) -> Result<()> {
+        match request {
+            SpaceIpcRequest::UseStoreDir { .. }
+            | SpaceIpcRequest::AttachGrant { .. }
+            | SpaceIpcRequest::Unmount { .. } => self.moves.check_idle(),
+            _ => Ok(()),
+        }
+    }
+
+    /// End a move of the local store, because the daemon ends. Returns whether none is under way
+    /// any more.
+    pub(crate) async fn end_move(&self) -> bool {
+        self.moves.end().await
+    }
+
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
         self.end_grant_before(&req).await;
+        self.check_not_moving(&req)?;
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -625,6 +648,9 @@ impl SpaceDaemon {
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
             SpaceIpcRequest::UseStoreDir { dir, .. } => {
                 self.handle_use_store_dir(dir.map(PathBuf::from)).await
+            }
+            SpaceIpcRequest::MoveStore { dir, cancel, .. } => {
+                self.moves.handle(dir.map(PathBuf::from), cancel).await
             }
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
                 state: self.leases.lease_state(&workspace),
@@ -1377,7 +1403,7 @@ impl SpaceDaemon {
     }
 }
 
-fn error_response(err: &SpaceError) -> SpaceIpcResponse {
+pub(crate) fn error_response(err: &SpaceError) -> SpaceIpcResponse {
     SpaceIpcResponse::Error {
         code: error_code(err),
         reason: err.to_string(),

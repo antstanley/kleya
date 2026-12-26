@@ -1,0 +1,237 @@
+//! Requests to move the local store: they begin a move, follow it or end it.
+//!
+//! The move runs beside the requests, so each is answered within `STORE_MOVE_ANSWER_SECONDS`.
+//! What it does is in `local_store/transfer.rs`.
+
+use crate::{
+    local_store::{Progress, Stop},
+    service::{error_response, SpaceDaemon},
+};
+use space_core::{
+    limits::{STORE_MOVE_ABANDONED_SECONDS, STORE_MOVE_ANSWER_SECONDS},
+    model::{SpaceIpcResponse, StoreMoveState},
+    Result, SpaceError,
+};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
+};
+use tokio::{sync::watch, time::Instant};
+use tracing::warn;
+
+/// How long a request waits for the end of the move. The rest is for the way of the answer.
+const FOLLOW: Duration = Duration::from_millis(STORE_MOVE_ANSWER_SECONDS * 1_000 / 2);
+
+const ABANDONED: Duration = Duration::from_secs(STORE_MOVE_ABANDONED_SECONDS);
+
+fn busy() -> SpaceError {
+    SpaceError::Io(io::Error::other(
+        "the local store is being moved; repeat the command when that is done",
+    ))
+}
+
+/// Requests for one move that wait for an answer.
+#[derive(Debug, Clone, Copy)]
+struct Followers {
+    open: usize,
+    /// When the last one was answered, or the move began.
+    last: Instant,
+}
+
+impl Followers {
+    /// When the move is given up, unless another request comes. `None` while one is open.
+    fn give_up_at(self) -> Option<Instant> {
+        (self.open == 0).then(|| self.last + ABANDONED)
+    }
+}
+
+/// One move, from its first request to its last answer.
+pub(crate) struct Move {
+    /// The setting that the request had.
+    pub(crate) dir: Option<PathBuf>,
+    pub(crate) progress: Progress,
+    followers: Mutex<Followers>,
+    /// The answer to whoever asks next, once the move has ended.
+    ended: watch::Sender<Option<SpaceIpcResponse>>,
+}
+
+/// Counts as an open request until it is dropped.
+struct Following<'a>(&'a Move);
+
+impl Drop for Following<'_> {
+    fn drop(&mut self) {
+        let mut followers = self.0.followers();
+        assert!(followers.open > 0);
+        followers.open -= 1;
+        followers.last = Instant::now();
+    }
+}
+
+impl Move {
+    fn new(dir: Option<PathBuf>, progress: Progress) -> Self {
+        let last = Instant::now();
+        Self {
+            dir,
+            progress,
+            followers: Mutex::new(Followers { open: 0, last }),
+            ended: watch::Sender::new(None),
+        }
+    }
+
+    fn followers(&self) -> MutexGuard<'_, Followers> {
+        let followers = self.followers.lock();
+        followers.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn follow(&self) -> Following<'_> {
+        self.followers().open += 1;
+        Following(self)
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.borrow().is_some()
+    }
+
+    /// Return once nobody has asked for the move in a long time.
+    async fn abandoned(&self) {
+        loop {
+            let give_up_at = self.followers().give_up_at();
+            match give_up_at {
+                Some(at) if at <= Instant::now() => return,
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => tokio::time::sleep(FOLLOW).await,
+            }
+        }
+    }
+
+    /// Do `work` to its end, and note the answer for whoever asks then.
+    async fn carry_out(&self, work: impl std::future::Future<Output = Result<()>>) {
+        let mut work = std::pin::pin!(work);
+        let worked = tokio::select! {
+            worked = &mut work => worked,
+            () = self.abandoned() => {
+                warn!("nobody waits for the move of the local store any more");
+                self.progress.stop(Stop::Cancelled);
+                work.await
+            }
+        };
+        let answer = match worked {
+            Ok(()) => {
+                self.progress.show(StoreMoveState::Done);
+                self.progress.answer()
+            }
+            Err(_) if self.progress.stopped_by().is_some() => {
+                self.progress.show(StoreMoveState::Cancelled);
+                self.progress.answer()
+            }
+            Err(err) => error_response(&err),
+        };
+        self.ended.send_replace(Some(answer));
+    }
+
+    /// The answer to the end of the move, or `None` if that takes longer than a request may.
+    async fn wait(&self) -> Option<SpaceIpcResponse> {
+        let mut ended = self.ended.subscribe();
+        let end = async { ended.wait_for(Option::is_some).await.ok()?.clone() };
+        tokio::time::timeout(FOLLOW, end).await.ok()?
+    }
+}
+
+/// The move that is under way, or has ended without having told anybody yet.
+pub(crate) struct Moves {
+    daemon: Weak<SpaceDaemon>,
+    last: Mutex<Option<Arc<Move>>>,
+}
+
+impl Moves {
+    pub(crate) fn new(daemon: Weak<SpaceDaemon>) -> Self {
+        let last = Mutex::default();
+        Self { daemon, last }
+    }
+
+    fn last(&self) -> MutexGuard<'_, Option<Arc<Move>>> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fail while a move is under way.
+    pub(crate) fn check_idle(&self) -> Result<()> {
+        let is_moving = self.last().as_ref().is_some_and(|last| !last.has_ended());
+        if is_moving {
+            return Err(busy());
+        }
+        Ok(())
+    }
+
+    /// The move to `dir`, which begins if there is none. `None` if there is none to cancel.
+    fn find_or_begin(&self, dir: Option<PathBuf>, cancel: bool) -> Result<Option<Arc<Move>>> {
+        let mut last = self.last();
+        if let Some(known) = last.as_ref() {
+            let is_same = known.dir == dir;
+            if !known.has_ended() {
+                return if is_same {
+                    Ok(Some(Arc::clone(known)))
+                } else {
+                    Err(busy())
+                };
+            }
+            // An old end would be taken for that of the new request.
+            let is_old = known.followers().last.elapsed() >= ABANDONED;
+            if is_same && !is_old {
+                return Ok(Some(Arc::clone(known)));
+            }
+            *last = None;
+        }
+        if cancel {
+            return Ok(None);
+        }
+        let daemon = self.daemon.upgrade().ok_or_else(busy)?;
+        let begun = Move::new(dir, Progress::new(daemon.shown_place()));
+        let begun = Arc::new(begun);
+        *last = Some(Arc::clone(&begun));
+        let carried = Arc::clone(&begun);
+        tokio::spawn(async move {
+            let work = daemon.carry_out_move(Arc::clone(&carried));
+            carried.carry_out(work).await;
+        });
+        Ok(Some(begun))
+    }
+
+    /// Answer one request.
+    pub(crate) async fn handle(
+        &self,
+        dir: Option<PathBuf>,
+        cancel: bool,
+    ) -> Result<SpaceIpcResponse> {
+        let Some(found) = self.find_or_begin(dir, cancel)? else {
+            let daemon = self.daemon.upgrade().ok_or_else(busy)?;
+            let progress = Progress::new(daemon.shown_place());
+            progress.show(StoreMoveState::Cancelled);
+            return Ok(progress.answer());
+        };
+        let _following = found.follow();
+        if cancel {
+            found.progress.stop(Stop::Cancelled);
+        }
+        let Some(end) = found.wait().await else {
+            return Ok(found.progress.answer());
+        };
+        self.last().take_if(|last| Arc::ptr_eq(last, &found));
+        Ok(end)
+    }
+
+    /// End a move because the daemon ends. Returns whether none is under way any more; if not, a
+    /// thread still works on the disk, and must not outlive the lock of the Space.
+    pub(crate) async fn end(&self) -> bool {
+        let last = self.last().clone();
+        let Some(last) = last.filter(|last| !last.has_ended()) else {
+            return true;
+        };
+        last.progress.stop(Stop::Ending);
+        last.wait().await.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests;

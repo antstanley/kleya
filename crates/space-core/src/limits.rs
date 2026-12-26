@@ -550,6 +550,16 @@ const _: () = assert!(FLUSH_RETRY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);
 
+/// Longest wait for an answer to a request to move the local store, in seconds.
+pub const STORE_MOVE_ANSWER_SECONDS: u64 = 1;
+/// Time between two lines of progress of such a move, in seconds.
+pub const STORE_MOVE_PROGRESS_SECONDS: u64 = 5;
+/// Time without an open request after which such a move is cancelled, in seconds.
+pub const STORE_MOVE_ABANDONED_SECONDS: u64 = 10;
+// A client that repeats its request at once never lets a move be given up.
+const _: () = assert!(STORE_MOVE_ABANDONED_SECONDS > 2 * STORE_MOVE_ANSWER_SECONDS);
+const _: () = assert!(STORE_MOVE_PROGRESS_SECONDS > STORE_MOVE_ANSWER_SECONDS);
+
 #[cfg(test)]
 mod tests {
     use super::*;
