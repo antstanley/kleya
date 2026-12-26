@@ -47,6 +47,18 @@ The last row holds because each program starts with an `oom_score_adj` of at lea
 
 **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs without a limit, and `kleya-noded` logs the reason once. If the group of one session cannot be made although others could, that session starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
 
+**What the caller is told.** When the program has ended, `kleya-noded` reads how many processes of the session the kernel has ended, and sends that in `Finished` as `memory`. `kleya` prints one line on stderr:
+
+```text
+memory ran out: the kernel ended 1 process of this session, which reached its limit of 8 GiB. The program ended with status 101
+memory ran out: the kernel ended 1 process of this session, because all programs on the Node together reached 26.1 GiB. The program ended with status 137
+memory ran out: the kernel ended 1 process of this session, because the machine had no memory left. The program ended with status 137
+```
+
+The line names a loss in this session only. A session that lost nothing gets none, whoever used up the memory. If the command fails with `77`, the line is its error message.
+
+For `kleya node exec`, `kleya node harness` and `kleya node apply`, also as part of `kleya launch`, a status other than `0` becomes `77`. With `0` the program has coped with the loss, and the command exits `0`. A status of `75` stays, because [a lost workspace](../../07-error-model.md#exit-code-mapping) needs another answer. For `Apply` this holds for the job as a whole. `kleya connect` and the shell of `kleya launch --connect` print the line and keep the status of the shell, which is that of the last command in it.
+
 **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. A stop or restart of `kleya-noded.service` ends everything that is left.
 
 ---
@@ -68,6 +80,7 @@ The last row holds because each program starts with an `oom_score_adj` of at lea
 - *The common limit is a unit of systemd.* **`kleya.slice`, not a group that `kleya-noded` limits.** It also covers `kleya-noded` itself, can hold further units, and `systemctl set-property kleya.slice MemoryMax=…` changes it while programs run.
 - *`oom_score_adj` of programs, not of the daemons.* **Raise the former.** Raising needs no right, so it also works in containers, on hosts set up by hand and after a mere update.
 - *Sessions end with `kleya-noded`.* **No `KillMode=process`.** systemd 252 cannot start a process in a group that already divides its memory, so a restart with programs left would fail with `219/CGROUP`.
+- *`77` for every failure after a kill.* **Also if the program ended much later, but not for a shell or for `75`.** A shell for people often outlives many failures, and its status says nothing about them. Kleya cannot know what a build tool made of the loss. The line on stderr has the status of the program, so nothing is hidden. An agent that lost a compiler, recovered and then failed for another reason is reported with `77` too.
 - *Processes that leave their process group.* **They live on, as before.** Terminal servers and build daemons are started this way on purpose.
 
 **Open questions**

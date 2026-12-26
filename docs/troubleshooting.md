@@ -468,6 +468,16 @@ The Space was created by an earlier release, whose records this release cannot r
 
 The Node's access to your Spaces is separate, and `76` says nothing about it. Read stderr, or `spaces` in the output of `--json`: every Space in which it may still have access is named with the command that ends it.
 
+## Exit code `77` (`MemoryExhausted`)
+
+The kernel of the Node ended a process of your session because memory ran out, and the program then failed. The line on stderr names the limit:
+
+- **`which reached its limit of …`:** this session used up what [one session may use](nodes.md#memory). Run fewer jobs at once, for example `cargo build -j 4`, or launch a larger Node.
+- **`all programs on the Node together reached …`:** several sessions were large at the same time. Run them one after the other, or on Nodes of their own.
+- **`the machine had no memory left`:** something outside of the sessions used it, or the Node has [no limits yet](nodes.md#nodes-that-you-set-up-or-launched-earlier).
+
+If a session loses processes although its programs are small, look for large files in `/tmp`, which are memory on Amazon Linux 2023: `du -sh /tmp`.
+
 ## `kleya node revoke` exits `1`
 
 The Node is revoked, but you agreed to end its access to your Spaces and that is not complete. stderr names each Space with the reason and the command:

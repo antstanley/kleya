@@ -117,7 +117,7 @@ The first prints `Slice=kleya.slice`, `Delegate=yes`, `OOMPolicy=continue` and `
 kleya node exec e2e-smoke -- bash -c 'tail /dev/zero; echo "the shell goes on after $?"'
 ```
 
-It prints `the shell goes on after 137`. The shell in the first terminal still answers, and `NRestarts` is still `0`.
+It prints `the shell goes on after 137` and, on stderr, `memory ran out: the kernel ended 1 process of this session, which reached its limit of …`, and exits `0`. With `exit 1` at the end of the script it exits `77`. The shell in the first terminal still answers, and `NRestarts` is still `0`.
 
 ## Restart rule of a launched Node
 

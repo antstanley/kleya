@@ -162,7 +162,7 @@
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "step"], "properties": { "kind": { "const": "step" }, "step": { "type": "integer", "minimum": 0, "maximum": 65535 } } },
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "step-done" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind", "status"], "properties": { "kind": { "const": "finished" }, "status": { "type": "integer" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "status"], "properties": { "kind": { "const": "finished" }, "status": { "type": "integer" }, "memory": { "$ref": "#/$defs/MemoryShortage" } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "reference"], "properties": { "kind": { "const": "created" }, "reference": { "type": "string", "pattern": "\\S", "not": { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]" } } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "const": "invalid" }, "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "const": "failed" }, "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" } } },
@@ -391,6 +391,19 @@
         "credentials_needed": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/LibraryVariable"}},
         "credentials_expire": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]}
       }
+    },
+    "MemoryShortage": {
+      "description": "Processes of a session that the kernel ended for lack of memory, and the limit that was reached.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ended", "scope"],
+      "properties": {
+        "ended": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "scope": { "enum": ["session", "node", "machine"] },
+        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine, or if it is not known." }
+      },
+      "if": { "properties": { "scope": { "const": "machine" } } },
+      "then": { "properties": { "limit_bytes": false } }
     },
     "LibraryVariable": {"type": "string", "maxLength": 180, "pattern": "^KLEYA_MCP_[A-Z0-9_]+$"}
   }

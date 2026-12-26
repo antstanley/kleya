@@ -1,6 +1,6 @@
 # 01 — Unified Command Tree and Stream Rules
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** cli
 
 Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src/clap_args.rs`](../../../crates/kleya-cli/src/clap_args.rs)). Commands are partitioned by whether they require a compute provider plugin so Spaces-only and bare-metal workflows never fail on absent cloud plugins.
 
@@ -28,7 +28,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 
 - Result payloads write exclusively to stdout; confirmation prompts, credential consent summaries, fingerprint instructions, and `tracing` logs write exclusively to stderr.
 - `--json` emits versioned `CliEnvelope` objects (`{ "version": "1", ... }`) matching [`canonical-types.schema.json`](canonical-types.schema.json) (with `items` for list commands and `data` for single-record commands).
-- `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout exclusively for child bytes and return child exit status (or `128 + signal`) directly.
+- `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout exclusively for child bytes and return child exit status (or `128 + signal`) directly, or `77` if the program on a Node failed after [memory ran out](../../nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory), unless its status is `75`.
 - `kleya space sign-commit` implements `ssh-keygen -Y <sign|verify|check-novalidate|find-principals>` as a thin client over `caps/spaces/<space>.sock`, emitting OpenSSH `SSHSIG` armor on stdout and diagnostics on stderr. Git calls it as `kleya -Y ...`, see [the signing program](../../spaces/specs/02-namespace-and-vcs.md#unattended-commit-signing-git-and-jj). It does not read the operator's configuration.
 - Text lines, prompts and logs are escaped as described in [Text from other hosts](../../design-guidelines.md#text-from-other-hosts). `--json` writes the same characters as JSON `\u` escapes and loses nothing.
 - Child bytes are written unchanged, including any control sequences: `kleya connect`, `kleya node exec`, `kleya node harness`, the step output of `kleya node apply`, and `kleya space exec`. An operator who does not trust the program on the other end redirects its output to a file.

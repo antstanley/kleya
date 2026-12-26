@@ -309,7 +309,7 @@ kleya node harness dev --pty --space work --ws agent-1 -- claude
 kleya connect dev
 ```
 
-- Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
+- Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly. `node exec` and `node harness` return `77` instead if the program failed after its session [ran out of memory](#memory).
 - A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
@@ -322,7 +322,13 @@ On a launched Node, a program that uses too much memory does not take the others
 - All programs together may use 85 % of the memory. The rest is for `kleyad`, `kleya-spaced` and the system.
 - One session may use 80 % of that, which is 68 % of the memory. A session is what one `connect`, `node exec`, `node harness`, `node terminal` or `node apply` starts, with everything that its programs start.
 
-If a session reaches its limit, the kernel ends the process in it that uses the most, usually a compiler or linker. The build then fails with an error that its agent can read. Other sessions go on.
+If a session reaches its limit, the kernel ends the process in it that uses the most, usually a compiler or linker. The build then fails with an error that its agent can read. Other sessions go on. When the program ends, `kleya` says on stderr what happened:
+
+```text
+memory ran out: the kernel ended 1 process of this session, which reached its limit of 20.9 GiB. The program ended with status 101
+```
+
+If the program failed, `node exec`, `node harness` and `node apply` exit `77`. If it coped with the loss and ended with `0`, they exit `0`. `connect` always keeps the status of the shell.
 
 - **Several large sessions.** Two sessions that both use much can reach the 85 % together. The kernel then ends the largest process of all of them.
 - **`/tmp` is memory.** On Amazon Linux 2023, files in `/tmp` count as memory of the session that writes them, and stay after it. Put large ones on the disk, for example with `TMPDIR=/var/tmp`.

@@ -76,11 +76,12 @@ A new section after this one:
 > ```text
 > memory ran out: the kernel ended 1 process of this session, which reached its limit of 8 GiB. The program ended with status 101
 > memory ran out: the kernel ended 1 process of this session, because all programs on the Node together reached 26.1 GiB. The program ended with status 137
+> memory ran out: the kernel ended 1 process of this session, because the machine had no memory left. The program ended with status 137
 > ```
 >
-> The line names a loss in this session only. A session that lost nothing gets none, whoever used up the memory.
+> The line names a loss in this session only. A session that lost nothing gets none, whoever used up the memory. If the command fails with `77`, the line is its error message.
 >
-> For `kleya node exec`, `kleya node harness` and `kleya node apply`, a status other than `0` becomes `77`. With `0` the program has coped with the loss, and the command exits `0`. A status of `75` stays, because [a lost workspace](../07-error-model.md#exit-code-mapping) needs another answer. For `Apply` this holds for the job as a whole. `kleya connect` prints the line and keeps the status of the shell, which is that of the last command in it.
+> For `kleya node exec`, `kleya node harness` and `kleya node apply`, a status other than `0` becomes `77`. With `0` the program has coped with the loss, and the command exits `0`. A status of `75` stays, because [a lost workspace](../07-error-model.md#exit-code-mapping) needs another answer. For `Apply` this holds for the job as a whole. `kleya connect` and the shell of `kleya launch --connect` print the line and keep the status of the shell, which is that of the last command in it.
 >
 > **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. A stop or restart of `kleya-noded.service` ends everything that is left.
 
@@ -204,8 +205,10 @@ Becomes:
       "properties": {
         "ended": { "type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Processes of the session that the kernel ended." },
         "scope": { "enum": ["session", "node", "machine"] },
-        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine." }
-      }
+        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine, or if it is not known." }
+      },
+      "if": { "properties": { "scope": { "const": "machine" } } },
+      "then": { "properties": { "limit_bytes": false } }
     },
     "NodeFrameFinished": {
       "$comment": "The variant finished in NodeFrame.oneOf, not a definition of its own.",

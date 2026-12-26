@@ -651,6 +651,22 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "MemoryExhausted"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "provider",
             "message"
           ],
@@ -767,6 +783,7 @@
         74,
         75,
         76,
+        77,
         130
       ]
     },
