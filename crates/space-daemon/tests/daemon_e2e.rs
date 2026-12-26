@@ -2210,8 +2210,13 @@ impl Node {
         self.tmp.path().join("state")
     }
 
+    /// The default place of the local store.
+    fn place(&self) -> PathBuf {
+        self.state_dir().join("alpha")
+    }
+
     fn store_dir(&self) -> PathBuf {
-        self.state_dir().join("alpha/store")
+        self.place().join("store")
     }
 
     fn marks_path(&self) -> PathBuf {

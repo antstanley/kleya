@@ -51,6 +51,7 @@ fn suspended(bench: &Bench) -> BusResponse {
         durability: None,
         hydration: None,
         grant: None,
+        store_dir: None,
     })
 }
 
@@ -108,6 +109,7 @@ fn space_status(
         }),
         hydration: None,
         grant: grant.map(Box::new),
+        store_dir: None,
     }
 }
 
@@ -381,6 +383,7 @@ async fn a_harness_does_not_go_by_a_grant_that_gives_nothing() {
         durability: None,
         hydration: None,
         grant: Some(Box::new(good)),
+        store_dir: None,
     };
     let (_, asked) = harness(&bench, &member, said(&unmounted), &["--shared-write"]).await;
     assert_eq!(asked.grants.len(), 1);

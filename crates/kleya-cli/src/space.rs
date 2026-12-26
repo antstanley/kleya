@@ -63,8 +63,10 @@ mod artifact;
 mod exec;
 mod grants;
 mod lost_record;
+mod mount;
 mod node_access;
 mod owner;
+mod place;
 mod quarantine;
 mod recover;
 mod sign_commit;
@@ -204,21 +206,13 @@ pub async fn run_space(
             lease_mode,
             site,
         } => {
-            let space_cfg = load_space_config(&name)?;
-            let mp = match mountpoint {
-                Some(p) => p,
-                None => default_mountpoint(&space_cfg.space_name)?,
+            let options = mount::Options {
+                mountpoint,
+                workspace: ws.as_deref().map(parse_ws_name).transpose()?,
+                lease_mode: map_lease_mode(lease_mode),
+                site,
             };
-            let ws_name = ws.as_deref().map(parse_ws_name).transpose()?;
-            let mode = map_lease_mode(lease_mode);
-            mount_local_space(cfg, &name, &mp, ws_name, mode, site, cancel).await?;
-            output::line(format_args!(
-                "mounted space '{}' at {}",
-                space_cfg.space_name,
-                mp.display()
-            ))?;
-            status::warn_of_ended_mounts(&space_cfg.space_name).await;
-            Ok(0)
+            mount::run(cfg, &name, options, cancel).await
         }
         SpaceCommand::Unmount {
             name,
@@ -236,7 +230,7 @@ pub async fn run_space(
             }
         }
         SpaceCommand::Status { name, json } => {
-            status::run_status(&parse_space_name(&name)?, json).await
+            status::run_status(cfg, &parse_space_name(&name)?, json).await
         }
         SpaceCommand::Ws { action } => run_space_ws(action, cancel).await,
         SpaceCommand::Attach {
@@ -267,7 +261,10 @@ pub async fn run_space(
         }
         SpaceCommand::SignCommit(args) => sign_commit::run(&args).await,
         SpaceCommand::Exec { name, ws, argv } => exec::run_space_exec(&name, &ws, &argv).await,
-        SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
+        SpaceCommand::Gc { name, dry_run } => {
+            place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
+            run_space_gc(cfg, &name, dry_run, cancel).await
+        }
         SpaceCommand::Recover {
             name,
             copied,
@@ -279,28 +276,31 @@ pub async fn run_space(
             dry_run,
             revoked,
             keep,
-        } => match ws {
-            Some(ws) => {
-                let mark = recover::lease_mark(&mark)?;
-                let options = recover::LeaseOptions { mark, accept_loss };
-                recover::run_recover_lease(cfg, &name, &ws, options, cancel).await
+        } => {
+            place::check_marks(cfg, &parse_space_name(&name)?, &format!("recover {name}"))?;
+            match ws {
+                Some(ws) => {
+                    let mark = recover::lease_mark(&mark)?;
+                    let options = recover::LeaseOptions { mark, accept_loss };
+                    recover::run_recover_lease(cfg, &name, &ws, options, cancel).await
+                }
+                None if shared => {
+                    let marks = recover::root_marks(&mark)?;
+                    let options = recover::shared::RootOptions::new(&marks, accept_loss)?;
+                    recover::shared::run_recover_shared(cfg, &name, options, cancel).await
+                }
+                None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
+                None if lost_record => {
+                    let options = lost_record::Options {
+                        dry_run,
+                        removed: revoked,
+                        keep,
+                    };
+                    lost_record::run_lost_record(cfg, &name, options, cancel).await
+                }
+                None => recover::run_recover_check(cfg, &name, cancel).await,
             }
-            None if shared => {
-                let marks = recover::root_marks(&mark)?;
-                let options = recover::shared::RootOptions::new(&marks, accept_loss)?;
-                recover::shared::run_recover_shared(cfg, &name, options, cancel).await
-            }
-            None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
-            None if lost_record => {
-                let options = lost_record::Options {
-                    dry_run,
-                    removed: revoked,
-                    keep,
-                };
-                lost_record::run_lost_record(cfg, &name, options, cancel).await
-            }
-            None => recover::run_recover_check(cfg, &name, cancel).await,
-        },
+        }
         SpaceCommand::Members { name, json } => access::run_members(cfg, &name, json, cancel).await,
         SpaceCommand::Revoke {
             name,
@@ -704,32 +704,6 @@ impl AttachOptions {
 fn local_site(flag: Option<SiteLabel>, config: &SpaceConfig) -> Option<SiteLabel> {
     let configured = || config.hydration.as_ref()?.local_site.clone();
     flag.or_else(configured)
-}
-
-/// Mount a Space on this host, for which `kleya-spaced` is started if it does not run.
-async fn mount_local_space(
-    cfg: &ParsedConfig,
-    name: &str,
-    mountpoint: &Path,
-    workspace: Option<WorkspaceName>,
-    lease_mode: LeaseMode,
-    site: Option<SiteLabel>,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let mut owner = Owner::open(cfg, name)?;
-    // The daemon has another working directory. It creates the mountpoint itself, because only it
-    // can tell whether an earlier mount there still has a server.
-    let mountpoint = std::path::absolute(mountpoint)?;
-    let options = AttachOptions {
-        mountpoint: Some(mountpoint.display().to_string()),
-        scope: Scope::of_owner(workspace),
-        lease_mode: Some(lease_mode),
-        grant_ttl_hours: GRANT_TTL_HOURS,
-        site: local_site(site, &owner.config),
-    };
-    attach_space(cfg, &mut owner, AttachHost::Local, &options, cancel)
-        .await
-        .map(drop)
 }
 
 /// Read the access record, sign a grant that takes account of it, and send grant and keys.

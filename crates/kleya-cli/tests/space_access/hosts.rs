@@ -13,7 +13,7 @@ use node_core::NodeFrame;
 use serde_json::json;
 use space_core::model::{
     KeyId, LeaseMode, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-    WorkspaceName,
+    StorePlaceState, WorkspaceName,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -26,6 +26,37 @@ fn refused() -> SpaceIpcResponse {
 }
 
 /// Let the daemon of the Space on this host give `answer`.
+/// The answer of a daemon that has a store where the configuration wants it.
+pub fn ready_place(machine: &Machine) -> SpaceIpcResponse {
+    let place = machine.path(".config/kleya/spaces/alpha");
+    let place = place.display().to_string();
+    SpaceIpcResponse::StorePlace {
+        state: StorePlaceState::Ready,
+        store_dir: place.clone(),
+        configured_store_dir: place,
+        has_store: true,
+        was_recorded: true,
+        taken_over: false,
+        volume: None,
+    }
+}
+
+/// Answer to every request as the daemon of a Space that says that its store is in place.
+pub fn placing_daemon(machine: &Machine) -> tokio::task::JoinHandle<()> {
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let answer = ready_place(machine);
+    tokio::spawn(async move {
+        loop {
+            let mut stream = listener.accept().await;
+            let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(request, SpaceIpcRequest::UseStoreDir { .. }));
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    })
+}
+
 fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::JoinHandle<()> {
     let spaces = CapabilityName::new("spaces").unwrap();
     let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
@@ -166,6 +197,10 @@ async fn mount<F: std::future::Future<Output = ()>>(
         loop {
             let mut stream = listener.accept().await;
             let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { dir, .. } => {
+                    assert_eq!(dir, None);
+                    ready_place(machine)
+                }
                 SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
                 SpaceIpcRequest::AttachGrant {
                     grant,

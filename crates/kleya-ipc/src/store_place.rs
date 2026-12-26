@@ -23,6 +23,15 @@ use std::{
 pub const STORE_LOCATION_FILE: &str = "store-location.json";
 /// Marker in a chosen place.
 pub const STORE_PLACE_FILE: &str = "place.json";
+/// Highest epochs of the leases of this host, in the state directory of a Space.
+pub const LEASE_MARKS_FILE: &str = "lease-marks.json";
+/// File systems on which a store can rely on `fsync`, atomic renames, modes and names that
+/// survive a power failure. Whatever is not on the list is refused for a new place.
+pub const STORE_FILE_SYSTEMS: &[&str] = if cfg!(target_os = "macos") {
+    &["apfs"]
+} else {
+    &["ext4", "xfs"]
+};
 /// Directory of the store in its place.
 const STORE_DIR: &str = "store";
 /// File that makes a directory a store.
@@ -406,14 +415,18 @@ pub fn names_place(dir: Option<&Path>, state_dir: &Path, place: &StorePlace) -> 
             None => return false,
         },
     };
-    let dir = dir.to_path_buf();
-    let is_same = move || is_same_dir(&dir, &above);
-    answer_within(LOOK_LIMIT, is_same).unwrap_or(false)
+    is_same_dir(dir, &above)
 }
 
-fn is_same_dir(a: &Path, b: &Path) -> bool {
-    let of = |path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
-    matches!((of(a), of(b)), (Ok(a), Ok(b)) if a == b)
+/// Whether two paths lead to one directory that is there.
+#[must_use]
+pub fn is_same_dir(a: &Path, b: &Path) -> bool {
+    let (a, b) = (a.to_path_buf(), b.to_path_buf());
+    let look = move || {
+        let of = |path: &Path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+        matches!((of(&a), of(&b)), (Ok(a), Ok(b)) if a == b)
+    };
+    answer_within(LOOK_LIMIT, look).unwrap_or(false)
 }
 
 /// The place that `dir` names for `space`, as it is shown to the user.

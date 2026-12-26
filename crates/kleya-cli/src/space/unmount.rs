@@ -1,14 +1,16 @@
 //! `kleya space unmount`, and what an unmounted Space has left on its host.
 
 use super::{
-    confirm_on_terminal, map_space_ipc_error, send_local_space_ipc, start_local_space,
-    status::retained_store,
+    confirm_on_terminal, map_space_ipc_error,
+    place::{explain, hint_counting, may_have_store, missing_place},
+    send_local_space_ipc, start_local_space,
 };
 use crate::{
     bus::{ask_space, is_invalid_reply},
     output,
 };
 use kleya_core::{Error, ParsedConfig, Result};
+use kleya_ipc::store_place::quoted;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
@@ -212,21 +214,44 @@ pub(super) async fn run_discard(
         Ok(_) => true,
         Err(err) => is_invalid_reply(err),
     };
-    if !is_running && matches!(retained_store(space), Ok(None)) {
+    if !is_running && !may_have_store(space)? {
         return Err(Error::InstanceNotFound {
             name: format!("local store of space '{space}'"),
             region: "this host".into(),
         });
     }
+    // A daemon that has the store open deletes it, or says why it cannot.
+    let is_open = matches!(status, Ok(SpaceIpcResponse::Status { .. }));
+    let missing = if is_open { None } else { missing_place(space)? };
     if !yes {
-        let question = discard_question(space, status.ok().as_ref(), options);
+        let question = match &missing {
+            Some(place) => format!(
+                "give up the local store of space '{space}'? Its place {} is missing, so nothing \
+                 there is deleted, but this host forgets it. Edits that are stored nowhere else \
+                 would be lost.",
+                quoted(place)
+            ),
+            None => discard_question(space, status.ok().as_ref(), options),
+        };
         confirm_on_terminal(question, cancel).await?;
     }
     if !is_running {
         start_local_space(cfg, space.as_str(), &STATUS, cancel).await?;
     }
     let answer = send_local_space_ipc(space.as_str(), &options.request(true)).await?;
-    if let Some(kept) = read_answer(space.as_str(), answer)? {
+    if let SpaceIpcResponse::Error { code, reason } = answer {
+        return explain(code, space, reason);
+    }
+    let kept = read_answer(space.as_str(), answer)?;
+    if let Some(place) = missing {
+        // What is kept now is another store: the old one of a move, or of an earlier version.
+        output::line(format_args!(
+            "unmounted space '{space}' and gave up its local store at {}",
+            quoted(&place)
+        ))?;
+        return hint_counting(space).map(|()| 0);
+    }
+    if let Some(kept) = kept {
         return Err(Error::Io(io::Error::other(format!(
             "the local store of space '{space}' was not deleted: {kept}"
         ))));
@@ -358,6 +383,7 @@ mod tests {
             grant: None,
             stuck_mount: None,
             lost_writes: None,
+            store_dir: None,
         };
         let edited = || {
             Some(status(

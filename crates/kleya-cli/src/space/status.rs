@@ -1,15 +1,20 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
 use super::{
-    grants::describe_access, map_space_ipc_error, send_local_space_ipc, unmount::hint_each, utc,
+    grants::describe_access,
+    map_space_ipc_error,
+    place::{both_places, Setting},
+    send_local_space_ipc,
+    unmount::hint_each,
+    utc,
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
     envelope::print_json_data,
     output,
 };
-use kleya_core::{Error, Result};
-use kleya_ipc::spaces_state_dir_beside;
+use kleya_core::{Error, ParsedConfig, Result};
+use kleya_ipc::{spaces_state_dir_beside, store_place};
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
@@ -21,14 +26,59 @@ use space_core::{
 use std::io;
 
 /// What `store.json` says of a local store on this host. `None` means that there is no store.
-pub(super) fn retained_store(space: &SpaceName) -> Result<Option<LocalStoreRecord>> {
-    let state_dir = spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir);
-    let store = LocalStoreRecord::store_dir(&state_dir, space);
+/// Fails if its place is missing.
+fn retained_store(space: &SpaceName) -> Result<Option<LocalStoreRecord>> {
+    let state_dir = spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir)?;
+    let store = store_place(&state_dir, space.as_str())?.store();
     LocalStoreRecord::read(&store).map_err(super::map_space_err)
 }
 
+/// Where the store is, and where the configuration wants it to be.
+struct Places {
+    store_dir: String,
+    configured: String,
+}
+
+impl Places {
+    fn find(cfg: &ParsedConfig, space: &SpaceName, told: Option<&str>) -> Result<Self> {
+        let (place, mut configured) = both_places(space, &Setting::of(cfg, space)?)?;
+        let store_dir = told.map_or_else(|| place.clone(), str::to_owned);
+        if configured == place {
+            configured.clone_from(&store_dir);
+        }
+        Ok(Self {
+            store_dir,
+            configured,
+        })
+    }
+
+    fn agree(&self) -> bool {
+        self.store_dir == self.configured
+    }
+
+    /// The attributes of a line.
+    fn shown(&self) -> String {
+        let shown = format!(" store_dir={}", self.store_dir);
+        if self.agree() {
+            return shown;
+        }
+        format!("{shown} configured_store_dir={}", self.configured)
+    }
+
+    fn hint_move(&self, cfg: &ParsedConfig, space: &SpaceName) -> Result<()> {
+        if !self.agree() {
+            let command = Setting::of(cfg, space)?.command(&format!("store move {space}"));
+            output::hint(format_args!(
+                "the local store of space '{space}' is not where the configuration says; `{command}` \
+                 moves it there once the Space is unmounted"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Dispatch `kleya space status NAME [--json]`.
-pub(super) async fn run_status(space: &SpaceName, json: bool) -> Result<i32> {
+pub(super) async fn run_status(cfg: &ParsedConfig, space: &SpaceName, json: bool) -> Result<i32> {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
@@ -36,11 +86,21 @@ pub(super) async fn run_status(space: &SpaceName, json: bool) -> Result<i32> {
         Ok(SpaceIpcResponse::Error { code, reason }) => {
             Err(map_space_ipc_error(code, space.as_str(), None, reason))
         }
-        Ok(status) => print_status(space, status, json),
+        Ok(status) => {
+            let told = match &status {
+                SpaceIpcResponse::Status { store_dir, .. } => store_dir.as_deref(),
+                _ => None,
+            };
+            let places = Places::find(cfg, space, told)?;
+            print_status(space, status, &places, json)?;
+            places.hint_move(cfg, space).map(|()| 0)
+        }
         Err(err) if is_invalid_reply(&err) => Err(err),
         Err(err) => {
             let record = retained_store(space)?.ok_or(err)?;
-            print_store(space, &record, json)
+            let places = Places::find(cfg, space, None)?;
+            print_store(space, &record, &places, json)?;
+            places.hint_move(cfg, space).map(|()| 0)
         }
     }
 }
@@ -54,7 +114,12 @@ const fn unflushed_edits(flushed: bool) -> &'static str {
     }
 }
 
-fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Result<i32> {
+fn print_store(
+    space: &SpaceName,
+    record: &LocalStoreRecord,
+    places: &Places,
+    json: bool,
+) -> Result<()> {
     if json {
         print_json_data(&serde_json::json!({
             "space_name": space,
@@ -66,21 +131,23 @@ fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Resu
             "online_peers": 0,
             "store_retained": true,
             "store_flushed": record.flushed,
+            "store_dir": places.store_dir,
+            "configured_store_dir": places.configured,
             "durability": null,
             "hydration": null,
             "grant": null,
             "stuck_mount": null,
             "lost_writes": null,
-        }))?;
+        }))
     } else {
         output::line(format_args!(
             "space={space} id={} mounted=false mountpoint=- peers=0 leased=0 store=retained \
-             unflushed_edits={}",
+             unflushed_edits={}{}",
             record.space_id,
-            unflushed_edits(record.flushed)
-        ))?;
+            unflushed_edits(record.flushed),
+            places.shown()
+        ))
     }
-    Ok(0)
 }
 
 /// What the operator can use of a grant, without its keys and signature.
@@ -104,7 +171,12 @@ fn grant_line(grant: &SpaceGrant) -> String {
     )
 }
 
-fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Result<i32> {
+fn print_status(
+    space: &SpaceName,
+    status: SpaceIpcResponse,
+    places: &Places,
+    json: bool,
+) -> Result<()> {
     let SpaceIpcResponse::Status {
         space_name,
         space_id,
@@ -118,6 +190,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         grant,
         stuck_mount,
         lost_writes,
+        store_dir: _,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -142,13 +215,15 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
             "online_peers": online_peers,
             "store_retained": store_retained,
             "store_flushed": flushed,
+            "store_dir": places.store_dir,
+            "configured_store_dir": places.configured,
             "durability": durability,
             "hydration": hydration,
             "grant": grant.as_deref().map(grant_json),
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
         }))?;
-        return Ok(0);
+        return Ok(());
     }
     let store = match flushed {
         _ if !store_retained => String::new(),
@@ -160,9 +235,10 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
     };
     output::line(format_args!(
         "space={space_name} id={space_id} mounted={mounted} mountpoint={} peers={online_peers} \
-         leased={}{store}",
+         leased={}{store}{}",
         mountpoint.as_deref().unwrap_or("-"),
-        leased_workspaces.len()
+        leased_workspaces.len(),
+        places.shown()
     ))?;
     if let Some(grant) = grant {
         output::line(grant_line(&grant))?;
@@ -174,7 +250,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         print_hydration(&hydration)?;
     }
     hint_each([stuck_mount, lost_writes]);
-    Ok(0)
+    Ok(())
 }
 
 fn print_durability(durability: &DurabilityStatus) -> Result<()> {
@@ -263,20 +339,24 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
 
 /// Say what the daemon has noted about earlier mounts, to somebody who has mounted the Space.
 ///
-/// That the daemon does not answer is no reason to fail, because the Space is mounted.
-pub(super) async fn warn_of_ended_mounts(space: &SpaceName) {
+/// That the daemon does not answer is no reason to fail, because the Space is mounted. Returns the
+/// place of its local store.
+pub(super) async fn after_mount(space: &SpaceName) -> Option<String> {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
     let answer = send_local_space_ipc(space.as_str(), &request).await;
-    if let Ok(SpaceIpcResponse::Status {
+    let Ok(SpaceIpcResponse::Status {
         stuck_mount,
         lost_writes,
+        store_dir,
         ..
     }) = answer
-    {
-        hint_each([stuck_mount, lost_writes]);
-    }
+    else {
+        return None;
+    };
+    hint_each([stuck_mount, lost_writes]);
+    store_dir
 }
 
 /// Say which parts of the repository do not travel with a released workspace. That the daemon does

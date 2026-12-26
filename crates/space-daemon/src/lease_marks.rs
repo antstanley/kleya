@@ -25,7 +25,7 @@ use std::{
 };
 
 /// File name inside `<state_dir>/<space>/`.
-pub const LEASE_MARKS_FILE: &str = "lease-marks.json";
+pub(crate) use kleya_ipc::store_place::LEASE_MARKS_FILE;
 /// Length of a `<ws_mac>` token in characters.
 const WS_MAC_CHARS: usize = 64;
 

@@ -1,25 +1,18 @@
 //! The volume on which a place for a local store lies.
 
+use kleya_ipc::store_place::STORE_FILE_SYSTEMS;
 use nix::sys::statvfs::fstatvfs;
 use space_core::{model::StoreVolume, Result, SpaceError};
 use std::{fs::File, io, path::Path};
 
-/// File systems on which a store can rely on `fsync`, atomic renames, modes and names that
-/// survive a power failure. Whatever is not on the list is refused for a new place.
-const ACCEPTED: &[&str] = if cfg!(target_os = "macos") {
-    &["apfs"]
-} else {
-    &["ext4", "xfs"]
-};
-
 /// Whether a new place may lie on `file_system`.
 pub(super) fn is_accepted(file_system: &str) -> bool {
-    ACCEPTED.contains(&file_system)
+    STORE_FILE_SYSTEMS.contains(&file_system)
 }
 
 /// The accepted file systems, for a message.
 pub(super) fn accepted() -> String {
-    ACCEPTED.join(" or ")
+    STORE_FILE_SYSTEMS.join(" or ")
 }
 
 /// What is known of the volume that holds the directory `dir`.
@@ -123,7 +116,7 @@ mod tests {
         ] {
             assert!(!is_accepted(refused), "{refused}");
         }
-        assert!(ACCEPTED.iter().all(|listed| is_accepted(listed)));
+        assert!(STORE_FILE_SYSTEMS.iter().all(|listed| is_accepted(listed)));
         #[cfg(target_os = "linux")]
         assert!(!is_accepted(
             &volume_of(Path::new("/dev/shm")).unwrap().file_system
