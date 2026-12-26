@@ -14,6 +14,10 @@ pub const PROVIDER_NODE_ID_MAX: usize = 128;
 /// Maximum `timeout_seconds` accepted by `wait-running` RPCs.
 pub const WAIT_RUNNING_TIMEOUT_MAX_SECONDS: u32 = 3600;
 
+/// Largest root disk that a launch may ask any provider for, in GiB. Each provider sets its own
+/// narrower range.
+pub const NODE_DISK_GIB_MAX: u32 = 65_536;
+
 const _: () = assert!(PROVIDER_NODE_ID_MAX == 128);
 const _: () = assert!(WAIT_RUNNING_TIMEOUT_MAX_SECONDS == 3600);
 
@@ -204,6 +208,11 @@ pub struct NodeLaunchSpec {
     /// Optional capacity market override (`spot` or `on-demand`).
     #[serde(default)]
     pub market: Option<MarketKind>,
+    /// Optional size of the root disk in GiB (`1..=`[`NODE_DISK_GIB_MAX`]).
+    ///
+    /// Left out when it is not set, so that a plugin without disk sizes goes on working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u32>,
     /// Enabled capabilities to install on first boot (e.g. `["nodes", "spaces"]`).
     pub enabled_capabilities: Vec<String>,
     /// When `true`, plan and validate without provisioning cloud resources.
@@ -250,6 +259,14 @@ impl NodeLaunchSpec {
         }
         if self.instance_type.as_deref().is_some_and(str::is_empty) {
             return Err(config_invalid("instance_type override must be nonempty"));
+        }
+        if self
+            .disk_gib
+            .is_some_and(|gib| !(1..=NODE_DISK_GIB_MAX).contains(&gib))
+        {
+            return Err(config_invalid(format!(
+                "disk_gib must be in 1..={NODE_DISK_GIB_MAX}"
+            )));
         }
         for cap in &self.enabled_capabilities {
             if !is_valid_slug(cap) {
@@ -531,6 +548,10 @@ pub enum ProviderErrorCode {
     Unmanaged,
     /// Upstream cloud provider error.
     Provider,
+    /// The provider has no room for this request now. Nothing was started.
+    Capacity,
+    /// A limit of the account is reached. Nothing was started.
+    Quota,
     /// Operation cancelled by caller or signal.
     Cancelled,
 }
@@ -755,6 +776,7 @@ mod tests {
                     delivery_key: None,
                     instance_type: Some("m8g.xlarge".into()),
                     market: Some(MarketKind::Spot),
+                    disk_gib: Some(200),
                     enabled_capabilities: vec!["nodes".into(), "spaces".into()],
                     dry_run: true,
                     provider_config: json!({"region": "eu-west-1"}),
@@ -813,6 +835,58 @@ mod tests {
             let line = encode_rpc_line(&req).unwrap();
             let decoded: NodeProviderRequest = decode_rpc_line(&line).unwrap();
             assert_eq!(decoded, req);
+        }
+    }
+
+    fn launch_spec(disk_gib: Option<u32>) -> NodeLaunchSpec {
+        NodeLaunchSpec {
+            name: "devbox".into(),
+            launch_nonce: "a".repeat(64),
+            controller: "b".repeat(64),
+            enrollment: Enrollment::Fingerprint,
+            delivery_key: None,
+            instance_type: None,
+            market: None,
+            disk_gib,
+            enabled_capabilities: vec!["nodes".into()],
+            dry_run: false,
+            provider_config: json!({}),
+        }
+    }
+
+    #[test]
+    fn disk_size_of_a_launch_is_bounded() {
+        for gib in [1, 2, NODE_DISK_GIB_MAX - 1, NODE_DISK_GIB_MAX] {
+            launch_spec(Some(gib)).validate().unwrap();
+        }
+        for gib in [0, NODE_DISK_GIB_MAX + 1] {
+            assert!(launch_spec(Some(gib)).validate().is_err(), "{gib}");
+        }
+    }
+
+    #[test]
+    fn an_unset_disk_size_is_not_sent() {
+        let line = encode_rpc_line(&launch_spec(None)).unwrap();
+        assert!(!line.contains("disk_gib"), "{line}");
+        assert_eq!(
+            decode_rpc_line::<NodeLaunchSpec>(&line).unwrap().disk_gib,
+            None
+        );
+        let line = encode_rpc_line(&launch_spec(Some(8))).unwrap();
+        assert!(line.contains(r#""disk_gib":8"#), "{line}");
+    }
+
+    #[test]
+    fn capacity_and_quota_have_wire_names() {
+        for (code, name) in [
+            (ProviderErrorCode::Capacity, r#""capacity""#),
+            (ProviderErrorCode::Quota, r#""quota""#),
+        ] {
+            assert_eq!(serde_json::to_string(&code).unwrap(), name);
+            assert_eq!(
+                serde_json::from_str::<ProviderErrorCode>(name).unwrap(),
+                code
+            );
         }
     }
 
