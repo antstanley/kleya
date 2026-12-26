@@ -61,6 +61,7 @@ A launched Node downloads its binaries on first boot and checks them with `sha25
    - `list` scans `bin_dir` for valid `kleya-node-<provider>` binaries, calls `DescribeProvider` (`node-provider/v1`), and prints `ProviderPluginStatus` records (including third-party plugins dropped into `bin_dir`).
    - `enable <provider>` and `update [<provider>]` treat `kleya-node-<provider>` as `kleya cap enable` and `kleya cap update` treat a local capability binary. `enable` then calls `DescribeProvider`.
    - `disable <provider>` removes it from the enabled provider list without deleting provider cloud state.
+   - [`setup <provider>`](01-command-tree.md#provider-setup) is specified with the command tree.
 5. **`kleya update [--check] [--yes] [--version V] [--pre] [--json]`**:
    - **Target.** The release that `--version` names. Without it, the newest eligible release, unless that is older than the running `kleya`. If there is no target, the command says so, compares no other binary and exits 0.
    - **Plan.** Compares `kleya` and each release binary present in `capabilities.bin_dir` with the target version, wherever `kleya` itself is installed. The `UpdatePlan` has one `BinaryUpdateEntry` for each: `unchanged` if it reports the target version, `stage-only` for `kleya-spaced` while Spaces are mounted, else `replace`. `kleya` being current does not end the command while another binary is not. Third-party binaries are named on stderr as left unchanged.

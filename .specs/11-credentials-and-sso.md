@@ -1,6 +1,6 @@
 # 11 — Credentials and SSO
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya separates interactive operator session grants from cloud compute provisioning credentials. Authentication, browser login, and account selection remain outside Kleya in the operator's external tooling.
 
@@ -63,7 +63,7 @@ In addition to the built-in session providers (`ssh-agent`, `gh`, `aws-sso` via 
 
 ## Profile and region resolution
 
-AWS profile, region, STS account verification, and KMS enrollment ARN checks (`KLEYA_AWS_ENROLLMENT_KEY_ARN`, `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`) for compute provisioning live exclusively inside `kleya-node-aws` (receiving optional `--region` / `--profile` pass-through context and `[providers.aws]` config from `kleya`), while `kleya-auth-aws` isolates `aws-sso` session grants completely from provisioning profiles. Remote Nodes running `kleya-enroll-aws` use their own workload identity (IMDSv2 + KMS `Decrypt`) and never receive operator credentials.
+AWS profile, region, STS account verification, and the checks of the enrollment key and instance profile for compute provisioning live exclusively inside `kleya-node-aws` (receiving optional `--region` / `--profile` pass-through context and `[providers.aws]` config from `kleya`), while `kleya-auth-aws` isolates `aws-sso` session grants completely from provisioning profiles. Remote Nodes running `kleya-enroll-aws` use their own workload identity (IMDSv2 + KMS `Decrypt`) and never receive operator credentials.
 
 ## Browser-based login
 

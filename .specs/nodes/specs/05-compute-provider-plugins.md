@@ -22,8 +22,10 @@ Compute provisioning for Nodes is implemented by out-of-process Tier 2 plugin bi
 | `describe` | Fetches one `ProviderNode` by `ProviderNodeId` | `node` |
 | `find-by-nonce` | Recovers interrupted launches matching `launch_nonce` | `nodes` |
 | `terminate` | Submits authoritative termination for `ProviderNodeId` | `ok` |
+| `setup-plan` | Reads what exists and returns the `SetupPlan` for a `SetupSpec`. Changes nothing. An optional method: a provider without it answers `config-invalid` | `setup-plan` |
+| `setup-step` | Carries out one step of the plan that this process returned last. Checks the resource again first | `setup-step` |
 | `enrollment-seal` | Seals a 32-byte base64 secret for `(delivery_key, host_id, nonce, controller, node_endpoint)` | `sealed` |
-| `cancel` | Requests immediate abort of an in-flight `wait-running` or API poll before EOF teardown | `ok` |
+| `cancel` | Requests immediate abort of an in-flight `wait-running`, `setup-step` or API poll before EOF teardown | `ok` |
 
 On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, then closes stdin and terminates the child. If that interrupts a launch that is not a dry run, or a termination, stderr says that it may have happened all the same and how to look for it.
 
@@ -31,19 +33,97 @@ On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, the
 
 A plugin answers a line that it cannot read with `config-invalid` and `id` 0. A plugin of another release than `kleya` does so if it does not know a field or misses one: `launch` always has `release_artifacts`, so plugins from before that field refuse it, and nothing is started. `kleya` then says that the plugin is probably of another version, and names `kleya node provider update <provider>`.
 
+`SetupSpec.release_artifacts` is for a backend that builds something from the binaries. `kleya` sends an empty list while there is none, so a development build can set up as well. A plan has at most `SETUP_STEPS_MAX` (64) steps, and the plugin shortens `detail` until it fits into one line. [`kleya node provider setup`](../../cli/specs/01-command-tree.md#provider-setup) uses both methods.
+
 ---
 
 ## Reference AWS provider (`kleya-node-aws`)
 
 `crates/kleya-node-aws` compiles the AWS EC2/SSM/IAM/KMS/STS compute adapter into a standalone binary (`kleya-node-aws`) installed only on workstations that provision AWS Nodes:
 
-- **Provider configuration (`[providers.aws]`):** Reads `region` (default `eu-west-1`), `profile`, `instance_type` (default `m8g.xlarge`), `market` (`spot` / `on-demand`, default `spot`), `disk_gib` (default 100), `spot_type` (`one-time` / `persistent`, default `one-time`, refused in a configuration whose `market` is `on-demand`; `--market on-demand` sets it aside for one launch), `ami_alias` (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`), and `install_ghostty_terminfo` (`true`). Resolves AWS credentials through the operator's normal AWS SDK chain (`aws login`, `aws sso login`, profiles, env vars) inside `kleya-node-aws` — never shared with `kleya-auth-aws` session grants.
+- **Provider configuration (`[providers.aws]`):** Reads `region` (default `eu-west-1`), `profile`, `instance_type` (default `m8g.xlarge`), `market` (`spot` / `on-demand`, default `spot`), `disk_gib` (default 100), `spot_type` (`one-time` / `persistent`, default `one-time`, refused in a configuration whose `market` is `on-demand`; `--market on-demand` sets it aside for one launch), `ami_alias` (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`), `install_ghostty_terminfo` (`true`), and `account_id`, which pins the account: every command refuses another one before it asks AWS for anything else. `enrollment_key_arn` and `instance_profile_arn`, both or neither, name resources that kleya did not make, for accounts in which an administrator creates them. Without them, the plugin uses those of [setup](#aws-resources). Resolves AWS credentials through the operator's normal AWS SDK chain (`aws login`, `aws sso login`, profiles, env vars) inside `kleya-node-aws` — never shared with `kleya-auth-aws` session grants.
 - **Root volume encryption:** Before `RunInstances`, resolves the AMI's `RootDeviceName` and root `Ebs` defaults (`VolumeSize`, `VolumeType`, `Iops`, `Throughput`) via `ec2:DescribeImages` and passes a `BlockDeviceMapping` with the size `disk_gib`, which may not be smaller than that of the AMI, and with `Encrypted = true` and `DeleteOnTermination = true` without a custom `KmsKeyId` (selecting the region's AWS-managed `aws/ebs` key). Root filesystems, `/tmp`, and `/var/tmp` remain encrypted at the EBS block layer even in regions where account-level EBS encryption by default is disabled.
-- **Zero-ingress networking & tags:** Reuses or creates the egress-only `kleya-service` security group (zero inbound rules), requires IMDSv2, omits EC2 `KeyName` and launch templates, uses `launch_nonce` as the `RunInstances` idempotency `ClientToken`, and tags the instance, its volumes, its network interface, a spot request and the security group with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`. The `Name` of the security group is `kleya-service`. For `on-demand` and `one-time` spot, `InstanceInitiatedShutdownBehavior` is `terminate`, so an instance that shuts itself down leaves no volume behind. For `persistent` spot it stays `stop`, because AWS replaces a terminated instance while the request is open.
+- **Zero-ingress networking & tags:** Reuses or creates the egress-only `kleya-service` security group (zero inbound rules), requires IMDSv2, omits EC2 `KeyName` and launch templates, uses `launch_nonce` as the `RunInstances` idempotency `ClientToken`, and tags the instance, its volumes, its network interface, a spot request and the security group with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`. The `Name` of the security group is `kleya-service`, and it also has the [tags of a setup](#ownership). For `on-demand` and `one-time` spot, `InstanceInitiatedShutdownBehavior` is `terminate`, so an instance that shuts itself down leaves no volume behind. For `persistent` spot it stays `stop`, because AWS replaces a terminated instance while the request is open.
 - **Termination:** `terminate` cancels the spot request of a Node first and then terminates the instance. It reads the request before that. One that has ended is left alone. So is a `one-time` request without kleya's tag, which starts no second instance. A `persistent` one without the tag, which an earlier version of kleya can have made, is refused with `config-invalid` and the AWS CLI command that adds the tag. If the request cannot be read or cancelled, the instance stays, and the message says so. If EC2 does not know the request, it counts as gone once the instance is `SPOT_REQUEST_VISIBLE_SECONDS` (300) old. If the request had already started another instance, also before an earlier call cancelled it, the answer is `provider`, until that instance ends. The message names it and the command that ends it: `kleya terminate`, or the AWS CLI if it lacks kleya's tags, because AWS does not give an instance the tags of the request that starts it. The plugin does not touch it. To find one that started at the last moment, the plugin reads the request again after the cancellation if the Node has already ended. If EC2 shows a new spot instance without the ID of its request, the instance stays as well. Each failure can be repeated.
 - **Unclear launches:** If `RunInstances` gets no answer, a server error or an answer that cannot be used, the message says that a Node may have been started and how to look for it.
-- **Bootstrap & secret enrollment:** Embeds the AL2023 Node bootstrap script installing `/opt/kleya/bin/{kleyad,kleya-noded,kleya}` (plus `kleya-enroll-aws` for `--enrollment secret` and `kleya-spaced` + `nfs-utils` when `"spaces"` is in `enabled_capabilities`), masks OpenSSH units, installs the [sudo rule](../../05-bootstrap-rendering.md#restart-rule) with which `kleyad` restarts capability units, and implements `enrollment-preflight` (STS 12-digit account check, IAM single-role instance profile check, KMS symmetric key check via `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`) and `enrollment-seal` (KMS `Encrypt` bound to `ec2:SourceInstanceArn` encryption context).
+- **Bootstrap & secret enrollment:** Embeds the AL2023 Node bootstrap script installing `/opt/kleya/bin/{kleyad,kleya-noded,kleya}` (plus `kleya-enroll-aws` for `--enrollment secret` and `kleya-spaced` + `nfs-utils` when `"spaces"` is in `enabled_capabilities`), masks OpenSSH units, installs the [sudo rule](../../05-bootstrap-rendering.md#restart-rule) with which `kleyad` restarts capability units, and implements `enrollment-preflight` (STS 12-digit account check, IAM single-role instance profile check, KMS symmetric key check) and `enrollment-seal` (KMS `Encrypt` bound to `ec2:SourceInstanceArn` encryption context). The key and instance profile are those that the configuration names, or else those that [setup](#aws-resources) made. The plugin reads the tags of the key, the role and the instance profile before it hands one to an instance: a role of the same name from somebody else could give a Node rights that nobody meant it to have. If one does not exist or lacks kleya's tags, `enrollment-preflight` answers `config-invalid` with the `kleya node provider setup aws` command to run.
 - **Version:** Run with the single argument `--version` it prints `kleya-node-aws <version>` and exits without reading stdin. `kleya update` relies on this for release binaries. It is not part of `node-provider/v1`, and third-party plugins need not support it.
+
+---
+
+## AWS resources
+
+`kleya node provider setup aws` creates resources through direct API calls. There is one setup for each account and region, shared by all operators of that account. Names are fixed, so every host finds them without a state file. `<region>` is the region of the Nodes. IAM names contain it because IAM is global.
+
+| Step | Resource | Name |
+|---|---|---|
+| `enrollment-key` | KMS key, symmetric, rotation on, with its alias | `alias/kleya-enroll` |
+| `node-role` | IAM role, trusted by EC2 | `kleya-node-<region>` |
+| `enrollment-policy` | Inline policy on that role | `kleya-enroll` |
+| `node-profile` | Instance profile with that role alone | `kleya-node-<region>` |
+
+`--backend` names the backends to set up. The only one is `ec2`, which is also the default. The `kleya-service` security group belongs to a VPC, so the launch creates it, with its tags, in the call that makes it. A group from an earlier version of kleya has no tags. The launch goes on using it if it admits nothing.
+
+### Ownership
+
+Every resource that can carry tags gets `kleya:managed=true`, `kleya:setup=v1` and `kleya:region=<region>`, in the call that creates it, so an interruption never leaves a resource whose owner is unknown. An alias and an inline policy carry no tags, and belong to their key and role.
+
+| Found under the name | Step |
+|---|---|
+| Nothing | `create` |
+| A resource with the three tags, as specified | `keep` |
+| A resource with the three tags that differs in a field that setup owns | `update`, naming what changes |
+| A resource without the tags, or with those of another region | `conflict`. The message gives the AWS CLI command that adds the tags and so hands the resource over |
+| A resource with a higher version in `kleya:setup` | `conflict`: a newer kleya made it, and this one must be updated |
+| A key with the tags that is disabled or scheduled for deletion | `update`: cancel the deletion, which leaves the key disabled, and enable it |
+| No alias, but a key with the tags | `update`: use the oldest such key that is enabled, or else the oldest of all, and create the alias |
+| The alias on a key without the tags, or on one that cannot seal | `conflict` |
+| An instance profile with another role in it | `conflict` |
+
+Setup compares and changes only the fields that it owns. Tags and policies that others added stay. Reads page to the end. An answer that cannot be read, or access that is denied, is an error and never counts as "nothing". The one exception is a key whose tags may not be read while setup looks for one without its alias: it is not kleya's, and the plan says how many there are.
+
+### Specified state
+
+- **Key policy:** the default one, which leaves access to IAM policies of the account.
+- **Trust policy of the role:** `sts:AssumeRole` for `ec2.amazonaws.com` alone, and in the partition `aws-cn` for `ec2.amazonaws.com.cn`.
+- **Partition:** ARNs take the partition from the caller's ARN.
+
+`kleya-enroll`, which lets an instance open only what was sealed for itself:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "kms:Decrypt",
+    "Resource": "<key-arn>",
+    "Condition": {
+      "Null": { "ec2:SourceInstanceArn": "false" },
+      "StringEquals": {
+        "kms:EncryptionContext:instance": "${ec2:SourceInstanceArn}",
+        "kms:EncryptionContext:purpose": "kleya/enroll/1"
+      }
+    }
+  }]
+}
+```
+
+**What a hostile Node can do.** All Nodes of a region share the role. It reaches no AWS service apart from `kms:Decrypt` on envelopes sealed for the calling instance.
+
+### Applying
+
+- **Order.** A resource is created after everything that it refers to.
+- **Check again.** Before a step changes something, the plugin reads all of them again and plans anew. If the resource is already as the step would leave it, the step is done. If another action would now be needed than the one that was shown, it answers `conflict` and changes nothing. A new instance profile that lacks only its role is the rest of its own step.
+- **Two operators at once.** `EntityAlreadyExists`, `AlreadyExistsException` and `LimitExceeded` for the role of a profile lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step reads where it points. If that is another key, the step schedules the deletion of its own after `KMS_DELETION_WINDOW_DAYS` (30) and checks the other one. If it is its own key, because the other operator found it first, the step is done.
+- **A lost reply.** `CreateKey` has no client token, so the SDK does not repeat it. A key that exists all the same has the tags, and the next setup uses it.
+- **AWS takes time.** A new key, role or profile can be unknown for some seconds. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60) in one step. `launch` does the same when `RunInstances` does not know the instance profile or its role yet, with the same client token. It waits up to `SECURITY_GROUP_VISIBLE_SECONDS_MAX` (30) for a new security group.
+- **Partial failure.** The message names what exists by then. A step that fails can be repeated.
+
+### Permissions of the operator
+
+Launching needs far less than setting up. [`docs/aws-setup.md`](../../../docs/aws-setup.md#permissions) has a policy for each.
+
+**Setup is for administrators.** Whoever may create a role, write its policy and pass it to an instance can give an instance any right in the account. No limit on names changes that. The launch policy has none of these rights: it passes only `role/kleya-node-<region>`, only to EC2.
 
 ---
 
@@ -73,6 +153,12 @@ The message names the size, market, region and zone, and what to change. A quota
 - *Child stderr.* **Inherited, not relayed through `kleya`.** First-party children use the same writer. A relay would add buffering and could lose the last lines of a failing plugin.
 - *Stdio JSON-RPC (`node-provider/v1`) over compile-time Cargo features or dynamic `.so` plugins.* **Run compute providers as short-lived out-of-process child binaries discovered in trusted `bin_dir`.** Eliminates cloud compute SDKs from `kleya` CLI, preserves `unsafe_code = "forbid"`, isolates Spaces from compute providers completely, and allows third-party providers without recompiling Kleya.
 - *Keep AWS root volume encryption in `kleya-node-aws`.* **Apply AWS-managed EBS root encryption uniformly on all EC2 launches.** Protects `/tmp`, `/var/tmp`, and Node root volumes regardless of whether Spaces is enabled.
+
+- *No state file.* **Names and tags say what exists.** A state file can be lost, can disagree with the account, and would have to be shared between operators.
+- *Tags before names.* **A resource without kleya's tags is never changed, whatever its name.** The operator can tag it and thereby hand it over.
+- *Direct API calls.* **No CloudFormation.** A stack would add its own failure states and another set of permissions.
+- *One Node role for a region.* **Not one for each Node.** A role for each launch would put `iam:CreateRole`, and with it the whole account, in the hands of everyone who launches.
+- *Fixed names for resources, configured ARNs for others.* **The environment variables are gone.** Two ways to say the same thing are enough.
 
 **Open questions**
 

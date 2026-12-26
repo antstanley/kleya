@@ -274,6 +274,127 @@
         "provider_config": { "type": "object" }
       }
     },
+    "BucketName": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$" },
+    "SpaceAccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bucket", "prefix"],
+      "properties": {
+        "bucket": { "$ref": "#/$defs/BucketName" },
+        "prefix": { "type": "string", "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$", "maxLength": 256 }
+      }
+    },
+    "SetupSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["direction", "backends", "spaces", "space_access", "release_artifacts", "delete_enrollment_key"],
+      "properties": {
+        "direction": { "enum": ["setup", "teardown"] },
+        "account": { "type": ["string", "null"], "minLength": 1, "description": "Pinned provider account." },
+        "backends": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "description": "Empty selects the default of the provider.",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" }
+        },
+        "spaces": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" }
+        },
+        "space_region": { "type": ["string", "null"], "minLength": 1 },
+        "space_access": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/SpaceAccess" } },
+        "release_artifacts": { "type": "array", "maxItems": 16, "description": "Empty if no backend builds from the binaries.", "items": { "$ref": "#/$defs/ReleaseArtifact" } },
+        "delete_space_bucket": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/BucketName" }] },
+        "delete_enrollment_key": { "type": "boolean" }
+      },
+      "if": { "properties": { "direction": { "const": "setup" } } },
+      "then": {
+        "properties": {
+          "delete_space_bucket": { "type": "null" },
+          "delete_enrollment_key": { "const": false }
+        }
+      },
+      "else": { "properties": { "spaces": { "maxItems": 0 }, "space_region": { "type": "null" } } }
+    },
+    "SetupStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "action", "resource", "name", "detail"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+        "action": { "enum": ["create", "update", "keep", "delete", "conflict"] },
+        "resource": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "detail": { "type": "string", "maxLength": 512, "description": "What changes, why it conflicts, or what keeping it costs." }
+      }
+    },
+    "SetupPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "caller", "steps", "next"],
+      "properties": {
+        "scope": { "type": "string", "minLength": 1 },
+        "caller": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "steps": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/SetupStep" } },
+        "next": { "type": "array", "maxItems": 16, "items": { "type": "string", "maxLength": 512 } }
+      }
+    },
+    "SetupStepOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "state"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+        "state": { "enum": ["done", "pending", "failed", "not-started"] },
+        "detail": { "type": ["string", "null"], "maxLength": 512 }
+      }
+    },
+    "SetupPlanRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "protocol", "kind", "spec", "provider_config"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "protocol": { "const": "node-provider/v1" },
+        "kind": { "const": "setup-plan" },
+        "spec": { "$ref": "#/$defs/SetupSpec" },
+        "provider_config": { "type": "object" }
+      }
+    },
+    "SetupStepRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "protocol", "kind", "step"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "protocol": { "const": "node-provider/v1" },
+        "kind": { "const": "setup-step" },
+        "step": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" }
+      }
+    },
+    "SetupPlanResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "plan"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "kind": { "const": "setup-plan" },
+        "plan": { "$ref": "#/$defs/SetupPlan" }
+      }
+    },
+    "SetupStepResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "outcome"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "kind": { "const": "setup-step" },
+        "outcome": { "$ref": "#/$defs/SetupStepOutcome" }
+      }
+    },
     "NodeProviderRequest": {
       "description": "Line-delimited UTF-8 JSON-RPC request from kleya CLI to kleya-node-<provider>.",
       "oneOf": [
@@ -302,7 +423,9 @@
             "provider_config": { "type": "object" }
           }
         },
-        { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "cancel" } } }
+        { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "cancel" } } },
+        { "$ref": "#/$defs/SetupPlanRequest" },
+        { "$ref": "#/$defs/SetupStepRequest" }
       ]
     },
     "NodeProviderResponse": {
@@ -315,7 +438,9 @@
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "node"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "node" }, "node": { "$ref": "#/$defs/ProviderNode" } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "nodes"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "nodes" }, "nodes": { "type": "array", "items": { "$ref": "#/$defs/ProviderNode" } } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "envelope_b64"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "sealed" }, "envelope_b64": { "type": "string", "minLength": 1 } } },
-        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "code", "message"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "error" }, "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled", "capacity", "quota"] }, "message": { "type": "string", "minLength": 1 } } }
+        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "code", "message"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "error" }, "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled", "capacity", "quota", "conflict"] }, "message": { "type": "string", "minLength": 1 } } },
+        { "$ref": "#/$defs/SetupPlanResponse" },
+        { "$ref": "#/$defs/SetupStepResponse" }
       ]
     },
     "HarnessId": {"enum": ["claude-code", "codex", "opencode", "grok", "antigravity"]},

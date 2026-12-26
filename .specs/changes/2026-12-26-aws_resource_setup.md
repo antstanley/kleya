@@ -69,7 +69,7 @@ A new section before "Node revocation":
 > 2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep`, `delete` and `conflict`. Steps that cost money while idle say so.
 > 3. **Stop on conflict.** A plan with a `conflict` is never applied. The command exits `2` and names each resource, why it is not kleya's, and what the operator can do.
 > 4. **Confirm.** The question names the account, the region and the number of changes, and defaults to no. `--yes` answers it, but only if the account is pinned by `--account` or `[providers.<name>] account_id`. A plan without changes asks nothing and exits `0`. Without a terminal and without `--yes` the command exits `2` and changes nothing.
-> 5. **Apply.** `kleya` sends one `setup-step` for each step that is not `keep`, in order, and prints a line on stderr when it is done. A step that finds its work already done, because another operator was faster, is done too. A step that answers `pending` is sent again after `SETUP_STEP_POLL_SECONDS` (5), for at most `SETUP_STEP_WAIT_SECONDS_MAX` (1,800).
+> 5. **Apply.** `kleya` sends one `setup-step` for each step that changes something, in order, and prints a line on stderr when it is done. A step that finds its work already done, because another operator was faster, is done too. A step that answers `pending` is sent again after `SETUP_STEP_POLL_SECONDS` (5), for at most `SETUP_STEP_WAIT_SECONDS_MAX` (1,800).
 > 6. **Finish.** `setup` prints what to run next, for example `kleya space init work --bucket … --prefix work --region …`. `teardown` names everything that it kept and what that costs.
 >
 > **Pinned account.** `--account` and `account_id` must agree if both are given. The plugin compares the pin with `sts:GetCallerIdentity` before any other call and refuses a difference with `config-invalid`. `account_id` also applies to `launch`, `list` and `terminate`.
@@ -78,7 +78,7 @@ A new section before "Node revocation":
 >
 > **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a Space bucket unless `--delete-space-bucket` names it, and never one that holds an object: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and does not accept the two `--delete-*` flags.
 >
-> **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. If no plan could be made, stdout stays empty. Everything else goes to stderr.
+> **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 
 ### `cli/specs/01-command-tree.md` → Decisions (Add)
 
@@ -97,7 +97,7 @@ A new section after "Release binaries":
 >
 > 1. `kleya` compares the commit of the release `v<its own version>` with its own revision. If there is no such release, the commit differs, or `kleya` was built from uncommitted changes, it is a development build. A release that cannot be read is `Io` (74), and `kleya` is not taken for a development build.
 > 2. It downloads `SHA256SUMS` of that release over the same TLS client as [release verification](../../core/specs/04-supervision-and-updates.md#atomic-updates-and-capability-push-kleyacore1), at most `RELEASE_SUMS_BYTES_MAX` (65,536) bytes.
-> 3. It takes the entries `<binary>-<target>` for `kleyad`, `kleya-noded`, `kleya`, `kleya-spaced` and `kleya-enroll-aws` on both Linux targets, and passes them as `release_artifacts` in `launch` and `setup-plan`. Each has the URL `https://dl.kleya.dev/releases/v<version>/<binary>-<target>` and its digest. A missing entry is `Io` (74).
+> 3. It takes the entries `<binary>-<target>` for `kleyad`, `kleya-noded`, `kleya`, `kleya-spaced` and `kleya-enroll-aws` on both Linux targets, and passes them as `release_artifacts` in `launch`, and in `setup-plan` if a backend builds something from them. No EC2 resource does, so S2 sends an empty list and a development build can set up. Each has the URL `https://dl.kleya.dev/releases/v<version>/<binary>-<target>` and its digest. A missing entry is `Io` (74).
 >
 > `[providers.<name>.artifacts]` has a table for `arm64` and one for `x86_64`. Each replaces the release for its architecture as a whole, and is meant for development builds. With both, `kleya` does not look for the release and passes no `release_artifacts`. A development build without either fails with `ConfigInvalid` (2), which says so, because a Node with a release binary would announce another revision and be refused. `kleya` checks this before it starts the plugin.
 
@@ -149,7 +149,7 @@ A new section after "Reference AWS provider":
 > | Component | Resource | Name | Made for |
 > |---|---|---|---|
 > | Enrollment | KMS key, symmetric, rotation on | Found through the alias | `ec2` |
-> | | KMS alias | `alias/kleya-enroll` | `ec2` |
+> | | KMS alias, made in the same step as the key | `alias/kleya-enroll` | `ec2` |
 > | Node role | IAM role, trusted by EC2 | `kleya-node-<region>` | `ec2` |
 > | | Inline policy `kleya-enroll` | On that role | `ec2` |
 > | | Instance profile with that role alone | `kleya-node-<region>` | `ec2` |
@@ -183,7 +183,7 @@ A new section after "Reference AWS provider":
 >
 > - **Bucket:** all four public access blocks, `BucketOwnerEnforced`, default encryption `SSE-S3`, a bucket policy that denies requests without TLS, versioning on, and lifecycle rules that end unfinished multipart uploads after `MULTIPART_ABORT_DAYS` (7), and delete versions `SPACE_VERSION_DAYS` (14) after something replaced or deleted them, with the delete markers that remain. No rule expires a current object, because [Spaces relies on that](../../spaces/specs/03-sparse-storage-and-s3.md#assumptions-and-open-questions).
 > - **Key policy:** the default one, which leaves access to IAM policies of the account.
-> - **Trust policy of the Node role:** `sts:AssumeRole` for `ec2.<dns-suffix>` alone.
+> - **Trust policy of the Node role:** `sts:AssumeRole` for `ec2.amazonaws.com` alone, and in the partition `aws-cn` for `ec2.amazonaws.com.cn`.
 > - **Partition:** ARNs take the partition from the caller's ARN.
 >
 > `kleya-enroll`, which lets an instance open only what was sealed for itself:
@@ -539,6 +539,8 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
 | `RELEASE_SUMS_BYTES_MAX` | 65,536 | `kleya-core` |
 | `SPACE_GRANTS_MAX` | 16 | `kleya-core` |
 | `IAM_PROPAGATION_SECONDS_MAX` | 60 | `kleya-node-aws` |
+| `SECURITY_GROUP_VISIBLE_SECONDS_MAX` | 30 | `kleya-node-aws` |
+| `KMS_KEYS_MAX` | 100,000 | `kleya-node-aws` |
 | `KMS_DELETION_WINDOW_DAYS` | 30 | `kleya-node-aws` |
 | `MULTIPART_ABORT_DAYS` | 7 | `kleya-node-aws` |
 | `SPACE_VERSION_DAYS` | 14 | `kleya-node-aws` |
@@ -546,7 +548,7 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
 
 A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX` (65,536). The plugin measures the encoded plan and shortens `detail`, never `name`.
 
-**Shape of the plugin code.** Each resource implements one trait with `read`, `create`, `update` and `delete`, and a list of the resources it depends on. The planner is pure: it takes the readings and the `SetupSpec`, and returns steps. All tests of ownership and order run on the planner without AWS. `setup.rs` holds the planner, and `setup/{kms,iam,s3}.rs` the resources. The backends add files beside them.
+**Shape of the plugin code.** The planner in `setup/plan.rs` is pure: it takes everything that was read, and returns one verdict for each component. Before a step acts, `setup.rs` reads everything again, plans again, and compares the two verdicts. There is no trait for resources: the steps have too little in common. All tests of ownership and order run on the planner without AWS. `setup/{kms,iam}.rs` hold the calls, and S3 adds `setup/s3.rs`. The backends add files beside them.
 
 **AWS details.**
 
@@ -572,6 +574,12 @@ A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX`
 S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits for the backends change, whose Fargate and MicroVM parts add components to the planner after S2. Each PR brings its part of the documentation, the skill and the evals, and applies the blocks above that it implements to the canonical pages.
 
 **Applied.** S1 has applied its parts of the blocks above to the canonical pages: "First-boot digests" and its two decisions, the "Override semantics" of the bootstrap, and `ReleaseArtifact` and `release_artifacts` in the schema. `setup-plan` is not named there yet. The "Current text" of those blocks is therefore out of date.
+
+S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 adds the bucket, Space access, the `--space*` flags and `ROLE_INLINE_POLICY_CHARS_MAX`. S4 adds everything about teardown. Until then, the plugin answers `config-invalid` to a `SetupSpec` that asks for either. Three rules were settled while S2 was built:
+
+- `enrollment_key_arn` and `instance_profile_arn` are set together or not at all, because the role in the profile must be allowed to use that key.
+- `CreateKey` is not repeated by the SDK. A second key after a lost reply would cost money and nobody would know of it.
+- An instance profile that has kleya's tags and no role yet is still the `create` step that was shown, and the step goes on with it.
 
 ### Tests
 

@@ -1,6 +1,6 @@
 # 01 — Unified Command Tree and Stream Rules
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** cli
 
 Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src/clap_args.rs`](../../../crates/kleya-cli/src/clap_args.rs)). Commands are partitioned by whether they require a compute provider plugin so Spaces-only and bare-metal workflows never fail on absent cloud plugins.
 
@@ -14,6 +14,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Capabilities (local)** | `kleya cap list\|enable\|disable\|update` | No | Local `kleyad` (for `list`) |
 | **Capabilities (remote)** | `kleya cap ... --node HANDLE` | Only if cloud lookup | Local `kleyad` + remote `kleyad` |
 | **Compute providers** | `kleya node provider list\|enable\|disable\|update` | No | None |
+| **Provider resources** | `kleya node provider setup <provider>` | Yes | None |
 | **Node lifecycle** | `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` | Yes (for cloud Nodes) | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
@@ -33,6 +34,29 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 - Text lines, prompts and logs are escaped as described in [Text from other hosts](../../design-guidelines.md#text-from-other-hosts). `--json` writes the same characters as JSON `\u` escapes and loses nothing.
 - Child bytes are written unchanged, including any control sequences: `kleya connect`, `kleya node exec`, `kleya node harness`, the step output of `kleya node apply`, and `kleya space exec`. An operator who does not trust the program on the other end redirects its output to a file.
 - `kleya` validates a frame when it receives it: every `NodeFrame`, `BusResponse` (including the `CoreFrame` of a remote `kleyad`), `SpaceIpcResponse` and `NodeProviderResponse`. An invalid frame ends the command with `Io` (74), and is not taken for a daemon that is not running. Where a command goes on without the peer's consent, it counts as no confirmation: `kleya terminate` asks whether edits may be lost, and `kleya node revoke` exits with `76`. If the answer of a compute provider to `launch` or `terminate` is missing or invalid, the message says that the Node may be running or gone all the same.
+
+---
+
+## Provider setup
+
+```text
+kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
+```
+
+It makes what Nodes need in the account of the operator. `--profile` and `--region` are the global flags. With them, no config file is needed. The word "account" means what the provider says it means. A provider without setup answers `config-invalid`, and the command exits `2`.
+
+1. **Plan.** `kleya` starts the plugin and sends `setup-plan`. The plugin reads the account and answers with a `SetupPlan`: the account and region, the caller, and one `SetupStep` for each resource, in the order in which they are carried out. Reading changes nothing.
+2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`, unless `--json` needs stdout. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep` and `conflict`. Steps that cost money while idle say so.
+3. **Stop on conflict.** A plan with a `conflict` is never applied. The command exits `2`, and the plan names each such resource, why it is not kleya's, and what the operator can do.
+4. **Confirm.** The question names the account, the region and the number of changes, and defaults to no. What was typed before it appeared does not count. `--yes` answers it, but only if the account is pinned by `--account` or `[providers.<name>] account_id`; otherwise the command exits `2` before it starts the plugin. A plan without changes asks nothing and exits `0`. Without a terminal and without `--yes` the command exits `2` and changes nothing.
+5. **Apply.** `kleya` sends one `setup-step` for each step that changes something, in order, and prints a line on stderr when it is done. A step that finds its work already done, because another operator was faster, is done too. A step that answers `pending` is sent again after `SETUP_STEP_POLL_SECONDS` (5), for at most `SETUP_STEP_WAIT_SECONDS_MAX` (1,800).
+6. **Finish.** One line on stdout says how many changes were made. The lines of the plugin on what to do next go to stderr.
+
+**Pinned account.** `--account` and `account_id` must agree if both are given. The plugin compares the pin with the account of its credentials before any other call and refuses a difference with `config-invalid`. `account_id` also applies to `launch`, `list` and `terminate`.
+
+**Interruption and failure.** The first step that fails ends the command. It names the step, says how many changes were made, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that the provider has already accepted takes effect.
+
+**JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. `pending` stands for a step whose end `kleya` did not learn. If nobody could be asked, `result` is `planned`. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 
 ---
 
@@ -122,6 +146,11 @@ A key store that waits for its user, such as 1Password, is given up when the tim
 - *Leave Spaces alone in which the Node is not listed.* **Name them with the command instead.** A change of keys interrupts every host that cannot be told, and the operator can judge whether the Node was ever attached there.
 - *One exit code for two results.* **The Node's code wins, and `1` stands for the Spaces.** `76` stays visible to scripts that know it. `0` after a yes means that its access has ended in every Space in which it was found, and that every other one was read and did not list it. A script that needs both results reads `spaces` in the JSON document.
 - *An interrupted or declined question is no failure.* **It leaves the Node's exit code.** The command has done all that it was certain to be asked for.
+
+- *Plan, then ask, then apply.* **The plan is made by the plugin and shown by `kleya`.** Only the plugin has the cloud SDK. Only `kleya` has the terminal. One plugin process serves the whole command, so the plan that is applied is the one that was shown.
+- *One request for each step.* **`node-provider/v1` has one reply for each request.** Progress and SIGINT then work without a new kind of message.
+- *No lock between operators.* **Two setups may run at once.** Each step reads the resource again, and every create call either fails for the second caller or, for the KMS key, leaves a spare that the same step removes. A lock would need a resource of its own and a rule for a holder that died.
+- *`--yes` needs a pinned account.* **A script must say which account it means.** On a terminal the question shows the account. Without the question nobody would see that a profile points elsewhere.
 
 **Open questions**
 

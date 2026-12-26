@@ -142,6 +142,19 @@
         "notes": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["item", "note"], "properties": {"item": {"type": "string"}, "note": {"type": "string"}}}}
       }
     },
+    "SetupReport": {
+      "description": "The data of kleya node provider setup --json. One outcome for each step that changes something.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["direction", "dry_run", "result", "plan", "outcomes"],
+      "properties": {
+        "direction": { "const": "setup" },
+        "dry_run": { "type": "boolean" },
+        "result": { "enum": ["planned", "done", "conflict", "declined", "failed", "cancelled"] },
+        "plan": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/SetupPlan" },
+        "outcomes": { "type": "array", "maxItems": 64, "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/SetupStepOutcome" } }
+      }
+    },
     "CliEnvelope": {
       "description": "Versioned structured JSON output envelope for capability, plugin, and Space CLI commands.",
       "oneOf": [
