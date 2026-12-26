@@ -162,7 +162,7 @@ fn tree(vfs: &SpaceVfs, root: &str) -> Tree {
                 Vec::new()
             }
             FType3::Lnk => inode.symlink_target.clone().unwrap().into_bytes(),
-            _ => content(vfs, &inode),
+            FType3::Reg => content(vfs, &inode),
         };
         let noted = inode.on_disk.map(|on_disk| on_disk.noted);
         found.insert(path, (inode.ftype, inode.mode, blake3::hash(&data), noted));
@@ -188,7 +188,7 @@ fn content_and_note_are_stored_together() {
     ];
     let done = store(&vfs, main(), files).unwrap();
     assert_eq!(done.edited, ["src", "src/a", "src/l"]);
-    assert!(done.left_out.is_empty());
+    assert_eq!(done.left_out, [""; 0]);
     let a = inode(&vfs, "ws/main/src/a").unwrap();
     assert_eq!(content(&vfs, &a), b"one");
     assert_eq!(
@@ -413,7 +413,9 @@ fn a_reading_ends_where_the_file_ended_when_it_began() {
     let (_dir, vfs) = placed();
     let limit = usize::try_from(TAKEN_MEMORY_BYTES_MAX).unwrap();
     for size in [0, 1, limit - 1, limit, limit + 1, LARGE] {
-        let data: Vec<u8> = (0..size).map(|at| (at / 7 % 251) as u8).collect();
+        let data: Vec<u8> = (0..size)
+            .map(|at| (at / 7 % 251).to_le_bytes()[0])
+            .collect();
         let mut grown = data.clone();
         grown.extend([1; 100]);
         let before = state(DiskKind::File, 3, size, 1);
@@ -683,7 +685,7 @@ fn linked(vfs: &SpaceVfs, data: &[u8]) -> StoredInode {
 fn each_name_of_a_hard_link_becomes_a_file_of_its_own() {
     let (_dir, vfs) = placed();
     let data: Vec<u8> = (0..3 * LOCAL_EXTENT_BYTES + 9)
-        .map(|at| (at % 253) as u8)
+        .map(|at| (at % 253).to_le_bytes()[0])
         .collect();
     let written = |path: &str, linked: &StoredInode, ino| WrittenFile {
         path: path.into(),
@@ -787,7 +789,7 @@ fn a_flush_that_has_begun_is_not_disturbed() {
     remove(&vfs, main(), &["a"]).unwrap();
     vfs.store.sync().unwrap();
     let read = vfs.store.read_extents(before.ino, &extents, 0, old.len());
-    assert!(read.unwrap() == Some(old));
+    assert_eq!(read.unwrap(), Some(old));
     assert!(vfs.is_edited_since_capture(&main_ws()).unwrap());
     // What it has stored is not taken for the content of the new file.
     let flushed = crate::FlushedFile {

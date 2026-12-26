@@ -195,11 +195,10 @@ fn check_noted(file: &DiskFile<'_>) -> Result<()> {
         return Err(invalid(&file.path, "is not of the noted type"));
     }
     let read = match &file.is {
-        OnDiskAs::Dir => return Ok(()),
         OnDiskAs::Symlink(target) if target.is_empty() || target.contains('\0') => {
             return Err(invalid(&file.path, "is a link without a valid target"));
         }
-        OnDiskAs::Symlink(_) => return Ok(()),
+        OnDiskAs::Dir | OnDiskAs::Symlink(_) => return Ok(()),
         OnDiskAs::File(content) => content.bytes_read(),
     };
     // One that does not keep still can have become shorter, and is read again.
@@ -494,8 +493,8 @@ impl SpaceVfs {
             if done.edited.is_empty() {
                 return tx.commit_unsynced().map(drop);
             }
-            let root = taken.tree.path();
-            let edited = done.edited.iter().map(|path| format!("{root}/{path}"));
+            let tree = taken.tree.path();
+            let edited = done.edited.iter().map(|path| format!("{tree}/{path}"));
             self.commit_edit(tx, &edited.collect::<Vec<_>>())
         };
         let done = self.change_in((room, count), work, commit)?;
