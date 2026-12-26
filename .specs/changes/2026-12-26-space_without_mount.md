@@ -82,7 +82,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | A trial ends with `Operation not permitted` or `permission denied` from `mount.nfs`, as in a user namespace | `impossible` |
 > | Anything else: `mount.nfs` or `sudo` missing, a password wanted, no answer in time | `failed`, with the message |
 >
-> A **trial** is the [mount command](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) of the daemon with `retry=0` in the C locale, for a loopback port on which nothing listens, for at most `COPY_PROBE_TIMEOUT_SECONDS`. The first two lines need no trial, so an image without `nfs-utils` gets a copy too. `yes` and `impossible` are kept for the life of the daemon. After `failed`, the next `EnrollInfo` tries again. macOS answers `yes` without a trial.
+> A **trial** is the [mount command](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) of the daemon with `retry=0` in the C locale, for a loopback port on which nothing listens, for at most `COPY_PROBE_TIMEOUT_SECONDS`. The first two lines need no trial, so an image without `nfs-utils` gets a copy too. `yes` and `impossible` are kept for the life of the daemon. After `failed`, the next `EnrollInfo` tries again. macOS answers `yes` without a trial. The keys in the answer are read after the trial, because a grant that ends meanwhile replaces them.
 >
 > | Command | Can mount | Impossible | Failed |
 > |---|---|---|---|
@@ -401,6 +401,7 @@ Becomes:
 > | Newtype / Constant | Rule / Value | Purpose |
 > |---|---|---|
 > | `COPY_PROBE_TIMEOUT_SECONDS` | `5` | Trial whether the host can mount |
+> | `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
 > | `COPY_FILES_MAX` | `1_000_000` | Names that are copied in for one attach, Git objects included |
 > | `COPY_FETCHES_MAX` | `64` | Chunks fetched at the same time while copying in |
 > | `COPY_PASS_GAP_MIN_SECONDS` | `2` | Shortest time between two passes |
@@ -788,7 +789,7 @@ No crate and no dependency edge is added. `kleya-cli` learns only the new IPC ty
 
 ### Pull requests
 
-Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5 it is only for tests. The message of exit `2` therefore names `--copy` from C6 on, and until then only the reason.
+Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5 it is only for tests. The message of exit `2` therefore names `--copy` from C6 on, and until then only the reason. It also names `kleya space daemon stop`, because the daemon goes on running with its answer, and a host that has been repaired is tried again only by a new one.
 
 | PR | Content | After | Tests |
 |---|---|---|---|
@@ -835,8 +836,8 @@ They are on branches of their own and are not linked, because the files are not 
 ## Merge plan
 
 1. Create `.specs/spaces/specs/08-local-copy.md` from its block. Index it in [`spaces/README.md`](../spaces/README.md) and in [`AGENTS.md`](../../AGENTS.md).
-2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements.
-3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the three optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`.
+2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements. C1 has put the table and the trial of [When a copy is used](#when-a-copy-is-used) into `06-ipc-and-daemon.md`; move them from there to `08-local-copy.md`.
+3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`. `MountSupport` and `mount_support` are there since C1.
 4. If `aws_compute_backends` is merged first, change its rows and its Decision on Spaces as [above](#other-change-specs).
 5. In this file, set `**Status:**` to `Merged` and add `**Merged:** YYYY-MM-DD`. Move it to `.specs/changes/merged/` and add one `../` to each relative link.
 6. Move its entry in [`.specs/README.md`](../README.md) from Proposed to Merged.

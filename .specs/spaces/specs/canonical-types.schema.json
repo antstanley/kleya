@@ -55,6 +55,18 @@
       "enum": ["held", "paused", "fenced", "absent"],
       "description": "Whether programs may go on in a workspace on this host: it is held and writable; a strict one is read-only until its lease could be checked; another host has taken it; or the daemon does not hold it."
     },
+    "MountSupport": {
+      "type": "object",
+      "description": "Whether the host of a daemon can mount a Space. A daemon that does not send it is an earlier one.",
+      "additionalProperties": false,
+      "required": ["result"],
+      "properties": {
+        "result": { "enum": ["yes", "impossible", "failed"] },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 1024 }
+      },
+      "if": { "properties": { "result": { "const": "yes" } } },
+      "else": { "required": ["reason"] }
+    },
     "VcsMode": {
       "type": "string",
       "enum": ["jj", "git", "both"]
@@ -1494,7 +1506,8 @@
             "kind": { "const": "enroll-info" },
             "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
             "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
-            "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 }
+            "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 },
+            "mount_support": { "$ref": "#/$defs/MountSupport" }
           }
         },
         {
