@@ -1008,6 +1008,11 @@ mod tests {
         assert!(validate_release_artifacts(&twice).is_ok());
         twice[1].sha256.clear();
         assert!(validate_release_artifacts(&twice).is_err());
+
+        let mut spec = launch_spec(None);
+        spec.validate().unwrap();
+        spec.release_artifacts = twice;
+        assert!(spec.validate().is_err());
     }
 
     #[test]
