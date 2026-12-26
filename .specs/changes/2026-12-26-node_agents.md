@@ -2,7 +2,7 @@
 
 **Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, spaces, cli, credentials
 
-`kleya creds store agent` will keep the login of a coding agent on the operator's machine, and `kleya node harness --preset agent` will hand it to one program on a Node, in memory only. With `kleya creds approve agent` the operator will allow that for new Nodes in advance, for a limited time, so that an agent can replace a reclaimed spot Node with nobody at the terminal. Nodes will have Codex beside Claude Code, a Space will be mounted on a Node by default, and `kleya` on a Node will find its daemon. `kleya node harness --space` and `kleya launch --space --connect` will start in the workspace with everything that the Space provides, credentials that end by themselves will reach Nodes that are launched later, and commits there will be signed and have the operator as author.
+`kleya creds store agent` will keep the login of a coding agent on the operator's machine, and `kleya node harness --preset agent` will hand it to one program on a Node, in memory only. With `kleya creds approve agent` the operator will allow that in advance, for a limited time and for the Nodes that this machine launches, so that an agent can replace a reclaimed spot Node with nobody at the terminal. Nodes will have Codex beside Claude Code, a Space will be mounted on a Node by default, and `kleya` on a Node will find its daemon. `kleya node harness --space` and `kleya launch --space --connect` will start in the workspace with everything that the Space provides, credentials that end by themselves will reach Nodes that are launched later, and commits there will be signed and have the operator as author.
 
 ---
 
@@ -33,8 +33,7 @@ Running a coding agent on a Node is a main use of Nodes. With v0.1.0-rc.8 none o
 | [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Signing program, no claim about `jj` |
 | [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | Author and environment of `exec`, credentials for all hosts |
 | [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Default mountpoint, author at `init`, where `exec` starts |
-| [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | How a shell or harness enters a workspace, login at a launch |
-| [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Consent for the login before a launch |
+| [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | How a shell or harness enters a workspace |
 | [`07-error-model.md`](../07-error-model.md) | `10` if nobody can be asked and no approval covers the delivery |
 | [`02-cli-surface.md`](../02-cli-surface.md) and [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | `kleya creds`, `--preset`, `--no-mount`, `--ttl-hours` |
 | [`nodes`](../nodes/specs/canonical-types.schema.json), [`spaces`](../spaces/specs/canonical-types.schema.json) and [`cli`](../cli/specs/canonical-types.schema.json) schemas | Fold in [Type changes](#type-changes) |
@@ -80,7 +79,9 @@ Three new sections after this one:
 > | macOS | Keychain, service `dev.kleya.creds.agent`, account `operator` |
 > | Linux | `~/.config/kleya/creds/agent.json` (`0600` in a `0700` directory) |
 >
-> The Keychain is reached through its API and never with the token as an argument of a program. The file on Linux is not encrypted, like the key file of a Space, so every program of the user can read it.
+> The Keychain is reached through its API and never with the token as an argument of a program. macOS can ask at the screen before it gives the token to a `kleya` that did not store it, for example after an update. If stdin or stderr is not a terminal, `kleya` does not let macOS ask, sends nothing and exits `10`. The file on Linux is not encrypted, like the key file of a Space, so every program of the user can read it.
+>
+> A file in `creds/` that is a symbolic link, belongs to somebody else, can be read by others or is not valid is not used, and neither is a `creds/` directory of that kind: the command exits `2` and names the path. Files are replaced atomically. `store` replaces and `remove` deletes such a file without reading it.
 >
 > `describe` returns `<NAME>:<fingerprint>` as the identity. The fingerprint is the first 16 hexadecimal digits of the BLAKE3 digest of the token, so that the operator can tell two tokens apart. The issuer offers no way to ask whose token it is, so `verified` means only that the operator stored it on this machine.
 >
@@ -90,76 +91,70 @@ Three new sections after this one:
 > Send CLAUDE_CODE_OAUTH_TOKEN (3f2a91c04b1d7e55) to node 'dev'? Programs there can read it, and it works until its issuer ends it [y/N]
 > ```
 >
-> **Where the token may go.** Only into the memory of one host for each consent: to one program, or to the `kleya-spaced` of the host that `kleya space creds sync` or `kleya launch` names. The operator gives the consent at the terminal, or in advance with a [blanket approval](../11-credentials-and-sso.md). `--persist-s3` with this source is refused (`2`) before anything is asked or sent. Every member of a Space can read `grants/current.sealed`, also a Node with access to a single workspace, and whoever has read it can use the token until the issuer ends it. If a host that had the token is lost or no longer trusted, `kleya node revoke` and `kleya space revoke` are not enough: the operator ends the token at its issuer. Both commands print that sentence if a login is stored on this machine.
+> **Where the token may go.** Only into the memory of one host for each consent: to one program, or to the `kleya-spaced` of the host that `kleya space creds sync` names. The operator gives the consent at the terminal, or in advance with a [blanket approval](../11-credentials-and-sso.md). `--persist-s3` with this source is refused (`2`) before anything is asked or sent. Every member of a Space can read `grants/current.sealed`, also a Node with access to a single workspace, and whoever has read it can use the token until the issuer ends it. If a host that had the token is lost or no longer trusted, `kleya node revoke` and `kleya space revoke` are not enough: the operator ends the token at its issuer. Both commands print that sentence if a login is stored on this machine.
+>
+> **Which host it goes to.** `kleya` resolves a handle once, before the question or the check of an approval, and sends to that `HostBinding` even if another Node has got the name since. Immediately before it sends, it reads the binding again. If it is gone or not `paired` any more, or has another `nonce` or `node_endpoint`, nothing is sent (`2`). This holds for every preset.
 >
 > ## Blanket approval
 >
-> `kleya creds approve agent` allows Kleya to send the stored login to new Nodes without a question, for a limited time and a limited number of Nodes. An agent or script on the operator's machine can then replace a Node with nobody at the terminal.
+> `kleya creds approve agent` allows Kleya to send the stored login without a question to the Nodes that this machine launches, for a limited time. An agent or script on the operator's machine can then replace a Node with nobody at the terminal.
 >
 > ```text
-> kleya creds approve agent [--hours HOURS] [--nodes COUNT]
+> kleya creds approve agent [--hours HOURS]
 > kleya creds approve agent --end
-> kleya creds status agent [--json]
 > ```
 >
 > | Limit | Value | Meaning |
 > |---|---|---|
 > | `AGENT_APPROVAL_HOURS` | 12 | Time without `--hours` |
 > | `AGENT_APPROVAL_HOURS_MAX` | 168 | Longest time. The shortest is 1 hour |
-> | `AGENT_APPROVAL_NODES` | 20 | Nodes without `--nodes` |
-> | `AGENT_APPROVAL_NODES_MAX` | 100 | Most Nodes. The fewest is 1 |
 > | `AGENT_APPROVAL_PROMPT_SECONDS` | 60 | Wait for the answer |
-> | `AGENT_APPROVAL_CLOCK_BACK_SECONDS` | 300 | How far the clock may go back without ending the use |
-> | `AGENT_DELIVERY_RECORDS_MAX` | 1,000 | Entries in the record of deliveries |
+> | `AGENT_APPROVAL_CLOCK_BACK_SECONDS` | 300 | How far the clock may be behind the time of the approval |
 >
-> **Giving it.** The command names what it allows and asks. The answer defaults to no:
+> **Giving it.** The command reads the stored login, names what it allows and asks. The answer defaults to no:
 >
 > ```text
-> Programs on these Nodes can read the token. It works until its issuer ends it, also after this approval.
-> Send CLAUDE_CODE_OAUTH_TOKEN (3f2a91c04b1d7e55) without asking to up to 20 Nodes that this machine has launched or launches until 2026-12-27 06:30 UTC? [y/N] (60 s, then no)
+> Programs on these Nodes can read and keep the token. It works until its issuer ends it, also after this approval has ended.
+> Send CLAUDE_CODE_OAUTH_TOKEN (3f2a91c04b1d7e55) without asking to every Node that this machine has launched or launches, for 12 hours, until 2026-12-27 06:30 UTC? [y/N] (60 s, then no)
 > ```
 >
-> stdin and stderr must both be terminals, and what was typed before the question does not count. There is no `--yes`, no variable and no configuration key that gives an approval. There is one approval, and a new one replaces it: the time and the number of Nodes begin again. `--end` ends it at once. It asks nothing, needs no terminal, and succeeds if there is none.
+> stdin and stderr must both be terminals, and what was typed before the question does not count. There is no `--yes`, no variable and no configuration key that gives an approval. If the stored login has changed when the answer arrives, no approval is stored (`2`). There is one approval, and a new one replaces it. If one is in force, a line before the question says until when, so a no shows it and leaves it as it is. `--end` ends it at once. It asks nothing, needs no terminal, and succeeds if there is none.
 >
 > **What it covers.** A delivery goes without a question if all of this is true:
 >
-> - It carries the stored login, with the same variable and fingerprint as at the approval. Storing another login or removing it ends the approval. A login from a plugin or binding, every other preset and the keys of MCP servers are not covered.
-> - The Node was launched by this machine: it has a `paired` `HostBinding` here whose provider is not `manual`. It does not matter whether the launch was before or after the approval. A machine that was enrolled by hand is not covered, and neither is a revoked Node or this machine itself.
-> - The Node has had the login under this approval already, or the number of Nodes is not used up.
+> - It carries the stored login, with the variable and fingerprint of the approval. The fingerprint is computed from the token that is about to be sent. A login from a plugin or binding, every other preset and the keys of MCP servers are not covered.
+> - The Node was launched by this machine: its `HostBinding` here is `paired`, and the provider is not `manual`. It does not matter whether the launch was before or after the approval. A name counts for nothing, so a Node that somebody else launched in the same account has no binding here and gets nothing. A machine that was enrolled by hand is not covered, also not a launched Node whose binding was revoked and removed and which was then enrolled by hand. Neither is this machine itself.
 > - The copy on the Node ends after at most `AGENT_DELIVERY_HOURS` (24). A longer `--ttl-hours` needs a person.
 > - The approval has not ended.
+>
+> `kleya creds store agent` with another login and `kleya creds remove agent` first delete the approval. If that fails, they change nothing (`74`). The approval therefore does not come back when the earlier login is stored again.
 >
 > **What it changes.** These commands then send the login without asking, on a terminal too. Nothing is sent unless one of them names the preset:
 >
 > | Command | Who gets the login |
 > |---|---|
-> | `kleya launch --space SPACE --preset agent` | `kleya-spaced` of the new Node, for programs in that Space |
-> | `kleya space creds sync SPACE --preset agent --node HANDLE` | The same on a Node that runs |
 > | `kleya node harness HANDLE --preset agent -- PROGRAM` | One program |
+> | `kleya space creds sync SPACE --preset agent --node HANDLE` | `kleya-spaced` on the Node, for programs in that Space |
 >
-> If a command names other presets too, those still ask.
->
-> **What the operator sees.** Each delivery writes a line to stderr before it is sent:
+> If a command names other presets too, those still ask. Each delivery without a question writes a line to stderr before it is sent:
 >
 > ```text
-> sending CLAUDE_CODE_OAUTH_TOKEN (3f2a91c04b1d7e55) to node 'dev-2' without asking: approved until 2026-12-27 06:30 UTC, 3 of 20 Nodes
+> sending CLAUDE_CODE_OAUTH_TOKEN (3f2a91c04b1d7e55) to node 'dev-2' without asking: approved until 2026-12-27 06:30 UTC
 > ```
 >
-> Kleya also records every delivery of the stored login to a Node, with an approval or a question, before it is sent. What cannot be recorded is not sent (`74`). A delivery that fails later stays in the record, because the Node may have got the token. `kleya creds status agent` prints the stored login, the approval with its end and the Nodes used, and one line for each Node: name, ID, fingerprint, first and last delivery, how many went without a question, and when the last copy ends, or `-` if only single programs got it. `--json` prints the same as an `AgentLoginStatus` in a `data` envelope. The three commands above have no `--json`, and their stdout does not change. The record outlives the approval and the Node, and keeps the Nodes with the latest deliveries.
->
-> **Three different ends.** `kleya creds approve agent --end` prints the second and third row with the Nodes that they concern:
+> **Three different ends.** `kleya creds approve agent --end` says on stderr that Nodes which got the token can still use it, and that only its issuer can end that:
 >
 > | What ends | When | What it means |
 > |---|---|---|
-> | The approval | After its hours, with `--end`, or when the stored login changes | Kleya asks again before it sends the login to any Node. Nodes that have it keep it |
-> | The copy on a Node | At most 24 hours after a delivery under an approval, otherwise after `--ttl-hours`, or with `kleya space creds revoke SPACE --node HANDLE` | New programs there do not get the login. Programs that have it keep it for as long as they run |
+> | The approval | After its hours, with `--end`, or when another login is stored or the login is removed | Kleya asks again before it sends the login to any Node. Nodes that have it keep it |
+> | The copy that `kleya-spaced` on a Node holds | At most 24 hours after a delivery under an approval, otherwise after `--ttl-hours`, or with `kleya space creds revoke SPACE --node HANDLE` | New programs there do not get the login from Kleya. Programs that have it keep it for as long as they run, and can have stored it |
 > | The token itself | When its issuer ends it, which the operator can ask for there | It works nowhere any more. Nothing else helps if a Node that had it is not trusted. Revoking the Node or ending the approval does not do this |
 >
-> **Time.** The end is a time of day on the operator's machine, so an approval also ends while the machine sleeps. Kleya notes the time at each use. If the clock then shows a time more than `AGENT_APPROVAL_CLOCK_BACK_SECONDS` before the last one noted, the approval is not used. A clock that is set back to a time after that is not noticed, and the approval lasts longer by as much. The end is checked immediately before sending. A delivery that passed is completed; it is a matter of seconds. `kleya launch` checks at the start, so that it does not launch in vain, and again before it sends.
+> **Time.** The end is a time of day on the operator's machine, so an approval also ends while the machine sleeps. If the clock shows a time more than `AGENT_APPROVAL_CLOCK_BACK_SECONDS` before the approval was given, the approval is not used. A clock that is set back to a later time than that is not noticed, and the approval lasts longer by as much. Kleya reads the approval and the clock before it gets the token, and again immediately before it sends. If the approval has ended or was ended in between, nothing is sent. A delivery that passed the second check is completed. If the machine falls asleep in that moment, that can be after it wakes up.
 >
-> **Storage.** `~/.config/kleya/creds/agent-approval.json` holds the approval and `agent-deliveries.json` the record, on macOS too. Neither holds the token. Both are regular files of the user with mode `0600` in a `0700` directory. They are replaced atomically, under an exclusive lock on `creds/lock` from the check to the record, so that two commands cannot take the last place both. A file that is a symbolic link, belongs to somebody else, has another mode, is not valid or allows more than the limits is not used: the command exits `2` and names the file. `--end` deletes the file of the approval without reading it.
+> **Storage.** `~/.config/kleya/creds/agent-approval.json` holds the approval, on macOS too, as a file with mode `0600`. It does not hold the token. The rules for files in `creds/` apply, and a time outside the limits makes the file invalid. `--end` and a new approval replace a file that is not used without reading it further.
 >
-> **What this protects against.** The approval sets bounds for a program that makes mistakes: one that launches Nodes in a loop, goes on for days, or names a machine that the operator enrolled by hand. A Node cannot use, see or extend an approval, and neither can another user of the machine. It does not stop a program of the same user on the operator's machine that sets out to get the token. Such a program can write the approval itself, delete the record, or answer the question through a terminal that it opens. On Linux it can read the login directly. Kleya does not sign the files, because the same program could use the key. This also applies to an agent that runs there. And whoever has the token on a Node can pass it on.
+> **What this protects against.** The approval sets bounds for a program that makes mistakes: one that goes on for days, or names a machine that the operator enrolled by hand. It does not limit the number of Nodes. A Node cannot use, see or extend an approval, and neither can another user of the machine. It does not stop a program of the same user on the operator's machine that sets out to get the token, and that includes an agent that runs there. Such a program can write the approval itself, or answer the question through a terminal that it opens. On Linux it can read the login directly. Kleya does not sign the file, because the same program could use the key. And whoever has the token on a Node can pass it on.
 >
 > **Without a terminal.** If no approval covers a delivery, a command on a terminal says why and asks. Otherwise nothing is sent, and stderr has the reason and the command that helps:
 >
@@ -169,11 +164,11 @@ Three new sections after this one:
 >
 > | Situation | Exit |
 > |---|---|
-> | No approval, or it has ended, is for another login, has no Node left, does not cover this Node or `--ttl-hours`, or the clock was set back | `10` |
+> | No approval, or it has ended, is for another login, does not cover this Node or `--ttl-hours`, or the clock was set back | `10` |
 > | `approve` without a terminal, declined, interrupted or not answered in time | `10` |
-> | `approve` on a Node, without a stored login, or while a plugin or binding supplies `agent`; `--hours` or `--nodes` outside its range or with `--end` | `2` |
+> | `approve` on a Node, without a stored login, or while a plugin or binding supplies `agent`; `--hours` outside its range or with `--end` | `2` |
 > | A file that is not used, as described under Storage | `2` |
-> | The delivery or the approval cannot be recorded | `74` |
+> | The approval cannot be stored or deleted | `74` |
 >
 > ## Credentials for one program
 >
@@ -384,13 +379,7 @@ Current text:
 
 Becomes:
 
-> 5. With `--preset agent`, sends the [stored login](../11-credentials-and-sso.md) to `kleya-spaced` on the Node, as `kleya space creds sync --node` does. Then applies `RemoteMachine`, runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly. The shell or harness is an ordinary `kleya/node/1` run of `kleya space exec --ws <ws> --no-watch <space> -- <program>` on the Node, with `kleya` from the `PATH` of programs, so it has the credentials and author of the Space. `kleya node harness --space` does the same. Neither `kleya-noded` nor its protocol knows about Spaces. `RemoteJob` runs outside of the workspace, as before.
-
-### `.specs/06-launch-and-connect.md` → Launch ↔ connect chaining (Add)
-
-> `--preset agent` needs `--space` and accepts no other preset. The login is checked before the provider is contacted: if there is none, the command exits `2`, and if no [blanket approval](../11-credentials-and-sso.md) covers it, `kleya` asks, naming the new Node, or exits `10` without a terminal. Nothing has been launched by then. The answer is for this launch only. The login is sent after the Space is attached and before machine settings and jobs, so that a job can start an agent in the Space.
->
-> If an approval has ended or has no Node left by then, `kleya` does not send the login, leaves out the steps after it and exits `10`. The Node keeps running with the Space attached, and stderr names the `kleya space creds sync` command that goes on. With `--dry-run` nothing is asked or sent, and the approval is not used.
+> 5. Applies `RemoteMachine`, runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly. The shell or harness is an ordinary `kleya/node/1` run of `kleya space exec --ws <ws> --no-watch <space> -- <program>` on the Node, with `kleya` from the `PATH` of programs, so it has the credentials and author of the Space. `kleya node harness --space` does the same. Neither `kleya-noded` nor its protocol knows about Spaces. `RemoteJob` runs outside of the workspace, as before.
 
 ### `.specs/07-error-model.md` → Exit-code mapping (Modify)
 
@@ -416,14 +405,12 @@ After "Default lease mode":
 
 ### `.specs/02-cli-surface.md` → Subcommands (Add)
 
-`kleya creds <store|remove|approve|status> agent` becomes a line of the list after `kleya space`, `[--preset agent]` is added to `kleya launch` after `[--site LABEL]`, and this follows the list:
+`kleya creds <store|remove|approve> agent` becomes a line of the list after `kleya space`, and this follows the list:
 
 > ```text
 > kleya creds store agent [--variable NAME]
 > kleya creds remove agent
-> kleya creds approve agent [--hours HOURS] [--nodes COUNT] | --end
-> kleya creds status agent [--json]
-> kleya launch --space SPACE --preset agent ...
+> kleya creds approve agent [--hours HOURS | --end]
 > kleya node harness HANDLE [--preset PRESET]... [--pty] [--space SPACE ...] -- ARGV...
 > kleya space attach NAME --node HANDLE [--mountpoint PATH | --no-mount] ...
 > kleya space creds sync NAME --preset PRESET... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
@@ -442,7 +429,7 @@ After the bullet on confirmation prompts:
 
 A row after "Self-update":
 
-> | **Stored logins** | `kleya creds store\|remove\|approve\|status agent` | No | None |
+> | **Stored logins** | `kleya creds store\|remove\|approve agent` | No | None |
 
 ---
 
@@ -544,91 +531,24 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 ]
 ```
 
-[`cli/specs/canonical-types.schema.json`](../cli/specs/canonical-types.schema.json) gets these definitions. `AgentApproval` and `AgentDeliveries` are the two files, and `AgentLoginStatus` is the output of `kleya creds status agent --json`. All times are Unix seconds. A file is refused if `expires` is not 1 to 168 hours after `given`, `last_used` is before `given`, or `nodes` has more entries than `nodes_max`:
+[`cli/specs/canonical-types.schema.json`](../cli/specs/canonical-types.schema.json) gets this definition, the file `agent-approval.json`. Both times are Unix seconds. The file is refused if `expires` is not 1 to 168 hours after `given`:
 
 ```json
 {
   "$defs": {
-    "AgentLoginIdentity": {
-      "type": "string",
-      "pattern": "^(ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|OPENAI_API_KEY):[0-9a-f]{16}$",
-      "description": "Variable and fingerprint of a stored login."
-    },
     "AgentApproval": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "identity", "given", "expires", "last_used", "nodes_max", "nodes"],
+      "required": ["version", "identity", "given", "expires"],
       "properties": {
         "version": { "const": "1" },
-        "identity": { "$ref": "#/$defs/AgentLoginIdentity" },
-        "given": { "type": "integer", "minimum": 0 },
-        "expires": { "type": "integer", "minimum": 0 },
-        "last_used": { "type": "integer", "minimum": 0, "description": "Equal to given until the first use." },
-        "nodes_max": { "type": "integer", "minimum": 1, "maximum": 100 },
-        "nodes": {
-          "type": "array",
-          "maxItems": 100,
-          "uniqueItems": true,
-          "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
-        }
-      }
-    },
-    "AgentDelivery": {
-      "type": "object",
-      "description": "Deliveries of one stored login to one Node.",
-      "additionalProperties": false,
-      "required": ["handle", "host_id", "node_endpoint", "identity", "first", "last", "count", "without_question", "copy_ends"],
-      "properties": {
-        "handle": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Name that the last command used." },
-        "host_id": { "type": "string", "minLength": 1 },
-        "node_endpoint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
-        "identity": { "$ref": "#/$defs/AgentLoginIdentity" },
-        "first": { "type": "integer", "minimum": 0 },
-        "last": { "type": "integer", "minimum": 0 },
-        "count": { "type": "integer", "minimum": 1 },
-        "without_question": { "type": "integer", "minimum": 0 },
-        "copy_ends": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "Latest end of a copy in kleya-spaced. Null if only single programs got the login."
-        }
-      }
-    },
-    "AgentDeliveries": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["version", "deliveries"],
-      "properties": {
-        "version": { "const": "1" },
-        "deliveries": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/AgentDelivery" } }
-      }
-    },
-    "AgentLoginStatus": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["login", "approval", "deliveries"],
-      "properties": {
-        "login": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/AgentLoginIdentity" }] },
-        "approval": {
-          "anyOf": [
-            { "type": "null" },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["identity", "given", "expires", "nodes_max", "nodes_used", "in_force", "reason"],
-              "properties": {
-                "identity": { "$ref": "#/$defs/AgentLoginIdentity" },
-                "given": { "type": "integer", "minimum": 0 },
-                "expires": { "type": "integer", "minimum": 0 },
-                "nodes_max": { "type": "integer", "minimum": 1, "maximum": 100 },
-                "nodes_used": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "in_force": { "type": "boolean", "description": "False if it has ended, is for another login or the clock was set back." },
-                "reason": { "type": ["string", "null"], "minLength": 1, "description": "Why it is not in force; null if it is." }
-              }
-            }
-          ]
+        "identity": {
+          "type": "string",
+          "pattern": "^(ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|OPENAI_API_KEY):[0-9a-f]{16}$",
+          "description": "Variable and fingerprint of the stored login."
         },
-        "deliveries": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/AgentDelivery" } }
+        "given": { "type": "integer", "minimum": 0 },
+        "expires": { "type": "integer", "minimum": 0 }
       }
     }
   }
@@ -671,24 +591,32 @@ kleya node harness dev --space work --ws agent-1 -- claude -p "…"
 So that an agent on the own machine can replace a reclaimed spot Node alone, the operator allows it before leaving:
 
 ```bash
-kleya creds approve agent                  # asks once, for 12 hours and 20 Nodes
+kleya creds approve agent                  # asks once, for 12 hours
 ```
 
 The agent then needs nobody at the terminal:
 
 ```bash
-kleya launch --name dev-2 --space work --ws agent-1 --preset agent
-kleya node harness dev-2 --space work --ws agent-1 -- claude -p "…"
+kleya space ws attach work agent-1 --takeover     # the lost Node still holds the workspace
+kleya space ws release work agent-1
+kleya launch --name dev-2 --space work --ws agent-1
+kleya node harness dev-2 --preset agent --space work --ws agent-1 -- claude -p "…"
 ```
 
-Later the operator looks at which Nodes got the login, and ends the approval early if the work is done:
+A Node that is reclaimed does not release its workspace, and neither `kleya launch` nor `kleya node harness` takes one over. The first two commands do that on the own machine, where the Space has to be mounted. If the old Node still runs after all, it loses the workspace, and its unstored edits go to a quarantine. With a workspace that nobody holds, the last two commands are enough.
+
+What an approval cannot help with, and the agent then has to wait for the operator:
+
+- The sign-in for the provider or the bucket has ended, such as an AWS SSO session.
+- The key store of the Space or the Keychain asks at the screen.
+- The approval has ended. `kleya node harness` then exits `10`, and the new Node keeps running without the agent.
+- The program needs credentials of MCP servers from a Library. Each delivery of those asks.
+
+The operator ends the approval early if the work is done:
 
 ```bash
-kleya creds status agent
 kleya creds approve agent --end
 ```
-
-Without an approval, the same `kleya launch` asks at the terminal before it launches.
 
 Credentials that end by themselves, such as an AWS session, reach every Node of the Space through the bucket:
 
@@ -696,12 +624,7 @@ Credentials that end by themselves, such as an AWS session, reach every Node of 
 kleya space creds sync work --preset aws --persist-s3
 ```
 
-A Node that was sent a packet directly uses that one alone. An agent that needs both gets the login for its program instead, so the launch goes without `--preset`:
-
-```bash
-kleya launch --name dev-2 --space work --ws agent-1
-kleya node harness dev-2 --preset agent --space work --ws agent-1 -- claude -p "…"
-```
+A Node that was sent a packet directly with `kleya space creds sync --node` uses that one alone. `kleya node harness --preset agent` gives the login to its program only, so an agent that is started this way has both.
 
 ### Pull requests
 
@@ -712,16 +635,15 @@ Each is independent unless it says otherwise.
 3. **Author.** `space init` and `handle_exec_env`.
 4. **Enter the workspace.** After 1. `AttachOptions::to_enter` and the resolution in `finish_attach` of `service/attach.rs`; the start directory, `--no-watch` and login shell in `space/exec.rs`, for which `exec-env` returns the mountpoint; and the two callers in `node.rs`, `run_node_shell` and `run_node_exec`.
 5. **Harnesses on Nodes.** The template, its snapshots and the message for a missing program. Codex is installed with `curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh`. The template runs with `set -e` and `pipefail`, so this step is wrapped to end in a warning. The installer checks SHA-256 digests that it downloads itself, so the trust is in the site, as with Claude Code. The test of the space left in the user data stays green.
-6. **Stored login.** `kleya creds`, the source `operator-token`, and with it `kleya space creds sync --preset agent`.
-7. **Credentials for later hosts.** Reading `grants/current.sealed` in `space-daemon`, and `--ttl-hours`. The digest in `AnnounceCredentials` tells a peer whether the object that it reads is the announced one. `handle_revoke_creds` ignores the error of the deletion now and returns it instead.
+6. **Stored login.** `kleya creds`, the source `operator-token`, and with it `kleya space creds sync --preset agent` and `--ttl-hours`. The handle is resolved before the question: today `dispatch_space_request` in `space.rs` resolves it after that, so the name could belong to another Node by then.
+7. **Credentials for later hosts.** Reading `grants/current.sealed` in `space-daemon`. The digest in `AnnounceCredentials` tells a peer whether the object that it reads is the announced one. `handle_revoke_creds` ignores the error of the deletion now and returns it instead.
 8. **`--preset` on `node harness`.** After 6. Uses `NodeControlRequest`, which Library adds as well; the first of the two to be merged brings it. `handle_local_control` in `crates/node-daemon/src/bus.rs` ignores its payload today. `--own-preset` belongs to this pull request. A compile-time assertion ties `RUN_CREDENTIALS_BYTES_MAX` to `IPC_FRAME_BYTES_MAX`.
-9. **Blanket approval.** After 6 and 8. `approve` and `status`, and `--preset agent` on `kleya launch`.
-   - The check is one function in `crates/kleya-cli/src/session/`. It gets the binding, the time and the hours of the copy, and returns either the approval or the reason why not. `authorize_presets` in `session.rs` knows only a text for its target and asks through a callback, so it gets the binding of the Node and leaves the question out if the approval covers `operator-token`.
-   - The check that counts, with the record, runs after `owner.current` in `run_space_creds`, because that can take long.
-   - The question uses `ask_within` in `dispatch.rs`; the files use `read_private_secret_file` and `write_private_atomic` in `bindings.rs`.
-   - Pull request 6 records nothing yet. The record of deliveries begins here, also for those with a question.
-   - The limits are in `limits.rs` of `kleya-core`, with compile-time assertions that each default is within its maximum and that `AGENT_DELIVERY_RECORDS_MAX` is at least `AGENT_APPROVAL_NODES_MAX`.
-   - `skills/using-kleya/SKILL.md` says that an agent which gets `10` here asks its operator, and never answers the question or writes the files itself.
+9. **Blanket approval.** After 6 and 8. `kleya creds approve`.
+   - The check is one function in `crates/kleya-cli/src/session/`. It gets the binding, the identity, the time and the hours of the copy, and returns either the approval or the reason why not. `authorize_presets` in `session.rs` knows only a text for its target and asks through a callback, so it gets the binding of the Node and leaves the question out if the approval covers `operator-token`.
+   - The second check runs after `owner.current` in `run_space_creds`, because that can take long, and before `run-credentials` in `node harness`. It is left out if a person has answered the question.
+   - The question uses `ask_within` in `dispatch.rs`; the file uses `read_private_secret_file` and `write_private_atomic` in `bindings.rs`, and the directory `ensure_private_dir` of `kleya-ipc`.
+   - The limits are in `limits.rs` of `kleya-core`, with a compile-time assertion that the default is within its maximum.
+   - `skills/using-kleya/SKILL.md` has the four commands that replace a Node, and says that an agent which gets `10` here asks its operator, and never answers the question or writes the file itself.
 
 ### Tests
 
@@ -738,17 +660,19 @@ Each is independent unless it says otherwise.
 - Bootstrap: an existing `~/.claude.json` keeps its fields, and a Codex installer that fails leaves a ready Node.
 - `creds store`: a token of 0, 1, 8,192 and 8,193 characters, with a space and with a line feed; stdin and terminal; mode of the file; replacing and removing; refusal on a Node.
 - Credentials of a run: used once; a second `Run` with the same identifier fails; wiped after 60 seconds with a paused clock; 16 and 17 packets; packets of 32,767, 32,768 and 32,769 bytes; an identifier in use; no request returns a value. A marker value is searched in the state directory, the logs and all output.
+- The Node that gets a login: while the question waits, the name goes to another Node, and the binding is revoked, or removed and enrolled again. The first still sends to the Node that was asked about, and the others send nothing.
+- Files in `creds/`: link, other owner, mode `0644`, damaged; `store` and `remove` work with each. A link in place of the directory refuses all commands.
 - Blanket approval, with a paused clock and a pseudo terminal:
-  - `--hours` 0, 1, 168 and 169, `--nodes` 0, 1, 100 and 101, the defaults, and either with `--end`.
-  - Giving: yes, no, an empty line, no answer for 60 seconds, input typed before the question, stdin or stderr not a terminal, no login, a plugin or binding for `agent`, and on a Node. `--help` of `approve` has no option that answers, and no variable or configuration key does.
-  - Covered: each of the three commands sends without a question, with and without a terminal, and writes the line and the record. A second delivery to the same Node uses no further place.
-  - Not covered, each with its reason and `10` without a terminal, and with a question on one: no approval, one second before, at and after the end, another token, the same token under another variable, a Node enrolled by hand, one Node more than allowed, `--ttl-hours` 24 and 25, another preset beside `agent`, and the own machine. A revoked Node is `2`.
-  - Clock: 299, 300 and 301 seconds before the last use.
-  - Files: link, other owner, mode `0644`, damaged, a time of 169 hours; `--end` works with each. A record that cannot be written sends nothing. 1,000 and 1,001 Nodes in the record.
-  - Two commands at once for the last place: one of them sends.
-  - `launch --preset`: no login, no approval and no terminal launch nothing; an approval that ends during the launch leaves the Node, sends nothing and runs no job; `--dry-run` uses no place; a job finds the login in `kleya space exec`.
-  - `creds store` with another token and `creds remove` end the approval; the same token again does not. `status` in text and JSON against the schema. The marker value of the token is in neither file nor any output.
-- `docs/e2e-aws.md` gets the four commands for a new Node as a manual step, with `claude -p` and `codex --version`.
+  - `--hours` 0, 1, 168 and 169, the default, and with `--end`.
+  - Giving: yes, no, an empty line, no answer for 60 seconds, input typed before the question, stdin or stderr not a terminal, no login, another login stored while the question waits, a plugin or binding for `agent`, and on a Node. A no keeps the earlier approval. `--help` of `approve` has no option that answers, and no variable or configuration key does.
+  - Covered: both commands send without a question, with and without a terminal, and write the line. Two at once both send.
+  - Not covered, each with its reason and `10` without a terminal, and with a question on one: no approval, at and after the end (and covered one second before), another token, the same token under another variable, a Node enrolled by hand, one that was launched, revoked, removed and enrolled by hand, `--ttl-hours` 25 (and covered with 24), another preset beside `agent`, and the own machine. A revoked Node is `2`, and one without a binding `3`.
+  - Between the two checks: the approval runs out, is ended, and its login is replaced. Nothing is sent.
+  - Clock: 299, 300 and 301 seconds before the approval was given.
+  - The file: the cases above, a time of 169 hours and one of 0; `--end` works with each.
+  - `creds store` with another token and `creds remove` end the approval, also if the first token is stored again; the same token again does not. If the approval cannot be deleted, the login stays. The marker value of the token is in neither the file nor any output.
+- Replacing a lost Node against loopback daemons without a terminal: the four commands under [What the user does](#what-the-user-does), with a first Node that is killed while it holds the workspace.
+- `docs/e2e-aws.md` gets the commands for a new Node and for a replacement as manual steps, with `claude -p` and `codex --version`.
 
 ---
 
@@ -762,9 +686,9 @@ Each is independent unless it says otherwise.
   4. Pull requests 5, 6, 8 and 9 here: harnesses, the stored login and its blanket approval.
   5. The rest: [macOS files](2026-12-26-macos_mount_files.md), `ws list`, checkout with `jj`, the hint of `kleya list`, and pull request 7 here. Each can wait or be dropped without harm to the others.
 - **Existing Nodes** keep the `kleya` with which they were launched, because `kleya node update` replaces only the daemons. A Node from before pull request 4 refuses the new options of `exec` and has to be replaced.
-- **The approval changes nothing on Nodes.** Its pull request concerns `kleya` alone, and works with a Node that has pull request 6 for `sync` and `launch`, and 8 for `harness`.
+- **The approval changes nothing on Nodes.** Its pull request concerns `kleya` alone, and works with a Node that has pull request 8 for `harness`. `sync` needs nothing new there.
 - **Existing Spaces:** an author can be added as `author_template` in `~/.config/kleya/spaces/<name>.json`, and reaches a Node with the next attach.
-- **Other change specs:** Library, Cache and this one change step 5 of the orchestration page, the list of tools in the template or the paragraph **`exec`**. Whichever is merged later takes the merged text as its "Current text" and adds its own part. A branch `spec/space-without-mount` has no text yet; if it plans Nodes without a mount, `--no-mount` and `headless` are the names. Library refuses variables of the `agent` preset for MCP servers, so the two never set the same variable. [Repositories in a Space](2026-12-26-space_repository.md) needs pull request 1 to be used on a Node.
+- **Other change specs:** Library, Cache and this one change step 5 of the orchestration page, the list of tools in the template or the paragraph **`exec`**. Whichever is merged later takes the merged text as its "Current text" and adds its own part. [Spaces without a mount](2026-12-26-space_without_mount.md) uses `--no-mount` from here. Library sets only variables that begin with `KLEYA_MCP_`, so the two never set the same variable. In `NodeRequest`, the variant `run` keeps `credentials` from here and `library_env` from Library. [Repositories in a Space](2026-12-26-space_repository.md) needs pull request 1 to be used on a Node.
 
 ---
 
@@ -776,6 +700,7 @@ Each is independent unless it says otherwise.
 - `hasCompletedOnboarding` is not documented. If a later version ignores it, the interactive program shows its login screen again, and `claude -p` still works.
 - `codex exec` reads `CODEX_API_KEY`, as its [documentation](https://learn.chatgpt.com/docs/non-interactive-mode) says. The interactive Codex is not named there. It needs `codex login --device-auth` on the Node, which is in beta and stores a login in `~/.codex/auth.json` there.
 - The installer of Codex puts the program into `~/.local/bin`. Pull request 5 checks this on a Node.
+- The login Keychain of macOS stays unlocked while the screen is locked or the operator is away, and gives an item to the `kleya` that stored it without a question. Pull request 9 checks this on a Mac, also after an update of `kleya`.
 
 **Decisions**
 
@@ -786,14 +711,15 @@ Each is independent unless it says otherwise.
 - *Credentials for later Nodes.* **The packet in the bucket, which exists already, and only for credentials that end by themselves.** It is sealed with keys that only members have and signed by the root key. The host that attaches a Node could also send its own copy, but then a Node would depend on that host being up.
 - *A stored login in the bucket.* **Refused.** One Node with access to one workspace could read a token that is valid for up to a year, and neither revoking the Node nor deleting the packet would end it. New Nodes get the login from the operator's machine instead, with an answer at the terminal or a blanket approval.
 - *A new Node without a person at the terminal.* **A blanket approval, given once at the terminal and with an end.** An orchestrating agent cannot answer a question, so replacing a spot Node would otherwise wait for a person. The approval stays on the operator's machine and allows that machine to send. Nothing that a Node or a member of a Space can read allows a delivery.
-- *Which Nodes it covers.* **All that this machine launched, also before the approval, but none that was enrolled by hand.** With only later Nodes, an agent whose new Node is refused would still be refused after the operator gives the approval that the message asks for. A login also has to be renewed on a Node after 24 hours. A machine that was enrolled by hand is not replaced by an agent, and may have other users.
-- *Default of 12 hours and 20 Nodes.* **One working day or one night, and room for many replacements.** The end of 168 hours is the longest time of a copy as well. The number stops a loop that launches Nodes, which a time alone does not.
+- *Which Nodes it covers.* **All that this machine launched, also before the approval, but none that was enrolled by hand.** The operator asked for new Nodes. Under that reading, a new approval after 12 hours would leave out the Nodes of the night before, on which the agents still work and each start of a program needs the login again. A binding also has no time of its launch. The question says that earlier Nodes are included. A machine that was enrolled by hand is not replaced by an agent, and may have other users.
+- *Default of 12 hours.* **One working day or one night.** The longest time, 168 hours, is also that of a copy.
+- *No limit to the number of Nodes, no record of deliveries and no status command.* **Left out.** The operator asked for a time limit. The same token on more Nodes has the same remedy, ending it at its issuer, and a number would stop an agent in the night that has done nothing wrong. A record would be a second file that has to be written before each delivery, and would not change what the operator does after an incident. Each delivery is on stderr, and `approve` shows an approval that is in force.
 - *Copies under an approval.* **At most 24 hours.** One day after the end of the approval, no `kleya-spaced` holds a copy any more that was sent without a question.
 - *No limit to one Space.* **Left out.** Whoever can run `kleya` can attach any Space of the operator to a Node, so the limit would hold back little, and `node harness` needs no Space.
-- *`--preset` at a launch.* **Only `agent`, and only with a Space.** The launch is the step that is repeated for a lost Node. Without a Space no daemon there would hold the login. Credentials that end by themselves reach a new Node through the bucket.
+- *No option at a launch.* **`kleya node harness --preset agent` after it.** That is one command in any case, gives the login to one program instead of all, and leaves the order and the failures of a launch as they are. The cost is that a missing approval shows only after the launch.
 - *Name of the command that ends an approval.* **`approve agent --end`, not `revoke`.** `revoke` would sound as if the token ended.
 - *Exit code.* **`10` for every missing approval.** It is the code of a consent that cannot be had, and the operator does the same in each case. The reason is on stderr.
-- *Clock.* **The time of day, with a check for a clock that goes back.** A clock that counts from the start of the machine cannot be set back, but it begins again with each restart and is read differently on each system. Whoever can set the clock on purpose can mostly change the file too.
+- *Clock.* **The time of day, and no use before the time of the approval.** That catches a clock that lost its time. A clock that counts from the start of the machine cannot be set back, but it begins again with each restart and is read differently on each system. Whoever can set the clock on purpose can mostly change the file too.
 - *Watching a session.* **No, as today.** The mount refuses writes when the workspace is lost. An agent that is stopped at each loss of the network loses more than that protects.
 - *Where `exec` starts.* **In the workspace, without an option.** The workspace is what `--ws` names. Whoever is in one of its directories stays there.
 - *`kleya` in an SSH session on a Node.* **Not covered.** SSH is off by default, and `systemd` gives such a session an `XDG_RUNTIME_DIR` of its own. There `KLEYA_RUNTIME_DIR=/run/kleya` is needed, which `docs/troubleshooting.md` says.
@@ -802,6 +728,9 @@ Each is independent unless it says otherwise.
 
 **Open questions**
 
+- *Only Nodes that are launched after the approval?* The operator's words were "new Nodes", and the approval also covers earlier ones that this machine launched. **Recommendation:** keep it, for the reason in the decision above. The other way needs the time of the launch in `HostBinding`.
+- *A largest number of Nodes for one approval, or a list of the Nodes that got the login?* **Recommendation:** wait until somebody misses one. Both can be added without a change to Nodes.
+- *Taking over the workspace of a lost Node with `kleya launch`?* Today that needs two more commands and the Space mounted on the own machine. **Recommendation:** add `--takeover` to `kleya launch --space` and `kleya node harness --space` in a change of its own, since it also concerns `kleya space attach` and edits that the old Node has not stored.
 - *A blanket approval for an orchestrator that runs on a Node?* The login is not stored there, so such an agent cannot give it to further Nodes through Kleya, and needs `kleya` on the operator's machine for that. **Recommendation:** leave it so. The alternative is a Node that hands on a token which it cannot end.
 - *More than one stored login, for Claude Code and Codex side by side?* The `agent` preset allows one variable. **Recommendation:** wait until somebody needs both on one Node. Then split `agent` into one preset for each harness, because sending both to every program gives each more than it needs.
 - *Signatures of `jj` commits.* The canonical pages say that `exec` configures `jj` to sign through `JJ_CONFIG`. No code does, and this change removes the claim. **Recommendation:** a change of its own that first finds out how to add settings without replacing those of the user.
