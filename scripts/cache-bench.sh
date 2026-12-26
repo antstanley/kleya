@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Measures what a shared build cache for Spaces would save, as the change spec
-# .specs/changes/2026-12-26-spaces_cache.md asks under "Measure first".
+# .specs/changes/2026-12-26-spaces_cache.md asks. The results are there under "Measurements".
 #
 #   cache-bench.sh setup                     fetch projects and tools, needs the network
 #   cache-bench.sh install [TOOL...]         row 1: installs with an empty and a restored cache
@@ -25,6 +25,8 @@
 #   RUNS        runs of each case, default 3
 #   BUILD_ARGS  what cargo builds, default --workspace. target/ then takes 3.5 GiB
 #   PROC_MACROS 0 leaves procedural macros out of the directory of sccache, default 1
+#   INCREMENTAL 1 builds as most projects do. Default 0, as in this repository
+#   ALLOW_INCREMENTAL  SCCACHE_ALLOW_INCREMENTAL of rows 3 and 4, default 1
 #   OLDER       commit for the case "older", default: the last one a week before HEAD
 #   RECENT      commit for the case "recent", default: the last one three days before HEAD
 #   STANDIN_URL public object in the region of the host. A restore reads as many bytes from it
@@ -42,6 +44,7 @@ MOUNT_DIR=${MOUNT_DIR:-}
 RUNS=${RUNS:-3}
 BUILD_ARGS=${BUILD_ARGS:---workspace}
 PROC_MACROS=${PROC_MACROS:-1}
+INCREMENTAL=${INCREMENTAL:-0}
 RESULTS=$BENCH_DIR/results.tsv
 LOG=$BENCH_DIR/last.log
 
@@ -324,7 +327,7 @@ compiled_env() { # SCCACHE_DIR WORKSPACE
   export SCCACHE_SERVER_UDS=$BENCH_DIR/s.sock SCCACHE_IGNORE_SERVER_IO_ERROR=1
   export SCCACHE_BASEDIRS=$2:$BENCH_DIR/cargo-home
   export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH
-  export SCCACHE_ALLOW_INCREMENTAL=${ALLOW_INCREMENTAL-cache}
+  export SCCACHE_ALLOW_INCREMENTAL=${ALLOW_INCREMENTAL:-1}
   if [ "$PROC_MACROS" = 1 ]; then export SCCACHE_CACHE_PROC_MACROS=1; fi
 }
 
@@ -334,6 +337,8 @@ stop_sccache() {
 
 build() {
   local args
+  # Set only if asked for, because sccache hashes the variable.
+  if [ "$INCREMENTAL" = 1 ]; then export CARGO_INCREMENTAL=1; fi
   read -ra args <<<"$BUILD_ARGS"
   cargo build "${args[@]}" --locked --offline
 }
@@ -376,7 +381,7 @@ commit_of() { # CASE
 }
 
 compiled() { # PLACE CASE...
-  local place=$1 root=$BENCH_DIR case run work dir packed restore_s build_s note
+  local place=$1 root=$BENCH_DIR case run work dir packed restore_s build_s note label
   shift
   if [ "$place" = mount ]; then need_mount && root=$MOUNT_DIR; fi
   export CARGO_HOME=$BENCH_DIR/cargo-home
@@ -406,7 +411,8 @@ compiled() { # PLACE CASE...
       fi
       cd "$BENCH_DIR"
       rm -rf "$work"
-      record 3 "$place $case$(commit_of "$case"), macros $PROC_MACROS, $BUILD_ARGS" \
+      label="macros $PROC_MACROS, incremental $INCREMENTAL (${ALLOW_INCREMENTAL:-1}), $BUILD_ARGS"
+      record 3 "$place $case$(commit_of "$case"), $label" \
         "$(sum "$restore_s" "$build_s")" "$note"
     done
   done
