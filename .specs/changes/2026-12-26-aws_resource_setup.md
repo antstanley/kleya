@@ -26,6 +26,7 @@ Handmade resources also have no owner. Nothing says which role or bucket belongs
 | [`05-bootstrap-rendering.md`](../05-bootstrap-rendering.md) | Take digests from the launch request |
 | [`07-error-model.md`](../07-error-model.md) | Map setup outcomes to exit codes |
 | [`08-testing.md`](../08-testing.md) | Add setup coverage |
+| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | Remove the enrollment variables |
 | [`00-overview.md`](../00-overview.md) | Allow a second region for the bucket |
 | [`architecture-principles.md`](../architecture-principles.md) | Let `kleya-node-aws` link the S3 SDK for setup |
 | [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) | Add and extend the `$defs` under [Type changes](#type-changes) |
@@ -331,6 +332,16 @@ After the paragraph on updating binaries:
 ### `08-testing.md` → Regression coverage (Add)
 
 > - Exercise setup and teardown against a fake AWS backend that rejects any call that the test does not expect: an empty account, a second run that changes nothing, two runs at once with every order of their calls to KMS, IAM and S3, two regions in one account, a failure after each step followed by a run that completes, each kind of conflict, a wrong account, a resource that changes between plan and step, and a teardown with Nodes, with a filled bucket and with a kept key.
+
+### `11-credentials-and-sso.md` → Profile and region resolution (Modify)
+
+Current text:
+
+> AWS profile, region, STS account verification, and KMS enrollment ARN checks (`KLEYA_AWS_ENROLLMENT_KEY_ARN`, `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`) for compute provisioning live exclusively
+
+New text:
+
+> AWS profile, region, STS account verification, and the checks of the enrollment key and instance profile for compute provisioning live exclusively
 
 ### `00-overview.md` → Non-goals (Modify)
 

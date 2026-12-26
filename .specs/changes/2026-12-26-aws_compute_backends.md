@@ -39,6 +39,7 @@ Fargate needs no instance type and no AMI, and has a separate quota. MicroVMs st
 | [`nodes/specs/05-compute-provider-plugins.md`](../nodes/specs/05-compute-provider-plugins.md) | Add backends, `attest`, richer `ProviderNode`, error codes; specify the three AWS backends |
 | [`nodes/specs/00-overview.md`](../nodes/specs/00-overview.md) | Add the node kinds |
 | [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Give the readiness default of the new kinds |
+| [`core/specs/00-overview.md`](../core/specs/00-overview.md) | Name the other use of the enrollment helper |
 | [`core/specs/01-identity-and-enrollment.md`](../core/specs/01-identity-and-enrollment.md) | Add attested fingerprints and the workload commands of `kleya-enroll-aws` |
 | [`core/specs/04-supervision-and-updates.md`](../core/specs/04-supervision-and-updates.md) | Add supervision without systemd |
 | [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | Describe the launch with a backend |
@@ -264,6 +265,16 @@ New text:
 
 > (default on `aws-fargate`, `aws-microvm`, `bare-metal`, `macos`, and `container` Nodes). On the two AWS kinds the daemons start only after the installation has succeeded, and no SSH server is installed.
 
+### `core/specs/00-overview.md` → Scope summary (Modify)
+
+Current text:
+
+> Invokes `/opt/kleya/bin/kleya-enroll-<provider>` once on first boot if `--enrollment secret` |
+
+New text:
+
+> Invokes `/opt/kleya/bin/kleya-enroll-<provider>` once on first boot if `--enrollment secret`. With `attested`, the start script and the supervisor run it instead, and `kleyad` does not |
+
 ### `core/specs/01-identity-and-enrollment.md` → Attested fingerprints (Add)
 
 A new section after "One-shot workload enrollment helper":
@@ -328,6 +339,16 @@ New text:
 A new Decision:
 
 > - *Attest the fingerprint; do not seal a secret.* **Fargate and MicroVMs use a public value on a channel that AWS ties to the workload.** KMS has no condition key for a task or a MicroVM. With one role for all Nodes, any of them could open an envelope meant for another. A policy on `aws:userid` worked in a test, but would rest on session names that AWS does not document and cuts short for a MicroVM, and a role for each launch would give everyone who launches the right to create roles.
+
+### `core/specs/04-supervision-and-updates.md` → Independent unit topology (Modify)
+
+Current text:
+
+> On Linux Nodes, each component runs as its own unprivileged systemd unit
+
+New text:
+
+> On Linux Nodes with systemd, each component runs as its own unprivileged systemd unit
 
 ### `core/specs/04-supervision-and-updates.md` → Supervision without systemd (Add)
 
@@ -494,6 +515,36 @@ New text:
 
 > - Cost reporting. `kleya launch --dry-run` and `kleya list` show size, market, disk and end time, not prices.
 > - Amazon ECS Managed Instances. They can give a container the right to mount, but they are instances that AWS runs in the operator's account, with their own capacity provider and life cycle. For that case EC2 Nodes are simpler and already work.
+
+### `architecture-principles.md` → Workspace layout (Modify)
+
+Current text:
+
+> optional `kleya-enroll-aws` (on AWS EC2 `--enrollment secret` Nodes only)
+
+New text:
+
+> optional `kleya-enroll-aws` (on AWS Nodes with `--enrollment secret` or `attested`)
+
+### `architecture-principles.md` → Runtime model (Modify)
+
+Current text:
+
+> remote Nodes (run as `kleyad.service` under systemd)
+
+New text:
+
+> remote Nodes (run as `kleyad.service` under systemd, or by `kleyad supervise` where there is no systemd)
+
+### `architecture-principles.md` → Split AWS crates (`kleya-auth-aws`, `kleya-node-aws`, `kleya-enroll-aws`) (Modify)
+
+Current text:
+
+> installed on AWS EC2 `--enrollment secret` Nodes only).
+
+New text:
+
+> installed on AWS Nodes with `--enrollment secret` or `attested` only. On the latter it uses neither the SDK nor credentials).
 
 ### `architecture-principles.md` → Dependency graph (Modify)
 
