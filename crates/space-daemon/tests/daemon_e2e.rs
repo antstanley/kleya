@@ -2681,6 +2681,36 @@ async fn commits_signed_offline_verify_once_their_attestation_is_stored_in_time(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_author_gets_a_certificate_once_the_store_can_be_reached() {
+    let mut t = Timed::plain(0xA7);
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    let cert_of = |signed| match signed {
+        SpaceIpcResponse::CommitSigned { cert_id, .. } => cert_id,
+        other => panic!("expected CommitSigned, got {other:?}"),
+    };
+    let first = cert_of(t.sign(&daemon, b"tree 1\n").await);
+
+    // The same author again changes nothing.
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 2\n").await), first);
+
+    let author = AuthorIdentity::new("Another", "another@example.com").unwrap();
+    t.auth.config.author_template = Some(author);
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    t.store.inner.set_offline(true);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 3\n").await), first);
+    t.store.inner.set_offline(false);
+    let second = cert_of(t.sign(&daemon, b"tree 4\n").await);
+    assert_ne!(second, first);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 5\n").await), second);
+
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_signing_ends_when_the_estimated_time_reaches_the_certificates_end() {
     let mut t = Timed::plain(0xA5);
     // The host's clock is an hour behind, so it would still allow signing.

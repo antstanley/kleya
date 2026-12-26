@@ -1,6 +1,6 @@
 # 07 — Error Model
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes through workspace services. [Main](../crates/kleya-cli/src/main.rs) records the display string on stderr and converts the error into a stable process exit code via [`exit_code::code_for`](../crates/kleya-cli/src/exit_code.rs).
 
@@ -26,6 +26,8 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 9 | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks required Kleya management ownership |
 | 10 | `UserAborted` | Confirmation or interactive consent declined, or not given in time |
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
+| 71 | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started |
+| 72 | `QuotaExceeded` | A quota of the account is reached. Nothing was started, and repeating does not help |
 | 74 | `Io` | Local I/O, IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed |
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; the supervised child was stopped. After a takeover, unflushed edits are quarantined; at the `strict` limit they stay in the local store |
 | 76 | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge the notice. What became of its access to Spaces does not change this code |
@@ -45,7 +47,7 @@ A frame or plugin reply that is too large, is not the expected JSON, or fails va
 
 ## Adapter boundary
 
-Out-of-process `node-provider/v1` plugins return structured `NodeProviderResponse::Error { code, message }` frames translated into `Error::PluginFailed` (`70`) or matching typed domain errors (`InstanceNotFound` / `3`, `ConfigInvalid` / `2`, `NodeWaitTimeout` / `6`, `UnmanagedNode` / `9`, `NodeWaitCancelled` / `130`). `kleya-auth-aws` maps AWS SSO/STS failures into `Error::Adapter` (`70`) or `ConfigInvalid` (`2`) without exposing AWS SDK types in `kleya-core`.
+Out-of-process `node-provider/v1` plugins return structured `NodeProviderResponse::Error { code, message }` frames translated into `Error::PluginFailed` (`70`) or matching typed domain errors (`InstanceNotFound` / `3`, `ConfigInvalid` / `2`, `NodeWaitTimeout` / `6`, `UnmanagedNode` / `9`, `CapacityUnavailable` / `71`, `QuotaExceeded` / `72`, `NodeWaitCancelled` / `130`). `kleya-auth-aws` maps AWS SSO/STS failures into `Error::Adapter` (`70`) or `ConfigInvalid` (`2`) without exposing AWS SDK types in `kleya-core`.
 
 ## Logging the error
 
@@ -62,6 +64,7 @@ The logging call records `error = %e` on stderr. The error may quote a Node, plu
 - *Classification.* **Group related causes under stable numeric exit codes and remove retired SSH-only codes (`5`, `7`).** Scripts and coding agents rely on stable categories without parsing error text.
 - *Received text in errors.* **`Error` and the received types keep the original text.** `--json` and later processing need the real value, and escaping twice would garble it.
 - *Session provider replies.* **A broken reply is 74, a refused grant is 2.** A plugin that does not follow the protocol needs repair. A refused grant needs another sign-in or configuration.
+- *Separate codes for capacity and quota.* **`71` and `72`, not `70`.** A script can try another size, market or region after the first, and must not after the second.
 - *Dedicated exit code `75` (`LeaseFenced`).* **Distinguish Space workspace epoch fencing from generic I/O failures.** Lets agent supervisors detect split-brain takeover and inspect `ws/.quarantine/` or `kleya space quarantine list` cleanly.
 - *Dedicated exit code `76` (`RevokeNotAcknowledged`).* **Distinguish a revocation the Node does not know about from one that may not have happened.** See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 - *`1` for Spaces left after `kleya node revoke`.* **Reuse the code that `kleya space revoke` has for a change with steps left.** The Node's own result comes first, so a script that knows `74` and `76` needs no change, and `0` after consent leaves no Space in which the Node was found and still has access.

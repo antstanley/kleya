@@ -8,7 +8,7 @@ This page documents opt-in verification of `kleya-node-aws` against a live AWS s
 
 ```bash
 docker run -d --rm --name kleya-floci -p 4566:4566 \
-  floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
+  floci/floci@sha256:a1e100040c3930a17ac3cf475a26688bd9c11b87ddfed37a3064259312338687
 
 KLEYA_TEST_FLOCI=1 KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566 \
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_SESSION_TOKEN=test \
@@ -32,7 +32,8 @@ To run manual live checks with `kleya` + `kleya-node-aws`, the operator principa
         "ec2:DescribeInstances",
         "ec2:DescribeSecurityGroups",
         "ec2:DescribeVpcs",
-        "ec2:DescribeSubnets"
+        "ec2:DescribeSubnets",
+        "ec2:DescribeSpotInstanceRequests"
       ],
       "Resource": "*"
     },
@@ -43,7 +44,8 @@ To run manual live checks with `kleya` + `kleya-node-aws`, the operator principa
         "ec2:RunInstances",
         "ec2:TerminateInstances",
         "ec2:CreateTags",
-        "ec2:CreateSecurityGroup"
+        "ec2:CreateSecurityGroup",
+        "ec2:CancelSpotInstanceRequests"
       ],
       "Resource": "*"
     },
@@ -63,9 +65,9 @@ For `--enrollment secret` (the default), also grant `sts:GetCallerIdentity`, `ia
 
 In shared sandboxes, restrict mutations to Kleya-tagged resources:
 - `aws:RequestTag/kleya:managed = "true"` on `ec2:RunInstances` and `ec2:CreateTags`.
-- `aws:ResourceTag/kleya:managed = "true"` on `ec2:TerminateInstances`.
+- `aws:ResourceTag/kleya:managed = "true"` on `ec2:TerminateInstances` and `ec2:CancelSpotInstanceRequests`.
 
-Every instance launched by `kleya-node-aws` is tagged `kleya:managed=true` and `kleya:transport=iroh`.
+Every instance launched by `kleya-node-aws`, with its volumes, network interface and spot request, and every security group that it makes, is tagged `kleya:managed=true` and `kleya:transport=iroh`.
 
 ## Manual live smoke procedure
 

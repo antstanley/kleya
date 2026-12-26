@@ -4,7 +4,8 @@ use crate::nfs_client::kernel::MountGuard;
 use kleya_net::{bind_endpoint, close_endpoint, BusRouter, BusServer, HostIdentity};
 use space_core::{
     crypto::{
-        seal_attach_subkeys, sign_space_grant, AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
+        seal_attach_subkeys, seal_credentials, sign_space_grant, AttachSubkeys,
+        HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{first_access, InMemoryObjectStore},
     limits::IPC_VERSION_V1,
@@ -22,7 +23,14 @@ use space_daemon::{
     run::{start, RunningDaemon},
     service::DaemonOptions,
 };
-use std::{fs, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{process::Command, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +54,61 @@ pub struct Host {
     kleyad: JoinHandle<kleya_core::Result<()>>,
     cancel: CancellationToken,
     pub daemon: RunningDaemon,
+    root: HybridSigningKeyPair,
+    keys: SpaceDomainKeys,
+}
+
+/// What every part of this process has logged, at every level.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Take the log of this process, which only one test of a process can do.
+    pub fn of_process() -> Self {
+        let log = Self::default();
+        let writer = log.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .init();
+        log
+    }
+
+    pub fn contains(&self, text: &str) -> bool {
+        holds(&self.0.lock().unwrap(), text)
+    }
+}
+
+fn holds(bytes: &[u8], text: &str) -> bool {
+    bytes
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
+}
+
+/// Files below `dir` that contain `text`.
+pub fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let (path, kind) = (entry.path(), entry.file_type().unwrap());
+        if kind.is_dir() {
+            found.extend(files_with(&path, text));
+        } else if kind.is_file() && holds(&fs::read(&path).unwrap(), text) {
+            found.push(path);
+        }
+    }
+    found
 }
 
 /// Configuration of the Space `demo`, whose root key is `root`.
@@ -107,6 +170,8 @@ impl Host {
             kleyad,
             cancel,
             daemon,
+            root: HybridSigningKeyPair::generate().unwrap(),
+            keys: SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST),
         };
         host.attach(author).await;
         host
@@ -117,7 +182,8 @@ impl Host {
         answer.unwrap()
     }
 
-    async fn attach(&self, author: Option<AuthorIdentity>) {
+    /// Attach the Space with `author`, or attach it again.
+    pub async fn attach(&self, author: Option<AuthorIdentity>) {
         let enroll = SpaceIpcRequest::EnrollInfo {
             ipc_version: IPC_VERSION_V1,
         };
@@ -130,12 +196,11 @@ impl Host {
         else {
             panic!("not enrolled");
         };
-        let root = HybridSigningKeyPair::generate().unwrap();
-        let keys = SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST);
+        let (root, keys) = (&self.root, &self.keys);
         let now = SystemClock.now_unix();
         let grant = sign_space_grant(
-            &root,
-            &first_access(&keys),
+            root,
+            &first_access(keys),
             endpoint_id,
             member_public_key,
             GrantRole::Writer,
@@ -145,14 +210,14 @@ impl Host {
         );
         let grant = grant.unwrap();
         let subkeys = AttachSubkeys {
-            domain_keys: keys,
+            domain_keys: keys.clone(),
             root_public_key: root.public_key().clone(),
             s3_credentials: None,
         };
         let sealed = seal_attach_subkeys(&mlkem768_encaps_key_b64, &grant, &subkeys).unwrap();
         let attach = SpaceIpcRequest::AttachGrant {
             ipc_version: IPC_VERSION_V1,
-            config: Box::new(config(&root, author)),
+            config: Box::new(config(root, author)),
             grant: Box::new(grant),
             mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
             sealed_subkeys_b64: sealed.sealed_subkeys_b64,
@@ -161,6 +226,31 @@ impl Host {
             lease_mode: None,
         };
         assert_eq!(self.ask(&attach).await, SpaceIpcResponse::Ok);
+    }
+
+    /// Send credentials to the Space, as `kleya space creds sync` does.
+    pub async fn sync(&self, generation: u64, values: &[(&str, &str)]) {
+        let expires = SystemClock.now_unix() + 1_800;
+        let values: BTreeMap<_, _> = values.iter().copied().collect();
+        let packet = serde_json::json!({
+            "generation": generation,
+            "expires": expires,
+            "values": values,
+        });
+        let sealed = seal_credentials(
+            &self.keys,
+            &self.root,
+            self.root.space_id(),
+            generation,
+            expires,
+            &serde_json::to_vec(&packet).unwrap(),
+        );
+        let install = SpaceIpcRequest::InstallCreds {
+            ipc_version: IPC_VERSION_V1,
+            sealed: sealed.unwrap(),
+            persist_s3: false,
+        };
+        assert_eq!(self.ask(&install).await, SpaceIpcResponse::Ok);
     }
 
     /// `kleya <args>`, without any Git setting or credential of whoever runs the tests.

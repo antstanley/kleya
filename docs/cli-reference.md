@@ -106,8 +106,8 @@ Does the same as `kleya cap enable` for one capability, or for all in `capabilit
 Launch a cloud Node via the active `kleya-node-<provider>` compute plugin (`node-provider/v1`), enroll over `kleya/core/1`, and optionally attach a Space, configure machine settings, run a job, and connect.
 
 ```text
-kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
-             [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
+kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
+             [--market spot|on-demand] [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
              [--enrollment secret|fingerprint] [--machine <FILE>] [--remote-job <FILE>]
              [--space <SPACE> [--ws <WS>] [--shared-write] [--lease-mode strict|optimistic]
              [--site <LABEL>]]
@@ -117,6 +117,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
 |---|---|---|
 | `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
+| `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
 | `--connect` | Off | Open an interactive PTY login shell after bootstrap (requires a local TTY) |
 | `--wait-bootstrap` | Off | Wait for authenticated `kleya-noded` readiness even without `--connect` |
@@ -365,8 +366,10 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
 | `--vcs <MODE>` | `both` | Enabled VCS mode: `git`, `jj`, or `both` |
 | `--cache-max-gib <GIB>` | `20` | Local NVMe chunk cache LRU budget in GiB (`1..=16384`) |
 | `--no-commit-signing` | Off (signing enabled) | Disable unattended per-`(workspace, epoch)` commit signing |
-| `--author-name <NAME>` | Unset | Default commit author name (must be paired with `--author-email`) |
-| `--author-email <EMAIL>` | Unset | Default commit author email (must be paired with `--author-name`) |
+| `--author-name <NAME>` | `user.name` of your global Git settings | Commit author name (must be paired with `--author-email`). `{workspace}` becomes the name of the workspace |
+| `--author-email <EMAIL>` | `user.email` of your global Git settings | Commit author email (must be paired with `--author-name`). `{workspace}` becomes the name of the workspace |
+
+The last line on stdout is `commits are made as 'Name <email>'`, or starts with `no author` if Git has no name or no email for you, or one that commits in a Space cannot have. See [Author of commits](spaces.md#author-of-commits).
 
 ### `kleya space mount`
 
@@ -588,7 +591,7 @@ Signs commits and checks signatures for Git, which calls it like `ssh-keygen -Y`
 kleya space exec <NAME> --ws <WS> -- <ARGV>...
 ```
 
-Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already.
+Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already. It says on stderr if commits get an [invented author](spaces.md#author-of-commits).
 
 ### `kleya space gc`
 
@@ -790,6 +793,8 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
 | `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
+| `71` | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started; try later, or another size, market or zone |
+| `72` | `QuotaExceeded` | A quota of the provider account is reached. Nothing was started, and repeating does not help |
 | `74` | `Io` | Local I/O, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |

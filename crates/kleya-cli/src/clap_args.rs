@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use node_core::NODE_DISK_GIB_MAX;
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
 };
@@ -219,6 +220,13 @@ pub struct LaunchArgs {
     /// Override the compute instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
+    /// Size of the root disk in GiB [default: set by the provider, 100 on AWS]
+    #[arg(
+        long,
+        value_name = "GIB",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(NODE_DISK_GIB_MAX))
+    )]
+    pub disk: Option<u32>,
     /// Select the compute market (spot or on-demand)
     #[arg(long, value_enum)]
     pub market: Option<Market>,
