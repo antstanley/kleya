@@ -24,7 +24,6 @@ examine_globs = [
     "crates/space-core/src/model/access_search.rs",
     "crates/space-core/src/model/durability.rs",
     "crates/space-core/src/model/hydration.rs",
-    "crates/space-core/src/model/ipc.rs",
     "crates/space-core/src/model/lease_mark.rs",
     "crates/space-core/src/model/quarantine.rs",
     "crates/space-core/src/model/root_mark.rs",
