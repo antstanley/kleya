@@ -53,7 +53,7 @@ A plugin answers a line that it cannot read with `config-invalid` and `id` 0. A 
 
 ## AWS resources
 
-`kleya node provider setup aws` creates resources through direct API calls. There is one setup for each account and region, shared by all operators of that account. Names are fixed, so every host finds them without a state file. `<region>` is the region of the Nodes. IAM names contain it because IAM is global.
+`kleya node provider setup aws` creates resources through direct API calls. There is one setup for each account and region, shared by all operators of that account. Names are fixed, so every host finds them without a state file. `<region>` is always the region of the Nodes, also in the name and tags of a bucket that lies in another one. IAM names contain it because IAM is global. `<hash>` is the first 12 hexadecimal digits of `BLAKE3("kleya setup v1" || account || region)`, and `<grant>` the same length of `BLAKE3(bucket || "/" || prefix)`.
 
 | Step | Resource | Name |
 |---|---|---|
@@ -61,8 +61,12 @@ A plugin answers a line that it cannot read with `config-invalid` and `id` 0. A 
 | `node-role` | IAM role, trusted by EC2 | `kleya-node-<region>` |
 | `enrollment-policy` | Inline policy on that role | `kleya-enroll` |
 | `node-profile` | Instance profile with that role alone | `kleya-node-<region>` |
+| `space-bucket` | S3 bucket, with `--space` | `kleya-spaces-<region>-<hash>` |
+| `kleya-space-<grant>` | Inline policy on that role, for each `--space` and `--space-access` | `kleya-space-<grant>` |
 
 `--backend` names the backends to set up. The only one is `ec2`, which is also the default. The `kleya-service` security group belongs to a VPC, so the launch creates it, with its tags, in the call that makes it. A group from an earlier version of kleya has no tags. The launch goes on using it if it admits nothing.
+
+**Spaces.** `--space NAME` makes the bucket if it is missing and gives every Node of the region access to the prefix `NAME/` in it. `--space-access BUCKET/PREFIX` gives access to a bucket that exists already, in any region and from any source, and changes nothing in that bucket. A second Node region that shares the Spaces of the first uses it with the bucket of the first; `--space` there would make a bucket of its own. Without either option nothing in S3 is asked for, and access that was given before stays. `--space-region` is where a new bucket is made, by default the region of the Nodes, and needs `--space`. The plugin asks S3 where an existing bucket lies, so the option is not needed again; one that names another region is a `conflict`.
 
 ### Ownership
 
@@ -79,14 +83,18 @@ Every resource that can carry tags gets `kleya:managed=true`, `kleya:setup=v1` a
 | No alias, but a key with the tags | `update`: use the oldest such key that is enabled, or else the oldest of all, and create the alias |
 | The alias on a key without the tags, or on one that cannot seal | `conflict` |
 | An instance profile with another role in it | `conflict` |
+| A bucket that S3 refuses to the account (`403`), because it is another account's or the operator lacks `s3:ListBucket` | `conflict`. S3 does not say which |
+| The bucket with a lifecycle rule of others that would delete, archive or no longer restore objects of a Space in the plan | `conflict`. Setup does not change rules of others |
+| `--space-access` to a bucket that does not exist | `conflict`: whoever makes one of that name would get what the Nodes write |
 
-Setup compares and changes only the fields that it owns. Tags and policies that others added stay, also a key policy, which setup does not read. The tags are therefore a matter of trust: whoever may write them can offer a key or role of their own. Commands in messages name the profile of the operator, because the same names can exist in the account of another profile. Reads page to the end. An answer that cannot be read, or access that is denied, is an error and never counts as "nothing". The one exception is a key whose tags may not be read while setup looks for one without its alias: it is not kleya's, and the plan says how many there are.
+Setup compares and changes only the fields that it owns. Tags and policies that others added stay, also a key policy, which setup does not read. The bucket policy and the lifecycle rules are written as a whole, so setup reads them and writes back those of others, and the plan says if the policy has statements of others. Every S3 call except `CreateBucket` carries the expected bucket owner. The tags are therefore a matter of trust: whoever may write them can offer a key or role of their own. Commands in messages name the profile of the operator, because the same names can exist in the account of another profile. Reads page to the end. An answer that cannot be read, or access that is denied, is an error and never counts as "nothing". The one exception is a key whose tags may not be read while setup looks for one without its alias: it is not kleya's, and the plan says how many there are.
 
 ### Specified state
 
 - **Key policy:** the default one, which leaves access to IAM policies of the account.
 - **Trust policy of the role:** `sts:AssumeRole` for `ec2.amazonaws.com` alone, and in the partition `aws-cn` for `ec2.amazonaws.com.cn`.
 - **Partition:** ARNs take the partition from the caller's ARN.
+- **Bucket:** all four public access blocks, `BucketOwnerEnforced`, default encryption `SSE-S3`, a bucket policy that denies requests without TLS, versioning on, and lifecycle rules that end unfinished multipart uploads after `MULTIPART_ABORT_DAYS` (7), and delete versions `SPACE_VERSION_DAYS` (14) after something replaced or deleted them, with the delete markers that remain. No rule expires a current object, because [Spaces relies on that](../../spaces/specs/03-sparse-storage-and-s3.md#assumptions-and-open-questions).
 
 `kleya-enroll`, which lets an instance open only what was sealed for itself:
 
@@ -108,13 +116,37 @@ Setup compares and changes only the fields that it owns. Tags and policies that 
 }
 ```
 
-**What a hostile Node can do.** All Nodes of a region share the role. It reaches no AWS service apart from `kms:Decrypt` on envelopes sealed for the calling instance.
+`kleya-space-<grant>`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:<partition>:s3:::<bucket>/<prefix>/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:<partition>:s3:::<bucket>",
+      "Condition": { "StringLike": { "s3:prefix": ["<prefix>/*"] } }
+    }
+  ]
+}
+```
+
+The role has at most `SPACE_GRANTS_MAX` (16) such policies. IAM allows `ROLE_INLINE_POLICY_CHARS_MAX` (10,240) characters, without white space, for all inline policies of a role, and long names reach that earlier. The plugin counts them, also those that others added, and answers `config-invalid` before anything changes. S3 directory buckets are refused, because Spaces cannot use them.
+
+**What a hostile Node can do.** All Nodes of a region share the role. Each can read, overwrite and delete the stored objects of every Space that the role reaches, also of one that is not attached to it. Without the keys of that Space it cannot read their content or forge a record, but it can make the Space unusable. In the bucket that setup made, the versions remain, because no policy of kleya allows `s3:DeleteObjectVersion` or a change of the bucket. An administrator can restore them for `SPACE_VERSION_DAYS`. For a bucket from elsewhere, the plan says if versioning is off or cannot be read. The role reaches no other AWS service apart from `kms:Decrypt` on envelopes sealed for the calling instance.
 
 ### Applying
 
 - **Order.** A resource is created after everything that it refers to.
-- **Check again.** Before a step changes something, the plugin reads all of them again and plans anew. If the resource is already as the step would leave it, the step is done. If another action would now be needed than the one that was shown, it answers `conflict` and changes nothing. A new instance profile that lacks only its role is the rest of its own step. An `update` of the key is done only if the alias is on the key that was shown: the policy names that one.
-- **Two operators at once.** `EntityAlreadyExists`, `ConcurrentModification`, `AlreadyExistsException` and `LimitExceeded` for the role of a profile lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step reads where it points. If that is another key, the step schedules the deletion of its own after `KMS_DELETION_WINDOW_DAYS` (30) and checks the other one. If it is its own key, because the other operator found it first, the step is done.
+- **Check again.** Before a step changes something, the plugin reads all of them again and plans anew. If the resource is already as the step would leave it, the step is done. If another action would now be needed than the one that was shown, it answers `conflict` and changes nothing. A new instance profile that lacks only its role, and a new bucket that lacks only settings, are the rest of their own step. An `update` of the key is done only if the alias is on the key that was shown: the policy names that one.
+- **Two operators at once.** `EntityAlreadyExists`, `ConcurrentModification`, `AlreadyExistsException`, `BucketAlreadyOwnedByYou`, `OperationAborted` and `LimitExceeded` for the role of a profile lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step reads where it points. If that is another key, the step schedules the deletion of its own after `KMS_DELETION_WINDOW_DAYS` (30) and checks the other one. If it is its own key, because the other operator found it first, the step is done.
+- **The bucket.** `CreateBucket` carries the tags and `BucketOwnerEnforced`, and S3 blocks public access to a new bucket from the start. In `us-east-1` it answers a second call by the owner with success, so its answer proves nothing: the step reads the bucket again and checks the tags before it writes a setting. `BucketAlreadyExists` is a `conflict`. Settings that keep others out are written first, and access is given only once the bucket is as specified. S3 can refuse a name with `OperationAborted` for a while after a bucket of that name was deleted.
 - **A lost reply.** `CreateKey` has no client token, so the SDK does not repeat it. A key that exists all the same has the tags, and the next setup uses it.
 - **AWS takes time.** A new key, role or profile can be unknown for some seconds, and KMS can show an alias before the tags of its key. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60) in one step. `launch` does the same when `RunInstances` does not know the instance profile or its role yet, with the same client token. It waits up to `SECURITY_GROUP_VISIBLE_SECONDS_MAX` (30) for a new security group.
 - **Partial failure.** The message names what exists by then. A step that fails can be repeated.
@@ -156,6 +188,9 @@ The message names the size, market, region and zone, and what to change. A quota
 
 - *No state file.* **Names and tags say what exists.** A state file can be lost, can disagree with the account, and would have to be shared between operators.
 - *Tags before names.* **A resource without kleya's tags is never changed, whatever its name.** The operator can tag it and thereby hand it over.
+- *`kleya-node-aws` makes the bucket too.* **One plugin owns the whole graph.** The Node role must name the bucket, and `kleya` may not link the S3 SDK. `kleya-spaced` has that SDK, but would then need IAM or a second plan. The plugin never reads or writes an object of a Space.
+- *Versions in the bucket.* **On, for 14 days.** A Node can delete everything that the shared role reaches, and nothing else brings it back. What `kleya space gc` removes and what a lease replaces cost storage for that long.
+- *A `403` is a conflict.* **Setup does not guess whose bucket it is.** S3 gives the same answer for the bucket of another account and for a missing right. Either way nothing changes, and the plan names both.
 - *Direct API calls.* **No CloudFormation.** A stack would add its own failure states and another set of permissions.
 - *One Node role for a region.* **Not one for each Node.** A role for each launch would put `iam:CreateRole`, and with it the whole account, in the hands of everyone who launches.
 - *Fixed names for resources, configured ARNs for others.* **The environment variables are gone.** Two ways to say the same thing are enough.

@@ -1,0 +1,29 @@
+---
+source: crates/kleya-node-aws/tests/setup_requests/spaces.rs
+expression: writes
+---
+CreateBucket {
+  "Body": "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>eu-west-1</LocationConstraint><Tags><Tag><Key>kleya:managed</Key><Value>true</Value></Tag><Tag><Key>kleya:setup</Key><Value>v1</Value></Tag><Tag><Key>kleya:region</Key><Value>eu-west-1</Value></Tag></Tags></CreateBucketConfiguration>",
+  "Bucket": "kleya-spaces-eu-west-1-c990481c180c",
+  "Ownership": "BucketOwnerEnforced"
+}
+PutBucketPolicy {
+  "Body": "{\"Statement\":[{\"Action\":\"s3:*\",\"Condition\":{\"Bool\":{\"aws:SecureTransport\":\"false\"}},\"Effect\":\"Deny\",\"Principal\":\"*\",\"Resource\":[\"arn:aws:s3:::kleya-spaces-eu-west-1-c990481c180c\",\"arn:aws:s3:::kleya-spaces-eu-west-1-c990481c180c/*\"],\"Sid\":\"KleyaTlsOnly\"}],\"Version\":\"2012-10-17\"}",
+  "Bucket": "kleya-spaces-eu-west-1-c990481c180c",
+  "Owner": "111122223333"
+}
+PutBucketVersioning {
+  "Body": "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>",
+  "Bucket": "kleya-spaces-eu-west-1-c990481c180c",
+  "Owner": "111122223333"
+}
+PutBucketLifecycleConfiguration {
+  "Body": "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ID>kleya-unfinished-uploads</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule><Rule><Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration><ID>kleya-replaced-and-deleted</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><NoncurrentVersionExpiration><NoncurrentDays>14</NoncurrentDays></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>",
+  "Bucket": "kleya-spaces-eu-west-1-c990481c180c",
+  "Owner": "111122223333"
+}
+PutRolePolicy {
+  "PolicyDocument": "{\"Statement\":[{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::kleya-spaces-eu-west-1-c990481c180c/work/*\"},{\"Action\":\"s3:ListBucket\",\"Condition\":{\"StringLike\":{\"s3:prefix\":[\"work/*\"]}},\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::kleya-spaces-eu-west-1-c990481c180c\"}],\"Version\":\"2012-10-17\"}",
+  "PolicyName": "kleya-space-0cff74140f5a",
+  "RoleName": "kleya-node-eu-west-1"
+}

@@ -17,10 +17,36 @@ It shows a plan and asks before it changes anything. Run it once for each accoun
 | IAM role, for EC2 alone | `kleya-node-<region>` | The role of every Node |
 | Policy on that role | `kleya-enroll` | Lets a Node open only what was sealed for itself |
 | Instance profile | `kleya-node-<region>` | Gives the role to an instance |
+| With `--space`: an S3 bucket | `kleya-spaces-<region>-<hash>` | Stores your [Spaces](spaces.md) |
+| With `--space` or `--space-access`: a policy on the role for each | `kleya-space-<hash>` | Lets every Node of the region use one prefix of one bucket |
 
 The key costs about 1 US dollar a month, also while no Node runs. Each of its first two yearly rotations adds another dollar a month. IAM is free.
 
 Each resource has the tags `kleya:managed=true`, `kleya:setup=v1` and `kleya:region=<region>`. The security group `kleya-service` is made by the first launch in a VPC.
+
+## Storage for Spaces
+
+```bash
+kleya --region eu-west-1 node provider setup aws --space work
+```
+
+This makes the bucket if it is missing, and gives every Node of the region access to the prefix `work/` in it. Running Nodes have it at once. At the end it prints the command that makes the Space:
+
+```bash
+kleya space init work --bucket kleya-spaces-eu-west-1-<hash> --prefix work --region eu-west-1
+```
+
+`kleya space` commands do not use `--profile`. Set `AWS_PROFILE` for them. Wait 15 minutes after the bucket was made before you store anything important: S3 can take that long to [turn versioning on](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html) everywhere.
+
+- **More Spaces** share the bucket. Repeat `--space`, or run the command again with another name. A region can have 16.
+- **Another region for the bucket:** add `--space-region us-east-1` when it is made. A bucket cannot move later.
+- **A bucket that you have already**, in any region: `--space-access my-bucket/team/work` gives access to that prefix and changes nothing in the bucket. Use it also for a second region of Nodes that shares the Spaces of the first, with the bucket of the first.
+
+The bucket is private and encrypted, and refuses requests without TLS. It costs what it stores.
+
+**What a Node can do.** All Nodes of a region share one role. Each can read, replace and delete the stored objects of every Space that this role reaches, also of a Space that is not attached to it. It cannot read their content without the keys of that Space, but it can make the Space unusable. The bucket therefore keeps what was replaced or deleted for 14 days, and no Node can delete these versions. An administrator can [restore them](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RestoringPreviousVersions.html). They cost storage for that time. For a bucket of your own, the plan says if versioning is off.
+
+If somebody else already has a bucket of that name, the plan has a `conflict` and nothing changes. Make a bucket yourself and use `--space-access`.
 
 ## Look first
 
@@ -42,7 +68,7 @@ setup of provider 'aws' in 111122223333/eu-west-1, as arn:aws:iam::111122223333:
 | `keep` | Nothing to do |
 | `conflict` | Something of that name is not Kleya's. Nothing at all is changed, and the command exits `2` |
 
-A `conflict` line has the command that hands the resource over to Kleya. Run that only if nothing else uses the resource.
+A `conflict` line on something in your account has the command that hands the resource over to Kleya. Run that only if nothing else uses the resource. Kleya then changes its settings to its own.
 
 ## Pin the account
 
@@ -74,7 +100,7 @@ What was made stays, and the message names it. Run the same command again: it pl
 
 Whoever sets up can write IAM policies and pass roles, and so can do anything in the account. Let an administrator do it. Launching needs much less.
 
-Replace `ACCOUNT` and `REGION` in both policies.
+Replace `ACCOUNT` and `REGION` in both policies. `REGION` is that of the Nodes.
 
 ### To set up
 
@@ -118,6 +144,7 @@ Replace `ACCOUNT` and `REGION` in both policies.
       "Action": [
         "iam:GetRole",
         "iam:GetRolePolicy",
+        "iam:ListRolePolicies",
         "iam:CreateRole",
         "iam:TagRole",
         "iam:UpdateAssumeRolePolicy",
@@ -137,10 +164,34 @@ Replace `ACCOUNT` and `REGION` in both policies.
       "Action": "iam:PassRole",
       "Resource": "arn:aws:iam::ACCOUNT:role/kleya-*",
       "Condition": { "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:TagResource",
+        "s3:ListBucket",
+        "s3:GetBucketTagging",
+        "s3:GetBucketPublicAccessBlock",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:GetBucketOwnershipControls",
+        "s3:PutBucketOwnershipControls",
+        "s3:GetBucketPolicy",
+        "s3:PutBucketPolicy",
+        "s3:GetEncryptionConfiguration",
+        "s3:PutEncryptionConfiguration",
+        "s3:GetBucketVersioning",
+        "s3:PutBucketVersioning",
+        "s3:GetLifecycleConfiguration",
+        "s3:PutLifecycleConfiguration"
+      ],
+      "Resource": "arn:aws:s3:::kleya-spaces-*"
     }
   ]
 }
 ```
+
+The last statement is only for `--space`. For `--space-access`, also allow `s3:ListBucket` and `s3:GetBucketVersioning` on that bucket, so that the plan can say whether it keeps versions. Without them it says that it cannot tell.
 
 If two people set up at the same moment, the slower one gives up the spare key that it has just made. KMS can take [five minutes](https://docs.aws.amazon.com/kms/latest/developerguide/tag-authorization.html) to apply a condition on the tags of a new key, so that right depends on the 30 days of the deletion instead.
 
@@ -261,7 +312,7 @@ If the Nodes download [binaries of your own](nodes.md#binaries-on-first-boot) fr
 
 ## Remove everything
 
-There is no command for this yet. Terminate all Nodes of the region first. Check with `aws kms list-resource-tags` that the key is Kleya's. A key that is deleted can be brought back for 30 days: a setup in that time cancels the deletion.
+There is no command for this yet. Terminate all Nodes of the region first. These commands leave the bucket for Spaces alone. Delete it by hand once you need nothing in it. Check with `aws kms list-resource-tags` that the key is Kleya's. A key that is deleted can be brought back for 30 days: a setup in that time cancels the deletion.
 
 For another profile than the default one, run `export AWS_PROFILE=<name>` first.
 
@@ -272,7 +323,9 @@ key=$(aws kms describe-key --region $region --key-id alias/kleya-enroll \
   --query KeyMetadata.KeyId --output text)
 aws iam remove-role-from-instance-profile --instance-profile-name $name --role-name $name
 aws iam delete-instance-profile --instance-profile-name $name
-aws iam delete-role-policy --role-name $name --policy-name kleya-enroll
+for policy in $(aws iam list-role-policies --role-name $name --query PolicyNames --output text); do
+  aws iam delete-role-policy --role-name $name --policy-name "$policy"
+done
 aws iam delete-role --role-name $name
 aws kms schedule-key-deletion --region $region --key-id "$key" --pending-window-in-days 30
 aws kms delete-alias --region $region --alias-name alias/kleya-enroll

@@ -40,10 +40,12 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 ## Provider setup
 
 ```text
-kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
+kleya node provider setup <provider> [--backend NAME]... [--space NAME]... [--space-region R]
+                                     [--space-access BUCKET/PREFIX]... [--account ID]
+                                     [--dry-run] [--yes] [--json]
 ```
 
-It makes what Nodes need in the account of the operator. `--profile` and `--region` are the global flags. With them, no config file is needed. The word "account" means what the provider says it means. A provider without setup answers `config-invalid`, and the command exits `2`.
+It makes what Nodes need in the account of the operator. `--profile` and `--region` are the global flags. With them, no config file is needed. `--region` is the region of the Nodes, and `--space-region` that of the bucket for Spaces. The words "bucket" and "account" mean what the provider says they mean. A bucket, prefix or Space name with any other character than those of [`SpaceAccess` and `SetupSpec`](../../nodes/specs/canonical-types.schema.json) is refused before the plugin starts, so none can put a wildcard into a policy. A provider without setup answers `config-invalid`, and the command exits `2`.
 
 1. **Plan.** `kleya` starts the plugin and sends `setup-plan`. The plugin reads the account and answers with a `SetupPlan`: the account and region, the caller, and one `SetupStep` for each resource, in the order in which they are carried out. Reading changes nothing.
 2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`, unless `--json` needs stdout. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep` and `conflict`. Steps that cost money while idle say so.

@@ -126,7 +126,7 @@ Workspace dependency rules (dev-dependencies for in-process integration harnesse
 1. `kleya-core` depends only on `kleya-bootstrap-assets` (a thin `include_str!` crate with zero workspace dependencies) and imports no cloud SDK, `iroh`, or OS mount crate.
 2. `kleyad` (`kleya-daemon`) and `kleya-net` import zero cloud SDKs; `kleya-net` is the sole workspace crate depending on `iroh`.
 3. `kleya-cli` links only `kleya-auth-aws` (SSO + STS session auth) and zero compute provisioning SDKs (`aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, `aws-sdk-kms`), zero `iroh`, zero `space-nfs`, zero `redb`, and zero `aws-sdk-s3`.
-4. `kleya-node-aws` isolates AWS EC2/SSM/IAM/KMS provisioning and AL2023 bootstrap rendering as an out-of-process `node-provider/v1` plugin; `kleya-enroll-aws` isolates remote EC2 IMDSv2 + KMS decryption as a tiny `enroll-provider/v1` helper.
+4. `kleya-node-aws` isolates AWS EC2/SSM/IAM/KMS/S3 provisioning and AL2023 bootstrap rendering as an out-of-process `node-provider/v1` plugin, whose use of S3 is limited to creating and configuring the bucket for Spaces and never touches an object of a Space; `kleya-enroll-aws` isolates remote EC2 IMDSv2 + KMS decryption as a tiny `enroll-provider/v1` helper.
 5. `node-core` and `space-core` depend only on `kleya-core` and import zero network, cloud, or OS-mount crates; Spaces never depends on `node-core` or any compute provider plugin.
 
 ---

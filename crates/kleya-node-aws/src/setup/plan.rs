@@ -1,7 +1,11 @@
 //! The planner: from what was read, the step for each resource. It asks AWS nothing.
 
-use super::Place;
-use node_core::{SetupAction, SetupStep};
+use super::{
+    space::{self, BucketReading, Elsewhere, Wanted},
+    Place,
+};
+use crate::{AwsPluginError, Result};
+use node_core::{SetupAction, SetupStep, SpaceAccess};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -9,6 +13,8 @@ use std::collections::BTreeMap;
 pub const KEY_ALIAS: &str = "alias/kleya-enroll";
 /// Name of the inline policy with which a Node opens what was sealed for it.
 pub const ENROLL_POLICY: &str = "kleya-enroll";
+/// Length of the ID of a KMS key.
+const KEY_ID_CHARS: usize = 36;
 /// Version of the graph of resources, in the tag `kleya:setup`.
 const SETUP_VERSION: u32 = 1;
 
@@ -65,7 +71,8 @@ pub enum KeyReading {
 pub struct Role {
     pub tags: Tags,
     pub trust: Value,
-    pub enroll_policy: Option<Value>,
+    /// Its inline policies by name, also those of others. Empty if they were not read.
+    pub policies: BTreeMap<String, Value>,
 }
 
 /// The instance profile of the Nodes, as it was read.
@@ -77,20 +84,27 @@ pub struct Profile {
 }
 
 /// Everything that was read for one plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Readings {
     pub key: KeyReading,
     pub role: Option<Role>,
     pub profile: Option<Profile>,
+    /// The bucket of the setup, if a Space needs it.
+    pub bucket: Option<BucketReading>,
+    /// The other buckets that Nodes get access to.
+    pub elsewhere: BTreeMap<String, Elsewhere>,
 }
 
 /// A resource of the setup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Component {
     EnrollmentKey,
     NodeRole,
     EnrollmentPolicy,
     NodeProfile,
+    SpaceBucket,
+    /// The policy that gives access to one Space.
+    SpaceAccess(SpaceAccess),
 }
 
 impl Component {
@@ -104,38 +118,46 @@ impl Component {
 
     /// ID of its step.
     #[must_use]
-    pub const fn id(self) -> &'static str {
+    pub fn id(&self) -> String {
         match self {
-            Self::EnrollmentKey => "enrollment-key",
-            Self::NodeRole => "node-role",
-            Self::EnrollmentPolicy => "enrollment-policy",
-            Self::NodeProfile => "node-profile",
+            Self::EnrollmentKey => "enrollment-key".into(),
+            Self::NodeRole => "node-role".into(),
+            Self::EnrollmentPolicy => "enrollment-policy".into(),
+            Self::NodeProfile => "node-profile".into(),
+            Self::SpaceBucket => "space-bucket".into(),
+            Self::SpaceAccess(access) => space::policy_name(access),
         }
     }
 
-    const fn resource(self) -> &'static str {
+    const fn resource(&self) -> &'static str {
         match self {
             Self::EnrollmentKey => "kms-key",
             Self::NodeRole => "iam-role",
-            Self::EnrollmentPolicy => "iam-role-policy",
+            Self::EnrollmentPolicy | Self::SpaceAccess(_) => "iam-role-policy",
             Self::NodeProfile => "iam-instance-profile",
+            Self::SpaceBucket => "s3-bucket",
         }
     }
 
-    fn name(self, place: &Place) -> String {
+    fn name(&self, place: &Place) -> String {
         match self {
             Self::EnrollmentKey => KEY_ALIAS.into(),
             Self::NodeRole | Self::NodeProfile => place.node_role(),
             Self::EnrollmentPolicy => format!("{}/{ENROLL_POLICY}", place.node_role()),
+            Self::SpaceBucket => place.space_bucket(),
+            Self::SpaceAccess(access) => {
+                format!("{}/{}", place.node_role(), space::policy_name(access))
+            }
         }
     }
 
-    /// What it refers to, which has to be in place before it.
-    const fn needs(self) -> &'static [Self] {
+    /// What it refers to, which has to be in place before it. A bucket from elsewhere has no step.
+    const fn needs(&self) -> &'static [Self] {
         match self {
-            Self::EnrollmentKey | Self::NodeRole => &[],
+            Self::EnrollmentKey | Self::NodeRole | Self::SpaceBucket => &[],
             Self::EnrollmentPolicy => &[Self::EnrollmentKey, Self::NodeRole],
             Self::NodeProfile => &[Self::NodeRole],
+            Self::SpaceAccess(_) => &[Self::NodeRole, Self::SpaceBucket],
         }
     }
 }
@@ -148,17 +170,17 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    fn new(action: SetupAction, detail: impl Into<String>) -> Self {
+    pub(super) fn new(action: SetupAction, detail: impl Into<String>) -> Self {
         let detail = detail.into();
         Self { action, detail }
     }
 
-    fn conflict(detail: impl Into<String>) -> Self {
+    pub(super) fn conflict(detail: impl Into<String>) -> Self {
         Self::new(SetupAction::Conflict, detail)
     }
 
     /// Nothing to do, or the `changes` to a resource.
-    fn of_changes(kept: &str, changes: &[&str]) -> Self {
+    pub(super) fn of_changes(kept: &str, changes: &[&str]) -> Self {
         if changes.is_empty() {
             Self::new(SetupAction::Keep, kept)
         } else {
@@ -254,7 +276,7 @@ pub fn check_owner(tags: &Tags, region: &str) -> Result<(), NotOwn> {
 
 /// The verdict on a resource that is not kleya's, with the command that hands it over. What a
 /// newer kleya made is not handed to this one.
-fn foreign(subject: &str, why: &NotOwn, command: &str) -> Verdict {
+pub(super) fn foreign(subject: &str, why: &NotOwn, command: &str) -> Verdict {
     if *why == NotOwn::Newer {
         return Verdict::conflict(format!("{subject}{why}"));
     }
@@ -357,7 +379,7 @@ fn judge_policy(place: &Place, readings: &Readings) -> Verdict {
     if check_owner(&role.tags, &place.region).is_err() {
         return Verdict::conflict("the role that it belongs to is not kleya's");
     }
-    let Some(found) = &role.enroll_policy else {
+    let Some(found) = role.policies.get(ENROLL_POLICY) else {
         return new_policy();
     };
     let wanted = match &readings.key {
@@ -406,22 +428,54 @@ fn judge_profile(place: &Place, profile: Option<&Profile>) -> Verdict {
 }
 
 /// The step for each resource, in the order in which they are carried out.
-#[must_use]
-pub fn plan(place: &Place, readings: &Readings) -> Vec<Planned> {
-    let judge = |component| match component {
-        Component::EnrollmentKey => judge_key(place, &readings.key),
-        Component::NodeRole => judge_role(place, readings.role.as_ref()),
-        Component::EnrollmentPolicy => judge_policy(place, readings),
-        Component::NodeProfile => judge_profile(place, readings.profile.as_ref()),
+///
+/// # Errors
+///
+/// Returns [`AwsPluginError::Sdk`] only if the SDK refuses a lifecycle rule of this program.
+pub fn plan(place: &Place, wanted: &Wanted, readings: &Readings) -> Result<Vec<Planned>> {
+    let judge = |component: &Component| match component {
+        Component::EnrollmentKey => Ok(judge_key(place, &readings.key)),
+        Component::NodeRole => Ok(judge_role(place, readings.role.as_ref())),
+        Component::EnrollmentPolicy => Ok(judge_policy(place, readings)),
+        Component::NodeProfile => Ok(judge_profile(place, readings.profile.as_ref())),
+        Component::SpaceBucket => space::judge_bucket(place, wanted, readings.bucket.as_ref()),
+        Component::SpaceAccess(access) => Ok(space::judge_access(place, readings, access)),
     };
-    Component::EC2.map(|c| (c, judge(c))).into()
+    let mut components = Vec::from(Component::EC2);
+    components.extend(wanted.bucket.then_some(Component::SpaceBucket));
+    components.extend(wanted.access.iter().cloned().map(Component::SpaceAccess));
+    let verdicts = components.into_iter().map(|c| judge(&c).map(|v| (c, v)));
+    verdicts
+        .collect::<Result<_, _>>()
+        .map_err(AwsPluginError::sdk)
+}
+
+/// Check that the role of the Nodes can hold every policy of the plan.
+///
+/// # Errors
+///
+/// Returns [`AwsPluginError::ConfigInvalid`] if IAM or kleya allows no more.
+pub fn check_role_limits(place: &Place, wanted: &Wanted, readings: &Readings) -> Result<()> {
+    let arn = match &readings.key {
+        // Every ARN of a key is as long as this one.
+        KeyReading::Absent { .. } => format!(
+            "arn:{}:kms:{}:{}:key/{}",
+            place.partition,
+            place.region,
+            place.account,
+            "0".repeat(KEY_ID_CHARS)
+        ),
+        KeyReading::Aliased(key) | KeyReading::Unaliased(key) => key.arn.clone(),
+    };
+    space::check_role_limits(place, readings, wanted, &enroll_policy(&arn))
+        .map_err(AwsPluginError::ConfigInvalid)
 }
 
 /// The step as it is shown.
 #[must_use]
 pub fn shown((component, verdict): &Planned, place: &Place) -> SetupStep {
     SetupStep {
-        id: component.id().into(),
+        id: component.id(),
         action: verdict.action,
         resource: component.resource().into(),
         name: component.name(place),
@@ -444,8 +498,8 @@ pub enum Now {
     Conflict(String),
 }
 
-fn verdict_on(plan: &[Planned], component: Component) -> Option<&Verdict> {
-    let found = plan.iter().find(|(other, _)| *other == component);
+fn verdict_on<'a>(plan: &'a [Planned], component: &Component) -> Option<&'a Verdict> {
+    let found = plan.iter().find(|(other, _)| other == component);
     found.map(|(_, verdict)| verdict)
 }
 
@@ -461,15 +515,17 @@ pub fn compare((component, shown): &Planned, fresh: &[Planned]) -> Now {
     assert!(shown.action.changes(), "only such a step is carried out");
     let mut waits = None;
     for needed in component.needs() {
-        match verdict_on(fresh, *needed) {
+        match verdict_on(fresh, needed) {
             Some(verdict) if verdict.action == SetupAction::Keep => {}
+            // Only the bucket can be missing from a plan: this access is to another one.
+            None => {}
             Some(verdict) if verdict.action == SetupAction::Conflict => {
                 return Now::Conflict(format!("{}: {}", needed.id(), verdict.detail));
             }
             _ => waits = Some(format!("{} is not in place", needed.id())),
         }
     }
-    let Some(now) = verdict_on(fresh, *component) else {
+    let Some(now) = verdict_on(fresh, component) else {
         return Now::Conflict("it is not part of the setup any more".into());
     };
     match now.action {
@@ -483,9 +539,11 @@ pub fn compare((component, shown): &Planned, fresh: &[Planned]) -> Now {
         SetupAction::Keep => Now::Done,
         // What a new resource will be does not depend on what was read.
         SetupAction::Create if shown.action == SetupAction::Create => Now::Act,
-        // To make the profile was to add its role as well, and that is all that is left.
+        // To make the profile was to add its role as well, and to make the bucket was to
+        // configure it. That is all that is left.
         SetupAction::Update
-            if *component == Component::NodeProfile && shown.action == SetupAction::Create =>
+            if shown.action == SetupAction::Create
+                && matches!(component, Component::NodeProfile | Component::SpaceBucket) =>
         {
             Now::Act
         }

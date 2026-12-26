@@ -500,6 +500,16 @@ pub struct SetupArgs {
     /// Set up this compute backend instead of the provider's default (repeat for several)
     #[arg(long = "backend", value_name = "NAME")]
     pub backends: Vec<String>,
+    /// Make the bucket for Spaces if it is missing, and give every Node access to this Space in
+    /// it (repeat for several)
+    #[arg(long = "space", value_name = "NAME")]
+    pub spaces: Vec<String>,
+    /// Region of that bucket, if it is not to be the one of the Nodes
+    #[arg(long, value_name = "REGION")]
+    pub space_region: Option<String>,
+    /// Give every Node access to a prefix of a bucket that exists already (repeat for several)
+    #[arg(long, value_name = "BUCKET/PREFIX")]
+    pub space_access: Vec<String>,
     /// Refuse to work in any other cloud account than this one
     #[arg(long, value_name = "ID")]
     pub account: Option<String>,

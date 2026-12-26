@@ -11,6 +11,7 @@ use kleya_core::{
     Result,
 };
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 /// Most backends that one plan is made for.
 pub const SETUP_BACKENDS_MAX: usize = 8;
@@ -90,6 +91,23 @@ impl SpaceAccess {
             ));
         }
         Ok(())
+    }
+}
+
+impl FromStr for SpaceAccess {
+    type Err = kleya_core::Error;
+
+    /// Read `BUCKET/PREFIX`. No bucket has a slash in its name.
+    fn from_str(text: &str) -> Result<Self> {
+        let (bucket, prefix) = text.split_once('/').ok_or_else(|| {
+            config_invalid("name a bucket and a prefix in it, as in my-bucket/team/work")
+        })?;
+        let access = Self {
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+        };
+        access.validate()?;
+        Ok(access)
     }
 }
 

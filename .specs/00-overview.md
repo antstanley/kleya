@@ -30,7 +30,7 @@ Operators who drive agentic coding sessions across disposable cloud boxes, bare-
 ## Non-goals
 
 - Native Windows execution of the main CLI remains outside scope. The Linux CLI under WSL can use a separately packaged Windows Credential Manager helper.
-- Multi-region orchestration in a single command — one region per invocation.
+- Multi-region orchestration in a single command — one region per invocation. `kleya node provider setup` can place the bucket for Spaces in a second region.
 - Spot interruption recovery / automatic re-launch.
 - Cost reporting.
 - Legacy SSH provisioning, EC2 launch templates, local SSH keypair reconciliation, and OpenSSH daemon management (dropped as part of the Nodes clean break).

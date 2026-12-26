@@ -27,7 +27,7 @@ pub use provider::{
 pub use replay::{OpReplayRing, OP_RING_CAPACITY};
 pub use setup::{
     SetupAction, SetupDirection, SetupPlan, SetupSpec, SetupStep, SetupStepOutcome, SetupStepState,
-    SpaceAccess,
+    SpaceAccess, SETUP_DETAIL_CHARS_MAX, SETUP_NEXT_MAX,
 };
 pub use wire::{
     NodeDaemonConfig, NodeFrame, NodeReadinessProbe, NodeRequest, Payload, StreamRole, Sum,

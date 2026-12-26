@@ -1,5 +1,6 @@
 use super::*;
 use crate::identity::Identity;
+use std::borrow::Borrow;
 
 const KEY_ARN: &str = "arn:aws:kms:eu-west-1:111122223333:key/k-1";
 
@@ -32,11 +33,16 @@ fn key() -> Key {
     }
 }
 
+/// The plan of a setup without Spaces.
+fn plan(place: &Place, readings: &Readings) -> Vec<Planned> {
+    super::plan(place, &Wanted::default(), readings).unwrap()
+}
+
 fn role() -> Role {
     Role {
         tags: own_tags(),
         trust: trust_policy(&place()),
-        enroll_policy: Some(enroll_policy(KEY_ARN)),
+        policies: [(ENROLL_POLICY.to_owned(), enroll_policy(KEY_ARN))].into(),
     }
 }
 
@@ -53,6 +59,8 @@ fn complete() -> Readings {
         key: KeyReading::Aliased(key()),
         role: Some(role()),
         profile: Some(profile()),
+        bucket: None,
+        elsewhere: BTreeMap::new(),
     }
 }
 
@@ -61,17 +69,19 @@ fn empty() -> Readings {
         key: KeyReading::Absent { unreadable: 0 },
         role: None,
         profile: None,
+        bucket: None,
+        elsewhere: BTreeMap::new(),
     }
 }
 
-fn verdict_of(readings: &Readings, component: Component) -> Verdict {
+fn verdict_of(readings: &Readings, component: impl Borrow<Component>) -> Verdict {
     let plan = plan(&place(), readings);
-    verdict_on(&plan, component).unwrap().clone()
+    verdict_on(&plan, component.borrow()).unwrap().clone()
 }
 
 /// Check the action for `component`, and that its detail has `part`.
 #[track_caller]
-fn expect(readings: &Readings, component: Component, action: SetupAction, part: &str) {
+fn expect(readings: &Readings, component: impl Borrow<Component>, action: SetupAction, part: &str) {
     let verdict = verdict_of(readings, component);
     assert_eq!(verdict.action, action, "{}", verdict.detail);
     assert!(verdict.detail.contains(part), "{part}: {}", verdict.detail);
@@ -84,8 +94,8 @@ fn an_empty_account_gets_everything_in_order() {
     let steps = serde_json::to_string_pretty(&steps).unwrap();
     insta::assert_snapshot!("plan_for_an_empty_account", steps);
     for (at, (component, _)) in plan.iter().enumerate() {
-        let before = |needed| plan[..at].iter().any(|(other, _)| *other == needed);
-        assert!(component.needs().iter().all(|needed| before(*needed)));
+        let before = |needed: &Component| plan[..at].iter().any(|(other, _)| other == needed);
+        assert!(component.needs().iter().all(before));
     }
 }
 
@@ -175,7 +185,7 @@ fn a_foreign_resource_is_a_conflict_that_names_the_way_on() {
     let key = Component::EnrollmentKey;
     expect(
         &readings,
-        key,
+        &key,
         SetupAction::Conflict,
         "aws kms tag-resource",
     );
@@ -276,7 +286,7 @@ fn keys_that_cannot_be_read_are_named() {
     let mut readings = empty();
     readings.key = KeyReading::Absent { unreadable: 3 };
     let component = Component::EnrollmentKey;
-    expect(&readings, component, SetupAction::Create, "3 keys");
+    expect(&readings, &component, SetupAction::Create, "3 keys");
     let unnamed = verdict_of(&empty(), component);
     assert!(!unnamed.detail.contains("cannot be read"));
 }
@@ -286,7 +296,8 @@ fn another_policy_or_a_missing_role_is_an_update() {
     let mut readings = complete();
     if let Some(role) = &mut readings.role {
         role.trust = json!({"Statement": []});
-        role.enroll_policy = Some(enroll_policy("arn:aws:kms:eu-west-1:111122223333:key/k-2"));
+        let other = enroll_policy("arn:aws:kms:eu-west-1:111122223333:key/k-2");
+        role.policies.insert(ENROLL_POLICY.into(), other);
     }
     let update = SetupAction::Update;
     expect(&readings, Component::NodeRole, update, "trust policy");
@@ -296,7 +307,7 @@ fn another_policy_or_a_missing_role_is_an_update() {
     readings.key = KeyReading::Absent { unreadable: 0 };
     expect(&readings, Component::EnrollmentPolicy, update, "replace");
     if let Some(role) = &mut readings.role {
-        role.enroll_policy = None;
+        role.policies.clear();
     }
     let policy = Component::EnrollmentPolicy;
     expect(&readings, policy, SetupAction::Create, "kms:Decrypt");
@@ -312,7 +323,7 @@ fn a_profile_holds_the_role_of_the_region_alone() {
         readings
     };
     let component = Component::NodeProfile;
-    expect(&with(&[]), component, SetupAction::Update, "add the role");
+    expect(&with(&[]), &component, SetupAction::Update, "add the role");
     let remove = "remove-role-from-instance-profile";
     expect(&with(&["other"]), component, SetupAction::Conflict, remove);
 }
@@ -431,7 +442,7 @@ fn what_a_newer_kleya_made_is_not_offered_for_a_takeover() {
         Component::NodeProfile,
     ] {
         let conflict = SetupAction::Conflict;
-        expect(&readings, component, conflict, "kleya update");
+        expect(&readings, &component, conflict, "kleya update");
         let detail = verdict_of(&readings, component).detail;
         assert!(!detail.contains("aws "), "{detail}");
     }

@@ -61,6 +61,7 @@ kleya launch --name worker \
 
 - Default enrollment is `--enrollment secret`. It needs a KMS key, an IAM role and an instance profile, which `kleya node provider setup aws` makes once for each account and region. If a launch exits `2` and names that command, show the user the plan with `--dry-run`. Use `--enrollment fingerprint` if they do not want these resources.
 - **Never run `kleya node provider setup` with `--yes` unless the user has seen the plan and agreed to it in this turn.** It changes IAM and makes a KMS key that costs about 1 US dollar a month. `--yes` also needs `--account <ID>` or `account_id` in `[providers.aws]`. After a `conflict` (exit `2`), report the line and do not run the tagging command in it by yourself: it hands a resource of somebody else to Kleya. There is no `teardown` command yet.
+- For a Space on EC2 Nodes, `kleya node provider setup aws --space <name>` also makes a private S3 bucket and gives every Node of the region access to the prefix `<name>/`. It prints the `kleya space init` command to run next. `--space-access <bucket>/<prefix>` does the second part for a bucket that exists already. Tell the user that all Nodes of a region share this access, also to Spaces that are not attached to them.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
   kleya node enroll studio --endpoint <64-HEX> --fingerprint <64-HEX> --node-kind macos

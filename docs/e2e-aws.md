@@ -22,7 +22,7 @@ AWS_REGION=eu-west-1 \
 
 ## Setup and secret enrollment
 
-Use a sandbox account and a region without a setup. Setting up needs only `kleya` and a `kleya-node-aws` of the same commit in `bin_dir`. For the launches, a `kleya` that is not a release also needs [binaries of the same commit](nodes.md#binaries-on-first-boot). `admin` is a profile that may do everything, `setup` and `launch` have only the policies above.
+Use a sandbox account and a region without a setup. Setting up needs only `kleya` and a `kleya-node-aws` of the same commit in `bin_dir`. For the launches, a `kleya` that is not a release also needs [binaries of the same commit](nodes.md#binaries-on-first-boot), which that page also says how to upload. `admin` is a profile that may do everything, `setup` and `launch` have only the policies above.
 
 ```bash
 region=<region>

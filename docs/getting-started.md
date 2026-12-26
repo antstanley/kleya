@@ -200,7 +200,7 @@ kleya node provider setup aws
 kleya launch --name dev --wait-bootstrap
 ```
 
-See [AWS Setup](aws-setup.md) for what it makes and which permissions it needs.
+See [AWS Setup](aws-setup.md) for what it makes and which permissions it needs. With `--space work` it also makes a bucket for [Spaces](aws-setup.md#storage-for-spaces) and gives your Nodes access to it.
 
 ### Option B: Enroll a bare-metal Linux, macOS, or container Node
 

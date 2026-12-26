@@ -26,6 +26,12 @@ pub const SECURITY_GROUP_VISIBLE_SECONDS_MAX: u64 = 30;
 pub const KMS_DELETION_WINDOW_DAYS: i32 = 30;
 /// Most customer keys that KMS allows in one account and region.
 pub const KMS_KEYS_MAX: usize = 100_000;
+/// Days until S3 deletes the parts of an upload that nobody finished.
+pub const MULTIPART_ABORT_DAYS: i32 = 7;
+/// Days for which an object of a Space can be restored after something replaced or deleted it.
+pub const SPACE_VERSION_DAYS: i32 = 14;
+/// Most characters without white space that IAM allows in all inline policies of a role.
+pub const ROLE_INLINE_POLICY_CHARS_MAX: usize = 10_240;
 
 const _: () = assert!(SECURITY_GROUP_VISIBLE_SECONDS_MAX <= IAM_PROPAGATION_SECONDS_MAX);
 // What KMS accepts.

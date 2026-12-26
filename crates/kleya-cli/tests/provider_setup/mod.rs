@@ -188,6 +188,44 @@ fn a_dry_run_shows_the_plan_on_stdout_and_changes_nothing() {
 }
 
 #[test]
+fn the_options_for_spaces_reach_the_provider() {
+    let lab = three();
+    let args = "--dry-run --space work --space play --space-region us-east-1 \
+        --space-access my-bucket/team/work --space-access other/dev";
+    let (code, _, stderr) = lab.run(&args.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(code, 0, "{stderr}");
+    let spec = &lab.requests()[0]["spec"];
+    assert_eq!(spec["spaces"], json!(["work", "play"]));
+    assert_eq!(spec["space_region"], "us-east-1");
+    let access = json!([
+        {"bucket": "my-bucket", "prefix": "team/work"},
+        {"bucket": "other", "prefix": "dev"},
+    ]);
+    assert_eq!(spec["space_access"], access);
+}
+
+#[test]
+fn a_name_that_could_widen_a_policy_never_reaches_the_provider() {
+    for args in [
+        ["--space-access", "my-bucket"],
+        ["--space-access", "my-bucket/"],
+        ["--space-access", "my-bucket/*"],
+        ["--space-access", "my-*/work"],
+        ["--space-access", "my-bucket/w?rk"],
+        ["--space-access", "my-bucket/${aws:username}"],
+        ["--space-access", "my-bucket/wo\"rk"],
+        ["--space-access", "s3://my-bucket/work"],
+        ["--space", "*"],
+        ["--space", "team/work"],
+    ] {
+        let lab = three();
+        let (code, stdout, stderr) = lab.run(&args);
+        assert_eq!((code, stdout.as_str()), (2, ""), "{args:?}: {stderr}");
+        assert_eq!(lab.asked(), [] as [String; 0], "{args:?}");
+    }
+}
+
+#[test]
 fn a_plan_without_changes_asks_nothing() {
     let lab = Lab::new(&[step("key", "keep")]);
     let (code, stdout, stderr) = lab.run(&[]);

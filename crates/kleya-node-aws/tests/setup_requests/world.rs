@@ -1,10 +1,11 @@
 //! The part of an AWS account that a setup reads and changes, in memory.
 
+use crate::buckets::Buckets;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 
 pub const ACCOUNT: &str = "111122223333";
-/// Keys on one page of `ListKeys`.
+/// Entries on one page of a list.
 const PAGE: usize = 2;
 
 pub type Tags = BTreeMap<String, String>;
@@ -54,6 +55,7 @@ pub struct World {
     pub aliases: BTreeMap<String, String>,
     pub roles: BTreeMap<String, Role>,
     pub profiles: BTreeMap<String, Profile>,
+    pub buckets: Buckets,
     /// What happens to the next calls of an action.
     pub faults: BTreeMap<&'static str, VecDeque<Option<Fault>>>,
     /// Name and parameters of each call.
@@ -72,12 +74,12 @@ pub fn own_tags(region: &str) -> Tags {
 }
 
 pub fn is_write(action: &str) -> bool {
-    !["Get", "List", "Describe"]
+    !["Get", "List", "Describe", "Head"]
         .iter()
         .any(|verb| action.starts_with(verb))
 }
 
-fn text<'a>(params: &'a Value, name: &str) -> &'a str {
+pub fn text<'a>(params: &'a Value, name: &str) -> &'a str {
     params[name].as_str().unwrap_or_default()
 }
 
@@ -151,6 +153,7 @@ impl World {
         }
         let reply = self.kms(action, region, params);
         let reply = reply.or_else(|| self.iam(action, params));
+        let reply = reply.or_else(|| self.buckets.answer(action, region, params));
         let reply = reply.or_else(|| ec2(action));
         if fault == Some(Fault::Lost) {
             return Err(Fault::Lost);
@@ -259,6 +262,10 @@ impl World {
                 Ok(json!({"RoleName": role_name, "PolicyName": policy_name,
                     "PolicyDocument": document}))
             }),
+            "ListRolePolicies" => role.map(|role| {
+                let names: Vec<_> = role.policies.keys().cloned().collect();
+                page_of(&names, text(params, "Marker"))
+            }),
             "GetInstanceProfile" => {
                 profile.map(|found| json!({"InstanceProfile": shown_profile(&profile_name, found)}))
             }
@@ -301,6 +308,17 @@ impl World {
             _ => return None,
         })
     }
+}
+
+/// A page of the names of policies, as IAM shows them.
+fn page_of(names: &[String], marker: &str) -> Value {
+    let start = marker.parse().unwrap_or(0);
+    let end = names.len().min(start + PAGE);
+    let mut page = json!({"PolicyNames": names[start..end], "IsTruncated": end < names.len()});
+    if end < names.len() {
+        page["Marker"] = json!(end.to_string());
+    }
+    page
 }
 
 /// The image and the subnet of a launch, which are all that a dry run asks EC2 for.

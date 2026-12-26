@@ -125,6 +125,15 @@ The variables `KLEYA_AWS_ENROLLMENT_*` of earlier versions have no effect any mo
 
 A resource with a name that Kleya uses does not have Kleya's tags, or holds something else. Nothing was changed. The `conflict` line says what is wrong and which command resolves it. Hand a resource over to Kleya only if nothing else uses it.
 
+For `s3-bucket`:
+
+- `S3 refuses it to account …` means that another account has a bucket of this name, or that you may not read yours. With the rights [for a setup](aws-setup.md#to-set-up), it is the former. Make a bucket of your own and use `--space-access`.
+- `its lifecycle rule … deletes objects by their age` and the like mean that somebody added a rule that would destroy a Space. Remove or disable that rule.
+
+### `another setup works on it, or AWS has not finished an earlier change to it` (exit `2`)
+
+Two setups ran at the same time, or a bucket of that name was deleted a short while ago. S3 can refuse the name for an hour or more. Run the command again later.
+
 ### A setup step failed (exit `70`, `74` or `2`)
 
 What was made before stays, and the message names it. For `AccessDenied`, compare your rights with [those for a setup](aws-setup.md#to-set-up). Then run the command from the message, which does the rest.

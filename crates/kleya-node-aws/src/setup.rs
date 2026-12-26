@@ -6,6 +6,8 @@
 mod iam;
 mod kms;
 pub(crate) mod plan;
+mod s3;
+mod space;
 
 use crate::{
     config::AwsProviderConfig,
@@ -15,10 +17,12 @@ use crate::{
     AwsPluginError, Result,
 };
 use aws_config::SdkConfig;
-use kleya_core::util::shell_word;
+use kleya_core::{model::region::Region, util::shell_word};
 use kms::Depth;
-use node_core::{SetupAction, SetupDirection, SetupPlan, SetupSpec};
+use node_core::{SetupAction, SetupDirection, SetupPlan, SetupSpec, SpaceAccess, SETUP_NEXT_MAX};
 use plan::{check_owner, compare, KeyReading, KeyState, NotOwn, Now, Planned, Readings};
+use space::{BucketReading, Wanted};
+use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 
 /// The backend that this version can set up.
@@ -75,6 +79,20 @@ impl Place {
         format!("kleya-node-{}", self.region)
     }
 
+    /// Name of the bucket for the Spaces of these Nodes. The names of buckets are global, so it
+    /// has a hash of the account, which says nothing to somebody who does not know the account.
+    #[must_use]
+    pub fn space_bucket(&self) -> String {
+        let hash = space::short_hash(&format!("kleya setup v1{}{}", self.account, self.region));
+        format!("kleya-spaces-{}-{hash}", self.region)
+    }
+
+    /// ARN of a bucket, which names neither its account nor its region.
+    #[must_use]
+    pub fn bucket_arn(&self, bucket: &str) -> String {
+        format!("arn:{}:s3:::{bucket}", self.partition)
+    }
+
     /// EC2, as a trust policy of this partition names it.
     #[must_use]
     pub fn ec2_principal(&self) -> &'static str {
@@ -90,6 +108,8 @@ impl Place {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Acted {
     Done,
+    /// The resource is made, and what else the step does needs a reading of it.
+    Partly,
     /// Another operator was faster. A new reading shows what is left.
     LookAgain,
 }
@@ -109,12 +129,14 @@ pub struct Setup {
     place: Place,
     kms: aws_sdk_kms::Client,
     iam: aws_sdk_iam::Client,
+    s3: s3::Storage,
 }
 
 /// A plan that was shown, with what it takes to carry it out.
 #[derive(Debug, Clone)]
 pub struct Prepared {
     setup: Setup,
+    wanted: Wanted,
     planned: Vec<Planned>,
 }
 
@@ -124,8 +146,20 @@ fn check_spec(spec: &SetupSpec, cfg: &AwsProviderConfig) -> Result<()> {
     if spec.direction != SetupDirection::Setup {
         return refused("this kleya-node-aws cannot tear down");
     }
-    if !spec.spaces.is_empty() || !spec.space_access.is_empty() || spec.space_region.is_some() {
-        return refused("this kleya-node-aws cannot set up storage for Spaces");
+    if let Some(region) = &spec.space_region {
+        if spec.spaces.is_empty() {
+            return refused(
+                "--space-region is for the bucket that --space makes: add --space NAME",
+            );
+        }
+        Region::new(region.as_str())?;
+    }
+    let directory = |access: &&SpaceAccess| {
+        let name = access.bucket.as_str();
+        name.ends_with("--x-s3") || name.ends_with("--xa-s3")
+    };
+    if spec.space_access.iter().any(|access| directory(&access)) {
+        return refused("Spaces cannot use an S3 directory bucket");
     }
     if let Some(other) = spec.backends.iter().find(|name| *name != BACKEND_EC2) {
         return Err(AwsPluginError::ConfigInvalid(format!(
@@ -140,6 +174,52 @@ fn check_spec(spec: &SetupSpec, cfg: &AwsProviderConfig) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// What `spec` asks for Spaces at `place`.
+fn wanted(place: &Place, spec: &SetupSpec) -> Wanted {
+    let own = spec.spaces.iter().map(|name| SpaceAccess {
+        bucket: place.space_bucket(),
+        prefix: name.clone(),
+    });
+    let mut access = Vec::new();
+    for one in own.chain(spec.space_access.iter().cloned()) {
+        if !access.contains(&one) {
+            access.push(one);
+        }
+    }
+    Wanted {
+        bucket: !spec.spaces.is_empty(),
+        region: spec.space_region.clone(),
+        access,
+    }
+}
+
+/// The commands that make the Spaces, in at most `room` lines.
+fn space_lines(place: &Place, region: &str, spec: &SetupSpec, room: usize) -> Vec<String> {
+    assert!(room >= 3, "a line for each kind of advice");
+    let bucket = place.space_bucket();
+    let init = |name: &str| {
+        format!("  kleya space init {name} --bucket {bucket} --prefix {name} --region {region}")
+    };
+    let mut lines = Vec::new();
+    if spec.spaces.is_empty() {
+        return lines;
+    }
+    if let Some(profile) = &place.profile {
+        // `kleya space` has no use for --profile.
+        let profile = shell_word(profile);
+        lines.push(format!(
+            "commands for Spaces take the profile from the shell: export AWS_PROFILE={profile}"
+        ));
+    }
+    lines.push("to make each new Space, run:".to_owned());
+    if spec.spaces.len() + lines.len() <= room {
+        lines.extend(spec.spaces.iter().map(|name| init(name)));
+    } else {
+        lines.push(init("NAME"));
+    }
+    lines
 }
 
 /// What an operator does after the setup.
@@ -184,21 +264,36 @@ pub async fn prepare(
     check_spec(spec, cfg)?;
     let pin = spec.account.as_deref().or(cfg.account_id.as_deref());
     let identity = identity::resolve(sdk, pin).await?;
-    let setup = Setup::new(
-        sdk,
-        Place::of(&identity, &cfg.region, cfg.profile.as_deref()),
-    );
-    let planned = plan::plan(&setup.place, &setup.read().await?);
+    let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
+    let setup = Setup::new(sdk, place);
+    let wanted = wanted(&setup.place, spec);
+    let readings = setup.read(&wanted).await?;
+    let planned = plan::plan(&setup.place, &wanted, &readings)?;
+    if !wanted.access.is_empty() {
+        plan::check_role_limits(&setup.place, &wanted, &readings)?;
+    }
     let steps = planned.iter().map(|step| plan::shown(step, &setup.place));
+    let mut next = next_lines(&setup.place, cfg);
+    let bucket_region = match &readings.bucket {
+        Some(BucketReading::Found(bucket)) => &bucket.region,
+        _ => wanted.region.as_ref().unwrap_or(&setup.place.region),
+    };
+    let room = SETUP_NEXT_MAX - next.len();
+    next.extend(space_lines(&setup.place, bucket_region, spec, room));
     let shown = SetupPlan {
         scope: setup.place.scope(),
         caller: identity.arn,
         steps: steps.collect(),
-        next: next_lines(&setup.place, cfg),
+        next,
     };
     let shown = shown.fitted();
     shown.validate()?;
-    Ok((Prepared { setup, planned }, shown))
+    let prepared = Prepared {
+        setup,
+        wanted,
+        planned,
+    };
+    Ok((prepared, shown))
 }
 
 impl Setup {
@@ -206,6 +301,7 @@ impl Setup {
     #[must_use]
     pub fn new(sdk: &SdkConfig, place: Place) -> Self {
         Self {
+            s3: s3::Storage::new(sdk, &place),
             place,
             kms: aws_sdk_kms::Client::new(sdk),
             iam: aws_sdk_iam::Client::new(sdk),
@@ -218,8 +314,24 @@ impl Setup {
         &self.place
     }
 
-    async fn read(&self) -> Result<Readings> {
+    async fn read(&self, wanted: &Wanted) -> Result<Readings> {
+        let own = self.place.space_bucket();
+        let bucket = if wanted.bucket {
+            Some(Box::pin(self.s3.read(&own)).await?)
+        } else {
+            None
+        };
+        let mut elsewhere = BTreeMap::new();
+        for access in &wanted.access {
+            let name = &access.bucket;
+            if (wanted.bucket && *name == own) || elsewhere.contains_key(name) {
+                continue;
+            }
+            elsewhere.insert(name.clone(), Box::pin(self.s3.look_elsewhere(name)).await?);
+        }
         Ok(Readings {
+            bucket,
+            elsewhere,
             key: kms::read(&self.kms, &self.place, Depth::Setup).await?,
             role: iam::read_role(&self.iam, &self.place, true).await?,
             profile: iam::read_profile(&self.iam, &self.place).await?,
@@ -286,6 +398,7 @@ impl Setup {
     async fn act(
         &self,
         (component, verdict): &Planned,
+        wanted: &Wanted,
         readings: &Readings,
         patience: Patience<'_>,
     ) -> Result<Acted> {
@@ -298,11 +411,27 @@ impl Setup {
             C::NodeRole if creates => iam::create_role(iam, place).await,
             C::NodeRole => iam::update_role(iam, place, patience).await,
             C::EnrollmentPolicy => match &readings.key {
-                KeyReading::Aliased(key) => iam::put_policy(iam, place, &key.arn, patience).await,
+                KeyReading::Aliased(key) => {
+                    let policy = plan::enroll_policy(&key.arn);
+                    iam::put_policy(iam, place, plan::ENROLL_POLICY, &policy, patience).await
+                }
                 _ => Ok(Acted::LookAgain),
             },
             C::NodeProfile if creates => iam::create_profile(iam, place, patience).await,
             C::NodeProfile => iam::add_role(iam, place, patience).await,
+            C::SpaceBucket => {
+                let name = place.space_bucket();
+                if let Some(BucketReading::Found(bucket)) = &readings.bucket {
+                    self.s3.configure(place, &name, bucket, patience).await
+                } else {
+                    let region = wanted.region.as_ref().unwrap_or(&place.region);
+                    self.s3.create(place, &name, region).await
+                }
+            }
+            C::SpaceAccess(access) => {
+                let policy = space::space_policy(place, access);
+                iam::put_policy(iam, place, &component.id(), &policy, patience).await
+            }
         }
     }
 }
@@ -336,7 +465,7 @@ impl Prepared {
         // Set once another operator is known to work on the same resource.
         let mut raced = false;
         loop {
-            let readings = match self.setup.read().await {
+            let readings = match self.setup.read(&self.wanted).await {
                 Ok(readings) => readings,
                 // A new key is not known everywhere yet.
                 Err(AwsPluginError::Timeout(why)) => {
@@ -347,7 +476,7 @@ impl Prepared {
                 }
                 Err(err) => return Err(err),
             };
-            let fresh = plan::plan(&self.setup.place, &readings);
+            let fresh = plan::plan(&self.setup.place, &self.wanted, &readings)?;
             let why = match compare(step, &fresh) {
                 Now::Done => return Ok(()),
                 Now::Conflict(why) => return Err(changed(&why)),
@@ -357,8 +486,10 @@ impl Prepared {
                 Now::Act => {
                     let now = fresh.iter().find(|(component, _)| *component == step.0);
                     let now = now.unwrap_or(step);
-                    match self.setup.act(now, &readings, patience).await? {
+                    let acted = Box::pin(self.setup.act(now, &self.wanted, &readings, patience));
+                    match acted.await? {
                         Acted::Done => return Ok(()),
+                        Acted::Partly => "it is made, and does not show yet".to_owned(),
                         Acted::LookAgain => {
                             raced = true;
                             BUSY.to_owned()
@@ -374,7 +505,8 @@ impl Prepared {
     }
 }
 
-const BUSY: &str = "another setup works on it";
+/// S3 also says so for up to an hour after a bucket of the same name was deleted.
+const BUSY: &str = "another setup works on it, or AWS has not finished an earlier change to it";
 
 fn changed(why: &str) -> AwsPluginError {
     AwsPluginError::Conflict(format!(

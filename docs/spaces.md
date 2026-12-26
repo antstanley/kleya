@@ -56,6 +56,8 @@ Records in the bucket are judged by the time at which the store received them, s
 
 S3 directory buckets (names ending in `--x-s3` or `--xa-s3`) cannot be used, because renaming an object there keeps its old modification time. `kleya space init` refuses them with exit `2`. On Tigris, use a single-region or multi-region bucket: where reads can be briefly out of date, an operation may fail and succeed when repeated.
 
+On AWS, `kleya node provider setup aws --space <name>` [makes a bucket](aws-setup.md#storage-for-spaces) with the right settings and gives your EC2 Nodes access to it. With `--space-access <bucket>/<prefix>` it gives them access to a bucket that you have. Without it, or for other hosts:
+
 Each Node needs to read, write and delete objects under the prefix and to list the bucket. On AWS that is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `arn:aws:s3:::<bucket>/<prefix>/*`, and `s3:ListBucket` on the bucket, limited to the prefix. Do not allow deleting object versions, writing replicas, or changing bucket settings.
 
 Enable the `spaces` capability on each host that will mount the Space:

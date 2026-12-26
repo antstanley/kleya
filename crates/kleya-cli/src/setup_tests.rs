@@ -194,6 +194,10 @@ fn the_command_is_repeated_as_a_shell_reads_it() {
     let (cli, args) = parsed(&[
         "aws",
         "--backend=ec2",
+        "--space=work",
+        "--space=play",
+        "--space-region=us-east-1",
+        "--space-access=my-bucket/team/work",
         "--profile=my admin's",
         "--region=eu-west-1",
         "--account=111122223333",
@@ -202,7 +206,8 @@ fn the_command_is_repeated_as_a_shell_reads_it() {
     ]);
     let command = repeated(&args, &cli);
     let expected = r"kleya --profile 'my admin'\''s' --region eu-west-1 node provider setup aws \
-        --backend ec2 --account 111122223333 --yes --json";
+        --backend ec2 --space work --space play --space-region us-east-1 \
+        --space-access my-bucket/team/work --account 111122223333 --yes --json";
     let expected: Vec<_> = expected.split_whitespace().filter(|w| *w != r"\").collect();
     assert_eq!(command, expected.join(" "));
 }

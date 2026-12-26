@@ -114,6 +114,27 @@ kleya-spaced = { url = "https://<your-host>/kleya-spaced", sha256 = "<64-hex>" }
 - `s3://` URLs are allowed only with `--enrollment secret` (using the instance profile's `s3:GetObject` permission).
 - URLs cannot contain `'`, `@`, `?`, or `#` (no presigned query strings) and must be <= 2,048 bytes.
 
+**From a build to a Node.** Commit first. A build with uncommitted changes names its commit with `-dirty`, which does not say what is in it.
+
+1. On your workstation, build and install `kleya`, `kleyad`, `kleya-node-aws` and, for Spaces, `kleya-spaced` [from the source](getting-started.md#build-from-source) at that commit. `kleya daemon stop` ends the old `kleyad`; the next command starts the new one.
+2. Give Nodes a place to read the binaries from: `kleya node provider setup aws --space-access my-bucket/kleya-dev`.
+3. Check out the same commit on Linux, with the architecture of the Node and glibc 2.34 or older. A Node that you already have will do. There, with credentials that may write to the bucket:
+
+   ```bash
+   cargo build --release --locked
+   base=s3://my-bucket/kleya-dev/$(git rev-parse HEAD)
+   echo '[providers.aws.artifacts.arm64]'
+   for b in kleyad kleya-noded kleya kleya-enroll-aws kleya-spaced; do
+     aws s3 cp --only-show-errors "target/release/$b" "$base/$b" || break
+     sum=$(sha256sum < "target/release/$b" | cut -d' ' -f1)
+     echo "$b = { url = \"$base/$b\", sha256 = \"$sum\" }"
+   done
+   ```
+
+4. For an `x86_64` Node, write `x86_64` for `arm64`. Put the six lines that this prints into `~/.config/kleya/config.toml` in place of an earlier table, and run `kleya launch --name dev`.
+
+Repeat all steps but the second for another commit. A running Node gets a new `kleyad` and `kleya-noded` with [`kleya node update`](cli-reference.md#kleya-node-update), without a bucket. That does not replace `kleya` and `kleya-spaced` on the Node, so changes to these need a new one. Remove the table when you go back to a release.
+
 ### Enrollment modes: `secret` vs. `fingerprint`
 
 #### 1. Manual enrollment (`--enrollment fingerprint`)
