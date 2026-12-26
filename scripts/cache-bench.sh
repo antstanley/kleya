@@ -469,8 +469,8 @@ capture_input() {
   mkdir -p "$dir/many" "$dir/new"
   (cd "$dir/many" && seq 100000 | split -a 3 -l 1000 - list. &&
     for list in list.*; do mkdir "d$list" && (cd "d$list" && xargs touch <"../$list"); done)
-  (cd "$dir/new" && openssl enc -aes-256-ctr -K "$KEY" -iv "$IV" </dev/zero 2>/dev/null |
-    head -c 1073741824 | split -a 4 -b 262144 -)
+  (cd "$dir/new" && head -c 1073741824 /dev/zero | openssl enc -aes-256-ctr -K "$KEY" -iv "$IV" |
+    split -a 4 -b 262144 -)
 }
 
 list_files() { (cd "$BENCH_DIR/cache/capture" && find many -type f | with_sizes); }
