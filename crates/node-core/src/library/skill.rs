@@ -248,6 +248,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unclear_frontmatter_is_not_left_to_the_parser() {
+        for (text, reason) in [
+            ("license: a\u{7}\n", "control character"),
+            ("license: a\u{feff}\n", "control character"),
+            ("license: a\r\n", "control character"),
+            (" ---\n", "begins like its end"),
+            ("...\n", "begins like its end"),
+        ] {
+            let refused = with(text).unwrap_err().to_string();
+            assert!(refused.contains(reason), "{text:?}: {refused}");
+        }
+    }
+
+    #[test]
     fn a_yaml_bomb_is_refused() {
         let mut bomb = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
         for level in 1..12 {

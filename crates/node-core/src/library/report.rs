@@ -159,6 +159,9 @@ mod tests {
     fn a_report_is_consistent_and_printable() {
         let mut more = report(2, 1);
         more.items_total = 1;
+        let mut all = report(2, 1);
+        all.items_total = 2;
+        all.validate().unwrap();
         let mut nameless = report(0, 1);
         nameless.name = None;
         let mut hidden = report(1, 1);

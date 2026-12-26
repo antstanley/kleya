@@ -1,5 +1,7 @@
 use super::*;
-use crate::library::{assemble, LibraryFile, LibraryManifest, LibrarySources, LibraryTree};
+use crate::library::{
+    assemble, LibraryFile, LibraryManifest, LibrarySources, LibraryTree, LibraryVariable,
+};
 
 fn tree(files: &[(&str, &str)]) -> LibraryTree {
     let files = files.iter().map(|(path, text)| {
@@ -277,6 +279,22 @@ fn a_harness_that_is_not_named_gets_nothing() {
         assert!(rendered.files.contains_key(".agents/skills/a/SKILL.md"));
         assert_eq!(rendered.files.len(), count, "{harness}");
     }
+}
+
+#[test]
+fn antigravity_refuses_a_credential_by_itself() {
+    let table = |credentials: BTreeMap<_, _>| {
+        let server = Resolved::Http {
+            url: "https://a".into(),
+            headers: BTreeMap::new(),
+            credentials,
+        };
+        let name = LibraryServerName::new("a").unwrap();
+        antigravity::table(&BTreeMap::from([(name, server)]))
+    };
+    table(BTreeMap::new()).unwrap();
+    let variable = LibraryVariable::new("KLEYA_MCP_A__B").unwrap();
+    assert!(table(BTreeMap::from([("B".to_owned(), variable)])).is_err());
 }
 
 #[test]

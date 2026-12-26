@@ -317,6 +317,19 @@ fn a_package_must_be_a_neutral_plugin() {
     bad.push(mcp(
         &json!({ "a": { "type": "stdio", "command": "a", "env": { "A_TOKEN": "x" } } }),
     ));
+    for (kind, field) in [
+        ("stdio", json!({ "command": "a", "headers": {} })),
+        ("streamable-http", json!({ "url": "https://a", "args": [] })),
+        ("streamable-http", json!({ "url": "https://a", "env": {} })),
+        (
+            "streamable-http",
+            json!({ "url": "https://a", "cwd": "./a" }),
+        ),
+    ] {
+        let mut server = field;
+        server["type"] = json!(kind);
+        bad.push(mcp(&json!({ "a": server })));
+    }
     for text in bad {
         assert!(
             with_plugin(entry(), &[("mcp.json", &text)]).is_err(),

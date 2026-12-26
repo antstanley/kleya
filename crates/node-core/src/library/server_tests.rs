@@ -133,6 +133,16 @@ fn a_working_directory_stays_below_its_base() {
 }
 
 #[test]
+fn the_working_directory_of_a_plugin_is_bounded_as_a_whole() {
+    for (length, good) in [(255, true), (256, true), (257, false)] {
+        let cwd = format!("${{PLUGIN_ROOT}}/{}", "a".repeat(length - 15));
+        assert_eq!(cwd.len(), length);
+        let server = json!({ "command": "a", "cwd": cwd });
+        assert_eq!(of_plugin(server).is_ok(), good, "{length}");
+    }
+}
+
+#[test]
 fn placeholders_of_a_plugin_need_a_plugin() {
     let server = json!({
         "command": "a",
