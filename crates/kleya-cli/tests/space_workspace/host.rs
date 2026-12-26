@@ -231,6 +231,12 @@ impl Host {
 
     /// Send credentials to the Space, as `kleya space creds sync` does.
     pub async fn sync(&self, generation: u64, values: &[(&str, &str)]) {
+        let reply = self.try_sync(generation, values).await;
+        assert_eq!(reply, SpaceIpcResponse::Ok);
+    }
+
+    /// The same, with the answer of the daemon.
+    pub async fn try_sync(&self, generation: u64, values: &[(&str, &str)]) -> SpaceIpcResponse {
         let expires = SystemClock.now_unix() + 1_800;
         let values: BTreeMap<_, _> = values.iter().copied().collect();
         let packet = serde_json::json!({
@@ -251,7 +257,7 @@ impl Host {
             sealed: sealed.unwrap(),
             persist_s3: false,
         };
-        assert_eq!(self.ask(&install).await, SpaceIpcResponse::Ok);
+        self.ask(&install).await
     }
 
     /// `kleya <args>`, without any Git setting or credential of whoever runs the tests.
