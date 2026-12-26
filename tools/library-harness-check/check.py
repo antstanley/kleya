@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Run the real output of the Library adapters in real harnesses.
+
+Each harness gets an empty home directory, written by `render_library`, and a clean environment.
+Two servers record how they are started and called. Nothing logs in, and nothing outside the
+directory of --work is changed. See README.md.
+"""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import pathlib
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+SECRET = "a 'b' \"c\" $(touch pwned) `touch pwned` $HOME ${HOME} \\ *"
+# Headers hold no backquote or quote in practice, but nothing forbids them.
+ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
+WAIT_SECONDS = 45
+VARIABLES = {
+    "KLEYA_MCP_CHECK_STDIO__CHECK_TOKEN": SECRET,
+    "KLEYA_MCP_CHECK_PLUGIN__CHECK_TOKEN": SECRET,
+    "KLEYA_MCP_CHECK_HTTP__AUTHORIZATION": "Bearer " + SECRET,
+    "KLEYA_MCP_CHECK_HTTP__X_CHECK_KEY": SECRET,
+}
+
+
+def write(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(mode)
+
+
+def write_library(root, log, port):
+    """A Library with a skill, a neutral plugin and servers of every kind."""
+    token = '{ credential = "mcp-check", variable = "TOKEN" }'
+    server = json.dumps(str(HERE / "server.py"))
+    python = json.dumps(sys.executable)
+    write(root / "library.toml", f"""
+version = 1
+name = "check"
+
+[skills.check]
+path = "skills/check-skill"
+
+[mcp.check-stdio]
+command = {python}
+args = [{server}, "stdio", {json.dumps(str(log))}, "check-stdio", {json.dumps(ARGUMENT)}]
+env = {{ CHECK_LITERAL = "literal", CHECK_TOKEN = {token} }}
+cwd = "my work"
+
+[mcp.check-http]
+url = "http://127.0.0.1:{port}/credential"
+headers = {{ X-Check-Literal = "literal", X-Check-Key = {token} }}
+bearer = {token}
+harnesses = ["claude-code", "codex", "opencode", "grok"]
+
+[mcp.check-literal]
+url = "http://127.0.0.1:{port}/literal"
+headers = {{ X-Check-Literal = "literal" }}
+
+[plugins.check]
+path = "plugins/check"
+
+[plugins.check.mcp.check-plugin]
+env = {{ CHECK_TOKEN = {token} }}
+""")
+    skill = "---\nname: {0}\ndescription: Checks that a harness finds {0}.\n---\n\nSay hello.\n"
+    write(root / "skills/check-skill/SKILL.md", skill.format("check-skill"))
+    plugin = root / "plugins/check"
+    schemas = "https://agent-plugins.org/schemas/1.1.0/"
+    write(plugin / "plugin.json", json.dumps({"$schema": schemas + "plugin.schema.json", "name": "check"}))
+    write(plugin / "skills/plugin-skill/SKILL.md", skill.format("plugin-skill"))
+    entry = {
+        "type": "stdio",
+        "command": "./bin/serve",
+        "args": ["${PLUGIN_ROOT}/x", "${PLUGIN_DATA}/y"],
+    }
+    servers = {"$schema": schemas + "mcp.schema.json", "mcpServers": {"check-plugin": entry}}
+    write(plugin / "mcp.json", json.dumps(servers))
+    script = f"#!/bin/sh\nexec {sys.executable} {HERE}/server.py stdio {log} check-plugin \"$@\"\n"
+    write(plugin / "bin/serve", script, 0o700)
+
+
+class Run:
+    """One harness with its own home directory, server and log."""
+
+    def __init__(self, name, binary, options):
+        self.name = name
+        self.binary = str(pathlib.Path(binary).absolute())
+        self.root = pathlib.Path(options.work) / name
+        self.root.mkdir(parents=True)
+        self.home = self.root / "home"
+        (self.home / "my work").mkdir(parents=True)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.log = self.root / "servers.jsonl"
+        self.output = self.root / "output.txt"
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        write_library(self.root / "library", self.log, port)
+        self.state = self.root / "state"
+        subprocess.run([options.render, self.root / "library", self.home, self.state], check=True)
+        command = [sys.executable, HERE / "server.py", "http", self.log, str(port)]
+        self.http = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+        path = [str(pathlib.Path(self.binary).parent), options.path, "/usr/bin", "/bin"]
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": ":".join(filter(None, path)),
+            "TERM": "xterm-256color",
+            "LANG": "C.UTF-8",
+            "NO_COLOR": "1",
+            "DISABLE_AUTOUPDATER": "1",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            **VARIABLES,
+        }
+
+    def call(self, *args, timeout=WAIT_SECONDS):
+        """Run the harness without a terminal and return what it printed."""
+        with subprocess.Popen(
+            [self.binary, *args],
+            cwd=self.project,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        ) as process:
+            try:
+                text = process.communicate(timeout=timeout)[0]
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, 9)
+                text = process.communicate()[0] + b"\n[stopped after the time limit]"
+        text = text.decode(errors="replace")
+        with self.output.open("a") as output:
+            output.write(f"$ {self.name} {' '.join(args)}\n{text}\n")
+        return text
+
+    def records(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def wait_for(self, *servers, seconds=15):
+        """Wait until each server was started or called."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            seen = {record["server"] for record in self.records()}
+            if seen.issuperset(servers):
+                return True
+            time.sleep(0.2)
+        return False
+
+
+def claude_code(run):
+    # Print mode starts the servers, and then stops because nobody is logged in.
+    run.call("-p", "hello")
+    run.wait_for("check-stdio", "/credential", seconds=3)
+    run.call("mcp", "list")
+    return run.call("plugin", "list", "--json") + run.call("plugin", "details", "kleya-library")
+
+
+def codex(run):
+    """Ask the app server, which starts every configured server."""
+    process = subprocess.Popen(
+        [run.binary, "app-server"],
+        cwd=run.project,
+        env=run.env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    client = {"name": "kleya-check", "title": "check", "version": "1"}
+    requests = [
+        {"id": 1, "method": "initialize", "params": {"clientInfo": client}},
+        {"method": "initialized"},
+        {"id": 2, "method": "skills/list", "params": {"cwds": [str(run.project)]}},
+        {"id": 3, "method": "mcpServerStatus/list", "params": {}},
+    ]
+    text = b""
+    try:
+        for request in requests:
+            process.stdin.write(json.dumps(request).encode() + b"\n")
+            process.stdin.flush()
+        deadline = time.monotonic() + WAIT_SECONDS
+        while time.monotonic() < deadline and b'"id":3' not in text:
+            if select.select([process.stdout], [], [], 0.5)[0]:
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                text += chunk
+    finally:
+        os.killpg(process.pid, 9)
+        process.wait()
+    text = text.decode(errors="replace")
+    run.output.write_text(text)
+    return text
+
+
+def opencode_1(run):
+    run.call("mcp", "list")
+    return run.call("debug", "skill")
+
+
+def opencode_2(run):
+    try:
+        # The first answer can come before its background service has read the configuration.
+        for _ in range(4):
+            if "check-http" in run.call("mcp", "list"):
+                break
+            time.sleep(1)
+        run.wait_for("check-stdio", "check-plugin", "/credential", "/literal")
+        return run.call("api", "get", "/api/skill")
+    finally:
+        run.call("service", "stop")
+
+
+def grok(run):
+    run.call("mcp", "doctor", "--json")
+    return run.call("inspect", "--json")
+
+
+def antigravity(run):
+    run.call("mcp", "list")
+    run.wait_for("check-stdio", "/literal", seconds=3)
+    return run.call("-p", "hello", "--print-timeout", "20s")
+
+
+HARNESSES = {
+    "claude-code": claude_code,
+    "codex": codex,
+    "opencode-1": opencode_1,
+    "opencode-2": opencode_2,
+    "grok": grok,
+    "antigravity": antigravity,
+}
+
+
+def verify(run, skills):
+    """The outcome of each point: ok, FAIL with a reason, or 'not seen'."""
+    records = run.records()
+
+    def outcome(server, expected):
+        found = [r for r in records if r["server"] == server]
+        if not found:
+            return "not seen"
+        wrong = [r for r in found if any(r[key] != value for key, value in expected.items())]
+        return f"FAIL {json.dumps(wrong[0])}" if wrong else "ok"
+
+    contents = next(run.state.glob("library/*/plugins/check"), None)
+    data = run.state / "library/data/check"
+    results = {
+        "stdio, hostile value": outcome("check-stdio", {
+            "args": [ARGUMENT],
+            "cwd": str(run.home / "my work"),
+            "env": {"CHECK_TOKEN": SECRET, "CHECK_LITERAL": "literal"},
+        }),
+        "stdio of a plugin": outcome("check-plugin", {
+            "args": [f"{contents}/x", f"{data}/y"],
+            "cwd": str(contents),
+            "env": {"CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(contents), "PLUGIN_DATA": str(data)},
+        }),
+        "http, literal header": outcome("/literal", {"headers": {"X-Check-Literal": "literal"}}),
+    }
+    if run.name != "antigravity":
+        results["http, credential"] = outcome("/credential", {"headers": {
+            "Authorization": "Bearer " + SECRET,
+            "X-Check-Key": SECRET,
+            "X-Check-Literal": "literal",
+        }})
+    for skill in ("check-skill", "plugin-skill"):
+        results[f"skill {skill}"] = "ok" if skill in skills else "not seen"
+    leaked = [str(p) for p in run.root.rglob("pwned")]
+    results["no value ran as shell text"] = f"FAIL {leaked}" if leaked else "ok"
+    return results
+
+
+def check(name, binary, options):
+    run = Run(name, binary, options)
+    try:
+        version = run.call("--version").strip().splitlines()
+        skills = HARNESSES[name](run)
+        return version[-1] if version else "?", verify(run, skills)
+    finally:
+        run.http.terminate()
+        run.http.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--render", required=True, help="the built example render_library")
+    parser.add_argument("--work", required=True, help="new directory for homes, logs and output")
+    parser.add_argument("--path", default="", help="directory with node, for harnesses that need it")
+    parser.add_argument("harness", nargs="+", metavar="NAME=BINARY", help=", ".join(HARNESSES))
+    options = parser.parse_args()
+    options.render = shutil.which(options.render) or parser.error("--render is not executable")
+    options.work = str(pathlib.Path(options.work).absolute())
+    pathlib.Path(options.work).mkdir(mode=0o700)
+    chosen = dict(item.split("=", 1) for item in options.harness)
+    unknown = chosen.keys() - HARNESSES.keys()
+    if unknown:
+        parser.error(f"unknown: {', '.join(unknown)}")
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        runs = {name: pool.submit(check, name, path, options) for name, path in chosen.items()}
+    failed = False
+    for name, run in runs.items():
+        version, results = run.result()
+        print(f"{name} ({version})")
+        for point, result in results.items():
+            failed |= result != "ok"
+            print(f"  {point}: {result}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

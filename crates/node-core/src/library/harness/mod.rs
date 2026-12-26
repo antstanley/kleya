@@ -39,9 +39,11 @@ impl NodePaths {
     /// normalized, or that a harness would expand.
     pub fn new(home: &str, state_dir: &str) -> Result<Self> {
         for path in [home, state_dir] {
-            let mut parts = path.split('/');
-            let absolute = parts.next() == Some("");
-            if !absolute || parts.any(|part| matches!(part, "" | "." | "..")) {
+            let parts = path.strip_prefix('/').map(|below| below.split('/'));
+            let normal = |mut parts: std::str::Split<'_, char>| {
+                parts.all(|part| !matches!(part, "" | "." | ".."))
+            };
+            if !parts.is_some_and(normal) {
                 return Err(config_invalid(
                     "a directory of the Node is not an absolute path",
                 ));
