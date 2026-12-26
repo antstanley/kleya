@@ -596,7 +596,7 @@ Becomes:
 
 ### `07-error-model.md` → Exit-code mapping (Add)
 
-> `kleya space gc` exits `1` when it has finished with the data of the Space and only the collection of the [build cache](spaces/specs/07-build-cache.md#limits-and-collection) failed. `kleya space cache save` and `cache clear` return `Io` (74) when the bucket cannot be reached, a directory does not come to rest or a later clear is stored. A cache that fails in the background changes no exit code.
+> `kleya space gc` exits `1` when it has finished with the data of the Space and only the collection of the [build cache](spaces/specs/07-build-cache.md#limits-and-collection) failed. `kleya space cache save` and `cache clear` return `Io` (74) when the bucket cannot be reached, no cache is `ready` for `save` or, for `clear`, a later one is stored. A cache that fails in the background changes no exit code.
 
 ### `08-testing.md` → Regression coverage (Add)
 
@@ -867,7 +867,6 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
 
 ---
 
-
 ## Implementation notes
 
 ### Measurements
@@ -929,7 +928,6 @@ This repository turns incremental compilation off, so its own crates are cached 
 **With the build directory outside the workspace**, as [Packages outside the mount](2026-12-26-packages_outside_the_mount.md) has it: after a build of `kleya-enroll-aws` in one workspace on the local disk (34.3 s), one in another workspace had 567 hits of 567 and took 6.9 s. `SCCACHE_BASEDIRS` had the directory of each workspace outside. One run each.
 
 **Not measured:** macOS, a host far from the bucket or the registries, a restore on a second Node, writing to the bucket, and packlets of ten real captures. After an edit with `SCCACHE_ALLOW_INCREMENTAL=1` there is nothing to capture.
-
 
 ### Order of the work
 
@@ -1002,12 +1000,12 @@ Checked on 2026-12-26:
 
 - *One page for the mechanism.* **`07-build-cache.md` holds it, and the other pages only point there.** The cache shares formats with the Space but none of its guarantees, and a reader of the storage page should not have to separate the two.
 - *A directory and no server.* **The cache is restored and captured as a whole.** The first draft had an HTTP endpoint on the loopback address for `sccache`. It is gone because another user of the host could have answered in its place, and because a slow bucket would have delayed each crate by itself.
-- *Compiled results lie unencrypted on the host while it is attached.* **This is the price of the previous decision.** The mount cannot hold them, and `sccache` cannot encrypt. They have mode `0700` and are deleted at each orderly end. The working tree of a local checkout is no better protected. An owner who does not accept it disables `compiled`.
+- *Compiled results lie unencrypted on the host while it is attached.* **This is the price of the previous decision.** The mount cannot hold them, and `sccache` cannot encrypt. They have mode `0700` and are deleted at each orderly end. The working tree of a local checkout is no better protected. An owner who does not accept it disables the cache.
 - *`sccache` is installed on every Node.* **The bootstrap script installs it, also without Spaces.** The script does not know whether a Space will be attached later, and an unused program changes nothing: only `kleya space exec` sets `RUSTC_WRAPPER`.
 - *The environment travels through `kleya space exec`.* **Programs of a Space on a Node are started by the `kleya` that every Node already has.** The alternatives were variables in `NodeRequest::Run`, which would need a protocol change, and a file that `kleya-noded` reads, which would tie Nodes to Spaces.
 - *Limited Nodes do not feed all others by default.* **A Node for a new workspace starts with what cache writers have stored, and with nothing if there is none.** This gives up part of what was asked for: the owner has to run a warming Node. Any other default would let each agent Node run code on every other one.
 - *No default for cache writing.* **The owner names each Node that fills the cache for all with `--cache-write`.** A field in `BuildCacheConfig` would save the flag for a team that trusts all its Nodes. The flag is one word, and the consequence is visible where a Node is launched.
-- *No caches of package managers.* **The owner has dropped them, with the definitions for other directories.** With a restored store, `cargo fetch`, `npm ci`, `pnpm install`, `uv sync` and `pip install` took between 51 % and 100 % of the time without one, and saved 2.6 s at most. In the mount they saved 1.6 s of 59 s at most. A host far from the registries was not measured and could gain more. `name` stays in the formats so that another cache can follow.
+- *No caches of package managers.* **The owner has dropped them, with the definitions for other directories.** With a restored store on the local disk, `cargo fetch`, `npm ci`, `pnpm install`, `uv sync` and `pip install` took between 51 % and 100 % of the time without one, and saved 2.6 s at most. `compiled` saves 114 s of 140. In the mount they saved 1.6 s of 59 s at most. A host far from the registries was not measured and could gain more. `name` stays in the formats so that another cache can follow.
 - *Incremental crates are not cached.* **`SCCACHE_ALLOW_INCREMENTAL` is `1`, as this document recommended and the orchestrator of the work chose. The owner was not asked.** A project with incremental compilation then gains 43 % on a new Node in place of 78 %. With `cache`, the first build was 20 s faster and each rebuild 1.3 s slower, so it pays only below about 16 rebuilds. Owners of short-lived Nodes can turn incremental compilation off, as this repository does. That caches the own crates of the project too.
 - *Build files lie outside the mount.* **[Packages outside the mount](2026-12-26-packages_outside_the_mount.md) decides that and comes first.** Writing them into the mount takes longer than what the cache leaves to be compiled.
 

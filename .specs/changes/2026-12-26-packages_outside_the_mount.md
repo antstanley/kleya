@@ -18,7 +18,7 @@ Every file that a program creates in the mount costs calls that wait for the dis
 | `uv sync` | 36 | 2.4 | 2.5 |
 | `cargo build` of one small program | 49.7 | | 31.5 |
 | `npm ci` | 123 | 5.0 | No such setting |
-| `pip install` | 57 | 11.0 | No such setting |
+| `pip install` | 59 | 11.0 | No such setting |
 
 A cache does not help, because writing the files is what takes the time. pnpm and uv can both keep the files elsewhere and link to them. Neither does it by default, and a user who has to find the settings first will not.
 
