@@ -43,7 +43,7 @@ fn only_files_that_the_store_has_are_deleted() {
     let expected: Vec<String> = expected
         .into_iter()
         .map(|path| {
-            if path.ends_with(".jj") {
+            if path.ends_with("/.jj") {
                 jj.clone()
             } else {
                 path

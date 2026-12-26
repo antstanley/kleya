@@ -2,7 +2,7 @@
 
 use space_core::{
     limits::COPY_FILES_MAX,
-    local_copy::{CopyProblemReason, DiskTime, FlushGate, PassOrder, PassPurpose, TreeState},
+    local_copy::{CopyProblemReason, FlushGate, PassOrder, PassPurpose, TreeState},
     model::{Blake3Digest, SpaceName, WorkspaceName},
     Result,
 };
@@ -262,7 +262,7 @@ impl Copy {
                 let what = match file.inode.ftype {
                     FType3::Dir => Stored::Dir,
                     FType3::Lnk => Stored::Link(file.inode.symlink_target.clone().unwrap()),
-                    _ => Stored::File(data),
+                    FType3::Reg => Stored::File(data),
                 };
                 stored.insert(file.path, what);
             }
@@ -389,10 +389,6 @@ pub fn git_in(dir: &Path, args: &[&str]) -> Output {
 pub fn problems(report: &Report) -> Vec<(CopyProblemReason, &str)> {
     let named = report.problems.named().iter();
     named.map(|p| (p.reason, p.path.as_str())).collect()
-}
-
-pub const fn time(seconds: i64, nanos: u32) -> DiskTime {
-    DiskTime { seconds, nanos }
 }
 
 /// A clock that a test sets.

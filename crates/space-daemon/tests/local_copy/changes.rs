@@ -3,7 +3,7 @@
 use super::local_copy_support::{dev, disk_dir, problems, set_clock, workspace, Copy, Stored};
 use nix::sys::stat::Mode;
 use space_core::{
-    limits::{COPY_PASS_GAP_FACTOR, COPY_UNSTEADY_SECONDS, FILE_BYTES_MAX},
+    limits::{COPY_UNSTEADY_SECONDS, FILE_BYTES_MAX},
     local_copy::{CopyProblemReason, PassPurpose},
     SpaceError,
 };
@@ -217,6 +217,7 @@ fn a_settled_file_is_not_read_by_a_pass_that_waits() {
 
 #[test]
 fn what_cannot_be_stored_is_named_and_does_not_hold_up_the_rest() {
+    use CopyProblemReason as Why;
     let (_dir, mut copy) = copy_with(&[("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")]);
     let root = copy.at("ws/dev");
     let at = |path: &str| root.join(path);
@@ -241,7 +242,6 @@ fn what_cannot_be_stored_is_named_and_does_not_hold_up_the_rest() {
     copy.write("ws/dev/fine", "x");
 
     let report = copy.pass();
-    use CopyProblemReason as Why;
     let mut found = problems(&report);
     found.sort_by_key(|(_, path)| *path);
     let expected = [
@@ -422,7 +422,7 @@ fn a_file_that_never_keeps_still_is_stored_after_a_while() {
     let limit = Duration::from_secs(COPY_UNSTEADY_SECONDS);
     for (time, is_stored) in [
         (Duration::ZERO, false),
-        (limit - Duration::from_nanos(1), false),
+        (limit.checked_sub(Duration::from_nanos(1)).unwrap(), false),
         (limit, true),
     ] {
         *now.lock().unwrap() = time;
@@ -439,7 +439,6 @@ fn a_file_that_never_keeps_still_is_stored_after_a_while() {
     }
     is_done.store(true, Ordering::SeqCst);
     writer.join().unwrap();
-    assert!(COPY_PASS_GAP_FACTOR > 1);
     copy.settled_pass();
     copy.assert_same();
 }
@@ -486,7 +485,7 @@ fn a_pass_ends_at_its_deadline_and_no_flush_may_follow() {
     let limit = Duration::from_secs(45);
     copy.stop.deadline = Some(limit);
     for (time, ends) in [
-        (limit - Duration::from_nanos(1), false),
+        (limit.checked_sub(Duration::from_nanos(1)).unwrap(), false),
         (limit, true),
         (limit + Duration::from_nanos(1), true),
     ] {

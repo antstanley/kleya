@@ -67,8 +67,7 @@ fn at_each_step(name: &str, from: &Path, check: impl Fn(&Path, u64) + Sync) {
             .collect();
         all.into_iter().map(|one| one.join().unwrap()).max()
     });
-    println!("{name}: {last:?} steps");
-    assert!(last.unwrap() > 5);
+    assert!(last.unwrap() > 5, "{name} has only {last:?} steps");
 }
 
 fn killed_dir() -> std::path::PathBuf {

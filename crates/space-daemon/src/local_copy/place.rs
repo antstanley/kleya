@@ -104,10 +104,7 @@ impl TreePlan {
     }
 }
 
-/// Refuse to copy more than fits. The volume keeps the reserve of the local store, which is on it
-/// as well.
-pub fn check_room(plans: &[TreePlan], space: &VolumeSpace) -> Result<()> {
-    let files: u64 = plans.iter().map(TreePlan::count).sum();
+fn check_count(files: u64) -> Result<()> {
     if files > COPY_FILES_MAX {
         return Err(SpaceError::Validation {
             reason: format!(
@@ -116,6 +113,14 @@ pub fn check_room(plans: &[TreePlan], space: &VolumeSpace) -> Result<()> {
             ),
         });
     }
+    Ok(())
+}
+
+/// Refuse to copy more than fits. The volume keeps the reserve of the local store, which is on it
+/// as well.
+pub fn check_room(plans: &[TreePlan], space: &VolumeSpace) -> Result<()> {
+    let files: u64 = plans.iter().map(TreePlan::count).sum();
+    check_count(files)?;
     let bytes = plans
         .iter()
         .fold(0_u64, |sum, plan| sum.saturating_add(plan.bytes));
@@ -444,6 +449,29 @@ impl<'p> Ahead<'p> {
         wanted.retain(|chunk| !store.has_cached_chunk(chunk));
         if !wanted.is_empty() {
             vfs.flights().prefetch(&wanted);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_copy_begins_with_at_most_a_million_files() {
+        for (files, is_allowed) in [
+            (COPY_FILES_MAX - 1, true),
+            (COPY_FILES_MAX, true),
+            (COPY_FILES_MAX + 1, false),
+        ] {
+            let checked = check_count(files);
+            assert_eq!(checked.is_ok(), is_allowed, "{files}");
+            if let Err(err) = checked {
+                assert!(matches!(err, SpaceError::Validation { .. }));
+                assert!(err.to_string().contains("1000001 files"), "{err}");
+            }
         }
     }
 }

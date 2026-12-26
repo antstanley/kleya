@@ -2,7 +2,6 @@
 
 use super::local_copy_support::{dev, disk_dir, Copy, Stored};
 use space_core::{
-    limits::COPY_FILES_MAX,
     local_copy::{PassPurpose, TreeState},
     model::{InodePayload, WorkspaceName},
     SpaceError,
@@ -68,7 +67,7 @@ fn a_tree_comes_back_as_it_was() {
     // It does not name the host any more.
     let link = Stored::text("gitdir: ../../repo/.git/worktrees/dev\n");
     assert_eq!(after.remove(".git"), Some(link));
-    assert!(after == before);
+    assert_eq!(after, before);
     assert_eq!(copy.git("ws/dev", &["branch", "--show-current"]), "dev");
     assert_eq!(times.map(|path| time(&copy, path)), was);
     for (path, expected) in [
@@ -244,7 +243,6 @@ fn a_copy_needs_room_beside_the_reserve() {
         ..space(reserve + 1, 0)
     };
     check_room(&plans, &uncounted).unwrap();
-    assert!(COPY_FILES_MAX > 2);
 }
 
 #[test]
