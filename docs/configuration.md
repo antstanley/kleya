@@ -135,7 +135,7 @@ kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-spaced-a
 | `cache_max_gib` | `20` (`1..=16384`) | Local NVMe chunk cache LRU budget in GiB |
 | `commit_signing` | `true` | Unattended per-(workspace, epoch) commit signing |
 | `credential_sources` | Copied from `[credentials]` on `init` | Per-Space `SessionSources` overrides merged on top of `[credentials]` during `kleya space creds sync` |
-| `author_template` | `null` | Optional `{ author_name, author_email }` for commits |
+| `author_template` | From the options of `space init` or your Git settings | Optional `{ author_name, author_email }` for [commits](spaces.md#author-of-commits). `{workspace}` in them becomes the name of the workspace |
 | `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
 
 When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory).

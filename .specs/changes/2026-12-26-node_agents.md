@@ -384,7 +384,7 @@ Becomes:
 
 And as a new bullet:
 
-> - **Author.** Each of name and email comes from the `git` preset if that was synced, or else from `SpaceConfig.author_template`, or else is `kleya-space-<ws>` and `<ws>@<space>.kleya.invalid`. In the last case `kleya space exec` says on stderr that commits get an invented author, and how to change that. `JJ_USER` and `JJ_EMAIL` have the values of the author.
+> - **Author.** Each of name and email comes from the `git` preset if that was synced, or else from `SpaceConfig.author_template`, or else is `kleya-space-<ws>` and `<ws>@<space>.kleya.invalid`. In the last case `kleya space exec` says on stderr that commits get an invented author, and how to change that. The operator can leave out any variable of the preset, and the one for the other role (author or committer) then stands in for it. The certificate of the signing key names the author of the Space, not that of the preset, and so does `kleya space verify-commit`. `JJ_USER` and `JJ_EMAIL` have the values of the author.
 
 ### `.specs/spaces/specs/04-mesh-and-credentials.md` → Space-attached credentials and identities (Modify)
 
@@ -522,7 +522,7 @@ Becomes:
 
 After the paragraph on `kleya space init`:
 
-> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. stdout ends with `commits are made as 'Name <email>'`, or with `no author: commits get an invented one` and the two options. `{workspace}` in either is replaced only if it was given as an option.
+> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. stdout ends with `commits are made as 'Name <email>'`, or with `no author: commits get an invented one` and the two options. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
 

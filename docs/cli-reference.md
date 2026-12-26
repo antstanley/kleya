@@ -365,8 +365,10 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
 | `--vcs <MODE>` | `both` | Enabled VCS mode: `git`, `jj`, or `both` |
 | `--cache-max-gib <GIB>` | `20` | Local NVMe chunk cache LRU budget in GiB (`1..=16384`) |
 | `--no-commit-signing` | Off (signing enabled) | Disable unattended per-`(workspace, epoch)` commit signing |
-| `--author-name <NAME>` | Unset | Default commit author name (must be paired with `--author-email`) |
-| `--author-email <EMAIL>` | Unset | Default commit author email (must be paired with `--author-name`) |
+| `--author-name <NAME>` | `user.name` of your global Git settings | Commit author name (must be paired with `--author-email`). `{workspace}` becomes the name of the workspace |
+| `--author-email <EMAIL>` | `user.email` of your global Git settings | Commit author email (must be paired with `--author-name`). `{workspace}` becomes the name of the workspace |
+
+The last line on stdout is `commits are made as 'Name <email>'`, or starts with `no author` if Git has no name or no email for you, or one that commits in a Space cannot have. See [Author of commits](spaces.md#author-of-commits).
 
 ### `kleya space mount`
 
@@ -586,7 +588,7 @@ Signs commits and checks signatures for Git, which calls it like `ssh-keygen -Y`
 kleya space exec <NAME> --ws <WS> -- <ARGV>...
 ```
 
-Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already.
+Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already. It says on stderr if commits get an [invented author](spaces.md#author-of-commits).
 
 ### `kleya space gc`
 

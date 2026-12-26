@@ -90,6 +90,7 @@ What `init` does:
    - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
    - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
 3. Invokes `kleya-spaced worker` (if installed) to sign and upload the encrypted `manifest.sealed` to S3.
+4. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings.
 
 ### Mount (`kleya space mount`)
 
@@ -531,6 +532,22 @@ When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `sp
 - **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries that turn on signing and point `gpg.ssh.program` at the `kleya` that runs `exec` and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`. It [stops `<cmd>`](#programs-in-a-workspace-that-was-lost) if the workspace is lost.
 - **`kleya space sign-commit -Y sign`** is what Git calls then, as `kleya -Y sign`. `kleya-spaced` signs the commit for the workspace in `KLEYA_SPACE` and `KLEYA_SPACE_WS` and adds an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation. The key never leaves its memory.
 - **`kleya space sign-commit -Y verify|check-novalidate|find-principals`** has `ssh-keygen` check a signature, so `git verify-commit` and `git log --show-signature` work in `kleya space exec` too.
+
+### Author of commits
+
+`kleya space exec` sets the author and committer for Git, and the user for `jj`. Name and email are looked up one by one:
+
+1. The `git` preset, if you have synced it (`kleya space creds sync work --preset git`).
+2. `author_template` in `~/.config/kleya/spaces/<name>.json`, which `space init` writes. `{workspace}` in it becomes the name of the workspace.
+3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr.
+
+To give a Space that you made earlier an author, add `author_template` to that file and mount or attach the Space again:
+
+```json
+"author_template": { "author_name": "Alice Example", "author_email": "alice@example.com" }
+```
+
+`kleya space verify-commit` prints the author that the Space has for the workspace, also if the commit was made with that of the `git` preset.
 
 Verify any commit's hybrid PQ attestation chain (works whether the Space is mounted locally or unmounted via `kleya-spaced worker`):
 
