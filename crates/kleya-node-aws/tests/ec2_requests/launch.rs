@@ -145,7 +145,7 @@ async fn a_node_with_the_binaries_of_a_release_gets_the_disk_that_was_asked_for(
     let fake = FakeEc2::answering(Vec::new());
     let refused = launch(&fake, &spec, &cfg).await.unwrap_err();
     assert_eq!(refused.code(), ProviderErrorCode::ConfigInvalid);
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), [] as [Call; 0]);
 
     let released = |binary: &str| ReleaseArtifact {
         binary: binary.into(),
