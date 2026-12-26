@@ -1,0 +1,59 @@
+---
+source: crates/kleya-node-aws/src/bootstrap.rs
+expression: user_setup(&script)
+---
+'
+set -exo pipefail
+cd "$HOME"
+
+# zsh + oh-my-zsh
+sudo chsh -s "$(which zsh)" "$(whoami)"
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
+git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
+git clone https://github.com/zsh-users/zsh-autosuggestions   ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-autosuggestions
+sed -i 's/(git)/(git zsh-autosuggestions zsh-syntax-highlighting)/g' ~/.zshrc
+
+sudo dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
+sudo dnf install -y gh
+
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+echo 'export PATH="$PATH:$HOME/.cargo/bin"' >> ~/.zshrc
+
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+nvm install 24
+
+curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+"$HOME/.cargo/bin/cargo" binstall -y --disable-telemetry --strategies crate-meta-data jj-cli
+
+sudo dnf install -y python3.12 python3.12-pip
+echo 'alias python=python3.12' >> ~/.zshrc
+echo 'alias pip=pip3.12' >> ~/.zshrc
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+
+
+# Coding harnesses. Claude Code shows its login screen, even with a token, until this is set.
+curl -fsSL https://claude.ai/install.sh | bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+python3 - <<'KLEYA_ONBOARDED' || echo 'kleya: warning: Claude Code will show its first start' >&2
+import json, os, pathlib
+path = pathlib.Path.home() / ".claude.json"
+settings = json.loads(path.read_text()) if path.exists() else {}
+settings["hasCompletedOnboarding"] = True
+new = path.with_name(".claude.json.kleya")
+new.touch(mode=0o600)
+new.write_text(json.dumps(settings, indent=2))
+os.replace(new, path)
+KLEYA_ONBOARDED
+# A Node is of use without Codex, so neither a failure nor a stall may end the bootstrap.
+# The script runs only if it arrived whole. What a killed installer leaves can fill a disk.
+work=$(mktemp -d) &&
+    curl --proto '=https' -fsSL --max-time 60 -o "$work/install.sh" https://chatgpt.com/codex/install.sh &&
+    TMPDIR="$work" PATH="$HOME/.local/bin:$PATH" CODEX_NON_INTERACTIVE=1 \
+        timeout -k 10 300 sh "$work/install.sh" </dev/null || {
+    rm -rf ~/.codex/packages/standalone/releases/.staging.* || :
+    echo 'kleya: warning: Codex was not installed' >&2
+}
+rm -rf "$work" || :

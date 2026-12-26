@@ -74,6 +74,8 @@ kleya node exec dev -- git status --short
 kleya node harness dev -- codex exec -
 kleya node harness dev --pty -- claude
 kleya node harness dev --pty --space work --ws agent-1 -- claude   # runs in ws/agent-1 on the Node
+# AWS Nodes have `claude` and `codex`. Install another harness into ~/.local/bin with a job.
+# `program 'x' not found in ...` (exit 74) lists the directories that were searched.
 
 # Start a persistent detached session via a configured RemoteMachine TerminalAdapter (e.g. Rex)
 kleya node terminal dev -- claude
