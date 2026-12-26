@@ -76,9 +76,12 @@ fn the_text_of_a_policy_says_what_it_gives_only_with_its_own_name() {
 
 #[test]
 fn access_to_the_bucket_of_the_setup_goes_before_any_other() {
-    let own = format!("{}/work", place().space_bucket());
-    // The names are hashes, so some of these would sort before it.
+    let name = |text: &str| space::policy_name(&access(text));
     let others: Vec<_> = (0..9).map(|n| format!("my-bucket/{n}")).collect();
+    let last = others.iter().map(|other| name(other)).max().unwrap();
+    // The names are hashes. This one comes after all others in the order of names.
+    let mut own = (0..1_000).map(|n| format!("{}/{n}", place().space_bucket()));
+    let own = own.find(|own| name(own) > last).unwrap();
     let mut all: Vec<_> = others.iter().map(String::as_str).collect();
     all.push(&own);
     let found = Found {
@@ -87,7 +90,7 @@ fn access_to_the_bucket_of_the_setup_goes_before_any_other() {
     };
     let judged = judge(&place(), &Asked::default(), &found);
     let ids: Vec<_> = judged.iter().map(|(piece, _)| piece.id()).collect();
-    assert_eq!(ids[0], space::policy_name(&access(&own)));
+    assert_eq!(ids[0], name(&own));
     assert_eq!(ids[10..], ["enrollment-policy", "node-role"]);
 }
 
