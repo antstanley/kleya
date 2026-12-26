@@ -7,6 +7,7 @@
 mod bench;
 mod grants;
 mod hosts;
+mod init;
 mod interrupted;
 mod lost;
 #[path = "../../../space-nfs/tests/support/mod.rs"]

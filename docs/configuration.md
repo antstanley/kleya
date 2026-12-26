@@ -63,8 +63,9 @@ region = "eu-west-1"                  # default: "eu-west-1"
 # profile = "sandbox"                 # optional AWS CLI profile; default: SDK default chain
 # endpoint_url = "http://localhost:4566" # optional custom endpoint (e.g. Floci emulator)
 instance_type = "m8g.xlarge"          # default: "m8g.xlarge"
+disk_gib = 100                        # root disk in GiB, 8-16384; default: 100
 market = "spot"                       # "spot" (default) or "on-demand"
-spot_type = "one-time"                # "one-time" (default) or "persistent"
+spot_type = "one-time"                # "one-time" (default) or "persistent"; not with market = "on-demand"
 ami_alias = "amazon-linux-2023-arm64" # "amazon-linux-2023-arm64" (default) or "amazon-linux-2023-x86_64"
 # ami_id = "ami-0123456789abcdef0"    # optional explicit AMI ID overriding ami_alias
 # subnet_id = "subnet-0123456789abcd" # optional subnet overriding default VPC lookup
@@ -138,7 +139,7 @@ kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-spaced-a
 | `author_template` | From the options of `space init` or your Git settings | Optional `{ author_name, author_email }` for [commits](spaces.md#author-of-commits). `{workspace}` in them becomes the name of the workspace |
 | `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
 
-When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory).
+When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory). `kleya space init` creates the configuration and the key and never replaces them, so edit this file to change a setting.
 
 ### Hydration rules
 

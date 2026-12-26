@@ -153,9 +153,24 @@ If no default VPC exists in the target region, either create one (`aws ec2 creat
 
 If a security group named `kleya-service` already exists in the VPC with any inbound rule (or missing unrestricted outbound IPv4 `0.0.0.0/0`), `kleya-node-aws` refuses to launch. Remove all inbound rules from `kleya-service` (or delete it so Kleya recreates it cleanly).
 
+### No capacity (exit `71`) or quota reached (exit `72`)
+
+Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.
+
+- **Exit `71` (`CapacityUnavailable`):** AWS has no room for this request now, or the subnet has no free address. Try again later, choose another `--instance-type`, pass `--market on-demand`, or set `subnet_id` to a subnet in another zone. `kleya` never tries another zone, size or market by itself. After `SpotMaxPriceTooLow` the spot request can stay open and start an instance later: run the command from the message to look for it, and cancel it.
+- **Exit `72` (`QuotaExceeded`):** Your account has reached a limit, and repeating does not help. Terminate Nodes that you do not need, choose a smaller type, or ask for an increase of the quota in the message in Service Quotas for EC2: `L-1216C47A` for on-demand and `L-34B43A08` for spot instances of the standard families (A, C, D, H, I, M, R, T, Z).
+
+### A Node "was not terminated" because of its spot request (exit `2` or `70`)
+
+`kleya terminate` cancels the spot request of a Node before it terminates the instance. AWS would otherwise answer the end of a `persistent` spot Node with a new instance. If the request cannot be read or cancelled, the Node goes on running and costing money:
+
+- **`UnauthorizedOperation`:** Allow `ec2:DescribeSpotInstanceRequests` and `ec2:CancelSpotInstanceRequests`, and repeat the command.
+- **The request lacks the tag `kleya:managed=true`:** An earlier version of Kleya made it, or somebody else did. If it is yours, run the `aws ec2 create-tags` command from the message, and repeat `kleya terminate`.
+- **The request had already started another instance:** The Node is gone, but the instance that the message names still costs money. If you do not need it, run the command from the message. That is an `aws ec2` command if the instance lacks Kleya's tags, because `kleya terminate` refuses it then (exit `9`). Afterwards repeat `kleya terminate` for the Node, which also removes its record on this host.
+
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
-- **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** Usually spot capacity exhaustion. Retry once, choose a different instance type, or pass `--market on-demand`.
+- **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** The instance started but did not reach `running` in time. Look at it with `kleya list`, and terminate it if you do not want to wait. A lack of capacity has its [own exit code](#no-capacity-exit-71-or-quota-reached-exit-72).
 - **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init` ended without errors and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
 
 ### LAN / loopback peer dialing
@@ -180,6 +195,16 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 - Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
 - **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
+
+### `this machine cannot mount a Space`
+
+`kleya space mount` exits with status 2 and signs no grant if a mount can never succeed on this Linux machine. The message gives the reason:
+
+- **`the host does not allow CAP_SYS_ADMIN`** or **`Operation not permitted`:** you are in a container or a user namespace. Mount the Space on its host instead.
+- **`the host does not allow new privileges (NoNewPrivs)`:** `kleya-spaced` was started from a sandbox, in which `sudo` does not work. Start it from an ordinary shell.
+- **`Protocol not supported`:** the kernel has no NFSv3 client. Some distributions have it in a separate package of kernel modules.
+
+`kleya-spaced` keeps this answer as long as it runs. Once you have removed the cause, run `kleya space daemon stop <SPACE>` and mount again.
 
 ### Programs or `sync` hang after a Space was unmounted by force
 
@@ -293,6 +318,17 @@ If `restore` exits `74`, its message says what is missing: the restored files ar
 ### `Ref was in a conflicted state from the last import`
 
 Two hosts have changed a branch, and `jj git export` does not write it until you have imported. Nothing is lost. Run `jj git import`, set the bookmark again and export. See [Merging a branch that has diverged](spaces.md#merging-a-branch-that-has-diverged).
+
+## `this host already has a Space` (exit `2`)
+
+`kleya space init` found a configuration (`<name>.json`), a root key (`<name>.key`), an access record (`<name>.access`) or, on macOS, a keychain item of the service `dev.kleya.space.<name>`. It names what it found and has changed nothing. A symbolic link counts too, even if it leads nowhere.
+
+- **You want to use that Space:** run `kleya space mount <name>`.
+- **You want other settings:** edit `~/.config/kleya/spaces/<name>.json`.
+- **You want a new Space:** choose another name.
+- **An earlier `init` did not finish**, for example because the bucket could not be reached or `kleya-spaced` was not installed: correct that, move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` refuses the prefix in that case, so put both files back. A key in the macOS keychain cannot be moved like this: choose another name.
+- **`<name>.json` is missing or cannot be used:** put a good copy of it back to use the Space.
+- **The root key is not where `<name>.json` says:** put your copy of the key back. A symbolic link does not count as a key. If an earlier `init` was interrupted before it stored a key, there is none to lose: move `<name>.json` to another directory and repeat `init`.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
@@ -447,7 +483,7 @@ The Space was created by an earlier release, whose records this release cannot r
 
 1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
 2. Update `kleya` and `kleya-spaced`.
-3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. The old name would replace the old Space's root key, and a prefix that already has a manifest is refused.
+3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. `init` refuses the old name while this machine has the old Space's files, and a prefix that already has a manifest.
 4. Mount the new Space and copy your work in.
 
 ## Exit code `76` (`RevokeNotAcknowledged`)

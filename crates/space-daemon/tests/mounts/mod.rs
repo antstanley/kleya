@@ -2,7 +2,10 @@
 
 use super::nfs_client::RpcClient;
 use async_trait::async_trait;
-use space_core::{model::SpaceName, Result, SpaceError};
+use space_core::{
+    model::{MountSupport, SpaceName},
+    Result, SpaceError,
+};
 use space_daemon::os_mount::{OsMounts, SystemMounts, WrittenBack};
 use space_nfs::{
     proto::{nfs_proc, NFS_PROGRAM},
@@ -63,6 +66,9 @@ struct Host {
     busy: bool,
     refuse_mount: bool,
     refuse_force: bool,
+    /// Answers to the next questions whether the host can mount. After them it can.
+    support: Vec<MountSupport>,
+    trials: usize,
     log: Vec<&'static str>,
 }
 
@@ -73,6 +79,8 @@ pub struct FakeMounts {
     /// Whether a daemon that ended without unmounting has left its mount.
     left: AtomicBool,
     refuse_pages: AtomicBool,
+    /// Held by a test to keep a trial whether the host can mount from ending.
+    pub trying: tokio::sync::Mutex<()>,
     /// Held by a test to keep a write-back from beginning.
     pub writing_back: tokio::sync::Mutex<()>,
     /// Held by a test to keep an unmount from ending.
@@ -82,6 +90,16 @@ pub struct FakeMounts {
 impl FakeMounts {
     fn host(&self) -> MutexGuard<'_, Host> {
         self.host.lock().unwrap()
+    }
+
+    /// Answer the next questions whether the host can mount with `answers`.
+    pub fn will_support(&self, answers: impl IntoIterator<Item = MountSupport>) {
+        self.host().support = answers.into_iter().collect();
+    }
+
+    /// How often it was tried whether the host can mount.
+    pub fn trials(&self) -> usize {
+        self.host().trials
     }
 
     pub fn mounted(&self) -> Option<Mounted> {
@@ -206,6 +224,16 @@ fn failure(message: &str) -> SpaceError {
 impl OsMounts for FakeMounts {
     fn endpoint(&self, run_dir: &Path, space: &SpaceName) -> Result<NfsEndpoint> {
         SystemMounts.endpoint(run_dir, space)
+    }
+
+    async fn mount_support(&self, _run_dir: &Path, _space: &SpaceName) -> MountSupport {
+        self.host().trials += 1;
+        let _ended = self.trying.lock().await;
+        let mut host = self.host();
+        if host.support.is_empty() {
+            return MountSupport::Yes;
+        }
+        host.support.remove(0)
     }
 
     async fn is_left_mounted(&self, _space: &SpaceName, _mountpoint: &Path) -> bool {

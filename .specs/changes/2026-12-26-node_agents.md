@@ -524,7 +524,7 @@ Becomes:
 
 After the paragraph on `kleya space init`:
 
-> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would replace the root key. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
+> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would be refused. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
 
