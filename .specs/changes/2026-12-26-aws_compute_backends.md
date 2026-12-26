@@ -112,7 +112,7 @@ Current text, in "Provider configuration":
 
 New text:
 
-> `backend` (default `ec2`), `market` (`spot` / `on-demand`, default `spot`; not used by `microvm`), `disk_gib` (default 100), `spot_type` (`one-time` / `persistent`, refused with `on-demand`),
+> `backend` (default `ec2`), `market` (`spot` / `on-demand`, default `spot`; not used by `microvm`), `disk_gib` (default 100), `spot_type` (`one-time` / `persistent`, default `one-time`, refused in a configuration whose `market` is `on-demand`; `--market on-demand` sets it aside for one launch),
 
 Current text:
 
@@ -128,7 +128,7 @@ Current text:
 
 New text:
 
-> and tags the instance, its volumes, its network interface, a spot request and the security group with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`. For `on-demand` and `one-time` spot, `InstanceInitiatedShutdownBehavior` is `terminate`, so an instance that shuts itself down leaves no volume behind. For `persistent` spot it stays `stop`, because AWS replaces a terminated instance while the request is open. `terminate` therefore cancels the spot request of a Node first and then terminates the instance.
+> and tags the instance, its volumes, its network interface, a spot request and the security group with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`. For `on-demand` and `one-time` spot, `InstanceInitiatedShutdownBehavior` is `terminate`, so an instance that shuts itself down leaves no volume behind. For `persistent` spot it stays `stop`, because AWS replaces a terminated instance while the request is open. `terminate` therefore cancels the spot request of a Node first and then terminates the instance. It reads the request before that. One that has ended is left alone. So is a `one-time` request without kleya's tag, which starts no second instance. A `persistent` one without the tag, which an earlier version of kleya can have made, is refused with `config-invalid` and the AWS CLI command that adds the tag. If the request cannot be read or cancelled, the instance stays, and the message says so.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Identity and lookup (Add)
 
@@ -209,7 +209,7 @@ A new section after "Reference AWS provider":
 > | `capacity` | `InsufficientInstanceCapacity`, `InsufficientFreeAddressesInSubnet`, `SpotMaxPriceTooLow` | A failure or stop reason that says `Capacity is unavailable at this time`, stop code `SpotInterruption` before `RUNNING` | `InsufficientCapacityException` |
 > | `quota` | `VcpuLimitExceeded`, `InstanceLimitExceeded`, `MaxSpotInstanceCountExceeded` | A message that names the vCPU limit | `ServiceQuotaExceededException` |
 >
-> The message names the size, market, region and, on EC2, the zone, and what to change. A quota message has the code to ask an increase for: `L-1216C47A` for on-demand and `L-34B43A08` for spot instances, `L-3032A538` for Fargate and `L-36FBB829` for Fargate Spot. The plugin does not try another zone, size or market by itself.
+> The message names the size, market, region and, on EC2, the zone, and what to change. A quota message has the code to ask an increase for: `L-1216C47A` for on-demand and `L-34B43A08` for spot instances of the families A, C, D, H, I, M, R, T and Z, `L-3032A538` for Fargate and `L-36FBB829` for Fargate Spot. Each other EC2 family has a quota of its own, and the message then names no code. The plugin does not try another zone, size or market by itself.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → AWS resources (Modify)
 
@@ -229,7 +229,7 @@ Added after "Permissions of the operator":
 >
 > | Backend | Further actions to launch, list and terminate | Further actions to set up and tear down |
 > |---|---|---|
-> | `ec2` | `ec2:CancelSpotInstanceRequests` on requests with kleya's tag | — |
+> | `ec2` | `ec2:DescribeSpotInstanceRequests`, which knows no resource, and `ec2:CancelSpotInstanceRequests` on requests with kleya's tag | — |
 > | `fargate` | The `ec2:Describe*` and security group actions of `ec2`, `ecs:RunTask`, `ecs:StopTask`, `ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:DescribeClusters`, `ecs:RegisterTaskDefinition`, `ecs:DescribeTaskDefinition`, `ecs:TagResource`, `iam:GetRole`, `iam:PassRole`, `logs:DescribeLogGroups`, `logs:ListTagsForResource`, `logs:GetLogEvents` | `ecs:CreateCluster`, `ecs:PutClusterCapacityProviders`, `ecs:DeleteCluster`, `ecs:ListTaskDefinitions`, `ecs:DeregisterTaskDefinition`, `ecs:DeleteTaskDefinitions`, `logs:CreateLogGroup`, `logs:PutRetentionPolicy`, `logs:TagResource`, `logs:DescribeLogGroups`, `logs:DeleteLogGroup`, `iam:CreateServiceLinkedRole` for ECS |
 > | `microvm` | `lambda:RunMicrovm`, `lambda:GetMicrovm`, `lambda:ListMicrovms`, `lambda:TerminateMicrovm`, `lambda:CreateMicrovmAuthToken`, `lambda:PassNetworkConnector`, `lambda:GetMicrovmImage`, `lambda:GetMicrovmImageVersion`, `lambda:ListMicrovmImages`, `lambda:ListMicrovmImageVersions`, `lambda:ListTags`, `iam:GetRole`, `iam:PassRole` | `lambda:CreateMicrovmImage`, `lambda:UpdateMicrovmImage`, `lambda:DeleteMicrovmImage`, `lambda:DeleteMicrovmImageVersion`, `lambda:ListManagedMicrovmImages`, `lambda:ListManagedMicrovmImageVersions`, `lambda:TagResource`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on the artifact bucket, `logs:DescribeLogGroups`, `logs:DeleteLogGroup` for the build logs |
 >
@@ -895,6 +895,8 @@ B7 has to supply:
 | B5 | Fargate backend and its setup components | S2, B3, B4 | Fake backend, Floci if it has ECS |
 | B6 | MicroVM backend and its setup components | S3, B3, B4 | Fake backend |
 | B7 | Spaces as local copies on both | B5, B6, and the change without a mount | Live |
+
+**Applied.** B1 has applied its parts of the blocks above to the canonical pages, without `backend` and the other two backends: the disk, `spot_type`, tags, shutdown behaviour and termination in the reference provider, the EC2 column of the capacity and quota table, `--disk`, `disk_gib`, and exit codes 71 and 72. The "Current text" of those blocks is therefore out of date.
 
 **Order.** B1 needs nothing else in either change and ships first, together with S1 and S2: larger disks, clear errors and a setup by one command are what EC2 Nodes lack today. Fargate comes before MicroVMs, because it needs no image build. The two changes together have eleven pull requests. Each brings its part of the documentation, the skill and the evals, and applies the blocks above that it implements to the canonical pages. Teardown (S4) removes the components of a backend from the pull request on that adds them.
 

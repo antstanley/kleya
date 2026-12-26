@@ -32,7 +32,8 @@ To run manual live checks with `kleya` + `kleya-node-aws`, the operator principa
         "ec2:DescribeInstances",
         "ec2:DescribeSecurityGroups",
         "ec2:DescribeVpcs",
-        "ec2:DescribeSubnets"
+        "ec2:DescribeSubnets",
+        "ec2:DescribeSpotInstanceRequests"
       ],
       "Resource": "*"
     },
@@ -43,7 +44,8 @@ To run manual live checks with `kleya` + `kleya-node-aws`, the operator principa
         "ec2:RunInstances",
         "ec2:TerminateInstances",
         "ec2:CreateTags",
-        "ec2:CreateSecurityGroup"
+        "ec2:CreateSecurityGroup",
+        "ec2:CancelSpotInstanceRequests"
       ],
       "Resource": "*"
     },
@@ -63,9 +65,9 @@ For `--enrollment secret` (the default), also grant `sts:GetCallerIdentity`, `ia
 
 In shared sandboxes, restrict mutations to Kleya-tagged resources:
 - `aws:RequestTag/kleya:managed = "true"` on `ec2:RunInstances` and `ec2:CreateTags`.
-- `aws:ResourceTag/kleya:managed = "true"` on `ec2:TerminateInstances`.
+- `aws:ResourceTag/kleya:managed = "true"` on `ec2:TerminateInstances` and `ec2:CancelSpotInstanceRequests`.
 
-Every instance launched by `kleya-node-aws` is tagged `kleya:managed=true` and `kleya:transport=iroh`.
+Every instance launched by `kleya-node-aws`, with its volumes, network interface and spot request, and every security group that it makes, is tagged `kleya:managed=true` and `kleya:transport=iroh`.
 
 ## Manual live smoke procedure
 

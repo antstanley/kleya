@@ -634,6 +634,61 @@ done
     );
 }
 
+/// `kleya launch --dry-run` with a plugin that keeps the request in `request` and gives `reply`.
+fn dry_launch(reply: &str, args: &[&str]) -> (std::process::Output, String) {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let request = tmp.path().join("request");
+    let script = format!(
+        "read -r line\nprintf '%s' \"$line\" > '{}'\necho '{reply}'\n",
+        request.display()
+    );
+    write_exec(&bin_dir.join("kleya-node-mock"), &script);
+    let out = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(["--provider", "mock", "launch", "--dry-run"])
+        .args(["--enrollment", "fingerprint"])
+        .args(args)
+        .output()
+        .unwrap();
+    (out, fs::read_to_string(request).unwrap_or_default())
+}
+
+#[test]
+fn launch_passes_the_disk_on_and_refuses_a_size_out_of_range() {
+    let planned = r#"{"kind":"launched","id":1,"dry_run_summary":"plan","node":null}"#;
+    for (size, sent) in [("1", 1), ("200", 200), ("65536", 65_536)] {
+        let (out, request) = dry_launch(planned, &["--disk", size]);
+        assert_eq!(out.status.code(), Some(0), "{size}");
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["spec"]["disk_gib"], sent);
+    }
+    let (out, request) = dry_launch(planned, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!request.contains("disk_gib"), "{request}");
+
+    for size in ["0", "65537", "-1", "100GB"] {
+        let disk = format!("--disk={size}");
+        let (out, request) = dry_launch(planned, &[&disk]);
+        assert_eq!(out.status.code(), Some(2), "{size}");
+        assert_eq!(request, "", "the plugin was started for {size}");
+    }
+}
+
+#[test]
+fn capacity_and_quota_have_exit_codes_of_their_own() {
+    for (code, status) in [("capacity", 71), ("quota", 72), ("provider", 70)] {
+        let reply =
+            format!(r#"{{"kind":"error","id":1,"code":"{code}","message":"the reason of AWS"}}"#);
+        let (out, _) = dry_launch(&reply, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{code}: {stderr}");
+        assert!(stderr.contains("the reason of AWS"), "{stderr}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
 /// The units of a Node whose `kleyad` may change none of them.
 struct NoUnits;
 
