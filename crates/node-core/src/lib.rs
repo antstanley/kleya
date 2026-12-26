@@ -8,6 +8,7 @@
 #![allow(clippy::module_name_repetitions)]
 
 pub mod document;
+pub mod library;
 pub mod provider;
 pub mod replay;
 pub mod wire;

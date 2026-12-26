@@ -36,6 +36,7 @@ const DOC_ROUTES = [
   "/architecture/",
   "/guides/nodes/",
   "/guides/spaces/",
+  "/guides/library/",
   "/guides/capabilities/",
   "/guides/networking/",
   "/guides/credentials/",

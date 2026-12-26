@@ -30,6 +30,11 @@ pub const AWS_RETRY_BACKOFF_CAP_MS: u32 = 5_000;
 pub const HEX_DIGEST_BYTES: usize = 64;
 pub const CAPABILITY_NAME_BYTES_MAX: usize = 32;
 pub const PLUGIN_NAME_BYTES_MAX: usize = 32;
+/// Name of a Library, in bytes.
+pub const LIBRARY_NAME_BYTES_MAX: usize = 32;
+/// Name of a stored secret or session preset, in bytes. A plugin `kleya-auth-<name>` can serve it,
+/// so it is never longer than the name of a plugin.
+pub const SECRET_NAME_BYTES_MAX: usize = 32;
 pub const ALPN_BYTES_MAX: usize = 64;
 pub const IPC_FRAME_BYTES_MAX: usize = 65_536;
 pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
@@ -129,6 +134,9 @@ const _: () = assert!(USER_DATA_BASE64_BYTES_MAX >= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(TAG_KEY_BYTES_MAX > 0 && TAG_VALUE_BYTES_MAX > 0);
 const _: () = assert!(HEX_DIGEST_BYTES == 64);
 const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
+const _: () = assert!(LIBRARY_NAME_BYTES_MAX == 32);
+const _: () = assert!(SECRET_NAME_BYTES_MAX == 32);
+const _: () = assert!(SECRET_NAME_BYTES_MAX <= PLUGIN_NAME_BYTES_MAX);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
