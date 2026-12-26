@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A small MCP server that records how a harness started or called it.
 
-Usage: server.py stdio LOG NAME [ARG...]   or   server.py http LOG PORT
-Each start or request appends one JSON line to LOG.
+Usage: server.py LOG NAME [ARG...]
+Each start appends one JSON line to LOG. check.py runs the HTTP server in its own process.
 """
 
 import http.server
@@ -56,7 +56,9 @@ def serve_stdio(log, name, args):
                 sys.stdout.flush()
 
 
-def serve_http(log, port):
+def http_server(log):
+    """A server on a free port of the loopback interface, which is not yet serving."""
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -91,11 +93,8 @@ def serve_http(log, port):
         def log_message(self, *_):
             pass
 
-    http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    return http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "http":
-        serve_http(sys.argv[2], int(sys.argv[3]))
-    else:
-        serve_stdio(sys.argv[2], sys.argv[3], sys.argv[4:])
+    serve_stdio(sys.argv[1], sys.argv[2], sys.argv[3:])

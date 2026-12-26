@@ -13,21 +13,27 @@ import os
 import pathlib
 import select
 import shutil
-import socket
 import subprocess
 import sys
+import threading
 import time
+
+sys.dont_write_bytecode = True  # Keeps the repository clean.
+import server  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 SECRET = "a 'b' \"c\" $(touch pwned) `touch pwned` $HOME ${HOME} \\ *"
-# Headers hold no backquote or quote in practice, but nothing forbids them.
+# Without the characters `"`, `\`, `$` and `{`: Claude Code expands `${HOME}` in the value of a
+# variable once more, and OpenCode 1 puts the value into the text of its JSON file.
+HEADER_SECRET = "a 'b' `touch pwned` }()[]<>|;&*?#%=~+/,.:!@^_- z"
 ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
 WAIT_SECONDS = 45
+LOGIN_NEEDED = "not checked, lists its skills only after a login"
 VARIABLES = {
     "KLEYA_MCP_CHECK_STDIO__CHECK_TOKEN": SECRET,
     "KLEYA_MCP_CHECK_PLUGIN__CHECK_TOKEN": SECRET,
-    "KLEYA_MCP_CHECK_HTTP__AUTHORIZATION": "Bearer " + SECRET,
-    "KLEYA_MCP_CHECK_HTTP__X_CHECK_KEY": SECRET,
+    "KLEYA_MCP_CHECK_HTTP__AUTHORIZATION": "Bearer " + HEADER_SECRET,
+    "KLEYA_MCP_CHECK_HTTP__X_CHECK_KEY": HEADER_SECRET,
 }
 
 
@@ -40,7 +46,7 @@ def write(path, text, mode=0o600):
 def write_library(root, log, port):
     """A Library with a skill, a neutral plugin and servers of every kind."""
     token = '{ credential = "mcp-check", variable = "TOKEN" }'
-    server = json.dumps(str(HERE / "server.py"))
+    script = json.dumps(str(HERE / "server.py"))
     python = json.dumps(sys.executable)
     write(root / "library.toml", f"""
 version = 1
@@ -51,7 +57,7 @@ path = "skills/check-skill"
 
 [mcp.check-stdio]
 command = {python}
-args = [{server}, "stdio", {json.dumps(str(log))}, "check-stdio", {json.dumps(ARGUMENT)}]
+args = [{script}, {json.dumps(str(log))}, "check-stdio", {json.dumps(ARGUMENT)}]
 env = {{ CHECK_LITERAL = "literal", CHECK_TOKEN = {token} }}
 cwd = "my work"
 
@@ -84,7 +90,7 @@ env = {{ CHECK_TOKEN = {token} }}
     }
     servers = {"$schema": schemas + "mcp.schema.json", "mcpServers": {"check-plugin": entry}}
     write(plugin / "mcp.json", json.dumps(servers))
-    script = f"#!/bin/sh\nexec {sys.executable} {HERE}/server.py stdio {log} check-plugin \"$@\"\n"
+    script = f"#!/bin/sh\nexec {sys.executable} {HERE}/server.py {log} check-plugin \"$@\"\n"
     write(plugin / "bin/serve", script, 0o700)
 
 
@@ -102,14 +108,11 @@ class Run:
         self.project.mkdir()
         self.log = self.root / "servers.jsonl"
         self.output = self.root / "output.txt"
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        write_library(self.root / "library", self.log, port)
+        self.http = server.http_server(self.log)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        write_library(self.root / "library", self.log, self.http.server_address[1])
         self.state = self.root / "state"
         subprocess.run([options.render, self.root / "library", self.home, self.state], check=True)
-        command = [sys.executable, HERE / "server.py", "http", self.log, str(port)]
-        self.http = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         path = [str(pathlib.Path(self.binary).parent), options.path, "/usr/bin", "/bin"]
         self.env = {
             "HOME": str(self.home),
@@ -160,11 +163,10 @@ class Run:
 
 
 def claude_code(run):
-    # Print mode starts the servers, and then stops because nobody is logged in.
-    run.call("-p", "hello")
-    run.wait_for("check-stdio", "/credential", seconds=3)
+    # Print mode starts the servers and lists the skills, and then stops: nobody is logged in.
+    text = run.call("-p", "hello", "--output-format", "stream-json", "--verbose")
     run.call("mcp", "list")
-    return run.call("plugin", "list", "--json") + run.call("plugin", "details", "kleya-library")
+    return " ".join(json.loads(text.splitlines()[0]).get("skills", []))
 
 
 def codex(run):
@@ -218,7 +220,12 @@ def opencode_2(run):
                 break
             time.sleep(1)
         run.wait_for("check-stdio", "check-plugin", "/credential", "/literal")
-        return run.call("api", "get", "/api/skill")
+        for _ in range(4):
+            text = run.call("api", "get", "/api/skill")
+            if "check-skill" in text:
+                break
+            time.sleep(1)
+        return text
     finally:
         run.call("service", "stop")
 
@@ -230,7 +237,6 @@ def grok(run):
 
 def antigravity(run):
     run.call("mcp", "list")
-    run.wait_for("check-stdio", "/literal", seconds=3)
     return run.call("-p", "hello", "--print-timeout", "20s")
 
 
@@ -272,12 +278,13 @@ def verify(run, skills):
     }
     if run.name != "antigravity":
         results["http, credential"] = outcome("/credential", {"headers": {
-            "Authorization": "Bearer " + SECRET,
-            "X-Check-Key": SECRET,
+            "Authorization": "Bearer " + HEADER_SECRET,
+            "X-Check-Key": HEADER_SECRET,
             "X-Check-Literal": "literal",
         }})
     for skill in ("check-skill", "plugin-skill"):
-        results[f"skill {skill}"] = "ok" if skill in skills else "not seen"
+        found = "ok" if skill in skills else "not seen"
+        results[f"skill {skill}"] = LOGIN_NEEDED if run.name == "antigravity" else found
     leaked = [str(p) for p in run.root.rglob("pwned")]
     results["no value ran as shell text"] = f"FAIL {leaked}" if leaked else "ok"
     return results
@@ -290,8 +297,7 @@ def check(name, binary, options):
         skills = HARNESSES[name](run)
         return version[-1] if version else "?", verify(run, skills)
     finally:
-        run.http.terminate()
-        run.http.wait()
+        run.http.shutdown()
 
 
 def main():
@@ -315,7 +321,7 @@ def main():
         version, results = run.result()
         print(f"{name} ({version})")
         for point, result in results.items():
-            failed |= result != "ok"
+            failed |= result not in ("ok", LOGIN_NEEDED)
             print(f"  {point}: {result}")
     return 1 if failed else 0
 
