@@ -475,7 +475,11 @@ async fn finish_launch_bootstrap(
         }
     }
     if args.connect {
-        return run_node_shell(cfg, &binding, cancel).await;
+        let Some(space) = args.space.as_deref() else {
+            return run_node_shell(cfg, &binding, cancel).await;
+        };
+        let shell = space::enter::remote_argv(space, args.ws.as_deref(), &[])?;
+        return run_node_exec(cfg, &binding, shell, true, cancel).await;
     }
     output::line(format_args!("connect with: kleya connect {handle}"))?;
     Ok(0)
@@ -634,7 +638,10 @@ pub async fn run_node(
             site,
             argv,
         } => {
-            let argv = RemoteArgv::new(argv)?;
+            let argv = match space_opt.as_deref() {
+                Some(space) => space::enter::remote_argv(space, ws.as_deref(), &argv)?,
+                None => RemoteArgv::new(argv)?,
+            };
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             if let Some(space_name) = space_opt.as_deref() {
                 let scope = Scope::to_enter(ws.as_deref(), shared_write)?;

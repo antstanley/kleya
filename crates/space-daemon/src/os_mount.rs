@@ -3,10 +3,14 @@
 use async_trait::async_trait;
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
-use space_core::{model::SpaceName, Result, SpaceError};
+use space_core::{
+    model::{MountSupport, SpaceName},
+    Result, SpaceError,
+};
 use space_nfs::{
-    force_unmount_space, is_space_left_mounted, is_space_mounted, mount_space, prepare_mountpoint,
-    unmount_space, MountRequest, NfsAddress, NfsEndpoint, OwnMount, StuckMount,
+    force_unmount_space, is_space_left_mounted, is_space_mounted, locate_mountpoint, mount_space,
+    prepare_mountpoint, try_mounting, unmount_space, MountRequest, NfsAddress, NfsEndpoint,
+    OwnMount, StuckMount,
 };
 use std::{
     fs::File,
@@ -15,16 +19,30 @@ use std::{
     time::Duration,
 };
 
+/// Directory below the runtime directory in which it is tried whether the host can mount.
+const MOUNT_TRIALS_DIR: &str = "mount-trials";
+
 /// Mount commands and write-back of one host. Tests replace them.
 #[async_trait]
 pub trait OsMounts: Send + Sync {
     /// Where the server of a mount listens. `run_dir` is the private runtime directory.
     fn endpoint(&self, run_dir: &Path, space: &SpaceName) -> Result<NfsEndpoint>;
 
+    /// Find out whether this host can mount a Space. `run_dir` is the private runtime directory.
+    async fn mount_support(&self, run_dir: &Path, space: &SpaceName) -> MountSupport {
+        let _ = (run_dir, space);
+        MountSupport::Yes
+    }
+
     /// Get `mountpoint` ready for a mount of `space`, and return the path to mount and later
     /// unmount.
     async fn prepare(&self, space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
         let _ = space;
+        Ok(mountpoint.to_path_buf())
+    }
+
+    /// The path under which [`OsMounts::prepare`] would mount at `mountpoint`. Changes nothing.
+    async fn locate(&self, mountpoint: &Path) -> Result<PathBuf> {
         Ok(mountpoint.to_path_buf())
     }
 
@@ -83,9 +101,18 @@ impl OsMounts for SystemMounts {
         Ok(NfsEndpoint::UnixSocket(dir.join(format!("{space}.sock"))))
     }
 
+    /// Two daemons of one user can ask at once, so each tries at a directory of its own.
+    async fn mount_support(&self, run_dir: &Path, space: &SpaceName) -> MountSupport {
+        try_mounting(space, &run_dir.join(MOUNT_TRIALS_DIR).join(space.as_str())).await
+    }
+
     /// The path has no symbolic links, so that a changed link cannot hide a mount.
     async fn prepare(&self, space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
         prepare_mountpoint(space, mountpoint).await
+    }
+
+    async fn locate(&self, mountpoint: &Path) -> Result<PathBuf> {
+        locate_mountpoint(mountpoint).await
     }
 
     async fn is_left_mounted(&self, space: &SpaceName, mountpoint: &Path) -> bool {

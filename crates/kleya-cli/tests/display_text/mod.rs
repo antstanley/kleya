@@ -774,7 +774,12 @@ async fn a_program_in_a_workspace_writes_to_the_operators_streams() {
         "space", "exec", "demo", "--ws", "main", "--", "/bin/sh", "-c", script,
     ];
     let raw = [("RAW".to_owned(), file.display().to_string())];
-    let answer = value(&SpaceIpcResponse::ExecEnv { env: raw.into() });
+    let mount = host.tmp.path().join("mnt");
+    fs::create_dir_all(mount.join("ws/main")).unwrap();
+    let answer = value(&SpaceIpcResponse::ExecEnv {
+        env: raw.into(),
+        mountpoint: Some(mount.display().to_string()),
+    });
     for reader in [true, false] {
         let server = host.space(answer.clone());
         let stdout = if reader { Stdio::piped() } else { closed() };

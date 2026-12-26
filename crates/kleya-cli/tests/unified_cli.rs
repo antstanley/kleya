@@ -1837,6 +1837,51 @@ fn space_init_refuses_a_directory_bucket() {
     assert!(!tmp.path().join("spaces/alpha.json").exists());
 }
 
+#[test]
+fn space_init_takes_the_author_from_the_options_or_from_git() {
+    let init = |settings: &str, options: &[&str]| {
+        let (tmp, _, _, cfg_path) = setup_env_dir();
+        fs::write(tmp.path().join(".gitconfig"), settings).unwrap();
+        let included = "[user]\nname = A B\nemail = a@example.com\n";
+        fs::write(tmp.path().join("included"), included).unwrap();
+        let args = [&["init", "alpha", "--bucket", "b"], options].concat();
+        let mut command = kleya_in(&tmp, &cfg_path, &args);
+        // Git would read the settings of whoever runs the tests there.
+        let output = command.env_remove("XDG_CONFIG_HOME").output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let config = fs::read(tmp.path().join("spaces/alpha.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        let author = config["author_template"]["author_email"].as_str();
+        let last = stdout.lines().last().unwrap().to_owned();
+        (author.map(str::to_owned), last)
+    };
+    let both = "[user]\nname = A B\nemail = a@example.com\n";
+    for settings in [both, "[include]\npath = included\n"] {
+        let (author, told) = init(settings, &[]);
+        assert_eq!(author.as_deref(), Some("a@example.com"), "{settings}");
+        assert_eq!(told, "commits are made as 'A B <a@example.com>'");
+    }
+
+    let options = ["--author-name", "C", "--author-email", "{workspace}@c.d"];
+    let (author, told) = init(both, &options);
+    assert_eq!(author.as_deref(), Some("{workspace}@c.d"));
+    assert_eq!(told, "commits are made as 'C <{workspace}@c.d>'");
+
+    for incomplete in [
+        "",
+        "[user]\nname = A B\n",
+        "[user]\nemail = a@example.com\n",
+    ] {
+        let (author, told) = init(incomplete, &[]);
+        assert_eq!(author, None, "{incomplete}");
+        assert!(told.starts_with("no author: commits get an invented one"));
+        assert!(told.contains("--author-name") && told.contains("--author-email"));
+        // The Space exists by now, and another `init` would be refused.
+        assert!(told.contains("author_template") && told.contains("spaces/alpha.json"));
+    }
+}
+
 /// Outcome of one `kleya node update` against a scripted local `kleyad`.
 struct UpdateRun {
     code: Option<i32>,
