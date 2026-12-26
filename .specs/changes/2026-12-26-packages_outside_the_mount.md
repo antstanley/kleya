@@ -436,7 +436,9 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 | Dead links | `uv sync`, `uv run` and `pnpm install`, also with `--frozen-lockfile`, replace them. In the mount, uv made links and replaced a dead one and a file with a path |
 | A link as `node_modules/` or `.venv` | `npm install` and `npm ci` replace it by a directory. `python3 -m venv` fails, also with `--clear` |
 
-**Cargo**, `cargo build -p kleya-enroll-aws` with an empty `target/`, one run each: 49.7 s in the mount, with 2,085 files there; 31.1 s with `CARGO_TARGET_DIR` outside; 31.5 s with only the build directory outside, with 5 files in the mount. The files outside took 612 MB.
+**Cargo**, `cargo build -p kleya-enroll-aws` with an empty `target/`, one run each: 49.7 s in the mount, with 2,085 files there; 31.1 s with `CARGO_TARGET_DIR` outside; 31.5 s with only the build directory outside, with 5 files in the mount. The files outside took 612 MB. With `sccache`, results are shared between two workspaces as before, if the [build cache](2026-12-26-spaces_cache.md#measurements) knows the directory.
+
+**Not tried:** macOS, and a Mac and a Node in turn. What fails with TypeScript, ES modules, bundlers, editors and containers comes from the documentation of the tools or follows from the layout. Large projects were installed only for the measurements of the build cache.
 
 ### Order of the work
 
@@ -444,7 +446,7 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 2. **pnpm and uv.** The look at settings and versions, the variables, `--no-host-files`, user documentation and the skill.
 3. **Cargo**, if the first open question is answered with yes. It adds one row of settings and the look at `.cargo/config.toml`. Without it, `cargo` leaves `HostFilesTool`, and the rows and paragraphs on Cargo leave the new page.
 
-Nothing here needs the build cache, which comes afterwards. *Agents on Nodes* ([pull request 4](2026-12-26-node_agents.md)) makes shells and harnesses on a Node run through `exec`. Without it, only a command that is written with `kleya space exec` has host files there.
+Nothing here needs the build cache, which comes afterwards and refers to this change. *Agents on Nodes* ([pull request 4](2026-12-26-node_agents.md)) makes shells and harnesses on a Node run through `exec`. Without it, only a command that is written with `kleya space exec` has host files there.
 
 ### Entry points
 
