@@ -21,6 +21,7 @@ pub trait Keychain {
 }
 
 /// That of this machine. `None` where values are in files.
+#[allow(clippy::unnecessary_wraps)] // Only macOS always has one.
 pub(super) fn of_this_machine() -> Option<Box<dyn Keychain>> {
     #[cfg(target_os = "macos")]
     return Some(Box::new(mac::Login));

@@ -56,6 +56,7 @@ const NO_CORE_DUMP_BYTES: u64 = if cfg!(target_os = "linux") { 1 } else { 0 };
 /// Keep the memory of this process, and of those that it starts, out of core dumps.
 ///
 /// Call before a secret is read. A crash would otherwise write it to the disk.
+#[allow(clippy::unnecessary_min_or_max)] // On macOS the constant is 0.
 pub fn forbid_core_dumps() -> Result<()> {
     use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
     // Nobody can raise a limit of 0 again, and somebody has chosen it.
