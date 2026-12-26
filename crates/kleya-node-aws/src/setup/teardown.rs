@@ -45,6 +45,13 @@ fn asked(place: &Place, spec: &SetupSpec) -> Result<Asked> {
     })
 }
 
+/// Whether `--space` takes this name.
+fn is_space_name(name: &str) -> bool {
+    let mut spec = SetupSpec::setup(None, Vec::new());
+    spec.spaces = vec![name.to_owned()];
+    spec.validate().is_ok()
+}
+
 /// The options that give the access back which the plan takes.
 fn options_back(place: &Place, judged: &[Judged], found: &Found) -> Vec<String> {
     let deleted = |piece: &Piece| {
@@ -54,16 +61,25 @@ fn options_back(place: &Place, judged: &[Judged], found: &Found) -> Vec<String> 
     let (own, bucket_goes) = (place.space_bucket(), deleted(&Piece::Bucket));
     let policies = found.holder.iter().flat_map(|holder| &holder.role.policies);
     let gone = policies.filter(|(name, _)| deleted(&Piece::Policy((*name).clone())));
-    gone.filter_map(|(name, policy)| {
-        let access = access_of(name, policy)?;
-        // Access to a bucket that is gone is a conflict in a setup, and --space makes a new one.
-        Some(if bucket_goes && access.bucket == own {
-            format!("--space {}", access.prefix)
-        } else {
-            format!("--space-access {}/{}", access.bucket, access.prefix)
-        })
-    })
-    .collect()
+    let (mut options, mut makes_bucket) = (Vec::new(), false);
+    for access in gone.filter_map(|(name, policy)| access_of(name, policy)) {
+        if !bucket_goes || access.bucket != own {
+            options.push(format!(
+                "--space-access {}/{}",
+                access.bucket, access.prefix
+            ));
+        } else if is_space_name(&access.prefix) {
+            // Access to a bucket that is gone is a conflict in a setup, and this makes a new one.
+            options.push(format!("--space {}", access.prefix));
+            makes_bucket = true;
+        }
+    }
+    if let (true, Some(Store::Found { region, .. })) = (makes_bucket, &found.store) {
+        if *region != place.region {
+            options.push(format!("--space-region {region}"));
+        }
+    }
+    options
 }
 
 /// The command that brings back what the plan removes, over as many lines as it needs.
@@ -264,5 +280,41 @@ impl Teardown {
             }
         };
         Ok((acted == Acted::Done).then_some(Stepped::Done))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+
+    fn place() -> Place {
+        let identity = Identity {
+            account: "111122223333".into(),
+            partition: "aws".into(),
+            arn: "arn:aws:iam::111122223333:user/operator".into(),
+        };
+        Place::of(&identity, "eu-west-1", Some("my admin"))
+    }
+
+    #[test]
+    fn the_way_back_is_one_command_over_lines_that_a_shell_joins() {
+        for length in [1, 200, SETUP_DETAIL_CHARS_MAX - 120] {
+            let option = format!("--space-access my-bucket/{}", "p".repeat(length));
+            let options = vec![option.clone(); 3];
+            let lines = way_back(&place(), &options);
+            for line in &lines {
+                assert!(
+                    line.len() <= SETUP_DETAIL_CHARS_MAX,
+                    "{length}: {}",
+                    line.len()
+                );
+            }
+            let command = lines[1..].join("\n").replace("\\\n", "");
+            let words: Vec<_> = command.split_whitespace().collect();
+            let start = "kleya node provider setup aws --region eu-west-1 --profile 'my admin'";
+            let expected = format!("{start} {}", options.join(" "));
+            assert_eq!(words.join(" "), expected);
+        }
     }
 }

@@ -344,23 +344,12 @@ impl World {
                 profile.roles.push(role_name);
                 Ok(json!({}))
             }),
-            "ListAttachedRolePolicies" => role.map(|role| {
-                let one = |arn: &String| json!({"PolicyArn": arn, "PolicyName": "other"});
-                let all: Value = role.attached.iter().map(one).collect();
-                json!({"AttachedPolicies": all, "IsTruncated": false})
-            }),
-            "ListInstanceProfilesForRole" => role.map(|_| {
-                let all = self.profiles.iter();
-                let holds = all.filter(|(_, profile)| profile.roles.contains(&role_name));
-                let all: Value = holds.map(|(n, p)| shown_profile(n, p)).collect();
-                json!({"InstanceProfiles": all, "IsTruncated": false})
-            }),
-            _ => return self.iam_removal(action, &role_name, &profile_name, policy_name),
+            _ => return self.iam_teardown(action, &role_name, &profile_name, policy_name),
         })
     }
 
-    /// The deletions of IAM, which refuses to delete what something else still refers to.
-    fn iam_removal(
+    /// What only a teardown asks IAM, which refuses to delete what something else refers to.
+    fn iam_teardown(
         &mut self,
         action: &str,
         role: &str,
@@ -381,6 +370,17 @@ impl World {
         let found_role = self.roles.get_mut(role).ok_or("NoSuchEntity");
         let found_profile = self.profiles.get_mut(profile).ok_or("NoSuchEntity");
         Some(match action {
+            "ListAttachedRolePolicies" => found_role.map(|role| {
+                let one = |arn: &String| json!({"PolicyArn": arn, "PolicyName": "other"});
+                let all: Value = role.attached.iter().map(one).collect();
+                json!({"AttachedPolicies": all, "IsTruncated": false})
+            }),
+            "ListInstanceProfilesForRole" => found_role.map(|_| {
+                let all = self.profiles.iter();
+                let holds = all.filter(|(_, profile)| profile.roles.iter().any(|r| r == role));
+                let all: Value = holds.map(|(n, p)| shown_profile(n, p)).collect();
+                json!({"InstanceProfiles": all, "IsTruncated": false})
+            }),
             "DeleteRolePolicy" => {
                 found_role.and_then(|found| done(found.policies.remove(policy).is_some()))
             }
@@ -401,6 +401,18 @@ impl World {
             },
             _ => return None,
         })
+    }
+
+    fn delete_group(&mut self, region: &str, id: &str) -> Reply {
+        let mut all = self.groups.iter_mut();
+        let group = all.find(|group| group.region == region && group.id == id);
+        let group = group.ok_or("InvalidGroup.NotFound")?;
+        if group.used > 0 {
+            group.used -= 1;
+            return Err("DependencyViolation");
+        }
+        self.groups.retain(|group| group.id != id);
+        Ok("<return>true</return>".into())
     }
 
     fn ec2(&mut self, action: &str, region: &str, params: &Value) -> Option<Reply> {
@@ -461,17 +473,7 @@ impl World {
                 format!("<securityGroupInfo>{all}</securityGroupInfo>")
             }
             "DeleteSecurityGroup" => {
-                let id = text(params, "GroupId");
-                let mut all = self.groups.iter_mut();
-                let Some(group) = all.find(|g| g.region == region && g.id == id) else {
-                    return Some(Err("InvalidGroup.NotFound"));
-                };
-                if group.used > 0 {
-                    group.used -= 1;
-                    return Some(Err("DependencyViolation"));
-                }
-                self.groups.retain(|group| group.id != id);
-                "<return>true</return>".into()
+                return Some(self.delete_group(region, text(params, "GroupId")))
             }
             _ => return None,
         };

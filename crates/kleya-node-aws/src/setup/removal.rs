@@ -341,7 +341,7 @@ fn judge_bucket(place: &Place, asked: bool, store: &Store) -> Option<Fate> {
     }
     if !asked {
         return Some(Fate::Keep(format!(
-            "in {region}. It holds your Spaces and costs what it stores. If you need nothing in \
+            "in {region}. It can hold Spaces, and costs what it stores. If you need nothing in \
              it, empty it with other tools and add --delete-space-bucket {}",
             place.space_bucket()
         )));
@@ -480,3 +480,7 @@ pub fn nodes_left(place: &Place, running: &[Running]) -> Option<String> {
         place.profile_option()
     ))
 }
+
+#[cfg(test)]
+#[path = "removal_tests.rs"]
+mod tests;

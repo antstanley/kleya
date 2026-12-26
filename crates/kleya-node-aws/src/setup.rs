@@ -272,9 +272,9 @@ fn next_lines(place: &Place, cfg: &AwsProviderConfig) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// Returns [`AwsPluginError::ConfigInvalid`] for a `spec` that this version cannot carry out and
-/// for another account than the pinned one, for a teardown while the region has Nodes, and [`AwsPluginError::Sdk`] if anything cannot be
-/// read.
+/// Returns [`AwsPluginError::ConfigInvalid`] for a `spec` that this version cannot carry out, for
+/// another account than the pinned one, and for a teardown while the region has Nodes, and
+/// [`AwsPluginError::Sdk`] if anything cannot be read.
 pub async fn prepare(
     sdk: &SdkConfig,
     spec: &SetupSpec,

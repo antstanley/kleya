@@ -1,0 +1,25 @@
+---
+source: crates/kleya-node-aws/tests/setup_requests/removals.rs
+expression: lines(&plan)
+---
+delete iam-role-policy kleya-node-eu-west-1/kleya-space-0cff74140f5a
+    takes the access to kleya-spaces-eu-west-1-c990481c180c/work from every Node. What is stored there stays
+delete iam-role-policy kleya-node-eu-west-1/kleya-space-7d2ffd7d6497
+    takes the access to my-bucket/team/work from every Node. What is stored there stays
+delete iam-role-policy kleya-node-eu-west-1/kleya-enroll
+    Nodes can then no longer open an enrollment secret
+delete iam-instance-profile kleya-node-eu-west-1
+    gives the role to an instance
+delete iam-role kleya-node-eu-west-1
+    the role of every Node
+delete security-group kleya-service (sg-eu-west-1)
+    in vpc-1. The next launch makes a new one
+keep security-group kleya-service (sg-old)
+    in vpc-1. It does not have kleya's tags, as those that an earlier kleya made. It costs nothing. If nobody needs it, run: aws ec2 delete-security-group --region eu-west-1 --group-id sg-old
+delete s3-bucket kleya-spaces-eu-west-1-c990481c180c
+    in eu-west-1, and empty. Anybody can then take its name: first remove the access of Nodes in other regions to it
+delete kms-key alias/kleya-enroll (key-1)
+    in 30 days, and its alias now. Until then, a setup brings the key back, and it costs nothing
+
+to bring back what was removed, run:
+  kleya node provider setup aws --region eu-west-1 --space work --space-access my-bucket/team/work

@@ -206,6 +206,25 @@ async fn everything_goes_if_the_operator_names_it_and_the_key_can_come_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_way_back_makes_a_deleted_bucket_where_it_was() {
+    let fake = FakeAws::default();
+    let mut spec = SetupSpec::setup(None, Vec::new());
+    spec.spaces = vec!["work".into()];
+    spec.space_region = Some("us-east-1".into());
+    fake.setup_for(REGION, &spec).await.unwrap();
+    let bucket = fake.with(|world| own_bucket(world));
+    // --space cannot name this one.
+    let mut more = SetupSpec::setup(None, Vec::new());
+    more.space_access = vec![format!("{bucket}/team/play").parse().unwrap()];
+    fake.setup_for(REGION, &more).await.unwrap();
+    let plan = fake.tear_down(REGION, everything(bucket)).await.unwrap();
+    let options = "setup aws --region eu-west-1 --space work --space-region us-east-1";
+    assert!(plan.next[1].ends_with(options), "{:?}", plan.next);
+    fake.setup_for(REGION, &spec).await.unwrap();
+    fake.with(|world| assert_eq!(world.buckets.all.len(), 1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_empty_account_has_nothing_to_remove() {
     let fake = FakeAws::default();
     let plan = fake.tear_down(REGION, |s| s.delete_enrollment_key = true);
@@ -295,79 +314,80 @@ async fn what_cannot_be_read_never_counts_as_nothing() {
 /// Everything in the way of a clean teardown, the step that says so, and what it says.
 type Obstacle = (fn(&mut World), &'static str, &'static str);
 
+const OBSTACLES: [Obstacle; 9] = [
+    (
+        |w| {
+            let arn = "arn:aws:iam::aws:policy/ReadOnlyAccess";
+            w.roles.get_mut(NODE).unwrap().attached = vec![arn.into()];
+        },
+        "node-role",
+        "aws iam detach-role-policy --role-name kleya-node-eu-west-1 --policy-arn arn:aws",
+    ),
+    (
+        |w| {
+            let policies = &mut w.roles.get_mut(NODE).unwrap().policies;
+            policies.insert("logs".into(), "{}".into());
+        },
+        "node-role",
+        "aws iam delete-role-policy --role-name kleya-node-eu-west-1 --policy-name logs",
+    ),
+    (
+        |w| {
+            let mut other = w.profiles[NODE].clone();
+            other.tags = Tags::new();
+            w.profiles.insert("batch".into(), other);
+        },
+        "node-role",
+        "--instance-profile-name batch",
+    ),
+    (
+        |w| w.profiles.get_mut(NODE).unwrap().tags = Tags::new(),
+        "node-role",
+        "which is not kleya's, holds it too",
+    ),
+    (
+        |w| w.profiles.get_mut(NODE).unwrap().roles = vec!["batch".into()],
+        "node-profile",
+        "--role-name batch",
+    ),
+    (
+        |w| {
+            let policies = &mut w.roles.get_mut(NODE).unwrap().policies;
+            policies.insert("kleya-space-000000000000".into(), "{}".into());
+        },
+        "kleya-space-000000000000",
+        "no longer that of kleya",
+    ),
+    (
+        |w| {
+            let tags = &mut w.roles.get_mut(NODE).unwrap().tags;
+            tags.insert("kleya:setup".into(), "v2".into());
+        },
+        "node-role",
+        "a newer kleya made it",
+    ),
+    (
+        |w| {
+            let id = w.aliases[REGION].clone();
+            let tags = &mut w.key(&id).tags;
+            tags.insert("kleya:setup".into(), "v2".into());
+        },
+        "enrollment-key",
+        "a newer kleya made it",
+    ),
+    (
+        |w| {
+            let id = w.aliases[REGION].clone();
+            w.key(&id).state = "Updating";
+        },
+        "enrollment-key",
+        "in the state Updating",
+    ),
+];
+
 #[tokio::test(start_paused = true)]
 async fn what_others_added_is_a_conflict_with_the_way_out() {
-    let obstacles: [Obstacle; 9] = [
-        (
-            |w| {
-                let arn = "arn:aws:iam::aws:policy/ReadOnlyAccess";
-                w.roles.get_mut(NODE).unwrap().attached = vec![arn.into()];
-            },
-            "node-role",
-            "aws iam detach-role-policy --role-name kleya-node-eu-west-1 --policy-arn arn:aws",
-        ),
-        (
-            |w| {
-                let policies = &mut w.roles.get_mut(NODE).unwrap().policies;
-                policies.insert("logs".into(), "{}".into());
-            },
-            "node-role",
-            "aws iam delete-role-policy --role-name kleya-node-eu-west-1 --policy-name logs",
-        ),
-        (
-            |w| {
-                let mut other = w.profiles[NODE].clone();
-                other.tags = Tags::new();
-                w.profiles.insert("batch".into(), other);
-            },
-            "node-role",
-            "--instance-profile-name batch",
-        ),
-        (
-            |w| w.profiles.get_mut(NODE).unwrap().tags = Tags::new(),
-            "node-role",
-            "which is not kleya's, holds it too",
-        ),
-        (
-            |w| w.profiles.get_mut(NODE).unwrap().roles = vec!["batch".into()],
-            "node-profile",
-            "--role-name batch",
-        ),
-        (
-            |w| {
-                let policies = &mut w.roles.get_mut(NODE).unwrap().policies;
-                policies.insert("kleya-space-000000000000".into(), "{}".into());
-            },
-            "kleya-space-000000000000",
-            "no longer that of kleya",
-        ),
-        (
-            |w| {
-                let tags = &mut w.roles.get_mut(NODE).unwrap().tags;
-                tags.insert("kleya:setup".into(), "v2".into());
-            },
-            "node-role",
-            "a newer kleya made it",
-        ),
-        (
-            |w| {
-                let id = w.aliases[REGION].clone();
-                let tags = &mut w.key(&id).tags;
-                tags.insert("kleya:setup".into(), "v2".into());
-            },
-            "enrollment-key",
-            "a newer kleya made it",
-        ),
-        (
-            |w| {
-                let id = w.aliases[REGION].clone();
-                w.key(&id).state = "Updating";
-            },
-            "enrollment-key",
-            "in the state Updating",
-        ),
-    ];
-    for (obstacle, id, text) in obstacles {
+    for (obstacle, id, text) in OBSTACLES {
         let fake = furnished().await;
         fake.with(obstacle);
         let spec = teardown(|s| s.delete_enrollment_key = true);
@@ -522,6 +542,32 @@ async fn one_access_goes_alone_also_while_nodes_run() {
     assert_eq!(plan.steps[0].action, SetupAction::Conflict, "{plan:?}");
 }
 
+/// A plan as an operator reads it.
+fn lines(plan: &SetupPlan) -> String {
+    let step = |s: &SetupStep| {
+        let (action, resource) = (s.action.as_str(), &s.resource);
+        format!("{action} {resource} {}\n    {}\n", s.name, s.detail)
+    };
+    let steps: String = plan.steps.iter().map(step).collect();
+    format!("{steps}\n{}\n", plan.next.join("\n"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn more_than_a_plan_holds_is_refused_and_counted() {
+    let most = kleya_core::limits::SETUP_STEPS_MAX;
+    for (count, fits) in [(most - 1, true), (most, true), (most + 1, false)] {
+        let fake = FakeAws::default();
+        let groups = (0..count).map(|n| group(&format!("sg-{n}"), REGION, own_tags(REGION)));
+        fake.with(|world| world.groups = groups.collect());
+        let done = fake.prepare_for(REGION, &teardown(|_| {})).await;
+        assert_eq!(done.is_ok(), fits, "{count}");
+        if let Err(err) = done {
+            assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
+            assert!(err.to_string().contains("65 security groups"), "{err}");
+        }
+    }
+}
+
 /// Every call of a teardown that changes something.
 const REMOVALS: [&str; 10] = [
     "DeleteRolePolicy",
@@ -617,79 +663,80 @@ async fn a_group_in_use_is_pending_and_names_the_way_to_look() {
 /// Something that happens between the plan and the step.
 type Change = (&'static str, fn(&mut World), bool);
 
+const CHANGES: [Change; 11] = [
+    (
+        "node-role",
+        |w| w.roles.get_mut(NODE).unwrap().tags = Tags::new(),
+        false,
+    ),
+    (
+        "node-role",
+        |w| w.roles.get_mut(NODE).unwrap().attached = vec!["arn:aws:iam::aws:policy/A".into()],
+        false,
+    ),
+    (
+        "node-profile",
+        |w| w.profiles.get_mut(NODE).unwrap().tags = Tags::new(),
+        false,
+    ),
+    (
+        "node-profile",
+        |w| w.instances.push(node("i-new", "pending")),
+        false,
+    ),
+    (
+        "space-bucket",
+        |w| w.instances.push(node("i-new", "pending")),
+        false,
+    ),
+    (
+        "space-bucket",
+        |w| {
+            let name = own_bucket(w);
+            w.buckets.all.get_mut(&name).unwrap().versions = VERSION.into();
+        },
+        false,
+    ),
+    (
+        "space-bucket",
+        |w| {
+            let name = own_bucket(w);
+            w.buckets
+                .all
+                .insert(name, Bucket::new("444455556666", REGION));
+        },
+        false,
+    ),
+    (
+        "security-group-sg-eu-west-1",
+        |w| w.groups[0].tags = Tags::new(),
+        false,
+    ),
+    (
+        "space-bucket",
+        |w| {
+            let name = own_bucket(w);
+            w.buckets.all.remove(&name);
+        },
+        true,
+    ),
+    (
+        "node-profile",
+        |w| {
+            w.profiles.remove(NODE);
+        },
+        true,
+    ),
+    (
+        "security-group-sg-eu-west-1",
+        |w| w.groups.retain(|g| g.id == "sg-old"),
+        true,
+    ),
+];
+
 #[tokio::test(start_paused = true)]
 async fn what_changed_since_the_plan_is_looked_at_again() {
-    let changes: [Change; 11] = [
-        (
-            "node-role",
-            |w| w.roles.get_mut(NODE).unwrap().tags = Tags::new(),
-            false,
-        ),
-        (
-            "node-role",
-            |w| w.roles.get_mut(NODE).unwrap().attached = vec!["arn:aws:iam::aws:policy/A".into()],
-            false,
-        ),
-        (
-            "node-profile",
-            |w| w.profiles.get_mut(NODE).unwrap().tags = Tags::new(),
-            false,
-        ),
-        (
-            "node-profile",
-            |w| w.instances.push(node("i-new", "pending")),
-            false,
-        ),
-        (
-            "space-bucket",
-            |w| w.instances.push(node("i-new", "pending")),
-            false,
-        ),
-        (
-            "space-bucket",
-            |w| {
-                let name = own_bucket(w);
-                w.buckets.all.get_mut(&name).unwrap().versions = VERSION.into();
-            },
-            false,
-        ),
-        (
-            "space-bucket",
-            |w| {
-                let name = own_bucket(w);
-                w.buckets
-                    .all
-                    .insert(name, Bucket::new("444455556666", REGION));
-            },
-            false,
-        ),
-        (
-            "security-group-sg-eu-west-1",
-            |w| w.groups[0].tags = Tags::new(),
-            false,
-        ),
-        (
-            "space-bucket",
-            |w| {
-                let name = own_bucket(w);
-                w.buckets.all.remove(&name);
-            },
-            true,
-        ),
-        (
-            "node-profile",
-            |w| {
-                w.profiles.remove(NODE);
-            },
-            true,
-        ),
-        (
-            "security-group-sg-eu-west-1",
-            |w| w.groups.retain(|g| g.id == "sg-old"),
-            true,
-        ),
-    ];
-    for (id, change, done) in changes {
+    for (id, change, done) in CHANGES {
         let fake = furnished().await;
         let bucket = fake.with(|world| own_bucket(world));
         let spec = teardown(everything(bucket));
@@ -809,21 +856,25 @@ async fn race(calls: usize, setup: bool) -> bool {
     more
 }
 
-/// Calls of a teardown of one region, and some more.
-const CALLS_MAX: usize = 90;
+/// Calls of a teardown of one region, at the least.
+const CALLS_MIN: usize = 40;
 
 #[tokio::test(start_paused = true)]
 async fn two_teardowns_at_once_remove_everything() {
-    for calls in 0..CALLS_MAX {
-        race(calls, false).await;
+    let mut calls = 0;
+    while race(calls, false).await {
+        calls += 1;
     }
+    assert!(calls > CALLS_MIN);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_setup_during_a_teardown_ends_in_a_state_that_both_can_go_on_from() {
-    for calls in 0..CALLS_MAX {
-        race(calls, true).await;
+    let mut calls = 0;
+    while race(calls, true).await {
+        calls += 1;
     }
+    assert!(calls > CALLS_MIN);
 }
 
 #[tokio::test(start_paused = true)]
@@ -831,6 +882,9 @@ async fn nothing_is_changed_by_a_plan() {
     let fake = furnished().await;
     let bucket = fake.with(|world| own_bucket(world));
     let spec = teardown(everything(bucket));
-    fake.prepare_for(REGION, &spec).await.unwrap();
+    let (_, plan) = fake.prepare_for(REGION, &spec).await.unwrap();
     fake.with(|world| assert!(!world.calls.iter().any(|(action, _)| is_write(action))));
+    insta::assert_snapshot!("plan_of_everything", lines(&plan));
+    let (_, plan) = fake.prepare_for(REGION, &teardown(|_| {})).await.unwrap();
+    insta::assert_snapshot!("plan_without_options", lines(&plan));
 }
