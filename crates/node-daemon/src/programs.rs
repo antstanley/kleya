@@ -11,9 +11,8 @@ use crate::{
 use kleya_core::{limits::SESSION_OOM_SCORE_ADJ, Error, Result};
 use std::{
     ffi::{OsStr, OsString},
-    fs,
-    io::{self, Read as _},
-    os::unix::process::CommandExt as _,
+    fs, io,
+    os::unix::{fs::FileExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -31,7 +30,7 @@ const STEP_PROGRAM: &str = "program";
 /// Beginning of the name of a report, which a daemon that is killed leaves behind.
 const REPORT_PREFIX: &str = "start-";
 /// A report has the name of a step and an error number.
-const REPORT_BYTES_MAX: u64 = 64;
+const REPORT_BYTES_MAX: usize = 64;
 
 /// How this daemon starts programs.
 #[derive(Debug)]
@@ -64,19 +63,30 @@ impl Programs {
     }
 
     /// Begin the session `id`, in a control group if there are any.
-    #[must_use]
-    pub fn begin(&self, id: &str) -> Session {
-        let group = self.groups.as_ref().and_then(|groups| {
-            let made = groups.begin(id, groups.usual_limit());
-            // Nobody could repair a Node on which no program starts any more.
-            made.inspect_err(|error| tracing::warn!(%error, "a session has no control group"))
-                .ok()
-        });
-        Session {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another session with this `id` has not ended.
+    pub fn begin(&self, id: &str) -> Result<Session> {
+        let group = match &self.groups {
+            None => None,
+            Some(groups) => match groups.begin(id, groups.usual_limit()) {
+                Ok(group) => Some(group),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(failure("another session has the same operation ID"));
+                }
+                // Nobody could repair a Node on which no program starts any more.
+                Err(error) => {
+                    tracing::warn!(%error, "a session has no control group");
+                    None
+                }
+            },
+        };
+        Ok(Session {
             group,
             helper: self.helper.clone(),
             reports: self.reports.clone(),
-        }
+        })
     }
 }
 
@@ -157,9 +167,10 @@ impl Program {
         let Some(report) = report else {
             return Ok(status);
         };
-        let mut text = String::new();
-        let mut file = report.reopen()?.take(REPORT_BYTES_MAX);
-        file.read_to_string(&mut text)?;
+        // The open file, because a program can have removed its name.
+        let mut bytes = [0; REPORT_BYTES_MAX];
+        let length = report.as_file().read_at(&mut bytes, 0)?;
+        let text = std::str::from_utf8(&bytes[..length]).map_err(|_| crate::protocol())?;
         let Some((step, number)) = text.split_once(' ') else {
             // The program ran and ended with this status itself.
             return Ok(status);

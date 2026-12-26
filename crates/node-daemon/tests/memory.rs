@@ -27,8 +27,9 @@ use support::{noded, wait_for, Host};
 
 const MIB: u64 = 1 << 20;
 const SLICE_BYTES: u64 = 128 * MIB;
-/// Uses 300 MiB in one process if nothing stops it, and says how that process ended.
-const GROW: &str = "head -c 300M /dev/zero | tail -n1 >/dev/null; echo \"${PIPESTATUS[1]}\"";
+/// Uses 300 MiB in one process if nothing stops it, and says how that process ended. The memory
+/// of `tail` or `sort` would depend on whose tools these are.
+const GROW: &str = "python3 -c 'print(len(bytearray(300 << 20)))'; echo $?";
 
 fn sudo(args: &[&str]) -> bool {
     let mut command = Command::new("sudo");
@@ -68,8 +69,15 @@ impl Drop for Service {
     }
 }
 
+/// Settings with which a launched Node runs `kleya-noded`.
+const DELEGATED: [&str; 2] = ["Delegate=memory", "OOMPolicy=continue"];
+
 impl Service {
     async fn start() -> Self {
+        Self::start_with(&DELEGATED).await
+    }
+
+    async fn start_with(settings: &[&str]) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let number = COUNT.fetch_add(1, Ordering::Relaxed);
         let name = format!("kleyatest{}x{number}", std::process::id());
@@ -100,12 +108,12 @@ impl Service {
             "0",
         ];
         assert!(sudo(&[&call[..], &start, &limits].concat()));
-        service.start_unit();
+        service.start_unit(settings);
         service.host.wait_until_registered(true).await;
         service
     }
 
-    fn start_unit(&self) {
+    fn start_unit(&self, settings: &[&str]) {
         let (uid, gid) = (rustix::process::getuid(), rustix::process::getgid());
         let mut command = Command::new("sudo");
         command
@@ -122,7 +130,7 @@ impl Service {
                 format!("--uid={}", uid.as_raw()),
                 format!("--gid={}", gid.as_raw()),
             ])
-            .args(["-p", "Delegate=memory", "-p", "OOMPolicy=continue"])
+            .args(settings.iter().flat_map(|setting| ["-p", setting]))
             .args(["-p", "Restart=on-failure", "-p", "RestartSec=200ms"]);
         // Where coverage is measured, the daemon writes its counts to this file.
         if let Ok(file) = std::env::var("LLVM_PROFILE_FILE") {
@@ -148,6 +156,15 @@ impl Service {
         let args = ["show", "-p", "MainPID", "--value", &self.unit];
         let shown = Command::new("systemctl").args(args).output().unwrap();
         String::from_utf8(shown.stdout).unwrap().trim().to_owned()
+    }
+}
+
+/// A file that goes when the test ends, also if that fails.
+struct RemovedFile(String);
+
+impl Drop for RemovedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -210,10 +227,10 @@ async fn files_in_memory_count_for_the_session_that_writes_them() {
     let service = Service::start().await;
     let other = service.host.begin_run(&["cat"]).await;
     let file = format!("/dev/shm/{}", service.unit);
+    let _removed = RemovedFile(file.clone());
     let command = format!("dd if=/dev/zero of={file} bs=1M count=200 2>/dev/null; echo $?");
     let ended = service.host.sh(&command).await;
     let size = fs::metadata(&file).unwrap().len();
-    fs::remove_file(&file).unwrap();
     // The files stay when `dd` is gone, so the kernel can end the shell too.
     let lost = ended.stdout.trim() == "137" || ended.frame == finished(137);
     assert!(lost, "{ended:?}");
@@ -246,6 +263,68 @@ async fn a_program_that_leaves_its_process_group_stays_in_the_control_group() {
     wait_for("the end", || processes().is_empty()).await;
     assert_eq!(host.sh("true").await.frame, finished(0));
     assert_eq!(service.sessions(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_that_a_program_makes_are_removed_with_that_of_its_session() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    // As container tools do it, and one program goes on in there.
+    let divide = "own=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir -p $own/a/b $own/c
+        setsid sh -c 'echo $$ >'$own'/a/b/cgroup.procs; echo $$ >pid; exec sleep 60' \
+            </dev/null >/dev/null 2>&1 &
+        while ! test -s pid; do sleep 0.01; done";
+    assert_eq!(host.sh(divide).await.frame, finished(0));
+    let sessions = service.sessions();
+    assert_eq!(sessions.len(), 1);
+    let group = service.group().join(&sessions[0]);
+
+    // While it runs, nothing is taken from it, not even an empty group.
+    assert_eq!(host.sh("true").await.frame, finished(0));
+    assert_eq!(service.sessions(), sessions);
+    assert!(group.join("c").exists());
+
+    assert_eq!(host.sh("kill $(cat pid)").await.frame, finished(0));
+    let events = || fs::read_to_string(group.join("cgroup.events")).unwrap_or_default();
+    wait_for("the end", || !events().contains("populated 1")).await;
+    assert_eq!(host.sh("true").await.frame, finished(0));
+    assert_eq!(service.sessions(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_operation_does_not_run_outside_of_a_group() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    let first = host.announce(&["true"]).await;
+    wait_for("the session", || service.sessions().len() == 1).await;
+    let answer = host.repeat(&["touch", "started"]).await;
+    let reason = "another session has the same operation ID".to_owned();
+    assert_eq!(answer, NodeFrame::Failed { reason });
+    assert!(!host.path("home/started").exists());
+    // The refusal leaves the group to the session that has it.
+    assert_eq!(service.sessions().len(), 1);
+    drop(first);
+}
+
+/// Nodes from before the slice and the delegation, whose binary alone was updated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_with_the_old_settings_starts_programs_beside_itself() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start_with(&[]).await;
+    let ended = service.host.sh("cat /proc/self/cgroup").await;
+    let expected = format!("0::/{}/{}\n", service.slice, service.unit);
+    assert_eq!((ended.stdout, ended.frame), (expected, finished(0)));
+    let entries = fs::read_dir(service.group()).unwrap().flatten();
+    let below = entries.filter(|entry| entry.file_type().unwrap().is_dir());
+    assert_eq!(below.count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

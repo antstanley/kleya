@@ -65,6 +65,9 @@ async fn a_program_notices_nothing_of_its_start() {
         let ended = host.sh(&format!("exit {status}")).await;
         assert_eq!(ended.frame, finished(status));
     }
+    // Also if the file in which the helper would have reported is gone.
+    let remove = format!("rm -f '{}'/start-*; exit 127", host.path("state").display());
+    assert_eq!(host.sh(&remove).await.frame, finished(127));
     // Rust programs ignore SIGPIPE, but those that they start must not.
     for (signal, status) in [("PIPE", 141), ("TERM", 143), ("KILL", 137)] {
         let ended = host.sh(&format!("kill -{signal} $$; sleep 9")).await;

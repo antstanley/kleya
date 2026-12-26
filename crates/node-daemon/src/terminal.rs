@@ -119,7 +119,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let machine = RemoteMachine::parse(br#"{"version":1}"#)?;
         let settings = Settings::resolve(home.path(), Path::new("/run"), &machine, None)?;
-        let session = Programs::prepare(None, home.path()).begin(&"a".repeat(64));
+        let session = Programs::prepare(None, home.path()).begin(&"a".repeat(64))?;
         let program = session.program(&command_line(&adapter, &["$HOME".into()]))?;
         let reference = launch(&program, &settings, adapter.result).await?;
         assert_eq!(reference, "$HOME");

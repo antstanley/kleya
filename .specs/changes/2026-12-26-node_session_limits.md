@@ -69,7 +69,7 @@ A new section after this one:
 >
 > **Files in memory.** Files in `/tmp` count as memory where that is a `tmpfs`, as on Amazon Linux 2023. Ending a process does not free them, so a session that fills `/tmp` can lose one process after the other. The limit of the session keeps that inside it. The files stay after the session, and then count for all programs together until somebody deletes them.
 >
-> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
+> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired. A request whose operation ID belongs to a session that has not ended is refused.
 >
 > **What the caller is told.** `kleya-noded` reads how many processes of the session the kernel has ended when the program has ended, and sends that in `Finished` as `memory`. `kleya` prints one line on stderr:
 >
@@ -82,7 +82,7 @@ A new section after this one:
 >
 > For `kleya node exec`, `kleya node harness` and `kleya node apply`, a status other than `0` becomes `77`. With `0` the program has coped with the loss, and the command exits `0`. A status of `75` stays, because [a lost workspace](../07-error-model.md#exit-code-mapping) needs another answer. For `Apply` this holds for the job as a whole. `kleya connect` prints the line and keeps the status of the shell, which is that of the last command in it.
 >
-> **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. A stop or restart of `kleya-noded.service` ends everything that is left.
+> **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. Groups that the programs made below it go with it, once no program is left in any of them. A stop or restart of `kleya-noded.service` ends everything that is left.
 
 ### `.specs/nodes/specs/03-process-io-and-terminals.md` → Pipe and PTY rules (Add)
 

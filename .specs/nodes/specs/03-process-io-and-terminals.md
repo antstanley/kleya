@@ -45,9 +45,9 @@ The last row holds because each program starts with an `oom_score_adj` of at lea
 
 **Files in memory.** Files in `/tmp` count as memory where that is a `tmpfs`, as on Amazon Linux 2023. Ending a process does not free them, so a session that fills `/tmp` can lose one process after the other. The limit of the session keeps that inside it. The files stay after the session, and then count for all programs together until somebody deletes them.
 
-**Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs without a limit, and `kleya-noded` logs the reason once. If the group of one session cannot be made although others could, that session starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
+**Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs without a limit, and `kleya-noded` logs the reason once. If the group of one session cannot be made although others could, that session starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired. A request whose operation ID belongs to a session that has not ended is refused.
 
-**End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. A stop or restart of `kleya-noded.service` ends everything that is left.
+**End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. Groups that the programs made below it go with it, once no program is left in any of them. A stop or restart of `kleya-noded.service` ends everything that is left.
 
 ---
 

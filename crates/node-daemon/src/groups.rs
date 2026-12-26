@@ -18,6 +18,9 @@ const DAEMON_GROUP: &str = "daemon";
 const SESSION_PREFIX: &str = "session-";
 const PROCS_FILE: &str = "cgroup.procs";
 const LIMIT_FILE: &str = "memory.max";
+/// Says whether a process runs in a group or below it.
+const STATE_FILE: &str = "cgroup.events";
+const STATE_EMPTY: &str = "populated 0";
 /// Counters of a group without those of the groups below it. Linux has them since 5.2.
 const EVENTS_FILE: &str = "memory.events.local";
 /// Marks with which systemd says that it has delegated a group.
@@ -117,7 +120,8 @@ impl Groups {
     ///
     /// # Errors
     ///
-    /// Returns the error of the file system. No group is left then.
+    /// Returns the error of the file system, which is `AlreadyExists` if another session has this
+    /// `id`. No group is left by this call then.
     pub fn begin(self: &Arc<Self>, id: &str, limit: u64) -> io::Result<SessionGroup> {
         if !node_core::is_lower_hex_64(id) || limit == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -181,10 +185,46 @@ pub(crate) fn put(file: &Path, value: &str) -> io::Result<()> {
 
 /// Remove each group in which no program runs any more, and keep the others.
 fn remove_empty(left: &mut Vec<PathBuf>) {
-    left.retain(|group| match fs::remove_dir(group) {
+    left.retain(|group| match remove_group(group) {
         Ok(()) => false,
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     });
+}
+
+/// Remove `group`, with the groups that its programs have made below it once all have ended.
+fn remove_group(group: &Path) -> io::Result<()> {
+    let removed = fs::remove_dir(group);
+    if removed.is_ok() || !is_empty(group) {
+        return removed;
+    }
+    for below in groups_below(group).iter().rev() {
+        fs::remove_dir(below)?;
+    }
+    fs::remove_dir(group)
+}
+
+/// Whether the kernel says that no process runs in `group` or below it.
+fn is_empty(group: &Path) -> bool {
+    let state = fs::read_to_string(group.join(STATE_FILE));
+    state.is_ok_and(|text| text.lines().any(|line| line == STATE_EMPTY))
+}
+
+/// All groups below `group`, each after the one that it is in.
+fn groups_below(group: &Path) -> Vec<PathBuf> {
+    let inside = |group: &Path| {
+        let entries = fs::read_dir(group).into_iter().flatten().flatten();
+        let groups = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+        groups.map(|entry| entry.path()).collect::<Vec<_>>()
+    };
+    let mut found = inside(group);
+    let mut next = 0;
+    while let Some(group) = found.get(next) {
+        let more = inside(group);
+        found.extend(more);
+        next += 1;
+    }
+    debug_assert!(found.iter().all(|below| below.starts_with(group)));
+    found
 }
 
 /// Path of the own group below the mountpoint, from the text of `/proc/self/cgroup`.
@@ -394,6 +434,38 @@ mod tests {
         assert!(groups.begin(&"a".repeat(64), 0).is_err());
         assert_eq!(fs::read_dir(tree.service())?.count(), 1);
         assert!(groups.left().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn groups_are_listed_after_those_that_they_are_in() -> io::Result<()> {
+        let tree = tempfile::tempdir()?;
+        let path = |name: &str| tree.path().join(name);
+        fs::create_dir_all(path("a/b/c"))?;
+        fs::create_dir(path("d"))?;
+        fs::write(path("a/cgroup.procs"), "")?;
+        std::os::unix::fs::symlink("/", path("link"))?;
+        let found = groups_below(tree.path());
+        assert_eq!(found.len(), 4, "{found:?}");
+        let at = |name: &str| found.iter().position(|group| *group == path(name));
+        assert!(at("a").is_some() && at("a") < at("a/b") && at("a/b") < at("a/b/c"));
+        assert!(at("d").is_some());
+        assert_eq!(groups_below(&path("missing")), Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_kernel_says_that_a_group_is_empty() -> io::Result<()> {
+        let group = tempfile::tempdir()?;
+        assert!(!is_empty(group.path()));
+        for (text, empty) in [
+            ("populated 0\nfrozen 0\n", true),
+            ("populated 1\nfrozen 0\n", false),
+            ("frozen 0\n", false),
+        ] {
+            fs::write(group.path().join(STATE_FILE), text)?;
+            assert_eq!(is_empty(group.path()), empty, "{text}");
+        }
         Ok(())
     }
 

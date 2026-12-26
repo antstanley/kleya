@@ -204,6 +204,29 @@ impl Host {
         NodeFrame::Start { id, request }
     }
 
+    /// Send `argv` without the input that it waits for, and return what keeps the session open.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn announce(&self, argv: &[&str]) -> impl Sized {
+        let (connection, mut tx, rx) = self.session().await;
+        let start = self.start_frame(run_request(argv));
+        write_frame(&mut tx, &start).await.unwrap();
+        (connection, tx, rx)
+    }
+
+    /// Send `argv` with the operation ID of the last request, and return the first answer.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn repeat(&self, argv: &[&str]) -> NodeFrame {
+        self.operations.fetch_sub(1, Ordering::Relaxed);
+        let (connection, mut tx, mut rx) = self.session().await;
+        let start = self.start_frame(run_request(argv));
+        write_frame(&mut tx, &start).await.unwrap();
+        let mut input = connection.open_uni().await.unwrap();
+        input.write_u8(StreamRole::Input.as_u8()).await.unwrap();
+        input.finish().unwrap();
+        let answer = tokio::time::timeout(STEP_LIMIT, read_frame(&mut rx)).await;
+        answer.expect("an answer").unwrap()
+    }
+
     pub async fn begin_run(&self, argv: &[&str]) -> Running {
         self.begin(run_request(argv)).await
     }
