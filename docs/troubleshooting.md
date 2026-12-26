@@ -287,6 +287,17 @@ If `restore` exits `74`, its message says what is missing: the restored files ar
 
 Two hosts have changed a branch, and `jj git export` does not write it until you have imported. Nothing is lost. Run `jj git import`, set the bookmark again and export. See [Merging a branch that has diverged](spaces.md#merging-a-branch-that-has-diverged).
 
+## `this host already has a Space` (exit `2`)
+
+`kleya space init` found a configuration (`<name>.json`), a root key (`<name>.key`), an access record (`<name>.access`) or, on macOS, a keychain item of the service `dev.kleya.space.<name>`. It names what it found and has changed nothing. A symbolic link counts too, even if it leads nowhere.
+
+- **You want to use that Space:** run `kleya space mount <name>`.
+- **You want other settings:** edit `~/.config/kleya/spaces/<name>.json`.
+- **You want a new Space:** choose another name.
+- **An earlier `init` did not finish**, for example because the bucket could not be reached or `kleya-spaced` was not installed: correct that, move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` refuses the prefix in that case, so put both files back. A key in the macOS keychain cannot be moved like this: choose another name.
+- **`<name>.json` is missing or cannot be used:** put a good copy of it back to use the Space.
+- **The root key is not where `<name>.json` says:** put your copy of the key back. A symbolic link does not count as a key. If an earlier `init` was interrupted before it stored a key, there is none to lose: move `<name>.json` to another directory and repeat `init`.
+
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
 ### `record '<key>' refused` because of its time
@@ -440,7 +451,7 @@ The Space was created by an earlier release, whose records this release cannot r
 
 1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
 2. Update `kleya` and `kleya-spaced`.
-3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. The old name would replace the old Space's root key, and a prefix that already has a manifest is refused.
+3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. `init` refuses the old name while this machine has the old Space's files, and a prefix that already has a manifest.
 4. Mount the new Space and copy your work in.
 
 ## Exit code `76` (`RevokeNotAcknowledged`)

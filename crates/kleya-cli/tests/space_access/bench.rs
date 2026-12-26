@@ -613,12 +613,18 @@ impl Bench {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// Another machine with the root key and without a copy of the access record.
-    pub fn other_machine(&self) -> Machine {
+    /// Another machine that knows of no Space.
+    pub fn new_host(&self) -> Machine {
         let machine = new_machine(self.bin.path());
         let dir = machine.path("spaces");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        machine
+    }
+
+    /// Another machine with the root key and without a copy of the access record.
+    pub fn other_machine(&self) -> Machine {
+        let machine = self.new_host();
         for name in ["spaces/alpha.json", "spaces/alpha.key"] {
             fs::copy(self.machine.path(name), machine.path(name)).unwrap();
         }

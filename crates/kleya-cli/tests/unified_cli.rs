@@ -1803,7 +1803,7 @@ fn space_init_takes_the_author_from_the_options_or_from_git() {
         assert_eq!(author, None, "{incomplete}");
         assert!(told.starts_with("no author: commits get an invented one"));
         assert!(told.contains("--author-name") && told.contains("--author-email"));
-        // The Space exists by now, and another `init` would replace its root key.
+        // The Space exists by now, and another `init` would be refused.
         assert!(told.contains("author_template") && told.contains("spaces/alpha.json"));
     }
 }
