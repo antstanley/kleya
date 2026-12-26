@@ -83,6 +83,29 @@ impl Comparison {
     pub fn has_seen(&self, ino: u64) -> bool {
         self.seen.contains(&ino)
     }
+
+    /// Add a file that exists and turned out not to be storable, for example because it could not
+    /// be opened. The store keeps what it has under its former name.
+    pub fn keep(&mut self, rules: TreeRules<'_>, change: &Change, reason: CopyProblemReason) {
+        self.add_unstorable(&change.path, reason, Some(change.state.ino));
+        self.seen.insert(change.state.ino);
+        self.lacks_object |= rules.part(&change.path) == Part::Object;
+    }
+
+    /// Note files that are left out of the listing because the store takes nothing where they are.
+    /// One of them may have been moved there, and then the store keeps its former name.
+    pub fn keep_elsewhere(&mut self, inos: impl IntoIterator<Item = u64>) {
+        for ino in inos {
+            self.unstorable.insert(ino);
+            self.seen.insert(ino);
+        }
+    }
+
+    /// Whether an object of Git exists and cannot be stored. A ref may need it.
+    #[must_use]
+    pub const fn lacks_object(&self) -> bool {
+        self.lacks_object
+    }
 }
 
 /// What a listed name means for the store.
@@ -134,7 +157,12 @@ pub fn compare(
     for (path, entry) in found {
         let part = rules.part(path);
         let state = match (part, look(entry)) {
-            (Part::GitState | Part::Daemon, _) => continue,
+            // What programs move there is not stored, or perhaps not in this pass.
+            (Part::Daemon, _) | (Part::GitState, Look::Kept(..)) => {
+                result.unstorable.extend(entry.ino());
+                continue;
+            }
+            (Part::GitState, _) => continue,
             (Part::Skipped, _) => {
                 if is_no_lock(rules, path, entry) {
                     result.add_unstorable(path, CopyProblemReason::UnsupportedName, entry.ino());

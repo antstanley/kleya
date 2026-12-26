@@ -1,0 +1,379 @@
+//! From the store to the disk: a whole tree, or nothing of it.
+//!
+//! A tree is written in `.kleya/new/`, where no program looks for it. When all of it is there and
+//! noted, one rename brings it to its path. Until then nothing of it counts: a missing file says
+//! nothing, and after a crash the tree is written again.
+
+use super::{
+    disk::{at, set_mode, set_time, Disk, OWN_DIR},
+    end::delete_all,
+    listing::other_worktree,
+    pass::Stop,
+    reading::Clock,
+    settle::write_back,
+};
+use space_core::{
+    limits::{COPY_FETCHES_MAX, COPY_FILES_MAX},
+    local_copy::{DiskKind, Noted, TreeState},
+    model::{Blake3Digest, WorkspaceName},
+    Result, SpaceError,
+};
+use space_nfs::{
+    crash_point, proto::FType3, DiskTree, SpaceVfs, StoredFile, VolumeSpace, WrittenFile,
+};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    io::Write,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tokio::runtime::Handle;
+
+/// Mode of `repo/` and `ws/`, in which nobody but the daemon creates names.
+const CLOSED_DIR_MODE: u32 = 0o555;
+/// The same for the root of the copy, which is for its owner only.
+const CLOSED_ROOT_MODE: u32 = 0o500;
+/// What a directory gets in addition while the daemon creates names in it.
+const OWNER_WRITES: u32 = 0o200;
+
+/// How much of a copy is on the disk.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Names so far.
+    pub files: AtomicU64,
+    /// Bytes of their content.
+    pub bytes: AtomicU64,
+    /// Names in all.
+    pub files_total: AtomicU64,
+    /// Bytes in all.
+    pub bytes_total: AtomicU64,
+}
+
+/// What has to be written for one tree.
+pub struct TreePlan {
+    /// The tree.
+    pub tree: DiskTree,
+    files: Vec<StoredFile>,
+    bytes: u64,
+}
+
+impl TreePlan {
+    /// List what the store has of `tree`. `held` are the workspaces of the copy: the repository
+    /// also has worktrees of others, which stay in the store.
+    pub fn new(vfs: &SpaceVfs, tree: DiskTree, held: &BTreeSet<WorkspaceName>) -> Result<Self> {
+        let mut files = vfs.files_for_disk(&tree)?;
+        if tree == DiskTree::Repository {
+            files.retain(|file| other_worktree(held, &file.path).is_none());
+        }
+        let sizes = files.iter().filter(|file| file.inode.ftype == FType3::Reg);
+        let bytes = sizes.fold(0_u64, |sum, file| sum.saturating_add(file.inode.size));
+        Ok(Self { tree, files, bytes })
+    }
+
+    /// Number of names.
+    pub fn count(&self) -> u64 {
+        self.files.len() as u64
+    }
+
+    /// Bytes of their content.
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether the tree has the file `path`.
+    pub fn has(&self, path: &str) -> bool {
+        self.files.iter().any(|file| file.path == path)
+    }
+}
+
+/// Refuse to copy more than fits. The volume keeps the reserve of the local store, which is on it
+/// as well.
+pub fn check_room(plans: &[TreePlan], space: &VolumeSpace) -> Result<()> {
+    let files: u64 = plans.iter().map(TreePlan::count).sum();
+    if files > COPY_FILES_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "the Space has {files} files and Git objects for this host, and a local copy can \
+                 begin with at most {COPY_FILES_MAX}"
+            ),
+        });
+    }
+    let bytes = plans
+        .iter()
+        .fold(0_u64, |sum, plan| sum.saturating_add(plan.bytes));
+    let room = space.available_bytes.saturating_sub(space.cache_reserve());
+    if bytes > room {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "a local copy needs {bytes} bytes, and the disk has room for {room} beside its \
+                 reserve"
+            ),
+        });
+    }
+    if space.total_files > 0 && files > space.available_files {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "a local copy needs {files} files, and the disk can hold {} more",
+                space.available_files
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Writes trees of the store to the disk.
+pub struct Placing<'a> {
+    /// The store.
+    pub vfs: &'a SpaceVfs,
+    /// The copy.
+    pub disk: &'a Disk,
+    /// The tasks that fetch chunks.
+    pub tasks: &'a Handle,
+    /// Counts what is written.
+    pub progress: &'a Progress,
+    /// When to end.
+    pub stop: &'a Stop,
+    /// The clock of its deadline.
+    pub clock: &'a Clock,
+}
+
+/// Where the tree is while it is written.
+fn new_place(tree: &DiskTree) -> String {
+    format!("{OWN_DIR}/new/{}", tree.path())
+}
+
+fn kind_of(file: &StoredFile) -> DiskKind {
+    match file.inode.ftype {
+        FType3::Dir => DiskKind::Dir,
+        FType3::Lnk => DiskKind::Symlink,
+        _ => DiskKind::File,
+    }
+}
+
+impl Placing<'_> {
+    /// Write the tree, and show it at its path once it is whole.
+    ///
+    /// If this fails, nothing is at the path, and the tree has no state. The caller has checked
+    /// that there is room.
+    pub fn place(&self, plan: &TreePlan) -> Result<()> {
+        let tree = &plan.tree;
+        self.check_free(tree)?;
+        self.vfs.set_disk_tree(tree, Some(TreeState::New))?;
+        crash_point();
+        let written = self.write(plan).and_then(|()| self.show(tree));
+        if written.is_err() {
+            // The error of the writing says more than one of the cleaning up.
+            if self.clear_new().is_ok() {
+                self.vfs.set_disk_tree(tree, None)?;
+            }
+            return written;
+        }
+        self.vfs.set_disk_tree(tree, Some(TreeState::Placed))?;
+        crash_point();
+        Ok(())
+    }
+
+    /// Fail if anything is at the path of the tree, or is left of one that has ended.
+    fn check_free(&self, tree: &DiskTree) -> Result<()> {
+        for place in [tree.path(), super::end::ended_place(tree)] {
+            let there = self.disk.state(&place);
+            if there.map_err(|err| at("look at", &place, &err))?.is_some() {
+                return Err(SpaceError::Validation {
+                    reason: format!("the local copy already has '{place}'"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_new(&self) -> Result<()> {
+        delete_all(self.disk, &format!("{OWN_DIR}/new"))
+    }
+
+    fn write(&self, plan: &TreePlan) -> Result<()> {
+        self.clear_new()?;
+        let place = new_place(&plan.tree);
+        for (end, _) in place.match_indices('/').skip(1) {
+            let dir = &place[..end];
+            let made = self.disk.ensure_dir(dir);
+            made.map_err(|err| at("create", dir, &err))?;
+        }
+        self.disk
+            .create_dir(&place)
+            .map_err(|err| at("create", &place, &err))?;
+        let mut ahead = Ahead::new(plan);
+        for (number, file) in plan.files.iter().enumerate() {
+            self.stop.check((self.clock)())?;
+            ahead.fetch(self.vfs, number);
+            self.write_one(&format!("{place}/{}", file.path), file)?;
+            self.progress.files.fetch_add(1, Ordering::Relaxed);
+        }
+        // Those further down first, because a directory can be closed to its owner.
+        let dirs = plan.files.iter().rev();
+        for file in dirs.filter(|file| file.inode.ftype == FType3::Dir) {
+            let path = format!("{place}/{}", file.path);
+            let finish = || {
+                let dir = self.disk.dir(&path)?;
+                set_time(&dir, file.inode.mtime_ns)?;
+                set_mode(&dir, file.inode.mode)
+            };
+            finish().map_err(|err| at("finish", &path, &err))?;
+        }
+        crash_point();
+        self.note(plan, &place)
+    }
+
+    fn write_one(&self, path: &str, file: &StoredFile) -> Result<()> {
+        let fail = |err: &std::io::Error| at("write", path, err);
+        match kind_of(file) {
+            DiskKind::Dir => self.disk.create_dir(path).map_err(|err| fail(&err)),
+            DiskKind::Symlink => {
+                let target = file.inode.symlink_target.as_deref().unwrap_or_default();
+                let made = self.disk.create_link(path, target);
+                let made = made.and_then(|()| self.disk.set_link_time(path, file.inode.mtime_ns));
+                made.map_err(|err| fail(&err))
+            }
+            DiskKind::File | DiskKind::Special => {
+                let mut to = self.disk.create_file(path).map_err(|err| fail(&err))?;
+                let mut written = 0;
+                while written < file.inode.size {
+                    let part = self.read(file, written)?;
+                    to.write_all(&part).map_err(|err| fail(&err))?;
+                    written += part.len() as u64;
+                    let bytes = part.len() as u64;
+                    self.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+                }
+                assert_eq!(written, file.inode.size);
+                let finished = set_time(&to, file.inode.mtime_ns)
+                    .and_then(|()| set_mode(&to, file.inode.mode));
+                finished.map_err(|err| fail(&err))
+            }
+        }
+    }
+
+    /// Read a part of a stored file. A bucket that does not answer is asked again until the copy
+    /// is not wanted any more.
+    fn read(&self, file: &StoredFile, offset: u64) -> Result<Vec<u8>> {
+        loop {
+            match self.tasks.block_on(self.vfs.read_for_disk(file, offset)) {
+                Err(err @ SpaceError::Storage { .. }) => {
+                    self.stop.check((self.clock)())?;
+                    tracing::warn!(error = %err, "a file is not copied in yet");
+                }
+                read => return read,
+            }
+        }
+    }
+
+    /// Note every file as it is on the disk. The kernel has written all of them back after that,
+    /// and the clock has moved on, so they are settled: only the daemon has written to them.
+    fn note(&self, plan: &TreePlan, place: &str) -> Result<()> {
+        let mut written = Vec::with_capacity(plan.files.len());
+        for file in &plan.files {
+            let path = format!("{place}/{}", file.path);
+            let seen = self.disk.state(&path);
+            let seen = seen.map_err(|err| at("look at", &path, &err))?;
+            let seen = seen.filter(|seen| seen.state.kind == kind_of(file));
+            let seen = seen.ok_or_else(|| SpaceError::Conflict {
+                reason: format!("'{path}' was changed while the local copy was written"),
+            })?;
+            written.push(WrittenFile {
+                path: file.path.clone(),
+                ino: file.inode.ino,
+                content_ns: file.inode.content_ns,
+                noted: Noted {
+                    state: seen.state,
+                    is_settled: false,
+                },
+            });
+        }
+        let times: Vec<_> = written.iter().map(|file| file.noted.state.ctime).collect();
+        let is_settled = write_back(self.disk, &times)?;
+        for file in &mut written {
+            file.noted.is_settled = is_settled;
+        }
+        self.vfs.note_written(&plan.tree, &written)
+    }
+
+    /// Bring the finished tree to its path.
+    fn show(&self, tree: &DiskTree) -> Result<()> {
+        let (from, to) = (new_place(tree), tree.path());
+        let dir = to.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let moved = with_open_dir(self.disk, dir, || {
+            crash_point();
+            self.disk.rename(&from, &to)
+        });
+        moved.map_err(|err| at("show", &to, &err))?;
+        crash_point();
+        if *tree == DiskTree::Repository {
+            // A directory without write permission cannot be moved, because `..` changes.
+            let closed = self.disk.set_dir_mode(&to, CLOSED_DIR_MODE);
+            closed.map_err(|err| at("close", &to, &err))?;
+        }
+        // The rename survives a power failure before the store says that the tree is there.
+        self.disk.sync().map_err(|err| at("sync", &to, &err))
+    }
+}
+
+/// Do `work` while the daemon may create and delete names in `dir`, which is `""` for the root.
+pub fn with_open_dir<T>(
+    disk: &Disk,
+    dir: &str,
+    work: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mode = if dir.is_empty() {
+        CLOSED_ROOT_MODE
+    } else {
+        CLOSED_DIR_MODE
+    };
+    disk.set_dir_mode(dir, mode | OWNER_WRITES)?;
+    let done = work();
+    let closed = disk.set_dir_mode(dir, mode);
+    let done = done?;
+    closed.map(|()| done)
+}
+
+/// Asks for the chunks of the next files, so that neighbours share a request.
+struct Ahead<'p> {
+    files: &'p [StoredFile],
+    /// First file whose chunks were not asked for.
+    next: usize,
+    /// Number of the file, and how many of its chunks were asked for.
+    asked: VecDeque<(usize, usize)>,
+}
+
+impl<'p> Ahead<'p> {
+    fn new(plan: &'p TreePlan) -> Self {
+        Self {
+            files: &plan.files,
+            next: 0,
+            asked: VecDeque::new(),
+        }
+    }
+
+    /// Ask for chunks until as many wait as may, when file `number` is about to be written.
+    fn fetch(&mut self, vfs: &SpaceVfs, number: usize) {
+        while self.asked.front().is_some_and(|(file, _)| *file < number) {
+            self.asked.pop_front();
+        }
+        self.next = self.next.max(number);
+        let mut waiting: usize = self.asked.iter().map(|(_, chunks)| chunks).sum();
+        let mut wanted: Vec<Blake3Digest> = Vec::new();
+        while waiting < COPY_FETCHES_MAX && self.next < self.files.len() {
+            let mut chunks = self.files[self.next].chunks();
+            // The rest of a large file is fetched as it is written.
+            chunks.truncate(COPY_FETCHES_MAX - waiting);
+            waiting += chunks.len();
+            if !chunks.is_empty() {
+                self.asked.push_back((self.next, chunks.len()));
+            }
+            wanted.extend(chunks);
+            self.next += 1;
+        }
+        assert!(waiting <= COPY_FETCHES_MAX);
+        let store = vfs.store();
+        wanted.retain(|chunk| !store.has_cached_chunk(chunk));
+        if !wanted.is_empty() {
+            vfs.flights().prefetch(&wanted);
+        }
+    }
+}

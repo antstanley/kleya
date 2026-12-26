@@ -29,7 +29,8 @@ pub struct VolumeSpace {
 
 impl VolumeSpace {
     /// Free space that the chunk cache leaves on this volume, in bytes.
-    pub(crate) fn cache_reserve(&self) -> u64 {
+    #[must_use]
+    pub fn cache_reserve(&self) -> u64 {
         let share = self.total_bytes / 100 * DISK_RESERVE_PERCENT;
         share.min(DISK_RESERVE_BYTES_MAX)
     }

@@ -432,3 +432,80 @@ fn nothing_goes_from_one_tree_while_something_waits_in_another() {
         );
     }
 }
+
+/// What `forget` leaves of a store with `known`, whose files the disk has lost to elsewhere.
+fn removed_after(known: Files<'_>, found: Files<'_>, keep: impl Fn(&mut Comparison)) -> Removals {
+    let known = noted(known);
+    let rules = TreeRules::Repository;
+    let compared = || {
+        let found = listing(found);
+        let mut result = compare(rules, &known, &found, PassPurpose::Awaited).unwrap();
+        keep(&mut result);
+        result
+    };
+    let (first, second) = (&compared(), &compared());
+    let proof = Proof {
+        rules,
+        noted: &known,
+        first,
+        second,
+        unstored: &[],
+        others: &[],
+    };
+    proof.confirm_removals(true)
+}
+
+const EMPTY_REPOSITORY: [(&str, char, u64); 4] = [
+    (".git", 'd', 1),
+    (".git/HEAD", 'f', 2),
+    (".git/objects", 'd', 3),
+    (".git/refs", 'd', 4),
+];
+
+#[test]
+fn a_file_moved_to_where_the_daemon_writes_keeps_its_former_name() {
+    let repository = EMPTY_REPOSITORY;
+    let known = [&repository[..], &[(".git/a", 'f', 5), (".git/b", 'f', 6)]].concat();
+    for moved in [
+        (".git/kleya-space/a", 'f', 5),
+        (".git/refs/remotes/space/a", 'f', 5),
+        (".git/refs/a", 'h', 5),
+    ] {
+        let found = [&repository[..], &[moved]].concat();
+        assert_eq!(removed_after(&known, &found, |_| ()).remove, [".git/b"]);
+    }
+}
+
+#[test]
+fn a_file_left_out_of_a_listing_keeps_its_former_name() {
+    let repository = EMPTY_REPOSITORY;
+    let known = [&repository[..], &[(".git/a", 'f', 5), (".git/b", 'f', 6)]].concat();
+    let left_out = |result: &mut Comparison| {
+        result.keep_elsewhere([5, 7]);
+        assert!(result.has_seen(5) && !result.lacks_object());
+    };
+    let removed = removed_after(&known, &repository, left_out);
+    assert_eq!(removed.remove, [".git/b"]);
+    let removed = removed_after(&known, &repository, |_| ());
+    assert_eq!(removed.remove, [".git/b", ".git/a"]);
+}
+
+#[test]
+fn an_object_that_could_not_be_opened_keeps_all_objects() {
+    let repository = EMPTY_REPOSITORY;
+    let known = [&repository[..], &[(".git/objects/ab", 'd', 5)]].concat();
+    let pack = Change {
+        path: ".git/objects/pack-1".into(),
+        state: state('f', 9),
+    };
+    let unreadable = |result: &mut Comparison| {
+        result.keep(TreeRules::Repository, &pack, CopyProblemReason::Unreadable);
+        assert!(result.lacks_object());
+        assert_eq!(result.problems.len(), 1);
+    };
+    assert!(removed_after(&known, &repository, unreadable)
+        .remove
+        .is_empty());
+    let removed = removed_after(&known, &repository, |_| ());
+    assert_eq!(removed.remove, [".git/objects/ab"]);
+}

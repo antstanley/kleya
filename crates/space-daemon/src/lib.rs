@@ -44,6 +44,7 @@ mod keep;
 pub mod lease_marks;
 mod lease_watch;
 pub mod limits;
+pub mod local_copy;
 mod local_store;
 pub mod mesh;
 pub mod os_mount;
