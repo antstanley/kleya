@@ -33,14 +33,55 @@ on:
   pull_request:
     branches: [main]
     paths-ignore: *not-rust
+  # Runs every job. On main, this also renews the caches after a change of dependencies.
+  workflow_dispatch:
 # A new push to a pull request cancels the run for the push before it. Runs
 # on main each get a group of their own, so none is cancelled or left
-# pending: each one saves the caches pull requests start from.
+# pending: the jobs that run there save the caches pull requests start from.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Lists the jobs that need not run on main, because they passed on the pull
+  # request with the same files. Commits differ after a squash merge, so this
+  # compares their trees. If main had moved on, the trees differ and every job
+  # runs, as it does if the lookup fails.
+  passed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      jobs: ${{ steps.find.outputs.jobs }}
+    steps:
+      - name: Find the jobs that passed on the pull request
+        id: find
+        if: github.event_name == 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API: repos/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tree=$(gh api "$API/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          head=$(gh api "$API/commits/$GITHUB_SHA/pulls" \
+            --jq 'map(select(.merge_commit_sha == env.GITHUB_SHA))[0].head.sha // empty')
+          [ -n "$head" ] || { echo "No pull request was merged as $GITHUB_SHA."; exit 0; }
+          tested=$(gh api "$API/git/commits/$head" --jq .tree.sha)
+          [ "$tree" = "$tested" ] || { echo "The files differ from those of $head."; exit 0; }
+          run=$(gh api "$API/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success" \
+            --jq '.workflow_runs[0].id // empty')
+          [ -n "$run" ] || { echo "No run passed for $head."; exit 0; }
+          jobs=$(gh api "$API/actions/runs/$run/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion == "success") | .name] | tojson')
+          echo "Passed in run $run with the same files: $jobs"
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: passed
+    if: ${{ !cancelled() && !contains(fromJSON(needs.passed.outputs.jobs || '[]'), 'test') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -85,12 +126,21 @@ jobs:
   # on them runs on every supported macOS release that has an arm64 image, but on
   # a pull request only on macOS 26, to keep its run short. A fault that only macOS
   # 15 or 27 has therefore shows on main, after the merge. The image `xcode-27` runs macOS 27.
+  # Main leaves out macOS 26 if it passed on the pull request.
   # No test skips anything on macOS.
   macos:
+    needs: passed
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-26"]' || '["macos-15", "macos-26", "xcode-27"]') }}
+        image: >-
+          ${{ fromJSON(
+            github.event_name == 'pull_request' && '["macos-26"]'
+            || contains(fromJSON(needs.passed.outputs.jobs || '[]'), 'macos (macos-26)')
+              && '["macos-15", "xcode-27"]'
+            || '["macos-15", "macos-26", "xcode-27"]'
+          ) }}
     runs-on: ${{ matrix.image }}
     timeout-minutes: 60
     steps:
@@ -133,6 +183,8 @@ jobs:
   # Keep emulator coverage advisory. Exercises the kleya-node-aws plugin
   # against Floci without requiring live AWS credentials.
   floci:
+    needs: passed
+    if: ${{ !cancelled() && !contains(fromJSON(needs.passed.outputs.jobs || '[]'), 'floci') }}
     runs-on: ubuntu-latest
     continue-on-error: true
     services:

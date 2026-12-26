@@ -107,12 +107,13 @@ Bootstrap rendering snapshots in `crates/kleya-node-aws/` cover AL2023 Node boot
 
 ## CI matrix
 
-[ci.yml](../.github/workflows/ci.yml) has `test`, `macos` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Documentation-only changes skip Rust CI.
+[ci.yml](../.github/workflows/ci.yml) has `passed`, `test`, `macos` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Documentation-only changes skip Rust CI.
 
 | Job | Steps | Blocking? |
 |---|---|---|
+| `passed` | On a push to `main`, list the jobs that passed on the merged pull request, if its last commit has the same Git tree. Those jobs are skipped. If the lookup fails or the trees differ, every job runs | No |
 | `test` | `cargo metadata --locked`, `fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, `dist manifest`, `llvm-cov nextest --workspace --fail-under-lines 50` (which reads that manifest, with `/tmp` in memory), `deny check` | Yes |
-| `macos` | On `macos-26` for a pull request, and on `macos-15`, `macos-26` and `xcode-27` (macOS 27) for a push to `main`, arm64: `nextest` for `space-nfs`, `space-daemon` and the `terminate` tests of `kleya-cli`, which mount with Apple's NFS client and ask on a pseudo-terminal. Nothing is skipped there. On Linux, tests that mount skip themselves without `sudo`, `mount.nfs`, `jj` or `python3`, but fail if `CI` is set | Yes |
+| `macos` | On `macos-26` for a pull request, and on `macos-15`, `xcode-27` (macOS 27) and, unless it passed on the pull request, `macos-26` for a push to `main`, arm64: `nextest` for `space-nfs`, `space-daemon` and the `terminate` tests of `kleya-cli`, which mount with Apple's NFS client and ask on a pseudo-terminal. Nothing is skipped there. On Linux, tests that mount skip themselves without `sudo`, `mount.nfs`, `jj` or `python3`, but fail if `CI` is set | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-node-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
 | `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
 | `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check release-installer provenance | Yes |
