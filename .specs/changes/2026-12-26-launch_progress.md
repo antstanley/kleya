@@ -107,7 +107,7 @@ Two new sections after this one:
 > waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
 > ```
 >
-> A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
+> A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
 >
 > stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings or a job, whose failure does not make the Node less ready:
 >
@@ -125,7 +125,7 @@ Two new sections after this one:
 > end it with: kleya terminate dev
 > ```
 >
-> If the Node was never paired, the first line is `the Node did not connect within 15 min: <last error>`, and the line about the log is left out, because `kleya node exec` cannot reach it either.
+> If the Node was never paired, the first line is `the Node did not connect within 15 min: <last error>`, and the line about the log is left out, because `kleya node exec` cannot reach it either. It is also left out for a Node of another version, which `kleya node exec` refuses.
 >
 > ## Commands on a Node that is not ready
 >
@@ -143,7 +143,7 @@ A new section after this one:
 
 > ## Commands on a Node that does not answer
 >
-> If `kleyad` has no session with the Node after `NODE_WAIT_HINT_SECONDS` (3), the command prints `waiting for Node 'dev' to answer` on stderr. If the Node does not answer in time, the command fails with `Io` (74) and:
+> If the Node has not answered after `NODE_WAIT_HINT_SECONDS` (3), the command prints `waiting for Node 'dev' to answer` on stderr. A request that carries a binary gets no such line, because the transfer itself can take minutes, and neither does a wait that says itself what it waits for. If the Node does not answer in time, the command fails with `Io` (74) and:
 >
 > ```text
 > Node 'dev' did not answer within 30 s. It may be starting, stopped or without a network. 'kleya list' shows its state
@@ -257,7 +257,7 @@ Tests:
 
 - One unit test for each row of the table of reasons, with recorded `cloud-init` records and a temporary `/proc/net/tcp`. A `reason` of 199, 200 and 201 characters, and one with a line feed in the error of `cloud-init`.
 - `WaitReport`: same reason after 59, 60 and 61 seconds; a changed reason at once; no line for a reason that alternates faster than the poll.
-- `crates/kleya-cli/tests/unified_cli.rs`, with the fake provider and real loopback daemons: stdout has no `ready:` before the Node is ready; a final reason ends the command with `8` long before the budget; `--no-wait-bootstrap` prints `running:`.
+- `crates/kleya-cli/tests/unified_cli.rs`, with the fake provider and a scripted `kleyad` and `kleya-noded`, which can give any reason in any order: stdout has no `ready:` before the Node is ready; a final reason ends the command with `8` long before the budget; `--no-wait-bootstrap` prints `running:`.
 - A paired Node that is not running: no hint after 2 seconds and one after 3, the text, and `74`. A Node that answers after 5 seconds: the hint, and success.
 - Two revisions, over a stream whose Node acts as `kleya-noded` of v0.1.0-rc.8 and closes at once, and over one whose controller acts as `kleya` of that release: both learn the other revision. A launch whose Node has another `kleyad` or `kleya-noded` ends with `74` long before the budget, and its Node is paired.
 - `kleya list` with the fake provider: no record, all listed, one missing, 10 and 11 missing, a revoked and a pending one (neither is named), and `--json` with an unchanged stdout.

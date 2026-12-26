@@ -57,7 +57,7 @@ fn check_record(record: &[u8]) -> Result<(), NotReady> {
     let status = document.get("v1").and_then(Value::as_object);
     let status = status.ok_or_else(|| unusable("it has no object 'v1'"))?;
     check_ended(status)?;
-    // An error of an earlier stage does not keep the later ones from running, so it counts only now.
+    // An error of an earlier stage does not keep the later ones from running: it counts only now.
     for (name, stage) in stages(status) {
         match stage.get("errors").map(Value::as_array) {
             // `cloud-init` itself reads a stage without `errors` as one without an error.

@@ -779,6 +779,28 @@ async fn another_revision_answers_only_the_frames_of_an_update() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_does_not_run_gives_no_answer() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-new").await?;
+    let direct_addrs = node.addrs.clone();
+    let park = || {
+        let options = RemoteCoreOptions {
+            direct_addrs: direct_addrs.clone(),
+            ..RemoteCoreOptions::default()
+        };
+        ctrl.ask(None, &lab.binding, CoreFrame::Park, options)
+    };
+    park().await.unwrap();
+    node.stop().await;
+    let answer = tokio::time::timeout(Duration::from_secs(40), park()).await;
+    let (code, reason) = answer.unwrap().unwrap_err();
+    assert_eq!(code, BusErrorCode::NoAnswer, "{reason}");
+    ctrl.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_core_replaces_kleyad_and_the_next_process_confirms_it() -> Result<()> {
     let lab = Lab::new()?;
     let ctrl = lab.controller().await?;
