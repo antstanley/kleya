@@ -449,6 +449,15 @@ The Node is revoked, but you agreed to end its access to your Spaces and that is
 - **`whether node … has lost its access is not known`:** the change was sent to the bucket and nothing said whether it arrived. Run the command, which is safe if it did.
 - **`has no access any more, but the steps named above are left`:** run the command to finish them.
 
+## `kleya library check` refuses a Library (exit `2`)
+
+The message names the file or entry and the rule. The [Library Guide](library.md) explains the rules. These need more than a change in the text:
+
+- **`is writable by its group or by others`:** Git and some archives create such files with a permissive `umask`. Run `chmod -R go-w <directory>`.
+- **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
+- **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
+- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).

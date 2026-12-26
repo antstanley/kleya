@@ -1,0 +1,12 @@
+---
+source: crates/node-core/src/library/harness/tests.rs
+expression: "files.join(\"\\n\")"
+---
+.agents/skills/deploy/SKILL.md <- plugins/deploy/skills/deploy/SKILL.md
+.agents/skills/review/SKILL.md <- skills/review/SKILL.md
+.agents/skills/review/scripts/run.sh <- skills/review/scripts/run.sh *
+.claude/skills/deploy/SKILL.md <- plugins/deploy/skills/deploy/SKILL.md
+.claude/skills/kleya-library/.claude-plugin/plugin.json <- generated
+.claude/skills/kleya-library/.mcp.json <- generated
+.claude/skills/review/SKILL.md <- skills/review/SKILL.md
+.claude/skills/review/scripts/run.sh <- skills/review/scripts/run.sh *

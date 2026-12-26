@@ -49,6 +49,7 @@ export default defineConfig({
           items: [
             { slug: "guides/nodes" },
             { slug: "guides/spaces" },
+            { slug: "guides/library" },
             { slug: "guides/capabilities" },
             { slug: "guides/networking" },
             { slug: "guides/credentials" },
