@@ -17,7 +17,7 @@ pub use value::{Salt, SecretFingerprint, SecretValue};
 pub(crate) use store::tests as store_tests;
 
 use crate::{
-    bus::{resolve_bin_dir, resolve_runtime_paths},
+    bus::resolve_bin_dir,
     clap_args::CredsCommand,
     output, plugin, session,
     space::{configured_spaces, load_space_config},
@@ -98,10 +98,12 @@ fn can_exist(path: &Path) -> bool {
 
 /// Refuse to store a secret on the disk of a Node, which can go to somebody else.
 fn refuse_on_node() -> Result<()> {
-    let is_chosen = std::env::var_os("KLEYA_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty());
-    let daemon = Path::new(SYSTEM_RUNTIME_DIR).join(KLEYAD_SOCKET_NAME);
-    let is_node = is_system_runtime_dir(&resolve_runtime_paths()?.runtime_dir)
-        || (!is_chosen && can_exist(&daemon));
+    // Only looks: to resolve the directory would also make it, which fails where it is missing.
+    let chosen = std::env::var_os("KLEYA_RUNTIME_DIR").filter(|dir| !dir.is_empty());
+    let is_node = chosen.map_or_else(
+        || can_exist(&Path::new(SYSTEM_RUNTIME_DIR).join(KLEYAD_SOCKET_NAME)),
+        |dir| is_system_runtime_dir(Path::new(&dir)),
+    );
     if is_node {
         return Err(invalid(
             "this machine is a Node, and a secret would stay on its disk; store it on your own \
