@@ -1,6 +1,9 @@
 //! What is left on a host after its daemon has ended, and what becomes of it.
 
+mod moves;
 mod places;
+#[cfg(target_os = "linux")]
+mod volume;
 
 use super::{refusal, unmounted_clean, Node, Timed};
 use nix::{

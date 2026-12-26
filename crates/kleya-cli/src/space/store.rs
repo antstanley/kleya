@@ -139,10 +139,11 @@ pub(super) async fn run_move(
         };
         if let Some(line) = reporter.line(&now, Instant::now()) {
             output::hint(line);
-            // Once, and before the copy is complete.
-            if !std::mem::replace(&mut has_warned, true) {
-                now.volume.iter().for_each(place::warn_of_volume);
-            }
+        }
+        // Once, and before the copy is complete unless that is a matter of moments.
+        let is_copied = now.state != StoreMoveState::Checking && now.total_bytes > 0;
+        if is_copied && !std::mem::replace(&mut has_warned, true) {
+            now.volume.iter().for_each(place::warn_of_volume);
         }
         match now.state {
             StoreMoveState::Done => return report(space, &now, json),

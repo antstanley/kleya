@@ -106,3 +106,57 @@ async fn a_failure_is_the_answer() {
     let end = work.wait().await.unwrap();
     assert!(matches!(end, SpaceIpcResponse::Error { .. }), "{end:?}");
 }
+
+fn moves_with(last: Option<Arc<Move>>) -> Moves {
+    let moves = Moves::new(Weak::new());
+    *moves.last() = last;
+    moves
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_that_nobody_has_asked_for_is_forgotten() {
+    for (seconds, is_told) in [
+        (STORE_MOVE_ABANDONED_SECONDS - 1, true),
+        (STORE_MOVE_ABANDONED_SECONDS, false),
+        (STORE_MOVE_ABANDONED_SECONDS + 1, false),
+    ] {
+        let work = begun();
+        work.carry_out(async { Err(busy()) }).await;
+        let moves = moves_with(Some(Arc::clone(&work)));
+        moves.check_idle().unwrap();
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        let found = moves.find_or_begin(None, true).unwrap();
+        assert_eq!(found.is_some(), is_told, "after {seconds} s");
+        assert_eq!(moves.last().is_some(), is_told);
+    }
+    // Nor is it the end of a move to another place.
+    let work = begun();
+    work.carry_out(async { Ok(()) }).await;
+    let moves = moves_with(Some(work));
+    let other = Some(PathBuf::from("/other"));
+    assert!(moves.find_or_begin(other, true).unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ending_daemon_stops_a_move_and_says_if_it_goes_on() {
+    assert!(moves_with(None).end().await);
+    // One that notices, and one whose disk does not answer.
+    for (pause, has_ended) in [(100, true), (60_000, false)] {
+        let work = begun();
+        let stopped = Arc::clone(&work);
+        let stubborn = async move {
+            while stopped.progress.stopped_by().is_none() {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+            Err(busy())
+        };
+        let carried = Arc::clone(&work);
+        let task = tokio::spawn(async move { carried.carry_out(stubborn).await });
+        tokio::task::yield_now().await;
+        let moves = moves_with(Some(Arc::clone(&work)));
+        assert!(moves.check_idle().is_err());
+        assert_eq!(moves.end().await, has_ended);
+        assert_eq!(work.progress.stopped_by(), Some(Stop::Ending));
+        task.abort();
+    }
+}

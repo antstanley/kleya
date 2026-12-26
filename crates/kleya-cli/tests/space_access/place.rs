@@ -71,17 +71,17 @@ impl OsMounts for NoMounts {
 
 /// One machine with the Space `alpha` and two disks. A blank and a quote in the path show whether
 /// what is printed can be pasted into a shell.
-struct Site {
-    bench: Bench,
+pub struct Site {
+    pub bench: Bench,
     disks: tempfile::TempDir,
     cancel: CancellationToken,
-    daemon: Option<RunningDaemon>,
+    pub daemon: Option<RunningDaemon>,
 }
 
-const DISKS: [&str; 2] = ["usb's disk", "other"];
+pub const DISKS: [&str; 2] = ["usb's disk", "other"];
 
 impl Site {
-    async fn new() -> Self {
+    pub async fn new() -> Self {
         let bench = Bench::new().await;
         // Not in `/tmp`, which is a `tmpfs` on many hosts.
         let disks = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -104,16 +104,16 @@ impl Site {
         site
     }
 
-    fn state(&self) -> PathBuf {
+    pub fn state(&self) -> PathBuf {
         self.bench.machine.path(".config/kleya/spaces")
     }
 
-    fn disk(&self, at: usize) -> PathBuf {
+    pub fn disk(&self, at: usize) -> PathBuf {
         fs::canonicalize(self.disks.path()).unwrap().join(DISKS[at])
     }
 
     /// Start the daemon, as `kleya` does if none runs.
-    fn serve(&mut self) {
+    pub fn serve(&mut self) {
         assert!(self.daemon.is_none());
         let run_dir = self.bench.machine.path("run");
         let options = DaemonOptions {
@@ -134,32 +134,32 @@ impl Site {
     }
 
     /// Wait for the end of a daemon that was asked to end, and start the next one.
-    async fn restart(&mut self) {
+    pub async fn restart(&mut self) {
         self.daemon.take().unwrap().wait().await.unwrap();
         self.serve();
     }
 
     /// Write the settings of `[spaces]`.
-    fn set(&self, lines: &str) {
+    pub fn set(&self, lines: &str) {
         let path = self.config();
         let text = fs::read_to_string(&path).unwrap();
         let kept = text.split("[spaces").next().unwrap();
         fs::write(path, format!("{kept}{lines}")).unwrap();
     }
 
-    fn set_dir(&self, dir: &Path) {
+    pub fn set_dir(&self, dir: &Path) {
         self.set(&format!("[spaces]\nstore_dir = \"{}\"\n", dir.display()));
     }
 
-    fn config(&self) -> PathBuf {
+    pub fn config(&self) -> PathBuf {
         self.bench.machine.path("config.toml")
     }
 
-    async fn run(&self, args: &[&str]) -> Out {
+    pub async fn run(&self, args: &[&str]) -> Out {
         self.bench.machine.run(args).await
     }
 
-    async fn mount(&self) -> Out {
+    pub async fn mount(&self) -> Out {
         let mountpoint = self.bench.machine.path("mnt").display().to_string();
         let args = [
             "mount",
@@ -173,19 +173,19 @@ impl Site {
     }
 
     /// End the daemon, and leave the store.
-    async fn unmount_offline(&mut self) {
+    pub async fn unmount_offline(&mut self) {
         self.run(&["unmount", "alpha", "--offline"]).await.exits(0);
         self.restart().await;
     }
 
     /// Mount, and leave a store at the place that the configuration names.
-    async fn leave_store(&mut self) {
+    pub async fn leave_store(&mut self) {
         self.mount().await.exits(0);
         self.unmount_offline().await;
     }
 
     /// Everything on both disks and in the state directory of the Space.
-    fn listing(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+    pub fn listing(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut found = BTreeMap::new();
         let mut dirs = vec![self.disks.path().to_path_buf(), self.state()];
         while let Some(dir) = dirs.pop() {
@@ -203,7 +203,13 @@ impl Site {
         found
     }
 
-    async fn status(&self) -> serde_json::Value {
+    /// What `status` prints, whether or not there is a store.
+    pub async fn status_text(&self) -> String {
+        let out = self.run(&["status", "alpha"]).await;
+        format!("{}{}", out.stdout, out.stderr)
+    }
+
+    pub async fn status(&self) -> serde_json::Value {
         let out = self.run(&["status", "alpha", "--json"]).await.exits(0);
         serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["data"].take()
     }
@@ -216,17 +222,17 @@ impl Drop for Site {
 }
 
 /// `path` as one word for a shell.
-fn quoted(path: &Path) -> String {
+pub fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-fn has(out: &Out, parts: &[&str]) {
+pub fn has(out: &Out, parts: &[&str]) {
     for part in parts {
         assert!(out.stderr.contains(part), "no '{part}' in {out:#?}");
     }
 }
 
-fn has_store(place: &Path) -> bool {
+pub fn has_store(place: &Path) -> bool {
     place.join("alpha/store/store.json").exists()
 }
 
@@ -485,13 +491,13 @@ async fn two_stores_are_shown_in_lines_and_neither_is_discarded() {
 }
 
 /// Run `kleya space <args>` with `XDG_STATE_HOME`.
-async fn run_with_state(site: &Site, state: &Path, args: &[&str]) -> Out {
+pub async fn run_with_state(site: &Site, state: &Path, args: &[&str]) -> Out {
     let mut command = site.bench.machine.command(args);
     command.env("XDG_STATE_HOME", state);
     finish(command.spawn().unwrap()).await
 }
 
-fn private(dir: &Path) {
+pub fn private(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -568,7 +574,7 @@ async fn a_store_below_xdg_state_home_is_not_overlooked() {
     assert!(!out.stderr.contains("XDG_STATE_HOME"), "{out:?}");
 }
 
-async fn stop(site: &mut Site) {
+pub async fn stop(site: &mut Site) {
     let daemon = site.daemon.take().unwrap();
     daemon.shutdown().await.unwrap();
 }
@@ -646,7 +652,7 @@ async fn an_older_daemon_is_not_given_a_first_store() {
 }
 
 /// What a daemon says that has found a store and knows no place.
-fn older_status() -> SpaceIpcResponse {
+pub fn older_status() -> SpaceIpcResponse {
     SpaceIpcResponse::Status {
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: space_core::model::SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]),

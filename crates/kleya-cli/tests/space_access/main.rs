@@ -16,6 +16,7 @@ mod node_revoke;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
 mod place;
+mod store_move;
 
 use bench::{Bench, Fate, Machine, Out, When, DAY};
 use kleya_ipc::HostBindingState;

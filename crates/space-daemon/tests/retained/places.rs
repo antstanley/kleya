@@ -6,13 +6,13 @@ use space_core::model::StorePlaceState;
 use std::{fs, path::PathBuf};
 
 /// A directory on the disk that has the tests, because `/tmp` can be a `tmpfs`.
-fn disk() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn disk() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let path = fs::canonicalize(tmp.path()).unwrap();
     (tmp, path)
 }
 
-fn use_dir(dir: Option<&Path>) -> SpaceIpcRequest {
+pub(super) fn use_dir(dir: Option<&Path>) -> SpaceIpcRequest {
     SpaceIpcRequest::UseStoreDir {
         ipc_version: IPC_VERSION_V1,
         dir: dir.map(|dir| dir.display().to_string()),
@@ -20,7 +20,7 @@ fn use_dir(dir: Option<&Path>) -> SpaceIpcRequest {
 }
 
 /// Have `daemon` use `dir`, in which there is nothing yet.
-async fn choose(daemon: &RunningDaemon, dir: &Path) {
+pub(super) async fn choose(daemon: &RunningDaemon, dir: &Path) {
     let answer = send(daemon, &use_dir(Some(dir))).await;
     let SpaceIpcResponse::StorePlace {
         state: StorePlaceState::Ready,
@@ -35,7 +35,7 @@ async fn choose(daemon: &RunningDaemon, dir: &Path) {
 }
 
 /// The reason for which the daemon has refused a request as invalid.
-fn invalid(answer: SpaceIpcResponse) -> String {
+pub(super) fn invalid(answer: SpaceIpcResponse) -> String {
     match answer {
         SpaceIpcResponse::Error {
             code: SpaceIpcErrorCode::Invalid,
@@ -45,12 +45,12 @@ fn invalid(answer: SpaceIpcResponse) -> String {
     }
 }
 
-fn has_store(dir: &Path) -> bool {
+pub(super) fn has_store(dir: &Path) -> bool {
     dir.join("alpha/store/store.json").exists()
 }
 
 /// `Timed` without a mount, and a daemon that has chosen `dir`.
-async fn chosen(seed: u8, node: &Node, dir: &Path) -> (Timed, RunningDaemon) {
+pub(super) async fn chosen(seed: u8, node: &Node, dir: &Path) -> (Timed, RunningDaemon) {
     let t = Timed::plain(seed);
     let daemon = t.spawn(node);
     choose(&daemon, dir).await;
