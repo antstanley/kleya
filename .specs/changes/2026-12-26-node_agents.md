@@ -55,6 +55,16 @@ A row in the table:
 
 > | `operator-token` | agent | A login that the operator has stored with `kleya creds store agent`. It needs no binding and is used if neither a plugin nor a binding for `agent` exists |
 
+### `.specs/11-credentials-and-sso.md` → Built-in sources (Modify)
+
+Current text:
+
+> Reject unknown expiry, permanent tokens, refresh material, ambiguous identities and extra variables. Never manufacture an expiry for a long-lived secret.
+
+Becomes:
+
+> Reject unknown expiry, permanent tokens, refresh material, ambiguous identities and extra variables. Never manufacture an expiry for a long-lived secret. The source `operator-token` has rules of its own, described in "Stored logins of coding agents". It needs no attestation.
+
 ### `.specs/11-credentials-and-sso.md` → Stored logins of coding agents (Add)
 
 A new section after "Session provider contract":
@@ -70,7 +80,7 @@ A new section after "Session provider contract":
 >
 > `describe` returns `<NAME>:<fingerprint>` as the identity. The fingerprint is the first 16 hexadecimal digits of the BLAKE3 digest of the token, so that the operator can tell two tokens apart. The issuer offers no way to ask whose token it is, so `verified` means only that the operator stored it on this machine.
 >
-> **Expiry.** The issuer does not say when such a token ends, and Kleya does not claim to know. `expires` is the time at which Kleya wipes its copy: `AGENT_DELIVERY_HOURS` (24) after `issue`, or what `kleya space creds sync --ttl-hours` says, from 1 to `AGENT_DELIVERY_HOURS_MAX` (168). For presets whose source has an expiry, `--ttl-hours` can only shorten it. This is the one exception from the rule that a source must have an authoritative expiry. The consent question therefore says what a Node can do with the token:
+> **Expiry.** The issuer does not say when such a token ends, and Kleya does not claim to know. `expires` is the time at which Kleya wipes its copy: `AGENT_DELIVERY_HOURS` (24) after `issue`, or what `kleya space creds sync --ttl-hours` says, from 1 to `AGENT_DELIVERY_HOURS_MAX` (168). For presets whose source has an expiry, `--ttl-hours` can only shorten it. This source is the one exception from the rule that an expiry must come from the issuer. The consent question therefore says what a Node can do with the token:
 >
 > ```text
 > Send CLAUDE_CODE_OAUTH_TOKEN (3f2a91c04b1d7e55) to node 'dev'? Programs there can read it, and it works until its issuer ends it [y/N]
