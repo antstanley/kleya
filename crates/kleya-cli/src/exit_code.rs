@@ -22,6 +22,7 @@ pub fn code_for(err: &Error) -> i32 {
         Error::Io(_) => 74,
         Error::LeaseFenced { .. } => 75,
         Error::RevokeNotAcknowledged { .. } => 76,
+        Error::MemoryExhausted { .. } => 77,
         Error::Cancelled { .. } | Error::NodeWaitCancelled { .. } => 130,
     }
 }
@@ -80,6 +81,14 @@ mod tests {
             reason: "offline".into(),
         };
         assert_eq!(code_for(&e), 76);
+    }
+
+    #[test]
+    fn memory_exhausted_maps_to_77() {
+        let reason = "the kernel ended 1 process".into();
+        let e = Error::MemoryExhausted { reason };
+        assert_eq!(code_for(&e), 77);
+        assert_eq!(e.to_string(), "memory ran out: the kernel ended 1 process");
     }
 
     #[test]

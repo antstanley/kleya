@@ -1,6 +1,8 @@
 //! `kleya/node/1` wire protocol types, stream roles, and `NodeDaemonConfig`.
 
-use crate::{blake3_hex, config_invalid, is_lower_hex_64, RemoteArgv, FILE_MAX, FRAME_MAX};
+use crate::{
+    blake3_hex, config_invalid, is_lower_hex_64, MemoryShortage, RemoteArgv, FILE_MAX, FRAME_MAX,
+};
 use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Result};
 use serde::{Deserialize, Serialize};
 
@@ -404,6 +406,9 @@ pub enum NodeFrame {
     Finished {
         /// Exit status code (`0` for success).
         status: i32,
+        /// Processes of the session that the kernel ended for lack of memory, if there are any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemoryShortage>,
     },
     /// Remote terminal adapter returned a validated session reference.
     Created {
@@ -446,6 +451,15 @@ pub enum NodeFrame {
 }
 
 impl NodeFrame {
+    /// The end of an operation that lost no process for lack of memory.
+    #[must_use]
+    pub const fn finished(status: i32) -> Self {
+        Self::Finished {
+            status,
+            memory: None,
+        }
+    }
+
     /// Name of the variant, which is also the `kind` of its JSON form.
     ///
     /// For messages about a frame that must not repeat what the other side put in it.
@@ -480,9 +494,11 @@ impl NodeFrame {
             | Self::Ready { .. }
             | Self::Step { .. }
             | Self::StepDone
-            | Self::Finished { .. }
             | Self::Cancel
             | Self::Drained => Ok(()),
+            Self::Finished { memory, .. } => {
+                memory.as_ref().map_or(Ok(()), MemoryShortage::validate)
+            }
             Self::Start { id, request } => {
                 if !is_lower_hex_64(id) {
                     return Err(config_invalid("start id must be 64 lowercase hex chars"));
@@ -635,7 +651,7 @@ mod tests {
             },
             NodeFrame::Step { step: 1 },
             NodeFrame::StepDone,
-            NodeFrame::Finished { status: 0 },
+            NodeFrame::finished(0),
             NodeFrame::Created {
                 reference: "sess:1".into(),
             },

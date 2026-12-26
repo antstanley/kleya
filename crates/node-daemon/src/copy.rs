@@ -380,7 +380,7 @@ where
         let _ = raw.shutdown().await;
     }
     control.send(&NodeFrame::Sent { sum: sent? }).await?;
-    Ok(NodeFrame::Finished { status: 0 })
+    Ok(NodeFrame::finished(0))
 }
 
 /// Parameters for one incoming `Store` upload.
@@ -446,7 +446,7 @@ where
     Worker::start(move |_| landing.commit(&file, mode))
         .join()
         .await??;
-    Ok(NodeFrame::Finished { status: 0 })
+    Ok(NodeFrame::finished(0))
 }
 
 #[cfg(test)]

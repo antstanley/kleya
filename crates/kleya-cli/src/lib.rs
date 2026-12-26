@@ -17,6 +17,7 @@ pub mod envelope;
 pub mod exit_code;
 pub mod library;
 pub mod logging;
+pub mod memory;
 pub mod node;
 pub mod node_revoke;
 pub mod node_update;

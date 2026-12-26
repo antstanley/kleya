@@ -34,7 +34,7 @@ impl Noded {
 }
 
 fn finished(status: i32) -> NodeFrame {
-    NodeFrame::Finished { status }
+    NodeFrame::finished(status)
 }
 
 fn failed(reason: &str) -> NodeFrame {

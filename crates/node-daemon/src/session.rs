@@ -371,7 +371,7 @@ pub async fn serve_session(
                 };
                 let failed = !matches!(
                     response,
-                    NodeFrame::Finished { status: 0 } | NodeFrame::Created { .. }
+                    NodeFrame::Finished { status: 0, .. } | NodeFrame::Created { .. }
                 );
                 control.send(&response).await?;
                 if failed {
@@ -475,7 +475,7 @@ async fn execute(
                 .await?;
             ctx.mark_begun(op_id)?;
             with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
-            Ok(NodeFrame::Finished { status: 0 })
+            Ok(NodeFrame::finished(0))
         }
         NodeRequest::Apply { document, script } => {
             let doc_bytes = streams.receive_payload(StreamRole::Job, &document).await?;
@@ -603,7 +603,7 @@ async fn execute_program(
         )
         .await?
     };
-    Ok(NodeFrame::Finished { status })
+    Ok(session.finished(status))
 }
 
 fn stage_script(state: &Path, script: &[u8]) -> Result<tempfile::NamedTempFile> {
@@ -669,10 +669,10 @@ async fn execute_job(
             return Err(protocol());
         }
         if code != 0 {
-            return Ok(NodeFrame::Finished { status: code });
+            return Ok(session.finished(code));
         }
     }
-    Ok(NodeFrame::Finished { status: 0 })
+    Ok(session.finished(0))
 }
 
 #[cfg(test)]

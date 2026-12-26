@@ -16,7 +16,7 @@
 
 mod support;
 
-use node_core::NodeFrame;
+use node_core::{MemoryShortage, NodeFrame, ShortageScope};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -27,6 +27,8 @@ use support::{noded, wait_for, Host};
 
 const MIB: u64 = 1 << 20;
 const SLICE_BYTES: u64 = 128 * MIB;
+/// One session may use 80 % of that, in whole pages.
+const SESSION_BYTES: u64 = SLICE_BYTES / 100 * 80 / 4096 * 4096;
 /// Uses 300 MiB in one process if nothing stops it, and says how that process ended.
 const GROW: &str = "head -c 300M /dev/zero | tail -n1 >/dev/null; echo \"${PIPESTATUS[1]}\"";
 
@@ -152,7 +154,22 @@ impl Service {
 }
 
 fn finished(status: i32) -> NodeFrame {
-    NodeFrame::Finished { status }
+    NodeFrame::finished(status)
+}
+
+/// The end of a session that lost one process at `limit`.
+fn lost_one(status: i32, scope: ShortageScope, limit: u64) -> NodeFrame {
+    let memory = Some(MemoryShortage {
+        ended: 1,
+        scope,
+        limit_bytes: Some(limit),
+    });
+    NodeFrame::Finished { status, memory }
+}
+
+/// The same at the limit that a session has without a setting.
+fn lost_at_usual_limit(status: i32) -> NodeFrame {
+    lost_one(status, ShortageScope::Session, SESSION_BYTES)
 }
 
 const BASH: [&str; 2] = ["/bin/bash", "-c"];
@@ -168,7 +185,6 @@ async fn a_session_that_grows_loses_a_process_and_the_others_go_on() {
     let mut other = host.begin_run(&["cat"]).await;
     wait_for("the session", || service.sessions().len() == 1).await;
 
-    // One session may use 80 % of the slice.
     let ended = host.sh("cat /proc/self/cgroup").await;
     let group = ended.stdout.trim().strip_prefix("0::/").unwrap().to_owned();
     assert!(
@@ -177,15 +193,19 @@ async fn a_session_that_grows_loses_a_process_and_the_others_go_on() {
     );
     let show = "cat \"/sys/fs/cgroup/$(cut -d/ -f2- /proc/self/cgroup)/memory.max\"";
     let limit: u64 = host.sh(show).await.stdout.trim().parse().unwrap();
-    assert_eq!(limit, SLICE_BYTES / 100 * 80 / 4096 * 4096);
+    assert_eq!(limit, SESSION_BYTES);
 
     // The kernel ends the process that grows, and the shell that started it can say so.
     let ended = host.run(&[BASH[0], BASH[1], GROW]).await;
-    assert_eq!((ended.stdout.trim(), ended.frame), ("137", finished(0)));
+    let survived = lost_at_usual_limit(0);
+    assert_eq!((ended.stdout.trim(), ended.frame), ("137", survived));
     // A program that is itself the one that grows.
     let direct = format!("exec python3 -c 'print(len(bytearray({})))'", 300 * MIB);
     let ended = host.sh(&direct).await;
-    assert_eq!((ended.stdout.as_str(), ended.frame), ("", finished(137)));
+    assert_eq!(
+        (ended.stdout.as_str(), ended.frame),
+        ("", lost_at_usual_limit(137))
+    );
 
     let sessions = service.sessions();
     assert_eq!(sessions.len(), 1, "empty groups are removed: {sessions:?}");
@@ -203,6 +223,21 @@ async fn a_session_that_grows_loses_a_process_and_the_others_go_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_reports_the_loss_of_an_earlier_step() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    let grow = [BASH[0], BASH[1], GROW];
+    let failed = host.apply(&[&grow, &["/bin/sh", "-c", "exit 3"]]).await;
+    assert_eq!(failed, lost_at_usual_limit(3));
+    let coped = host.apply(&[&grow, &["true"]]).await;
+    assert_eq!(coped, lost_at_usual_limit(0));
+    assert_eq!(host.apply(&[&["true"]]).await, finished(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_in_memory_count_for_the_session_that_writes_them() {
     if !has_groups() {
         return;
@@ -215,10 +250,41 @@ async fn files_in_memory_count_for_the_session_that_writes_them() {
     let size = fs::metadata(&file).unwrap().len();
     fs::remove_file(&file).unwrap();
     // The files stay when `dd` is gone, so the kernel can end the shell too.
-    let lost = ended.stdout.trim() == "137" || ended.frame == finished(137);
-    assert!(lost, "{ended:?}");
+    let NodeFrame::Finished { status, memory } = ended.frame else {
+        panic!("{ended:?}");
+    };
+    assert!(ended.stdout.trim() == "137" || status == 137, "{status}");
+    let memory = memory.expect("a loss");
+    assert_eq!(memory.scope, ShortageScope::Session);
+    assert_eq!(memory.limit_bytes, Some(SESSION_BYTES));
     assert!(size < SLICE_BYTES, "{size}");
     assert_eq!(other.ended().await.frame, finished(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_common_limit_only_the_session_that_lost_a_process_hears_of_it() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    // Together with the other one it reaches the limit of the slice, and it is the smaller one.
+    let hold = format!(
+        "import sys; held = bytearray({}); print(1, flush=True); open('held', 'w'); \
+         sys.stdin.read()",
+        40 * MIB
+    );
+    let smaller = host.begin_run(&["python3", "-c", &hold]).await;
+    let ready = host.path("home/held");
+    wait_for("the memory", || ready.exists()).await;
+    let ended = host.run(&[BASH[0], BASH[1], GROW]).await;
+    let lost = lost_one(0, ShortageScope::Node, SLICE_BYTES);
+    assert_eq!((ended.stdout.trim(), ended.frame), ("137", lost));
+    assert_eq!(smaller.ended().await.frame, finished(0));
+
+    // The common limit was reached before this session began, so its own is named.
+    let ended = host.run(&[BASH[0], BASH[1], GROW]).await;
+    assert_eq!(ended.frame, lost_at_usual_limit(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,7 +351,7 @@ async fn a_daemon_that_is_killed_or_restarted_begins_again() {
         drop(running);
         host.wait_until_registered(true).await;
         let ended = host.run(&[BASH[0], BASH[1], GROW]).await;
-        assert_eq!((ended.stdout.trim(), ended.frame), ("137", finished(0)));
+        assert_eq!(ended.frame, lost_at_usual_limit(0));
     }
 }
 

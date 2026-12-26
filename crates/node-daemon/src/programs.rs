@@ -9,6 +9,7 @@ use crate::{
     groups::{self, Groups, SessionGroup},
 };
 use kleya_core::{limits::SESSION_OOM_SCORE_ADJ, Error, Result};
+use node_core::NodeFrame;
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -89,6 +90,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// The last frame of this session, whose program ended with `status`.
+    #[must_use]
+    pub fn finished(&self, status: i32) -> NodeFrame {
+        let memory = self.group.as_ref().and_then(SessionGroup::shortage);
+        if let Some(memory) = &memory {
+            tracing::warn!(?memory, "the kernel ended processes of a session");
+        }
+        NodeFrame::Finished { status, memory }
+    }
+
     /// The command line that starts `argv` in this session.
     ///
     /// # Errors

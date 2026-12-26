@@ -163,7 +163,7 @@ async fn resize_around_the_end_of_a_process(ctrl: &iroh::Endpoint, node: iroh::E
     tokio::time::sleep(Duration::from_millis(500)).await;
     input.write_all(b"\n").await.unwrap();
     output.read_to_end(1024 * 1024).await.unwrap();
-    let finished = NodeFrame::Finished { status: 0 };
+    let finished = NodeFrame::finished(0);
     assert_eq!(read_frame::<_, NodeFrame>(&mut rx).await.unwrap(), finished);
 
     tx.write_all(second).await.unwrap();
@@ -280,7 +280,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         m_tx.finish().unwrap();
 
         let done: NodeFrame = read_frame(&mut rx).await.unwrap();
-        assert_eq!(done, NodeFrame::Finished { status: 0 });
+        assert_eq!(done, NodeFrame::finished(0));
         assert_eq!(
             fs::read_to_string(home_dir.join(".config/app/conf")).unwrap(),
             "alpha=1\n"
@@ -405,7 +405,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         );
         assert_eq!(String::from_utf8(err_bytes).unwrap(), "err-line\n");
         let done: NodeFrame = read_frame(&mut rx).await.unwrap();
-        assert_eq!(done, NodeFrame::Finished { status: 0 });
+        assert_eq!(done, NodeFrame::finished(0));
         conn.close(0u32.into(), b"done");
     }
 
@@ -460,7 +460,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         assert_eq!(outputs, vec!["step-one\n", "step-two\n"]);
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         conn.close(0u32.into(), b"done");
     }
@@ -510,7 +510,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         );
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         conn.close(0u32.into(), b"done");
     }
@@ -562,7 +562,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         .unwrap();
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         assert_eq!(fs::read(home_dir.join("uploaded.bin")).unwrap(), file_bytes);
 
@@ -606,7 +606,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         );
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         conn.close(0u32.into(), b"done");
     }

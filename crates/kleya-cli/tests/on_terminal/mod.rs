@@ -30,13 +30,26 @@ pub struct OnTerminal {
 }
 
 impl OnTerminal {
-    pub fn start(mut command: Command, typed_ahead: &str) -> Self {
+    pub fn start(command: Command, typed_ahead: &str) -> Self {
+        Self::launch(command, typed_ahead, false)
+    }
+
+    /// The same with stdout on the terminal too, which a command for a shell needs.
+    #[allow(dead_code)] // Not every test file does.
+    pub fn start_whole(command: Command) -> Self {
+        Self::launch(command, "", true)
+    }
+
+    fn launch(mut command: Command, typed_ahead: &str, whole: bool) -> Self {
         let pty = nix::pty::openpty(None, None).unwrap();
         let before = tcgetattr(&pty.slave).unwrap();
         let mut keyboard = fs::File::from(pty.master);
         keyboard.write_all(typed_ahead.as_bytes()).unwrap();
         command.stdin(Stdio::from(pty.slave.try_clone().unwrap()));
         command.stderr(Stdio::from(pty.slave.try_clone().unwrap()));
+        if whole {
+            command.stdout(Stdio::from(pty.slave.try_clone().unwrap()));
+        }
         let child = command.spawn().unwrap();
         drop(command);
         let screen = Arc::new(Mutex::new(String::new()));

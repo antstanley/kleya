@@ -230,6 +230,36 @@ impl Host {
         read_frame(&mut rx).await.unwrap()
     }
 
+    /// Run a job with these commands and no script, and return its last frame.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn apply(&self, commands: &[&[&str]]) -> NodeFrame {
+        let (connection, mut tx, mut rx) = self.session().await;
+        let job = serde_json::json!({"version": 1, "commands": commands}).to_string();
+        let start = self.start_frame(NodeRequest::Apply {
+            document: Payload::from_bytes(job.as_bytes()).unwrap(),
+            script: None,
+        });
+        write_frame(&mut tx, &start).await.unwrap();
+        let mut stream = connection.open_uni().await.unwrap();
+        stream.write_u8(StreamRole::Job.as_u8()).await.unwrap();
+        stream.write_all(job.as_bytes()).await.unwrap();
+        stream.finish().unwrap();
+        loop {
+            match read_frame(&mut rx).await.unwrap() {
+                NodeFrame::Step { .. } => {
+                    for _ in 0..2 {
+                        let mut output = connection.accept_uni().await.unwrap();
+                        output.read_to_end(OUTPUT_BYTES_MAX).await.unwrap();
+                    }
+                }
+                NodeFrame::StepDone => {
+                    write_frame(&mut tx, &NodeFrame::Drained).await.unwrap();
+                }
+                last => return last,
+            }
+        }
+    }
+
     /// Start `argv` through the configured terminal adapter, and return the answer.
     #[allow(dead_code)] // Not every test file does.
     pub async fn terminal(&self, argv: &[&str]) -> NodeFrame {

@@ -108,6 +108,10 @@ pub enum Error {
     #[error("quota of provider {provider} reached: {message}")]
     QuotaExceeded { provider: String, message: String },
 
+    /// The kernel of a Node ended processes of a session, and its program then failed.
+    #[error("memory ran out: {reason}")]
+    MemoryExhausted { reason: String },
+
     #[error("adapter {provider}: {source}")]
     Adapter {
         provider: &'static str,

@@ -5,6 +5,7 @@
 //! below it. Each session then gets `session-<op-ID>` beside that, with a limit of its own.
 
 use kleya_core::limits::SESSION_MEMORY_PERCENT;
+use node_core::{MemoryShortage, ShortageScope};
 use std::{
     fs, io,
     os::unix::fs::MetadataExt as _,
@@ -113,6 +114,12 @@ impl Groups {
         usual
     }
 
+    /// How often each group above the sessions has reached its limit and found nothing to give up.
+    fn shortages_above(&self) -> Vec<u64> {
+        let counts = self.above().map(|group| Events::of(group).shortages);
+        counts.collect()
+    }
+
     /// Make the group of the session `id`, which may use `limit` bytes of memory.
     ///
     /// # Errors
@@ -124,11 +131,14 @@ impl Groups {
         }
         remove_empty(&mut self.left());
         let path = self.own.join(format!("{SESSION_PREFIX}{id}"));
+        // Read first, so that no shortage is missed.
+        let shortages_before = self.shortages_above();
         fs::create_dir(&path)?;
         // From here on, dropping it removes the group.
         let group = SessionGroup {
             groups: Arc::clone(self),
             path,
+            shortages_before,
         };
         put(&group.path.join(LIMIT_FILE), &limit.to_string())?;
         Ok(group)
@@ -143,6 +153,8 @@ impl Groups {
 pub struct SessionGroup {
     groups: Arc<Groups>,
     path: PathBuf,
+    /// What [`Groups::shortages_above`] was when the session began.
+    shortages_before: Vec<u64>,
 }
 
 impl SessionGroup {
@@ -151,6 +163,38 @@ impl SessionGroup {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The processes of this session that the kernel has ended for lack of memory, if any.
+    ///
+    /// A group counts a shortage where the limit is that was reached, and an ended process where
+    /// that ran. If the session had none of its own, one above it did, or the machine.
+    #[must_use]
+    pub fn shortage(&self) -> Option<MemoryShortage> {
+        let events = Events::of(&self.path);
+        if events.ended == 0 {
+            return None;
+        }
+        let (scope, limit_bytes) = if events.shortages > 0 {
+            (ShortageScope::Session, limit_of(&self.path))
+        } else {
+            let now = self.groups.shortages_above();
+            let grown = now
+                .iter()
+                .zip(&self.shortages_before)
+                .position(|(now, before)| now > before);
+            match grown.and_then(|at| self.groups.above().nth(at)) {
+                Some(group) => (ShortageScope::Node, limit_of(group)),
+                None => (ShortageScope::Machine, None),
+            }
+        };
+        let shortage = MemoryShortage {
+            ended: u32::try_from(events.ended).unwrap_or(u32::MAX),
+            scope,
+            limit_bytes: limit_bytes.filter(|bytes| *bytes > 0),
+        };
+        debug_assert!(shortage.validate().is_ok());
+        Some(shortage)
+    }
 }
 
 impl Drop for SessionGroup {
@@ -158,6 +202,36 @@ impl Drop for SessionGroup {
         let mut left = self.groups.left();
         left.push(std::mem::take(&mut self.path));
         remove_empty(&mut left);
+    }
+}
+
+/// Counters of one group, without those below it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Events {
+    /// How often its own limit was reached and nothing could be given up.
+    shortages: u64,
+    /// How many of its processes the kernel has ended, whichever limit was the reason.
+    ended: u64,
+}
+
+impl Events {
+    fn of(group: &Path) -> Self {
+        let text = fs::read_to_string(group.join(EVENTS_FILE));
+        text.map_or_default(|text| Self::parse(&text))
+    }
+
+    fn parse(text: &str) -> Self {
+        let count = |name: &str| {
+            let mut pairs = text.lines().filter_map(|line| line.split_once(' '));
+            let found = pairs.find(|(key, _)| *key == name);
+            found
+                .and_then(|(_, n)| n.trim_end().parse().ok())
+                .unwrap_or(0)
+        };
+        Self {
+            shortages: count("oom"),
+            ended: count("oom_kill"),
+        }
     }
 }
 
@@ -415,12 +489,66 @@ mod tests {
         let session = SessionGroup {
             groups: Arc::clone(&groups),
             path: path.clone(),
+            shortages_before: groups.shortages_above(),
         };
         assert_eq!(session.path(), path);
+        assert_eq!(session.shortage(), None);
         drop(session);
         assert!(!earlier.exists() && !path.exists());
         assert!(groups.left().is_empty());
         assert!(tree.service().join(DAEMON_GROUP).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn counters_are_found_by_their_whole_name() {
+        let text = "low 0\nhigh 0\nmax 25\noom 3\noom_kill 2\noom_group_kill 7\n";
+        let (shortages, ended) = (3, 2);
+        assert_eq!(Events::parse(text), Events { shortages, ended });
+        for text in ["", "oom_kill x\n", "oom_group_kill 7\n", "oom\n"] {
+            assert_eq!(Events::parse(text), Events::default(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_scope_is_that_of_the_limit_that_was_reached() -> io::Result<()> {
+        let tree = Tree::new("85\n", "max\n")?;
+        let events = |group: &Path, shortages: u32, ended: u32| {
+            let text = format!("max 9\noom {shortages}\noom_kill {ended}\n");
+            fs::write(group.join(EVENTS_FILE), text)
+        };
+        // An earlier session has reached the common limit.
+        events(&tree.slice(), 4, 0)?;
+        let groups = tree.groups(GIB);
+        let path = tree.service().join("session-a");
+        fs::create_dir(&path)?;
+        fs::write(path.join(LIMIT_FILE), "68\n")?;
+        let session = SessionGroup {
+            groups: Arc::clone(&groups),
+            path: path.clone(),
+            shortages_before: groups.shortages_above(),
+        };
+        let shortage = |ended, scope, limit_bytes| {
+            let shortage = MemoryShortage {
+                ended,
+                scope,
+                limit_bytes,
+            };
+            Some(shortage)
+        };
+        assert_eq!(session.shortage(), None);
+        events(&path, 0, 1)?;
+        let machine = shortage(1, ShortageScope::Machine, None);
+        assert_eq!(session.shortage(), machine);
+        events(&tree.slice(), 5, 0)?;
+        let node = shortage(1, ShortageScope::Node, Some(85));
+        assert_eq!(session.shortage(), node);
+        events(&path, 1, 3)?;
+        let own = shortage(3, ShortageScope::Session, Some(68));
+        assert_eq!(session.shortage(), own);
+        // The limit was reached, but nothing was lost.
+        events(&path, 1, 0)?;
+        assert_eq!(session.shortage(), None);
         Ok(())
     }
 }
