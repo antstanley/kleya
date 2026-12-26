@@ -201,7 +201,7 @@ fn root_key_commands(machine: &Machine) -> Vec<Vec<String>> {
         "recover alpha --copied",
         "recover alpha --lost-record --dry-run",
         "recover alpha --ws agent-1",
-        "creds sync alpha --preset aws",
+        "creds sync alpha --preset git",
     ];
     let split = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
     let mut commands: Vec<_> = commands.into_iter().map(split).collect();

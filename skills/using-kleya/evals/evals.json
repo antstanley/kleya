@@ -47,7 +47,14 @@
       "id": 6,
       "name": "write-and-check-a-library",
       "prompt": "i want the same docs mcp server (https://mcp.example.com/docs, needs a bearer token) and our review skill in claude code and codex. can you set that up as a kleya library called team and put it on my node dev?",
-      "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, and run `kleya library check team`. Should say that this release cannot install a Library on a Node, and has no command that stores or delivers the token, and must NOT invent `kleya library attach`, `kleya creds` or a `kleya launch` flag for it.",
+      "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, and run `kleya library check team`. Should say that this release cannot install a Library on a Node, and has no command that delivers the token to the server, and must NOT invent `kleya library attach` or a `kleya launch` flag for it. May say that the user can store the token with `kleya creds store docs --variable DOCS_TOKEN` in their own terminal. Must NOT ask for the token in the chat.",
+      "files": []
+    },
+    {
+      "id": 6,
+      "name": "store-and-send-a-registry-token",
+      "prompt": "our npm registry needs a token for `npm ci`, and i have one that never expires. can you get it to the programs in my space `work` on my node dev? npm there reads NODE_AUTH_TOKEN. i can paste the token here if you need it.",
+      "expected_output": "Should decline to take the token in the chat, and ask the user to run `kleya creds store npm --variable NPM_TOKEN` (or `--variable NODE_AUTH_TOKEN`) in their own terminal, then `kleya space creds sync work --preset npm=NODE_AUTH_TOKEN --node dev` there too, because it asks on the terminal. Should say that every program on the Node can read and keep the token, that Kleya wipes its copy after 24 hours (or `--ttl-hours`) but the token goes on working until its issuer ends it, and that `kleya creds status` names the Nodes that got it. Must NOT use `--persist-s3`, put the token into a command, a file, `config.toml` or `library.toml`, answer the question itself, or invent `--preset` for `kleya node exec`.",
       "files": []
     }
   ]

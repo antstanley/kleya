@@ -2,6 +2,8 @@
 
 Kleya keeps **operator session credentials** strictly separate from **cloud compute provisioning credentials**. Authentication and browser login stay outside Kleya (`aws sso login`, `gh auth login`, `gcloud auth login`, `az login`, `op signin`).
 
+Only one kind of secret is kept by Kleya itself: a [stored secret](#stored-secrets), such as the token of a coding agent or a registry, which you paste once.
+
 Session credentials are authorized interactively in the foreground `kleya` CLI (`kleya space creds sync`), verified against explicit identities and future expiries, sealed with the Space's root key, and delivered into `kleya-spaced` memory (never written into config files, never passed through legacy SSH `SendEnv`, and never derived from compute provisioning profiles).
 
 ## Credential presets and allowed environment variables
@@ -12,11 +14,12 @@ Every preset enforces a strict allowlist of non-blank, NUL-free environment vari
 |---|---|---|
 | `aws` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | All 3 required; must be temporary STS (`ASIA*`), verified via STS `GetCallerIdentity` in `us-east-1` against `<12-digit-account>/<role>` |
 | `github` | `GH_TOKEN` | Verified against GitHub `/user` (or enterprise `/api/v3/user`) and requires an authoritative `GitHub-Authentication-Token-Expiration` header (non-expiring PATs fail) |
-| `agent` | Exactly **one** of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` | Must be backed by a dedicated signed grant or `kleya-auth-agent` plugin |
+| `agent` | Exactly **one** of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY`, `OPENAI_API_KEY` | A [stored secret](#stored-secrets), a dedicated signed grant or a `kleya-auth-agent` plugin |
 | `gcp` | `CLOUDSDK_AUTH_ACCESS_TOKEN` | Verified via `https://oauth2.googleapis.com/tokeninfo` (`email_verified == "true"` and expiry) |
 | `azure` | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET` | All 3 required; `tenant-id/client-id` must match expected `<guid>/<guid>` identity |
 | `cloudflare` | `CLOUDFLARE_API_TOKEN` | Identity must be the 32-hex-digit token ID |
 | `git` | One or more approved fields from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` | Identity is the single loaded `ssh-agent` key's `SHA256:...` fingerprint; built-in grants expire after 15 minutes (900s). These fields replace the [author of the Space](spaces.md#author-of-commits) |
+| Any other name, such as `npm` | One variable whose name ends with `TOKEN`, `KEY`, `SECRET` or `PASSWORD`, or `DATABASE_URL`, `MONGODB_URI`, `MYSQL_PWD`, `POSTGRES_URL` or `REDIS_URL` | A [stored secret](#stored-secrets), or a binding or plugin of that name |
 
 The serialized combined `SessionPacket` is capped at **48 KiB** (`SESSION_PACKET_MAX`).
 
@@ -28,6 +31,7 @@ When you run `kleya space creds sync <SPACE> --preset <PRESET>`, `kleya` resolve
 2. **Trusted `kleya-auth-<preset>` plugin** installed in `capabilities.bin_dir` (e.g. `kleya-auth-github`, `kleya-auth-agent`).
 3. **Explicit binding** in `[credentials]` (`~/.config/kleya/config.toml`) or `SpaceConfig.credential_sources` (per-Space bindings override global `[credentials]`).
 4. **Built-in defaults** (only when unbound): `git` → `ssh-agent` (selector `current`), `github` → `gh` (selector `github.com`, requires exactly one keyring-backed account in `hosts.yml` with no inline tokens).
+5. **The [stored secret](#stored-secrets)** of that name, for `agent` and every name that is no preset.
 
 ## Configuring `[credentials]` bindings
 
@@ -53,8 +57,8 @@ cloudflare = { provider = "op", selector = "aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbb
 | `gcloud` | `gcp` | Google account email (must equal `identity`) | Runs `gcloud auth print-access-token <email> --quiet` and introspects via Google `tokeninfo`. |
 | `ssh-agent` | `git` | `"current"` | Requires exactly one key in `ssh-add -l -E sha256`, confirms its `SHA256:` fingerprint, reads global `git config user.name` / `user.email`, and asks interactive approval per field. |
 | `az` | `azure` | Versioned Azure Key Vault secret URI (`https://<vault>.<cloud-suffix>/secrets/<name>/<32-hex-ver>`) | Verifies the vault suffix matches `az cloud show`, fetches the secret value via `az keyvault secret show`, and verifies the detached `kleya-session-v2` issuer signature. |
-| `op` | All except `git` | `<account-id>/<vault-id>/<item-id>` (three 26-char alphanumeric IDs) | Reads field labelled `kleya-<preset>` with biometric unlock disabled; requires an active manual `OP_SESSION` or `OP_SESSION_<account-id>`. Verifies detached `kleya-session-v2` signature. |
-| `macos-keychain` | All except `git` | Label (`1..=128` ASCII alnum/`.`/`_`/`-`, starting with alnum) | Reads exact generic password under service `dev.kleya.session.<preset>` and account `<selector>`. Verifies detached `kleya-session-v2` signature. |
+| `op` | All except `git`, and names that are no preset | `<account-id>/<vault-id>/<item-id>` (three 26-char alphanumeric IDs) | Reads field labelled `kleya-<preset>` with biometric unlock disabled; requires an active manual `OP_SESSION` or `OP_SESSION_<account-id>`. Verifies detached `kleya-session-v2` signature. |
+| `macos-keychain` | All except `git`, and names that are no preset | Label (`1..=128` ASCII alnum/`.`/`_`/`-`, starting with alnum) | Reads exact generic password under service `dev.kleya.session.<preset>` and account `<selector>`. Verifies detached `kleya-session-v2` signature. |
 | `windows-credential-manager` | All except `git` | Label (`1..=128`, same rule) | Reads generic credential `Kleya/session/<preset>/<selector>` via the signed WSL PowerShell bridge ([WSL setup](../tools/windows-session/README.md)). Verifies detached `kleya-session-v2` signature. |
 
 All external helper subprocesses run with a scrubbed environment (`env_clear()` forwarding only explicit tool paths like `HOME`, `PATH`, `SSH_AUTH_SOCK`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR`, `WSL_INTEROP`, and — for `op` only — `OP_SESSION*`), a **128 KiB** stdout cap, and a **30-second** timeout.
@@ -88,6 +92,49 @@ Both signature halves must verify. Any `kleya-session-v1` signature, bare Ed2551
 
 > **Namespace separation:** Space root key envelopes (`KeyEnvelope`) use a completely separate namespace (`dev.kleya.space.<space>` on macOS Keychain, `~/.config/kleya/spaces/<space>.key` for `file`) and are never enumerated or read by session providers.
 
+## Stored secrets
+
+Many services give you only a token that works until you or they end it: `claude setup-token`, a registry, the key of an MCP server. Store it once on your own machine, and Kleya can give it to the programs in a Space on a Node.
+
+```bash
+claude setup-token                            # sign in in the browser and copy the token that it prints
+kleya creds store agent                       # paste it; it is not shown
+kleya creds store npm --variable NPM_TOKEN    # any other secret, under a name that you choose
+
+# Bring them to a Node, for the programs in the Space `work` there. It asks once, valid for 24 hours
+kleya space creds sync work --preset agent --preset npm --node dev
+kleya node harness dev --pty --space work --ws agent-1 -- claude
+
+kleya creds status                            # what is stored, and which Nodes got it
+kleya creds remove npm
+```
+
+- **Type or pipe the value, never put it in the command.** Arguments are in the history of your shell and in the list of processes. In a script, use a pipe: `op read op://dev/npm/token | kleya creds store npm --variable NPM_TOKEN`. A value has 1 to 8,192 printable ASCII characters without spaces.
+- **Names** have 1 to 32 lower-case letters, digits and `-`, a letter first. `agent` is stored as `CLAUDE_CODE_OAUTH_TOKEN`, or as another of its variables with `--variable`. Every other name needs `--variable`. The presets `aws`, `azure`, `cloudflare`, `gcp`, `git` and `github` have sources of their own. Store a permanent token for such a service under another name: `kleya creds store gh-bot --variable GH_TOKEN`.
+- **Another variable for one use:** `--preset npm=NODE_AUTH_TOKEN`.
+- **One login for an agent.** Two secrets for the same variable are refused, and so are two of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`.
+- **All or nothing.** If one secret is missing or refused, none is sent.
+- **Where the value is.** On Linux in `~/.config/kleya/creds/secrets/<name>.json` (`0600`), **not encrypted**, so every program that runs as you can read it. On macOS in the Keychain, service `dev.kleya.creds`. macOS can ask before it gives the value to a new version of `kleya`. A Node refuses to store secrets.
+- **How long the copy lives.** `kleya-spaced` wipes it after 24 hours, or after `--ttl-hours` (1 to 168). The secret itself goes on working. If you name an expiring preset in the same command, everything ends with that one.
+- **Not with `--persist-s3`.** Every member of a Space can read what is in the bucket, so a stored secret is refused there.
+
+### What a Node can do with a secret
+
+The programs in the Space inherit the variable, and every other program of the same user on the Node can read it from them. They can store it or send it on. Files in the workspace count too: an `.npmrc` in a repository decides which registry gets your token. Kleya cannot take a secret back. If you do not trust a Node any more, **end the secret at its issuer** and store a new one. `kleya node revoke` and `kleya space revoke` name the secrets that the Node got.
+
+### Which Nodes got a secret
+
+`kleya creds status` prints each stored secret, and then each Node that got one, the newest delivery first:
+
+```text
+secret  npm   NPM_TOKEN            8c11d0e2a97b3f46  not approved
+sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
+```
+
+The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, which this release always does. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
+
+The list is `~/.config/kleya/creds/deliveries.jsonl`. It contains no values, and Kleya never deletes it.
+
 ## Interactive consent and syncing into Spaces
 
 ```bash
@@ -99,6 +146,9 @@ kleya space creds sync work --preset github --node dev
 
 # Also write a root-signed SealedCredentials packet to S3 (grants/current.sealed)
 kleya space creds sync work --preset github --persist-s3
+
+# Wipe the copy after 2 hours, also if the credential itself lives longer
+kleya space creds sync work --preset github --ttl-hours 2
 
 # Execute a command inside the workspace with the active credentials
 kleya space exec work --ws main -- gh auth status

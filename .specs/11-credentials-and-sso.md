@@ -23,11 +23,12 @@ Built-in adapters share the external provider's two phases, public identity desc
 |---|---|
 | git | One or more explicitly selected public fields from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`. |
 | github | `GH_TOKEN` |
-| agent | One explicitly authorized `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `OPENAI_API_KEY` |
+| agent | One explicitly authorized `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` or `OPENAI_API_KEY` |
 | aws | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` |
 | gcp | `CLOUDSDK_AUTH_ACCESS_TOKEN` |
 | azure | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_CLIENT_SECRET` |
 | cloudflare | `CLOUDFLARE_API_TOKEN` |
+| Any other name | One value, in one variable that passes the rule under [Stored secrets](#stored-secrets) |
 
 **Built-in sources**
 
@@ -42,6 +43,9 @@ Built-in adapters share the external provider's two phases, public identity desc
 | `op` | agent, github, aws, gcp, azure, cloudflare | Select a dedicated 1Password item by the stable IDs of its account, vault and item joined by slashes. Require an existing authorized CLI session. |
 | `macos-keychain` | agent, github, aws, gcp, azure, cloudflare | Select one generic password item under the Kleya session service for the current user. |
 | `windows-credential-manager` | agent, github, aws, gcp, azure, cloudflare | Select one generic credential under the Kleya session namespace for the interactive Windows user. |
+| `stored` | agent, and every name that is not a preset | A secret that the operator has [stored](#stored-secrets) with `kleya creds store NAME`. It needs no binding and is used if neither a plugin nor a binding for the name exists |
+
+`op` and `macos-keychain` also serve every name that is not a preset, with the identity rules of `agent`. `windows-credential-manager` does not, because its signed helper knows only the presets. The plugin of such a name is `kleya-auth-<name>`. Their grants need an expiry, as for a preset.
 
 For either native store, the selector is a single ASCII label of 1–128 letters, digits, dots, underscores or hyphens, starting with a letter or digit.
 
@@ -51,7 +55,7 @@ Native stores and 1Password accept only dedicated, operator-provisioned session 
 
 Companion Spaces credential attachments managed through `kleya space creds` reuse the same two-phase `describe` and `issue` contract, preset variable allowlists, identity checks, and non-manufactured expiry rules. Space root key envelopes (`KeyEnvelope`) use a separate store namespace from session items: `~/.config/kleya/spaces/<space>.key` (`0600` in a `0700` directory) for `--key-store file` (default), service `dev.kleya.space.<space>` with account `<space_id>` on `macos-keychain` (storing `ML-DSA-65` as its 32-byte FIPS 204 seed reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)` so the serialized `KeyEnvelope` stays under 400 bytes, well below Windows Credential Manager's 2560-byte blob limit), `op read <key_selector>` for `op`, or `windows-credential-manager` under WSL/Windows. Neither capability enumerates or reads the other's store namespace.
 
-Each dedicated item, including the Azure vault secret, contains the existing `SessionGrant` issue payload for one preset. Match the expected identity and verify its binding to the returned authority independently of the item's `verified` flag. Use authoritative service identity and expiry checks or an issuer-signed attestation bound to the exact grant. Reject unknown expiry, permanent tokens, refresh material, ambiguous identities and extra variables. Never manufacture an expiry for a long-lived secret.
+Each dedicated item, including the Azure vault secret, contains the existing `SessionGrant` issue payload for one preset. Match the expected identity and verify its binding to the returned authority independently of the item's `verified` flag. Use authoritative service identity and expiry checks or an issuer-signed attestation bound to the exact grant. Reject unknown expiry, permanent tokens, refresh material, ambiguous identities and extra variables. Never manufacture an expiry for a long-lived secret. The source `stored` has rules of its own, described in [Stored secrets](#stored-secrets). It needs no attestation, and its values never go to a bucket.
 
 Dedicated store items in `macos-keychain`, `windows-credential-manager`, `op` and `az` use the detached issuer signature format and verify a composite `mldsa65-ed25519` attestation before issuing a `SessionGrant`. `~/.config/kleya/session/<preset>.pub` holds the base64-encoded 1,984-byte raw public key (`1,952`-byte FIPS 204 `ML-DSA-65` public key concatenated with `32`-byte `Ed25519` public key), and `<preset>.sig` holds the base64-encoded 3,373-byte raw signature (`3,309`-byte `ML-DSA-65` signature concatenated with `64`-byte `Ed25519` signature) over the compact UTF-8 JSON tuple `["kleya-session-v2", preset, provider, selector, grant]`. Both signature halves must verify; any other key or signature length, or a `kleya-session-v1` attestation, fails with `ConfigInvalid`.
 
@@ -61,17 +65,106 @@ The [schema](canonical-types.schema.json) names the two successful provider reco
 
 In addition to the built-in session providers (`ssh-agent`, `gh`, `aws-sso` via `kleya-auth-aws`, `credsd`, `gcloud`, `az`, `op`, `macos-keychain`, `windows-credential-manager`), operators may install custom per-provider auth plugins named `kleya-auth-<name>` inside `capabilities.bin_dir` (verified for owner UID, non-group/world-writable mode, and non-symlink path) implementing the identical two-phase `describe PRESET` and `issue PRESET` stdio JSON protocol (`128 KiB` output cap, 30-second timeout). `KLEYA_SESSION_PROVIDER` remains supported as an explicit absolute-path override across all presets. Issued `SessionPacket` payloads are delivered exclusively in memory to `kleya-spaced` (or future capability daemons) rather than through legacy SSH `SendEnv` helpers.
 
+## Stored secrets
+
+`kleya creds store NAME [--variable VARIABLE]` keeps a secret on the operator's machine, so that programs on Nodes can get it as an environment variable. It is meant for what works until its issuer ends it, such as the login of a coding agent, a registry token or the key of an MCP server. The command asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. A value is 1 to `SECRET_BYTES_MAX` printable ASCII characters without spaces. Storing a name again replaces its value and variable. `kleya creds remove NAME` deletes both, and succeeds if there is nothing. Neither command prints the value. On a Node, `store` is refused (`2`), because the secret would stay on the disk there. A Node is a machine whose runtime directory is `/run/kleya`, or on which `/run/kleya/kleyad.sock` exists, or is hidden from this user, while `KLEYA_RUNTIME_DIR` is not set.
+
+**Names.** A [`SecretName`](01-domain-model.md#identifiers-and-names) begins with a letter. The presets `aws`, `azure`, `cloudflare`, `gcp`, `git` and `github` have sources of their own and cannot be stored (`2`). A permanent token for such a service gets another name, for example `kleya creds store gh-bot --variable GH_TOKEN`. `agent` takes only a variable of its preset, and `CLAUDE_CODE_OAUTH_TOKEN` without `--variable`, the token that `claude setup-token` prints. Every other name needs `--variable`, and the error has a complete command as an example, with the name in upper case and `_TOKEN`: `kleya creds store npm --variable NPM_TOKEN`. No other name or prefix has a meaning.
+
+A name stands for one value in one variable, from whichever source. A service that needs two secrets gets two names, and so do two logins: `kleya creds store codex --variable CODEX_API_KEY` stands beside `agent`. There are at most `SECRETS_MAX` stored secrets.
+
+**Variables.** A variable of a secret begins with a letter and consists of at most 128 characters of `A-Z`, `0-9` and `_`. It ends with `TOKEN`, `KEY`, `SECRET` or `PASSWORD`, with at least one character before that, or is one of these full names: `DATABASE_URL`, `MONGODB_URI`, `MYSQL_PWD`, `POSTGRES_URL` and `REDIS_URL`. It does not begin with `DYLD_`, `GIT_`, `JJ_`, `KLEYA_`, `LD_` or `SSH_`.
+
+Seven variables of presets are also valid, but only in a grant of their preset: the four of `git`, `AWS_ACCESS_KEY_ID`, `AZURE_CLIENT_ID` and `AZURE_TENANT_ID`. `kleya` checks each variable when it is stored or given in an option (`2`). `kleya-spaced` checks it again, does not know the preset and so accepts these seven in every packet, and refuses the whole packet if one variable is not valid. The rule is one function in [secrets.rs](../crates/kleya-core/src/secrets.rs).
+
+An error about a name or variable that is not allowed does not repeat what was typed. It can be the secret itself, as in `--preset npm=VALUE`. The error says that the name of a variable belongs there, and that a secret which was typed there is now in the history of the shell. For the same reason a usage error of `kleya creds`, or of a command with `--preset` or `--variable`, leaves out what was typed.
+
+**Which source counts.** For every name the order is `KLEYA_SESSION_PROVIDER`, the plugin `kleya-auth-<name>`, the binding in `[credentials]` or of the Space, the stored secret. Only the first one that exists is used. If that is not the stored secret, `store` and `status` say so on stderr.
+
+**Storage.** `~/.config/kleya/creds/secrets/<name>.json` holds the variable, the fingerprint and the time. On Linux it also holds the value, not encrypted, like the key file of a Space, so every program of the user can read it. On macOS the value is in the Keychain, service `dev.kleya.creds`, account `<name>`. The Keychain is reached through its API and never with the value as an argument of a program. macOS can ask at the screen before it gives the value to a `kleya` that did not store it, for example after an update. If stdin or stderr is not a terminal, `kleya` does not let macOS ask, sends nothing and exits `10`.
+
+Files below `creds/` have mode `0600` in directories with `0700`. Those of secrets are replaced atomically. One that is a symbolic link, belongs to somebody else, can be read by others or is not valid is not used, and neither is a directory of that kind: the command exits `2` and names the path. `store` replaces and `remove` deletes such a file of a secret without reading it.
+
+**Fingerprint.** `store` makes a random salt of 32 bytes and keeps it in the file. The fingerprint is the first 16 hexadecimal digits of the BLAKE3 digest of the value, keyed with the salt. It says which stored value is meant and does not help somebody without the file to guess a short password. Each `store` gives a new one, also for the same value. If a value does not match the fingerprint in its file, it is not used (`2`). The operator is shown the name, the variable and the fingerprint as the identity. It means only that the operator stored the secret on this machine.
+
+**Expiry.** Kleya does not know when a stored secret ends and does not claim to. `expires` of its packet is the time at which Kleya wipes its copy in a daemon: `SECRET_COPY_HOURS` after the question, or what `--ttl-hours` says, from 1 to `SECRET_COPY_HOURS_MAX`. For a source with an expiry, `--ttl-hours` can only shorten it. A value outside the range is a usage error (`2`). A packet from several sources ends as a whole with the first of them. This source is the one exception from the rule that an expiry must come from the issuer.
+
+**Where it may go.** Only into the memory of one host for each consent: to the `kleya-spaced` of the host that `kleya space creds sync` names. The operator consents at the terminal. `--persist-s3` together with a stored secret is refused (`2`) before anything is asked or sent. Every member of a Space can read `grants/current.sealed`, also a Node with access to a single workspace, and whoever has read a stored secret can use it until its issuer ends it.
+
+**Core dumps.** `kleya creds store`, `kleya space creds sync` and `kleya-spaced` forbid their core dumps before they hold a value. On macOS the limit is 0. On Linux it is 1 byte: with 0, the kernel still gives the memory to the program that `core_pattern` names, such as `systemd-coredump`, and with 1 it gives it to nobody. On Linux, `kleya space exec` makes itself undumpable until its program starts.
+
+**If a Node is not trusted any more**, `kleya node revoke` and `kleya space revoke` are not enough: the operator ends the secret at its issuer. Both commands say so and name the secrets that this Node got according to the list of deliveries. If the list is not complete, they say that too.
+
+## Secrets for programs
+
+`kleya space creds sync SPACE --preset NAME[=VARIABLE]... [--node HANDLE]` brings secrets to a host, for every program that `kleya space exec` starts in the Space there. Each `--preset` names one secret, which is a preset or a stored secret. `VARIABLE` gives the value another variable for this one use, such as `--preset npm=NODE_AUTH_TOKEN`, under the same rule. It is refused for `git`, `aws` and `azure`, which have several values. A name can be given twice with two variables.
+
+**All or nothing.** If one secret is missing, has ended, is refused or cannot be delivered, none is sent. stderr names the secret and the command that helps. Two secrets for the same variable are refused (`2`), and so are two variables of the `agent` preset, whichever names they have. A program thus gets one login, which the operator chooses. A command names at most `PRESETS_MAX` secrets.
+
+**The question.** Presets with an expiry ask one by one. All stored secrets are in one question. An operator who wants only some of them declines and names fewer:
+
+```text
+Programs on the Node can read and keep these secrets, and each works until its issuer ends it:
+  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55
+  npm    NODE_AUTH_TOKEN          8c11d0e2a97b3f46
+Send them to node 'dev' (i-0123456789abcdef0) for programs in space 'work', until 2026-12-27 18:30 UTC? [y/N]
+```
+
+If stdin or stderr is not a terminal, no source is asked for a value, nothing is sent, stderr says why, and the exit code is `10`.
+
+**Delivery.** `kleya` resolves the handle once, before the question, to a `HostBinding`, and keeps to it even if another Node gets the name later. The question names the Node and its immutable host ID. A binding that is not `paired` is refused (`2`). Before it sends, `kleya` reads the binding and the clock again. If the binding is gone or not `paired` any more, or has another `nonce` or `node_endpoint`, or if a grant has ended, nothing is sent (`2`). Then it [records the delivery](#deliveries-of-stored-secrets) of each stored secret, and sends the packet. A packet that does not fit one frame of the bus is refused (`2`) before it is recorded.
+
+**What a variable does not protect.** The program and everything that it starts inherit the values. Every other program of the same user on the Node can read them from the running process. A program can print or store them, and files in the directory where it runs can make it send them elsewhere: an `.npmrc` in a repository decides which registry gets the token of `npm`. Kleya cannot take them back, also not with `kleya node revoke`. Kleya itself never puts a value into the arguments of a program, a log, an error message, the output of `status`, a shell profile or any file on a Node.
+
+## Deliveries of stored secrets
+
+`~/.config/kleya/creds/deliveries.jsonl` has one line for each delivery of a stored secret to a Node: the time, the name of the Node that the command used and its immutable host ID, the name of the secret, the variable, the fingerprint, whether it went without a question (`approved`, always `false` in this release), and until when a daemon on the Node keeps a copy. The value is never in the list. What another source supplies ends by itself and is not listed, and neither is a delivery to this machine.
+
+- Kleya only adds lines at the end. One write brings the entries of a command, with a line feed before and after them, and they are on the disk before anything is sent. Empty lines mean nothing. If that fails, nothing is sent (`74`). Two commands at once therefore need no lock.
+- A delivery that fails after its entry stays in the list, because the Node may have got the secret.
+- A line that cannot be read, for example after a power failure, stops no delivery and harms no other line. Every command that reads the list names the file and the line, and says that the list is not complete.
+- If the file is of the kind that is not used (see **Storage** above) or has reached `DELIVERIES_BYTES_MAX`, no stored secret is sent (`2`). The message has the command that helps: `mv -n ~/.config/kleya/creds/deliveries.jsonl ~/.config/kleya/creds/deliveries-<time>.jsonl`, with the Unix time filled in. The next delivery begins a new file. Commands that read the list read every `deliveries*.jsonl`, so the old entries still count.
+- Storing or removing a secret, and revoking or terminating a Node keep the list, because it says who may still have a secret.
+
+`kleya creds status [NAME] [--json]` prints one line for each stored secret with its variable and fingerprint, and then the Nodes that got one, the newest delivery first. Repeated deliveries of the same value in the same variable to the same host ID are one line, with the last delivery and the latest end of a copy. With a name it prints only what concerns that secret, also if it is not stored any more. It reads no value from the Keychain and never asks:
+
+```text
+secret  agent  CLAUDE_CODE_OAUTH_TOKEN  3f2a91c04b1d7e55  not approved
+secret  npm    NPM_TOKEN                8c11d0e2a97b3f46  not approved
+sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
+```
+
+The columns are separated by single tabs. `not approved` means that Kleya asks before each delivery, which this release always does. Names of Nodes are [escaped](design-guidelines.md#text-from-other-hosts). `--json` prints a [`CredsStatus`](cli/specs/canonical-types.schema.json) in a `data` envelope. If a file or a line of the list cannot be used, the rest is printed, stderr names it and the exit code is `2`. In JSON, `complete` is `false` if that concerns the list.
+
+## Limits and exit codes of stored secrets
+
+| Limit | Value | Meaning |
+|---|---|---|
+| `SECRET_BYTES_MAX` | 8,192 | Characters of one value |
+| `SECRETS_MAX` | 64 | Stored secrets |
+| `PRESETS_MAX` | 16 | Secrets for one command |
+| `SECRET_COPY_HOURS` | 24 | Life of a copy in a daemon without `--ttl-hours` |
+| `SECRET_COPY_HOURS_MAX` | 168 | Longest `--ttl-hours`. The shortest is 1 |
+| `DELIVERIES_BYTES_MAX` | 67,108,864 | Size at which `deliveries.jsonl` takes no more entries |
+
+| Situation | Exit |
+|---|---|
+| Nobody can be asked, or a question was declined or interrupted, also the hidden one for the value | `10` |
+| A name without a source; a name, variable or value that is not allowed; two secrets for one variable or two logins; a grant that has ended; more than a limit allows; `store` on a Node | `2` |
+| A file that is not used, as described under **Storage** and [Deliveries](#deliveries-of-stored-secrets) | `2` |
+| A secret cannot be stored or deleted, or a delivery cannot be recorded or sent | `74` |
+
 ## Profile and region resolution
 
 AWS profile, region, STS account verification, and KMS enrollment ARN checks (`KLEYA_AWS_ENROLLMENT_KEY_ARN`, `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`) for compute provisioning live exclusively inside `kleya-node-aws` (receiving optional `--region` / `--profile` pass-through context and `[providers.aws]` config from `kleya`), while `kleya-auth-aws` isolates `aws-sso` session grants completely from provisioning profiles. Remote Nodes running `kleya-enroll-aws` use their own workload identity (IMDSv2 + KMS `Decrypt`) and never receive operator credentials.
 
 ## Browser-based login
 
-Authentication stays outside Kleya for AWS and all future providers (on 2026-05-19 the operator withdrew `kleya sso login` / `logout` / `status`). `kleya-node-aws` enables native `aws login` (`LoginCredentialsProvider`) and `aws sso login` cached sessions through `aws-config`; `kleya-auth-aws` consumes cached IAM Identity Center sessions via `aws-config`'s `sso` feature. Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code.
+Authentication stays outside Kleya for AWS and all future providers (on 2026-05-19 the operator withdrew `kleya sso login` / `logout` / `status`). `kleya-node-aws` enables native `aws login` (`LoginCredentialsProvider`) and `aws sso login` cached sessions through `aws-config`; `kleya-auth-aws` consumes cached IAM Identity Center sessions via `aws-config`'s `sso` feature. Kleya does not initiate device authorization, open a browser, manage its own token cache, or expose a login-specific exit code. The only secrets of the operator that it keeps are the [stored ones](#stored-secrets), which the operator pastes and Kleya neither obtains nor renews.
 
 ## Failure surface
 
-Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), refused consent as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
+Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), consent that was refused or that nobody could give as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
 
 ## Assumptions and open questions
 
@@ -81,7 +174,7 @@ Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](
 
 **Decisions**
 
-- *Credential ownership.* **Enable native session consumption only.** External tools and SDK chains handle login and refresh while Kleya enforces explicit consent and scoping.
+- *Credential ownership.* **Enable native session consumption only, with exceptions.** External tools and SDK chains handle login and refresh while Kleya enforces explicit consent and scoping. The exceptions are the secrets that the operator stores, because subscriptions of coding agents, registries and many other services offer no session that a tool could hand over.
 - *Isolate `kleya-auth-aws` from `kleya-node-aws`.* **Link only AWS SSO + STS inside `kleya` while keeping EC2/SSM/IAM/KMS inside `kleya-node-aws`.** Prevents operator CLI installs from pulling in compute provisioning SDKs.
 
 **Open questions**

@@ -33,9 +33,9 @@ use space_core::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, DurabilityStatus,
         GitRefLock, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind,
-        LeaseMode, OpId, SharedPublicationScope, SharedPublicationStatus, SiteLabel, SliceKind,
-        SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode,
-        WorkspaceLease, WorkspaceName,
+        LeaseMode, OpId, SealedCredentials, SharedPublicationScope, SharedPublicationStatus,
+        SiteLabel, SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceName, VcsMode, WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
@@ -705,45 +705,41 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         SpaceIpcResponse::Ok
     );
 
-    // Install root-signed session credentials including blocked names.
+    // One variable that a secret may not have refuses the whole packet, before it is persisted.
     let now = SystemClock.now_unix();
-    let packet_json = serde_json::json!({
-        "generation": "gen-1",
-        "expires": now + 1_800,
-        "git": true,
-        "values": {
-            "GH_TOKEN": "ghp_example_secret_token",
-            "LD_PRELOAD": "/tmp/evil.so",
-            "PATH": "/tmp/hijack"
-        }
-    });
-    let sealed_creds = seal_credentials(
-        &auth.keys,
-        &auth.root,
-        auth.config.space_id,
-        1,
-        now + 1_800,
-        &serde_json::to_vec(&packet_json).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        ipc_request(
-            daemon.control_socket(),
-            &SpaceIpcRequest::InstallCreds {
-                ipc_version: IPC_VERSION_V1,
-                sealed: sealed_creds.clone(),
-                persist_s3: true,
-            },
-        )
-        .await
-        .unwrap(),
-        SpaceIpcResponse::Ok
-    );
-    assert!(store
-        .get(s3_keys::grants_current())
-        .await
-        .unwrap()
-        .is_some());
+    let seal = |values: serde_json::Value| {
+        let packet = serde_json::json!({
+            "generation": 1, "expires": now + 1_800, "values": values,
+        });
+        let packet = serde_json::to_vec(&packet).unwrap();
+        let id = auth.config.space_id;
+        seal_credentials(&auth.keys, &auth.root, id, 1, now + 1_800, &packet).unwrap()
+    };
+    let install = |sealed: SealedCredentials| SpaceIpcRequest::InstallCreds {
+        ipc_version: IPC_VERSION_V1,
+        sealed,
+        persist_s3: true,
+    };
+    let secret = "ghp_example_secret_token";
+    for bad in ["LD_PRELOAD", "PATH", "marker-0815"] {
+        let request = install(seal(serde_json::json!({ "GH_TOKEN": secret, bad: "x" })));
+        let refused = ipc_request(daemon.control_socket(), &request)
+            .await
+            .unwrap();
+        let SpaceIpcResponse::Error { reason, .. } = &refused else {
+            panic!("{bad} was accepted");
+        };
+        assert!(!reason.contains(bad), "{reason}");
+        assert!(!daemon.daemon().content().has_active_creds());
+        let persisted = store.get(s3_keys::grants_current()).await;
+        assert!(persisted.unwrap().is_none());
+    }
+    let sealed_creds = seal(serde_json::json!({ "GH_TOKEN": secret }));
+    let request = install(sealed_creds.clone());
+    let installed = ipc_request(daemon.control_socket(), &request).await;
+    assert_eq!(installed.unwrap(), SpaceIpcResponse::Ok);
+    let persisted = store.get(s3_keys::grants_current()).await;
+    assert!(persisted.unwrap().is_some());
 
     // ExecEnv injects allowed creds, author identity, and Git SSH signing config.
     let env_resp = ipc_request(
@@ -763,8 +759,6 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         env.get("GH_TOKEN").map(String::as_str),
         Some("ghp_example_secret_token")
     );
-    assert!(!env.contains_key("LD_PRELOAD"));
-    assert!(!env.contains_key("PATH"));
     assert_eq!(
         env.get("GIT_AUTHOR_NAME").map(String::as_str),
         Some("Agent agent-1")

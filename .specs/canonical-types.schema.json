@@ -942,6 +942,9 @@
             "not": {
               "pattern": "\\u0000"
             }
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/CredentialVariable"
           }
         }
       }
@@ -950,15 +953,7 @@
       "type": "object",
       "default": {},
       "propertyNames": {
-        "enum": [
-          "git",
-          "github",
-          "agent",
-          "aws",
-          "gcp",
-          "azure",
-          "cloudflare"
-        ]
+        "$ref": "#/$defs/SecretName"
       },
       "additionalProperties": {
         "$ref": "#/$defs/SessionSource"
@@ -1138,6 +1133,50 @@
       "minLength": 1,
       "maxLength": 200,
       "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+    },
+    "SecretVariable": {
+      "description": "Environment variable of a secret. The full names are a password, or an address that has its own login in it.",
+      "type": "string",
+      "maxLength": 128,
+      "anyOf": [
+        {
+          "pattern": "^(?!(DYLD|GIT|JJ|KLEYA|LD|SSH)_)[A-Z][A-Z0-9_]*(TOKEN|KEY|SECRET|PASSWORD)$"
+        },
+        {
+          "enum": [
+            "DATABASE_URL",
+            "MONGODB_URI",
+            "MYSQL_PWD",
+            "POSTGRES_URL",
+            "REDIS_URL"
+          ]
+        }
+      ]
+    },
+    "CredentialVariable": {
+      "description": "Variable in a SessionPacket. The seven names of the enum are only valid in a grant of their preset, which the receiver of a packet cannot check.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SecretVariable"
+        },
+        {
+          "enum": [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "AWS_ACCESS_KEY_ID",
+            "AZURE_CLIENT_ID",
+            "AZURE_TENANT_ID"
+          ]
+        }
+      ]
+    },
+    "PresetUse": {
+      "description": "NAME or NAME=VARIABLE, as in --preset.",
+      "type": "string",
+      "maxLength": 161,
+      "pattern": "^[a-z][a-z0-9-]{0,31}(=(?!(DYLD|GIT|JJ|KLEYA|LD|SSH)_)[A-Z][A-Z0-9_]*(TOKEN|KEY|SECRET|PASSWORD)|=(DATABASE_URL|MONGODB_URI|MYSQL_PWD|POSTGRES_URL|REDIS_URL))?$"
     }
   }
 }

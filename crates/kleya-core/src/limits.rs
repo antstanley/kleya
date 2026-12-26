@@ -35,6 +35,21 @@ pub const LIBRARY_NAME_BYTES_MAX: usize = 32;
 /// Name of a stored secret or session preset, in bytes. A plugin `kleya-auth-<name>` can serve it,
 /// so it is never longer than the name of a plugin.
 pub const SECRET_NAME_BYTES_MAX: usize = 32;
+/// Longest environment variable of a secret.
+pub const SECRET_VARIABLE_BYTES_MAX: usize = 128;
+/// Longest value of a stored secret. Each of its characters is one byte.
+pub const SECRET_BYTES_MAX: usize = 8_192;
+/// Stored secrets of one user.
+pub const SECRETS_MAX: usize = 64;
+/// Secrets that one command names.
+pub const PRESETS_MAX: usize = 16;
+/// Life of the copy of a stored secret in a daemon, unless the operator says another, in hours.
+pub const SECRET_COPY_HOURS: u64 = 24;
+/// Longest life that the operator can give the copy of a secret in a daemon, in hours.
+pub const SECRET_COPY_HOURS_MAX: u64 = 168;
+/// Size at which the list of deliveries takes no more entries (64 MiB). With one entry each
+/// minute, it is reached after some four months.
+pub const DELIVERIES_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const ALPN_BYTES_MAX: usize = 64;
 pub const IPC_FRAME_BYTES_MAX: usize = 65_536;
 pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
@@ -137,6 +152,10 @@ const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX =
 const _: () = assert!(LIBRARY_NAME_BYTES_MAX == 32);
 const _: () = assert!(SECRET_NAME_BYTES_MAX == 32);
 const _: () = assert!(SECRET_NAME_BYTES_MAX <= PLUGIN_NAME_BYTES_MAX);
+const _: () = assert!(SECRET_VARIABLE_BYTES_MAX > "DATABASE_URL".len());
+const _: () = assert!(SECRET_BYTES_MAX < IPC_FRAME_BYTES_MAX && PRESETS_MAX <= SECRETS_MAX);
+const _: () = assert!(0 < SECRET_COPY_HOURS && SECRET_COPY_HOURS <= SECRET_COPY_HOURS_MAX);
+const _: () = assert!(DELIVERIES_BYTES_MAX == 67_108_864);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);

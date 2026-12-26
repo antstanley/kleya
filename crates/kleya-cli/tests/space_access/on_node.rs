@@ -40,6 +40,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+// On macOS it would change the real Keychain of whoever runs the tests.
+#[cfg(not(target_os = "macos"))]
+mod stored;
+
 /// The daemons run already, so `kleyad` has no unit to change.
 struct NoUnits;
 

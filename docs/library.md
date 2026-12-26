@@ -101,7 +101,7 @@ Never write a secret into a Library. Write `{ credential = "NAME" }` instead, wh
 | `aws`, `azure` | One value of this session preset. It needs a `variable`, such as `{ credential = "aws", variable = "AWS_SESSION_TOKEN" }` |
 | Any other name, such as `docs` | A secret that you store on your own machine under this name. Lower-case letters, digits and `-`, a letter first, at most 32 |
 
-`variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. This release has no command that stores a secret or delivers one to a server. `check` accepts the names, and does not look whether a secret exists.
+`variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. You can [store](credentials.md#stored-secrets) such a secret with `kleya creds store`, but this release has no command that delivers one to a server. `check` accepts the names, and does not look whether a secret exists.
 
 A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
 

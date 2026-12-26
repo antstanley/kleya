@@ -14,25 +14,10 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 type Fields = BTreeMap<String, String>;
 
-pub(super) struct Git(Vec<(String, String)>);
+/// Fields of the author that the operator is asked about.
+pub(super) struct Git(pub(super) Vec<(String, String)>);
 
 impl Git {
-    pub(super) fn approve(self, ask: &mut impl FnMut(&str) -> Result<bool>) -> Result<Fields> {
-        let mut fields = Fields::new();
-        if self.0.is_empty() {
-            return Ok(fields);
-        }
-        for (key, value) in self.0 {
-            if ask(&format!("Send {key} = {value:?}"))? {
-                fields.insert(key, value);
-            }
-        }
-        if fields.is_empty() {
-            return Err(Error::UserAborted);
-        }
-        Ok(fields)
-    }
-
     fn read() -> Result<Self> {
         let mut fields = vec![];
         for (key, suffix) in [("user.name", "NAME"), ("user.email", "EMAIL")] {

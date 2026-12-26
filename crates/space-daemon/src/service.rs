@@ -27,6 +27,7 @@ use crate::{
     store_time::{SigningTime, StoreClock},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_core::secrets::is_credential_variable;
 use serde::Deserialize;
 use space_core::{
     access::Revocations,
@@ -58,25 +59,6 @@ use std::{
 use tokio::sync::Mutex;
 use tracing::warn;
 use zeroize::Zeroize;
-
-const ENV_NAME_BYTES_MAX: usize = 128;
-
-const ENV_DENY_EXACT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "SHELL",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "TERM",
-    "IFS",
-    "ENV",
-    "BASH_ENV",
-    "ZDOTDIR",
-    "PROMPT_COMMAND",
-];
-
-const ENV_DENY_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_", "SSH_", "KLEYA_", "JJ_"];
 
 /// Map a [`SpaceError`] onto a structured IPC/worker error category.
 #[must_use]
@@ -1196,8 +1178,8 @@ impl SpaceDaemon {
         let credentials = self.content.active_creds_values(now);
         let author = space_author(&attached.config, workspace)?;
         let mut env = author_env(&credentials, &author);
-        let allowed = |(name, _): &(String, String)| is_allowed_exec_env_key(name);
-        env.extend(credentials.into_iter().filter(allowed));
+        // Every variable has passed the rule when the packet came.
+        env.extend(credentials);
         let space = attached.config.space_name.as_str().to_owned();
         env.insert("KLEYA_SPACE".into(), space);
         env.insert("KLEYA_SPACE_WS".into(), workspace.as_str().to_owned());
@@ -1338,9 +1320,11 @@ impl SpaceDaemon {
         let plaintext =
             open_credentials(&subkeys.domain_keys, &subkeys.root_public_key, &sealed, now)?;
         let mut packet: SessionPacket =
-            serde_json::from_slice(&plaintext).map_err(|e| SpaceError::Serialization {
-                reason: format!("failed to parse decrypted SessionPacket: {e}"),
+            // The message of the parser can quote a value.
+            serde_json::from_slice(&plaintext).map_err(|_| SpaceError::Serialization {
+                reason: "failed to parse decrypted SessionPacket".into(),
             })?;
+        check_variables(packet.values.keys())?;
         if now >= packet.expires {
             return Err(SpaceError::GrantExpired {
                 expires_at: packet.expires,
@@ -1434,28 +1418,17 @@ fn git_signing_env(
     Ok(numbered.chain([count]).collect())
 }
 
-/// Check whether `name` is safe to inject from a `SessionPacket` into `kleya space exec`.
-#[must_use]
-pub fn is_allowed_exec_env_key(name: &str) -> bool {
-    if name.is_empty() || name.len() > ENV_NAME_BYTES_MAX {
-        return false;
+/// Refuse a packet with a variable that is not that of a secret. Leaving it out would hide that a
+/// program does not get what was sent for it.
+fn check_variables<'a>(mut variables: impl Iterator<Item = &'a String>) -> Result<()> {
+    if variables.all(|variable| is_credential_variable(variable)) {
+        return Ok(());
     }
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_uppercase() {
-        return false;
-    }
-    if !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
-        return false;
-    }
-    if ENV_DENY_EXACT.contains(&name) {
-        return false;
-    }
-    !ENV_DENY_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    // Not repeated, because it can be the secret itself.
+    Err(SpaceError::Validation {
+        reason: "the packet has a variable that a secret may not have; nothing was installed"
+            .into(),
+    })
 }
 
 /// Decode the commit in a `SignCommit` request.
@@ -1480,17 +1453,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exec_env_filter_blocks_sensitive_and_malformed_names() {
-        assert!(is_allowed_exec_env_key("GH_TOKEN"));
-        assert!(is_allowed_exec_env_key("AWS_SESSION_TOKEN"));
-        assert!(is_allowed_exec_env_key("A"));
+    fn a_packet_with_one_bad_variable_is_refused_as_a_whole() {
+        let check = |variables: &[&str]| {
+            let variables: Vec<String> = variables.iter().map(|&it| it.to_owned()).collect();
+            check_variables(variables.iter())
+        };
+        let presets = [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "AWS_ACCESS_KEY_ID",
+            "AZURE_CLIENT_ID",
+            "AZURE_TENANT_ID",
+        ];
+        check(&presets).unwrap();
+        check(&["GH_TOKEN", "AWS_SESSION_TOKEN", "DATABASE_URL"]).unwrap();
         for bad in [
             "",
+            "A",
             "lower_case",
             "1LEADING_DIGIT",
             "BAD-DASH",
             "PATH",
             "HOME",
+            "NODE_OPTIONS",
+            "ANTHROPIC_BASE_URL",
+            "SENTRY_DSN",
+            "MY_DATABASE_URL",
+            "DATABASE_URL_2",
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
             "GIT_SSH_COMMAND",
@@ -1498,8 +1489,10 @@ mod tests {
             "KLEYA_SPACE",
             "JJ_USER",
             "SSH_AUTH_SOCK",
+            "marker-value-0815",
         ] {
-            assert!(!is_allowed_exec_env_key(bad), "allowed {bad:?}");
+            let refusal = check(&["GH_TOKEN", bad]).unwrap_err().to_string();
+            assert!(bad.len() < 4 || !refusal.contains(bad), "{refusal}");
         }
     }
 }
