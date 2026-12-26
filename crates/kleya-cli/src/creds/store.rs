@@ -369,6 +369,12 @@ pub(crate) mod tests {
         store.remove(&name("npm")).unwrap();
         assert!(!store.path(&name("npm")).exists());
         assert!(reason(store.value(&info, false)).contains("removed"));
+        fs::create_dir(store.path(&name("npm"))).unwrap();
+        let stays = store.remove(&name("npm"));
+        assert!(
+            matches!(stays, Err(Error::Io(_))),
+            "not deleted, and not said"
+        );
     }
 
     #[test]

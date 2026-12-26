@@ -161,6 +161,8 @@ pub(super) mod tests {
         let file = tmp.path().join("file");
         fs::write(&file, "").unwrap();
         assert!(is_refused(has_dir(&file), &file));
+        let below = has_dir(&file.join("creds"));
+        assert!(matches!(below, Err(Error::Io(_))), "not taken for absent");
     }
 
     #[test]
@@ -184,5 +186,10 @@ pub(super) mod tests {
         let pipe = tmp.path().join("pipe");
         nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
         assert!(is_refused(read_private(&pipe, 4), &pipe));
+        // One that is right in every way but cannot be opened is a fault of the disk or its mode.
+        if !rustix::process::geteuid().is_root() {
+            set_mode(&path, 0o200);
+            assert!(matches!(read_private(&path, 4), Err(Error::Io(_))));
+        }
     }
 }
