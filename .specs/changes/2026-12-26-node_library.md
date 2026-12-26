@@ -244,28 +244,30 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > `library.toml` never holds a secret. It names one in `credential`: a [secret that the operator has stored](../11-credentials-and-sso.md), or a preset. `variable` selects one of the values of `aws` and `azure`, and is an error for any other name, which stands for one value. `agent` and `git` are refused. A literal value is refused for the headers `Authorization`, `Proxy-Authorization` and `Cookie`, and for any header, environment variable or URL query parameter whose last words are `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, in any case and with `-` or `_` between words. `args` are not checked. They show in the process list and must not hold a secret.
 >
-> `kleya library creds sync LIBRARY --node HANDLE` runs the `describe` step for each name, asks for consent on the terminal, and runs `issue`. It sends the packet to `kleya-noded` in `CoreFrame::CapabilityControl` over `kleya/core/1`, which has a post-quantum key exchange. Before the first question, it lists the Node, each server with its command or URL, and the name of the secret that it gets. The expiry is known only after `issue` and is printed at the end.
+> `kleya library creds sync LIBRARY --node HANDLE` runs the `describe` step for each name, asks for consent on the terminal, and runs `issue`. It sends the packet to `kleya-noded` in `CoreFrame::CapabilityControl` over `kleya/core/1`, which has a post-quantum key exchange. It reads the Library once, and the questions, the check of an approval and the digest in the packet all come from what it read. Before the first question, it lists the Node, each server with its command or URL, and the name of the secret that it gets. The expiry is known only after `issue` and is printed at the end.
 >
-> A stored secret follows [its rules](../11-credentials-and-sso.md): the sources and their order, the one question for all of them, all or nothing, the binding of the Node, `--ttl-hours`, and the list of deliveries, with one entry for each variable and the end of the copy. The question names every server that gets a secret, with its URL or command as the Library has it now:
+> A stored secret follows [its rules](../11-credentials-and-sso.md): the sources and their order, the one question for all of them, all or nothing, the steps of a delivery, `--ttl-hours`, and the list of deliveries, with one entry for each variable and the end of the copy. The variable with which it was stored does not matter here. The question names every server that gets a secret, with its URL or command as the Library has it now:
 >
 > ```text
 > Programs on the Node can read and keep these secrets, and each works until its issuer ends it:
 >   docs    9c04e7a15d2b8f36  for docs (https://mcp.example.com/docs)
 >   deploy  51be07d3c9a8f264  for deployment-api (./bin/deployment-api)
-> Send them to node 'dev' for these servers, until 2026-12-27 18:30 UTC? [y/N]
+> Send them to node 'dev' (i-0123456789abcdef0) for these servers, until 2026-12-27 18:30 UTC? [y/N]
 > ```
 >
 > All values of a packet are wiped at the earliest of their ends. For a stored secret, `creds sync` and `kleya library status` therefore show when the copy ends, not the secret.
 >
 > **Approval in advance.** `kleya creds approve NAME... --library LIBRARY [--hours HOURS]` allows `creds sync` to send stored secrets without a question, like [any approval](../11-credentials-and-sso.md) and with the same limits, but to the servers that the Library now has for each name. The question lists them as above. The approval keeps the name of each server and a digest of its whole definition: command, arguments, environment, directory, URL, headers and credentials, and for a server of a plugin also all files of the plugin.
 >
-> - At `creds sync`, every server that would get the secret has to be in the approval with the same digest. If one is new or has changed, the secret is not covered: on a terminal `creds sync` asks, and otherwise it sends nothing and exits `10` with the name of the server. A Library that has changed in other places, or has fewer servers, does not matter.
-> - An approval is either for the servers of a Library or for programs, never for both, and a new one of either kind replaces the other. An operator who needs a value in both ways stores it under two names. `kleya creds approve docs` without `--library` does not let a server have the key, and one with `--library` does not cover `--preset docs`.
+> - At `creds sync`, every server that would get the secret has to be in the approval with the same digest. If one is new or has changed, the secret is not covered: on a terminal `creds sync` asks, and otherwise it sends nothing and exits `10` with the name of the server and the `approve` command. A Library that has changed in other places, or has fewer servers, does not matter.
+> - There is still one approval for each name. With `--library` it covers these servers and nothing else, and without it programs and no server. A new one replaces the earlier one. An operator who needs a value in both ways, or for two Libraries, stores it under two names.
 > - A name that the Library does not use, or an invalid Library, is refused (`2`). So is a preset that is issued anew, such as `github`. A Library that needs one of those is delivered with a person at the terminal.
 > - The digest does not cover a program that is on the Node already, one that a package registry delivers, or a file of a skill that an argument names. A skill or another server of a changed Library runs as the same user and can read the key of an approved server. The approval therefore prevents that a changed entry redirects a key. It is no protection from an author whose skills or servers the operator installs.
 >
+> **On the Node:**
+>
 > - `kleya-noded` keeps the values in memory only and wipes them at expiry, on `creds revoke`, on detach, when another digest is attached, and when it stops. No request returns them. The end of the copy does not end a stored secret at its issuer, and `creds revoke` says so.
-> - The packet names the Library digest. `kleya-noded` refuses it if it has another one, so a changed server does not receive a secret that was approved for an earlier one.
+> - The packet names the Library digest. `kleya-noded` refuses it if it has another one, so a changed server does not receive a secret that was meant for an earlier one.
 > - Each value has a variable of its own: `KLEYA_MCP_<SERVER>__<NAME>`, in upper case with `_` for `-`, where `<NAME>` is the environment variable or header of the server. `bearer` is the header `Authorization`, with `Bearer ` in the value. `kleya-noded` refuses any other name in this packet. Two names of one server that give the same variable are refused. Values with control characters are refused.
 > - These variables are set for programs started with `kleya node harness`, `kleya node terminal` and the shell of `kleya connect`. `kleya node exec` and jobs do not get them. A `--preset` of the same command sets its own variables beside them. No other name is set, so a harness, `gh` or `git` does not take a secret of a server for its own login.
 > - Files hold only the name of the variable. A server without its value starts without it, and `status` names what is missing.
@@ -348,6 +350,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > - *Credentials as environment variables.* **Not a Kleya process between the harness and its servers.** Such a process could give each server only its own secret, but it would have to carry HTTP for remote servers and run for as long as the harness, and programs of the same user could still read its memory.
 > - *Secrets of servers.* **The same names, sources and rules as for programs.** An operator stores a key once and in one way. What is different is who receives it: servers that the Library names, under variables that nothing else reads.
 > - *No variable in the reference.* **Only `aws` and `azure` need one.** Any other name stands for one value, and the server's own field says where it goes.
+> - *One kind of approval.* **The same command, file and rules, and with `--library` a list of servers in it.** The list is the only difference that the operator asked for.
 > - *What an approval fixes.* **The whole definition of each server.** A URL or command alone would leave out an argument or a variable that sends the key elsewhere. The digest of the whole Library would end the approval with each edit of a skill.
 > - *Copies, not symlinks.* **Each skill is written twice if `claude-code` is selected.** Only some harnesses document that they follow symlinks.
 >
@@ -424,7 +427,7 @@ Append to the paragraph:
 
 ### `.specs/nodes/specs/03-process-io-and-terminals.md` → Environment of programs (Modify)
 
-[Start an agent on a Node in one step](2026-12-26-node_agents.md) adds this section with a table of all variables that a program gets. A row between `RemoteMachine.env` and "Credentials of the run":
+[Start an agent on a Node in one step](2026-12-26-node_agents.md) adds this section with a table of all variables that a program gets. A row between "`RemoteMachine.env`, then `RemoteJob.env`" and "Secrets of the command":
 
 > | [Library](#specsnodesspecs06-librarymd-add-new-page) | `KLEYA_MCP_<SERVER>__<NAME>` for each credential that the Node has now, in programs of `kleya node harness`, `kleya node terminal` and `kleya connect` only |
 
@@ -460,7 +463,7 @@ In the row **Stored secrets**, which [Start an agent on a Node in one step](2026
 > | `status` | State of each named Node, or of every paired one |
 > | `creds` | Deliver or wipe the credentials of the MCP servers |
 >
-> `attach` and `detach` treat the Nodes one after another, and a failure does not stop the next. For each Node, stdout gets one line with the outcome and one for each item that is changed, in conflict or has a missing command. `--dry-run` prints the same and changes nothing. If credentials are still needed, stderr names the `creds sync` command. `creds sync` needs a terminal for the consent, unless an approval covers every secret. It refuses a Library whose digest the Node does not report, before the first question. The same holds for a name without a source, for which it names `kleya creds store NAME`.
+> `attach` and `detach` treat the Nodes one after another, and a failure does not stop the next. For each Node, stdout gets one line with the outcome and one for each item that is changed, in conflict or has a missing command. `--dry-run` prints the same and changes nothing. If credentials are still needed, stderr names the `creds sync` command. `creds sync` needs a terminal for the consent, unless an approval covers every secret. It refuses a Library whose digest the Node does not report, before the first question. The same holds for a name without a source, for which it prints the whole command, such as `kleya creds store docs --variable DOCS_TOKEN`.
 >
 > | Situation | Exit |
 > |---|---|
@@ -596,7 +599,7 @@ Becomes:
 > - Verify attach on a loopback Node: a first attach, an unchanged one, an update, a replacement by another Library, a dry run and a detach. Stop `kleya-noded` after each write, and check that the next request ends in the old or the new state, that no user setting is lost, and that a failed recovery does not block `exec`.
 > - Verify every conflict with and without `--force`, a configuration file that a second process writes during the merge, and the two-way refusal between `RemoteMachine` and the Library.
 > - Verify that Library credentials reach `harness`, `terminal` and `connect`, but not `exec`, jobs, files, logs, reports or error messages, and that they are gone after expiry, revocation, detach, another digest and a restart. A packet for another digest or above its limit is refused, and one at the limit passes through both `kleyad`.
-> - Verify stored secrets for servers: `library creds sync` with `--ttl-hours` 0, 1, 168 and 169, beside a credential that ends earlier, and with a name without a source; one secret for two servers, which gives two entries in the list of deliveries; the question names each server, and the new URL after the Library was changed and attached again. `variable` is required for `aws` and `azure` and refused for `github` and a stored name. `credential = "agent"` is refused. The copy is gone after its hours with a paused clock. If the name goes to another Node while the question waits, the secret goes to the one that was named, and to none if that one was revoked.
+> - Verify stored secrets for servers: the Library changes on the disk while the question waits, and the packet has the digest and servers of the question, or nothing is sent; `library creds sync` with `--ttl-hours` 0, 1, 168 and 169, beside a credential that ends earlier, and with a name without a source; one secret for two servers, which gives two entries in the list of deliveries; the question names each server, and the new URL after the Library was changed and attached again. `variable` is required for `aws` and `azure` and refused for `github` and a stored name. `credential = "agent"` is refused. The copy is gone after its hours with a paused clock. If the name goes to another Node while the question waits, the secret goes to the one that was named, and to none if that one was revoked.
 > - Verify approvals for servers, without a terminal: one that is in force sends; one for programs does not, and the reverse for `--preset`; a new approval of the other kind replaces the first. After a change of the URL, an argument, an environment value, a header, `cwd` or a file of the plugin, and after another server takes the secret, nothing is sent and the exit is `10`. After a change of a skill or the removal of a server it is sent. A Library with an approved secret and `github` sends nothing. `approve --library` with a name that the Library does not use, with `github`, and with an invalid Library is `2`.
 > - Verify that `kleya launch` attaches the Library between machine settings and the job, that it refuses an invalid one before it calls the provider, and that a launch that does not wait names the command instead.
 
@@ -830,6 +833,28 @@ Additions to `.specs/cli/specs/canonical-types.schema.json`. In what [Start an a
 
 ## Implementation notes
 
+### What the user does
+
+A Library whose servers need one key, on two Nodes:
+
+```bash
+kleya creds store docs --variable DOCS_TOKEN          # once; the variable is only for --preset
+kleya library attach team --node dev --node ci        # exits 1 and names the next command
+kleya library creds sync team --node dev              # asks, valid for 24 hours
+kleya library creds sync team --node ci               # asks
+kleya node harness dev --pty --preset agent -- claude
+```
+
+With an approval, the two `creds sync` ask nothing, and neither does the one for a Node that is launched in the night:
+
+```bash
+kleya creds approve docs --library team --hours 12    # asks once
+kleya launch --name dev-2 --library team              # warns that a key is missing, and exits 0
+kleya library creds sync team --node dev-2
+```
+
+After a server of the Library has changed, `creds sync` exits `10` without a terminal and names the server and `kleya creds approve docs --library team`. After 24 hours, new programs start without the key until `creds sync` runs again.
+
 ### Order of work
 
 Each step is one pull request that can be tested without the next.
@@ -842,7 +867,7 @@ Each step is one pull request that can be tested without the next.
 | 4. Credentials | `NodeControlRequest`, the memory store, environment of `harness`, `terminal` and `connect`; `kleya library creds` | Loopback E2E, scan of files and logs for a marker value |
 | 5. Approval for servers | `kleya creds approve --library`, the digest of a server, the check in `library creds sync`, `servers` in `kleya creds status` | Boundary tests, loopback E2E without a terminal |
 
-PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a Library with credentials, and names them as missing. PR 4 depends on pull requests 6 and 8 of [Start an agent on a Node in one step](2026-12-26-node_agents.md), which bring stored secrets, their question, the list of deliveries and the control socket. PR 5 depends on PR 4 and on pull request 9 there, the approval in advance. PRs 1 to 3 do not need that document.
+PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a Library with credentials, and names them as missing. PR 4 depends on pull requests 6 and 8 of [Start an agent on a Node in one step](2026-12-26-node_agents.md), which bring stored secrets, their question, the list of deliveries, the steps of a delivery and the control socket. PR 5 depends on PR 4 and on pull request 9 there, the approval in advance. PRs 1 to 3 do not need that document.
 
 ### Code
 
