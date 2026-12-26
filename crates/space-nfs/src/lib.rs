@@ -48,8 +48,8 @@ pub use inode_locks::{ExclusiveInodeLock, InodeLocks, LongWait, SharedInodeLock}
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{
     force_unmount_space, is_space_left_mounted, is_space_mounted, linux_mount_args,
-    macos_mount_args, mount_space, prepare_mountpoint, unmount_space, MountRequest, OwnMount,
-    StuckMount,
+    locate_mountpoint, macos_mount_args, mount_space, prepare_mountpoint, unmount_space,
+    MountRequest, OwnMount, StuckMount,
 };
 pub use names::{CheckedCall, Decided, NameAt, NameCall, NamePaths, NameReply, NameStore};
 pub use server::{NfsServer, NfsServerHandle};

@@ -1,7 +1,8 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
 use super::{
-    author, map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc, sign_commit,
+    author, enter, map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc,
+    sign_commit,
 };
 use crate::output;
 use kleya_core::{Error, Result};
@@ -14,9 +15,15 @@ use nix::{
 };
 use space_core::{
     limits::{EXEC_LEASE_POLL_SECONDS, EXEC_STOP_GRACE_SECONDS, IPC_VERSION_V1},
-    model::{SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceLeaseState, WorkspaceName},
+    model::{
+        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceLeaseState,
+        WorkspaceName,
+    },
 };
-use std::{collections::BTreeMap, io, process::ExitStatus, time::Duration};
+use std::{
+    collections::BTreeMap, io, os::unix::process::CommandExt as _, path::PathBuf,
+    process::ExitStatus, time::Duration,
+};
 use tokio::process::{Child, Command};
 
 const LEASE_POLL: Duration = Duration::from_secs(EXEC_LEASE_POLL_SECONDS);
@@ -78,46 +85,29 @@ impl Terminal {
     }
 }
 
-/// Dispatch `kleya space exec NAME --ws WS -- COMMAND...`.
+/// Dispatch `kleya space exec NAME --ws WS [--no-watch] [-- COMMAND...]`.
 ///
-/// Exits with the status of the command, or fails with `LeaseFenced` after stopping it.
-pub(super) async fn run_space_exec(name: &str, ws: &str, command: &[String]) -> Result<i32> {
+/// Exits with the status of the command, or fails with `LeaseFenced` after stopping it. Without
+/// `is_watched`, this process becomes the command.
+pub(super) async fn run_space_exec(
+    name: &str,
+    ws: &str,
+    command: &[String],
+    is_watched: bool,
+) -> Result<i32> {
     let target = Target {
         space: parse_space_name(name)?,
         workspace: parse_ws_name(ws)?,
     };
-    let (program, args) = command.split_first().ok_or_else(|| Error::ConfigInvalid {
-        reason: "exec requires a command".into(),
-    })?;
-    let env = target.exec_env().await?;
+    let command = target.command(command).await?;
     if let Some(lost) = target.lost().await {
         return Err(target.refusal(lost, "not started"));
     }
-    if let Some(hint) = author::invented_hint(&env, &target.space, &target.workspace) {
-        output::hint(hint);
+    if is_watched {
+        return target.watch(command).await;
     }
-    let terminal = Terminal::read();
-    let mut child = Command::new(program).args(args).envs(env).spawn()?;
-    // `biased`, so that a command which has ended by itself is never reported as stopped.
-    let lost = tokio::select! {
-        biased;
-        status = child.wait() => return Ok(exit_code(status?)),
-        lost = target.wait_until_lost() => lost,
-    };
-    output::hint(format_args!(
-        "stopping the command, because workspace '{}' of space '{}' is {}",
-        target.workspace,
-        target.space,
-        match lost {
-            Lost::Paused => "paused",
-            Lost::Fenced => "fenced",
-        }
-    ));
-    let stopped = stop(&mut child).await;
-    if let Some(terminal) = terminal {
-        terminal.restore();
-    }
-    Err(target.refusal(lost, &outcome(stopped)))
+    // Whoever started this process so signals the program itself, and sees how it ended.
+    Err(Error::Io(command.into_std().exec()))
 }
 
 /// What has become of a command. One that runs as another user cannot always be stopped, and that
@@ -151,15 +141,91 @@ async fn stop(child: &mut Child) -> io::Result<()> {
     child.kill().await
 }
 
+/// Whether nothing listens on a socket.
+fn is_absent(err: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionRefused, NotFound};
+    matches!(err.kind(), NotFound | ConnectionRefused)
+}
+
 impl Target {
-    async fn exec_env(&self) -> Result<BTreeMap<String, String>> {
+    /// The process for `argv`, with the environment of the workspace and in its directory.
+    async fn command(&self, asked: &[String]) -> Result<Command> {
+        let (env, mountpoint) = self.exec_env().await?;
+        let Some(mountpoint) = mountpoint else {
+            return Err(enter::not_mounted(&self.space, &self.workspace));
+        };
+        let current = std::env::current_dir().ok();
+        let dir = enter::start_dir(&mountpoint, &self.space, &self.workspace, current)?;
+        if let Some(hint) = author::invented_hint(&env, &self.space, &self.workspace) {
+            output::hint(hint);
+        }
+        let shell = if asked.is_empty() {
+            enter::login_shell()
+        } else {
+            Vec::new()
+        };
+        // One of them is empty.
+        let mut words = asked.iter().chain(&shell);
+        let program = words.next().ok_or_else(|| Error::ConfigInvalid {
+            reason: "exec requires a command".into(),
+        })?;
+        let mut command = Command::new(program);
+        for name in enter::other_logins(&env) {
+            command.env_remove(name);
+        }
+        command.args(words).envs(env);
+        command.current_dir(&dir).env("PWD", &dir);
+        Ok(command)
+    }
+
+    /// Run `command`, and stop it if this host loses the workspace.
+    async fn watch(&self, mut command: Command) -> Result<i32> {
+        let terminal = Terminal::read();
+        let mut child = command.spawn()?;
+        // `biased`, so that a command which has ended by itself is never reported as stopped.
+        let lost = tokio::select! {
+            biased;
+            status = child.wait() => return Ok(exit_code(status?)),
+            lost = self.wait_until_lost() => lost,
+        };
+        output::hint(format_args!(
+            "stopping the command, because workspace '{}' of space '{}' is {}",
+            self.workspace,
+            self.space,
+            match lost {
+                Lost::Paused => "paused",
+                Lost::Fenced => "fenced",
+            }
+        ));
+        let stopped = stop(&mut child).await;
+        if let Some(terminal) = terminal {
+            terminal.restore();
+        }
+        Err(self.refusal(lost, &outcome(stopped)))
+    }
+
+    /// The variables for a program, and where the Space is mounted, if it is.
+    async fn exec_env(&self) -> Result<(BTreeMap<String, String>, Option<PathBuf>)> {
         let request = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: self.workspace.clone(),
             sign_program: sign_commit::program()?,
         };
-        match send_local_space_ipc(self.space.as_str(), &request).await? {
-            SpaceIpcResponse::ExecEnv { env } => Ok(env),
+        let not_mounted = || enter::not_mounted(&self.space, &self.workspace);
+        let answer = match send_local_space_ipc(self.space.as_str(), &request).await {
+            // No daemon runs for the Space.
+            Err(Error::Io(err)) if is_absent(&err) => return Err(not_mounted()),
+            answer => answer?,
+        };
+        match answer {
+            SpaceIpcResponse::ExecEnv { env, mountpoint } => {
+                Ok((env, mountpoint.map(PathBuf::from)))
+            }
+            // The daemon runs, and has not been given the Space.
+            SpaceIpcResponse::Error {
+                code: SpaceIpcErrorCode::NotFound,
+                ..
+            } => Err(not_mounted()),
             SpaceIpcResponse::Error { code, reason } => {
                 let (space, workspace) = (self.space.as_str(), self.workspace.as_str());
                 Err(map_space_ipc_error(code, space, Some(workspace), reason))

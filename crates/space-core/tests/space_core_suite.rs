@@ -357,6 +357,7 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         mlkem768_ciphertext_b64: bundle.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: bundle.sealed_subkeys_b64,
         mountpoint: Some("/tmp/mnt".into()),
+        headless: false,
         workspace: Some(ws_a),
         lease_mode: Some(LeaseMode::Optimistic),
     };

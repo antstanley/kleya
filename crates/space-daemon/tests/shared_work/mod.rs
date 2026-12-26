@@ -153,8 +153,14 @@ impl Lab {
         let workspaces = workspaces.iter().map(|workspace| name(workspace)).collect();
         let mut attach =
             build_custom_attach_request(&self.auth, &enroll, role, workspaces, from, until);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut attach
+        {
             *mountpoint = Some(mount.display().to_string());
+            *headless = mountpoint.is_none();
         }
         attach
     }

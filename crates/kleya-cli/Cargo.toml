@@ -26,7 +26,7 @@ space-core = { path = "../space-core" }
 async-compression = { version = "0.4", default-features = false, features = ["tokio", "zstd"] }
 tempfile = "3"
 zeroize = "1"
-nix = { version = "0.31", features = ["term", "signal", "fs", "poll", "process"] }
+nix = { version = "0.31", features = ["term", "signal", "fs", "poll", "process", "user"] }
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete = "4"
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }

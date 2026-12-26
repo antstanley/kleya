@@ -1,0 +1,317 @@
+//! `kleya node harness --space` with the daemons of a Node: a program runs in a workspace that the
+//! kernel has mounted there. Both `kleyad` run in this process and reach each other on loopback.
+
+use super::{nfs_client::kernel::can_mount, nfs_client::kernel::MountGuard, Bench, Machine, Out};
+use kleya_cli::node::manual_enroll_nonce;
+use kleya_core::{remote::Enrollment, AlpnName, CapabilityName, PluginName};
+use kleya_daemon::{
+    core_session::DaemonCoreHandler,
+    supervision::{CapabilitySupervisor, UnitController},
+};
+use kleya_ipc::{HostBinding, HostBindingState, NodeKind};
+use kleya_net::{
+    bind_endpoint, close_endpoint, identity::save_host_binding, storage::private_dir, BusRouter,
+    BusServer, HostIdentity,
+};
+use node_core::NodeReadinessProbe;
+use node_daemon::bus::{run_node_daemon, NodeDaemonOptions};
+use space_core::{
+    crypto::seal_credentials,
+    limits::IPC_VERSION_V1,
+    model::{KeyId, SpaceIpcRequest, SpaceIpcResponse},
+    ports::{Clock as _, ObjectStore, SystemClock},
+};
+use space_daemon::{
+    bus::KleyadSockets,
+    ipc::ipc_request,
+    limits::LAST_WRITE_BACK_TIMEOUT,
+    os_mount::SystemMounts,
+    run::{start, RunningDaemon},
+    service::DaemonOptions,
+};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+/// The daemons run already, so `kleyad` has no unit to change.
+struct NoUnits;
+
+#[async_trait::async_trait]
+impl UnitController for NoUnits {
+    async fn restart(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be restarted").into())
+    }
+    async fn is_running(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<bool> {
+        Ok(false)
+    }
+    async fn enable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be enabled").into())
+    }
+    async fn disable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be disabled").into())
+    }
+}
+
+/// One `kleyad` that serves its bus until `cancel`.
+struct Kleyad {
+    identity: Arc<HostIdentity>,
+    router: Arc<BusRouter>,
+}
+
+impl Kleyad {
+    async fn new(state: &Path) -> Self {
+        private_dir(state).unwrap();
+        let identity = Arc::new(HostIdentity::load_or_create(state, true).unwrap());
+        let alpn = AlpnName::core_v1().as_bytes().to_vec();
+        let endpoint = bind_endpoint(identity.transport.clone(), vec![alpn], true).await;
+        let revision = kleya_daemon::LOCAL_REVISION.to_owned();
+        let router = BusRouter::new(endpoint.unwrap(), Arc::clone(&identity), revision);
+        Self {
+            identity,
+            router: Arc::new(router),
+        }
+    }
+
+    fn serve(&self, run: &Path, handler: DaemonCoreHandler, cancel: &CancellationToken) {
+        let router = Arc::clone(&self.router);
+        let server = BusServer::bind(run, router, Some(Arc::new(handler))).unwrap();
+        tokio::spawn(server.run(cancel.clone()));
+    }
+
+    fn addresses(&self) -> String {
+        let sockets = self.router.endpoint().bound_sockets();
+        let local = sockets.into_iter().filter(SocketAddr::is_ipv4);
+        let local = local.map(|socket| format!("127.0.0.1:{}", socket.port()));
+        local.collect::<Vec<_>>().join(",")
+    }
+}
+
+/// The Node `studio`, on which the Space `alpha` is not attached yet.
+struct Node {
+    tmp: tempfile::TempDir,
+    kleyad: Kleyad,
+    controller: Kleyad,
+    space: RunningDaemon,
+    cancel: CancellationToken,
+}
+
+impl Node {
+    async fn start(bench: &Bench) -> Self {
+        // The path of a socket has to be short.
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        let cancel = CancellationToken::new();
+        let controller = Kleyad::new(&path("controller")).await;
+        let handler = DaemonCoreHandler::new(path("controller"));
+        controller.serve(&bench.machine.path("run"), handler, &cancel);
+
+        let kleyad = Kleyad::new(&path("state")).await;
+        expect_controller(&controller, &path("state"));
+        let mut handler = DaemonCoreHandler::new(path("state"));
+        private_dir(&path("bin")).unwrap();
+        let supervisor = CapabilitySupervisor::new(path("bin"), Arc::new(NoUnits));
+        handler.supervisor = Some(Arc::new(supervisor));
+        kleyad.serve(&path("run"), handler, &cancel);
+
+        // `kleya` as the programs of a Node find it.
+        let programs = path("home/.local/bin");
+        fs::create_dir_all(&programs).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_kleya"), programs.join("kleya")).unwrap();
+        let programs = NodeDaemonOptions {
+            readiness: NodeReadinessProbe::Immediate,
+            state_dir: path("noded"),
+            home_dir: path("home"),
+            kleyad_socket: None,
+            run_dir: Some(path("run")),
+            system_node: false,
+        };
+        tokio::spawn(run_node_daemon(programs, cancel.clone()));
+        let space = start(space_options(bench, tmp.path()), CancellationToken::new());
+        let node = Self {
+            kleyad,
+            controller,
+            space: space.unwrap(),
+            cancel,
+            tmp,
+        };
+        node.wait_for_daemons().await;
+        node
+    }
+
+    async fn wait_for_daemons(&self) {
+        for _ in 0..400 {
+            if self.kleyad.router.registered_capability_count() == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the daemons of the Node did not register");
+    }
+
+    fn mountpoint(&self) -> PathBuf {
+        let home = self.tmp.path().join("home").canonicalize().unwrap();
+        home.join("space/alpha")
+    }
+
+    /// Run `kleya <args>` on the machine of the owner.
+    async fn kleya(&self, machine: &Machine, args: &[&str]) -> Out {
+        let mut command = machine.kleya(args);
+        command
+            .env("KLEYA_PEER_DIRECT_ADDRS", self.kleyad.addresses())
+            .env("KLEYA_ALLOW_REVISION_MISMATCH", "1");
+        super::bench::finish(command.spawn().unwrap()).await
+    }
+
+    async fn enroll(&self, machine: &Machine) {
+        let fingerprint = self.kleyad.identity.fingerprint().to_string();
+        let endpoint = self.kleyad.identity.endpoint_id().to_string();
+        let args = ["node", "enroll", "studio", "--fingerprint", &fingerprint];
+        let args = [&args[..], &["--endpoint", &endpoint]].concat();
+        self.kleya(machine, &args).await.exits(0);
+    }
+
+    /// Give the Space on the Node credentials, as `kleya space creds sync` does.
+    async fn sync(&self, bench: &Bench, name: &str, value: &str) {
+        let expires = bench.clock.now_unix() + 1_800;
+        let packet = serde_json::json!({
+            "generation": 1, "expires": expires, "values": { name: value },
+        });
+        let sealed = seal_credentials(
+            &bench.keys(KeyId::FIRST),
+            &bench.root.signer,
+            bench.config.space_id,
+            1,
+            expires,
+            &serde_json::to_vec(&packet).unwrap(),
+        );
+        let install = SpaceIpcRequest::InstallCreds {
+            ipc_version: IPC_VERSION_V1,
+            sealed: sealed.unwrap(),
+            persist_s3: false,
+        };
+        let answer = ipc_request(self.space.control_socket(), &install).await;
+        assert_eq!(answer.unwrap(), SpaceIpcResponse::Ok);
+    }
+
+    async fn end(self) {
+        self.space.shutdown().await.unwrap();
+        self.cancel.cancel();
+        close_endpoint(self.kleyad.router.endpoint()).await;
+        close_endpoint(self.controller.router.endpoint()).await;
+    }
+}
+
+/// Have the Node in `state` accept `controller` by the fingerprint of the Node.
+fn expect_controller(controller: &Kleyad, state: &Path) {
+    let controller = controller.identity.endpoint_id();
+    let binding = HostBinding {
+        node_kind: NodeKind::BareMetal,
+        provider: PluginName::new("manual").unwrap(),
+        scope: "manual".into(),
+        host_id: "studio".into(),
+        nonce: manual_enroll_nonce(&controller, "studio"),
+        delivery_key: None,
+        controller,
+        node_endpoint: None,
+        node_pqc: None,
+        pairing_key: None,
+        enrollment: Enrollment::Fingerprint,
+        state: HostBindingState::Pending,
+        revoke_acknowledged: false,
+    };
+    save_host_binding(&binding, &state.join("binding.json")).unwrap();
+}
+
+fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
+    DaemonOptions {
+        space: bench.config.space_name.clone(),
+        sockets: KleyadSockets::in_run_dir(&node.join("run")),
+        run_dir: node.join("run"),
+        state_dir: node.join("spaces"),
+        home_dir: Some(node.join("home")),
+        object_store_override: Some(Arc::clone(&bench.disk) as Arc<dyn ObjectStore>),
+        cache_max_bytes_override: None,
+        os_mounts: Arc::new(SystemMounts),
+        clock: Arc::new(SystemClock),
+        last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
+        heartbeats_on_request: false,
+        flushes_in_background: false,
+        follows_contributions: false,
+    }
+}
+
+const HARNESS: [&str; 7] = [
+    "node", "harness", "studio", "--space", "alpha", "--ws", "agent-1",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_harness_works_in_its_workspace_with_what_was_synced() {
+    if !can_mount() {
+        return;
+    }
+    let bench = Bench::new().await;
+    let node = Node::start(&bench).await;
+    let _guard = MountGuard::new(&node.mountpoint());
+    let machine = &bench.machine;
+    node.enroll(machine).await;
+    let root = node.mountpoint().join("ws/agent-1").display().to_string();
+
+    // Its standard input and exit code are those of the program.
+    let script = "pwd -P; echo made > here; echo \"$KLEYA_SPACE_WS $GIT_AUTHOR_NAME\"; exit 3";
+    let run = ["--", "/bin/sh", "-c", script];
+    let out = node.kleya(machine, &[&HARNESS[..], &run].concat()).await;
+    let out = out.exits(3);
+    assert_eq!(out.stdout, format!("{root}\nagent-1 kleya-space-agent-1\n"));
+
+    // The grant is kept, and the Space stays mounted.
+    node.sync(&bench, "GH_TOKEN", "synced").await;
+    let run = ["--", "/bin/sh", "-c", "cat here; echo \"$GH_TOKEN\""];
+    let out = node.kleya(machine, &[&HARNESS[..], &run].concat()).await;
+    let out = out.exits(0);
+    assert_eq!(out.stdout, "made\nsynced\n");
+    assert!(out.stderr.contains("keeps its grant"), "{out:?}");
+
+    // Another place is refused, and nothing changes.
+    let attach = ["space", "attach", "alpha", "--node", "studio", "--ws"];
+    for place in [&["--mountpoint", "/mnt/other"][..], &["--no-mount"]] {
+        let args = [&attach[..], &["agent-1"], place].concat();
+        let out = node.kleya(machine, &args).await.exits(2);
+        assert!(out.stderr.contains("already mounted at"), "{out:?}");
+    }
+    node.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_mounted_over_files_or_if_it_is_not_wanted() {
+    if !can_mount() {
+        return;
+    }
+    let bench = Bench::new().await;
+    let node = Node::start(&bench).await;
+    let _guard = MountGuard::new(&node.mountpoint());
+    let machine = &bench.machine;
+    node.enroll(machine).await;
+    let kept = node.mountpoint().join("notes");
+    fs::create_dir_all(node.mountpoint()).unwrap();
+    fs::write(&kept, "kept").unwrap();
+    let run = [&HARNESS[..], &["--", "echo", "runs"]].concat();
+    let out = node.kleya(machine, &run).await.exits(2);
+    assert!(out.stderr.contains("is not empty"), "{out:?}");
+    assert_eq!(out.stdout, "");
+    assert_eq!(fs::read(&kept).unwrap(), b"kept");
+
+    let attach = ["space", "attach", "alpha", "--node", "studio"];
+    let attach = [&attach[..], &["--ws", "agent-1", "--no-mount"]].concat();
+    node.kleya(machine, &attach).await.exits(0);
+    assert_eq!(fs::read(&kept).unwrap(), b"kept");
+
+    fs::remove_file(&kept).unwrap();
+    let out = node.kleya(machine, &run).await.exits(0);
+    assert_eq!(out.stdout, "runs\n");
+    node.end().await;
+}

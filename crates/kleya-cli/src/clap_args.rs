@@ -573,9 +573,13 @@ pub enum SpaceCommand {
         /// hosts, and not only workspaces that you name
         #[arg(long)]
         shared_write: bool,
-        /// Remote mountpoint override
+        /// Absolute path on the Node at which to mount the Space [default: where it was mounted
+        /// there before, or else ~/space/<NAME>]
         #[arg(long)]
         mountpoint: Option<String>,
+        /// Attach the Space without mounting it
+        #[arg(long, conflicts_with = "mountpoint")]
+        no_mount: bool,
         /// What happens to workspaces while the Node cannot check their leases
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
         lease_mode: LeaseModeArg,
@@ -621,16 +625,24 @@ pub enum SpaceCommand {
     },
     /// OpenSSH ssh-keygen -Y compatible commit signing shim for git and jj
     SignCommit(SignCommitArgs),
-    /// Run a child command with scoped Space workspace credentials
-    #[command(override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       -- <ARGV>...")]
+    /// Run a program in a workspace, with the credentials and the author of the Space
+    ///
+    /// The program starts in the directory of the workspace, or in the current one if that is
+    /// inside it.
+    #[command(
+        override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       [-- <ARGV>...]"
+    )]
     Exec {
         /// Space handle
         name: String,
         /// Target leased workspace
         #[arg(long)]
         ws: String,
-        /// Executable and literal arguments
-        #[arg(last = true, required = true)]
+        /// Let the program go on if this host loses the workspace. Its writes then fail
+        #[arg(long)]
+        no_watch: bool,
+        /// Executable and literal arguments [default: your login shell]
+        #[arg(last = true)]
         argv: Vec<String>,
     },
     /// Garbage-collect unreachable Space snapshots and packlets
