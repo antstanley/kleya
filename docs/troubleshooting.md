@@ -43,8 +43,22 @@ A daemon logs this warning when it cannot accept a connection on one of its loca
 Unix domain socket paths are capped at **103 bytes on macOS** and **107 bytes on Linux**. If `$HOME/.config/kleya/run/kleyad-streams.sock` (or `$XDG_RUNTIME_DIR/kleya/...`) would exceed that limit, Kleya automatically falls back to `/tmp/kleya-<uid>/` (mode `0700`, owned by your UID, non-symlink).
 
 - If `/tmp/kleya-<uid>` already exists with the wrong owner, wrong permissions (e.g. `0755`), or is a symlink, Kleya refuses to use it with exit `74`. Fix permissions with `chmod 0700 /tmp/kleya-$(id -u)` (or remove the stale symlink).
-- To pin a short runtime directory explicitly across `kleya`, `kleyad`, `kleya-noded`, and `kleya-spaced`, export `KLEYA_RUNTIME_DIR=/tmp/kleya-run` (mode `0700`).
+- To pin a short runtime directory explicitly, export `KLEYA_RUNTIME_DIR=/tmp/kleya-run` (mode `0700`). `kleya` passes it on to the `kleyad` and `kleya-spaced` that it starts. Daemons that you start yourself need `--run-dir /tmp/kleya-run`.
 - Note that `$XDG_RUNTIME_DIR` is ignored unless it is an existing, non-symlink, mode `0700` directory owned by your effective UID.
+
+### `kleya` on a Node shows every capability as stopped
+
+The daemons of a Node use `/run/kleya`. Programs started with `kleya node exec`, `node harness`, `node apply` or `kleya connect` get `KLEYA_RUNTIME_DIR` with that path. An SSH session or a program started in another way does not, and `kleya` then looks for daemons of its own, for example in `~/.config/kleya/run`. Set it there by hand:
+
+```bash
+export KLEYA_RUNTIME_DIR=/run/kleya
+```
+
+A Node whose `kleya-noded` is older than this behavior needs the same line, or `kleya node update <HANDLE>`.
+
+### `the kleyad of this Node does not answer` (exit `74`)
+
+With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs. It never starts one of its own there, which would cut the Node off from the paired machine. It waits up to 10 seconds for a restart, and then fails. `systemctl status kleyad` shows the reason, and `sudo systemctl restart kleyad` starts it again.
 
 ### Revision mismatch between `kleya` and `kleya-noded` (exit `74`)
 
@@ -124,7 +138,7 @@ If a security group named `kleya-service` already exists in the VPC with any inb
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
 - **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** Usually spot capacity exhaustion. Retry once, choose a different instance type, or pass `--market on-demand`.
-- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init status` = `done` and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init` ended without errors and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
 
 ### LAN / loopback peer dialing
 
@@ -394,6 +408,10 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 
 `kleya space unmount --force` ends the daemon although the edits are not stored. They [stay on this host](spaces.md#what-stays-on-a-host) until you mount the Space again. Only `--discard` deletes them.
 
+### `the kleya-spaced that serves space '...' is older than this kleya`
+
+`kleya update` replaced `kleya` while the Space was mounted, and the mount keeps the `kleya-spaced` that it was started with. `kleya space exec` needs both of the same release. End the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the same `--mountpoint`.
+
 ### `the local store at '...' cannot be used`
 
 The encrypted local store of the Space on this host is damaged, was made by another version of Kleya, or belongs to another Space of the same name. It may have edits that are stored nowhere else, so Kleya leaves it alone and does not mount the Space.
@@ -425,6 +443,15 @@ The Node is revoked, but you agreed to end its access to your Spaces and that is
 - **`whether node … has lost its access is not known`:** the change was sent to the bucket and nothing said whether it arrived. Run the command, which is safe if it did.
 - **`has no access any more, but the steps named above are left`:** run the command to finish them.
 
+## `kleya library check` refuses a Library (exit `2`)
+
+The message names the file or entry and the rule. The [Library Guide](library.md) explains the rules. These need more than a change in the text:
+
+- **`is writable by its group or by others`:** Git and some archives create such files with a permissive `umask`. Run `chmod -R go-w <directory>`.
+- **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
+- **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
+- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).
@@ -433,4 +460,4 @@ The Node is revoked, but you agreed to end its access to your Spaces and that is
 - **`Replaced: … Not replaced: …` (exit `74`):** Replacing the binaries stopped part way, for example because a directory is in the place of one. Remove the cause given at the start of the message and run `kleya update` again. It replaces only what is not yet at the new version. `kleya` is replaced last, so `kleya --version` shows the old release until then.
 - **`… cannot be updated: trusted …` (exit `74`):** A binary in `bin_dir`, or the directory itself, fails the [trust checks](#trusted-bin_dir-and-plugin-permission-errors), so it was not run to learn its version, and nothing was replaced. Fix its permissions or delete it.
 - **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary. If the release notes ask for it, peers cannot fetch from a mounted Space until you do, and read from S3 instead.
-- **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready.
+- **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready. On a Node, run `sudo systemctl restart kleyad` instead.

@@ -131,6 +131,11 @@ pub enum Cmd {
         #[command(subcommand)]
         action: SpaceCommand,
     },
+    /// Check a Library of skills, MCP servers and plugins for coding harnesses
+    Library {
+        #[command(subcommand)]
+        action: LibraryCommand,
+    },
     /// Inspect local configuration
     Config {
         #[command(subcommand)]
@@ -141,6 +146,18 @@ pub enum Cmd {
     /// Update kleya, kleyad, and installed capability/provider binaries
     #[command(visible_alias = "upgrade")]
     Update(UpdateArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LibraryCommand {
+    /// Validate a Library and print what it contains. Contacts no other host
+    Check {
+        /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+        library: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -955,11 +972,20 @@ pub struct SignCommitArgs {
     /// Signer principal identity (for verify)
     #[arg(short = 'I', value_name = "PRINCIPAL")]
     pub principal: Option<String>,
+    /// The signing key is in an agent (for sign, where it has no effect)
+    #[arg(short = 'U')]
+    pub agent_key: bool,
+    /// Option for ssh-keygen, such as verify-time (not for sign)
+    #[arg(short = 'O', value_name = "OPTION")]
+    pub options: Vec<String>,
+    /// File with revoked keys (not for sign)
+    #[arg(short = 'r', value_name = "FILE")]
+    pub revocation_file: Option<PathBuf>,
     /// Target Space handle override (also read from KLEYA_SPACE)
     #[arg(long, env = "KLEYA_SPACE", hide_env_values = true)]
     pub space: Option<String>,
-    /// Target workspace override (also read from KLEYA_WORKSPACE)
-    #[arg(long, env = "KLEYA_WORKSPACE", hide_env_values = true)]
+    /// Target workspace override (also read from KLEYA_SPACE_WS)
+    #[arg(long, env = "KLEYA_SPACE_WS", hide_env_values = true)]
     pub ws: Option<String>,
     /// Payload file path (reads stdin when omitted)
     pub files: Vec<PathBuf>,

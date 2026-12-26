@@ -49,19 +49,27 @@ fn to_pty_size(size: TerminalSize) -> PtySize {
 pub struct Settings {
     /// Working directory strictly beneath the development user's home.
     pub cwd: PathBuf,
-    /// Clean environment overlay (`HOME`, `USER`, `LANG`, `PATH` + machine/job env).
+    /// Clean environment overlay (`HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR` +
+    /// machine/job env).
     pub env: Environment,
 }
 
 impl Settings {
     /// Resolve clean execution settings for a standalone command or [`RemoteJob`].
     ///
-    /// Never inherits ambient controller, SSH, AWS, or session credentials.
+    /// Never inherits ambient controller, SSH, AWS, or session credentials. `run_dir` is the
+    /// runtime directory of this daemon, so that `kleya` on the Node reaches the same daemons.
     ///
     /// # Errors
     ///
     /// Returns [`kleya_core::Error::ConfigInvalid`] if `cwd` escapes `home` or is missing.
-    pub fn resolve(home: &Path, machine: &RemoteMachine, job: Option<&RemoteJob>) -> Result<Self> {
+    pub fn resolve(
+        home: &Path,
+        run_dir: &Path,
+        machine: &RemoteMachine,
+        job: Option<&RemoteJob>,
+    ) -> Result<Self> {
+        debug_assert!(run_dir.is_absolute(), "the daemon has bound sockets there");
         let cwd = storage::resolve_cwd(
             home,
             job.and_then(|j| j.cwd.as_deref())
@@ -70,6 +78,9 @@ impl Settings {
         let root = home
             .to_str()
             .ok_or_else(|| failure("invalid home directory"))?;
+        let runtime = run_dir
+            .to_str()
+            .ok_or_else(|| failure("invalid runtime directory"))?;
         let mut env = Environment::from([
             ("HOME".into(), root.into()),
             (
@@ -77,6 +88,7 @@ impl Settings {
                 std::env::var("USER").unwrap_or_else(|_| "ec2-user".into()),
             ),
             ("LANG".into(), "C.UTF-8".into()),
+            ("KLEYA_RUNTIME_DIR".into(), runtime.into()),
             (
                 "PATH".into(),
                 format!(
@@ -485,6 +497,34 @@ where
 mod tests {
     use super::*;
     use std::{io::BufRead as _, os::unix::process::CommandExt as _};
+
+    #[test]
+    fn programs_get_the_runtime_directory_unless_a_document_replaces_it() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let run = Path::new("/run/kleya");
+        let mut machine = RemoteMachine::parse(br#"{"version":1}"#)?;
+        let runtime_dir = |machine: &RemoteMachine| {
+            let settings = Settings::resolve(home.path(), run, machine, None)?;
+            Ok::<_, kleya_core::Error>(settings.env.get("KLEYA_RUNTIME_DIR").cloned())
+        };
+        assert_eq!(runtime_dir(&machine)?.as_deref(), Some("/run/kleya"));
+        let other = ("KLEYA_RUNTIME_DIR".into(), "/tmp/other".into());
+        machine.env.extend([other]);
+        assert_eq!(runtime_dir(&machine)?.as_deref(), Some("/tmp/other"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_runtime_directory_that_is_not_text_is_refused() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let home = tempfile::tempdir()?;
+        let run = Path::new(std::ffi::OsStr::from_bytes(b"/run/\xff"));
+        let machine = RemoteMachine::parse(br#"{"version":1}"#)?;
+        let refused = Settings::resolve(home.path(), run, &machine, None);
+        let reason = refused.err().map_or_default(|e| e.to_string());
+        assert!(reason.contains("invalid runtime directory"), "{reason}");
+        Ok(())
+    }
 
     #[test]
     fn group_ignoring_sigterm_is_sigkilled_and_settled() -> Result<()> {

@@ -230,7 +230,7 @@ describe("syncDocs against real repository docs/", () => {
         `docs/${file} is neither in DOC_MAP nor EXCLUDED_DOCS`,
       );
     }
-    assert.equal(Object.keys(DOC_MAP).length, 11);
+    assert.equal(Object.keys(DOC_MAP).length, 12);
   });
 
   it("syncs all canonical guides with zero unrewritten links or ASCII diagrams and copies every SVG", async () => {
@@ -238,7 +238,7 @@ describe("syncDocs against real repository docs/", () => {
     try {
       const result = await syncDocs({ docsDir: repoDocsDir, websiteDir: tempWebsite });
 
-      assert.equal(result.syncedDocs.length, 11);
+      assert.equal(result.syncedDocs.length, 12);
       assert.deepEqual(
         result.copiedAssets,
         EXPECTED_SVG_ASSETS.map((name) => `public/assets/${name}`),

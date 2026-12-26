@@ -24,7 +24,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
   - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
-  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
+  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
 - **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
@@ -43,7 +43,7 @@ Prints `running endpoint=<64-HEX> revision=<REV> capabilities=<N>` if local `kle
 
 ### `kleya daemon stop`
 
-Sends `SIGTERM` to local `kleyad` and waits up to 5 seconds for shutdown.
+Sends `SIGTERM` to local `kleyad` and waits up to 5 seconds for shutdown. On a Node, where the daemons use `/run/kleya`, it stops nothing and exits `2`: `kleyad` is a systemd service there, and the Node could no longer be reached. `sudo systemctl restart kleyad` restarts it.
 
 ### `kleya daemon fingerprint`
 
@@ -560,10 +560,11 @@ Verifies a Git or Jujutsu commit's hybrid PQ attestation and OpenSSH `SSHSIG` ch
 
 ```text
 kleya space sign-commit -Y <OP> [-f <FILE>] [-n <NAMESPACE>] [-s <SIGFILE>]
-                        [-I <PRINCIPAL>] [--space <SPACE>] [--ws <WS>] [FILES]...
+                        [-I <PRINCIPAL>] [-U] [-O <OPTION>]... [-r <FILE>]
+                        [--space <SPACE>] [--ws <WS>] [FILES]...
 ```
 
-OpenSSH `ssh-keygen -Y` compatible commit signing shim. Inside `kleya space exec`, `kleya-spaced` sets `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `gpg.ssh.program` (default `kleya-space-sign-commit`, configurable via `kleya-spaced serve --sign-program`); `kleya space sign-commit` reads `--space` / `KLEYA_SPACE` and `--ws` / `KLEYA_WORKSPACE`.
+Signs commits and checks signatures for Git, which calls it like `ssh-keygen -Y`. You do not need to run it yourself. `kleya space exec` sets `gpg.ssh.program` to its own `kleya`, and `kleya -Y <OP> ...` means `kleya space sign-commit -Y <OP> ...`. An option that is not listed here is refused, so that a signature is never checked less strictly than Git asked for.
 
 | Flag | Env | Default | Description |
 |---|---|---|---|
@@ -572,8 +573,11 @@ OpenSSH `ssh-keygen -Y` compatible commit signing shim. Inside `kleya space exec
 | `-n <NAMESPACE>` | — | `git` | OpenSSH signature namespace |
 | `-s <SIGFILE>` | — | Unset | Signature file path (for verification operations) |
 | `-I <PRINCIPAL>` | — | Unset | Signer principal identity (for `verify`) |
+| `-U` | — | Off | The key is in an agent. Git sets it, and it has no effect. Only for `sign` |
+| `-O <OPTION>` | — | None | Option for `ssh-keygen`, such as `verify-time=<TIME>`. Repeatable. Not for `sign` |
+| `-r <FILE>` | — | Unset | File with revoked keys, for `ssh-keygen`. Not for `sign` |
 | `--space <SPACE>` | `KLEYA_SPACE` | Unset | Target Space handle (required for `-Y sign`) |
-| `--ws <WS>` | `KLEYA_WORKSPACE` | Unset | Target workspace handle (required for `-Y sign`) |
+| `--ws <WS>` | `KLEYA_SPACE_WS` | Unset | Target workspace handle (required for `-Y sign`) |
 | `[FILES]...` | — | stdin | Payload file(s) (`-Y sign` writes `<file>.sig`, or prints PEM to stdout when reading stdin; max 1 MiB) |
 
 ### `kleya space exec`
@@ -709,6 +713,24 @@ Inspects the per-Space local `kleya-spaced` process like `kleya space status`, o
 
 ---
 
+## `kleya library`
+
+A [Library](library.md) is one definition of skills, MCP servers and plugins for coding harnesses.
+
+### `kleya library check`
+
+```text
+kleya library check <LIBRARY> [--json]
+```
+
+Validates a Library and prints its digest, skills, servers with their commands, URLs, header names and credentials, where each harness gets them, and notes about what deserves a look. Contacts no other host and changes nothing. `<LIBRARY>` is a name below `~/.config/kleya/libraries/`, or a path that contains a `/`.
+
+`--json` emits `JsonData`: `name`, `digest`, `size` (bytes), `harnesses`, `skills`, `servers` (each as in `library.toml`, with its `harnesses` written out) and `notes` (`item`, `note`).
+
+An invalid Library exits `2` and names the first rule that it breaks. A file that cannot be read exits `74`.
+
+---
+
 ## `kleya config`, `kleya completions`, and `kleya update`
 
 ### `kleya config`
@@ -788,7 +810,7 @@ kleyad [-v|--verbose] [--json-logs] fingerprint [--state-dir <DIR>] [--system-no
 kleyad revision
 ```
 
-- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
+- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
 - `fingerprint`: Prints the durable 64-hex composite BLAKE3 host fingerprint without creating missing keys.
 - `revision`: Prints the build revision string.
 
@@ -807,12 +829,12 @@ kleya-noded revision
 
 ```text
 kleya-spaced serve --space <NAME> [--run-dir <DIR>] [--state-dir <DIR>]
-                   [--system-node] [--sign-program <PROG>]
+                   [--system-node]
 kleya-spaced worker
 kleya-spaced revision
 ```
 
-- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
+- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
 - `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 

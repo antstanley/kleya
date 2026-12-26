@@ -13,8 +13,8 @@ use crate::{
 };
 use kleya_core::{AlpnName, Blake3Digest, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
-    verify_trusted_executable, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding,
-    NodeKind, RemoteCoreOptions, RestartMode,
+    is_system_runtime_dir, verify_trusted_executable, CapabilityDescriptor, CoreErrorCode,
+    CoreFrame, HostBinding, NodeKind, RemoteCoreOptions, RestartMode,
 };
 use std::{collections::BTreeMap, path::Path, process::Stdio};
 use tokio::process::Command;
@@ -65,6 +65,14 @@ pub async fn run_daemon(
                         "local kleyad did not exit within 5 seconds",
                     )));
                 }
+                DaemonHalt::Service => {
+                    return Err(Error::ConfigInvalid {
+                        reason:
+                            "kleyad is a service of this Node, and nobody could reach the Node \
+                                 without it; to restart it, run: sudo systemctl restart kleyad"
+                                .into(),
+                    });
+                }
             }
             Ok(0)
         }
@@ -77,7 +85,7 @@ pub async fn run_daemon(
             let bin_dir = resolve_bin_dir(cfg)?;
             let kleyad = find_trusted_kleyad(&bin_dir)?;
             let out = Command::new(&kleyad)
-                .arg("fingerprint")
+                .args(fingerprint_args(&paths.runtime_dir))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -92,6 +100,15 @@ pub async fn run_daemon(
             Ok(0)
         }
     }
+}
+
+/// Arguments with which `kleyad` prints the fingerprint of the daemon that uses `runtime_dir`.
+fn fingerprint_args(runtime_dir: &Path) -> Vec<&'static str> {
+    let mut args = vec!["fingerprint"];
+    if is_system_runtime_dir(runtime_dir) {
+        args.push("--system-node");
+    }
+    args
 }
 
 /// The digest that `kleyad fingerprint` prints. The operator compares it by eye, so nothing else
@@ -539,5 +556,17 @@ pub(crate) fn map_core_error(code: CoreErrorCode, reason: &str) -> Error {
             region: "remote-kleyad".into(),
         },
         CoreErrorCode::Io => Error::Io(std::io::Error::other(format!("remote kleyad: {reason}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fingerprint_is_that_of_the_daemon_which_uses_the_directory() {
+        let node = fingerprint_args(Path::new("/run/kleya"));
+        assert_eq!(node, ["fingerprint", "--system-node"]);
+        assert_eq!(fingerprint_args(Path::new("/tmp/run")), ["fingerprint"]);
     }
 }

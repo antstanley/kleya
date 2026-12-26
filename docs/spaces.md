@@ -101,7 +101,7 @@ kleya space mount work --ws main
 kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 ```
 
-`kleya space mount` auto-starts `kleya-spaced serve --space work` if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
+`kleya space mount` auto-starts `kleya-spaced serve --space work` with its own runtime directory if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
 - **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
 - **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,lookupcache=positive 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
 
@@ -526,11 +526,11 @@ If the command is interrupted, run it again. If it then finds nothing lost, but 
 
 ## Unattended hybrid commit signing & `verify-commit`
 
-When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `space init` to disable), `kleya-spaced` automatically derives scoped per-`(workspace, epoch)` signing keys and exposes an OpenSSH `ssh-keygen -Y` compatible shim:
+When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `space init` to disable), `kleya-spaced` automatically derives scoped per-`(workspace, epoch)` signing keys, and Git signs with them in `kleya space exec`. No other program or file has to be installed. Commits of `jj` are unsigned unless you have set up signing for it yourself.
 
-- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries pointing `gpg.ssh.program` at `kleya-spaced`'s `--sign-program` (default `kleya-space-sign-commit`) and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`. It [stops `<cmd>`](#programs-in-a-workspace-that-was-lost) if the workspace is lost.
-- **`kleya space sign-commit -Y sign`** signs Git or Jujutsu commit payloads via `kleya-spaced` (reading `--space` / `KLEYA_SPACE` and `--ws` / `KLEYA_WORKSPACE`; if installing a `kleya-space-sign-commit` wrapper on `PATH`, forward `exec kleya space sign-commit --ws "${KLEYA_WORKSPACE:-$KLEYA_SPACE_WS}" "$@"`) and produces both an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation.
-- **`kleya space sign-commit -Y verify|check-novalidate|find-principals`** delegates verification operations to `ssh-keygen`.
+- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries that turn on signing and point `gpg.ssh.program` at the `kleya` that runs `exec` and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`. It [stops `<cmd>`](#programs-in-a-workspace-that-was-lost) if the workspace is lost.
+- **`kleya space sign-commit -Y sign`** is what Git calls then, as `kleya -Y sign`. `kleya-spaced` signs the commit for the workspace in `KLEYA_SPACE` and `KLEYA_SPACE_WS` and adds an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation. The key never leaves its memory.
+- **`kleya space sign-commit -Y verify|check-novalidate|find-principals`** has `ssh-keygen` check a signature, so `git verify-commit` and `git log --show-signature` work in `kleya space exec` too.
 
 Verify any commit's hybrid PQ attestation chain (works whether the Space is mounted locally or unmounted via `kleya-spaced worker`):
 

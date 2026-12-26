@@ -11,8 +11,8 @@ use crate::{
     },
     cap::map_core_error,
     clap_args::{
-        KeyStoreArg, LeaseModeArg, SignCommitArgs, SpaceCommand, SpaceCredsCommand,
-        SpaceDaemonCommand, SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
+        KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceCredsCommand, SpaceDaemonCommand,
+        SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
     },
     envelope::{print_json_data, print_json_list},
     output, session,
@@ -20,12 +20,13 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
     limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
-    remote::{FILE_MAX, FRAME_MAX},
+    remote::FRAME_MAX,
     CapabilityName, Error, ParsedConfig, Result,
 };
 use kleya_ipc::{
-    capability_socket_path, ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable,
-    BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
+    capability_socket_path, ensure_private_dir, is_system_runtime_dir, verify_trusted_bin_dir,
+    verify_trusted_executable, BusErrorCode, CoreErrorCode, CoreFrame, HostBinding,
+    HostBindingState, RemoteCoreOptions,
 };
 use space_core::{
     access::AccessState,
@@ -37,14 +38,14 @@ use space_core::{
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        AuthorIdentity, CommitVcs, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyId, KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
+        AuthorIdentity, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope, KeyId,
+        KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
         SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
 };
 use std::{
     fs,
-    io::{self, IsTerminal as _, Read as _},
+    io::{self, IsTerminal as _},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -66,6 +67,7 @@ mod node_access;
 mod owner;
 mod quarantine;
 mod recover;
+mod sign_commit;
 mod status;
 mod unmount;
 
@@ -74,6 +76,7 @@ use access::INTERRUPTED;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
+pub use sign_commit::with_shim_command;
 pub(crate) use unmount::unmount_at;
 
 /// Instance by which a Node knows a capability that has no instances of its own.
@@ -262,7 +265,7 @@ pub async fn run_space(
         SpaceCommand::VerifyCommit { name, rev, json } => {
             run_verify_commit(cfg, &name, &rev, json, cancel).await
         }
-        SpaceCommand::SignCommit(args) => run_sign_commit(&args).await,
+        SpaceCommand::SignCommit(args) => sign_commit::run(&args).await,
         SpaceCommand::Exec { name, ws, argv } => exec::run_space_exec(&name, &ws, &argv).await,
         SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
         SpaceCommand::Recover {
@@ -665,97 +668,6 @@ async fn run_space_creds(
     }
 }
 
-/// Implement the `ssh-keygen -Y <sign|verify|check-novalidate|find-principals>` shim.
-pub async fn run_sign_commit(args: &SignCommitArgs) -> Result<i32> {
-    match args.operation.as_str() {
-        "sign" => {
-            let space = args.space.as_deref().ok_or_else(|| Error::ConfigInvalid {
-                reason: "sign-commit requires --space or KLEYA_SPACE".into(),
-            })?;
-            let ws = args.ws.as_deref().ok_or_else(|| Error::ConfigInvalid {
-                reason: "sign-commit requires --ws or KLEYA_WORKSPACE".into(),
-            })?;
-            let space_name = parse_space_name(space)?;
-            let ws_name = parse_ws_name(ws)?;
-
-            let mut payload = Vec::new();
-            let output_file = if let Some(file) = args.files.first() {
-                payload = read_bounded_file(file, FILE_MAX)?;
-                Some(PathBuf::from(format!("{}.sig", file.display())))
-            } else {
-                io::stdin()
-                    .take(FILE_MAX as u64 + 1)
-                    .read_to_end(&mut payload)?;
-                if payload.len() > FILE_MAX {
-                    return Err(Error::ConfigInvalid {
-                        reason: "sign-commit stdin payload exceeds 1 MiB limit".into(),
-                    });
-                }
-                None
-            };
-            let vcs = if args.namespace == "git" {
-                CommitVcs::Git
-            } else {
-                CommitVcs::Jj
-            };
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::SignCommit {
-                    ipc_version: IPC_VERSION_V1,
-                    workspace: ws_name.clone(),
-                    vcs,
-                    payload_b64: B64.encode(&payload),
-                },
-            )
-            .await?;
-            match resp {
-                SpaceIpcResponse::CommitSigned { sshsig_pem, .. } => {
-                    if let Some(sig_path) = output_file {
-                        fs::write(sig_path, &sshsig_pem)?;
-                    } else {
-                        output::document(&sshsig_pem)?;
-                    }
-                    Ok(0)
-                }
-                SpaceIpcResponse::Error { code, reason } => Err(map_space_ipc_error(
-                    code,
-                    space_name.as_str(),
-                    Some(ws_name.as_str()),
-                    reason,
-                )),
-                _ => Err(Error::Io(io::Error::other(
-                    "unexpected response from SignCommit",
-                ))),
-            }
-        }
-        "verify" | "check-novalidate" | "find-principals" => {
-            let mut cmd = Command::new("ssh-keygen");
-            cmd.arg("-Y").arg(&args.operation);
-            if let Some(ref f) = args.key_file {
-                cmd.arg("-f").arg(f);
-            }
-            cmd.arg("-n").arg(&args.namespace);
-            if let Some(ref s) = args.sig_file {
-                cmd.arg("-s").arg(s);
-            }
-            if let Some(ref p) = args.principal {
-                cmd.arg("-I").arg(p);
-            }
-            cmd.args(&args.files);
-            let status = cmd
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .await?;
-            Ok(status.code().unwrap_or(1))
-        }
-        other => Err(Error::ConfigInvalid {
-            reason: format!("unsupported ssh-keygen -Y operation '{other}'"),
-        }),
-    }
-}
-
 /// Where a Space is attached.
 #[derive(Clone, Copy)]
 enum AttachHost<'a> {
@@ -972,11 +884,16 @@ async fn enroll_local_space(
 
 /// The command that starts the daemon of a Space, apart from this process.
 ///
+/// The daemon gets the runtime directory of this process, where its answer is awaited. On a Node
+/// it also has its state where systemd starts it, so that `kleyad` finds a local store there.
+///
 /// `has_arenas` says that the user has set [`MALLOC_ARENAS_VARIABLE`], which then stays.
-fn serve_command(spaced: &Path, name: &str, has_arenas: bool) -> Command {
+fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) -> Command {
     let mut command = Command::new(spaced);
     command
-        .args(["serve", "--space", name])
+        .args(["serve", "--space", name, "--run-dir"])
+        .arg(run_dir)
+        .args(is_system_runtime_dir(run_dir).then_some("--system-node"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -998,7 +915,7 @@ async fn start_local_space(
     let paths = resolve_runtime_paths()?;
     let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
     let has_arenas = std::env::var_os(MALLOC_ARENAS_VARIABLE).is_some();
-    let _child = serve_command(&spaced, name, has_arenas).spawn()?;
+    let _child = serve_command(&spaced, name, &paths.runtime_dir, has_arenas).spawn()?;
     let deadline = std::time::Instant::now() + SPACED_AUTOSTART_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if cancel.is_cancelled() {
@@ -1737,10 +1654,11 @@ mod tests {
     #[test]
     fn the_daemon_gets_few_arenas_unless_the_user_has_chosen() {
         let set = |has_arenas| {
-            let command = serve_command(Path::new("/bin/kleya-spaced"), "work", has_arenas);
+            let (spaced, run_dir) = (Path::new("/bin/kleya-spaced"), Path::new("/tmp/run"));
+            let command = serve_command(spaced, "work", run_dir, has_arenas);
             let command = command.as_std();
             let args: Vec<_> = command.get_args().collect();
-            assert_eq!(args, ["serve", "--space", "work"]);
+            assert_eq!(args, ["serve", "--space", "work", "--run-dir", "/tmp/run"]);
             let envs = command.get_envs();
             let envs = envs.map(|(name, value)| (name.to_owned(), value.unwrap().to_owned()));
             envs.collect::<Vec<_>>()
@@ -1753,6 +1671,22 @@ mod tests {
         };
         assert_eq!(set(false), expected);
         assert_eq!(set(true), vec![]);
+    }
+
+    #[test]
+    fn a_daemon_on_a_node_keeps_its_state_where_its_service_does() {
+        let run_dir = Path::new("/run/kleya");
+        let command = serve_command(Path::new("/bin/kleya-spaced"), "work", run_dir, true);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let expected = [
+            "serve",
+            "--space",
+            "work",
+            "--run-dir",
+            "/run/kleya",
+            "--system-node",
+        ];
+        assert_eq!(args, expected);
     }
 
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
