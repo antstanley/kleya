@@ -12,6 +12,9 @@ use std::{future::Future, time::Instant};
 /// Longer than any answer of a Node on loopback, and shorter than its own time limits.
 const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
+/// Enough to notice a revision that is lost now and then.
+const REFUSED_SESSIONS: usize = 100;
+
 /// A Node with real daemons, and its paired controller.
 struct Lab {
     tmp: tempfile::TempDir,
@@ -89,11 +92,16 @@ async fn soon<T>(what: impl Future<Output = T>) -> T {
 async fn a_controller_of_another_revision_learns_that_of_the_node() {
     let lab = Lab::start(NodeReadinessProbe::Immediate).await;
 
-    // kleya up to v0.1.0-rc.8 sends its whole revision before it reads that of the Node.
-    let (conn, mut tx, mut rx) = lab.dial().await;
+    // kleya up to v0.1.0-rc.8 sends its whole revision before it reads that of the Node. When the
+    // Node closed the session at once, it lost its own in about 9 of 100 sessions on loopback.
+    for _ in 0..REFUSED_SESSIONS {
+        let (conn, mut tx, mut rx) = lab.dial().await;
+        send_rev(&mut tx, "another-one").await;
+        assert_eq!(soon(recv_rev(&mut rx)).await, LOCAL_REVISION);
+        conn.close(0u32.into(), b"refused");
+    }
+    let (conn, mut tx, _rx) = lab.dial().await;
     send_rev(&mut tx, "another-one").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(soon(recv_rev(&mut rx)).await, LOCAL_REVISION);
     // A controller that does not end the session cannot keep it.
     let started = Instant::now();
     soon(conn.closed()).await;
