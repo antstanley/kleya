@@ -1014,8 +1014,8 @@ fn a_power_failure_after_any_transaction_leaves_whole_transactions() {
             let found = whole(&vfs);
             let done = states.iter().position(|state| *state == found);
             let done = done.unwrap_or_else(|| panic!("{moment} left something else"));
-            let promised = promises.iter().rev().find(|(at, _)| *at <= moment);
-            assert!(done >= promised.unwrap().1, "{done} at {moment}");
+            let last = promises.iter().rev().find(|(at, _)| *at <= moment);
+            assert!(done >= last.unwrap().1, "{done} at {moment}");
             let begun = moments.iter().rposition(|at| *at <= moment).unwrap();
             has_lost |= done < begun;
             for number in done..STEPS {
