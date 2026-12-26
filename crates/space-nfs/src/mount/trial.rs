@@ -97,6 +97,10 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    /// What `mount.nfs` 2.8 says of version 2.
+    const REFUSED_BY_MOUNT_NFS: &str =
+        "mount.nfs: requested NFS version or transport protocol is not supported";
+
     /// Whether this host has what a trial needs. In CI it must.
     fn can_try() -> bool {
         let sudo = Command::new("sudo").args(["-n", "true"]).status();
@@ -123,8 +127,8 @@ mod tests {
         // No kernel of today has version 2, as that of a MicroVM does not have version 3.
         let old = trial(&space, &dir, limit, &[("vers=3", "vers=2")]).await;
         match old.unwrap() {
-            // A later `mount.nfs` does not know the version either, and does not ask the kernel.
-            MountSupport::Failed { reason } if reason.contains("option") => {}
+            // A later `mount.nfs` refuses version 2 by itself, and does not ask the kernel.
+            MountSupport::Failed { reason } if reason.contains(REFUSED_BY_MOUNT_NFS) => {}
             old => assert_eq!(old, MountSupport::impossible("Protocol not supported")),
         }
         assert!(!dir.exists());

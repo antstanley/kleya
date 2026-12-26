@@ -169,6 +169,8 @@ mod tests {
             "",
             "mount.nfs: ",
             "mount.nfs: Connection timed out",
+            // `mount.nfs` says this by itself. A kernel without the protocol has another error.
+            "mount.nfs: requested NFS version or transport protocol is not supported for /run/x",
             "mount.nfs: mount point /run/Operation not permitted does not exist",
             "sudo: a password is required",
             "sudo: Operation not permitted",
