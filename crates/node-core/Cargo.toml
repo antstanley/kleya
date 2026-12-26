@@ -14,5 +14,10 @@ workspace = true
 kleya-core = { path = "../kleya-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
 blake3 = "1"
 base64 = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+tempfile = "3"

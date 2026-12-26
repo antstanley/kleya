@@ -35,6 +35,13 @@
       "prompt": "i need to run our integration suite — it's like 45 minutes of mostly cpu-bound rust tests plus a handful that need ~16gb of memory. my laptop fan is dying and i want to take a walk. can you offload this to kleya? i'll need the junit xml and coverage html back when it's done so i can attach them to the PR.",
       "expected_output": "Should: (1) pick a Graviton compute instance like `c7g.4xlarge` (or `m7g.2xlarge` for memory), discussing spot vs `--market on-demand` for a 45-minute run; (2) launch via `kleya launch --instance-type c7g.4xlarge ...`; (3) either attach a Space (`--space`) and publish results via `kleya space artifact publish` / `get`, or pull files back with `kleya node copy <name> :path/to/archive.tar.zst ./ --resume`; (4) explain how to run via `kleya node apply` (`RemoteJob`) or a detached `kleya node terminal` session; (5) remind the user to `kleya terminate <name>` only after artifacts are retrieved and verified.",
       "files": []
+    },
+    {
+      "id": 5,
+      "name": "write-and-check-a-library",
+      "prompt": "i want the same docs mcp server (https://mcp.example.com/docs, needs a bearer token) and our review skill in claude code and codex. can you set that up as a kleya library called team and put it on my node dev?",
+      "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, and run `kleya library check team`. Should say that this release cannot install a Library on a Node, and has no command that stores or delivers the token, and must NOT invent `kleya library attach`, `kleya creds` or a `kleya launch` flag for it.",
+      "files": []
     }
   ]
 }

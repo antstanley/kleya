@@ -138,7 +138,7 @@ If a security group named `kleya-service` already exists in the VPC with any inb
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
 - **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** Usually spot capacity exhaustion. Retry once, choose a different instance type, or pass `--market on-demand`.
-- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init status` = `done` and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init` ended without errors and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
 
 ### LAN / loopback peer dialing
 
@@ -446,6 +446,15 @@ The Node is revoked, but you agreed to end its access to your Spaces and that is
 - **`was not revoked`:** nothing was changed. If [hosts cannot get the new keys](#a-host-cannot-get-the-new-keys), decide about them first.
 - **`whether node … has lost its access is not known`:** the change was sent to the bucket and nothing said whether it arrived. Run the command, which is safe if it did.
 - **`has no access any more, but the steps named above are left`:** run the command to finish them.
+
+## `kleya library check` refuses a Library (exit `2`)
+
+The message names the file or entry and the rule. The [Library Guide](library.md) explains the rules. These need more than a change in the text:
+
+- **`is writable by its group or by others`:** Git and some archives create such files with a permissive `umask`. Run `chmod -R go-w <directory>`.
+- **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
+- **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
+- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
 
 ## `kleya update` issues
 

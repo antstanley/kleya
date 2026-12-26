@@ -5,6 +5,11 @@ use crate::{
     nfs_client::kernel::can_mount,
 };
 use space_core::model::AuthorIdentity;
+use std::time::{Duration, Instant};
+
+/// For how long the kernel may show the list of signers as it was: `acregmax`, and some time for
+/// a busy host.
+const OLD_SIGNERS_MAX: Duration = Duration::from_secs(3 + 7);
 
 /// Prints author and committer as Git takes them, and the author for `jj`.
 const PRINT: &str =
@@ -92,7 +97,11 @@ async fn a_changed_author_is_also_that_of_new_signatures() {
     let out = host.exec(&setup).await;
     assert_eq!(out.code, Some(0), "{out:?}");
     let commit = format!(
-        "cd '{}/ws/agent-1'; git commit --quiet --allow-empty -m x; git log -1 --format='%G? %GS'",
+        "cd '{}/ws/agent-1'; git commit --quiet --allow-empty -m x",
+        host.mountpoint.display()
+    );
+    let signer = format!(
+        "git -C '{}/ws/agent-1' log -1 --format='%G? %GS'",
         host.mountpoint.display()
     );
     let chosen = AuthorIdentity::new("A B", "a@example.com").unwrap();
@@ -104,7 +113,15 @@ async fn a_changed_author_is_also_that_of_new_signatures() {
             host.attach(attach).await;
         }
         let made = host.exec(&commit).await;
-        assert_eq!(made.stdout.trim(), format!("G {email}"), "{made:?}");
+        assert_eq!(made.code, Some(0), "{made:?}");
+        let committed = Instant::now();
+        let mut seen = host.exec(&signer).await;
+        while seen.stdout.trim() != format!("G {email}") && committed.elapsed() < OLD_SIGNERS_MAX {
+            assert_eq!(seen.stdout.trim(), "U", "{seen:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            seen = host.exec(&signer).await;
+        }
+        assert_eq!(seen.stdout.trim(), format!("G {email}"), "{seen:?}");
         let verified = ended(host.kleya(&["space", "verify-commit", "demo", "agent-1"])).await;
         let author = format!("author={name} <{email}>");
         assert!(verified.stdout.contains(&author), "{verified:?}");
