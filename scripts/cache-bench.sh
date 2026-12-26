@@ -359,13 +359,17 @@ seed() {
     (
       compiled_env "$BENCH_DIR/cache/$name" "$BENCH_DIR/seed-$which"
       cd "$BENCH_DIR/seed-$which"
-      record 3 "seed $which, macros $PROC_MACROS" "$(seconds build)" "$(hits)"
+      record 3 "seed $which$(commit_of "$which"), macros $PROC_MACROS" "$(seconds build)" "$(hits)"
       stop_sccache
     )
     echo "KiB in target/: $(du -sk "$BENCH_DIR/seed-$which/target" | cut -f 1)"
     rm -rf "$BENCH_DIR/seed-$which"
     pack compiled "$BENCH_DIR/cache/$name" "$BENCH_DIR/packed/$name"
   done
+}
+
+commit_of() { # CASE
+  awk -v c="${1%-path}:" '$1 == c { print " " $2 }' "$BENCH_DIR/commits"
 }
 
 compiled() { # PLACE CASE...
@@ -399,7 +403,7 @@ compiled() { # PLACE CASE...
       fi
       cd "$BENCH_DIR"
       rm -rf "$work"
-      record 3 "$place $case, macros $PROC_MACROS, $BUILD_ARGS" \
+      record 3 "$place $case$(commit_of "$case"), macros $PROC_MACROS, $BUILD_ARGS" \
         "$(sum "$restore_s" "$build_s")" "$note"
     done
   done
