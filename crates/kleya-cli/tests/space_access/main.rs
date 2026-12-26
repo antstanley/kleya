@@ -9,9 +9,13 @@ mod grants;
 mod hosts;
 mod interrupted;
 mod lost;
+#[path = "../../../space-nfs/tests/support/mod.rs"]
+#[allow(dead_code)]
+mod nfs_client;
 mod node_revoke;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
+mod place;
 
 use bench::{Bench, Fate, Machine, Out, When, DAY};
 use kleya_ipc::HostBindingState;

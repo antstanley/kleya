@@ -1,0 +1,676 @@
+//! The place of the local store as a user sees it: `kleya` with a real daemon, whose mounts are
+//! not real.
+
+use crate::{
+    bench::{finish, Bench, Out},
+    nfs_client::RpcClient,
+};
+use async_trait::async_trait;
+use kleya_core::CapabilityName;
+use kleya_ipc::{
+    capability_socket_path, read_frame, store_place::LEASE_MARKS_FILE, write_frame,
+    PrivateUnixListener,
+};
+use kleya_net::{bind_endpoint, BusRouter, BusServer, HostIdentity};
+use space_core::{
+    model::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName},
+    ports::SystemClock,
+    Result,
+};
+use space_daemon::{
+    bus::KleyadSockets,
+    limits::LAST_WRITE_BACK_TIMEOUT,
+    os_mount::{OsMounts, SystemMounts, WrittenBack},
+    run::{start, RunningDaemon},
+    service::DaemonOptions,
+};
+use space_nfs::{MountRequest, NfsAddress, NfsEndpoint, OwnMount, StuckMount};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+/// Mounts that always work. No kernel sees them, and nobody uses them.
+struct NoMounts;
+
+#[async_trait]
+impl OsMounts for NoMounts {
+    fn endpoint(&self, run_dir: &Path, space: &SpaceName) -> Result<NfsEndpoint> {
+        SystemMounts.endpoint(run_dir, space)
+    }
+
+    async fn mount(&self, address: &NfsAddress, request: MountRequest<'_>) -> Result<()> {
+        // What the mount command of a system does.
+        let mut client = RpcClient::connect(address).await;
+        let path = format!("/{}/{}", request.space, request.token);
+        assert_eq!(client.mnt(&path).await.0, 0);
+        Ok(())
+    }
+
+    async fn write_back(&self, _mountpoint: &Path) -> Result<WrittenBack> {
+        Ok(WrittenBack::Stored)
+    }
+
+    async fn unmount(&self, _mountpoint: &Path, _limit: Duration) -> Result<()> {
+        Ok(())
+    }
+
+    async fn force_unmount(
+        &self,
+        _mount: OwnMount<'_>,
+        _limit: Duration,
+    ) -> Result<Option<StuckMount>> {
+        Ok(None)
+    }
+}
+
+/// One machine with the Space `alpha` and two disks. A blank and a quote in the path show whether
+/// what is printed can be pasted into a shell.
+struct Site {
+    bench: Bench,
+    disks: tempfile::TempDir,
+    cancel: CancellationToken,
+    daemon: Option<RunningDaemon>,
+}
+
+const DISKS: [&str; 2] = ["usb's disk", "other"];
+
+impl Site {
+    async fn new() -> Self {
+        let bench = Bench::new().await;
+        // Not in `/tmp`, which is a `tmpfs` on many hosts.
+        let disks = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        for disk in DISKS {
+            fs::create_dir(disks.path().join(disk)).unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let identity = Arc::new(HostIdentity::generate_ephemeral().unwrap());
+        let endpoint = bind_endpoint(identity.transport.clone(), vec![], true).await;
+        let router = Arc::new(BusRouter::new(endpoint.unwrap(), identity, "test".into()));
+        let server = BusServer::bind(&bench.machine.path("run"), router, None).unwrap();
+        tokio::spawn(server.run(cancel.clone()));
+        let mut site = Self {
+            bench,
+            disks,
+            cancel,
+            daemon: None,
+        };
+        site.serve();
+        site
+    }
+
+    fn state(&self) -> PathBuf {
+        self.bench.machine.path(".config/kleya/spaces")
+    }
+
+    fn disk(&self, at: usize) -> PathBuf {
+        fs::canonicalize(self.disks.path()).unwrap().join(DISKS[at])
+    }
+
+    /// Start the daemon, as `kleya` does if none runs.
+    fn serve(&mut self) {
+        assert!(self.daemon.is_none());
+        let run_dir = self.bench.machine.path("run");
+        let options = DaemonOptions {
+            space: SpaceName::new("alpha").unwrap(),
+            sockets: KleyadSockets::in_run_dir(&run_dir),
+            run_dir,
+            state_dir: self.state(),
+            object_store_override: Some(self.bench.disk.clone()),
+            cache_max_bytes_override: None,
+            os_mounts: Arc::new(NoMounts),
+            clock: Arc::new(SystemClock),
+            last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
+            heartbeats_on_request: false,
+            flushes_in_background: false,
+            follows_contributions: false,
+        };
+        self.daemon = Some(start(options, CancellationToken::new()).unwrap());
+    }
+
+    /// Wait for the end of a daemon that was asked to end, and start the next one.
+    async fn restart(&mut self) {
+        self.daemon.take().unwrap().wait().await.unwrap();
+        self.serve();
+    }
+
+    /// Write the settings of `[spaces]`.
+    fn set(&self, lines: &str) {
+        let path = self.config();
+        let text = fs::read_to_string(&path).unwrap();
+        let kept = text.split("[spaces").next().unwrap();
+        fs::write(path, format!("{kept}{lines}")).unwrap();
+    }
+
+    fn set_dir(&self, dir: &Path) {
+        self.set(&format!("[spaces]\nstore_dir = \"{}\"\n", dir.display()));
+    }
+
+    fn config(&self) -> PathBuf {
+        self.bench.machine.path("config.toml")
+    }
+
+    async fn run(&self, args: &[&str]) -> Out {
+        self.bench.machine.run(args).await
+    }
+
+    async fn mount(&self) -> Out {
+        let mountpoint = self.bench.machine.path("mnt").display().to_string();
+        let args = [
+            "mount",
+            "alpha",
+            "--ws",
+            "main",
+            "--mountpoint",
+            &mountpoint,
+        ];
+        self.run(&args).await
+    }
+
+    /// End the daemon, and leave the store.
+    async fn unmount_offline(&mut self) {
+        self.run(&["unmount", "alpha", "--offline"]).await.exits(0);
+        self.restart().await;
+    }
+
+    /// Mount, and leave a store at the place that the configuration names.
+    async fn leave_store(&mut self) {
+        self.mount().await.exits(0);
+        self.unmount_offline().await;
+    }
+
+    /// Everything on both disks and in the state directory of the Space.
+    fn listing(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut dirs = vec![self.disks.path().to_path_buf(), self.state()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let bytes = if path.is_dir() {
+                    dirs.push(path.clone());
+                    Vec::new()
+                } else {
+                    fs::read(&path).unwrap()
+                };
+                found.insert(path, bytes);
+            }
+        }
+        found
+    }
+
+    async fn status(&self) -> serde_json::Value {
+        let out = self.run(&["status", "alpha", "--json"]).await.exits(0);
+        serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["data"].take()
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// `path` as one word for a shell.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+fn has(out: &Out, parts: &[&str]) {
+    for part in parts {
+        assert!(out.stderr.contains(part), "no '{part}' in {out:#?}");
+    }
+}
+
+fn has_store(place: &Path) -> bool {
+    place.join("alpha/store/store.json").exists()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_store_is_named() {
+    let mut site = Site::new().await;
+    let made = "made a new local store for space 'alpha' at ";
+    let out = site.mount().await.exits(0);
+    assert_eq!(out.stdout.lines().count(), 1, "{out:?}");
+    let place = quoted(&site.state().join("alpha"));
+    has(&out, &[&format!("{made}{place} (volume '"), " free)\n"]);
+    let earlier = "set spaces.alpha.store_dir to '<XDG_STATE_HOME>/kleya/spaces'";
+    has(&out, &[earlier]);
+
+    // To renew the grant makes nothing, and neither does a mount that goes on with a store.
+    let out = site.mount().await.exits(0);
+    assert!(!out.stderr.contains("local store"), "{out:?}");
+    site.unmount_offline().await;
+    let out = site.mount().await.exits(0);
+    assert!(!out.stderr.contains("local store"), "{out:?}");
+
+    // The next new one says nothing of an earlier version, because a place is recorded.
+    site.run(&["unmount", "alpha", "--discard", "--yes"])
+        .await
+        .exits(0);
+    site.restart().await;
+    site.set_dir(&site.disk(0));
+    let out = site.mount().await.exits(0);
+    let place = quoted(&site.disk(0).join("alpha"));
+    has(&out, &[&format!("{made}{place} (volume '")]);
+    assert!(!out.stderr.contains("XDG_STATE_HOME"), "{out:?}");
+    assert!(has_store(&site.disk(0)) && !has_store(&site.state()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_difference_stops_a_mount() {
+    let mut site = Site::new().await;
+    site.leave_store().await;
+    site.set_dir(&site.disk(0));
+    let before = site.listing();
+    let out = site.mount().await.exits(2);
+    let config = quoted(&site.config());
+    let expected = format!(
+        "the local store of space 'alpha' is not where the configuration says. Nothing was \
+         mounted or changed.\n  \
+           it is at:            {}\n  \
+           it should be at:     {} (spaces.store_dir in {config})\n\
+         to move it there:      kleya --config {config} space store move alpha\n\
+         to leave it there:     set spaces.alpha.store_dir to {}\n",
+        quoted(&site.state().join("alpha")),
+        quoted(&site.disk(0).join("alpha")),
+        quoted(&site.state()),
+    );
+    assert_eq!((out.stdout.as_str(), out.stderr), ("", expected));
+    assert_eq!(site.listing(), before);
+
+    // The way to leave it there, as printed.
+    let (all, own) = (site.disk(0), site.state());
+    let both = format!(
+        "[spaces]\nstore_dir = \"{}\"\n[spaces.alpha]\nstore_dir = \"{}\"\n",
+        all.display(),
+        own.display()
+    );
+    site.set(&both);
+    site.mount().await.exits(0);
+    site.unmount_offline().await;
+
+    // A line that was removed is a difference too, and so is a file without one.
+    site.run(&["unmount", "alpha", "--discard", "--yes"])
+        .await
+        .exits(0);
+    site.restart().await;
+    site.set_dir(&site.disk(0));
+    site.leave_store().await;
+    site.set("");
+    let before = site.listing();
+    let out = site.mount().await.exits(2);
+    let state = quoted(&site.state().join("alpha"));
+    has(
+        &out,
+        &[&format!("{state} (no store_dir in {config})"), "usb"],
+    );
+    assert_eq!(site.listing(), before);
+}
+
+/// The open question of the change: a renewal stops, and the present mount goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_difference_stops_a_mount_that_only_renews_a_grant() {
+    let mut site = Site::new().await;
+    site.mount().await.exits(0);
+    let ends = site.status().await["grant"]["expires_at"].clone();
+    site.set_dir(&site.disk(0));
+    let out = site.mount().await.exits(2);
+    let config = quoted(&site.config());
+    has(
+        &out,
+        &[
+            "the Space stays mounted, and its grant ends 2",
+            "run these and repeat the command:\n",
+            &format!("  kleya --config {config} space unmount alpha --offline\n"),
+            &format!("  kleya --config {config} space store move alpha\n"),
+        ],
+    );
+    let status = site.status().await;
+    assert_eq!(status["mounted"], true);
+    assert_eq!(status["grant"]["expires_at"], ends);
+    // An unmount compares nothing.
+    site.unmount_offline().await;
+    assert!(has_store(&site.state()) && !site.disk(0).join("alpha").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_shows_both_places() {
+    let mut site = Site::new().await;
+    site.leave_store().await;
+    let place = site.state().join("alpha").display().to_string();
+    for _ in 0..2 {
+        let status = site.status().await;
+        assert_eq!(status["store_dir"], place.as_str());
+        assert_eq!(status["configured_store_dir"], place.as_str());
+        let out = site.run(&["status", "alpha"]).await.exits(0);
+        assert!(out.stdout.contains(&format!(" store_dir={place}\n")));
+        assert_eq!(out.stderr, "");
+
+        site.set_dir(&site.disk(1));
+        let configured = site.disk(1).join("alpha").display().to_string();
+        let status = site.status().await;
+        assert_eq!(status["store_dir"], place.as_str());
+        assert_eq!(status["configured_store_dir"], configured.as_str());
+        let out = site.run(&["status", "alpha"]).await.exits(0);
+        let both = format!(" store_dir={place} configured_store_dir={configured}\n");
+        assert!(out.stdout.contains(&both), "{out:?}");
+        has(&out, &["space store move alpha"]);
+        site.set("");
+        // The second time without a daemon.
+        if let Some(daemon) = site.daemon.take() {
+            daemon.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_place_stops_every_command_and_can_be_given_up() {
+    let mut site = Site::new().await;
+    site.set_dir(&site.disk(0));
+    site.leave_store().await;
+    let away = site.disks.path().join("away");
+    fs::rename(site.disk(0), &away).unwrap();
+    let place = quoted(&site.disk(0).join("alpha"));
+    let before = site.listing();
+    for lines in ["", "[spaces.alpha]\nstore_dir = \"/nowhere\"\n"] {
+        site.set(lines);
+        for args in [
+            &["mount", "alpha"][..],
+            &["status", "alpha"],
+            &["unmount", "alpha"],
+        ] {
+            let out = site.run(args).await.exits(2);
+            let what = format!("the local store of space 'alpha' is at {place}, which is not");
+            has(&out, &[&what, "Connect the disk", "--discard"]);
+        }
+    }
+    assert_eq!(site.listing(), before);
+    // The daemon can be ended all the same, and then `kleya` itself says what is wrong.
+    site.run(&["unmount", "alpha", "--offline"]).await.exits(0);
+    site.daemon.take().unwrap().wait().await.unwrap();
+    let out = site.run(&["status", "alpha"]).await.exits(2);
+    has(&out, &[&place]);
+    assert_eq!(site.listing(), before);
+    site.serve();
+
+    let discard = ["unmount", "alpha", "--discard"];
+    let out = site.bench.machine.run_with(&discard, "n\n").await.exits(10);
+    has(
+        &out,
+        &["give up the local store", "nothing there is deleted"],
+    );
+    assert_eq!(site.listing(), before);
+    let out = site.bench.machine.run_with(&discard, "y\n").await.exits(0);
+    let done = format!("unmounted space 'alpha' and gave up its local store at {place}\n");
+    assert_eq!(out.stdout, done);
+    site.restart().await;
+    assert!(has_store(&away));
+
+    // The setting still names the disk that is gone.
+    site.set_dir(&site.disk(0));
+    let out = site.mount().await.exits(2);
+    has(
+        &out,
+        &["the directory does not exist", "Nothing was changed"],
+    );
+    site.set("");
+    let out = site.mount().await.exits(0);
+    has(&out, &["made a new local store"]);
+
+    // The disk is back, and it is not this host's any more.
+    site.unmount_offline().await;
+    fs::rename(&away, site.disk(0)).unwrap();
+    site.run(&discard_now()).await.exits(0);
+    site.restart().await;
+    site.set_dir(&site.disk(0));
+    let out = site.mount().await.exits(2);
+    has(&out, &["place.json"]);
+    fs::remove_file(site.disk(0).join("alpha/place.json")).unwrap();
+    let out = site.mount().await.exits(0);
+    has(&out, &["goes on with what an earlier version"]);
+}
+
+fn discard_now() -> [&'static str; 4] {
+    ["unmount", "alpha", "--discard", "--yes"]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_stores_are_shown_in_lines_and_neither_is_discarded() {
+    let mut site = Site::new().await;
+    site.set_dir(&site.disk(0));
+    site.leave_store().await;
+    // An older version makes one at the default place.
+    let own = site.state().join("alpha/store");
+    let copied = std::process::Command::new("cp")
+        .arg("-Rp")
+        .args([site.disk(0).join("alpha/store"), own.clone()])
+        .status();
+    assert!(copied.unwrap().success());
+    let before = site.listing();
+    let out = site.mount().await.exits(2);
+    has(&out, &["has two local stores", "\n  the one in use: '"]);
+    let out = site.run(&discard_now()).await.exits(2);
+    has(&out, &["\n  the other one:  '"]);
+    assert_eq!(site.listing(), before);
+
+    // The steps of the message, as printed.
+    let steps: Vec<&str> = out
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("  mv "))
+        .collect();
+    let [aside, back] = steps[..] else {
+        panic!("{out:#?}");
+    };
+    let shell = |step: &str| {
+        let status = std::process::Command::new("sh")
+            .args(["-c", &format!("mv {step}")])
+            .status();
+        assert!(status.unwrap().success(), "{step}");
+    };
+    shell(aside);
+    site.mount().await.exits(0);
+    site.run(&["unmount", "alpha"]).await.exits(0);
+    site.restart().await;
+    assert!(!has_store(&site.disk(0)));
+    shell(back);
+    let out = site.mount().await.exits(2);
+    has(&out, &["to move it there"]);
+    assert!(has_store(&site.state()));
+}
+
+/// Run `kleya space <args>` with `XDG_STATE_HOME`.
+async fn run_with_state(site: &Site, state: &Path, args: &[&str]) -> Out {
+    let mut command = site.bench.machine.command(args);
+    command.env("XDG_STATE_HOME", state);
+    finish(command.spawn().unwrap()).await
+}
+
+fn private(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Keep what `site` has at the default place where an earlier version did with
+/// `XDG_STATE_HOME`. Returns the value of that variable.
+fn as_earlier_version(site: &Site) -> PathBuf {
+    let base = site.disk(1).join("state");
+    let place = base.join("kleya/spaces/alpha");
+    private(&place);
+    fs::write(place.join("lock"), "").unwrap();
+    for name in ["store", LEASE_MARKS_FILE, "access.signed"] {
+        let from = site.state().join("alpha").join(name);
+        if from.exists() {
+            let copied = std::process::Command::new("cp")
+                .arg("-Rp")
+                .args([from, place.join(name)])
+                .status();
+            assert!(copied.unwrap().success());
+        }
+    }
+    fs::remove_dir_all(site.state().join("alpha")).unwrap();
+    base
+}
+
+const NEED_MARKS: [&[&str]; 3] = [
+    &["gc", "alpha", "--dry-run"],
+    &["recover", "alpha"],
+    &["recover", "alpha", "--copied"],
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_below_xdg_state_home_is_not_overlooked() {
+    let mut site = Site::new().await;
+    site.leave_store().await;
+    stop(&mut site).await;
+    let base = as_earlier_version(&site);
+    let below = base.join("kleya/spaces");
+    let before = site.listing();
+    let line = format!(
+        "set spaces.store_dir to {} in {}",
+        quoted(&below),
+        quoted(&site.config())
+    );
+    for args in [&["mount", "alpha"][..]].into_iter().chain(NEED_MARKS) {
+        // No daemon runs, and none could be started here.
+        let out = run_with_state(&site, &base, args).await.exits(2);
+        has(&out, &["earlier version of Kleya has kept", &line]);
+    }
+    // A setting for all Spaces stays as it is.
+    site.set_dir(&site.disk(0));
+    let out = run_with_state(&site, &base, &["mount", "alpha"]).await;
+    has(&out.exits(2), &["set spaces.alpha.store_dir to '"]);
+    assert_eq!(site.listing(), before);
+
+    // With the line, what needs the marks waits until a daemon has brought them.
+    site.set_dir(&below);
+    for args in NEED_MARKS {
+        for out in [
+            site.run(args).await.exits(2),
+            run_with_state(&site, &base, args).await.exits(2),
+        ] {
+            has(&out, &["lease marks", "space store move alpha` first"]);
+        }
+    }
+    assert_eq!(site.listing(), before);
+    site.serve();
+    let out = site.mount().await.exits(0);
+    has(&out, &["goes on with what an earlier version"]);
+    assert!(!out.stderr.contains("made a new"), "{out:?}");
+    assert!(site.state().join("alpha").join(LEASE_MARKS_FILE).exists());
+    site.run(NEED_MARKS[0]).await.exits(0);
+    let out = run_with_state(&site, &base, NEED_MARKS[0]).await.exits(0);
+    assert!(!out.stderr.contains("XDG_STATE_HOME"), "{out:?}");
+}
+
+async fn stop(site: &mut Site) {
+    let daemon = site.daemon.take().unwrap();
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_directory_that_is_not_there_is_not_overlooked() {
+    let mut site = Site::new().await;
+    let gone = site.disk(0).join("gone");
+    let out = run_with_state(&site, &gone, &["mount", "alpha"]).await;
+    let words = format!(
+        "`env -u XDG_STATE_HOME kleya --config {} space mount alpha`",
+        quoted(&site.config())
+    );
+    has(
+        &out.exits(2),
+        &[&quoted(&gone), "Nothing was changed", &words],
+    );
+    // A place that is recorded is found without the variable.
+    site.leave_store().await;
+    run_with_state(&site, &gone, &["mount", "alpha"])
+        .await
+        .exits(0);
+    // Beside a store that counts, an older one is only named.
+    let place = site.disk(1).join("kleya/spaces/alpha");
+    private(&place);
+    fs::write(place.join(LEASE_MARKS_FILE), "{}").unwrap();
+    let out = run_with_state(&site, &site.disk(1), &["mount", "alpha"]).await;
+    has(&out.exits(0), &["has also kept data", "it is not used"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_daemon_is_not_given_a_first_store() {
+    let mut site = Site::new().await;
+    stop(&mut site).await;
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let socket = capability_socket_path(&site.bench.machine.path("run"), &spaces, "alpha");
+    let socket = socket.unwrap();
+    for (status, code, says) in [
+        (
+            SpaceIpcErrorCode::NotFound,
+            2,
+            "run `kleya space daemon stop alpha`",
+        ),
+        // It has a store, so the mount goes on, up to the grant.
+        (SpaceIpcErrorCode::Io, 74, "takes effect after an unmount"),
+    ] {
+        let listener = PrivateUnixListener::bind(socket.clone()).unwrap();
+        let older = tokio::spawn(async move {
+            loop {
+                let mut stream = listener.accept().await;
+                let error = |code, reason: &str| SpaceIpcResponse::Error {
+                    code,
+                    reason: reason.into(),
+                };
+                let request = read_frame::<_, SpaceIpcRequest>(&mut stream).await;
+                let answer = match request.unwrap() {
+                    SpaceIpcRequest::UseStoreDir { .. } => error(
+                        SpaceIpcErrorCode::Invalid,
+                        "invalid SpaceIpcRequest JSON: unknown variant `use-store-dir`, expected \
+                         one of `enroll-info`, `attach-grant`",
+                    ),
+                    SpaceIpcRequest::Status { .. } if status == SpaceIpcErrorCode::Io => {
+                        older_status()
+                    }
+                    SpaceIpcRequest::Status { .. } => error(status, "not attached"),
+                    _ => error(SpaceIpcErrorCode::Io, "asked for more"),
+                };
+                write_frame(&mut stream, &answer).await.unwrap();
+            }
+        });
+        has(&site.mount().await.exits(code), &[says]);
+        older.abort();
+        assert!(older.await.unwrap_err().is_cancelled());
+    }
+}
+
+/// What a daemon says that has found a store and knows no place.
+fn older_status() -> SpaceIpcResponse {
+    SpaceIpcResponse::Status {
+        space_name: SpaceName::new("alpha").unwrap(),
+        space_id: space_core::model::SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]),
+        mounted: false,
+        mountpoint: None,
+        leased_workspaces: Vec::new(),
+        online_peers: 0,
+        store_retained: true,
+        durability: None,
+        hydration: None,
+        grant: None,
+        stuck_mount: None,
+        lost_writes: None,
+        store_dir: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_that_cannot_be_used_is_refused_before_a_daemon_starts() {
+    let mut site = Site::new().await;
+    stop(&mut site).await;
+    for dir in [format!("/{}", "d".repeat(1_024)), "relative".into()] {
+        site.set_dir(Path::new(&dir));
+        let out = site.mount().await.exits(2);
+        assert!(!out.stderr.contains("did not start"), "{out:?}");
+    }
+}
