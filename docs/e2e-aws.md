@@ -4,7 +4,7 @@ This page documents opt-in verification of `kleya-node-aws` against a live AWS s
 
 ## Emulator check (Floci)
 
-`crates/kleya-node-aws/tests/floci_node_lifecycle.rs` exercises EC2 Node launch, encrypted root EBS mappings, zero-ingress `kleya-service` security groups, `describe`, `list`, `find-by-nonce`, and `terminate` (including refusal to terminate unmanaged instances) against [Floci](https://floci.io/):
+`crates/kleya-node-aws/tests/floci_node_lifecycle.rs` exercises EC2 Node launch, encrypted root EBS mappings, zero-ingress `kleya-service` security groups, `describe`, `list`, `find-by-nonce`, `terminate` (including refusal to terminate unmanaged instances), and two setups in a row, with and without a Space, against [Floci](https://floci.io/):
 
 ```bash
 docker run -d --rm --name kleya-floci -p 4566:4566 \
@@ -66,6 +66,60 @@ account=<account-id>
     ```
 
     The first prints `[]`, the next two fail with `NoSuchEntity`. The last can still list the key, which KMS deletes after 30 days and does not charge until then, the terminated instances with their volumes for about an hour, and the security group `kleya-service`. The group costs nothing. Once the instances are gone, delete it with `aws ec2 delete-security-group --region $region --group-id <id>` if nobody else launches in this VPC.
+
+## Storage for Spaces
+
+Run this after step 4 of the setup above, in the same region, and before step 10. The bucket lies in a second region. `kleya-spaced` must be installed on your workstation and enabled for Nodes.
+
+```bash
+other=<another-region>
+kleya --profile setup --region $region node provider setup aws --space e2e --space-region $other --dry-run
+```
+
+1. **Plan.** It prints four `keep` lines, then `create  s3-bucket  kleya-spaces-<region>-<hash>  in <other>: private, encrypted, …` and `create  iam-role-policy  kleya-node-<region>/kleya-space-<hash>  lets each Node of the region read, write and delete …/e2e/`.
+2. **Apply** the same command without `--dry-run`, and answer `y`. It prints `[1/2]` and `[2/2]`, each with `done`, and ends with the `kleya space init e2e …` command. Then `bucket=<name from the plan>`. Repeat it without `--space-region`: six `keep` lines, and `nothing was changed`.
+3. **What S3 has.**
+
+   ```bash
+   aws --profile admin s3api get-bucket-versioning --bucket $bucket --query Status       # "Enabled"
+   aws --profile admin s3api get-bucket-policy-status --bucket $bucket \
+     --query PolicyStatus.IsPublic                                                       # false
+   aws --profile admin s3api get-public-access-block --bucket $bucket                    # four times true
+   aws --profile admin s3api get-bucket-lifecycle-configuration --bucket $bucket \
+     --query 'Rules[].ID'            # kleya-unfinished-uploads, kleya-replaced-and-deleted
+   curl -s -o /dev/null -w '%{http_code}\n' https://$bucket.s3.$other.amazonaws.com/     # 403
+   ```
+
+4. **What a Node may do.** Launch a Node with `--profile admin`, as in step 5 of the setup, as `e2e-space` and with `spaces` enabled. Wait a minute for IAM. Then:
+
+   ```bash
+   run() { kleya node exec e2e-space -- aws --region $other s3api "$@"; }
+   run put-object --bucket $bucket --key e2e/probe        # exits 0
+   run head-object --bucket $bucket --key e2e/probe       # exits 0
+   run get-object --bucket $bucket --key e2e/missing /tmp/x    # NoSuchKey, and not AccessDenied
+   run list-objects-v2 --bucket $bucket --prefix e2e/     # exits 0
+   run list-objects-v2 --bucket $bucket                   # AccessDenied
+   run get-object --bucket $bucket --key other/x /tmp/x   # AccessDenied
+   run list-object-versions --bucket $bucket --prefix e2e/     # AccessDenied
+   run put-bucket-versioning --bucket $bucket \
+     --versioning-configuration Status=Suspended          # AccessDenied
+   ```
+
+   **`NoSuchKey` for the missing object decides whether the policy is right.** AWS does not document how it applies the condition on `s3:prefix` there, and `kleya-spaced` takes only `404` for "missing". If the answer is `AccessDenied`, the condition has to become `StringLikeIfExists`.
+5. **A deleted object can be restored.** `run delete-object --bucket $bucket --key e2e/probe` exits `0`. `aws --profile admin s3api list-object-versions --bucket $bucket --prefix e2e/probe` then shows one delete marker and one version.
+6. **Use it.** Run the `kleya space init e2e …` command, with `AWS_PROFILE=admin`. Attach the Space to `e2e-space`, write a file on the Node, and read it on the workstation, as in the [Spaces guide](spaces.md).
+7. **A name that is taken.** `kleya --profile setup --region $region node provider setup aws --space-access <bucket-that-does-not-exist>/x --dry-run` exits `2`, with `conflict` and `there is no bucket …`.
+8. **Clean up.** Unmount the Space, terminate the Node, and delete the bucket with its versions. This destroys the Space, so check the name first:
+
+   ```bash
+   echo $bucket
+   aws --profile admin s3api list-object-versions --bucket $bucket --output json \
+     --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}' > versions.json
+   aws --profile admin s3api delete-objects --bucket $bucket --delete file://versions.json
+   aws --profile admin s3api delete-bucket --bucket $bucket --region $other
+   ```
+
+   `delete-objects` takes at most 1,000 at a time: repeat both commands until the first finds nothing. `delete-bucket` fails while anything is left. The policies go with the role in step 10 of the setup.
 
 ## Manual live smoke procedure
 
