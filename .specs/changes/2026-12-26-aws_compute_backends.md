@@ -1,6 +1,6 @@
 # Change: More AWS compute backends for Nodes
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, core, cli
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, core, cli
 
 `kleya launch --backend ec2|fargate|microvm` will place a Node on an EC2 instance, an ECS Fargate task or an AWS Lambda MicroVM. The same `list`, `connect`, `node`, `cap` and `terminate` commands work on all three. EC2 gains a disk size, clear capacity and quota errors, and complete tags. Fargate and MicroVM Nodes prove their identity through a channel that AWS ties to the task or VM, and run without systemd under a small supervisor in `kleyad`. Spaces work on EC2. On the other two they stay refused until the separate change `2026-12-26-space_without_mount` ships, which keeps a workspace as a copy on the local disk. The account resources come from [AWS resource setup and teardown](2026-12-26-aws_resource_setup.md).
 

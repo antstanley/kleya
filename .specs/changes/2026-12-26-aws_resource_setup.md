@@ -1,6 +1,6 @@
 # Change: AWS resource setup and teardown
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** cli, nodes
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** cli, nodes
 
 `kleya node provider setup aws` will create everything that kleya needs in an AWS account and region, and `kleya node provider teardown aws` will remove it. Both show a plan and ask before they change anything. Launches will find these resources by name and check their ownership tags, so the two `KLEYA_AWS_ENROLLMENT_*` variables go away, and `kleya` will read the SHA-256 pins of its own release by itself. The backends that use these resources are specified in [More AWS compute backends for Nodes](2026-12-26-aws_compute_backends.md).
 
@@ -615,6 +615,5 @@ S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits f
 
 - Should `launch --space` check that the Node role reaches the bucket and prefix of the Space before it starts a Node? Recommended: yes, as a follow-up. Without it, a missing grant shows only when the Space is attached, minutes later.
 - Should each Space have its own role, so that a Node cannot delete objects of a Space that is not attached to it? Recommended: not now. It needs a role for each combination of Spaces, or session credentials that `kleya` mints for each grant, which `ScopedS3Credentials` already has a place for.
-- Is 14 days of versions right? They cost storage for what `kleya space gc` removes and for each replaced lease, and they are the only way back after a hostile Node or a mistake. Recommended: yes. Measure the cost with a real Space in PR S3.
 - Should buckets use the account regional namespace of S3? Nobody else could then take the name first, which today makes setup answer `conflict`. But the name would contain the account ID, and bucket names appear in configuration files, logs and bug reports. Recommended: no.
 - Should `setup` verify the Sigstore bundle of `SHA256SUMS`? Recommended: treat it together with `blake3.sum` in a change of its own.
