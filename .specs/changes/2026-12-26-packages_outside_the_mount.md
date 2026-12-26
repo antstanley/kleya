@@ -29,7 +29,7 @@ A cache does not help, because writing the files is what takes the time. pnpm an
 | Adds `.specs/spaces/specs/09-host-files.md` | The whole mechanism |
 | [`spaces/specs/00-overview.md`](../spaces/specs/00-overview.md) | A non-goal |
 | [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | `HostFilesConfig`, `HostFilesStatus`, limits |
-| [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Slice 4 and host files; `.venv` in `info/exclude` |
+| [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Slice 4 and host files; `.venv` in `info/exclude`; a Decision and an Open question that this change settles |
 | [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | What `exec` adds |
 | [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Deletion at a teardown |
 | [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | `--no-host-files`, `scratch clean --host-files`, `status` |
@@ -265,6 +265,24 @@ Current text:
 Becomes:
 
 > Slice 4 directories are in place inside `kleya-spaced`'s encrypted loopback upper store, encrypted at rest under its memory-only key. Programs under `kleya space exec` are the exception: pnpm, uv and Cargo keep packages and intermediate build files [unencrypted on the host](09-host-files.md), and Slice 4 then has the links to them.
+
+### `.specs/spaces/specs/02-namespace-and-vcs.md` → Assumptions and open questions (Modify)
+
+In **Decisions**, current text:
+
+> - *In-place scratch default.* **Keep Slice 4 directories such as `node_modules/` and `target/` in-place inside the encrypted local upper store and expose `kleya space scratch <path|clean>` for mount-local scratch management.** Node's module resolver resolves symlinks by default and breaks peer-dependency lookup when `node_modules` points outside the project hierarchy, while in-place upper extents preserve memory-key encryption at rest.
+
+Becomes:
+
+> - *Scratch in place, packages on the host.* **Ignored directories stay in the encrypted local upper store, and pnpm, uv and Cargo keep what they install or build in [host files](09-host-files.md).** Writing tens of thousands of files into the mount takes minutes. Each of the three has a setting for this. Kleya moves no directory by itself, because npm and `python -m venv` do not accept a link in its place, and Node.js looks for peer dependencies beside the real path of a package.
+
+### `.specs/spaces/specs/02-namespace-and-vcs.md` → Assumptions and open questions (Remove)
+
+In **Open questions**, current text:
+
+> - Should `kleya space scratch` add an opt-in `link --unencrypted-host-scratch` helper symlinking individual build directories such as `target/` directly to `/var/tmp/kleya-space/` when compiler `mmap` workloads want to bypass loopback NFS?
+
+It is replaced by `(None at this stage.)`. The new page answers it.
 
 ### `.specs/spaces/specs/04-mesh-and-credentials.md` → Space-attached credentials and identities (Add)
 
