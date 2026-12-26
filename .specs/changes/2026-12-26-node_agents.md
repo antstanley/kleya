@@ -1,6 +1,6 @@
 # Change: Start an agent on a Node in one step
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, spaces, cli, credentials
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, spaces, cli, credentials
 
 `kleya creds store agent` will keep the login of a coding agent on the operator's machine, and `kleya node harness --preset agent` will hand it to one program on a Node, in memory only. Nodes will have Codex beside Claude Code, a Space will be mounted on a Node by default, and `kleya` on a Node will find its daemon. `kleya node harness --space` and `kleya launch --space --connect` will start in the workspace with everything that the Space provides, credentials that end by themselves will reach Nodes that are launched later, and commits there will be signed and have the operator as author.
 

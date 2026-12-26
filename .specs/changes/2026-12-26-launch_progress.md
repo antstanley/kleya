@@ -1,6 +1,6 @@
 # Change: Say what a launch waits for and why a Node is not ready
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, cli
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, cli
 
 `kleya-noded` will say why it is not ready, and every command that it refuses will show that reason. `kleya launch` will print a line for each stage that it reaches and for what it waits for, will end at once when the bootstrap has failed for good, and will print `ready:` only when the Node is ready. `kleya node exec` and `kleya connect` will get `--ignore-readiness`, so that a Node whose bootstrap failed can be examined without SSH. Commands on a Node that does not answer will say so, and `kleya list` will name paired Nodes that it does not show.
 

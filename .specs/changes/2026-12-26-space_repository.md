@@ -1,6 +1,6 @@
 # Change: Bring a repository into a Space and check out workspaces
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, cli
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, cli
 
 `kleya space import` will fetch an existing repository into a Space, and `kleya space ws attach --branch` will make the checkout of a workspace. Both use the version control that the Space was created with, so `jj` will work in a Space with `--vcs both` or `--vcs jj` without manual steps.
 

@@ -1,6 +1,6 @@
 # Change: Keep macOS attribute files local and make checkouts on a mount faster
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces
 
 Files named `._<name>`, in which macOS keeps extended attributes on an NFS mount, will stay on the host that made them, will no longer appear in `kleya space status`, and will no longer be synced to the disk before the reply. Git will check out with 16 parallel workers in every Space. Together this removes most of the time that a checkout on the macOS mount takes now.
 

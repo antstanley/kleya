@@ -1,6 +1,6 @@
 # Change: Give Space commands a profile, a quiet log and complete answers
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, cli, architecture-principles
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, cli, architecture-principles
 
 A Space will remember the AWS profile that reaches its bucket. The programs of Kleya will log their own events only, unless asked for more. `kleya space attach` will say where the Space is mounted and until when, and `kleya space ws list` will show every workspace with its holder, state and branch.
 
