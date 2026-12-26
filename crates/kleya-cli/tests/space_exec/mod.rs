@@ -346,6 +346,15 @@ async fn a_program_starts_in_its_workspace_unless_it_is_there_already() {
         let expected = expected.display();
         assert_eq!(stdout, format!("{expected}\n{expected}\n"), "{from:?}");
     }
+    // A shell corrects the variable itself, and other programs go by it.
+    let mut command = host.space(&["exec", "demo", "--ws", "main", "--", "env"]);
+    command
+        .current_dir(host.tmp.path())
+        .env("PWD", "/elsewhere");
+    let (code, stdout, stderr) = output(command).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let expected = format!("PWD={}", root.display());
+    assert!(stdout.lines().any(|line| line == expected), "{stdout}");
     daemon.abort();
 }
 
