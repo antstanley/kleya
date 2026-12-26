@@ -3,6 +3,7 @@
 
 use crate::{
     failure,
+    programs::Programs,
     session::{
         close_session_on_bus, serve_session, ControlChannel, SessionContext, SessionStreams,
     },
@@ -57,6 +58,9 @@ pub struct NodeDaemonOptions {
     pub run_dir: Option<PathBuf>,
     /// Use Linux system Node defaults (`/run/kleya`) when true.
     pub system_node: bool,
+    /// Executable of `kleya-noded` through which programs are started, on Linux only. Without
+    /// one they are started directly, and sessions have no control groups.
+    pub helper: Option<PathBuf>,
 }
 
 /// Compute jittered exponential reconnect backoff strictly within `200ms..=2000ms`.
@@ -164,6 +168,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
     let ctrl_cancel = cancel.child_token();
     let ctrl_task = tokio::spawn(serve_control_socket(control_listener, ctrl_cancel));
 
+    let programs = Programs::prepare(opts.helper.clone(), &opts.state_dir);
     let ctx = Arc::new(SessionContext {
         kleyad_sock: kleyad_sock.clone(),
         streams_sock: streams_sock.clone(),
@@ -172,6 +177,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
         state_dir: opts.state_dir.clone(),
         readiness: opts.readiness.clone(),
         replay_ring: Arc::new(Mutex::new(OpReplayRing::default())),
+        programs,
     });
 
     let mut backoff = RECONNECT_MIN;

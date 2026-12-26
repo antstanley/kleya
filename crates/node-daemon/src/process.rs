@@ -4,13 +4,19 @@
 //! pipe mode optionally wraps streams in zstd level 1, and cancellation escalates
 //! from `SIGTERM` to `SIGKILL` on the child's process group after 5 seconds.
 
-use crate::{channel_error, codec, failure, protocol, session::ControlChannel, storage};
+use crate::{
+    channel_error, codec, failure,
+    programs::{start_error, Program},
+    protocol,
+    session::ControlChannel,
+    storage,
+};
 use kleya_core::Result;
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
 };
-use node_core::{validate_argv, Environment, NodeFrame, RemoteJob, RemoteMachine, TerminalSize};
+use node_core::{Environment, NodeFrame, RemoteJob, RemoteMachine, TerminalSize};
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use std::{
     io::{self, Read, Write},
@@ -207,12 +213,12 @@ async fn pump_input<R: AsyncRead + Unpin>(
 
 fn spawn_piped(
     settings: &Settings,
-    argv: &[String],
+    program: &Program,
     interactive: bool,
 ) -> Result<tokio::process::Child> {
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = Command::new(program.executable());
     settings.configure(&mut cmd);
-    cmd.args(&argv[1..])
+    cmd.args(program.arguments())
         .process_group(0)
         .stdin(if interactive {
             Stdio::piped()
@@ -222,11 +228,7 @@ fn spawn_piped(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => failure("program not found"),
-            io::ErrorKind::PermissionDenied => failure("program is not executable"),
-            _ => e.into(),
-        })
+        .map_err(start_error)
 }
 
 /// Bridged unidirectional streams for one pipe-mode child process.
@@ -250,7 +252,7 @@ pub async fn run_pipes<W1, W2, R>(
     streams: PipeStreams<W1, W2, R>,
     control: &mut ControlChannel,
     settings: &Settings,
-    argv: &[String],
+    program: &Program,
     zstd: bool,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -264,9 +266,8 @@ where
         stderr: err_stream,
         stdin: in_stream,
     } = streams;
-    validate_argv(argv)?;
     let interactive = in_stream.is_some();
-    let mut child = match begin().and_then(|()| spawn_piped(settings, argv, interactive)) {
+    let mut child = match begin().and_then(|()| spawn_piped(settings, program, interactive)) {
         Ok(child) => child,
         Err(e) => {
             let empty = tokio::io::empty;
@@ -305,7 +306,7 @@ where
         result = wait => {
             let code = result?;
             group.complete();
-            Ok(code)
+            program.outcome(code)
         }
         result = feed => {
             result?;
@@ -375,12 +376,12 @@ struct PtyChild {
     group: ProcessGroup,
 }
 
-fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result<PtyChild> {
+fn spawn_pty(settings: &Settings, program: &Program, size: TerminalSize) -> Result<PtyChild> {
     let pair = portable_pty::native_pty_system()
         .openpty(to_pty_size(size))
         .map_err(channel_error)?;
-    let mut cmd = CommandBuilder::new(&argv[0]);
-    cmd.args(&argv[1..]);
+    let mut cmd = CommandBuilder::new(program.executable());
+    cmd.args(program.arguments());
     cmd.env_clear();
     for (k, v) in &settings.env {
         cmd.env(k, v);
@@ -409,7 +410,7 @@ pub async fn run_pty<W, R>(
     in_stream: R,
     control: &mut ControlChannel,
     settings: Settings,
-    argv: Vec<String>,
+    program: Program,
     size: TerminalSize,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -417,15 +418,15 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    validate_argv(&argv)?;
     begin()?;
+    let start = move || (spawn_pty(&settings, &program, size), program);
+    let start = tokio::task::spawn_blocking(start);
+    let (started, program) = start.await.map_err(channel_error)?;
     let PtyChild {
         master,
         child,
         mut group,
-    } = tokio::task::spawn_blocking(move || spawn_pty(&settings, &argv, size))
-        .await
-        .map_err(channel_error)??;
+    } = started?;
 
     let pid = group.0.ok_or_else(protocol)?;
     let wait = tokio::task::spawn_blocking(move || {
@@ -483,7 +484,7 @@ where
         result = run => {
             let code = result?;
             group.complete();
-            Ok(code)
+            program.outcome(code)
         }
         result = feed => {
             result?;

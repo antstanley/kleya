@@ -210,6 +210,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         kleyad_socket: Some(kleyad_sock.clone()),
         run_dir: None,
         system_node: false,
+        helper: Some(env!("CARGO_BIN_EXE_kleya-noded").into()),
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, noded_cancel.clone()));
     wait_for_nodes_registered(&node_router, "init").await;
@@ -681,6 +682,7 @@ async fn noded_reregisters_automatically_after_kleyad_restart() {
         kleyad_socket: Some(proxy_sock),
         run_dir: None,
         system_node: false,
+        helper: Some(env!("CARGO_BIN_EXE_kleya-noded").into()),
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, noded_cancel.clone()));
     wait_for_nodes_registered(&node_router1, "pre").await;

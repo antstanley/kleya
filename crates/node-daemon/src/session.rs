@@ -3,6 +3,7 @@
 use crate::{
     channel_error, copy, failure, invalid,
     process::{self, Settings},
+    programs::Programs,
     protocol, readiness,
     storage::{JobInput, MachineStore},
     terminal, LOCAL_REVISION,
@@ -141,6 +142,8 @@ pub struct SessionContext {
     pub readiness: NodeReadinessProbe,
     /// Shared 4,096-entry op-ID replay ring across all connections.
     pub replay_ring: Arc<Mutex<OpReplayRing>>,
+    /// How the programs of a session are started.
+    pub programs: Programs,
 }
 
 impl SessionContext {
@@ -452,10 +455,9 @@ async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) ->
         Ok((adapter, settings))
     })
     .await?;
-    let mut cmd = terminal::build_command(&adapter)?;
-    settings.configure(&mut cmd);
-    cmd.args(argv);
-    let reference = terminal::launch(cmd, adapter.result).await?;
+    let session = ctx.programs.begin(op_id);
+    let program = session.program(&terminal::command_line(&adapter, argv))?;
+    let reference = terminal::launch(&program, &settings, adapter.result).await?;
     Ok(NodeFrame::Created { reference })
 }
 
@@ -486,7 +488,7 @@ async fn execute(
                 document: doc_bytes,
                 script: script_bytes,
             };
-            execute_job(ctx, control, streams, input).await
+            execute_job(ctx, control, streams, input, op_id).await
         }
         NodeRequest::Run {
             argv,
@@ -571,13 +573,15 @@ async fn execute_program(
 ) -> Result<NodeFrame> {
     validate_argv(&argv)?;
     let mut settings = machine_settings(ctx).await?;
+    let session = ctx.programs.begin(op_id);
+    let program = session.program(&argv)?;
     let status = if let Some(size) = pty {
         if let Some(term) = term {
             settings.env.insert("TERM".into(), term);
         }
         let out = streams.open_uni(StreamRole::Output).await?;
         let input = streams.accept_uni(StreamRole::Input).await?;
-        process::run_pty(out, input, control, settings, argv, size, || {
+        process::run_pty(out, input, control, settings, program, size, || {
             ctx.mark_begun(op_id)
         })
         .await?
@@ -593,7 +597,7 @@ async fn execute_program(
             },
             control,
             &settings,
-            &argv,
+            &program,
             zstd,
             || ctx.mark_begun(op_id),
         )
@@ -613,6 +617,7 @@ async fn execute_job(
     control: &mut ControlChannel,
     streams: &mut SessionStreams,
     input: JobInput,
+    op_id: &str,
 ) -> Result<NodeFrame> {
     let run_dir = ctx.run_dir.clone();
     let (settings, steps, _temp) = with_machine_store(ctx, move |s| {
@@ -638,8 +643,11 @@ async fn execute_job(
     })
     .await?;
 
+    let session = ctx.programs.begin(op_id);
     for (index, argv) in steps.into_iter().enumerate() {
         let step = u16::try_from(index + 1).map_err(channel_error)?;
+        validate_argv(&argv)?;
+        let program = session.program(&argv)?;
         control.send(&NodeFrame::Step { step }).await?;
         let out = streams.open_uni(StreamRole::Output).await?;
         let err = streams.open_uni(StreamRole::Stderr).await?;
@@ -651,7 +659,7 @@ async fn execute_job(
             },
             control,
             &settings,
-            &argv,
+            &program,
             false,
             || Ok(()),
         )

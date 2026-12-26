@@ -131,6 +131,7 @@ impl Node {
             kleyad_socket: None,
             run_dir: Some(path("run")),
             system_node: false,
+            helper: None,
         };
         tokio::spawn(run_node_daemon(programs, cancel.clone()));
         let space = start(space_options(bench, tmp.path()), CancellationToken::new());
