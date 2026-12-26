@@ -5,20 +5,42 @@
 /// Whether `command` fetches a program that `args` does not pin.
 pub(super) fn is_floating(command: &str, args: &[String]) -> bool {
     let program = command.rsplit('/').next().unwrap_or(command);
-    let subcommand = args.iter().position(|arg| !arg.starts_with('-'));
-    let named = subcommand.map_or("", |at| args[at].as_str());
-    let after = subcommand.map_or(args, |at| &args[at + 1..]);
-    match (program, named) {
-        ("npx" | "bunx", _) => !is_pinned(args, is_exact_npm),
-        ("pnpm", "dlx") => !is_pinned(after, is_exact_npm),
-        ("uvx", _) => !is_pinned(args, is_exact_python),
-        ("pipx", "run") => !is_pinned(after, is_exact_python),
-        ("docker" | "podman", "run") => !after.iter().any(|arg| has_image_digest(arg)),
+    let floats = |subcommand, is_exact| {
+        after(args, subcommand).is_some_and(|args| !is_pinned(args, is_exact))
+    };
+    match program {
+        "npx" | "bunx" => !is_pinned(args, is_exact_npm),
+        "uvx" => !is_pinned(args, is_exact_python),
+        "pnpm" => floats("dlx", is_exact_npm),
+        "pipx" => floats("run", is_exact_python),
+        "docker" | "podman" => {
+            after(args, "run").is_some_and(|args| !args.iter().any(|arg| has_image_digest(arg)))
+        }
         _ => false,
     }
 }
 
+/// What follows `subcommand`, if that is the one that `args` names.
+///
+/// A word behind an option can be the value of the option, so the search goes on behind it.
+fn after<'a>(args: &'a [String], subcommand: &str) -> Option<&'a [String]> {
+    let mut behind_option = false;
+    for (at, arg) in args.iter().enumerate() {
+        if arg == subcommand {
+            return args.get(at + 1..);
+        }
+        let is_option = arg.starts_with('-');
+        if !is_option && !behind_option {
+            return None;
+        }
+        behind_option = is_option && !arg.contains('=');
+    }
+    None
+}
+
 /// Whether each package that `args` names is exact. There must be at least one.
+///
+/// Options behind the first other argument belong to the program and name no package.
 fn is_pinned(args: &[String], is_exact: fn(&str) -> bool) -> bool {
     const OPTIONS: [&str; 4] = ["--package", "-p", "--from", "--spec"];
     let mut packages = Vec::new();
@@ -34,15 +56,13 @@ fn is_pinned(args: &[String], is_exact: fn(&str) -> bool) -> bool {
             }
             // An option without a value names no exact package.
             packages.push(value.or(args.get(at).map(String::as_str)).unwrap_or(""));
+        } else if !option.starts_with('-') {
+            if packages.is_empty() {
+                packages.push(args[at].as_str());
+            }
+            break;
         }
         at += 1;
-    }
-    if packages.is_empty() {
-        packages.extend(
-            args.iter()
-                .find(|arg| !arg.starts_with('-'))
-                .map(String::as_str),
-        );
     }
     !packages.is_empty() && packages.into_iter().all(is_exact)
 }
@@ -142,6 +162,33 @@ mod tests {
         assert!(!floating(&format!(
             "podman --log-level=error run img@sha256:{digest}"
         )));
+    }
+
+    #[test]
+    fn an_option_cannot_hide_the_package() {
+        let digest = "a".repeat(64);
+        for pinned in [
+            "npx -y a@1.2.3 -p 8080",
+            "uvx a==1.0 --from x",
+            "pnpm --dir /x dlx a@1.2.3",
+            "docker compose run x",
+            "pnpm --silent run x",
+            &format!("docker --context b run img@sha256:{digest}"),
+        ] {
+            assert!(!floating(pinned), "{pinned}");
+        }
+        for loose in [
+            "npx evil -p a@1.2.3",
+            "npx -y evil --package=a@1.2.3",
+            "uvx evil --from a==1.0",
+            "pipx run evil --spec a==1.0",
+            "pnpm --dir /x dlx evil",
+            "pipx --log-level x run evil",
+            "docker --context b run img",
+            "podman --log-level error run img",
+        ] {
+            assert!(floating(loose), "{loose}");
+        }
     }
 
     #[test]

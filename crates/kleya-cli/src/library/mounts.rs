@@ -2,12 +2,16 @@
 //! change what the operator's other Nodes run.
 
 use super::invalid;
-use kleya_core::Result;
+use kleya_core::{Error, Result};
 use std::{
     ffi::OsString,
+    net::IpAddr,
     os::unix::ffi::OsStringExt as _,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
+
+/// Where macOS also shows the volume that holds `/Users`.
+const MACOS_DATA_VOLUME: &str = "/System/Volumes/Data";
 
 /// Refuse the directory `library`, whose links are resolved, if it is in a mounted Space or a
 /// Space is mounted in it. The mount table also shows a Space whose daemon does not answer.
@@ -15,18 +19,57 @@ pub(super) fn refuse_mounted_space(library: &Path) -> Result<()> {
     refuse_mounts_of(&mount_table()?, library)
 }
 
+/// Refuse a path that leads into a mounted Space, without looking at any file on the way.
+///
+/// To resolve its links would wait for ever if the daemon of the Space is gone.
+pub(super) fn refuse_path_into_space(path: &Path) -> Result<()> {
+    refuse_path_of(&mount_table()?, &std::path::absolute(path)?)
+}
+
+fn refuse_path_of(table: &[u8], path: &Path) -> Result<()> {
+    assert!(path.is_absolute(), "it was made absolute");
+    // Only with its links resolved is it known where `..` leads.
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Ok(());
+    }
+    let mounts = space_mounts(table);
+    let mount = mounts.iter().find(|mount| is_below(path, mount));
+    mount.map_or(Ok(()), |mount| Err(in_space(mount)))
+}
+
 fn refuse_mounts_of(table: &[u8], library: &Path) -> Result<()> {
     assert!(library.is_absolute(), "links are resolved");
-    let mount = space_mounts(table)
-        .into_iter()
-        .find(|mount| library.starts_with(mount) || mount.starts_with(library));
-    match mount {
-        Some(mount) => Err(invalid(format!(
-            "the Library is in the Space that is mounted at {}. Every host that can write to the \
-             Space could change it, so copy it to a directory outside",
-            mount.display()
-        ))),
-        None => Ok(()),
+    let mounts = space_mounts(table);
+    let mount = mounts
+        .iter()
+        .find(|mount| is_below(library, mount) || is_below(mount, library));
+    mount.map_or(Ok(()), |mount| Err(in_space(mount)))
+}
+
+fn in_space(mount: &Path) -> Error {
+    invalid(format!(
+        "the Library is in the Space that is mounted at {}. Every host that can write to the \
+         Space could change it, so copy it to a directory outside",
+        mount.display()
+    ))
+}
+
+/// Whether `path` is `directory` or below it.
+fn is_below(path: &Path, directory: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        path.starts_with(directory)
+    } else {
+        macos_path(path).starts_with(macos_path(directory))
+    }
+}
+
+/// One spelling for a path of macOS, where case rarely matters and a volume shows in two places.
+fn macos_path(path: &Path) -> PathBuf {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let (path, volume) = (lower(path), lower(Path::new(MACOS_DATA_VOLUME)));
+    match path.strip_prefix(volume) {
+        Ok(below) => Path::new("/").join(below),
+        Err(_) => path,
     }
 }
 
@@ -42,7 +85,7 @@ fn mount_table() -> Result<Vec<u8>> {
         .output()?;
     if !listed.status.success() {
         let error = std::io::Error::other("cannot list the mounted file systems");
-        return Err(kleya_core::Error::Io(error));
+        return Err(Error::Io(error));
     }
     Ok(listed.stdout)
 }
@@ -60,9 +103,19 @@ fn space_mounts(table: &[u8]) -> Vec<PathBuf> {
     mounts.collect()
 }
 
-fn is_loopback(source: &[u8]) -> bool {
-    let hosts: [&[u8]; 3] = [b"127.0.0.1:/", b"localhost:/", b"[::1]:/"];
-    hosts.iter().any(|host| source.starts_with(host))
+/// Whether the server of `host:/path` is a loopback address.
+fn is_loopback(source: &str) -> bool {
+    let Some((host, _)) = source.split_once(":/") else {
+        return false;
+    };
+    let address = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// A row is `id parent device root mountpoint options [more] - type source options`.
@@ -71,17 +124,20 @@ fn linux_mount(row: &[u8]) -> Option<PathBuf> {
     let mountpoint = fields.nth(4)?;
     fields.find(|field| *field == b"-")?;
     let kind = fields.next()?;
-    let source = fields.next()?;
-    (kind.starts_with(b"nfs") && is_loopback(source)).then(|| unescape(mountpoint))
+    let source = String::from_utf8_lossy(fields.next()?);
+    (kind.starts_with(b"nfs") && is_loopback(&source)).then(|| unescape(mountpoint))
 }
 
-/// A row is `source on mountpoint (type, options)`.
+/// A row is `source on mountpoint (type, options)`. A Space is mounted through a Unix socket there,
+/// and its source is `<socket>:/path`.
 fn macos_mount(row: &[u8]) -> Option<PathBuf> {
     let row = std::str::from_utf8(row).ok()?;
-    let (source, rest) = row.split_once(" on ")?;
+    // The path of a socket can contain " on ", but never ">:/".
+    let (host, export) = row.split_once(":/")?;
+    let (_, rest) = export.split_once(" on /")?;
     let (mountpoint, options) = rest.rsplit_once(" (")?;
-    let nfs = options.starts_with("nfs");
-    (nfs && is_loopback(source.as_bytes())).then(|| PathBuf::from(mountpoint))
+    let on_this_host = host.is_empty() || host.starts_with('<') || is_loopback(row);
+    (options.starts_with("nfs") && on_this_host).then(|| Path::new("/").join(mountpoint))
 }
 
 /// Undo the octal escapes `\040`, `\011`, `\012` and `\134` of the kernel.
@@ -129,8 +185,26 @@ mod tests {
             macos_mount(space),
             Some(PathBuf::from("/Users/a/my on (1)"))
         );
+        for (source, mountpoint) in [
+            (
+                "</Users/a/.kleya/nfs/work.sock>:/work/000102",
+                "/Users/a/work",
+            ),
+            (
+                "</Users/a/my on /x/work.sock>:/work/000102",
+                "/Users/a/work",
+            ),
+            (":/work/000102", "/Users/a/work"),
+            ("localhost:/work/000102", "/Users/a/work"),
+        ] {
+            let row = format!("{source} on {mountpoint} (nfs, nodev, nosuid, mounted by a)");
+            let found = macos_mount(row.as_bytes());
+            assert_eq!(found, Some(PathBuf::from(mountpoint)), "{row}");
+        }
         for other in [
             &b"server:/work on /Volumes/a (nfs)"[..],
+            b"//a@server/work on /Volumes/a (smbfs)",
+            b"map auto_home on /System/Volumes/Data/home (autofs, automounted)",
             b"/dev/disk3s1 on / (apfs, local)",
             b"",
         ] {
@@ -144,7 +218,7 @@ mod tests {
             b"1 0 0:1 / / rw - ext4 /dev/a rw\n\
               2 1 0:2 / /home/a/work rw - nfs 127.0.0.1:/work/1 rw\n"
         } else {
-            b"/dev/a on / (apfs, local)\n127.0.0.1:/work/1 on /home/a/work (nfs, nodev)\n"
+            b"/dev/a on / (apfs, local)\n</a/work.sock>:/work/1 on /home/a/work (nfs, nodev)\n"
         };
         for inside in ["/home/a/work", "/home/a/work/ws/lib", "/home/a", "/"] {
             let refused = refuse_mounts_of(table, Path::new(inside)).unwrap_err();
@@ -154,12 +228,57 @@ mod tests {
         for outside in ["/home/a/works", "/home/a/lib", "/home/b"] {
             refuse_mounts_of(table, Path::new(outside)).unwrap();
         }
+        // Before links are resolved, only the way into the Space counts.
+        for inside in ["/home/a/work", "/home/a/work/ws/lib"] {
+            let refused = refuse_path_of(table, Path::new(inside)).unwrap_err();
+            assert!(refused.to_string().contains("mounted at /home/a/work"));
+        }
+        for unknown in ["/home/a", "/home/a/works", "/home/a/work/../lib"] {
+            refuse_path_of(table, Path::new(unknown)).unwrap();
+        }
+    }
+
+    #[test]
+    fn macos_paths_have_one_spelling() {
+        for same in [
+            "/Users/a/Work",
+            "/users/A/work",
+            "/System/Volumes/Data/Users/a/work",
+        ] {
+            assert_eq!(macos_path(Path::new(same)), Path::new("/users/a/work"));
+        }
+        assert_eq!(macos_path(Path::new("/")), Path::new("/"));
     }
 
     #[test]
     fn the_mount_table_of_this_host_is_read() {
         let table = String::from_utf8_lossy(&mount_table().unwrap()).into_owned();
         assert!(table.lines().any(|row| row.contains(" / ")), "{table}");
+    }
+
+    #[test]
+    fn every_loopback_address_counts() {
+        for source in [
+            "127.0.0.1:/a",
+            "127.0.0.2:/a",
+            "127.1.2.3:/",
+            "localhost:/a",
+            "LocalHost:/a",
+            "[::1]:/a",
+            "::1:/a",
+        ] {
+            assert!(is_loopback(source), "{source}");
+        }
+        for source in [
+            "",
+            "128.0.0.1:/a",
+            "127.0.0.1.example.com:/a",
+            "server:/127.0.0.1:/a",
+            "[::2]:/a",
+            "/dev/127.0.0.1",
+        ] {
+            assert!(!is_loopback(source), "{source}");
+        }
     }
 
     #[test]

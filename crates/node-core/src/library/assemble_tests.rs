@@ -150,6 +150,23 @@ fn notes_name_what_a_skill_can_do() {
 }
 
 #[test]
+fn settings_for_codex_are_noted_at_every_depth() {
+    let (a, b) = (skill("a"), skill("b"));
+    for path in [
+        "agents/openai.yaml",
+        "x/agents/openai.yaml",
+        "Agents/OpenAI.yaml",
+    ] {
+        let files = [("SKILL.md", &*a), ("x/SKILL.md", &*b), (path, "")];
+        let (_, notes) = with_skills(&files).unwrap();
+        let named = notes.iter().any(|note| note.note.starts_with(path));
+        assert!(named, "{path}: {notes:?}");
+    }
+    let other = [("SKILL.md", &*a), ("x-agents/openai.yaml", "")];
+    assert_eq!(with_skills(&other).unwrap().1, Vec::new());
+}
+
+#[test]
 fn paths_must_work_on_every_file_system() {
     let a = skill("a");
     for bad in ["x\\y", "ä", "../x", "X/a", "SKILL.md/x"] {

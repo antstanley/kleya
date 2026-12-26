@@ -101,7 +101,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > All contents are files below the Library directory. To use a skill or plugin from a Git repository, the operator puts it there, as a copy, a subtree or a submodule. Kleya fetches nothing.
 >
 > - The Library directory and everything that is read from it belongs to the operator or `root` and is not writable by group or others.
-> - A Library inside the mountpoint of a mounted Space, or around one, is refused, after links in its path are resolved, because every host that can write to the Space could change what the operator's other Nodes run. Any NFS file system from a loopback address counts as a Space, so this also holds if its daemon does not answer.
+> - A Library inside the mountpoint of a mounted Space, or around one, is refused, after links in its path are resolved, because every host that can write to the Space could change what the operator's other Nodes run. Any NFS file system from a loopback address or, on macOS, from a Unix socket counts as a Space. The path as it was given is checked before its links are resolved too, so this also holds if the daemon of the Space does not answer.
 > - Symlinks and special files are refused. Paths are printable ASCII without `\`, and no two paths of one directory differ only by case. `.git` and `.DS_Store` are left out at every level, before any other rule applies.
 >
 > **Skills** follow the Agent Skills specification: `name` is 1–64 characters of `a-z`, `0-9` and single inner hyphens, and `description` is 1–1,024 characters. The frontmatter is a YAML mapping without duplicate or merge (`<<`) keys. Harnesses have different parsers, so it is also refused if two of them could find a different end or different fields: it begins and ends with a line `---`, has line feeds only, no control character, and no other line that begins with `---` or `...`. A skill may contain more than instructions, so these are refused, although some harness accepts them:
@@ -111,7 +111,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | Any file or directory whose name begins with `.` | With a `.claude-plugin/plugin.json`, Claude Code loads the skill as a plugin and runs its hooks and MCP servers at the start of a session, without a question |
 > | The frontmatter field `hooks` | Claude Code runs these commands |
 >
-> `kleya library check` names every other frontmatter field that the specification does not have, every `allowed-tools`, every body that contains `` !` `` or a block that begins with `` ```! `` (commands that Claude Code runs when it loads the skill), and every `agents/openai.yaml` (which can declare MCP servers to Codex), and every further `SKILL.md` deeper in a skill, which must pass the same rules because some harnesses search every depth. These are accepted, because they take effect only once the skill is used.
+> `kleya library check` names every other frontmatter field that the specification does not have, every `allowed-tools`, every body that contains `` !` `` or a block that begins with `` ```! `` (commands that Claude Code runs when it loads the skill), every `agents/openai.yaml` at any depth (which can declare MCP servers to Codex), and every further `SKILL.md` deeper in a skill, which must pass the same rules because some harnesses search every depth. These are accepted, because they take effect only once the skill is used.
 >
 > ## Neutral plugin
 >
@@ -176,7 +176,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | `uvx`, `pipx run` | The package has an exact version (`name==1.2.3` or `name@1.2.3`) |
 > | `docker run`, `podman run` | An argument ends with an image digest (`@sha256:` and 64 hexadecimal digits) |
 >
-> The package is the value of each `--package`, `-p`, `--from` or `--spec`, or if there is none, the first argument after the subcommand that does not begin with `-`. Each of them must be pinned, so `uvx -p 3.12 …`, where `-p` names a Python version, needs `floating`. If Kleya finds no pinned package this way, the server is refused unless it sets `floating = true`, which `check` shows. This prevents accidents. It does not see through a shell script or another launcher, and an exact version does not pin the dependencies of a package. For identical bytes, a plugin contains the server and starts it as `./bin/<name>`.
+> The package is the value of each `--package`, `-p`, `--from` or `--spec` before the first other argument that does not begin with `-`, or if there is none, that argument. What follows belongs to the program. An option of `pnpm`, `pipx`, `docker` or `podman` can have a value before the subcommand. Each package must be pinned, so `uvx -p 3.12 …`, where `-p` names a Python version, needs `floating`. If Kleya finds no pinned package this way, the server is refused unless it sets `floating = true`, which `check` shows. This prevents accidents. It does not see through a shell script or another launcher, and an exact version does not pin the dependencies of a package. For identical bytes, a plugin contains the server and starts it as `./bin/<name>`.
 >
 > ## Attach
 >

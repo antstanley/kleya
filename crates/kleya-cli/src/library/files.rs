@@ -39,6 +39,9 @@ impl LibraryDir {
             std::io::ErrorKind::NotFound => {
                 invalid(format!("there is no Library at {}", path.display()))
             }
+            std::io::ErrorKind::NotADirectory => {
+                invalid(format!("{} is not a directory", path.display()))
+            }
             _ => Error::Io(error),
         })?;
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;

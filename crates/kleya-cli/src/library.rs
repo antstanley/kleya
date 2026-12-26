@@ -39,6 +39,8 @@ fn invalid(reason: impl Into<String>) -> Error {
 /// Read, validate and pack the Library that `argument` names. Changes nothing.
 pub fn load(argument: &str) -> Result<(Library, Vec<Note>)> {
     let (path, expected) = locate(argument)?;
+    // Before anything looks at the path, because a Space whose daemon is gone never answers.
+    mounts::refuse_path_into_space(&path)?;
     let dir = LibraryDir::open(&path)?;
     mounts::refuse_mounted_space(dir.path())?;
     let manifest = parse_manifest(&dir.read_file(MANIFEST_FILE, LIBRARY_MANIFEST_BYTES_MAX)?)?;
@@ -82,7 +84,7 @@ fn locate(argument: &str) -> Result<(PathBuf, Option<LibraryName>)> {
     Ok((libraries.join(name.as_str()), Some(name)))
 }
 
-/// Parse `library.toml`. An error never quotes a value, which could be a secret.
+/// Parse `library.toml`. An error never quotes a value that could be a secret.
 fn parse_manifest(bytes: &[u8]) -> Result<LibraryManifest> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| invalid(format!("{MANIFEST_FILE} is not UTF-8")))?;
@@ -92,10 +94,14 @@ fn parse_manifest(bytes: &[u8]) -> Result<LibraryManifest> {
         let line = before.matches('\n').count() + 1;
         let message = error.message();
         let quotes = ["invalid type", "invalid value", "invalid length"];
-        let why = if quotes.iter().any(|quote| message.contains(quote)) {
-            "a value has the wrong type"
+        // It quotes the value before the names that are known.
+        let variant = message.strip_prefix("unknown variant ");
+        let why = if let Some((_, known)) = variant.and_then(|v| v.rsplit_once(", expected ")) {
+            format!("a value is not known, expected {known}")
+        } else if variant.is_some() || quotes.iter().any(|quote| message.contains(quote)) {
+            "a value has the wrong type".to_owned()
         } else {
-            message
+            message.to_owned()
         };
         invalid(format!("{MANIFEST_FILE}, line {line}: {why}"))
     })

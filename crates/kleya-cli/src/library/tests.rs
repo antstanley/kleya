@@ -191,6 +191,13 @@ fn an_error_in_the_manifest_names_its_line_and_no_value() {
         ("[mcp.a]\ncommand = \"a\"\nfloating = \"hunter2\"", "line"),
         ("harnesses = [\"hunter2\"]\n[", "line"),
         ("[mcp.a]\nurl = \"https://a\"\nbearer = \"hunter2\"", "line"),
+        ("[mcp.a]\nurl = \"https://a\"\nbearer = hunter2", "line"),
+        ("[mcp.a]\nurl = \"https://a\"\nbearer = \"hunter2", "line"),
+        (
+            "[mcp.a]\ncommand = \"a\"\nharnesses = [\"hunter2\"]",
+            "line",
+        ),
+        ("[mcp.a]\ncommand = \"a\"\nharnesses = \"hunter2\"", "line"),
         (
             "[mcp.a]\nurl = \"https://a\"\nheaders = { Cookie = \"hunter2\" }",
             "Cookie",
@@ -221,6 +228,7 @@ fn what_is_missing_is_named() {
     write(root.path(), "file", "");
     let file = load(&root.path().join("file").display().to_string()).unwrap_err();
     assert!(code_for(&file) == 2 && file.to_string().contains("not a directory"));
+    assert!(refused(&root.path().join("file")).contains("not a directory"));
 }
 
 #[test]
@@ -256,4 +264,19 @@ fn the_json_says_what_a_library_contains() {
         serde_json::json!(["codex"])
     );
     assert_eq!(data["notes"][0]["item"], "~/.agents/skills");
+}
+
+#[test]
+fn a_manifest_cannot_exhaust_the_stack() {
+    let root = library();
+    for text in [
+        format!("x = {}", "[".repeat(200_000)),
+        format!("x = {}", "{a=".repeat(60_000)),
+        format!("{}a = 1", "a.".repeat(120_000)),
+        format!("[{}a]", "a.".repeat(120_000)),
+        format!("[mcp.a.env]\nA = {{ {}a = 1 }}", "a.".repeat(100_000)),
+    ] {
+        write(root.path(), "library.toml", &format!("{MANIFEST}{text}\n"));
+        refused(root.path());
+    }
 }

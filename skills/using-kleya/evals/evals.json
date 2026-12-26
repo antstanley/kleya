@@ -40,7 +40,7 @@
       "id": 5,
       "name": "write-and-check-a-library",
       "prompt": "i want the same docs mcp server (https://mcp.example.com/docs, needs a bearer token) and our review skill in claude code and codex. can you set that up as a kleya library called team and put it on my node dev?",
-      "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, and run `kleya library check team`. Should say that this release cannot install a Library on a Node, and and has no command that stores or delivers the token, and must NOT invent `kleya library attach`, `kleya creds` or a `kleya launch` flag for it.",
+      "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, and run `kleya library check team`. Should say that this release cannot install a Library on a Node, and has no command that stores or delivers the token, and must NOT invent `kleya library attach`, `kleya creds` or a `kleya launch` flag for it.",
       "files": []
     }
   ]

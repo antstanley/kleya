@@ -229,6 +229,7 @@ mod tests {
             "metadata: {<<: {hooks: 1}}\n",
             "\"<<\": {hooks: 1}\n",
             "metadata: [{\"<<\": 1}]\n",
+            "license: &h hooks\n*h : 1\n",
             "name: a\n",
             "license: a\rhooks: 1\n",
             "license: a\u{85}hooks: 1\n",

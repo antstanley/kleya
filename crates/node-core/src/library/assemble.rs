@@ -93,6 +93,13 @@ pub fn assemble(
     parts.finish(manifest)
 }
 
+/// Whether Codex could read settings of a skill from the file: beside a `SKILL.md` at any depth, and
+/// also where case does not matter.
+fn is_codex_file(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path == "agents/openai.yaml" || path.ends_with("/agents/openai.yaml")
+}
+
 impl Parts {
     /// Add a skill, or each skill of a directory.
     fn add_skills(&mut self, item: &str, files: LibraryTree) -> Result<()> {
@@ -179,8 +186,8 @@ impl Parts {
                 self.notes.push(Note::new(&item, at));
             }
         }
-        if files.contains_key("agents/openai.yaml") {
-            let note = "agents/openai.yaml can declare MCP servers and settings to Codex";
+        for path in files.keys().filter(|path| is_codex_file(path)) {
+            let note = format!("{path} can declare MCP servers and settings to Codex");
             self.notes.push(Note::new(&item, note));
         }
         Ok(())
