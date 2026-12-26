@@ -81,7 +81,8 @@ env = {{ CHECK_TOKEN = {token} }}
     write(root / "skills/check-skill/SKILL.md", skill.format("check-skill"))
     plugin = root / "plugins/check"
     schemas = "https://agent-plugins.org/schemas/1.1.0/"
-    write(plugin / "plugin.json", json.dumps({"$schema": schemas + "plugin.schema.json", "name": "check"}))
+    manifest = {"$schema": schemas + "plugin.schema.json", "name": "check"}
+    write(plugin / "plugin.json", json.dumps(manifest))
     write(plugin / "skills/plugin-skill/SKILL.md", skill.format("plugin-skill"))
     entry = {
         "type": "stdio",

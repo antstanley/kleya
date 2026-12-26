@@ -298,6 +298,96 @@
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "envelope_b64"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "sealed" }, "envelope_b64": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "code", "message"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "error" }, "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled"] }, "message": { "type": "string", "minLength": 1 } } }
       ]
-    }
+    },
+    "HarnessId": {"enum": ["claude-code", "codex", "opencode", "grok", "antigravity"]},
+    "SkillName": {"type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
+    "LibraryServerName": {"type": "string", "maxLength": 32, "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
+    "LibraryLabel": {"description": "Key of a skill or plugin entry.", "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
+    "EnvName": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+    "HeaderName": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9]+([-_][A-Za-z0-9]+)*$"},
+    "CredentialRef": {
+      "description": "A session preset and one of its variables.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["credential", "variable"],
+      "properties": {
+        "credential": {"type": "string", "pattern": "^(github|aws|gcp|azure|cloudflare|mcp-[a-z0-9][a-z0-9-]{0,27})$"},
+        "variable": {"$ref": "#/$defs/EnvName"}
+      }
+    },
+    "LibraryServer": {
+      "description": "http is accepted for a loopback host only. bearer excludes an Authorization header.",
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["command"], "properties": {"command": {"type": "string", "minLength": 1, "maxLength": 256}, "args": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 4096}}, "env": {"type": "object", "propertyNames": {"$ref": "#/$defs/EnvName"}, "additionalProperties": {"anyOf": [{"type": "string", "maxLength": 4096}, {"$ref": "#/$defs/CredentialRef"}]}, "maxProperties": 64}, "cwd": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "floating": {"type": "boolean", "default": false}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["url"], "properties": {"url": {"type": "string", "pattern": "^https?://", "maxLength": 2048}, "headers": {"type": "object", "propertyNames": {"$ref": "#/$defs/HeaderName"}, "additionalProperties": {"anyOf": [{"type": "string", "maxLength": 4096}, {"$ref": "#/$defs/CredentialRef"}]}, "maxProperties": 32}, "bearer": {"$ref": "#/$defs/CredentialRef"}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}}
+      ]
+    },
+    "LibraryManifest": {
+      "description": "library.toml, shown as JSON.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "name"],
+      "properties": {
+        "version": {"const": 1},
+        "name": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"},
+        "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}},
+        "skills": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["path"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}}}, "default": {}},
+        "mcp": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"$ref": "#/$defs/LibraryServer"}, "maxProperties": 32, "default": {}},
+        "plugins": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["path"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "omit": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^(hooks|extensions|mcp\\..+)$"}}, "mcp": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": [], "properties": {"env": {"type": "object", "propertyNames": {"$ref": "#/$defs/EnvName"}, "additionalProperties": {"$ref": "#/$defs/CredentialRef"}}, "headers": {"type": "object", "propertyNames": {"$ref": "#/$defs/HeaderName"}, "additionalProperties": {"$ref": "#/$defs/CredentialRef"}}, "bearer": {"$ref": "#/$defs/CredentialRef"}, "floating": {"type": "boolean", "default": false}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}}}}}, "maxProperties": 32, "default": {}}
+      }
+    },
+    "LibraryIndex": {
+      "description": "First part of the bundle. skills maps each skill to its directory, skills/<name> or plugins/<label>/skills/<name>. harnesses is written out, also for a server that names none in the manifest. Object keys, files, plugins and harnesses are sorted by bytes and the JSON has no whitespace, so equal content gives equal bytes. plugin names the plugin of a server, whose command may then start with ./ and whose args, env and cwd may use its placeholders.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "name", "harnesses", "skills", "plugins", "servers", "files"],
+      "properties": {
+        "version": {"const": 1},
+        "name": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"},
+        "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}},
+        "skills": {"type": "object", "propertyNames": {"$ref": "#/$defs/SkillName"}, "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "maxProperties": 128},
+        "plugins": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/LibraryLabel"}},
+        "servers": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["server"], "properties": {"server": {"$ref": "#/$defs/LibraryServer"}, "plugin": {"$ref": "#/$defs/LibraryLabel"}}}, "maxProperties": 32},
+        "files": {"type": "array", "maxItems": 4096, "items": {"type": "object", "additionalProperties": false, "required": ["path", "size", "executable"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "size": {"type": "integer", "minimum": 0, "maximum": 16777216}, "executable": {"type": "boolean"}}}}
+      }
+    },
+    "LibraryPayload": {
+      "description": "The bundle. blake3 is the Library digest.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "blake3"],
+      "properties": {
+        "size": {"type": "integer", "minimum": 1, "maximum": 16777216},
+        "blake3": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}
+      }
+    },
+    "LibraryItem": {
+      "description": "item is the directory of a skill or the configuration file, below the home directory, and for an entry also # and its key.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "state"],
+      "properties": {
+        "item": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[ -~]+$"},
+        "state": {"enum": ["create", "update", "remove", "modified", "missing", "conflict"]}
+      }
+    },
+    "LibraryReport": {
+      "description": "name and digest are those of the Library that is attached when the request ends. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "digest", "outcome", "stale", "items", "items_total", "missing_commands", "credentials_needed", "credentials_expire"],
+      "properties": {
+        "name": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"}]},
+        "digest": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}]},
+        "outcome": {"enum": ["status", "planned", "unchanged", "changed", "refused"]},
+        "stale": {"type": "boolean"},
+        "items": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/LibraryItem"}},
+        "items_total": {"type": "integer", "minimum": 0},
+        "missing_commands": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/LibraryServerName"}},
+        "credentials_needed": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/LibraryVariable"}},
+        "credentials_expire": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]}
+      }
+    },
+    "LibraryVariable": {"type": "string", "maxLength": 180, "pattern": "^KLEYA_MCP_[A-Z0-9_]+$"}
   }
 }

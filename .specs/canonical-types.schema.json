@@ -32,6 +32,14 @@
       "minLength": 1,
       "maxLength": 32
     },
+    "LibraryName": {
+      "type": "string",
+      "description": "Name of a Library of skills, MCP servers and plugins.",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "not": {
+        "const": "kleya-library"
+      }
+    },
     "AlpnName": {
       "type": "string",
       "description": "Validated Kleya QUIC ALPN protocol identifier.",
@@ -894,14 +902,23 @@
       "type": "object",
       "default": {},
       "propertyNames": {
-        "enum": [
-          "git",
-          "github",
-          "agent",
-          "aws",
-          "gcp",
-          "azure",
-          "cloudflare"
+        "anyOf": [
+          {
+            "enum": [
+              "git",
+              "github",
+              "agent",
+              "aws",
+              "gcp",
+              "azure",
+              "cloudflare"
+            ]
+          },
+          {
+            "type": "string",
+            "description": "Preset that only the MCP servers of a Library use.",
+            "pattern": "^mcp-[a-z0-9][a-z0-9-]{0,27}$"
+          }
         ]
       },
       "additionalProperties": {

@@ -367,6 +367,7 @@ fn names_are_used_once_in_the_whole_library() {
 #[test]
 fn the_manifest_is_checked() {
     let entry = json!({ "path": "a" });
+    let server = json!({ "command": "a", "harnesses": ["grok"] });
     build(&json!({ "harnesses": ["grok", "codex"] }), None, None).unwrap();
     for bad in [
         json!({ "version": 2 }),
@@ -384,7 +385,7 @@ fn the_manifest_is_checked() {
         json!({ "plugins": { "a": { "path": "" } } }),
         json!({ "plugins": { "a": {} } }),
         json!({ "mcp": { "kleya-library": { "command": "a" } } }),
-        json!({ "harnesses": ["codex"], "mcp": { "a": { "command": "a", "harnesses": ["grok"] } } }),
+        json!({ "harnesses": ["codex"], "mcp": { "a": server } }),
     ] {
         assert!(build(&bad, None, None).is_err(), "{bad}");
     }
