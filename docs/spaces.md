@@ -101,7 +101,7 @@ kleya space mount work --ws main
 kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 ```
 
-`kleya space mount` auto-starts `kleya-spaced serve --space work` if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
+`kleya space mount` auto-starts `kleya-spaced serve --space work` with its own runtime directory if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
 - **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
 - **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,lookupcache=positive 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
 

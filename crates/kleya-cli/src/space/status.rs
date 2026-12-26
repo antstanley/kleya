@@ -9,7 +9,7 @@ use crate::{
     output,
 };
 use kleya_core::{Error, Result};
-use kleya_ipc::{spaces_state_dir, SYSTEM_RUNTIME_DIR};
+use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
@@ -18,19 +18,11 @@ use space_core::{
         WorkspaceName,
     },
 };
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
-
-/// Where the daemons that use `runtime_dir` have the state of Spaces.
-fn state_dir_beside(runtime_dir: &Path) -> PathBuf {
-    spaces_state_dir(runtime_dir == Path::new(SYSTEM_RUNTIME_DIR))
-}
+use std::io;
 
 /// What `store.json` says of a local store on this host. `None` means that there is no store.
 pub(super) fn retained_store(space: &SpaceName) -> Result<Option<LocalStoreRecord>> {
-    let state_dir = state_dir_beside(&resolve_runtime_paths()?.runtime_dir);
+    let state_dir = spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir);
     let store = LocalStoreRecord::store_dir(&state_dir, space);
     LocalStoreRecord::read(&store).map_err(super::map_space_err)
 }
@@ -328,16 +320,6 @@ mod tests {
         fakes::first_access,
         model::{GrantRole, IrohEndpointId, KeyId, WorkspaceFlushState},
     };
-
-    #[test]
-    fn a_store_is_looked_for_where_the_daemons_of_the_runtime_directory_keep_it() {
-        let node = PathBuf::from("/var/lib/kleya/spaces");
-        assert_eq!(state_dir_beside(Path::new("/run/kleya")), node);
-        for other in ["/run/kleya-other", "/run", "/tmp/kleya-1000"] {
-            assert_eq!(state_dir_beside(Path::new(other)), spaces_state_dir(false));
-            assert_ne!(state_dir_beside(Path::new(other)), node);
-        }
-    }
 
     #[test]
     fn a_grant_line_has_what_it_allows_and_its_end() {

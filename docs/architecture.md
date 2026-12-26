@@ -17,7 +17,7 @@ Your workstation runs the foreground `kleya` CLI, the headless `kleyad` Core dae
 - **Durable host identity:** Stored under `~/.config/kleya/daemon/` on workstations or `/var/lib/kleya/` on `--system-node` hosts (`identity`, `pqc_identity`, `lock`, and `binding.json` on Nodes).
 - **ALPN & `route_key` multiplexing:** Routes incoming QUIC connections by ALPN (`kleya/core/1` handled internally; `kleya/node/1` routed to `kleya-noded`; `kleya/space/1` multiplexed per-Space using an opaque `route_key`).
 - **Held-dial fairness & DoS defense:** Protects inbound dialing with source fairness and QUIC Retry validation. Until a peer is authenticated, it can send at most 64 KiB ahead, open one stream and occupy one place in a bounded queue, which it loses after 6 seconds (20 seconds for a Space peer). A source whose dials keep failing is ignored for up to a minute.
-- **Workstation auto-start & idle exit:** `kleya` auto-starts `kleyad` from trusted `bin_dir` on demand. On workstations (without `--system-node`), `kleyad` exits automatically after 15 minutes with no active sessions or registered capabilities.
+- **Workstation auto-start & idle exit:** `kleya` auto-starts `kleyad` from trusted `bin_dir` on demand. On workstations (without `--system-node`), `kleyad` exits automatically after 15 minutes with no active sessions or registered capabilities. On a Node, `kleya` never starts or stops `kleyad`, which belongs to systemd: if it does not answer in `/run/kleya`, `kleya` waits up to 10 seconds for it to come back.
 - **FD hygiene:** Before building its Tokio runtime, `kleyad` closes every inherited file descriptor above stderr (`fd > 2`) so no stray handles leak into daemon sockets.
 
 ## Tier 1 capabilities (`AF_UNIX` capability bus)
