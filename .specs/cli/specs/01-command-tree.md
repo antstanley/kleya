@@ -63,7 +63,7 @@ kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]...
 
 **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a bucket for Spaces unless `--delete-space-bucket` names it, and never one that holds anything: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and refuses the two `--delete-*` flags. A resource that the operator names and that does not exist is a `keep` step that says so.
 
-**The way back.** At the end, `teardown` prints the `setup` command that makes again what was removed.
+**The way back.** At the end, `teardown` prints the `setup` command that makes again what was removed. It does so also after a failure or SIGINT once something is gone, because the next plan no longer has it.
 
 **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. `pending` stands for a step whose end `kleya` did not learn. If nobody could be asked, `result` is `planned`. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 

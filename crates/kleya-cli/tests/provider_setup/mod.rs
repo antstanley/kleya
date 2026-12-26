@@ -518,8 +518,16 @@ fn a_teardown_that_fails_says_what_is_gone_and_how_to_go_on() {
         !stderr.contains("not removed:"),
         "only at the end: {stderr}"
     );
+    // The next plan has no trace of what is gone.
+    assert!(stderr.contains("then run: kleya launch"), "{stderr}");
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(states(&report), [("policy", "done"), ("role", "failed")]);
+
+    let lab = removable();
+    lab.fail("policy", "provider", "access denied");
+    let (_, _, stderr) = lab.tear_down(&[&PIN[..], &["--yes"]].concat());
+    let back = stderr.contains("then run: kleya launch");
+    assert!(!back, "nothing is gone: {stderr}");
 }
 
 #[test]

@@ -155,6 +155,12 @@ pub async fn run(
     let _ = client.shutdown().await;
     if let (Err(_), SetupResult::Failed | SetupResult::Cancelled) = (&ended, report.result) {
         output::hint(way_on(&asked, cli, &report));
+        // The next plan does not have what is gone, so nothing later could name the way back.
+        if direction == SetupDirection::Teardown && done_steps(&report) > 0 {
+            for line in &report.plan.next {
+                output::hint(line);
+            }
+        }
     }
     let printed = if asked.json {
         print_json_data(&report)
@@ -477,10 +483,14 @@ async fn carry_out(
     }
 }
 
+fn done_steps(report: &SetupReport) -> usize {
+    let done = |outcome: &&SetupStepOutcome| outcome.state == SetupStepState::Done;
+    report.outcomes.iter().filter(done).count()
+}
+
 /// What is there after a step that did not end well, and the command that goes on.
 fn way_on(asked: &Asked, cli: &Cli, report: &SetupReport) -> String {
-    let done = |outcome: &&SetupStepOutcome| outcome.state == SetupStepState::Done;
-    let done = report.outcomes.iter().filter(done).count();
+    let done = done_steps(report);
     let all = report.outcomes.len();
     let what = match report.direction {
         SetupDirection::Setup => format!("{} are made, and they stay", counted(all, "change")),

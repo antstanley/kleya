@@ -419,7 +419,7 @@ Kleya never empties a bucket. If you need none of the Spaces in it any more, del
 
 Kleya removes only what has its tags. Everything else of its name stays, and the plan names it. If somebody added a policy to the role, or uses the role in another instance profile, the plan has a `conflict` with the command that resolves it, and nothing is removed.
 
-**It was a mistake.** The command prints the setup that brings everything back. Only a deleted bucket comes back empty.
+**It was a mistake.** The command prints the setup that brings everything back, also if it stops part way. Only a deleted bucket comes back empty.
 
 ### Take one access from the Nodes
 
