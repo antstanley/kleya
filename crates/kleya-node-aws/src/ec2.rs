@@ -7,10 +7,13 @@
 use crate::{
     bootstrap::render_encoded_user_data,
     config::{check_disk_gib, AwsProviderConfig},
+    limits::{IAM_PROPAGATION_SECONDS_MAX, SECURITY_GROUP_VISIBLE_SECONDS_MAX},
     mapping::map_instance,
+    patience::Patience,
     purchase::Purchase,
     refusal::{classify, Wanted},
     run_request::{self, RunPlan},
+    setup::Setup,
     spot::has_ended,
     AwsPluginError, Result,
 };
@@ -44,6 +47,9 @@ pub struct AwsEc2Provider {
     pub region: String,
     /// Provider scope label (`<account>/<region>` or `<region>`).
     pub scope: String,
+    /// The resources that a setup made in this account and region. `None` if AWS does not say
+    /// which account that is.
+    pub setup: Option<Setup>,
 }
 
 /// Where an instance starts.
@@ -81,19 +87,13 @@ fn filter(key: &str, value: &str) -> e::Filter {
     e::Filter::builder().name(key).values(value).build()
 }
 
-fn resolve_enrollment_profile_arn(enrollment: Enrollment) -> Result<Option<String>> {
-    if enrollment != Enrollment::Secret {
-        return Ok(None);
-    }
-    let arn = std::env::var("KLEYA_AWS_ENROLLMENT_PROFILE_ARN").map_err(|_| {
-        AwsPluginError::ConfigInvalid("missing KLEYA_AWS_ENROLLMENT_PROFILE_ARN".into())
-    })?;
-    if arn.is_empty() {
-        return Err(AwsPluginError::ConfigInvalid(
-            "empty KLEYA_AWS_ENROLLMENT_PROFILE_ARN".into(),
-        ));
-    }
-    Ok(Some(arn))
+/// Whether EC2 refused a launch because it does not know the instance profile, or the role in it,
+/// yet. IAM needs some seconds to tell it.
+fn profile_unseen(err: &SdkError<RunInstancesError>) -> bool {
+    let text = err.message().unwrap_or_default();
+    has_code(err, "InvalidParameterValue")
+        && (text.contains("Invalid IAM Instance Profile")
+            || text.contains("has no associated IAM Roles"))
 }
 
 pub(crate) fn has_code<E, R>(err: &SdkError<E, R>, code: &str) -> bool
@@ -404,7 +404,11 @@ impl AwsEc2Provider {
     /// # Errors
     ///
     /// Returns [`AwsPluginError::ConfigInvalid`] if an existing group permits ingress.
-    pub async fn ensure_service_security_group(&self, vpc: &str) -> Result<SecurityGroupId> {
+    pub async fn ensure_service_security_group(
+        &self,
+        vpc: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SecurityGroupId> {
         if let Some(group) = self
             .find_service_group(SERVICE_SECURITY_GROUP_NAME, vpc)
             .await?
@@ -417,9 +421,9 @@ impl AwsEc2Provider {
             .vpc_id(vpc)
             .group_name(SERVICE_SECURITY_GROUP_NAME)
             .description("Kleya outbound-only service")
-            .tag_specifications(run_request::tags_of(
-                e::ResourceType::SecurityGroup,
+            .tag_specifications(run_request::group_tags(
                 SERVICE_SECURITY_GROUP_NAME,
+                &self.region,
             ))
             .send()
             .await;
@@ -428,11 +432,37 @@ impl AwsEc2Provider {
                 return Err(AwsPluginError::sdk(err));
             }
         }
-        self.find_service_group(SERVICE_SECURITY_GROUP_NAME, vpc)
-            .await?
-            .ok_or(AwsPluginError::MissingField(
-                "service security group after creation",
-            ))
+        // EC2 does not show a new group at once.
+        let patience = Patience::of(SECURITY_GROUP_VISIBLE_SECONDS_MAX, cancel);
+        loop {
+            let found = self.find_service_group(SERVICE_SECURITY_GROUP_NAME, vpc);
+            if let Some(group) = found.await? {
+                return Ok(group);
+            }
+            if !patience.again().await? {
+                return Err(AwsPluginError::MissingField(
+                    "service security group after creation",
+                ));
+            }
+        }
+    }
+
+    /// The instance profile for a launch, which gives a Node the right to open its secret.
+    async fn enrollment_profile(
+        &self,
+        enrollment: Enrollment,
+        cfg: &AwsProviderConfig,
+    ) -> Result<Option<String>> {
+        if enrollment != Enrollment::Secret {
+            return Ok(None);
+        }
+        if let Some(configured) = &cfg.instance_profile_arn {
+            return Ok(Some(configured.clone()));
+        }
+        // The tags are read again here: this is where a Node gets the rights of the role.
+        let setup = self.setup.as_ref();
+        let setup = setup.ok_or(AwsPluginError::MissingField("sts.account"))?;
+        Ok(Some(setup.enrollment().await?.profile_arn))
     }
 
     /// Launch (or dry-run plan) an EC2 Node with encrypted root EBS, `IMDSv2` required,
@@ -445,6 +475,7 @@ impl AwsEc2Provider {
         &self,
         spec: &NodeLaunchSpec,
         cfg: &AwsProviderConfig,
+        cancel: &CancellationToken,
     ) -> Result<LaunchOutcome> {
         spec.validate()?;
         cfg.validate()?;
@@ -457,7 +488,7 @@ impl AwsEc2Provider {
             .await?;
         let placement = self.resolve_placement(cfg).await?;
         let instance_type = spec.instance_type.as_deref().unwrap_or(&cfg.instance_type);
-        let profile_arn = resolve_enrollment_profile_arn(spec.enrollment)?;
+        let profile_arn = self.enrollment_profile(spec.enrollment, cfg).await?;
 
         if spec.dry_run {
             let root_dev = root_mapping.device_name().unwrap_or("root");
@@ -480,16 +511,25 @@ impl AwsEc2Provider {
             instance_type,
             purchase,
             subnet_id: placement.subnet.as_str(),
-            security_group: self.ensure_service_security_group(&placement.vpc).await?,
+            security_group: self
+                .ensure_service_security_group(&placement.vpc, cancel)
+                .await?,
             root_mapping,
             profile_arn,
             user_data_b64,
         };
-        self.start(plan, &placement.zone).await
+        self.start(plan, &placement.zone, cancel).await
     }
 
     /// Start the instance. A failure says whether one can run all the same.
-    async fn start(&self, plan: RunPlan<'_>, zone: &str) -> Result<LaunchOutcome> {
+    ///
+    /// Repeating the request is safe: it was refused, and it has the same client token.
+    async fn start(
+        &self,
+        plan: RunPlan<'_>,
+        zone: &str,
+        cancel: &CancellationToken,
+    ) -> Result<LaunchOutcome> {
         let wanted = Wanted {
             instance_type: plan.instance_type,
             purchase: plan.purchase,
@@ -497,10 +537,16 @@ impl AwsEc2Provider {
             zone,
             name: plan.name,
         };
-        let out = run_request::build(&self.ec2, plan)
-            .send()
-            .await
-            .map_err(|err| launch_failure(err, &wanted))?;
+        let with_profile = plan.profile_arn.is_some();
+        let request = run_request::build(&self.ec2, plan);
+        let patience = Patience::of(IAM_PROPAGATION_SECONDS_MAX, cancel);
+        let out = loop {
+            match request.clone().send().await {
+                Ok(out) => break out,
+                Err(err) if with_profile && profile_unseen(&err) && patience.again().await? => {}
+                Err(err) => return Err(launch_failure(err, &wanted)),
+            }
+        };
         let [instance] = out.instances() else {
             return Err(maybe_started(AwsPluginError::MissingField(
                 "exactly one launched instance",

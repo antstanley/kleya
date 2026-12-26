@@ -11,6 +11,8 @@ use kleya_node_aws::{
 use node_core::{ArtifactTarget, NodeLaunchSpec, ProviderErrorCode, ReleaseArtifact};
 use serde_json::json;
 use std::fmt::Write as _;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 const GROUP: &str = "<securityGroupInfo><item><groupId>sg-0123456789abcdef0</groupId>\
     <vpcId>vpc-0123456789abcdef0</vpcId><ipPermissionsEgress><item><ipProtocol>-1</ipProtocol>\
@@ -96,7 +98,8 @@ async fn launch(
     spec: &NodeLaunchSpec,
     cfg: &AwsProviderConfig,
 ) -> Result<LaunchOutcome, AwsPluginError> {
-    fake.provider().launch(spec, cfg).await
+    let cancel = CancellationToken::new();
+    fake.provider().launch(spec, cfg, &cancel).await
 }
 
 /// One parameter for each line, without the bootstrap script, which has snapshots of its own.
@@ -314,4 +317,89 @@ async fn a_price_that_is_too_low_names_the_request_that_can_stay_open() {
         }
         assert!(text.contains("SpotMaxPriceTooLow"), "cut: {text}");
     }
+}
+
+/// The calls of a launch that finds its new group at the attempt after `misses` others.
+fn late_group(misses: usize) -> Vec<(&'static str, Answer)> {
+    let mut calls = script(reply(INSTANCE));
+    let missing = ("DescribeSecurityGroups", reply("<securityGroupInfo/>"));
+    let made = ("CreateSecurityGroup", reply("<groupId>sg-0</groupId>"));
+    let unseen = std::iter::repeat_n(missing.clone(), misses);
+    calls.splice(2..2, [missing, made].into_iter().chain(unseen));
+    calls
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_security_group_may_take_half_a_minute_to_show() {
+    // An attempt each 2 s: the sixteenth is made after exactly 30 s.
+    let fake = FakeEc2::answering(late_group(15));
+    let start = Instant::now();
+    launch(&fake, &spec(), &config()).await.unwrap();
+    assert_eq!(start.elapsed().as_secs(), 30);
+    fake.calls();
+
+    let mut calls = late_group(16);
+    calls.truncate(calls.len() - 2);
+    let fake = FakeEc2::answering(calls);
+    let err = launch(&fake, &spec(), &config()).await.unwrap_err();
+    assert_eq!(err.code(), ProviderErrorCode::Provider);
+    fake.calls();
+}
+
+const UNSEEN_PROFILE: Answer = Answer::Because(
+    "InvalidParameterValue",
+    "Value (arn) for parameter iamInstanceProfile.arn is invalid. Invalid IAM Instance Profile ARN",
+);
+
+/// A launch whose secret needs the instance profile that the configuration names.
+fn with_profile() -> (NodeLaunchSpec, AwsProviderConfig) {
+    let mut cfg = config();
+    cfg.enrollment_key_arn = Some("arn:aws:kms:eu-west-1:111122223333:key/k-1".into());
+    cfg.instance_profile_arn = Some("arn:aws:iam::111122223333:instance-profile/own".into());
+    let artifacts = &mut cfg.artifacts;
+    for binaries in [&mut artifacts.arm64, &mut artifacts.x86_64] {
+        let binaries = binaries.as_mut().unwrap();
+        binaries.kleya_enroll_aws = Some(binaries.kleyad.clone());
+    }
+    let mut spec = spec();
+    spec.enrollment = Enrollment::Secret;
+    spec.delivery_key.clone_from(&cfg.enrollment_key_arn);
+    (spec, cfg)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_launch_waits_for_a_new_instance_profile_with_the_same_token() {
+    for (refusals, starts) in [(1, true), (30, true), (31, false)] {
+        let mut calls = script(reply(INSTANCE));
+        let unseen = std::iter::repeat_n(("RunInstances", UNSEEN_PROFILE), refusals);
+        calls.splice(3..3, unseen);
+        if !starts {
+            calls.pop();
+        }
+        let fake = FakeEc2::answering(calls);
+        let (spec, cfg) = with_profile();
+        let outcome = launch(&fake, &spec, &cfg).await;
+        assert_eq!(outcome.is_ok(), starts, "{refusals}: {outcome:?}");
+        let mut runs = fake.calls();
+        runs.retain(|call| call["Action"] == "RunInstances");
+        assert_eq!(runs.len(), refusals + usize::from(starts));
+        assert!(runs.windows(2).all(|two| two[0] == two[1]), "one request");
+        assert_eq!(
+            runs[0]["IamInstanceProfile.Arn"],
+            "arn:aws:iam::111122223333:instance-profile/own"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_wrong_parameter_is_not_tried_again() {
+    let wrong = Answer::Because("InvalidParameterValue", "the subnet is wrong");
+    let fake = FakeEc2::answering(script(wrong));
+    let (spec, cfg) = with_profile();
+    assert!(launch(&fake, &spec, &cfg).await.is_err());
+    // Without a profile, its error can only come from something else.
+    let without = FakeEc2::answering(script(UNSEEN_PROFILE));
+    let refused = launch(&without, &self::spec(), &config()).await;
+    assert!(refused.is_err());
+    assert_eq!((fake.calls().len(), without.calls().len()), (4, 4));
 }

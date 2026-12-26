@@ -185,7 +185,7 @@ const _: () = assert!(BUS_WRITE_TIMEOUT_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS > 0);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
 const _: () = assert!(SETUP_STEP_POLL_SECONDS > 0);
-const _: () = assert!(SETUP_STEP_WAIT_SECONDS_MAX % SETUP_STEP_POLL_SECONDS == 0);
+const _: () = assert!(SETUP_STEP_WAIT_SECONDS_MAX.is_multiple_of(SETUP_STEP_POLL_SECONDS));
 const _: () = assert!(SPACE_GRANTS_MAX < SETUP_STEPS_MAX);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
 

@@ -24,6 +24,9 @@ pub enum AwsPluginError {
     /// Operation was cancelled via RPC `cancel` or SIGINT.
     #[error("{0}")]
     Cancelled(String),
+    /// A resource is no longer as it was when a plan was shown.
+    #[error("{0}")]
+    Conflict(String),
     /// Expected field missing on an otherwise successful AWS SDK response.
     #[error("missing field in AWS response: {0}")]
     MissingField(&'static str),
@@ -87,6 +90,7 @@ impl AwsPluginError {
             Self::Timeout(_) => ProviderErrorCode::Timeout,
             Self::Unmanaged(_) => ProviderErrorCode::Unmanaged,
             Self::Cancelled(_) => ProviderErrorCode::Cancelled,
+            Self::Conflict(_) => ProviderErrorCode::Conflict,
             Self::Capacity(_) => ProviderErrorCode::Capacity,
             Self::Quota(_) => ProviderErrorCode::Quota,
             Self::Unfinished { source, .. } => source.code(),
@@ -181,6 +185,10 @@ mod tests {
         assert_eq!(
             AwsPluginError::Cancelled("ctrl-c".into()).code(),
             ProviderErrorCode::Cancelled
+        );
+        assert_eq!(
+            AwsPluginError::Conflict("changed".into()).code(),
+            ProviderErrorCode::Conflict
         );
         assert_eq!(
             AwsPluginError::MissingField("id").code(),

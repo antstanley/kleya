@@ -18,3 +18,15 @@ pub const SPOT_REQUEST_VISIBLE_SECONDS: i64 = 300;
 const _: () = assert!(EC2_DISK_GIB_MIN < DISK_GIB_DEFAULT);
 const _: () = assert!(DISK_GIB_DEFAULT < EC2_DISK_GIB_MAX);
 const _: () = assert!(EC2_DISK_GIB_MAX <= NODE_DISK_GIB_MAX);
+/// Wait for a new role or instance profile to be visible to the rest of AWS, in seconds.
+pub const IAM_PROPAGATION_SECONDS_MAX: u64 = 60;
+/// Wait for a new security group to be shown, in seconds.
+pub const SECURITY_GROUP_VISIBLE_SECONDS_MAX: u64 = 30;
+/// Days until KMS deletes a key that kleya gives up. It can be saved until then.
+pub const KMS_DELETION_WINDOW_DAYS: i32 = 30;
+/// Most customer keys that KMS allows in one account and region.
+pub const KMS_KEYS_MAX: usize = 100_000;
+
+const _: () = assert!(SECURITY_GROUP_VISIBLE_SECONDS_MAX <= IAM_PROPAGATION_SECONDS_MAX);
+// What KMS accepts.
+const _: () = assert!(KMS_DELETION_WINDOW_DAYS >= 7 && KMS_DELETION_WINDOW_DAYS <= 30);

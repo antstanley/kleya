@@ -8,6 +8,8 @@ use crate::{
     config::AwsProviderConfig,
     ec2::{AwsEc2Provider, LaunchOutcome},
     enrollment::{self, SealRequest},
+    identity,
+    setup::{self, Place, Prepared, Setup},
     AwsPluginError, Result,
 };
 use async_trait::async_trait;
@@ -15,7 +17,7 @@ use kleya_core::remote::Enrollment;
 use node_core::{
     decode_rpc_line, encode_rpc_line, NodeKind, NodeLaunchSpec, NodeProviderInfo,
     NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
-    FRAME_MAX, NODE_PROVIDER_PROTOCOL,
+    SetupPlan, SetupSpec, SetupStepOutcome, SetupStepState, FRAME_MAX, NODE_PROVIDER_PROTOCOL,
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
@@ -56,7 +58,11 @@ pub trait NodeProviderBackend: Send + Sync + 'static {
     ) -> Result<(String, String)>;
 
     /// Launch or dry-run plan a Node.
-    async fn launch(&self, spec: &NodeLaunchSpec) -> Result<LaunchOutcome>;
+    async fn launch(
+        &self,
+        spec: &NodeLaunchSpec,
+        cancel: &CancellationToken,
+    ) -> Result<LaunchOutcome>;
 
     /// Poll a Node until `Running`.
     async fn wait_running(
@@ -97,27 +103,50 @@ pub trait NodeProviderBackend: Send + Sync + 'static {
 
     /// Seal a 32-byte enrollment secret for a workload host.
     async fn enrollment_seal(&self, params: &EnrollmentSealParams<'_>) -> Result<String>;
+
+    /// Read what exists in the account, plan a setup, and keep the plan for its steps.
+    async fn setup_plan(
+        &self,
+        spec: &SetupSpec,
+        provider_config: &serde_json::Value,
+    ) -> Result<SetupPlan>;
+
+    /// Carry out one step of the plan that was made last.
+    async fn setup_step(&self, step: &str, cancel: &CancellationToken) -> Result<SetupStepOutcome>;
 }
 
 /// Live AWS SDK implementation of [`NodeProviderBackend`].
 #[derive(Debug, Default)]
-pub struct AwsBackend;
+pub struct AwsBackend {
+    /// The plan that was returned last.
+    prepared: tokio::sync::Mutex<Option<Prepared>>,
+}
 
 impl AwsBackend {
-    async fn build_ec2(cfg: &AwsProviderConfig) -> (aws_config::SdkConfig, AwsEc2Provider) {
+    async fn sdk(cfg: &AwsProviderConfig) -> aws_config::SdkConfig {
         let endpoint = cfg.effective_endpoint_url();
-        let sdk = load_sdk_config(&cfg.region, endpoint.as_deref(), cfg.profile.as_deref()).await;
-        let scope = match enrollment::resolve_account(&sdk).await {
-            Ok(account) => format!("{account}/{}", cfg.region),
-            Err(_) => cfg.region.clone(),
+        load_sdk_config(&cfg.region, endpoint.as_deref(), cfg.profile.as_deref()).await
+    }
+
+    /// The EC2 provider for `cfg`. If the account is pinned, nothing but it is asked for before
+    /// it is known to be the right one.
+    async fn build_ec2(cfg: &AwsProviderConfig) -> Result<AwsEc2Provider> {
+        let sdk = Self::sdk(cfg).await;
+        let setup = match identity::resolve(&sdk, cfg.account_id.as_deref()).await {
+            Ok(identity) => Some(Setup::new(&sdk, Place::of(&identity, &cfg.region))),
+            Err(err) if cfg.account_id.is_some() => return Err(err),
+            Err(_) => None,
         };
-        let provider = AwsEc2Provider {
+        let scope = setup
+            .as_ref()
+            .map_or_else(|| cfg.region.clone(), |setup| setup.place().scope());
+        Ok(AwsEc2Provider {
             ec2: aws_sdk_ec2::Client::new(&sdk),
             ssm: aws_sdk_ssm::Client::new(&sdk),
             region: cfg.region.clone(),
             scope,
-        };
-        (sdk, provider)
+            setup,
+        })
     }
 }
 
@@ -138,15 +167,17 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<(String, String)> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let endpoint = cfg.effective_endpoint_url();
-        let sdk = load_sdk_config(&cfg.region, endpoint.as_deref(), cfg.profile.as_deref()).await;
-        enrollment::preflight(&sdk, &cfg.region).await
+        enrollment::preflight(&Self::sdk(&cfg).await, &cfg).await
     }
 
-    async fn launch(&self, spec: &NodeLaunchSpec) -> Result<LaunchOutcome> {
+    async fn launch(
+        &self,
+        spec: &NodeLaunchSpec,
+        cancel: &CancellationToken,
+    ) -> Result<LaunchOutcome> {
         let cfg = AwsProviderConfig::from_value(&spec.provider_config)?;
-        let (_, provider) = Self::build_ec2(&cfg).await;
-        provider.launch(spec, &cfg).await
+        let provider = Self::build_ec2(&cfg).await?;
+        provider.launch(spec, &cfg, cancel).await
     }
 
     async fn wait_running(
@@ -157,7 +188,7 @@ impl NodeProviderBackend for AwsBackend {
         cancel: &CancellationToken,
     ) -> Result<ProviderNode> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let (_, provider) = Self::build_ec2(&cfg).await;
+        let provider = Self::build_ec2(&cfg).await?;
         provider.wait_running(node_id, timeout, cancel).await
     }
 
@@ -167,7 +198,7 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<Vec<ProviderNode>> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let (_, provider) = Self::build_ec2(&cfg).await;
+        let provider = Self::build_ec2(&cfg).await?;
         provider.list(name).await
     }
 
@@ -177,7 +208,7 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<ProviderNode> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let (_, provider) = Self::build_ec2(&cfg).await;
+        let provider = Self::build_ec2(&cfg).await?;
         provider.describe(node_id).await
     }
 
@@ -187,7 +218,7 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<Vec<ProviderNode>> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let (_, provider) = Self::build_ec2(&cfg).await;
+        let provider = Self::build_ec2(&cfg).await?;
         provider.find_by_nonce(launch_nonce).await
     }
 
@@ -197,18 +228,18 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<()> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        let (_, provider) = Self::build_ec2(&cfg).await;
+        let provider = Self::build_ec2(&cfg).await?;
         provider.terminate(node_id).await
     }
 
     async fn enrollment_seal(&self, params: &EnrollmentSealParams<'_>) -> Result<String> {
         let cfg = AwsProviderConfig::from_value(params.provider_config)?;
-        let endpoint = cfg.effective_endpoint_url();
-        let sdk = load_sdk_config(&cfg.region, endpoint.as_deref(), cfg.profile.as_deref()).await;
+        let sdk = Self::sdk(&cfg).await;
         enrollment::seal(
             &sdk,
             &SealRequest {
                 region: &cfg.region,
+                account_id: cfg.account_id.as_deref(),
                 delivery_key: params.delivery_key,
                 host_id: params.host_id.as_str(),
                 nonce: params.nonce,
@@ -218,6 +249,29 @@ impl NodeProviderBackend for AwsBackend {
             },
         )
         .await
+    }
+
+    async fn setup_plan(
+        &self,
+        spec: &SetupSpec,
+        provider_config: &serde_json::Value,
+    ) -> Result<SetupPlan> {
+        // Whatever happens, no step of an older plan can follow.
+        let mut kept = self.prepared.lock().await;
+        *kept = None;
+        let cfg = AwsProviderConfig::from_value(provider_config)?;
+        let (prepared, plan) = setup::prepare(&Self::sdk(&cfg).await, spec, &cfg).await?;
+        *kept = Some(prepared);
+        Ok(plan)
+    }
+
+    async fn setup_step(&self, step: &str, cancel: &CancellationToken) -> Result<SetupStepOutcome> {
+        let kept = self.prepared.lock().await;
+        let prepared = kept.as_ref().ok_or_else(|| {
+            AwsPluginError::ConfigInvalid("ask for a setup-plan before its steps".into())
+        })?;
+        prepared.step(step, cancel).await?;
+        Ok(SetupStepOutcome::new(step, SetupStepState::Done, None))
     }
 }
 
@@ -318,8 +372,9 @@ async fn execute_launch(
     backend: &dyn NodeProviderBackend,
     id: u64,
     spec: &NodeLaunchSpec,
+    cancel: &CancellationToken,
 ) -> NodeProviderResponse {
-    match backend.launch(spec).await {
+    match backend.launch(spec, cancel).await {
         Ok(LaunchOutcome::DryRun(summary)) => NodeProviderResponse::Launched {
             id,
             dry_run_summary: Some(summary),
@@ -330,6 +385,66 @@ async fn execute_launch(
             dry_run_summary: None,
             node: Some(node),
         },
+        Err(err) => error_response(id, &err),
+    }
+}
+
+async fn execute_seal(
+    backend: &dyn NodeProviderBackend,
+    req: NodeProviderRequest,
+) -> NodeProviderResponse {
+    let id = req.id();
+    let NodeProviderRequest::EnrollmentSeal {
+        delivery_key,
+        host_id,
+        nonce,
+        controller,
+        node_endpoint,
+        mut secret_b64,
+        provider_config,
+        ..
+    } = req
+    else {
+        let other = AwsPluginError::ConfigInvalid("not an enrollment-seal request".into());
+        return error_response(id, &other);
+    };
+    let params = EnrollmentSealParams {
+        delivery_key: &delivery_key,
+        host_id: &host_id,
+        nonce: &nonce,
+        controller: &controller,
+        node_endpoint: &node_endpoint,
+        secret_b64: &secret_b64,
+        provider_config: &provider_config,
+    };
+    let outcome = backend.enrollment_seal(&params).await;
+    secret_b64.zeroize();
+    match outcome {
+        Ok(envelope_b64) => NodeProviderResponse::Sealed { id, envelope_b64 },
+        Err(err) => error_response(id, &err),
+    }
+}
+
+async fn execute_setup_plan(
+    backend: &dyn NodeProviderBackend,
+    id: u64,
+    spec: &SetupSpec,
+    provider_config: &serde_json::Value,
+) -> NodeProviderResponse {
+    match backend.setup_plan(spec, provider_config).await {
+        Ok(plan) => NodeProviderResponse::SetupPlan { id, plan },
+        Err(err) => error_response(id, &err),
+    }
+}
+
+async fn execute_setup_step(
+    backend: &dyn NodeProviderBackend,
+    id: u64,
+    step: &str,
+    cancel: &CancellationToken,
+) -> NodeProviderResponse {
+    match backend.setup_step(step, cancel).await {
+        Ok(outcome) => NodeProviderResponse::SetupStep { id, outcome },
         Err(err) => error_response(id, &err),
     }
 }
@@ -356,7 +471,7 @@ async fn execute_request(
             Err(err) => error_response(id, &err),
         },
         NodeProviderRequest::Launch { spec, .. } => {
-            execute_launch(backend.as_ref(), id, &spec).await
+            execute_launch(backend.as_ref(), id, &spec, &cancel).await
         }
         NodeProviderRequest::WaitRunning {
             node_id,
@@ -405,33 +520,16 @@ async fn execute_request(
             Ok(()) => NodeProviderResponse::Ok { id },
             Err(err) => error_response(id, &err),
         },
-        NodeProviderRequest::EnrollmentSeal {
-            delivery_key,
-            host_id,
-            nonce,
-            controller,
-            node_endpoint,
-            mut secret_b64,
+        req @ NodeProviderRequest::EnrollmentSeal { .. } => {
+            execute_seal(backend.as_ref(), req).await
+        }
+        NodeProviderRequest::SetupPlan {
+            spec,
             provider_config,
             ..
-        } => {
-            let outcome = {
-                let params = EnrollmentSealParams {
-                    delivery_key: &delivery_key,
-                    host_id: &host_id,
-                    nonce: &nonce,
-                    controller: &controller,
-                    node_endpoint: &node_endpoint,
-                    secret_b64: &secret_b64,
-                    provider_config: &provider_config,
-                };
-                backend.enrollment_seal(&params).await
-            };
-            secret_b64.zeroize();
-            match outcome {
-                Ok(envelope_b64) => NodeProviderResponse::Sealed { id, envelope_b64 },
-                Err(err) => error_response(id, &err),
-            }
+        } => execute_setup_plan(backend.as_ref(), id, &spec, &provider_config).await,
+        NodeProviderRequest::SetupStep { step, .. } => {
+            execute_setup_step(backend.as_ref(), id, &step, &cancel).await
         }
         NodeProviderRequest::Cancel { .. } => NodeProviderResponse::Ok { id },
     }
@@ -720,7 +818,11 @@ mod tests {
             ))
         }
 
-        async fn launch(&self, spec: &NodeLaunchSpec) -> Result<LaunchOutcome> {
+        async fn launch(
+            &self,
+            spec: &NodeLaunchSpec,
+            _: &CancellationToken,
+        ) -> Result<LaunchOutcome> {
             if spec.dry_run {
                 Ok(LaunchOutcome::DryRun(format!("dry-run {}", spec.name)))
             } else {
@@ -777,6 +879,19 @@ mod tests {
 
         async fn enrollment_seal(&self, _: &EnrollmentSealParams<'_>) -> Result<String> {
             Ok("c2VhbGVk".into())
+        }
+
+        async fn setup_plan(&self, _: &SetupSpec, _: &serde_json::Value) -> Result<SetupPlan> {
+            Ok(SetupPlan {
+                scope: "123456789012/eu-west-1".into(),
+                caller: "arn:aws:iam::123456789012:user/test".into(),
+                steps: Vec::new(),
+                next: Vec::new(),
+            })
+        }
+
+        async fn setup_step(&self, step: &str, _: &CancellationToken) -> Result<SetupStepOutcome> {
+            Ok(SetupStepOutcome::new(step, SetupStepState::Done, None))
         }
     }
 
@@ -872,6 +987,17 @@ mod tests {
                 node_id: ProviderNodeId::new("i-0123456789abcdef0").unwrap(),
                 provider_config: json!({}),
             },
+            NodeProviderRequest::SetupPlan {
+                id: 11,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                spec: SetupSpec::setup(None, Vec::new()),
+                provider_config: json!({}),
+            },
+            NodeProviderRequest::SetupStep {
+                id: 12,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                step: "node-role".into(),
+            },
         ];
 
         let mut input = String::new();
@@ -896,7 +1022,7 @@ mod tests {
         let text = String::from_utf8(output).unwrap();
         let responses: Vec<NodeProviderResponse> =
             text.lines().map(|l| decode_rpc_line(l).unwrap()).collect();
-        assert_eq!(responses.len(), 10);
+        assert_eq!(responses.len(), 12);
         assert!(matches!(
             responses[0],
             NodeProviderResponse::ProviderInfo { id: 1, .. }
@@ -942,6 +1068,14 @@ mod tests {
             NodeProviderResponse::Sealed { id: 9, .. }
         ));
         assert!(matches!(responses[9], NodeProviderResponse::Ok { id: 10 }));
+        assert!(matches!(
+            responses[10],
+            NodeProviderResponse::SetupPlan { id: 11, .. }
+        ));
+        assert!(matches!(
+            &responses[11],
+            NodeProviderResponse::SetupStep { id: 12, outcome } if outcome.id == "node-role"
+        ));
     }
 
     #[tokio::test]

@@ -1,0 +1,37 @@
+---
+source: crates/kleya-node-aws/src/setup/plan_tests.rs
+expression: policies
+---
+{
+  "enroll": {
+    "Statement": [
+      {
+        "Action": "kms:Decrypt",
+        "Condition": {
+          "Null": {
+            "ec2:SourceInstanceArn": "false"
+          },
+          "StringEquals": {
+            "kms:EncryptionContext:instance": "${ec2:SourceInstanceArn}",
+            "kms:EncryptionContext:purpose": "kleya/enroll/1"
+          }
+        },
+        "Effect": "Allow",
+        "Resource": "arn:aws:kms:eu-west-1:111122223333:key/k-1"
+      }
+    ],
+    "Version": "2012-10-17"
+  },
+  "trust": {
+    "Statement": [
+      {
+        "Action": "sts:AssumeRole",
+        "Effect": "Allow",
+        "Principal": {
+          "Service": "ec2.amazonaws.com"
+        }
+      }
+    ],
+    "Version": "2012-10-17"
+  }
+}

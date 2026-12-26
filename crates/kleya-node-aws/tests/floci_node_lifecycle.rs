@@ -12,6 +12,7 @@ use kleya_node_aws::{
 };
 use node_core::{NodeLaunchSpec, ProviderNodeState};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 const FLOCI_ENABLE_ENV: &str = "KLEYA_TEST_FLOCI";
 const FLOCI_ENDPOINT_ENV: &str = "KLEYA_TEST_FLOCI_ENDPOINT";
@@ -81,6 +82,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         ssm,
         region: "eu-west-1".into(),
         scope: "000000000000/eu-west-1".into(),
+        setup: None,
     };
 
     let cfg = AwsProviderConfig {
@@ -113,7 +115,10 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         provider_config: json!({}),
     };
 
-    let LaunchOutcome::Created(node) = provider.launch(&spec, &cfg).await.expect("launch node")
+    let LaunchOutcome::Created(node) = provider
+        .launch(&spec, &cfg, &CancellationToken::new())
+        .await
+        .expect("launch node")
     else {
         panic!("expected live node creation");
     };
