@@ -204,7 +204,7 @@ fn a_file_whose_name_is_taken_again_is_found() {
         let before = store.clone();
         disk.only_rotates = true;
         let world = (&mut disk, &mut store, &mut random);
-        let mut pass = Pass::new(world, PassPurpose::Background, Pace::Busy, usize::MAX);
+        let mut pass = Pass::new(world, PassPurpose::Background, Pace::Calm, usize::MAX);
         assert!(pass.run().unwrap().may_flush());
         check_flushable(&pass, &before, &looked);
         hits.set(hits.get() + rotated(pass.disk, &before).len());

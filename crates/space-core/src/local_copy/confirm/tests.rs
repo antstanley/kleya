@@ -240,6 +240,16 @@ fn a_directory_becomes_a_file_in_both_listings() {
 }
 
 #[test]
+fn an_empty_directory_becomes_a_file_in_both_listings() {
+    let known: Files<'_> = &[("d", 'd', 1)];
+    let now: Files<'_> = &[("d", 'f', 2)];
+    assert_eq!(prove(known, now, now, &[]).files.len(), 1);
+    // It has nothing below it whose absence would have to be proven too.
+    let once = prove(known, known, now, &[]);
+    assert_eq!((once.files.len(), once.deferred), (0, vec!["d".to_owned()]));
+}
+
+#[test]
 fn one_exchange_that_waits_holds_up_the_others() {
     let known: Files<'_> = &[
         ("a", 'd', 1),

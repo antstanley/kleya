@@ -287,6 +287,8 @@ impl Disk {
         if self.waiting.is_empty() {
             if self.only_rotates {
                 self.plan_rotation(random);
+                // Both at once, or the name would be missing for the time between them.
+                self.settle();
             } else if random.one_in(3) {
                 self.plan_git(random);
             } else {
