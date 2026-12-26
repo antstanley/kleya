@@ -38,7 +38,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- (None at this stage.)
+- [Recognise the end of the first boot](changes/2026-12-26-first_boot_readiness.md)
 
 ### Merged
 
