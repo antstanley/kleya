@@ -37,9 +37,9 @@ use space_core::{
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        AuthorIdentity, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope, KeyId,
-        KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope, KeyId, KeyStoreKind, LeaseMode,
+        SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceName, VcsMode, WorkspaceName,
     },
 };
 use std::{
@@ -59,6 +59,7 @@ use zeroize::Zeroizing;
 
 mod access;
 mod artifact;
+mod author;
 mod exec;
 mod grants;
 mod lost_record;
@@ -118,22 +119,7 @@ pub async fn run_space(
             let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
             let envelope = signer.to_key_envelope(&master_key);
             let space_id = signer.space_id();
-            let author_template = match (author_name, author_email) {
-                (Some(n), Some(e)) => {
-                    let a = AuthorIdentity {
-                        author_name: n,
-                        author_email: e,
-                    };
-                    a.validate().map_err(map_space_err)?;
-                    Some(a)
-                }
-                (None, None) => None,
-                _ => {
-                    return Err(Error::ConfigInvalid {
-                        reason: "--author-name and --author-email must be provided together".into(),
-                    });
-                }
-            };
+            let author_template = author::template_for_init(author_name, author_email)?;
             let space_cfg = SpaceConfig {
                 space_name: space_name.clone(),
                 space_id,
@@ -152,6 +138,7 @@ pub async fn run_space(
             space_cfg.validate().map_err(map_space_err)?;
             save_space_config(&space_cfg)?;
             save_key_envelope(&space_cfg, &envelope)?;
+            let commits = author::of_commits(space_cfg.author_template.as_ref());
 
             if let Ok(spaced) = find_trusted_spaced(cfg) {
                 let vcs_mode = match vcs {
@@ -194,6 +181,7 @@ pub async fn run_space(
             output::line(format_args!(
                 "initialized space '{space_name}' (space_id={space_id})"
             ))?;
+            output::line(commits)?;
             Ok(0)
         }
         SpaceCommand::Mount {

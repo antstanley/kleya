@@ -38,10 +38,10 @@ use space_core::{
     },
     leases::HeldLease,
     model::{
-        worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
-        CommitVcs, ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode,
-        SealedCredentials, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, WorkspaceName,
+        worker::validate_rev, Blake3Digest, CommitAttestation, CommitSigningCert, CommitVcs,
+        ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode, SealedCredentials,
+        SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        WorkspaceName,
     },
     ports::{Clock, Moment, ObjectStore, PutCondition},
     record_time::{attestation_too_late, RecordTime, StoreTime},
@@ -150,6 +150,7 @@ fn stopped(what: &str) -> SpaceError {
 mod access;
 mod announced;
 mod attach;
+mod author;
 mod contribute;
 mod durable;
 mod flush;
@@ -167,6 +168,7 @@ mod turns;
 
 use access::AccessAttempts;
 use attach::AttachRequest;
+use author::{author_env, space_author};
 use contribute::Contributions;
 use names::NameCalls;
 use publish::Publications;
@@ -1047,7 +1049,7 @@ impl SpaceDaemon {
         let now = self.options.clock.now_unix();
         let keys = attached.current_subkeys(now)?.domain_keys.clone();
         let key = HybridSigningKeyPair::generate()?;
-        let author = resolve_author(&attached.config, workspace)?;
+        let author = space_author(&attached.config, workspace)?;
         let cert_id = key.public_key().commit_cert_id()?;
         let cert_key = s3_keys::commit_cert(&keys, &cert_id);
         let sampled = StoreTime::sample(attached.store.as_ref(), &attached.known).await?;
@@ -1153,25 +1155,14 @@ impl SpaceDaemon {
         let _ = attached.require_live_subkeys(now)?;
         self.ensure_fresh_commit_signer(attached, workspace).await?;
 
-        let mut env = BTreeMap::new();
-        for (k, v) in self.content.active_creds_values(now) {
-            if is_allowed_exec_env_key(&k) {
-                env.insert(k, v);
-            }
-        }
-        let author = resolve_author(&attached.config, workspace)?;
-        env.insert(
-            "KLEYA_SPACE".into(),
-            attached.config.space_name.as_str().to_owned(),
-        );
+        let credentials = self.content.active_creds_values(now);
+        let author = space_author(&attached.config, workspace)?;
+        let mut env = author_env(&credentials, &author);
+        let allowed = |(name, _): &(String, String)| is_allowed_exec_env_key(name);
+        env.extend(credentials.into_iter().filter(allowed));
+        let space = attached.config.space_name.as_str().to_owned();
+        env.insert("KLEYA_SPACE".into(), space);
         env.insert("KLEYA_SPACE_WS".into(), workspace.as_str().to_owned());
-        env.insert("GIT_AUTHOR_NAME".into(), author.author_name.clone());
-        env.insert("GIT_AUTHOR_EMAIL".into(), author.author_email.clone());
-        env.insert("GIT_COMMITTER_NAME".into(), author.author_name.clone());
-        env.insert("GIT_COMMITTER_EMAIL".into(), author.author_email.clone());
-        env.insert("JJ_USER".into(), author.author_name);
-        env.insert("JJ_EMAIL".into(), author.author_email);
-
         env.extend(git_signing_env(attached, workspace, sign_program)?);
         Ok(SpaceIpcResponse::ExecEnv { env })
     }
@@ -1401,20 +1392,6 @@ fn git_signing_env(
             ]
         });
     Ok(numbered.chain([count]).collect())
-}
-
-fn resolve_author(config: &SpaceConfig, workspace: &WorkspaceName) -> Result<AuthorIdentity> {
-    let ws = workspace.as_str();
-    match &config.author_template {
-        Some(tpl) => AuthorIdentity::new(
-            tpl.author_name.replace("{workspace}", ws),
-            tpl.author_email.replace("{workspace}", ws),
-        ),
-        None => AuthorIdentity::new(
-            format!("kleya-space-{ws}"),
-            format!("{ws}@{}.kleya.invalid", config.space_name),
-        ),
-    }
 }
 
 /// Check whether `name` is safe to inject from a `SessionPacket` into `kleya space exec`.
