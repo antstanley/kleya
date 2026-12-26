@@ -38,7 +38,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- (None at this stage.)
+- [Shared dependency and build cache for Spaces](changes/2026-12-26-spaces_cache.md)
 
 ### Merged
 
