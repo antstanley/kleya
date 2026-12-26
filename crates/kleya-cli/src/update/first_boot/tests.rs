@@ -33,7 +33,7 @@ async fn serving(assets: &[(&str, &[u8])]) -> Result<Server> {
 async fn ask(server: &Server, revision: &str, config: &Value) -> Result<Vec<ReleaseArtifact>> {
     let version = crate::update::release::version(VERSION)?;
     let provider = PluginName::new("aws")?;
-    resolve(&server.source()?, &version, revision, &provider, config).await
+    resolve(|| server.source(), &version, revision, &provider, config).await
 }
 
 fn io_error(result: Result<Vec<ReleaseArtifact>>) -> String {

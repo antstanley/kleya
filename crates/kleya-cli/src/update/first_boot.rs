@@ -97,8 +97,10 @@ async fn of_release(
     from_sums(&sums, version).map(Some)
 }
 
+/// `source` is made only if the configuration leaves something to ask it, so that a faulty
+/// endpoint does not end a launch without that need.
 async fn resolve(
-    source: &Source,
+    source: impl FnOnce() -> Result<Source>,
     version: &Version,
     revision: &str,
     provider: &PluginName,
@@ -108,7 +110,7 @@ async fn resolve(
     if configured == ARCHITECTURES.len() {
         return Ok(Vec::new());
     }
-    if let Some(found) = of_release(source, version, revision).await? {
+    if let Some(found) = of_release(&source()?, version, revision).await? {
         return Ok(found);
     }
     if configured == 0 {
@@ -137,11 +139,11 @@ pub async fn release_artifacts(
     revision: &str,
     cancel: &CancellationToken,
 ) -> Result<Vec<ReleaseArtifact>> {
-    let (source, version) = (Source::from_env()?, current()?);
+    let version = current()?;
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::UserAborted),
-        found = resolve(&source, &version, revision, provider, provider_config) => found,
+        found = resolve(Source::from_env, &version, revision, provider, provider_config) => found,
     }
 }
 

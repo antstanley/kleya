@@ -58,7 +58,7 @@ kleya launch --name worker \
   --connect
 ```
 
-- Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN`, `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and pinned `kleya-enroll-aws`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
+- Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
   kleya node enroll studio --endpoint <64-HEX> --fingerprint <64-HEX> --node-kind macos

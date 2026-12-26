@@ -756,6 +756,47 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
     );
 }
 
+#[test]
+fn a_launch_with_binaries_for_every_architecture_needs_no_release_server() {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let planned = r#"{"kind":"launched","id":1,"dry_run_summary":"plan","node":null}"#;
+    write_exec(
+        &bin_dir.join("kleya-node-mock"),
+        &format!("read -r line\necho '{planned}'\n"),
+    );
+    let out = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        // No request may go there, and it is refused as soon as it is read.
+        .env("KLEYA_UPDATE_API_URL", "http://127.0.0.1:1")
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(["--provider", "mock", "launch", "--dry-run"])
+        .args(["--enrollment", "fingerprint"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+}
+
+#[test]
+fn a_plugin_that_cannot_read_the_request_is_said_to_be_of_another_version() {
+    // What the plugin of an earlier release answers to a field that it does not know.
+    let unread = r#"{"kind":"error","id":0,"code":"config-invalid","message":"unknown field"}"#;
+    let (out, _) = dry_launch(unread, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    for told in ["unknown field", "kleya node provider update mock"] {
+        assert!(stderr.contains(told), "{stderr}");
+    }
+
+    // A request that it has read and refuses says nothing about versions.
+    let refused = r#"{"kind":"error","id":1,"code":"config-invalid","message":"bad region"}"#;
+    let (out, _) = dry_launch(refused, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(!stderr.contains("provider update"), "{stderr}");
+}
+
 /// The units of a Node whose `kleyad` may change none of them.
 struct NoUnits;
 

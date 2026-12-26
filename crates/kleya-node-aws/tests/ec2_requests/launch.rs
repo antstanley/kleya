@@ -8,7 +8,7 @@ use kleya_node_aws::{
     ec2::LaunchOutcome,
     AwsPluginError,
 };
-use node_core::{NodeLaunchSpec, ProviderErrorCode};
+use node_core::{ArtifactTarget, NodeLaunchSpec, ProviderErrorCode, ReleaseArtifact};
 use serde_json::json;
 use std::fmt::Write as _;
 
@@ -132,6 +132,31 @@ async fn the_request_of_each_market() {
     cfg.disk_gib = 250;
     let persistent = request_of(&spec(), &cfg).await;
     insta::assert_snapshot!("run_instances_persistent_spot", persistent);
+}
+
+#[tokio::test]
+async fn a_node_with_the_binaries_of_a_release_gets_the_disk_that_was_asked_for() {
+    let mut cfg = config();
+    cfg.artifacts = ReleaseArtifacts::default();
+    let mut spec = spec();
+    spec.disk_gib = Some(200);
+
+    // Without binaries from anywhere, AWS is not asked for anything.
+    let fake = FakeEc2::answering(Vec::new());
+    let refused = launch(&fake, &spec, &cfg).await.unwrap_err();
+    assert_eq!(refused.code(), ProviderErrorCode::ConfigInvalid);
+    assert!(fake.calls().is_empty());
+
+    let released = |binary: &str| ReleaseArtifact {
+        binary: binary.into(),
+        target: ArtifactTarget::Aarch64,
+        url: format!("https://dl.kleya.dev/releases/v0.1.0/{binary}-aarch64-unknown-linux-gnu"),
+        sha256: "a".repeat(64),
+    };
+    spec.release_artifacts = ["kleyad", "kleya-noded", "kleya"].map(released).into();
+    let request = request_of(&spec, &cfg).await;
+    let disk = "BlockDeviceMapping.1.Ebs.VolumeSize = 200\n";
+    assert!(request.contains(disk), "{request}");
 }
 
 #[tokio::test]

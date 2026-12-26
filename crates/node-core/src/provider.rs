@@ -309,7 +309,7 @@ pub struct NodeLaunchSpec {
     pub market: Option<MarketKind>,
     /// Optional size of the root disk in GiB (`1..=`[`NODE_DISK_GIB_MAX`]).
     ///
-    /// Left out when it is not set, so that a plugin without disk sizes goes on working.
+    /// Left out when it is not set, so that a plugin may do without disk sizes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_gib: Option<u32>,
     /// Enabled capabilities to install on first boot (e.g. `["nodes", "spaces"]`).

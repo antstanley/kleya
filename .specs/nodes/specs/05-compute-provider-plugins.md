@@ -29,6 +29,8 @@ On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, the
 
 `kleya` escapes every string it prints from a plugin reply. Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines: a line feed in one is shown as `\n`. A plugin's stderr goes directly to the operator's terminal, so the plugin must escape control characters there itself. `kleya-node-aws` does so with `EscapedWriter`. A reply that is not valid is a protocol failure, `Io` (74).
 
+A plugin answers a line that it cannot read with `config-invalid` and `id` 0. A plugin of another release than `kleya` does so if it does not know a field or misses one: `launch` always has `release_artifacts`, so plugins from before that field refuse it, and nothing is started. `kleya` then says that the plugin is probably of another version, and names `kleya node provider update <provider>`.
+
 ---
 
 ## Reference AWS provider (`kleya-node-aws`)

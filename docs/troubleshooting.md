@@ -141,6 +141,10 @@ If a security group named `kleya-service` already exists in the VPC with any inb
 
 If the launch exits `74` instead, the release could not be read. Check that `https://api.github.com` can be reached, and try again: GitHub also limits how often one address may ask.
 
+### `kleya-node-aws could not read the request` (exit `2`)
+
+The provider plugin is of another version than your `kleya`. Nothing was started. Run `kleya node provider update aws`. If you built `kleya` yourself, build `kleya-node-aws` from the same commit.
+
 ### No capacity (exit `71`) or quota reached (exit `72`)
 
 Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.

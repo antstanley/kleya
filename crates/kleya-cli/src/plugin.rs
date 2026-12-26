@@ -168,6 +168,16 @@ impl NodeProviderClient {
         invalid_reply(&sender, "NodeProviderResponse")
     }
 
+    /// What a plugin says about a request that it could not read, and the likely cause.
+    fn unread_request(&self, message: &str) -> String {
+        let provider = &self.provider;
+        format!(
+            "kleya-node-{provider} could not read the request, so it is probably of another \
+             version than this kleya. Run: kleya node provider update {provider}. If you built \
+             kleya yourself, build the plugin from the same commit. The plugin says: {message}"
+        )
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -217,7 +227,12 @@ impl NodeProviderClient {
                 resp.id()
             ))));
         }
-        if let NodeProviderResponse::Error { code, message, .. } = resp {
+        if let NodeProviderResponse::Error { id, code, message } = resp {
+            let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
+                self.unread_request(&message)
+            } else {
+                message
+            };
             return Err(map_provider_error(self.provider.as_str(), code, message));
         }
         Ok(resp)

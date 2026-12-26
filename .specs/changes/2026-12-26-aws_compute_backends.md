@@ -642,7 +642,7 @@ New text:
         "release_artifacts": {
           "type": "array",
           "maxItems": 16,
-          "description": "Empty for a development build, which needs artifacts in provider_config.",
+          "description": "Each binary at most once for a target. Empty for a development build, which needs artifacts in provider_config, and if provider_config has artifacts for both architectures.",
           "items": { "$ref": "#/$defs/ReleaseArtifact" }
         },
         "dry_run": { "type": "boolean" },
