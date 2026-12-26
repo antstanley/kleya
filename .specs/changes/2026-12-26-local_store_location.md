@@ -44,7 +44,7 @@ Current text:
 
 Becomes:
 
-> Each Space has one local store per host, at `<state_dir>/<space>/store/` or at the [place](#place-of-the-local-store) that the user has chosen. It holds
+> Each Space has one local store per host, at `<state_dir>/<space>/store/` or at the [place](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) that the user has chosen. It holds
 
 ### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Place of the local store (Add)
 
@@ -71,7 +71,7 @@ A new section after "Retained local store":
 > | The marker with the right `place_id`, and no `store.json` | There is no store. The next attach creates one here |
 > | Nothing, an empty directory, another marker, a symbolic link on the path, another owner or mode | The place **is missing**. This includes a volume that is not mounted and whose mountpoint is an empty directory |
 >
-> **A missing place.** The daemon starts all the same, so that it can say what is wrong. `Status`, `AttachGrant` and a plain `Unmount` fail with `Validation`. Nothing is created at the place, at its mountpoint or at the default place. Whoever asks whether the host has a store of the Space, such as `kleyad` after a restart, is told that it may have one. The place is looked at again with each request, so connecting the disk is enough.
+> **A missing place.** The daemon starts all the same, so that it can say what is wrong. As long as it has not opened the store, `Status`, `AttachGrant` and a plain `Unmount` fail with `Validation`. Nothing is created at the place, at its mountpoint or at the default place. Whoever asks whether the host has a store of the Space, such as `kleyad` after a restart, is told that it may have one. The place is looked at again with each request, so connecting the disk is enough.
 >
 > ```text
 > the local store of space 'work' is at '/Volumes/usb/kleya/work', which is not there. It may have edits that are stored nowhere else. Connect the disk and repeat the command. If the store is at another path now, run `kleya space store move work <dir>`. If it is lost, `kleya space unmount work --discard` gives it up
@@ -86,7 +86,7 @@ A new section after "Retained local store":
 > | Check | Reason |
 > |---|---|
 > | `<dir>` exists. Symbolic links on its path are resolved once, and the result is recorded | Kleya creates only `<dir>/<space>/`. If it created `<dir>`, a mistyped volume would become a directory on the system disk |
-> | `<dir>/<space>/` does not exist or is empty | Whatever is there belongs to somebody else, also the store of another host on the same disk |
+> | `<dir>/<space>/` does not exist or is empty, except for a [disk under another path](../spaces/specs/05-loopback-nfs-and-recovery.md#moving-the-local-store) | Whatever is there belongs to somebody else, also the store of another host on the same disk |
 > | The file system is APFS on macOS, and ext4, XFS or Btrfs on Linux | The store relies on `fsync`, atomic renames, modes and names that survive a power failure. FAT, exFAT, network file systems, FUSE, overlays and `tmpfs` lack one of these. The mount of a Space is NFS, so a place inside any Space is refused by the same rule |
 > | `<dir>` is neither `<state_dir>` nor below it | It would collide with the directories of Spaces |
 >
@@ -96,14 +96,14 @@ A new section after "Retained local store":
 >
 > **What is not encrypted.** Contents, file names, attributes and symbolic links are. Whoever has the disk sees the names of the Space and of this directory, `store.json` with the `SpaceId`, the salt and `flushed`, how many inodes and extents there are and of what size, the object keys of commit attestations that wait, and the times of all these files. On a disk that is carried around, that is more visible than on a system disk.
 >
-> **A place that vanishes while the Space is mounted.** Reads and writes of the store fail with `NFS3ERR_IO`, the next sync fails, and the store [takes no more changes](#syncing-the-local-store). Chunks and extents are written only into directories that exist, so nothing is written to the disk below the mountpoint. A teardown looks for the marker before it deletes a store. If that is missing, the store counts as retained. The user connects the disk, ends the daemon with `kleya space unmount <name> --offline`, with `--force` if the mountpoint is busy, and mounts again. What was [synced](#syncing-the-local-store) is there.
+> **A place that vanishes while the Space is mounted.** Reads and writes of the store fail with `NFS3ERR_IO`, the next sync fails, and the store [takes no more changes](../spaces/specs/05-loopback-nfs-and-recovery.md#syncing-the-local-store). Chunks and extents are written only into directories that exist, so nothing is written to the disk below the mountpoint. A teardown looks for the marker before it deletes a store. If that is missing, the store counts as retained. The user connects the disk, ends the daemon with `kleya space unmount <name> --offline`, with `--force` if the mountpoint is busy, and mounts again. What was [synced](../spaces/specs/05-loopback-nfs-and-recovery.md#syncing-the-local-store) is there.
 >
 > **`XDG_STATE_HOME`.** Earlier versions kept everything of a Space below `$XDG_STATE_HOME/kleya/spaces/` if the variable was set. The daemon looks there when it starts with the variable set and without a `store-location.json`. If it finds a store, it takes the lock there too, so that no older daemon uses it, and takes the store over where it is:
 >
 > 1. It adds the lease marks to its own, the newer one for each lease and root, and copies `access.signed` if it has none.
 > 2. It writes the marker, and then `store-location.json`, which names the place.
 >
-> If there is a store at the default place as well, it changes nothing and refuses as for two stores. Without a store there, it takes over the marks and the access record only. Afterwards the variable has no effect.
+> If there is a store at the default place as well, it changes nothing and refuses as for two stores. Without a store there, it does only the first step. Files of another `SpaceId` than those of the default place are refused too. Once a place is recorded, the variable has no effect.
 
 ### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Moving the local store (Add)
 
@@ -156,6 +156,16 @@ In the entry **Disk space**, current text:
 Becomes:
 
 > `FSSTAT3` reports the size of the volume holding the local store and counts cached chunks as free, and `STORE_RESERVE_BYTES` as not available. This and the rules below measure the volume through the open directory of the store, wherever it lies. If the volume is gone, they fail with `NFS3ERR_IO` instead of measuring the disk below its mountpoint.
+
+### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Mount access control (Modify)
+
+Current text:
+
+> If the file system of the state directory gives the local store to another uid, `AttachGrant` returns `Validation`.
+
+Becomes:
+
+> If the file system on which the local store lies gives it to another uid, `AttachGrant` returns `Validation`.
 
 ### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Decisions (Modify)
 
@@ -311,7 +321,7 @@ Becomes:
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
-> - Verify the place of a local store: a missing place, an empty mountpoint and a foreign marker are refused by every command, and nothing is created anywhere; every program finds the same store with and without `XDG_STATE_HOME`; two stores are refused with both paths. Verify the move: after a crash at each step, a full disk and a damaged copy, exactly one whole store counts, every unsynced-to-bucket edit is in it, and the repeated command completes.
+> - Verify the place of a local store: a missing place, an empty mountpoint and a foreign marker are refused by every command, and nothing is created anywhere; every program finds the same store with and without `XDG_STATE_HOME`; two stores are refused with both paths. Verify the move: after a crash at each step, a full disk and a damaged copy, exactly one whole store counts, every edit that is not in the bucket is in it, and the repeated command completes.
 
 ---
 
