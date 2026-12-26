@@ -5,10 +5,11 @@
 #   cache-bench.sh setup                     fetch projects and tools, needs the network
 #   cache-bench.sh install [TOOL...]         row 1: installs with an empty and a restored cache
 #   cache-bench.sh mount [TOOL...]           row 2: the same with the project in $MOUNT_DIR
-#   cache-bench.sh seed [same] [older]       row 3: fill the directories of sccache, once
+#   cache-bench.sh seed [same|recent|older]  row 3: fill the directories of sccache, once
 #   cache-bench.sh compiled PLACE CASE...    row 3: PLACE is local or mount. CASE is none, empty,
 #                                            same (restored from a build of the same commit in
-#                                            another directory), same-path or older
+#                                            another directory), same-path, recent
+#                                            or older
 #   cache-bench.sh edits                     row 4: rebuilds after edits, with and without the
 #                                            caching of incremental crates
 #   cache-bench.sh restore-all               row 5: all directories at once
@@ -25,6 +26,7 @@
 #   BUILD_ARGS  what cargo builds, default --workspace. target/ then takes 3.5 GiB
 #   PROC_MACROS 0 leaves procedural macros out of the directory of sccache, default 1
 #   OLDER       commit for the case "older", default: the last one a week before HEAD
+#   RECENT      commit for the case "recent", default: the last one three days before HEAD
 #   STANDIN_URL public object in the region of the host. A restore reads as many bytes from it
 #               as the directory has, because the script writes to no bucket. "none" for no reads
 #   PNPM, SCCACHE, PYTHON  programs to use in place of those that setup fetches
@@ -226,20 +228,27 @@ fetch_sccache() {
     tar xzf - --strip-components 1 -C "$BENCH_DIR/tools" "$name/sccache"
 }
 
+commit_before() { # DAYS
+  local now
+  now=$(git -C "$REPO" log -1 --format=%ct HEAD)
+  git -C "$REPO" log -1 --format=%H --before="$((now - $1 * 86400))"
+}
+
 setup() {
-  local older
-  older=${OLDER:-$(git -C "$REPO" log -1 --format=%H \
-    --before="$(git -C "$REPO" log -1 --format=%ct HEAD | awk '{ print $1 - 604800 }')")}
-  [ -n "$older" ] || die "no commit is a week older than HEAD"
+  local older recent job
+  older=${OLDER:-$(commit_before 7)}
+  recent=${RECENT:-$(commit_before 3)}
+  [ -n "$older" ] && [ -n "$recent" ] || die "no commit is that old"
   mkdir -p "$BENCH_DIR/project"
   fetch_js &
   fetch_py &
   fetch_sccache &
   fetch_source HEAD "$BENCH_DIR/project/cargo"
+  fetch_source "$recent" "$BENCH_DIR/project/recent"
   fetch_source "$older" "$BENCH_DIR/project/older"
-  local job
   for job in $(jobs -p); do wait "$job"; done
   git -C "$REPO" log -1 --format='same: %h %cs' HEAD | tee "$BENCH_DIR/commits"
+  git -C "$REPO" log -1 --format='recent: %h %cs' "$recent" | tee -a "$BENCH_DIR/commits"
   git -C "$REPO" log -1 --format='older: %h %cs' "$older" | tee -a "$BENCH_DIR/commits"
 }
 
@@ -342,7 +351,7 @@ seed() {
   for which in "$@"; do
     name=compiled-$which-pm$PROC_MACROS
     project=$BENCH_DIR/project/cargo
-    [ "$which" = same ] || project=$BENCH_DIR/project/older
+    [ "$which" = same ] || project=$BENCH_DIR/project/$which
     (cd "$project" && cargo fetch --locked)
     rm -rf "$BENCH_DIR/seed-$which" "$BENCH_DIR/cache/$name"
     cp -R "$project" "$BENCH_DIR/seed-$which"
@@ -375,7 +384,7 @@ compiled() { # PLACE CASE...
       restore_s=0
       packed=$BENCH_DIR/packed/compiled-${case%-path}-pm$PROC_MACROS
       case $case in
-        same | same-path | older) restore_s=$(seconds restore "$packed" "$dir") ;;
+        same | same-path | recent | older) restore_s=$(seconds restore "$packed" "$dir") ;;
       esac
       cd "$work"
       if [ "$case" = none ]; then
@@ -542,7 +551,7 @@ main() {
       install_rows 2 "$MOUNT_DIR" "$@"
       ;;
     seed)
-      [ $# != 0 ] || set -- same older
+      [ $# != 0 ] || set -- same recent older
       seed "$@"
       ;;
     compiled) compiled "$@" ;;
