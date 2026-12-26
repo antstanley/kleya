@@ -9,7 +9,7 @@ use crate::{
     groups::{self, Groups, SessionGroup},
 };
 use kleya_core::{limits::SESSION_OOM_SCORE_ADJ, Error, Result};
-use node_core::NodeFrame;
+use node_core::{MemoryShortage, NodeFrame};
 use std::{
     ffi::{OsStr, OsString},
     fs, io,
@@ -100,14 +100,44 @@ pub struct Session {
 }
 
 impl Session {
-    /// The last frame of this session, whose program ended with `status`.
+    /// The last frame of this session, whose program ended with a status or not at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns that of `ended`, as [`Self::failed`] tells it.
+    pub fn end(&self, ended: Result<i32>) -> Result<NodeFrame> {
+        let status = ended.map_err(|error| self.failed(error))?;
+        let memory = self.shortage();
+        Ok(NodeFrame::Finished { status, memory })
+    }
+
+    /// `error`, and what the session had lost for lack of memory, which can be the reason: a step
+    /// of a job that lost its compiler leaves no program for the next one.
     #[must_use]
-    pub fn finished(&self, status: i32) -> NodeFrame {
+    pub fn failed(&self, error: Error) -> Error {
+        let Error::Io(cause) = &error else {
+            return error;
+        };
+        let Some(memory) = self.shortage() else {
+            return error;
+        };
+        let cause = match cause.kind() {
+            io::ErrorKind::Other => cause.to_string(),
+            kind => kind.to_string(),
+        };
+        let ended = memory.ended;
+        let processes = if ended == 1 { "process" } else { "processes" };
+        failure(&format!(
+            "{cause} (the kernel had ended {ended} {processes} of this session for lack of memory)"
+        ))
+    }
+
+    fn shortage(&self) -> Option<MemoryShortage> {
         let memory = self.group.as_ref().and_then(SessionGroup::shortage);
         if let Some(memory) = &memory {
             tracing::warn!(?memory, "the kernel ended processes of a session");
         }
-        NodeFrame::Finished { status, memory }
+        memory
     }
 
     /// The command line that starts `argv` in this session.

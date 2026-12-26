@@ -970,15 +970,18 @@ fn zstd_writer<'a, W: AsyncWrite + Unpin + Send + 'a>(
 ///
 /// Once `ended` says that the process is over, the rest is on its way and has to arrive without a
 /// pause of [`STREAM_DRAIN_TIMEOUT`]. However slowly `sink` takes it, nothing is left out.
+///
+/// Returns whether it ended within a line.
 async fn copy_stream_to_std<W>(
     stream: UnixStream,
     mut sink: W,
     zstd: bool,
     ended: &CancellationToken,
-) -> Result<()>
+) -> Result<bool>
 where
     W: AsyncWrite + Unpin,
 {
+    let mut within_line = false;
     let mut reader = zstd_reader(stream, zstd);
     let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
     loop {
@@ -994,8 +997,9 @@ where
             ))),
         };
         if n == 0 {
-            return Ok(());
+            return Ok(within_line);
         }
+        within_line = buf[n - 1] != b'\n';
         let written = sink.write_all(&buf[..n]).await;
         written.map_err(|e| output::unwritable(&e))?;
         sink.flush().await.map_err(|e| output::unwritable(&e))?;
@@ -1003,38 +1007,41 @@ where
 }
 
 /// Pass on both streams of a process. A failure of one does not end the other.
+///
+/// Returns whether a message on stderr would continue a line of the process.
 async fn copy_output(
     stdout: UnixStream,
     stderr: Option<UnixStream>,
     zstd: bool,
     ended: CancellationToken,
-) -> Result<()> {
+) -> Result<bool> {
     let errors = async {
         match stderr {
             Some(stream) => {
                 copy_stream_to_std(stream, output::process_stderr(), zstd, &ended).await
             }
-            None => Ok(()),
+            None => Ok(false),
         }
     };
     let (stdout, stderr) = tokio::join!(
         copy_stream_to_std(stdout, output::process_stdout(), zstd, &ended),
         errors
     );
-    stdout.and(stderr)
+    let on_one_terminal = output::stdout_is_terminal() && output::stderr_is_terminal();
+    Ok((stdout? && on_one_terminal) | stderr?)
 }
 
-/// Wait for the rest of the output of a process that ended with `status`. If the session failed
-/// instead, only stop copying.
+/// Wait for the rest of the output of a process whose session had this `end`. If the session
+/// failed instead, only stop copying.
 ///
-/// Success is not reported if some of the output was lost.
+/// Success is not reported if some of the output was lost, but a lack of memory is.
 async fn finish_output(
-    mut copying: tokio::task::JoinHandle<Result<()>>,
+    mut copying: tokio::task::JoinHandle<Result<bool>>,
     ended: &CancellationToken,
-    status: Result<i32>,
+    end: Result<SessionEnd>,
     cancel: &CancellationToken,
-) -> Result<i32> {
-    let status = status.inspect_err(|_| copying.abort())?;
+) -> Result<SessionEnd> {
+    let mut end = end.inspect_err(|_| copying.abort())?;
     ended.cancel();
     let copied = tokio::select! {
         biased;
@@ -1044,10 +1051,15 @@ async fn finish_output(
         }
         copied = &mut copying => copied.map_err(|e| Error::Io(io::Error::other(e)))?,
     };
-    if status == 0 {
-        copied?;
+    match copied {
+        Ok(within_line) => end.within_line = within_line,
+        Err(error) if end.status == 0 => {
+            let _ = end.of_shell();
+            return Err(error);
+        }
+        Err(_) => {}
     }
-    Ok(status)
+    Ok(end)
 }
 
 async fn run_node_configure(
@@ -1129,6 +1141,7 @@ async fn run_node_apply(
         script_stream.shutdown().await?;
     }
 
+    let mut within_line = false;
     loop {
         let frame: NodeFrame = read_frame_cancellable(&mut ctrl, cancel).await?;
         match frame {
@@ -1151,14 +1164,15 @@ async fn run_node_apply(
                     res = copy_output(
                         out_stream, Some(err_stream), false, CancellationToken::new(),
                     ) => {
-                        res?;
+                        within_line = res?;
                     }
                 }
             }
             NodeFrame::StepDone => write_frame(&mut ctrl, &NodeFrame::Drained).await?,
             NodeFrame::Finished { status, memory } => {
                 let _ = bus.close_session(&session_id).await;
-                return Ok(SessionEnd { status, memory });
+                let end = SessionEnd::new(status, memory);
+                return Ok(SessionEnd { within_line, ..end });
             }
             NodeFrame::Invalid { reason } => {
                 let _ = bus.close_session(&session_id).await;
@@ -1283,10 +1297,9 @@ async fn pump_interactive_session(
     let end = follow_process(ctrl, resized, cancel).await;
 
     stdin_task.abort();
-    let memory = end.as_ref().ok().and_then(|end| end.memory);
-    let status = finish_output(copying, &ended, end.map(|end| end.status), cancel).await;
+    let end = finish_output(copying, &ended, end, cancel).await;
     let _ = bus.close_session(session_id).await;
-    status.map(|status| SessionEnd { status, memory })
+    end
 }
 
 /// Wait for the end of a remote process, and pass on each new size of the terminal until then.
@@ -1316,7 +1329,7 @@ async fn follow_process(
             }
             frame = read_next_node_frame(&mut frames, ctrl) => match frame? {
                 NodeFrame::Finished { status, memory } => {
-                    return Ok(SessionEnd { status, memory });
+                    return Ok(SessionEnd::new(status, memory));
                 }
                 NodeFrame::Invalid { reason } => return Err(Error::ConfigInvalid { reason }),
                 NodeFrame::Failed { reason } => return Err(Error::Io(io::Error::other(reason))),
@@ -2148,8 +2161,9 @@ mod tests {
             }
         });
         let started = tokio::time::Instant::now();
-        let status = finish_output(copying, &ended, Ok(0), &CancellationToken::new()).await;
-        assert_eq!(status.unwrap(), 0);
+        let end = Ok(SessionEnd::new(0, None));
+        let end = finish_output(copying, &ended, end, &CancellationToken::new()).await;
+        assert_eq!(end.unwrap().status, 0);
         // Not before the reader has taken all but the last piece.
         assert!(started.elapsed() > 20 * STREAM_DRAIN_TIMEOUT);
         sending.await.unwrap();
@@ -2168,10 +2182,11 @@ mod tests {
             tokio::time::sleep(3 * STREAM_DRAIN_TIMEOUT).await;
             assert!(!copying.is_finished());
             let started = tokio::time::Instant::now();
-            let outcome =
-                finish_output(copying, &ended, Ok(status), &CancellationToken::new()).await;
+            let end = Ok(SessionEnd::new(status, None));
+            let outcome = finish_output(copying, &ended, end, &CancellationToken::new()).await;
             assert_eq!(started.elapsed(), STREAM_DRAIN_TIMEOUT);
-            assert_eq!(outcome.unwrap_or_else(|e| code_for(&e)), code);
+            let outcome = outcome.map_or_else(|e| code_for(&e), |end| end.status);
+            assert_eq!(outcome, code);
         }
     }
 
@@ -2182,7 +2197,7 @@ mod tests {
         let copying = tokio::spawn(copy_output(stream, None, false, ended.clone()));
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let outcome = finish_output(copying, &ended, Ok(0), &cancel).await;
+        let outcome = finish_output(copying, &ended, Ok(SessionEnd::new(0, None)), &cancel).await;
         assert!(matches!(outcome, Err(Error::UserAborted)));
     }
 

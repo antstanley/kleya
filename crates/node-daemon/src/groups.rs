@@ -24,6 +24,8 @@ const STATE_FILE: &str = "cgroup.events";
 const STATE_EMPTY: &str = "populated 0";
 /// Counters of a group without those of the groups below it. Linux has them since 5.2.
 const EVENTS_FILE: &str = "memory.events.local";
+/// The same with those of the groups below it, also of ones that are gone.
+const TREE_EVENTS_FILE: &str = "memory.events";
 /// Marks with which systemd says that it has delegated a group.
 const DELEGATION_MARKS: [&str; 2] = ["user.delegate", "trusted.delegate"];
 
@@ -119,7 +121,9 @@ impl Groups {
 
     /// How often each group above the sessions has reached its limit and found nothing to give up.
     fn shortages_above(&self) -> Vec<u64> {
-        let counts = self.above().map(|group| Events::of(group).shortages);
+        let counts = self
+            .above()
+            .map(|group| Events::of(group, EVENTS_FILE).shortages);
         counts.collect()
     }
 
@@ -171,15 +175,19 @@ impl SessionGroup {
     /// The processes of this session that the kernel has ended for lack of memory, if any.
     ///
     /// A group counts a shortage where the limit is that was reached, and an ended process where
-    /// that ran. If the session had none of its own, one above it did, or the machine.
+    /// that ran. If the session had none of its own, one above it did, or the machine. Groups that
+    /// the programs have made below that of the session, and limits that they set there, belong
+    /// to it. Such a limit is not named.
     #[must_use]
     pub fn shortage(&self) -> Option<MemoryShortage> {
-        let events = Events::of(&self.path);
+        let events = Events::of(&self.path, TREE_EVENTS_FILE);
         if events.ended == 0 {
             return None;
         }
         let (scope, limit_bytes) = if events.shortages > 0 {
-            (ShortageScope::Session, limit_of(&self.path))
+            let own = Events::of(&self.path, EVENTS_FILE).shortages > 0;
+            let limit = own.then(|| limit_of(&self.path)).flatten();
+            (ShortageScope::Session, limit)
         } else {
             let now = self.groups.shortages_above();
             let grown = now
@@ -209,7 +217,7 @@ impl Drop for SessionGroup {
     }
 }
 
-/// Counters of one group, without those below it.
+/// Counters of one group, with or without those below it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Events {
     /// How often its own limit was reached and nothing could be given up.
@@ -219,8 +227,13 @@ struct Events {
 }
 
 impl Events {
-    fn of(group: &Path) -> Self {
-        let text = fs::read_to_string(group.join(EVENTS_FILE));
+    /// What `file` of `group` says. The topmost group has no such file, and no limit.
+    fn of(group: &Path, file: &str) -> Self {
+        let text = fs::read_to_string(group.join(file)).inspect_err(|error| {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%error, "losses for lack of memory cannot be read");
+            }
+        });
         text.map_or_default(|text| Self::parse(&text))
     }
 
@@ -587,7 +600,8 @@ mod tests {
         let tree = Tree::new("85\n", "max\n")?;
         let events = |group: &Path, shortages: u32, ended: u32| {
             let text = format!("max 9\noom {shortages}\noom_kill {ended}\n");
-            fs::write(group.join(EVENTS_FILE), text)
+            fs::write(group.join(EVENTS_FILE), &text)?;
+            fs::write(group.join(TREE_EVENTS_FILE), text)
         };
         // An earlier session has reached the common limit.
         events(&tree.slice(), 4, 0)?;
@@ -618,6 +632,10 @@ mod tests {
         events(&path, 1, 3)?;
         let own = shortage(3, ShortageScope::Session, Some(68));
         assert_eq!(session.shortage(), own);
+        // A group that a program made has reached a limit of its own.
+        fs::write(path.join(EVENTS_FILE), "oom 0\noom_kill 0\n")?;
+        let below = shortage(3, ShortageScope::Session, None);
+        assert_eq!(session.shortage(), below);
         // The limit was reached, but nothing was lost.
         events(&path, 1, 0)?;
         assert_eq!(session.shortage(), None);

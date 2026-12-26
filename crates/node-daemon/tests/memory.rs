@@ -255,6 +255,58 @@ async fn a_job_reports_the_loss_of_an_earlier_step() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failure_after_a_loss_names_both() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    let loss = "the kernel had ended 1 process of this session for lack of memory";
+    let failed = |reason: &str| NodeFrame::Failed {
+        reason: format!("{reason} ({loss})"),
+    };
+    // The first step lost its compiler and hid that, so the second has no program to run.
+    let grow = [BASH[0], BASH[1], GROW];
+    let answer = host.apply(&[&grow, &["./built"]]).await;
+    assert_eq!(answer, failed("program not found"));
+
+    let adapter = r#"{"version":1,"terminal":
+        {"name":"t","launch":["/bin/bash","-c"],"result":"line"}}"#;
+    assert_eq!(host.configure(adapter).await, finished(0));
+    let answer = host.terminal(&[&format!("{GROW}; exit 1")]).await;
+    let malformed = "terminal adapter returned an invalid session reference";
+    assert_eq!(answer, failed(malformed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_in_a_group_that_a_program_made_counts_for_its_session() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    // As container tools do it: every process moves down, and the groups below get the memory.
+    let divide = "own=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir $own/a $own/b
+        echo $$ >$own/a/cgroup.procs; echo +memory >$own/cgroup.subtree_control || exit 9";
+    let ended = host.sh(&format!("{divide}\n{GROW}")).await;
+    assert_eq!(
+        (ended.stdout.trim(), ended.frame),
+        ("137", lost_at_usual_limit(0))
+    );
+    // A limit that the program has set itself is not that of the session.
+    let own_limit = "echo 33554432 >$own/b/memory.max
+        sh -c 'echo $$ >'$own'/b/cgroup.procs; exec python3 -c \"bytearray(300 << 20)\"'; echo $?";
+    let ended = host.sh(&format!("{divide}\n{own_limit}")).await;
+    let memory = Some(MemoryShortage {
+        ended: 1,
+        scope: ShortageScope::Session,
+        limit_bytes: None,
+    });
+    let lost = NodeFrame::Finished { status: 0, memory };
+    assert_eq!((ended.stdout.trim(), ended.frame), ("137", lost));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn terminals_and_jobs_run_in_a_group_too() {
     if !has_groups() {
         return;
