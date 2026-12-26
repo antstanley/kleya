@@ -491,6 +491,10 @@ pub enum ProviderCommand {
     },
     /// Create what Nodes need in your cloud account, after showing the plan and asking
     Setup(SetupArgs),
+    /// Remove what a setup created, after showing the plan and asking
+    ///
+    /// The bucket for Spaces and the enrollment key stay unless their options name them.
+    Teardown(TeardownArgs),
 }
 
 #[derive(Args, Debug)]
@@ -510,6 +514,35 @@ pub struct SetupArgs {
     /// Give every Node access to a prefix of a bucket that exists already (repeat for several)
     #[arg(long, value_name = "BUCKET/PREFIX")]
     pub space_access: Vec<String>,
+    /// Refuse to work in any other cloud account than this one
+    #[arg(long, value_name = "ID")]
+    pub account: Option<String>,
+    /// Print the plan and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Apply the plan without asking. Needs --account, or account_id in the configuration
+    #[arg(long)]
+    pub yes: bool,
+    /// Print a versioned JSON envelope with the plan and the outcome of each step
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Options of `kleya node provider teardown`.
+#[derive(Args, Debug)]
+pub struct TeardownArgs {
+    /// Provider plugin name (e.g. aws)
+    pub provider: String,
+    /// Take only this access to a Space from every Node, also while Nodes run, and remove nothing
+    /// else (repeat for several)
+    #[arg(long, value_name = "BUCKET/PREFIX")]
+    pub space_access: Vec<String>,
+    /// Also delete the bucket for Spaces, which must be empty
+    #[arg(long, value_name = "NAME", conflicts_with = "space_access")]
+    pub delete_space_bucket: Option<String>,
+    /// Also schedule the deletion of the enrollment key
+    #[arg(long, conflicts_with = "space_access")]
+    pub delete_enrollment_key: bool,
     /// Refuse to work in any other cloud account than this one
     #[arg(long, value_name = "ID")]
     pub account: Option<String>,

@@ -123,6 +123,21 @@ fn a_setup_deletes_nothing_and_a_teardown_makes_nothing() {
     assert!(teardown(|s| s.delete_enrollment_key = true));
     assert!(teardown(|s| s.delete_space_bucket = Some("bucket".into())));
     assert!(!teardown(|s| s.delete_space_bucket = Some("*".into())));
+    let access = || "my-bucket/work".parse::<SpaceAccess>().unwrap();
+    assert!(accepts(|s| {
+        s.direction = SetupDirection::Teardown;
+        s.space_access = vec![access()];
+    }));
+    for delete in [
+        |s: &mut SetupSpec| s.delete_enrollment_key = true,
+        |s: &mut SetupSpec| s.delete_space_bucket = Some("bucket".into()),
+    ] {
+        assert!(!accepts(|s| {
+            s.direction = SetupDirection::Teardown;
+            s.space_access = vec![access()];
+            delete(s);
+        }));
+    }
     assert!(!teardown(|s| s.spaces = vec!["work".into()]));
     assert!(!teardown(|s| s.space_region = Some("eu-west-1".into())));
 }

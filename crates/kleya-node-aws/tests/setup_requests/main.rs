@@ -7,6 +7,7 @@ mod buckets;
 mod fake;
 mod launch;
 mod races;
+mod removals;
 mod runs;
 mod spaces;
 mod world;

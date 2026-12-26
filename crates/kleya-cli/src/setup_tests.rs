@@ -53,9 +53,13 @@ fn report(steps: Vec<SetupStep>) -> SetupReport {
     new_report(&parsed(&["mock"]).1, plan)
 }
 
-fn parsed(args: &[&str]) -> (Cli, SetupArgs) {
+fn parsed(args: &[&str]) -> (Cli, Asked) {
     use crate::clap_args::{Cmd, NodeCommand, ProviderCommand};
-    let words = ["kleya", "node", "provider", "setup"];
+    let verb = match args {
+        [_, options @ ..] if options.iter().any(|o| o.starts_with("--delete")) => "teardown",
+        _ => "setup",
+    };
+    let words = ["kleya", "node", "provider", verb];
     let all = || words.iter().chain(args).copied();
     let Cmd::Node { action } = Cli::try_parse_from(all()).unwrap().command else {
         panic!("a node command");
@@ -63,10 +67,12 @@ fn parsed(args: &[&str]) -> (Cli, SetupArgs) {
     let NodeCommand::Provider { action } = action else {
         panic!("a provider command");
     };
-    let ProviderCommand::Setup(setup) = action else {
-        panic!("a setup");
+    let asked = match action {
+        ProviderCommand::Setup(args) => Asked::setup(&args),
+        ProviderCommand::Teardown(args) => Asked::teardown(&args),
+        _ => panic!("a setup or teardown"),
     };
-    (Cli::try_parse_from(all()).unwrap(), setup)
+    (Cli::try_parse_from(all()).unwrap(), asked.unwrap())
 }
 
 fn mock() -> PluginName {
@@ -111,7 +117,7 @@ async fn an_interruption_ends_the_wait_for_a_step() {
         tokio::time::sleep(Duration::from_secs(7)).await;
         cancel.cancel();
     });
-    let err = interrupted(ended.unwrap_err(), &mock());
+    let err = interrupted(ended.unwrap_err(), &mock(), SetupDirection::Setup);
     assert_eq!(code_for(&err), 130);
     assert_eq!(report.result, SetupResult::Cancelled);
     let states: Vec<_> = report.outcomes.iter().map(|o| o.state).collect();
@@ -172,7 +178,7 @@ fn the_two_pins_have_to_agree() {
         raw.providers.insert(mock(), table.into_iter().collect());
         raw.parse().unwrap()
     };
-    let pin = |args: &[&str], value| pinned_account(&parsed(args).1, &config(value), &mock());
+    let pin = |args: &[&str], value| pinned_account(&parsed(args).1, &config(value));
     let (one, two) = (["mock", "--account", "one"], serde_json::json!("two"));
     assert_eq!(pin(&["mock"], None).unwrap(), None);
     assert_eq!(pin(&one, None).unwrap().as_deref(), Some("one"));
@@ -210,4 +216,50 @@ fn the_command_is_repeated_as_a_shell_reads_it() {
         --space-access my-bucket/team/work --account 111122223333 --yes --json";
     let expected: Vec<_> = expected.split_whitespace().filter(|w| *w != r"\").collect();
     assert_eq!(command, expected.join(" "));
+}
+
+#[test]
+fn a_teardown_is_repeated_with_what_it_deletes() {
+    let bucket = "kleya-spaces-eu-west-1-0123456789ab";
+    let option = format!("--delete-space-bucket={bucket}");
+    let (cli, asked) = parsed(&[
+        "aws",
+        &option,
+        "--delete-enrollment-key",
+        "--region=eu-west-1",
+    ]);
+    assert_eq!(asked.spec.direction, SetupDirection::Teardown);
+    assert_eq!(asked.spec.delete_space_bucket.as_deref(), Some(bucket));
+    assert!(asked.spec.delete_enrollment_key);
+    let expected = format!(
+        "kleya --region eu-west-1 node provider teardown aws --delete-space-bucket {bucket} \
+         --delete-enrollment-key"
+    );
+    assert_eq!(repeated(&asked, &cli), expected);
+}
+
+#[test]
+fn a_plan_that_goes_the_other_way_is_refused() {
+    use SetupAction::{Conflict, Create, Delete, Keep, Update};
+    for (direction, allowed) in [
+        (
+            SetupDirection::Setup,
+            [Create, Update, Keep, Conflict].as_slice(),
+        ),
+        (SetupDirection::Teardown, &[Delete, Keep, Conflict]),
+    ] {
+        for action in [Create, Update, Keep, Delete, Conflict] {
+            let plan = report(vec![step("one", Keep), step("two", action)]).plan;
+            let checked = check_direction(&plan, direction);
+            assert_eq!(
+                checked.is_ok(),
+                allowed.contains(&action),
+                "{direction:?} {action:?}"
+            );
+            if let Err(err) = checked {
+                assert_eq!(code_for(&err), 2);
+                assert!(err.to_string().contains("kleya-two"), "{err}");
+            }
+        }
+    }
 }

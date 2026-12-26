@@ -42,6 +42,9 @@ pub struct Bucket {
     pub region: String,
     /// What was written last for each setting, by its word in the query.
     pub settings: BTreeMap<&'static str, String>,
+    /// The entries of the lists of versions and of uploads, as XML.
+    pub versions: String,
+    pub uploads: String,
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +97,7 @@ impl Bucket {
             owner: owner.into(),
             region: region.into(),
             settings: settings.into(),
+            ..Self::default()
         }
     }
 }
@@ -129,6 +133,19 @@ impl Buckets {
         }
         if action == "HeadBucket" {
             return Some(Ok("".into()));
+        }
+        let list = |root: &str, entries: &str| format!("<{root}>{entries}</{root}>").into();
+        match action {
+            "ListBucketVersions" => return Some(Ok(list("ListVersionsResult", &bucket.versions))),
+            "ListBucketMultipartUploads" => {
+                return Some(Ok(list("ListMultipartUploadsResult", &bucket.uploads)))
+            }
+            "DeleteBucket" if !bucket.versions.is_empty() => return Some(Err("BucketNotEmpty")),
+            "DeleteBucket" => {
+                self.all.remove(text(params, "Bucket"));
+                return Some(Ok("".into()));
+            }
+            _ => {}
         }
         let (verb, rest) = action.split_at(3);
         let named = |(_, name, _): &&(_, &str, _)| *name == rest;
@@ -188,6 +205,11 @@ pub fn request(request: &HttpRequest) -> Option<(String, String, Value)> {
         .find(|(word, _, _)| words.contains(&Some(word)));
     let action = match (request.method(), setting) {
         ("HEAD", None) => "HeadBucket".into(),
+        ("DELETE", None) if query.is_empty() || query == "x-id=DeleteBucket" => {
+            "DeleteBucket".into()
+        }
+        ("GET", None) if words.contains(&Some("versions")) => "ListBucketVersions".into(),
+        ("GET", None) if words.contains(&Some("uploads")) => "ListBucketMultipartUploads".into(),
         ("PUT", None) if target.trim_start_matches('/').is_empty() => "CreateBucket".into(),
         ("GET", Some((_, name, _))) => format!("Get{name}"),
         ("PUT", Some((_, name, _))) => format!("Put{name}"),
@@ -216,7 +238,10 @@ pub fn response(action: &str, reply: &Reply, lies: Option<&str>) -> HttpResponse
             let status = match *code {
                 "AccessDenied" => 403,
                 "PermanentRedirect" => 301,
-                "OperationAborted" | "BucketAlreadyExists" | "BucketAlreadyOwnedByYou" => 409,
+                "OperationAborted"
+                | "BucketNotEmpty"
+                | "BucketAlreadyExists"
+                | "BucketAlreadyOwnedByYou" => 409,
                 "InternalError" => 500,
                 "ExpiredToken" => 400,
                 _ => 404,

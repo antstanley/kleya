@@ -1,4 +1,4 @@
-//! `kleya node provider setup` with a plugin that answers from files.
+//! `kleya node provider setup` and `teardown` with a plugin that answers from files.
 
 use crate::{
     kleya_bin,
@@ -23,7 +23,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"setup-plan"'*) answer="$DIR/plan" ;;
     *'"setup-step"'*)
-      step=$(printf '%s' "$line" | sed 's/.*"step":"\([a-z-]*\)".*/\1/')
+      step=$(printf '%s' "$line" | sed 's/.*"step":"\([a-z0-9-]*\)".*/\1/')
       answer="$DIR/$step"
       ;;
     *) exit 0 ;;
@@ -84,18 +84,30 @@ impl Lab {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        self.command_to("setup", args)
+    }
+
+    fn command_to(&self, verb: &str, args: &[&str]) -> Command {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", self.dir.path())
             .env("KLEYA_RUNTIME_DIR", &self.run_dir)
             .args(["--config", self.config.to_str().unwrap()])
-            .args(["node", "provider", "setup", "mock"])
+            .args(["node", "provider", verb, "mock"])
             .args(args);
         command
     }
 
     fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let out: Output = self.command(args).stdin(Stdio::null()).output().unwrap();
+        Self::end_of(self.command(args))
+    }
+
+    fn tear_down(&self, args: &[&str]) -> (i32, String, String) {
+        Self::end_of(self.command_to("teardown", args))
+    }
+
+    fn end_of(mut command: Command) -> (i32, String, String) {
+        let out: Output = command.stdin(Stdio::null()).output().unwrap();
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (
             out.status.code().unwrap(),
@@ -392,4 +404,145 @@ async fn an_interrupt_during_a_step_starts_no_other() {
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["data"]["result"], "cancelled");
     assert_eq!(states(&report), [("key", "done"), ("profile", "pending")]);
+}
+
+fn removable() -> Lab {
+    Lab::new(&[
+        step("policy", "delete"),
+        step("role", "delete"),
+        step("key", "keep"),
+    ])
+}
+
+#[test]
+fn a_teardown_removes_in_order_and_names_what_stays() {
+    let lab = removable();
+    let (code, stdout, stderr) = lab.tear_down(&[&PIN[..], &["--yes"]].concat());
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        "teardown of provider 'mock' in 111122223333/lab-1: 2 resources removed\n"
+    );
+    for part in [
+        "teardown of provider 'mock' in 111122223333/lab-1, as operator",
+        "  delete  thing  kleya-policy  what policy is for",
+        "  keep    thing  kleya-key     what key is for",
+        "[1/2] delete thing kleya-policy: done",
+        "[2/2] delete thing kleya-role: done",
+        "not removed: thing kleya-key: what key is for",
+        "then run: kleya launch",
+    ] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert_eq!(lab.asked(), ["setup-plan", "policy", "role"]);
+    let spec = &lab.requests()[0]["spec"];
+    assert_eq!(spec["direction"], "teardown");
+    assert_eq!(spec["account"], PIN[1]);
+    // --yes stands for neither.
+    assert_eq!(spec["delete_enrollment_key"], false);
+    assert!(spec.get("delete_space_bucket").is_none(), "{spec}");
+}
+
+#[test]
+fn the_options_of_a_teardown_reach_the_provider() {
+    let lab = removable();
+    let args = ["--dry-run", "--json", "--delete-enrollment-key"];
+    let bucket = ["--delete-space-bucket", "kleya-spaces-lab-1-0123456789ab"];
+    let (code, stdout, stderr) = lab.tear_down(&[&args[..], &bucket].concat());
+    assert_eq!(code, 0, "{stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["data"]["direction"], "teardown");
+    assert_eq!(report["data"]["result"], "planned");
+    let spec = &lab.requests()[0]["spec"];
+    assert_eq!(spec["delete_enrollment_key"], true);
+    assert_eq!(spec["delete_space_bucket"], bucket[1]);
+    assert_eq!(lab.asked(), ["setup-plan"]);
+
+    let (code, _, stderr) = lab.tear_down(&["--dry-run", "--space-access", "my-bucket/work"]);
+    assert_eq!(code, 0, "{stderr}");
+    let access = json!([{"bucket": "my-bucket", "prefix": "work"}]);
+    assert_eq!(lab.requests()[1]["spec"]["space_access"], access);
+}
+
+#[test]
+fn a_teardown_that_is_unclear_never_reaches_the_provider() {
+    let access = ["--space-access", "my-bucket/work"];
+    for args in [
+        [&access[..], &["--delete-enrollment-key"]].concat(),
+        [&access[..], &["--delete-space-bucket", "my-bucket"]].concat(),
+        vec!["--space-access", "my-bucket"],
+        vec!["--space-access", "my-bucket/*"],
+        vec!["--delete-space-bucket", "*"],
+        vec!["--delete-space-bucket", "a/b"],
+        vec!["--delete-space-bucket"],
+        vec!["--space", "work"],
+        vec!["--backend", "ec2"],
+        vec!["--yes"],
+    ] {
+        let lab = removable();
+        let (code, stdout, stderr) = lab.tear_down(&args);
+        assert_eq!((code, stdout.as_str()), (2, ""), "{args:?}: {stderr}");
+        assert_eq!(lab.asked(), [] as [String; 0], "{args:?}");
+    }
+}
+
+#[test]
+fn a_provider_cannot_delete_in_a_setup_or_make_something_in_a_teardown() {
+    let (code, stdout, stderr) = removable().run(&[&PIN[..], &["--yes"]].concat());
+    assert_eq!((code, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(
+        stderr.contains("would delete kleya-policy in a setup"),
+        "{stderr}"
+    );
+    let lab = three();
+    let (code, _, stderr) = lab.tear_down(&[&PIN[..], &["--yes"]].concat());
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(lab.asked(), ["setup-plan"]);
+}
+
+#[test]
+fn a_teardown_that_fails_says_what_is_gone_and_how_to_go_on() {
+    let lab = removable();
+    lab.fail("role", "provider", "access denied");
+    let args = [&PIN[..], &["--yes", "--json", "--delete-enrollment-key"]].concat();
+    let (code, stdout, stderr) = lab.tear_down(&args);
+    assert_eq!(code, 70, "{stderr}");
+    for part in [
+        "[2/2] thing kleya-role failed",
+        "1 of 2 resources are removed",
+        "node provider teardown mock --delete-enrollment-key --account 111122223333 --yes --json",
+    ] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert!(
+        !stderr.contains("not removed:"),
+        "only at the end: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(states(&report), [("policy", "done"), ("role", "failed")]);
+}
+
+#[test]
+fn a_teardown_with_nothing_left_asks_nothing() {
+    let lab = Lab::new(&[step("key", "keep")]);
+    let (code, stdout, stderr) = lab.tear_down(&[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("there was nothing to remove"), "{stdout}");
+    assert!(stderr.contains("not removed: thing kleya-key"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_teardown_asks_with_its_verb_place_and_count() {
+    for (typed, code, requests) in [("n\n", 10, 1), ("y\n", 0, 3)] {
+        let lab = removable();
+        let terminal = OnTerminal::start(lab.command_to("teardown", &[]), "");
+        terminal
+            .wait_for("remove 2 resources in 111122223333/lab-1 with provider 'mock'? [y/N]")
+            .await;
+        let mut terminal = terminal;
+        terminal.enter(typed);
+        let (status, _, screen) = terminal.end().await;
+        assert_eq!(status, code, "{screen}");
+        assert_eq!(lab.asked().len(), requests);
+    }
 }

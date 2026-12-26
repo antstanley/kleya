@@ -370,12 +370,11 @@ async fn in_another_account_nothing_but_its_number_is_asked_for() {
 
 #[tokio::test(start_paused = true)]
 async fn what_this_version_cannot_set_up_makes_no_call() {
-    let plain = SetupSpec::setup(None, Vec::new());
-    let mut teardown = plain.clone();
-    teardown.direction = SetupDirection::Teardown;
-    let mut backend = plain.clone();
+    let mut backend = SetupSpec::setup(None, Vec::new());
     backend.backends = vec!["ec2".into(), "ecs".into()];
-    for spec in [teardown, backend] {
+    let mut teardown = backend.clone();
+    teardown.direction = SetupDirection::Teardown;
+    for spec in [backend, teardown] {
         let (_, calls) = refused(&spec, &AwsProviderConfig::default()).await;
         assert_eq!(calls, [] as [String; 0], "{spec:?}");
     }
