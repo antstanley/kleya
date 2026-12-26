@@ -74,13 +74,13 @@ Every resource that can carry tags gets `kleya:managed=true`, `kleya:setup=v1` a
 | A resource with the three tags, as specified | `keep` |
 | A resource with the three tags that differs in a field that setup owns | `update`, naming what changes |
 | A resource without the tags, or with those of another region | `conflict`. The message gives the AWS CLI command that adds the tags and so hands the resource over |
-| A resource with a higher version in `kleya:setup` | `conflict`: a newer kleya made it, and this one must be updated |
+| A resource with a higher version in `kleya:setup` | `conflict`: a newer kleya made it, and this one must be updated. The message has no command that adds the tags, because that would put the older version on it |
 | A key with the tags that is disabled or scheduled for deletion | `update`: cancel the deletion, which leaves the key disabled, and enable it |
 | No alias, but a key with the tags | `update`: use the oldest such key that is enabled, or else the oldest of all, and create the alias |
 | The alias on a key without the tags, or on one that cannot seal | `conflict` |
 | An instance profile with another role in it | `conflict` |
 
-Setup compares and changes only the fields that it owns. Tags and policies that others added stay. Reads page to the end. An answer that cannot be read, or access that is denied, is an error and never counts as "nothing". The one exception is a key whose tags may not be read while setup looks for one without its alias: it is not kleya's, and the plan says how many there are.
+Setup compares and changes only the fields that it owns. Tags and policies that others added stay, also a key policy, which setup does not read. The tags are therefore a matter of trust: whoever may write them can offer a key or role of their own. Commands in messages name the profile of the operator, because the same names can exist in the account of another profile. Reads page to the end. An answer that cannot be read, or access that is denied, is an error and never counts as "nothing". The one exception is a key whose tags may not be read while setup looks for one without its alias: it is not kleya's, and the plan says how many there are.
 
 ### Specified state
 
@@ -113,10 +113,10 @@ Setup compares and changes only the fields that it owns. Tags and policies that 
 ### Applying
 
 - **Order.** A resource is created after everything that it refers to.
-- **Check again.** Before a step changes something, the plugin reads all of them again and plans anew. If the resource is already as the step would leave it, the step is done. If another action would now be needed than the one that was shown, it answers `conflict` and changes nothing. A new instance profile that lacks only its role is the rest of its own step.
-- **Two operators at once.** `EntityAlreadyExists`, `AlreadyExistsException` and `LimitExceeded` for the role of a profile lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step reads where it points. If that is another key, the step schedules the deletion of its own after `KMS_DELETION_WINDOW_DAYS` (30) and checks the other one. If it is its own key, because the other operator found it first, the step is done.
+- **Check again.** Before a step changes something, the plugin reads all of them again and plans anew. If the resource is already as the step would leave it, the step is done. If another action would now be needed than the one that was shown, it answers `conflict` and changes nothing. A new instance profile that lacks only its role is the rest of its own step. An `update` of the key is done only if the alias is on the key that was shown: the policy names that one.
+- **Two operators at once.** `EntityAlreadyExists`, `ConcurrentModification`, `AlreadyExistsException` and `LimitExceeded` for the role of a profile lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step reads where it points. If that is another key, the step schedules the deletion of its own after `KMS_DELETION_WINDOW_DAYS` (30) and checks the other one. If it is its own key, because the other operator found it first, the step is done.
 - **A lost reply.** `CreateKey` has no client token, so the SDK does not repeat it. A key that exists all the same has the tags, and the next setup uses it.
-- **AWS takes time.** A new key, role or profile can be unknown for some seconds. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60) in one step. `launch` does the same when `RunInstances` does not know the instance profile or its role yet, with the same client token. It waits up to `SECURITY_GROUP_VISIBLE_SECONDS_MAX` (30) for a new security group.
+- **AWS takes time.** A new key, role or profile can be unknown for some seconds, and KMS can show an alias before the tags of its key. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60) in one step. `launch` does the same when `RunInstances` does not know the instance profile or its role yet, with the same client token. It waits up to `SECURITY_GROUP_VISIBLE_SECONDS_MAX` (30) for a new security group.
 - **Partial failure.** The message names what exists by then. A step that fails can be repeated.
 
 ### Permissions of the operator

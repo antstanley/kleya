@@ -575,11 +575,14 @@ S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits f
 
 **Applied.** S1 has applied its parts of the blocks above to the canonical pages: "First-boot digests" and its two decisions, the "Override semantics" of the bootstrap, and `ReleaseArtifact` and `release_artifacts` in the schema. `setup-plan` is not named there yet. The "Current text" of those blocks is therefore out of date.
 
-S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 adds the bucket, Space access, the `--space*` flags and `ROLE_INLINE_POLICY_CHARS_MAX`. S4 adds everything about teardown. Until then, the plugin answers `config-invalid` to a `SetupSpec` that asks for either. Three rules were settled while S2 was built:
+S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 adds the bucket, Space access, the `--space*` flags and `ROLE_INLINE_POLICY_CHARS_MAX`. S4 adds everything about teardown. Until then, the plugin answers `config-invalid` to a `SetupSpec` that asks for either. These rules were settled while S2 was built and reviewed:
 
 - `enrollment_key_arn` and `instance_profile_arn` are set together or not at all, because the role in the profile must be allowed to use that key.
 - `CreateKey` is not repeated by the SDK. A second key after a lost reply would cost money and nobody would know of it.
 - An instance profile that has kleya's tags and no role yet is still the `create` step that was shown, and the step goes on with it.
+- `ConcurrentModification`, with which IAM refuses one of two calls at the same moment, leads to a new reading, as `EntityAlreadyExists` does.
+- The `conflict` on a resource of a newer kleya has no command that adds the tags. Commands in messages name the profile of the operator.
+- The right to `kms:ScheduleKeyDeletion` depends on the window of 30 days and not on a tag, because KMS can take five minutes to apply a condition on the tags of a new key.
 
 ### Tests
 

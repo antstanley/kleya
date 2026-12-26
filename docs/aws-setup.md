@@ -103,9 +103,15 @@ Replace `ACCOUNT` and `REGION` in both policies.
     },
     {
       "Effect": "Allow",
-      "Action": ["kms:EnableKey", "kms:CancelKeyDeletion", "kms:ScheduleKeyDeletion"],
+      "Action": ["kms:EnableKey", "kms:CancelKeyDeletion"],
       "Resource": "arn:aws:kms:REGION:ACCOUNT:key/*",
       "Condition": { "StringEquals": { "aws:ResourceTag/kleya:managed": "true" } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "kms:ScheduleKeyDeletion",
+      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/*",
+      "Condition": { "NumericEquals": { "kms:ScheduleKeyDeletionPendingWindowInDays": "30" } }
     },
     {
       "Effect": "Allow",
@@ -135,6 +141,8 @@ Replace `ACCOUNT` and `REGION` in both policies.
   ]
 }
 ```
+
+If two people set up at the same moment, the slower one gives up the spare key that it has just made. KMS can take [five minutes](https://docs.aws.amazon.com/kms/latest/developerguide/tag-authorization.html) to apply a condition on the tags of a new key, so that right depends on the 30 days of the deletion instead.
 
 ### To launch, list and terminate
 
@@ -206,9 +214,15 @@ Replace `ACCOUNT` and `REGION` in both policies.
 }
 ```
 
+For the same reason, a launch with this policy can fail with `AccessDenied` from KMS in the first five minutes after a setup. Wait, and launch again.
+
 The first spot instance in an account also needs `iam:CreateServiceLinkedRole` for `spot.amazonaws.com`.
 
-In the China and GovCloud partitions, replace `arn:aws:` with `arn:aws-cn:` or `arn:aws-us-gov:`.
+In the China and GovCloud partitions, replace `arn:aws:` with `arn:aws-cn:` or `arn:aws-us-gov:`. In China, also give `iam:PassedToService` both names of EC2: `["ec2.amazonaws.com", "ec2.amazonaws.com.cn"]`.
+
+### Who may write the tags
+
+The tags say what is Kleya's. A setup and a launch use a key, role and instance profile with these names and tags, whoever made them, and do not look at the policy of the key or at other policies on the role. So give `kms:TagResource`, `kms:CreateAlias`, `kms:UpdateAlias`, `iam:TagRole` and `iam:TagInstanceProfile` only to people whom you trust with your Nodes. Look at a plan that says `update` or `keep` before the first setup of an account: nobody should have made these resources yet.
 
 ## Without setup
 
@@ -248,6 +262,8 @@ If the Nodes download [binaries of your own](nodes.md#binaries-on-first-boot) fr
 ## Remove everything
 
 There is no command for this yet. Terminate all Nodes of the region first. Check with `aws kms list-resource-tags` that the key is Kleya's. A key that is deleted can be brought back for 30 days: a setup in that time cancels the deletion.
+
+For another profile than the default one, run `export AWS_PROFILE=<name>` first.
 
 ```bash
 region=eu-west-1

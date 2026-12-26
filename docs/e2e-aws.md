@@ -22,14 +22,50 @@ AWS_REGION=eu-west-1 \
 
 ## Setup and secret enrollment
 
-In a sandbox account and a region without a setup:
+Use a sandbox account and a region without a setup. Setting up needs only `kleya` and a `kleya-node-aws` of the same commit in `bin_dir`. For the launches, a `kleya` that is not a release also needs [binaries of the same commit](nodes.md#binaries-on-first-boot). `admin` is a profile that may do everything, `setup` and `launch` have only the policies above.
 
-1. `kleya --region <region> node provider setup aws --dry-run` prints four `create` lines and exits `0`.
-2. `kleya --region <region> node provider setup aws`, answered with `n`, exits `10`. Then answered with `y`, it prints `4 changes made`.
-3. The same command again prints `everything was in place, nothing was changed`, without a question.
-4. Launch at once, so that the new instance profile is not known everywhere yet: `kleya --region <region> launch --name e2e-setup --wait-bootstrap` exits `0`.
-5. `kleya --region <region> terminate e2e-setup --yes`, then [remove everything](aws-setup.md#remove-everything).
-6. Set up once more. The first line of the plan is an `update` that cancels the deletion of the same key: it is found by its tags. Remove everything again.
+```bash
+region=<region>
+account=<account-id>
+```
+
+1. **Plan.** `kleya --profile setup --region $region node provider setup aws --dry-run` prints on stdout a line with the account, the region and the caller, then four lines with `create`: `kms-key`, `iam-role`, `iam-role-policy`, `iam-instance-profile`. It exits `0`, and stderr ends with `dry run: nothing was changed`.
+2. **Another account.** The same command with `--account 000000000000` exits `2` and names both accounts.
+3. **Decline.** `kleya --profile setup --region $region node provider setup aws`, answered with `n`, exits `10`. Repeat step 1: it still prints four `create` lines.
+4. **Apply.** The command of step 3, answered with `y`, prints `[1/4]` to `[4/4]`, each with `done`, then `provider 'aws' is set up in <account>/<region>: 4 changes made`, and exits `0`.
+5. **Launch at once**, so that the new instance profile is not known everywhere yet: `kleya --provider aws --profile admin --region $region launch --name e2e-setup --wait-bootstrap` exits `0`. This profile has no condition on tags, which KMS can take five minutes to apply.
+6. **Repeat.** `kleya --profile setup --region $region node provider setup aws --account $account --yes` prints four `keep` lines and `everything was in place, nothing was changed`, and exits `0`.
+7. **What a Node may do.** `kleya node exec e2e-setup -- aws sts get-caller-identity` shows the role `kleya-node-<region>`. `kleya node exec e2e-setup -- aws s3api list-buckets` and `kleya node exec e2e-setup -- aws kms list-keys --region $region` are refused with `AccessDenied`. A secret for another instance stays closed. Seal one with the profile `admin`, and try to open it on the Node:
+
+   ```bash
+   key=$(aws --profile admin kms describe-key --region $region \
+     --key-id alias/kleya-enroll --query KeyMetadata.Arn --output text)
+   other=arn:aws:ec2:$region:$account:instance/i-00000000000000000
+   blob=$(aws --profile admin kms encrypt --region $region --key-id "$key" \
+     --plaintext dGVzdA== --encryption-context "purpose=kleya/enroll/1,instance=$other" \
+     --query CiphertextBlob --output text)
+   kleya node exec e2e-setup -- sh -c "echo $blob | base64 -d > /tmp/blob && \
+     aws kms decrypt --region $region --key-id $key --ciphertext-blob fileb:///tmp/blob \
+     --encryption-context purpose=kleya/enroll/1,instance=$other"
+   ```
+
+   The last command must fail with `AccessDeniedException`. With the ARN of the Node itself in `other`, it must print the plaintext `dGVzdA==`.
+8. **The launch policy.** Five minutes after step 4, `kleya --provider aws --profile launch --region $region launch --name e2e-policy --wait-bootstrap` exits `0`. If the account never had a spot instance, the profile also needs `iam:CreateServiceLinkedRole`.
+9. **Terminate** with the same policy: `kleya --provider aws --profile launch --region $region terminate e2e-setup --yes`, and the same for `e2e-policy`. Both exit `0`.
+10. **Remove everything**, with `AWS_PROFILE=admin`, [as described](aws-setup.md#remove-everything). `delete-role` succeeds only if nothing else was attached to the role.
+11. **Bring the key back.** Step 1 now prints `update` for `kms-key` with `cancel its deletion, enable it, rotate it each year, give it the alias`, and three `create` lines. Apply it as in step 4: `4 changes made`, and the alias names the same key as before.
+12. **Clean up.** Remove everything again. Then look for what is left:
+
+    ```bash
+    aws --profile admin kms list-aliases --region $region \
+      --query "Aliases[?AliasName=='alias/kleya-enroll']"
+    aws --profile admin iam get-role --role-name kleya-node-$region
+    aws --profile admin iam get-instance-profile --instance-profile-name kleya-node-$region
+    aws --profile admin resourcegroupstaggingapi get-resources --region $region \
+      --tag-filters Key=kleya:managed,Values=true --query 'ResourceTagMappingList[].ResourceARN'
+    ```
+
+    The first prints `[]`, the next two fail with `NoSuchEntity`. The last can still list the key, which KMS deletes after 30 days and does not charge until then, the terminated instances with their volumes for about an hour, and the security group `kleya-service`. The group costs nothing. Once the instances are gone, delete it with `aws ec2 delete-security-group --region $region --group-id <id>` if nobody else launches in this VPC.
 
 ## Manual live smoke procedure
 
