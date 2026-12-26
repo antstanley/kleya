@@ -24,7 +24,7 @@ use space_core::{
 use tokio_util::sync::CancellationToken;
 
 /// Workspace of a command that enters a Space on a Node without `--ws`.
-const DEFAULT_WORKSPACE: &str = "main";
+pub(super) const DEFAULT_WORKSPACE: &str = "main";
 /// Workspaces that one message lists. A Node could name any number of them.
 const NAMED_WORKSPACES_MAX: usize = 16;
 
@@ -274,13 +274,15 @@ impl<'a> Attaching<'a> {
         Ok(match answer {
             SpaceIpcResponse::Status {
                 mounted,
+                mountpoint,
                 leased_workspaces,
                 store_retained,
                 durability,
                 grant,
                 ..
             } => Ok(Found {
-                is_mounted: mounted,
+                // One without a mount says that it is as it was asked to be.
+                is_mounted: mounted && mountpoint.is_some(),
                 is_suspended: store_retained,
                 held: leased_workspaces,
                 grant: grant.map(|grant| *grant),

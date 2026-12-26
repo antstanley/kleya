@@ -1,6 +1,9 @@
 //! Provider configuration parsed from `[providers.aws]` (`provider_config`).
 
-use crate::{AwsPluginError, Result};
+use crate::{
+    limits::{DISK_GIB_DEFAULT, EC2_DISK_GIB_MAX, EC2_DISK_GIB_MIN},
+    AwsPluginError, Result,
+};
 use kleya_core::model::{
     market::{MarketKind, SpotType},
     region::{AmiId, Region, SubnetId},
@@ -105,8 +108,23 @@ const fn default_market() -> MarketKind {
     MarketKind::Spot
 }
 
-const fn default_spot_type() -> SpotType {
-    SpotType::OneTime
+const fn default_disk_gib() -> u32 {
+    DISK_GIB_DEFAULT
+}
+
+/// Check the size of a root disk in GiB.
+///
+/// # Errors
+///
+/// Returns [`AwsPluginError::ConfigInvalid`] outside `EC2_DISK_GIB_MIN..=EC2_DISK_GIB_MAX`.
+pub fn check_disk_gib(gib: u32) -> Result<u32> {
+    if !(EC2_DISK_GIB_MIN..=EC2_DISK_GIB_MAX).contains(&gib) {
+        return Err(AwsPluginError::ConfigInvalid(format!(
+            "a disk of {gib} GiB is out of range for an EC2 Node: \
+             choose {EC2_DISK_GIB_MIN} to {EC2_DISK_GIB_MAX} GiB"
+        )));
+    }
+    Ok(gib)
 }
 
 fn default_ami_alias() -> String {
@@ -144,9 +162,13 @@ pub struct AwsProviderConfig {
     /// Default capacity market (`spot` or `on-demand`, default `spot`).
     #[serde(default = "default_market")]
     pub market: MarketKind,
-    /// Spot request persistence (`one-time` or `persistent`, default `one-time`).
-    #[serde(default = "default_spot_type")]
-    pub spot_type: SpotType,
+    /// Size of the root disk in GiB (default `100`).
+    #[serde(default = "default_disk_gib")]
+    pub disk_gib: u32,
+    /// Spot request persistence (`one-time` or `persistent`), `one-time` if it is not set. It
+    /// has no meaning for `on-demand`.
+    #[serde(default)]
+    pub spot_type: Option<SpotType>,
     /// AL2023 AMI alias (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`).
     #[serde(default = "default_ami_alias")]
     pub ami_alias: String,
@@ -181,7 +203,8 @@ impl Default for AwsProviderConfig {
             endpoint_url: None,
             instance_type: default_instance_type(),
             market: default_market(),
-            spot_type: default_spot_type(),
+            disk_gib: default_disk_gib(),
+            spot_type: None,
             ami_alias: default_ami_alias(),
             ami_id: None,
             subnet_id: None,
@@ -228,6 +251,7 @@ impl AwsProviderConfig {
                 "instance_type must be a nonempty control-free string".into(),
             ));
         }
+        check_disk_gib(self.disk_gib)?;
         if let Some(ami) = &self.ami_id {
             AmiId::new(ami)?;
         } else if !matches!(
@@ -281,9 +305,22 @@ mod tests {
         assert_eq!(cfg.region, "eu-west-1");
         assert_eq!(cfg.instance_type, "m8g.xlarge");
         assert_eq!(cfg.market, MarketKind::Spot);
-        assert_eq!(cfg.spot_type, SpotType::OneTime);
+        assert_eq!(cfg.spot_type, None);
+        assert_eq!(cfg.disk_gib, 100);
         assert_eq!(cfg.ami_alias, "amazon-linux-2023-arm64");
         assert!(cfg.install_ghostty_terminfo);
+    }
+
+    #[test]
+    fn disk_size_is_bounded() {
+        for gib in [8, 9, 16_383, 16_384] {
+            let cfg = AwsProviderConfig::from_value(&json!({ "disk_gib": gib })).unwrap();
+            assert_eq!(cfg.disk_gib, gib);
+        }
+        for gib in [0, 7, 16_385] {
+            let err = AwsProviderConfig::from_value(&json!({ "disk_gib": gib })).unwrap_err();
+            assert!(err.to_string().contains("8 to 16384 GiB"), "{err}");
+        }
     }
 
     #[test]

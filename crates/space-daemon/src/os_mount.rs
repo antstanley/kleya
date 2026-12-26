@@ -8,8 +8,9 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{
-    force_unmount_space, is_space_left_mounted, is_space_mounted, mount_space, prepare_mountpoint,
-    try_mounting, unmount_space, MountRequest, NfsAddress, NfsEndpoint, OwnMount, StuckMount,
+    force_unmount_space, is_space_left_mounted, is_space_mounted, locate_mountpoint, mount_space,
+    prepare_mountpoint, try_mounting, unmount_space, MountRequest, NfsAddress, NfsEndpoint,
+    OwnMount, StuckMount,
 };
 use std::{
     fs::File,
@@ -37,6 +38,11 @@ pub trait OsMounts: Send + Sync {
     /// unmount.
     async fn prepare(&self, space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
         let _ = space;
+        Ok(mountpoint.to_path_buf())
+    }
+
+    /// The path under which [`OsMounts::prepare`] would mount at `mountpoint`. Changes nothing.
+    async fn locate(&self, mountpoint: &Path) -> Result<PathBuf> {
         Ok(mountpoint.to_path_buf())
     }
 
@@ -103,6 +109,10 @@ impl OsMounts for SystemMounts {
     /// The path has no symbolic links, so that a changed link cannot hide a mount.
     async fn prepare(&self, space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
         prepare_mountpoint(space, mountpoint).await
+    }
+
+    async fn locate(&self, mountpoint: &Path) -> Result<PathBuf> {
+        locate_mountpoint(mountpoint).await
     }
 
     async fn is_left_mounted(&self, space: &SpaceName, mountpoint: &Path) -> bool {

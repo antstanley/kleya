@@ -36,8 +36,7 @@ impl Git {
     fn read() -> Result<Self> {
         let mut fields = vec![];
         for (key, suffix) in [("user.name", "NAME"), ("user.email", "EMAIL")] {
-            let result = tool::text(tool::local("git", &["config", "--global", "--get", key]));
-            let value = match result {
+            let value = match global_git_setting(key) {
                 Ok(v) => v,
                 Err(Error::ConfigInvalid { .. }) => continue,
                 Err(e) => return Err(e),
@@ -54,6 +53,14 @@ impl Git {
         }
         Ok(Self(fields))
     }
+}
+
+/// Read `key` from the global Git settings of the user. `ConfigInvalid` if it is not set.
+///
+/// With `--global`, Git follows `include` and `includeIf` only if it is told to.
+pub(super) fn global_git_setting(key: &str) -> Result<String> {
+    let args = ["config", "--global", "--includes", "--get", key];
+    tool::text(tool::local("git", &args))
 }
 
 enum Backend<'a> {

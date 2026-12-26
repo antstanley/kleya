@@ -92,6 +92,7 @@ mod last_writes;
 mod mounts;
 #[path = "../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
+mod places;
 mod retained;
 mod shared_work;
 mod system_mount;
@@ -248,6 +249,7 @@ impl SpaceAuthority {
             grant: Box::new(grant),
             mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
             sealed_subkeys_b64: sealed.sealed_subkeys_b64,
+            headless: mountpoint.is_none(),
             mountpoint,
             workspace: None,
             lease_mode: None,
@@ -269,6 +271,7 @@ fn spawn_daemon(
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
+        home_dir: None,
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
@@ -753,7 +756,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
     )
     .await
     .unwrap();
-    let SpaceIpcResponse::ExecEnv { env } = env_resp else {
+    let SpaceIpcResponse::ExecEnv { env, .. } = env_resp else {
         panic!("expected ExecEnv, got {env_resp:?}");
     };
     assert_eq!(
@@ -803,7 +806,9 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         .await
         .unwrap()
         .is_none());
-    let SpaceIpcResponse::ExecEnv { env: after_revoke } = ipc_request(
+    let SpaceIpcResponse::ExecEnv {
+        env: after_revoke, ..
+    } = ipc_request(
         daemon.control_socket(),
         &SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
@@ -812,7 +817,8 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         },
     )
     .await
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected ExecEnv");
     };
     assert!(!after_revoke.contains_key("GH_TOKEN"));
@@ -1377,6 +1383,7 @@ fn daemon_options(
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
+        home_dir: None,
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
@@ -1446,6 +1453,7 @@ fn build_attach_request_of(
         mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: sealed.sealed_subkeys_b64,
         mountpoint: None,
+        headless: true,
         workspace: None,
         lease_mode: None,
     }
@@ -2054,6 +2062,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         space: SpaceName::new("alpha").unwrap(),
         run_dir: run_dir.clone(),
         state_dir: state_dir.clone(),
+        home_dir: None,
         sockets: KleyadSockets::in_run_dir(&run_dir),
         object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
@@ -2303,8 +2312,14 @@ impl Timed {
         let role = GrantRole::Writer;
         let mut request =
             build_custom_attach_request(&self.auth, enroll, role, vec![], issued_at, expires_at);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut request {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut request
+        {
             *mountpoint = self.mountpoint.as_ref().map(|p| p.display().to_string());
+            *headless = mountpoint.is_none();
         }
         request
     }
@@ -2675,6 +2690,36 @@ async fn commits_signed_offline_verify_once_their_attestation_is_stored_in_time(
     daemon.daemon().flush_workspace(&t.ws).await.unwrap();
     assert!(t.store.get(&late_key).await.unwrap().is_none());
     assert!(t.verify(&repo, &late).await.is_err());
+
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_author_gets_a_certificate_once_the_store_can_be_reached() {
+    let mut t = Timed::plain(0xA7);
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    let cert_of = |signed| match signed {
+        SpaceIpcResponse::CommitSigned { cert_id, .. } => cert_id,
+        other => panic!("expected CommitSigned, got {other:?}"),
+    };
+    let first = cert_of(t.sign(&daemon, b"tree 1\n").await);
+
+    // The same author again changes nothing.
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 2\n").await), first);
+
+    let author = AuthorIdentity::new("Another", "another@example.com").unwrap();
+    t.auth.config.author_template = Some(author);
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    t.store.inner.set_offline(true);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 3\n").await), first);
+    t.store.inner.set_offline(false);
+    let second = cert_of(t.sign(&daemon, b"tree 4\n").await);
+    assert_ne!(second, first);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 5\n").await), second);
 
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;

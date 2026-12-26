@@ -83,8 +83,14 @@ impl Lab {
         let (role, now) = (GrantRole::Writer, self.clock.now_unix());
         let until = now + 400 * DAY;
         let mut attach = build_custom_attach_request(&self.auth, &enroll, role, vec![], now, until);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut attach
+        {
             *mountpoint = Some(dir.display().to_string());
+            *headless = mountpoint.is_none();
         }
         assert_eq!(host.ipc(attach).await, SpaceIpcResponse::Ok);
         Mounted { host, dir, guard }
