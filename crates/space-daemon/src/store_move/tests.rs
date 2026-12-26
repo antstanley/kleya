@@ -140,9 +140,16 @@ async fn an_end_that_nobody_has_asked_for_is_forgotten() {
 #[tokio::test(start_paused = true)]
 async fn an_ending_daemon_stops_a_move_and_says_if_it_goes_on() {
     assert!(moves_with(None).end().await);
-    // One that notices, and one whose disk does not answer.
-    for (pause, has_ended) in [(100, true), (60_000, false)] {
+    // One that notices, one whose disk does not answer, and one that waits for its turn.
+    for (pause, is_working, may_go_on) in [
+        (100, true, true),
+        (60_000, true, false),
+        (60_000, false, true),
+    ] {
         let work = begun();
+        if is_working {
+            work.progress.begin_work().unwrap();
+        }
         let stopped = Arc::clone(&work);
         let stubborn = async move {
             while stopped.progress.stopped_by().is_none() {
@@ -155,8 +162,25 @@ async fn an_ending_daemon_stops_a_move_and_says_if_it_goes_on() {
         tokio::task::yield_now().await;
         let moves = moves_with(Some(Arc::clone(&work)));
         assert!(moves.check_idle().is_err());
-        assert_eq!(moves.end().await, has_ended);
+        assert_eq!(moves.end().await, may_go_on);
         assert_eq!(work.progress.stopped_by(), Some(Stop::Ending));
+        // Whatever comes later does nothing.
+        assert!(work.progress.begin_work().is_err());
+        assert!(matches!(
+            moves.find_or_begin(Some("/other".into()), false),
+            Err(SpaceError::Io(_))
+        ));
+        if pause == 100 {
+            // The user has not cancelled it.
+            let end = work.wait().await.unwrap();
+            let told = matches!(&end, SpaceIpcResponse::Error { reason, .. }
+                if reason.contains("repeat the command"));
+            assert!(told, "{end:?}");
+        }
         task.abort();
     }
+    let moves = moves_with(None);
+    assert!(moves.end().await);
+    let said = moves.find_or_begin(None, false).err().unwrap().to_string();
+    assert!(said.contains("kleya-spaced ends"), "{said}");
 }

@@ -340,6 +340,31 @@ async fn an_interrupted_command_ends_the_move() {
     }
 }
 
+/// The daemon tells the end once, and then knows of no move that could be cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_that_is_on_its_way_during_an_interrupt_is_not_lost() {
+    let mut site = Site::new().await;
+    stop(&mut site).await;
+    let (daemon, asked) = fake_daemon(&site, |before, _| match before {
+        0 | 1 => at(StoreMoveState::Comparing, None),
+        2 => {
+            std::thread::sleep(Duration::from_millis(400));
+            at(StoreMoveState::Done, Some("/usb/alpha"))
+        }
+        _ => at(StoreMoveState::Cancelled, None),
+    });
+    let is_ending = async {
+        while asked.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let out = site.bench.machine.stop(&MOVE, Signal::INT, is_ending).await;
+    let out = out.exits(0);
+    has(&out, &["the old local store at '/usb/alpha'"]);
+    daemon.abort();
+    assert!(daemon.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_end_of_a_move_is_reported_as_the_daemon_tells_it() {
     let mut site = Site::new().await;

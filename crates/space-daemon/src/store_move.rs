@@ -15,7 +15,10 @@ use space_core::{
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+    },
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
@@ -29,6 +32,13 @@ const ABANDONED: Duration = Duration::from_secs(STORE_MOVE_ABANDONED_SECONDS);
 fn busy() -> SpaceError {
     SpaceError::Io(io::Error::other(
         "the local store is being moved; repeat the command when that is done",
+    ))
+}
+
+fn ending() -> SpaceError {
+    SpaceError::Io(io::Error::other(
+        "kleya-spaced ends, and with it the move of the local store. The old one counts; repeat \
+         the command",
     ))
 }
 
@@ -122,10 +132,11 @@ impl Move {
                 self.progress.show(StoreMoveState::Done);
                 self.progress.answer()
             }
-            Err(_) if self.progress.stopped_by().is_some() => {
+            Err(_) if self.progress.stopped_by() == Some(Stop::Cancelled) => {
                 self.progress.show(StoreMoveState::Cancelled);
                 self.progress.answer()
             }
+            Err(_) if self.progress.stopped_by() == Some(Stop::Ending) => error_response(&ending()),
             Err(err) => error_response(&err),
         };
         self.ended.send_replace(Some(answer));
@@ -143,12 +154,17 @@ impl Move {
 pub(crate) struct Moves {
     daemon: Weak<SpaceDaemon>,
     last: Mutex<Option<Arc<Move>>>,
+    /// Set once the daemon ends. No move begins after that.
+    is_ending: AtomicBool,
 }
 
 impl Moves {
     pub(crate) fn new(daemon: Weak<SpaceDaemon>) -> Self {
-        let last = Mutex::default();
-        Self { daemon, last }
+        Self {
+            daemon,
+            last: Mutex::default(),
+            is_ending: AtomicBool::new(false),
+        }
     }
 
     fn last(&self) -> MutexGuard<'_, Option<Arc<Move>>> {
@@ -186,6 +202,10 @@ impl Moves {
         if cancel {
             return Ok(None);
         }
+        // Read while `last` is locked, so that `end` finds whatever begins before.
+        if self.is_ending.load(Ordering::SeqCst) {
+            return Err(ending());
+        }
         let daemon = self.daemon.upgrade().ok_or_else(busy)?;
         let begun = Move::new(dir, Progress::new(daemon.shown_place()));
         let begun = Arc::new(begun);
@@ -221,15 +241,20 @@ impl Moves {
         Ok(end)
     }
 
-    /// End a move because the daemon ends. Returns whether none is under way any more; if not, a
-    /// thread still works on the disk, and must not outlive the lock of the Space.
+    /// End a move because the daemon ends. Returns whether no thread works for one any more. If one
+    /// does, it must not outlive the lock of the Space. A move that only waits for its turn, such
+    /// as for the end of an attach, does nothing when that comes.
     pub(crate) async fn end(&self) -> bool {
-        let last = self.last().clone();
+        let last = {
+            let last = self.last();
+            self.is_ending.store(true, Ordering::SeqCst);
+            last.clone()
+        };
         let Some(last) = last.filter(|last| !last.has_ended()) else {
             return true;
         };
         last.progress.stop(Stop::Ending);
-        last.wait().await.is_some()
+        last.wait().await.is_some() || !last.progress.is_working()
     }
 }
 

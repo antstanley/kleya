@@ -5,10 +5,11 @@ use crate::run::lock_in;
 use kleya_ipc::store_place::{
     has_store_in, store_in, ChosenPlace, Missing, StoreLocation, StorePlace,
 };
+use nix::fcntl::Flock;
 use space_core::{Result, SpaceError};
 use space_nfs::{crash_point, EncryptedLocalStore};
 use std::{
-    fs,
+    fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -65,7 +66,10 @@ impl StoreDir {
                 delete_store_in(&old)?;
                 Entry::Drop
             }
-            StorePlace::Chosen(old) => delete_chosen(old, &current),
+            StorePlace::Chosen(old) => {
+                let held = self.take_hold_of(Path::new(&old.path));
+                delete_chosen(old, &current, held)
+            }
         };
         if entry == Entry::Drop {
             location.leftover = None;
@@ -120,14 +124,16 @@ fn is_same_store(a: &Path, b: &Path) -> Result<bool> {
     EncryptedLocalStore::has_same_database(a, b)
 }
 
-fn delete_chosen(old: &ChosenPlace, current: &Path) -> Entry {
+/// `held` is the lock of an earlier version there, if this daemon has it already.
+fn delete_chosen(old: &ChosenPlace, current: &Path, held: Option<Flock<File>>) -> Entry {
     let place = Path::new(&old.path);
     match old.look() {
         Ok(has_store) => {
             // An earlier version could have used it, because it knows no marker.
             let was_shared = place.join(LOCK_FILE).exists();
-            let _lock = match was_shared.then(|| lock_in(place)).transpose() {
-                Ok(lock) => lock,
+            let is_free = was_shared && held.is_none();
+            let _lock = match is_free.then(|| lock_in(place)).transpose() {
+                Ok(lock) => lock.or(held),
                 Err(err) => {
                     warn!(place = %old.path, error = %err, "an old local store is still in use");
                     return Entry::Keep;

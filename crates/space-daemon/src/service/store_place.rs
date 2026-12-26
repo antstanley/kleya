@@ -104,7 +104,11 @@ impl SpaceDaemon {
         let (how, mountpoint, lease_mode, site) = match &state.space {
             SpaceState::Detached => return Ok(None),
             SpaceState::Attached(space) => (
-                "mounted",
+                if space.mountpoint.is_some() {
+                    "mounted"
+                } else {
+                    "attached"
+                },
                 space.mountpoint.as_deref(),
                 space.lease_mode,
                 space.grant.site.as_ref(),

@@ -284,6 +284,13 @@ impl StoreDir {
         })
     }
 
+    /// Give the lock of an earlier version in `place` to the caller, if it is held.
+    fn take_hold_of(&self, place: &Path) -> Option<Flock<File>> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_held = held.take_if(|(at, _)| at == place);
+        is_held.map(|(_, lock)| lock)
+    }
+
     fn release_place(&self) {
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }

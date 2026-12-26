@@ -110,7 +110,11 @@ pub(super) async fn run_move(
     let (_, to) = both_places(space, &setting)?;
     let mut reporter = Reporter::new(to, Instant::now());
     let mut has_warned = false;
-    let mut answer = begin(cfg, space, &setting, cancel).await?;
+    let mut answer = match begin(cfg, space, &setting, cancel).await {
+        // No daemon has had the request yet.
+        Err(Error::UserAborted) => return Ok(INTERRUPTED),
+        begun => begun?,
+    };
     loop {
         let now = match answer {
             SpaceIpcResponse::StoreMove {
@@ -166,18 +170,11 @@ async fn follow(
     setting: &Setting,
     cancel: &CancellationToken,
 ) -> Result<SpaceIpcResponse> {
-    let ask = |is_cancelled| async move {
-        let request = setting.move_request(is_cancelled)?;
-        send_local_space_ipc(space.as_str(), &request).await
-    };
-    if !cancel.is_cancelled() {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {}
-            answer = ask(false) => return answer.map_err(|err| lost(space, &err)),
-        }
-    }
-    ask(true).await.map_err(|err| lost(space, &err))
+    // An interrupt does not end the wait for an answer, which comes within a second. It could be
+    // the end of the move, which the daemon tells only once.
+    let request = setting.move_request(cancel.is_cancelled())?;
+    let answer = send_local_space_ipc(space.as_str(), &request).await;
+    answer.map_err(|err| lost(space, &err))
 }
 
 fn lost(space: &SpaceName, err: &Error) -> Error {

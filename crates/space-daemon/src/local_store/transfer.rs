@@ -11,7 +11,7 @@ use super::{
     StoreDir, Wish, LOCK_FILE,
 };
 use crate::local_store::Setting;
-use kleya_ipc::store_place::{quoted, ChosenPlace, StoreLocation, StorePlace};
+use kleya_ipc::store_place::{has_store_in, quoted, ChosenPlace, StoreLocation, StorePlace};
 use space_core::{
     model::{SpaceIpcResponse, StoreMoveState, StoreVolume, LOCAL_STORE_RECORD_FILE},
     Result, SpaceError,
@@ -21,7 +21,7 @@ use std::{
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind},
     os::unix::fs::DirBuilderExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 use tracing::{info, warn};
@@ -46,6 +46,8 @@ struct Shown {
     stop: Option<Stop>,
     /// Whether the new place may count, so that the move is not stopped any more.
     has_switched: bool,
+    /// Whether a thread may write to one of the places now.
+    is_working: bool,
 }
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ impl Progress {
                 leftover: None,
                 stop: None,
                 has_switched: false,
+                is_working: false,
             }),
             #[cfg(test)]
             on_state: Box::new(|_, _| {}),
@@ -123,6 +126,26 @@ impl Progress {
         (self.on_state)(self, state);
     }
 
+    /// Whether a thread may write to one of the places now. Once this is `false` after a stop, it
+    /// stays so.
+    pub(crate) fn is_working(&self) -> bool {
+        self.shown().is_working
+    }
+
+    /// Fail if the move is to end. Otherwise it works until [`Self::end_work`].
+    pub(crate) fn begin_work(&self) -> Result<()> {
+        let mut shown = self.shown();
+        if shown.stop.is_some() {
+            return Err(stopped());
+        }
+        shown.is_working = true;
+        Ok(())
+    }
+
+    fn end_work(&self) {
+        self.shown().is_working = false;
+    }
+
     /// Fail if the move is to end.
     fn go_on(&self) -> Result<()> {
         self.stopped_by().map_or(Ok(()), |_| Err(stopped()))
@@ -130,8 +153,9 @@ impl Progress {
 
     fn advance(&self, bytes: u64) -> Result<()> {
         let mut shown = self.shown();
-        shown.done_bytes += bytes;
-        assert!(shown.done_bytes <= shown.total_bytes);
+        // A file that has grown since it was listed fails the copy at its end.
+        let done = shown.done_bytes.saturating_add(bytes);
+        shown.done_bytes = done.min(shown.total_bytes);
         drop(shown);
         self.go_on()
     }
@@ -162,7 +186,13 @@ impl StoreDir {
     /// The daemon holds the lock of the Space and has not opened the store. If this fails, the
     /// old store counts, unless the message names both.
     pub(crate) fn transfer(&self, dir: Option<&Path>, progress: &Progress) -> Result<()> {
-        progress.go_on()?;
+        progress.begin_work()?;
+        let moved = self.carry_over(dir, progress);
+        progress.end_work();
+        moved
+    }
+
+    fn carry_over(&self, dir: Option<&Path>, progress: &Progress) -> Result<()> {
         progress.show(StoreMoveState::Checking);
         let (setting, is_open) = (Setting::Is(dir), false);
         let settled = self.settle(Wish { setting, is_open })?;
@@ -185,16 +215,45 @@ impl StoreDir {
     fn name_leftover(&self, progress: &Progress) -> Result<()> {
         let left = self.location()?.and_then(|location| location.leftover);
         if let Some(left) = left {
-            progress.leave(&self.path_of(&left));
+            progress.leave(&self.deletable(&left));
         }
         Ok(())
+    }
+
+    /// What the user can delete of an old store. The default place also has the lock, the lease
+    /// marks and the record that names the new place.
+    fn deletable(&self, old: &StorePlace) -> PathBuf {
+        let place = self.path_of(old);
+        if old.is_default() {
+            store_in(&place)
+        } else {
+            place
+        }
+    }
+
+    /// Fail if a daemon of an earlier version, which goes by another lock, has come to use `place`
+    /// since `had_lock` was looked up. The copy may be torn then, or lack an edit.
+    fn check_not_used(place: &Path, had_lock: bool) -> Result<()> {
+        // Its lock is held if there was one.
+        if had_lock || !place.join(LOCK_FILE).exists() {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "a kleya-spaced of an earlier version has used {} meanwhile. The local store stays \
+             there. Repeat the command once the Space is unmounted with that version",
+            quoted(place)
+        )))
     }
 
     fn bring_over(&self, dir: Option<&Path>, progress: &Progress) -> Result<()> {
         let target = self.empty_target(dir)?;
         let recorded = self.location()?;
         let mut location = recorded.unwrap_or(StoreLocation::new(StorePlace::DEFAULT));
-        let from = store_in(&self.path_of(&location.current));
+        let old = self.path_of(&location.current);
+        let from = store_in(&old);
+        // An older daemon would go on writing to what is copied here.
+        self.hold_place(&old, false)?;
+        let had_lock = location.current.is_default() || old.join(LOCK_FILE).exists();
         // Step 1
         let files = StoreFiles::of(&from)?;
         let volume = volume_of(&self.above(&target))?;
@@ -208,6 +267,7 @@ impl StoreDir {
         let place = self.begin_place(&mut location, target, progress)?;
         let to = self.path_of(&place);
         copy_store(files, &from, &store_in(&to), progress)?;
+        Self::check_not_used(&old, had_lock)?;
         // Step 5
         progress.switch()?;
         let old = std::mem::replace(&mut location.current, place);
@@ -226,7 +286,7 @@ impl StoreDir {
     }
 
     /// A directory on the volume of the new place.
-    fn above(&self, target: &Target) -> std::path::PathBuf {
+    fn above(&self, target: &Target) -> PathBuf {
         match target {
             Target::At { path, .. } => {
                 let path = Path::new(path);
@@ -251,19 +311,19 @@ impl StoreDir {
         match row_without_store(target) {
             Row::UseEmpty(target) => Ok(target),
             Row::Refused(reason) => Err(refused(reason)),
-            _ => Err(refused(
-                "the new place of the local store changes while it is looked at; repeat the \
-                 command"
-                    .into(),
-            )),
+            _ => Err(changes()),
         }
     }
 
     /// Bring what an earlier version has left in `place`, which has no store, to the state
     /// directory. The place is empty then. Every step can be repeated.
-    fn clear_earlier(&self, place: &Path) -> Result<()> {
-        self.check_same_space(place)?;
+    pub(super) fn clear_earlier(&self, place: &Path) -> Result<()> {
         let lock = self.lock_earlier(place)?;
+        // Until then an older daemon could begin one.
+        if has_store_in(place)? {
+            return Err(changes());
+        }
+        self.check_same_space(place)?;
         self.bring_records(place)?;
         super::delete_store_in(place)?;
         fs::remove_file(place.join(LOCK_FILE))?;
@@ -282,7 +342,7 @@ impl StoreDir {
     ) -> Result<StorePlace> {
         if let Some(forgotten) = &location.leftover {
             // There is room for one entry only.
-            progress.leave(&self.path_of(forgotten));
+            progress.leave(&self.deletable(forgotten));
         }
         let place = match target {
             Target::At { path, .. } => StorePlace::Chosen(ChosenPlace {
@@ -300,6 +360,11 @@ impl StoreDir {
         }
         Ok(place)
     }
+}
+
+fn changes() -> SpaceError {
+    let why = "the new place of the local store changes while it is looked at; repeat the command";
+    refused(why.into())
 }
 
 /// Step 4. The record comes last, because whatever has one is a whole store.

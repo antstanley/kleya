@@ -451,3 +451,133 @@ fn an_old_store_that_cannot_be_reached_is_named() {
     assert!(!lab.dir().has_leftover());
     assert!(has_store_in(&away.join("alpha")).unwrap());
 }
+
+/// A store that was taken over from an earlier version, with the lock of that version, and an
+/// empty directory to move it to.
+fn with_taken_over_store() -> Lab {
+    let lab = Lab::new();
+    leave_earlier(&lab.at("usb/alpha"), b"mine");
+    assert!(lab.wish(Some("usb")).unwrap().taken_over);
+    lab
+}
+
+#[test]
+fn a_store_that_an_older_daemon_uses_is_not_moved() {
+    let lab = with_taken_over_store();
+    let lock = crate::run::lock_in(&lab.at("usb/alpha")).unwrap();
+    let before = lab.listing();
+    let said = move_to(&lab, "disk", &progress()).unwrap_err().to_string();
+    assert!(said.contains("earlier version still uses"), "{said}");
+    assert_eq!(lab.listing(), before);
+    drop(lock);
+
+    // Nor can one begin to use it while it is copied.
+    let place = lab.at("usb/alpha");
+    let looking = at_state(StoreMoveState::Comparing, move |_| {
+        assert!(crate::run::lock_in(&place).is_err());
+    });
+    move_to(&lab, "disk", &looking).unwrap();
+    assert_completes(&lab, WAYS[2], "unused again");
+}
+
+#[test]
+fn a_store_that_an_older_daemon_begins_to_use_meanwhile_stays() {
+    let lab = Lab::new();
+    leave_store_at(&lab, "usb");
+    let place = lab.at("usb/alpha");
+    let used = at_state(StoreMoveState::Comparing, move |_| {
+        drop(crate::run::lock_in(&place).unwrap());
+    });
+    let said = move_to(&lab, "disk", &used).unwrap_err().to_string();
+    assert!(
+        said.contains("has used") && said.contains("/usb/alpha'"),
+        "{said}"
+    );
+    assert_eq!(stores(&lab), ["usb"]);
+    assert_whole(&lab, "used meanwhile");
+    assert_completes(&lab, WAYS[2], "used meanwhile");
+}
+
+/// The daemon has settled on the place before, for example for a mount that then failed.
+#[test]
+fn a_daemon_deletes_an_old_store_whose_lock_it_holds() {
+    let lab = with_taken_over_store();
+    let dir = lab.dir();
+    let usb = lab.at("usb");
+    let setting = Setting::Is(Some(usb.as_path()));
+    dir.settle(Wish {
+        setting,
+        is_open: false,
+    })
+    .unwrap();
+    assert!(crate::run::lock_in(&lab.at("usb/alpha")).is_err());
+    let progress = progress();
+    dir.transfer(Some(&lab.at("disk")), &progress).unwrap();
+    assert_eq!(answered(&progress).4, None);
+    assert_eq!(lab.location().leftover, None);
+    assert!(!lab.at("usb/alpha").exists());
+    assert_whole(&lab, "moved");
+}
+
+/// The default place also has the lease marks and the record that names the new one.
+#[test]
+fn only_the_store_is_named_for_deletion_at_the_default_place() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let lab = Lab::new();
+    leave_store_at(&lab, "state");
+    let upper = lab.at("state/alpha/store/upper");
+    let locked = upper.clone();
+    let failing = at_state(StoreMoveState::Deleting, move |_| {
+        fs::set_permissions(&locked, Permissions::from_mode(0o500)).unwrap();
+    });
+    move_to(&lab, "usb", &failing).unwrap();
+    let old = lab.at("state/alpha/store").display().to_string();
+    assert_eq!(answered(&failing).4, Some(old));
+    fs::set_permissions(&upper, Permissions::from_mode(0o700)).unwrap();
+    assert_completes(&lab, WAYS[0], "deleted later");
+}
+
+#[test]
+fn a_store_that_grows_while_it_is_copied_stays() {
+    let lab = Lab::new();
+    leave_store_at(&lab, "state");
+    let file = lab.at("state/alpha/store/upper/2");
+    let growing = at_state(StoreMoveState::Copying, move |_| {
+        fs::write(&file, vec![7; 9_000_000]).unwrap();
+    });
+    let said = move_to(&lab, "usb", &growing).unwrap_err().to_string();
+    assert!(said.contains("changes while it is copied"), "{said}");
+    assert_eq!(stores(&lab), ["state"]);
+    assert!(!lab.at("usb/alpha").exists());
+    assert_whole(&lab, "grown");
+}
+
+/// An older daemon could have begun it after the place was looked at.
+#[test]
+fn a_store_that_appears_at_the_new_place_is_not_deleted() {
+    let lab = Lab::new();
+    leave_store_at(&lab, "state");
+    let place = lab.at("usb/alpha");
+    leave_earlier(&place, b"theirs");
+    let before = lab.listing();
+    let said = lab.dir().clear_earlier(&place).unwrap_err().to_string();
+    assert!(said.contains("changes while it is looked at"), "{said}");
+    assert_eq!(lab.listing(), before);
+}
+
+/// Its old place has a lock, so the daemon that goes on compares the stores before it deletes.
+#[test]
+fn a_crash_while_a_taken_over_store_is_moved_leaves_one_whole_store() {
+    let prepare = |lab: &Lab| {
+        leave_earlier(&lab.at("usb/alpha"), b"mine");
+        assert!(lab.wish(Some("usb")).unwrap().taken_over);
+    };
+    let steps = at_every_step_of("move", "disk", prepare, |lab, step| {
+        let when = format!("after a crash at {step}");
+        assert_whole(lab, &when);
+        assert_completes(lab, WAYS[2], &when);
+    });
+    assert!(steps >= 15, "{steps} steps");
+}
