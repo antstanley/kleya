@@ -104,6 +104,7 @@ pub(super) async fn run_space_exec(
         space: parse_space_name(name)?,
         workspace: parse_ws_name(ws)?,
     };
+    #[cfg(target_os = "linux")]
     keep_out_of_core_dumps()?;
     let command = target.command(command).await?;
     if let Some(lost) = target.lost().await {
@@ -120,10 +121,9 @@ pub(super) async fn run_space_exec(
 ///
 /// The limit that other commands set would also hold for the program. This ends when the program
 /// is started, and there is nothing like it on macOS.
+#[cfg(target_os = "linux")]
 fn keep_out_of_core_dumps() -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    nix::sys::prctl::set_dumpable(false)?;
-    Ok(())
+    nix::sys::prctl::set_dumpable(false).map_err(Into::into)
 }
 
 /// What has become of a command. One that runs as another user cannot always be stopped, and that
