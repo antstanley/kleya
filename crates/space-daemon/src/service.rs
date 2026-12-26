@@ -39,7 +39,7 @@ use space_core::{
     leases::HeldLease,
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
-        CommitVcs, ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode,
+        CommitVcs, ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode, MountSupport,
         SealedCredentials, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, SpaceName, WorkspaceName,
     },
@@ -382,6 +382,9 @@ pub struct SpaceDaemon {
     has_refused_writes: Arc<AtomicBool>,
     /// What mounts that were removed by force have left, the oldest first.
     stuck_mounts: std::sync::Mutex<Vec<StuckMount>>,
+    /// Whether this host can mount, once that is known for good. Locked during a trial, and with
+    /// no other lock.
+    mount_support: Mutex<Option<MountSupport>>,
     state: Mutex<DaemonState>,
 }
 
@@ -439,6 +442,7 @@ impl SpaceDaemon {
             lost_writes: std::sync::Mutex::default(),
             has_refused_writes: Arc::default(),
             stuck_mounts: std::sync::Mutex::default(),
+            mount_support: Mutex::default(),
             state: Mutex::new(DaemonState::default()),
         }))
     }
@@ -697,7 +701,25 @@ impl SpaceDaemon {
             member_public_key: self.member_signer.public_key().clone(),
             mlkem768_encaps_key_b64: self
                 .with_encapsulation_key(MlKem768KeyPair::encapsulation_key_b64)?,
+            mount_support: Some(self.mount_support().await),
         })
+    }
+
+    /// Whether this host can mount. A trial that failed is repeated the next time.
+    async fn mount_support(&self) -> MountSupport {
+        let mut known = self.mount_support.lock().await;
+        if let Some(support) = known.as_ref() {
+            return support.clone();
+        }
+        let (mounts, run_dir) = (&self.options.os_mounts, &self.options.run_dir);
+        let support = mounts.mount_support(run_dir, &self.options.space).await;
+        match &support {
+            MountSupport::Yes | MountSupport::Impossible { .. } => *known = Some(support.clone()),
+            MountSupport::Failed { reason } => {
+                warn!(%reason, "cannot tell whether this host can mount a Space");
+            }
+        }
+        support
     }
 
     /// Publish this host's presence. It only helps peers to connect, so a failure is logged.

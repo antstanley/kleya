@@ -25,6 +25,7 @@ pub mod limits;
 pub mod lost_files;
 pub mod merkle;
 pub mod model;
+pub mod mount_support;
 pub mod op_heads;
 pub mod packlet;
 pub mod ports;

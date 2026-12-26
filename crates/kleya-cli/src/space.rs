@@ -38,8 +38,8 @@ use space_core::{
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, CommitVcs, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyId, KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        KeyId, KeyStoreKind, LeaseMode, MountSupport, SiteLabel, SpaceConfig, SpaceGrant,
+        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
 };
 use std::{
@@ -856,6 +856,9 @@ async fn attach_space(
             AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
         };
         check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
+        if matches!(host, AttachHost::Local) {
+            check_can_mount_here(&enrolled)?;
+        }
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
             let member = &grant.member;
@@ -954,6 +957,22 @@ fn check_enrolled(paired: Option<&str>, enrolled: &SpaceIpcResponse) -> Result<(
     Ok(())
 }
 
+/// Refuse to sign a grant for a mount that this machine can never make.
+///
+/// If the daemon could not find out, the mount itself says what is wrong.
+fn check_can_mount_here(enrolled: &SpaceIpcResponse) -> Result<()> {
+    let SpaceIpcResponse::EnrollInfo {
+        mount_support: Some(MountSupport::Impossible { reason }),
+        ..
+    } = enrolled
+    else {
+        return Ok(());
+    };
+    Err(Error::ConfigInvalid {
+        reason: format!("this machine cannot mount a Space: {reason}"),
+    })
+}
+
 /// Ask the local daemon of a Space for its keys, and start it if it does not answer.
 async fn enroll_local_space(
     cfg: &ParsedConfig,
@@ -1028,6 +1047,7 @@ fn build_attach_grant_request(
         endpoint_id,
         member_public_key,
         mlkem768_encaps_key_b64,
+        ..
     } = enrolled
     else {
         return Err(Error::Io(io::Error::other(
@@ -1912,6 +1932,7 @@ mod tests {
             endpoint_id: SpaceEndpointId::from_hex(&"a".repeat(64)).unwrap(),
             member_public_key: member_kp.public_key().clone(),
             mlkem768_encaps_key_b64: kem.encapsulation_key_b64(),
+            mount_support: None,
         };
 
         let owner = Owner::open_in(spaces_dir, "demo", || Ok(PathBuf::new()))?;
@@ -1978,6 +1999,7 @@ mod tests {
             endpoint_id,
             member_public_key: member.public_key().clone(),
             mlkem768_encaps_key_b64: String::new(),
+            mount_support: None,
         };
         let own = enrolled(SpaceEndpointId::from_bytes([0xBB; 32]));
         let other = enrolled(SpaceEndpointId::from_bytes([0xBC; 32]));

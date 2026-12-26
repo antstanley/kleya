@@ -108,6 +108,8 @@ mod connections;
 mod hydration_rules;
 #[path = "daemon_e2e/inbound_sessions.rs"]
 mod inbound_sessions;
+#[path = "daemon_e2e/mount_support.rs"]
+mod mount_support;
 #[path = "daemon_e2e/real_sources.rs"]
 mod real_sources;
 #[path = "daemon_e2e/stream_cost.rs"]
@@ -216,6 +218,7 @@ impl SpaceAuthority {
             endpoint_id,
             member_public_key,
             mlkem768_encaps_key_b64,
+            ..
         } = enroll
         else {
             panic!("expected EnrollInfo, got {enroll:?}");
@@ -1411,6 +1414,7 @@ fn build_attach_request_of(
         endpoint_id,
         member_public_key,
         mlkem768_encaps_key_b64,
+        ..
     } = enroll
     else {
         panic!("expected EnrollInfo, got {enroll:?}");

@@ -580,7 +580,7 @@ Becomes:
 
 ## Type changes
 
-`spaces/specs/canonical-types.schema.json`. In `SpaceIpcResponse`, `enroll-info` gets the optional `mount_support` (`MountSupport`), and `status` the optional `copy` (`LocalCopyStatus`). In `SpaceIpcRequest`, `attach-grant` gets the optional `copy` (boolean, default `false`). A daemon that does not send `mount_support` is an earlier one: `kleya` attaches as before and refuses `--copy` with `ConfigInvalid`, naming the command that updates it. `kleya` sends `copy` only if it is true. No field is removed.
+`spaces/specs/canonical-types.schema.json`. In `SpaceIpcResponse`, `enroll-info` gets the optional `mount_support` (`MountSupport`), and `status` the optional `copy` (`LocalCopyStatus`). In `SpaceIpcRequest`, `attach-grant` gets the optional `copy` (boolean, default `false`). A daemon that does not send `mount_support` is an earlier one: `kleya` attaches as before and refuses `--copy` with `ConfigInvalid`, naming the command that updates it. `kleya` sends `copy` only if it is true. No field is removed. Both sides refuse fields that they do not know, so an earlier `kleya` cannot attach a Space on a host whose daemon sends `mount_support`, and has to be updated first.
 
 ```json
 {
@@ -776,8 +776,8 @@ No crate and no dependency edge is added. `kleya-cli` learns only the new IPC ty
 
 | Crate | Reused | New |
 |---|---|---|
-| `space-core` | Everything | Pure decisions: `local_copy.rs` compares a listing with noted states, orders a pass, decides what counts as deleted, moves a tree from state to state, and reads the result of the trial. The limits |
-| `space-nfs` | `EncryptedLocalStore`, `SpaceVfs`, extents, edit marks, capture and quarantine. Not used in a copy: `server.rs`, `rpc.rs`, `peer.rs`, `mount.rs` | `vfs/taken_over.rs`: changes read from a disk, in batches, with the checks and marks of the calls for clients. A field `on_disk` in `StoredInode` for the noted state, and the state of each tree |
+| `space-core` | Everything | Pure decisions: `local_copy.rs` compares a listing with noted states, orders a pass, decides what counts as deleted, and moves a tree from state to state. `mount_support.rs` reads the result of the trial. The limits |
+| `space-nfs` | `EncryptedLocalStore`, `SpaceVfs`, extents, edit marks, capture and quarantine. Not used in a copy: `server.rs`, `rpc.rs`, `peer.rs`, `mount.rs` | `vfs/taken_over.rs`: changes read from a disk, in batches, with the checks and marks of the calls for clients. A field `on_disk` in `StoredInode` for the noted state, and the state of each tree. `mount/trial.rs`: the trial |
 | `space-daemon` | Attach, flush, heartbeats, takeover, contributions, publication, teardown | `local_copy/` with `place.rs` (store to disk), `pass.rs` (disk to store) and `refs.rs` |
 
 - **The seam exists.** `OsMounts` in [`os_mount.rs`](../../crates/space-daemon/src/os_mount.rs) has `prepare`, `mount`, `write_back`, `unmount` and `force_unmount`. Contributions, release, fence, pause, narrower grants and teardown all call `write_back` first (`try_write_back` in [`teardown.rs`](../../crates/space-daemon/src/service/teardown.rs)). For a copy that is a pass. `AttachedSpace.nfs` becomes an enum of a mount and a copy, and `mounted_at()` answers for both, because Git commands of the daemon need the path. `UNMOUNT_LIMIT` applies to mounts only.
@@ -788,7 +788,7 @@ No crate and no dependency edge is added. `kleya-cli` learns only the new IPC ty
 
 ### Pull requests
 
-Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5 it is only for tests.
+Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5 it is only for tests. The message of exit `2` therefore names `--copy` from C6 on, and until then only the reason.
 
 | PR | Content | After | Tests |
 |---|---|---|---|
