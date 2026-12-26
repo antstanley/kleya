@@ -200,7 +200,9 @@ fn an_outcome_is_cut_and_a_step_that_was_asked_for_has_begun() {
     for (length, kept) in [(511, 511), (512, 512), (513, 512)] {
         let reason = Some("ä".repeat(length));
         let outcome = SetupStepOutcome::new("node-role", SetupStepState::Failed, reason);
-        assert_eq!(outcome.detail.as_ref().unwrap().chars().count(), kept);
+        let detail = outcome.detail.as_ref().unwrap();
+        assert_eq!(detail.chars().count(), kept);
+        assert_eq!(detail.ends_with('…'), length > 512, "{length}");
         outcome.validate_reply().unwrap();
     }
     let never = SetupStepOutcome::new("node-role", SetupStepState::NotStarted, None);
@@ -251,4 +253,67 @@ fn the_messages_have_the_shape_of_the_schema() {
     answer.validate().unwrap();
     let code = serde_json::to_value(ProviderErrorCode::Conflict).unwrap();
     assert_eq!(code, "conflict");
+}
+
+#[test]
+fn an_action_has_the_name_that_it_has_on_the_wire() {
+    for (action, name, changes) in [
+        (SetupAction::Create, "create", true),
+        (SetupAction::Update, "update", true),
+        (SetupAction::Keep, "keep", false),
+        (SetupAction::Delete, "delete", true),
+        (SetupAction::Conflict, "conflict", false),
+    ] {
+        assert_eq!(action.as_str(), name);
+        assert_eq!(serde_json::to_value(action).unwrap(), name);
+        assert_eq!(action.changes(), changes, "{name}");
+    }
+}
+
+/// A valid plan that takes `bytes` as JSON.
+fn plan_of(bytes: usize) -> SetupPlan {
+    let size = |plan: &SetupPlan| serde_json::to_vec(plan).unwrap().len();
+    let mut sized = plan(SETUP_STEPS_MAX);
+    for at in 0..sized.steps.len() {
+        sized.steps[at].detail.clear();
+    }
+    for at in 0..sized.steps.len() {
+        // A control character takes six bytes, and one letter takes one.
+        let missing = bytes - size(&sized);
+        let wide = (missing / 6).min(SETUP_DETAIL_CHARS_MAX - 5);
+        let narrow = (missing - 6 * wide).min(5);
+        sized.steps[at].detail = "\u{1}".repeat(wide) + &"a".repeat(narrow);
+    }
+    assert_eq!(size(&sized), bytes);
+    sized.validate().unwrap();
+    sized
+}
+
+#[test]
+fn a_plan_is_cut_once_its_reply_would_not_fit() {
+    // The reply holds up to 256 bytes besides the plan.
+    let max = FRAME_MAX - 256;
+    for (bytes, is_cut) in [(max - 1, false), (max, false), (max + 1, true)] {
+        let sized = plan_of(bytes);
+        assert_eq!(sized.clone().fitted() != sized, is_cut, "{bytes}");
+    }
+}
+
+#[test]
+fn changes_and_conflicts_are_told_apart() {
+    let mut mixed = plan(5);
+    let actions = [
+        SetupAction::Keep,
+        SetupAction::Create,
+        SetupAction::Conflict,
+        SetupAction::Update,
+        SetupAction::Delete,
+    ];
+    for (step, action) in mixed.steps.iter_mut().zip(actions) {
+        step.action = action;
+    }
+    let changes: Vec<_> = mixed.changes().map(|step| step.action).collect();
+    assert_eq!(changes, [actions[1], actions[3], actions[4]]);
+    let conflicts: Vec<_> = mixed.conflicts().map(|step| step.action).collect();
+    assert_eq!(conflicts, [SetupAction::Conflict]);
 }

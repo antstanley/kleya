@@ -94,6 +94,8 @@ fn a_complete_account_needs_nothing() {
     let plan = plan(&place(), &complete());
     let kept = |(_, verdict): &Planned| verdict.action == SetupAction::Keep;
     assert!(plan.iter().all(kept), "{plan:?}");
+    let key = verdict_of(&complete(), Component::EnrollmentKey);
+    assert_eq!(key.detail, "the key k-1");
 }
 
 #[test]
@@ -140,6 +142,25 @@ fn each_tag_is_needed_for_ownership() {
     foreign.remove("kleya:managed");
     foreign.insert("kleya:setup".into(), "v2".into());
     assert!(!check_owner(&foreign, region).unwrap_err().contains("newer"));
+    // The region is the reason only on what kleya made, and only if it is another one.
+    let untagged = "it does not have kleya's tags";
+    foreign.insert("kleya:region".into(), "us-east-1".into());
+    assert_eq!(check_owner(&foreign, region).unwrap_err(), untagged);
+    assert_eq!(with("kleya:setup", "v0").unwrap_err(), untagged);
+}
+
+#[test]
+fn the_tags_are_written_as_each_command_takes_them() {
+    assert_eq!(
+        cli_tags("eu-west-1", "Key", "Value"),
+        "Key=kleya:managed,Value=true Key=kleya:setup,Value=v1 \
+         Key=kleya:region,Value=eu-west-1"
+    );
+    assert_eq!(
+        cli_tags("us-east-1", "TagKey", "TagValue"),
+        "TagKey=kleya:managed,TagValue=true TagKey=kleya:setup,TagValue=v1 \
+         TagKey=kleya:region,TagValue=us-east-1"
+    );
 }
 
 #[test]
@@ -361,4 +382,33 @@ fn an_update_is_carried_out_only_as_it_was_shown() {
     });
     let fresh = plan(&place, &readings);
     assert!(matches!(compare(step, &fresh), Now::Changed(why) if why.contains("enable it")));
+}
+
+#[test]
+fn what_was_to_be_changed_is_not_made_anew() {
+    let place = place();
+    let mut readings = complete();
+    if let Some(role) = &mut readings.role {
+        role.trust = Value::Null;
+    }
+    let shown = plan(&place, &readings);
+    assert_eq!(shown[1].1.action, SetupAction::Update);
+    assert_eq!(compare(&shown[1], &shown), Now::Act);
+    // Somebody deleted the role since then.
+    readings.role = None;
+    let fresh = plan(&place, &readings);
+    assert_eq!(fresh[1].1.action, SetupAction::Create);
+    let now = compare(&shown[1], &fresh);
+    assert!(matches!(now, Now::Changed(why) if why.contains("create")));
+}
+
+#[test]
+fn a_new_key_is_made_whatever_the_note_on_it_says_now() {
+    let place = place();
+    let shown = plan(&place, &empty());
+    let mut readings = empty();
+    readings.key = KeyReading::Absent { unreadable: 2 };
+    let fresh = plan(&place, &readings);
+    assert_ne!(fresh[0].1, shown[0].1);
+    assert_eq!(compare(&shown[0], &fresh), Now::Act);
 }
