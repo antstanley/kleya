@@ -23,7 +23,7 @@ kleya space ws flush <name> <ws>
 kleya space ws release <name> <ws>
 kleya space ws list <name> [--json]
 kleya space attach <name> --node <handle> (--ws <ws>... | --shared-write [--ws <ws>])
-                   [--mountpoint <path>] [--lease-mode strict|optimistic]
+                   [--mountpoint <path> | --no-mount] [--lease-mode strict|optimistic]
                    [--grant-ttl-hours <hours>] [--site <label>]
 kleya space scratch <path|clean> <name>
 kleya space artifact publish <name> <file> [--key <relpath>]
@@ -36,7 +36,7 @@ kleya space creds sync <name> --preset <preset>... [--persist-s3] [--node <handl
 kleya space creds revoke <name> [--node <handle>]
 kleya space verify-commit <name> <rev> [--json]
 kleya space sign-commit -Y <sign|verify|check-novalidate|find-principals> [ssh-keygen-args...]
-kleya space exec --ws <ws> <name> -- <program> [arg...]
+kleya space exec --ws <ws> [--no-watch] <name> [-- <program> [arg...]]
 kleya space gc <name> [--dry-run]
 kleya space recover <name> [--copied | --ws <ws> [--mark <epoch>:<updated_at>:<root_snapshot>] [--accept-loss]
                            | --shared [--mark <slice>:<seq>:<updated_at>:<root_snapshot>]... [--accept-loss]
@@ -66,7 +66,11 @@ Without `--author-name` and `--author-email`, `init` takes `user.name` and `user
 
 **`--shared-write`** signs a grant for the whole Space, which includes the [shared slices](02-namespace-and-vcs.md#shared-slices): branches, tags, `jj` operations, `artifacts/` and `shared/`. Without it, the grant is limited to the workspaces named with `--ws` ([What a grant for a Node allows](04-mesh-and-credentials.md#what-a-grant-for-a-node-allows)). `kleya space members` shows `shared-write` for a member with an unlimited writer grant, and `kleya space status` shows it for this host.
 
-**`exec`** starts the program with the terminal and streams of `kleya`, asks the daemon every `EXEC_LEASE_POLL_SECONDS` about the workspace (`ws-lease`), and exits with the status of the program. When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. A program started by `kleya node harness` is not watched in this way. It gets read-only errors from the mount.
+**Mountpoint on a Node.** `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` mount the Space where it was mounted there before, or else at `~/space/<name>` of the Node's user, which `kleya-spaced` resolves. `--mountpoint <PATH>` of `kleya space attach` replaces that. `kleya space attach --no-mount` attaches the Space without a mount, for a Node that may not mount or that only serves chunks to others. A Space that is mounted already stays where it is, and `--mountpoint` with another path or `--no-mount` is then refused (`2`). If the directory exists and is not empty, nothing is mounted and the command fails (`2`). A `.DS_Store` of the macOS Finder does not count.
+
+`kleya-spaced` applies the last two rules to every `attach-grant`, because it cannot tell a Node from the machine of the owner. `kleya space mount` therefore follows them too. A Space attached with `--no-mount` forgets where it was mounted before.
+
+**`exec`** starts the program with the terminal and streams of `kleya`, asks the daemon every `EXEC_LEASE_POLL_SECONDS` about the workspace (`ws-lease`), and exits with the status of the program. The program starts in `ws/<ws>` of the mount, or in the current directory if that is inside this workspace. If the Space is not mounted, `exec` starts nothing and exits `2` with the command that mounts it. Without a program it starts the login shell of the user. With `--no-watch`, `exec` replaces itself by the program, so that signals and the exit status are those of the program. Variables of the synced packet replace those of the caller, and if it has one of the `agent` preset, the others of that preset are removed, so that a program never has two logins. When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. With `--no-watch`, `exec` does not ask about the workspace after the start, and the program gets read-only errors from the mount. `kleya node harness --space` and `kleya launch --space --connect` start their program with it, so that a short loss of the network does not end a session.
 
 **What an unmount keeps.** `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a local store is [retained](05-loopback-nfs-and-recovery.md#retained-local-store), `unmount` says so on stderr, names the unflushed workspaces, unpublished areas and edits in quarantine, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
 

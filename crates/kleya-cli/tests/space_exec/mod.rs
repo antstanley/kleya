@@ -7,13 +7,14 @@ use space_core::model::{
     LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceLeaseState,
 };
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     process::{Output, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     process::{Child, Command},
     task::JoinHandle,
     time::timeout,
@@ -35,6 +36,10 @@ struct Host {
     lease: Arc<Mutex<SpaceIpcResponse>>,
     /// Modes that `ws-attach` asked for.
     modes: Arc<Mutex<Vec<Option<LeaseMode>>>>,
+    /// Where the Space is mounted, with the workspace `main`.
+    mountpoint: Option<PathBuf>,
+    /// Further variables in the answer to `exec-env`.
+    synced: Vec<(String, String)>,
     /// Why `exec-env` is refused, if it is.
     refusal: Option<&'static str>,
 }
@@ -42,7 +47,11 @@ struct Host {
 impl Host {
     fn new(state: WorkspaceLeaseState) -> Self {
         let (tmp, _bin, run, config) = setup_env_dir();
+        let mountpoint = tmp.path().canonicalize().unwrap().join("mnt");
+        std::fs::create_dir_all(mountpoint.join("ws/main/src")).unwrap();
         Self {
+            mountpoint: Some(mountpoint),
+            synced: Vec::new(),
             tmp,
             run,
             config,
@@ -58,6 +67,10 @@ impl Host {
         let socket = capability_socket_path(&self.run, &spaces, "demo").unwrap();
         let listener = PrivateUnixListener::bind(socket).unwrap();
         let (lease, modes) = (Arc::clone(&self.lease), Arc::clone(&self.modes));
+        let mountpoint = self.mountpoint.as_ref();
+        let mountpoint = mountpoint.map(|path| path.display().to_string());
+        let mut env = BTreeMap::from([("FROM_SPACE".to_owned(), "yes".to_owned())]);
+        env.extend(self.synced.clone());
         let refusal = self.refusal;
         tokio::spawn(async move {
             loop {
@@ -68,7 +81,8 @@ impl Host {
                 let answer = match request {
                     SpaceIpcRequest::ExecEnv { .. } => match refusal {
                         None => SpaceIpcResponse::ExecEnv {
-                            env: [("FROM_SPACE".to_owned(), "yes".to_owned())].into(),
+                            env: env.clone(),
+                            mountpoint: mountpoint.clone(),
                         },
                         Some(reason) => SpaceIpcResponse::Error {
                             code: SpaceIpcErrorCode::Invalid,
@@ -299,4 +313,160 @@ async fn ws_attach_sends_only_a_mode_that_was_given() {
     let expected = [None, Some(LeaseMode::Strict), Some(LeaseMode::Optimistic)];
     assert_eq!(*host.modes.lock().unwrap(), expected);
     daemon.abort();
+}
+
+/// Exit code, stdout and stderr of a command that ends by itself.
+async fn output(mut command: Command) -> (Option<i32>, String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = timeout(PATIENCE, command.output()).await.unwrap().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (status.code(), text(stdout), text(stderr))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_starts_in_its_workspace_unless_it_is_there_already() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let mount = host.mountpoint.clone().unwrap();
+    std::fs::create_dir_all(mount.join("ws/other")).unwrap();
+    let root = mount.join("ws/main");
+    for (from, expected) in [
+        (host.tmp.path().to_path_buf(), &root),
+        (mount.join("ws/other"), &root),
+        (root.clone(), &root),
+        (root.join("src"), &root.join("src")),
+    ] {
+        let mut command = host.exec("echo \"$PWD\"; pwd -P");
+        command.current_dir(&from);
+        let (code, stdout, stderr) = output(command).await;
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{from:?}");
+        let expected = expected.display();
+        assert_eq!(stdout, format!("{expected}\n{expected}\n"), "{from:?}");
+    }
+    // A shell corrects the variable itself, and other programs go by it.
+    let mut command = host.space(&["exec", "demo", "--ws", "main", "--", "env"]);
+    command
+        .current_dir(host.tmp.path())
+        .env("PWD", "/elsewhere");
+    let (code, stdout, stderr) = output(command).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let expected = format!("PWD={}", root.display());
+    assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_started_without_a_mount_or_a_workspace_in_it() {
+    let mut host = Host::new(WorkspaceLeaseState::Held);
+    // No daemon runs.
+    let (code, stdout, stderr) = output(host.exec("echo runs")).await;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    let command = "kleya space attach demo --node <NODE> --ws main";
+    assert!(stderr.contains(command), "{stderr}");
+
+    let mount = host.mountpoint.take().unwrap();
+    let daemon = host.serve();
+    let (code, stdout, stderr) = output(host.exec("echo runs")).await;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(stderr.contains("is not mounted on this host"), "{stderr}");
+    daemon.abort();
+    let _ = daemon.await;
+
+    std::fs::remove_dir_all(mount.join("ws")).unwrap();
+    host.mountpoint = Some(mount);
+    let daemon = host.serve();
+    let (code, stdout, stderr) = output(host.exec("echo runs")).await;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    let command = "kleya space ws attach demo main";
+    assert!(stderr.contains(command), "{stderr}");
+    daemon.abort();
+}
+
+/// Its input ends at once, and a login shell ends with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_program_a_shell_is_started() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let mut command = host.space(&["exec", "demo", "--ws", "main"]);
+    let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"echo shell in \"$(pwd -P)\"; exit 7\n")
+        .await
+        .unwrap();
+    drop(stdin);
+    let ended = timeout(PATIENCE, child.wait_with_output()).await;
+    let ended = ended.unwrap().unwrap();
+    assert_eq!(ended.status.code(), Some(7), "{ended:?}");
+    let root = host.mountpoint.as_ref().unwrap().join("ws/main");
+    let expected = format!("shell in {}\n", root.display());
+    let stdout = String::from_utf8(ended.stdout).unwrap();
+    assert!(stdout.ends_with(&expected), "{stdout}");
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unwatched_program_outlives_its_workspace_but_is_not_started_in_a_lost_one() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let exec = |script: &str| {
+        let args = ["exec", "demo", "--ws", "main", "--no-watch", "--"];
+        host.space(&[&args[..], &["/bin/sh", "-c", script]].concat())
+    };
+    let mut child = exec(SHORT).spawn().unwrap();
+    let stdout = until_it_runs(&mut child).await;
+    let lost = SpaceIpcResponse::WsLease {
+        state: WorkspaceLeaseState::Fenced,
+    };
+    host.answer(lost);
+    let (code, printed, stderr) = ended(child, stdout).await;
+    assert_eq!((code, printed.as_str()), (Some(7), "done\n"), "{stderr}");
+    assert_eq!(stderr, "");
+
+    let (code, stdout, stderr) = output(exec("echo runs")).await;
+    assert_eq!((code, stdout.as_str()), (Some(75), ""), "{stderr}");
+    daemon.abort();
+}
+
+/// Whoever started `kleya` signals the program, and learns by which signal it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unwatched_program_takes_the_place_of_kleya() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let script = "echo $$; kill -KILL $$";
+    let args = ["exec", "demo", "--ws", "main", "--no-watch", "--"];
+    let mut command = host.space(&[&args[..], &["/bin/sh", "-c", script]].concat());
+    let child = command.spawn().unwrap();
+    let started = child.id().unwrap();
+    let ended = timeout(PATIENCE, child.wait_with_output()).await;
+    let ended = ended.unwrap().unwrap();
+    let stdout = String::from_utf8(ended.stdout).unwrap();
+    assert_eq!(stdout, format!("{started}\n"));
+    let signal = std::os::unix::process::ExitStatusExt::signal(&ended.status);
+    assert_eq!(signal, Some(9), "{:?}", ended.status);
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_login_of_the_space_replaces_those_of_the_caller() {
+    let script = "echo \"${ANTHROPIC_API_KEY-none} ${OPENAI_API_KEY-none} $GH_TOKEN\"";
+    let mut host = Host::new(WorkspaceLeaseState::Held);
+    for (synced, expected) in [
+        ("GH_TOKEN", "caller caller synced\n"),
+        ("OPENAI_API_KEY", "none synced caller\n"),
+    ] {
+        host.synced = vec![(synced.to_owned(), "synced".to_owned())];
+        let daemon = host.serve();
+        let mut command = host.exec(script);
+        for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"] {
+            command.env(name, "caller");
+        }
+        let (code, stdout, stderr) = output(command).await;
+        assert_eq!((code, stdout.as_str()), (Some(0), expected), "{stderr}");
+        daemon.abort();
+        let _ = daemon.await;
+    }
 }

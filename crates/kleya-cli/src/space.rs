@@ -60,6 +60,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod author;
+pub(crate) mod enter;
 mod exec;
 mod grants;
 mod init;
@@ -150,12 +151,14 @@ pub async fn run_space(
             ws,
             shared_write,
             mountpoint,
+            no_mount,
             lease_mode,
             grant_ttl_hours,
             site,
         } => {
             let options = |scope| AttachOptions {
                 mountpoint,
+                headless: no_mount,
                 scope,
                 lease_mode: Some(map_lease_mode(lease_mode)),
                 grant_ttl_hours,
@@ -171,7 +174,12 @@ pub async fn run_space(
             run_verify_commit(cfg, &name, &rev, json, cancel).await
         }
         SpaceCommand::SignCommit(args) => sign_commit::run(&args).await,
-        SpaceCommand::Exec { name, ws, argv } => exec::run_space_exec(&name, &ws, &argv).await,
+        SpaceCommand::Exec {
+            name,
+            ws,
+            no_watch,
+            argv,
+        } => exec::run_space_exec(&name, &ws, &argv, !no_watch).await,
         SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
         SpaceCommand::Recover {
             name,
@@ -582,7 +590,10 @@ enum AttachHost<'a> {
 
 /// What the operator wants to be attached there.
 pub(crate) struct AttachOptions {
+    /// `None` leaves the choice to the daemon.
     pub(crate) mountpoint: Option<String>,
+    /// Attach without a mount.
+    pub(crate) headless: bool,
     /// What the grant allows, and the workspace to attach.
     pub(crate) scope: Scope,
     /// `None` leaves a held workspace in its mode, and attaches another as `strict`.
@@ -597,6 +608,7 @@ impl AttachOptions {
     pub(crate) const fn to_enter(scope: Scope, site: Option<SiteLabel>) -> Self {
         Self {
             mountpoint: None,
+            headless: false,
             scope,
             lease_mode: None,
             grant_ttl_hours: GRANT_TTL_HOURS,
@@ -627,6 +639,7 @@ async fn mount_local_space(
     let mountpoint = std::path::absolute(mountpoint)?;
     let options = AttachOptions {
         mountpoint: Some(mountpoint.display().to_string()),
+        headless: false,
         scope: Scope::of_owner(workspace),
         lease_mode: Some(lease_mode),
         grant_ttl_hours: GRANT_TTL_HOURS,
@@ -906,6 +919,7 @@ fn build_attach_grant_request(
         mlkem768_ciphertext_b64: wrapped.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
         mountpoint: options.mountpoint.clone(),
+        headless: options.headless,
         workspace: options.scope.attached().cloned(),
         lease_mode: options.lease_mode,
     };
@@ -1733,6 +1747,7 @@ mod tests {
         let current = owner.current_of(&AccessHeads::join(None, None, &[], &first))?;
         let options = AttachOptions {
             mountpoint: Some("/home/dev/space/demo".into()),
+            headless: false,
             scope: Scope::to_enter(None, false)?,
             lease_mode: Some(LeaseMode::Strict),
             grant_ttl_hours: 12,

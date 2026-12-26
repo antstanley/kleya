@@ -425,6 +425,9 @@ pub const ARTIFACT_STAGED_AGE_MAX_SECONDS: u64 = 86_400;
 /// Longest path of the signing program in an `exec-env` request, in bytes (`PATH_MAX` of Linux).
 pub const SIGN_PROGRAM_BYTES_MAX: usize = 4096;
 
+/// Longest path of the mountpoint in an `exec-env` response, in bytes (`PATH_MAX` of Linux).
+pub const MOUNTPOINT_BYTES_MAX: usize = 4096;
+
 /// Current Space local IPC protocol version.
 pub const IPC_VERSION_V1: u32 = 1;
 

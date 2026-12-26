@@ -119,14 +119,14 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
-| `--connect` | Off | Open an interactive PTY login shell after bootstrap (requires a local TTY) |
+| `--connect` | Off | Open an interactive PTY login shell after bootstrap, with `--space` in the workspace (requires a local TTY) |
 | `--wait-bootstrap` | Off | Wait for authenticated `kleya-noded` readiness even without `--connect` |
 | `--no-wait-bootstrap` | Off | Return immediately after compute state reaches `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`) |
 | `--dry-run` | Off | Print one launch plan summary line on stdout without provisioning |
 | `--enrollment <MODE>` | `secret` | `secret` (workload KMS/secret delivery) or `fingerprint` (out-of-band BLAKE3 fingerprint verification) |
 | `--machine <FILE>` | Unset | Apply a `RemoteMachine` JSON document (<= 1 MiB) after readiness |
 | `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` |
-| `--space <SPACE>` | Unset | Attach a configured Space to the launched Node in a single pass (also enables `"spaces"` on first boot) |
+| `--space <SPACE>` | Unset | Attach a configured Space to the launched Node and mount it at `~/space/<SPACE>` in a single pass (also enables `"spaces"` on first boot) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. The Node can change no other |
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
@@ -232,7 +232,7 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | Flag | Default | Description |
 |---|---|---|
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
-| `--space <SPACE>` | Unset | Attach `<SPACE>` before starting the harness. If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
+| `--space <SPACE>` | Unset | Attach and mount `<SPACE>`, and start the harness [in the workspace](spaces.md#programs-in-a-workspace). If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. A new grant lets the Node change no other |
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
@@ -386,7 +386,7 @@ Exits with status 2 and signs no grant on a machine that [can never mount a Spac
 
 | Flag | Default | Description |
 |---|---|---|
-| `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory |
+| `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory. Exits `2` if it has files in it, or if the Space is mounted elsewhere |
 | `--ws <WS>` | Unset | Workspace to attach at once. It does not limit this machine to that workspace |
 | `--lease-mode <MODE>` | `optimistic` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes) of `--ws`: `optimistic` stays writable offline, `strict` is read-only after 120 seconds without S3 |
 | `--site <LABEL>` | `hydration.local_site` | Site of this machine for [rules about sources](spaces.md#choosing-sources-yourself) |
@@ -460,7 +460,7 @@ kleya space ws list <NAME> [--json]
 
 ```text
 kleya space attach <NAME> --node <NODE> (--ws <WS>... | --shared-write [--ws <WS>])
-                   [--mountpoint <PATH>] [--lease-mode strict|optimistic]
+                   [--mountpoint <PATH> | --no-mount] [--lease-mode strict|optimistic]
                    [--grant-ttl-hours <HOURS>] [--site <LABEL>]
 ```
 
@@ -473,7 +473,8 @@ The new grant replaces the one that the Node has, with the options you give this
 | `--node <NODE>` | Required | Paired Node name or host ID |
 | `--ws <WS>` | Required without `--shared-write` | Workspace that the Node may change. Repeat it for each one, up to 64. The first one is attached; with `--shared-write`, give at most one |
 | `--shared-write` | Off | Do not limit the Node to workspaces that you name, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
-| `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
+| `--mountpoint <PATH>` | Where it was mounted there before, or `~/space/<NAME>` | Absolute path on the Node at which to mount the Space. Exits `2` if the directory has files in it, or if the Space is mounted elsewhere |
+| `--no-mount` | Off | Attach the Space without mounting it. Exits `2` if it is mounted |
 | `--lease-mode <MODE>` | `strict` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes): `strict` or `optimistic` |
 | `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
 | `--site <LABEL>` | Unset | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself). Without it the Node has none, whatever it had before |
@@ -590,10 +591,10 @@ Signs commits and checks signatures for Git, which calls it like `ssh-keygen -Y`
 ### `kleya space exec`
 
 ```text
-kleya space exec <NAME> --ws <WS> -- <ARGV>...
+kleya space exec <NAME> --ws <WS> [--no-watch] [-- <ARGV>...]
 ```
 
-Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already. It says on stderr if commits get an [invented author](spaces.md#author-of-commits).
+Runs `<ARGV>...`, or your login shell without it, [in the workspace](spaces.md#programs-in-a-workspace), with the credentials, the author and the commit signing of the Space, and returns its exit code. If the Space is not mounted on this host, it exits `2` and names the command that mounts it. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already. With `--no-watch` a program that has started goes on, and its writes fail. `exec` says on stderr if commits get an [invented author](spaces.md#author-of-commits).
 
 ### `kleya space gc`
 

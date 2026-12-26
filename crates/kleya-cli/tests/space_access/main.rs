@@ -2,7 +2,7 @@
 //! worker: exit codes, what is left after an interruption at any request, and what a repeated
 //! command makes of it.
 
-#![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod bench;
 mod grants;
@@ -10,7 +10,10 @@ mod hosts;
 mod init;
 mod interrupted;
 mod lost;
+#[path = "../../../space-nfs/tests/support/mod.rs"]
+mod nfs_client;
 mod node_revoke;
+mod on_node;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
 
