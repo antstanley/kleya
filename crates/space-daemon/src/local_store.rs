@@ -253,6 +253,14 @@ impl LocalStore {
         self.dir.write(&record)
     }
 
+    /// Note that something of what the locked store speaks of may be on this host only.
+    pub(crate) fn note_unflushed(&self) {
+        assert!(self.store.is_locked());
+        if let Err(err) = self.set_flushed(false) {
+            warn!(error = %err, "the record of the local store says that everything is flushed");
+        }
+    }
+
     /// Keep the locked store, without the chunk cache.
     pub(crate) fn retain(&self) {
         if let Err(err) = self.store.close_cache() {

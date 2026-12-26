@@ -8,6 +8,7 @@ use crate::{
         SIGN_PROGRAM_BYTES_MAX,
     },
     model::{
+        copy_status::LocalCopyStatus,
         durability::{DurabilityStatus, WorkspaceLeaseState},
         hydration::HydrationStatus,
         identifiers::{
@@ -69,6 +70,10 @@ pub enum SpaceIpcRequest {
         /// Attach without a mount.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         headless: bool,
+        /// Keep the Space as a local copy, for which `mountpoint` is the path. It needs
+        /// `workspace`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        copy: bool,
         /// Optional workspace handle to attach immediately.
         #[serde(default)]
         workspace: Option<WorkspaceName>,
@@ -268,9 +273,16 @@ impl SpaceIpcRequest {
                 sealed_subkeys_b64,
                 mountpoint,
                 headless,
+                copy,
+                workspace,
                 ..
             } => {
                 config.validate()?;
+                if *copy && (*headless || workspace.is_none()) {
+                    return Err(SpaceError::Validation {
+                        reason: "a local copy needs a workspace, and a place for its files".into(),
+                    });
+                }
                 if mlkem768_ciphertext_b64.len() != ML_KEM_768_CT_B64_LEN {
                     return Err(SpaceError::Validation {
                         reason: format!(
@@ -376,6 +388,9 @@ pub enum SpaceIpcResponse {
         /// What programs have written before the end of a grant, and could not be stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lost_writes: Option<String>,
+        /// The local copy, if this host has the Space as one or has files of one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copy: Option<Box<LocalCopyStatus>>,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {
@@ -507,10 +522,14 @@ impl SpaceIpcResponse {
             }
             Self::CommitVerified { author, .. } => author.validate()?,
             Self::Status {
-                durability: Some(durability),
-                ..
+                durability, copy, ..
+            } => {
+                durability
+                    .as_ref()
+                    .map_or(Ok(()), DurabilityStatus::validate)?;
+                copy.as_ref().map_or(Ok(()), |copy| copy.validate())?;
             }
-            | Self::Unmounted {
+            Self::Unmounted {
                 durability: Some(durability),
                 ..
             } => durability.validate()?,

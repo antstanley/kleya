@@ -125,6 +125,13 @@ pub const COPY_FETCHES_MAX: usize = 64;
 /// Local copy: how long to wait for the clock of the file system to move, in milliseconds. Its
 /// ticks are 1 to 10 ms long.
 pub const COPY_CLOCK_WAIT_MS: u64 = 1_000;
+/// Local copy: limit on the pass of a flush, a release or a plain unmount, in seconds.
+pub const COPY_FLUSH_PASS_TIMEOUT_SECONDS: u64 = 600;
+/// Local copy: limit on both last passes together after a stop signal and with `--force`, in
+/// seconds.
+pub const COPY_LAST_PASS_TIMEOUT_SECONDS: u64 = 45;
+/// Local copy: characters of the last error in its status.
+pub const COPY_ERROR_CHARS_MAX: usize = 1_024;
 /// Longest wait before a failed background flush is repeated, in seconds. It starts at one second
 /// and doubles.
 pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
@@ -577,6 +584,9 @@ const _: () = assert!(COPY_PASS_GAP_MAX_SECONDS <= FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(COPY_PASS_GAP_FACTOR > 0 && COPY_READ_ATTEMPTS_MAX > 0);
 const _: () = assert!(COPY_FILES_MAX > 0 && COPY_FETCHES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(COPY_CLOCK_WAIT_MS < COPY_PASS_GAP_MIN_SECONDS * 1_000);
+const _: () = assert!(COPY_LAST_PASS_TIMEOUT_SECONDS < COPY_FLUSH_PASS_TIMEOUT_SECONDS);
+const _: () =
+    assert!(COPY_LAST_PASS_TIMEOUT_SECONDS <= kleya_core::limits::SPACE_STOP_TIMEOUT_SECONDS / 2);
 // `kleyad` forwards the answer that names them.
 const _: () = assert!(COPY_PROBLEMS_BYTES_MAX < kleya_core::remote::FRAME_MAX / 4);
 const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);

@@ -90,6 +90,10 @@ impl SpaceDaemon {
         let Some(attached) = state.attached(space, now).ok().filter(|_| !state.closing) else {
             return Vec::new();
         };
+        if attached.live_copy().is_some_and(|copy| !copy.is_ready()) {
+            // Git cannot read the repository yet, which contributions need.
+            return Vec::new();
+        }
         let (flushing, now) = (self.flushes.flushing(), Instant::now());
         let mut waiting = Vec::new();
         for (workspace, active) in &attached.leases {

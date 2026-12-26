@@ -48,6 +48,19 @@ pub struct Progress {
     pub bytes_total: AtomicU64,
 }
 
+impl Progress {
+    /// Begin to count anew, for `plans`.
+    pub fn begin(&self, plans: &[TreePlan]) {
+        let files = plans.iter().map(TreePlan::count).sum();
+        let bytes = plans.iter().map(TreePlan::bytes);
+        let bytes = bytes.fold(0_u64, u64::saturating_add);
+        self.files.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+        self.files_total.store(files, Ordering::Relaxed);
+        self.bytes_total.store(bytes, Ordering::Relaxed);
+    }
+}
+
 /// What has to be written for one tree.
 pub struct TreePlan {
     /// The tree.

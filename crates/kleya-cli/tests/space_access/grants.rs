@@ -86,6 +86,7 @@ fn space_status(
     SpaceIpcResponse::Status {
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
         mounted: true,

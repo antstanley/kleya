@@ -98,7 +98,7 @@ fn what_was_copied_in_is_no_edit_and_is_not_read_again() {
         assert!(noted.len() > 4 && noted.values().all(|noted| noted.is_settled));
     }
     let report = copy.settled_pass();
-    assert_eq!((report.edits, report.first_edit), (0, None));
+    assert_eq!((report.edits, report.edited.len()), (0, 0));
     // The worktree came back with it.
     assert_eq!(copy.git("ws/dev", &["branch", "--show-current"]), "dev");
 }

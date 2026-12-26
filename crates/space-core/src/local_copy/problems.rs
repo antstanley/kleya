@@ -2,6 +2,10 @@
 
 use crate::limits::{COPY_PROBLEMS_BYTES_MAX, COPY_PROBLEMS_MAX};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Files that a message names.
+const LOST_NAMED_MAX: usize = 3;
 
 /// Why a file of a copy is not in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,6 +46,22 @@ impl CopyProblemReason {
             | Self::Changing
             | Self::Kept => true,
         }
+    }
+}
+
+impl fmt::Display for CopyProblemReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoContent => "no-content",
+            Self::UnsupportedName => "unsupported-name",
+            Self::TooLarge => "too-large",
+            Self::Unreadable => "unreadable",
+            Self::OtherMount => "other-mount",
+            Self::Jj => "jj",
+            Self::Changing => "changing",
+            Self::NotStoredHere => "not-stored-here",
+            Self::Kept => "kept",
+        })
     }
 }
 
@@ -112,6 +132,28 @@ impl CopyProblems {
         self.count
     }
 
+    /// The first ones whose content would be lost, for a message of one line. `None` if there are
+    /// none.
+    #[must_use]
+    pub fn lost(&self) -> Option<String> {
+        if !self.loses_content {
+            return None;
+        }
+        let lost = self.named.iter().filter(|p| p.reason.loses_content());
+        let first = lost.take(LOST_NAMED_MAX);
+        let names = first.map(|problem| format!("'{}' ({})", problem.path, problem.reason));
+        let names: Vec<String> = names.collect();
+        if names.is_empty() {
+            return Some("a file whose name is too long to be shown".into());
+        }
+        let others = self.count.saturating_sub(names.len() as u64);
+        let more = match others {
+            0 => String::new(),
+            _ => format!(" and up to {others} more"),
+        };
+        Some(format!("{}{more}", names.join(", ")))
+    }
+
     /// Whether one of them, named or not, makes a flush fail.
     #[must_use]
     pub const fn loses_content(&self) -> bool {
@@ -157,6 +199,48 @@ mod tests {
             assert_eq!((problems.named().len(), problems.count()), (named, 2));
             // Also if there was no room for its name.
             assert!(problems.loses_content());
+        }
+    }
+
+    #[test]
+    fn a_message_names_the_first_files_whose_content_would_be_lost() {
+        let mut problems = CopyProblems::default();
+        problems.add(problem(2, CopyProblemReason::NoContent));
+        assert_eq!(problems.lost(), None);
+        problems.add(problem(1, CopyProblemReason::TooLarge));
+        let text = "'p' (too-large) and up to 1 more";
+        assert_eq!(problems.lost().as_deref(), Some(text));
+        for (count, ending) in [
+            (LOST_NAMED_MAX - 1, "(jj)"),
+            (LOST_NAMED_MAX, "(jj)"),
+            (LOST_NAMED_MAX + 1, "(jj) and up to 1 more"),
+        ] {
+            let mut problems = CopyProblems::default();
+            for _ in 0..count {
+                problems.add(problem(1, CopyProblemReason::Jj));
+            }
+            let text = problems.lost().unwrap();
+            assert!(text.ends_with(ending), "{text}");
+        }
+        let mut hidden = CopyProblems::default();
+        hidden.add(problem(COPY_PROBLEMS_BYTES_MAX + 1, CopyProblemReason::Jj));
+        assert!(hidden.lost().unwrap().contains("too long"));
+    }
+
+    #[test]
+    fn a_reason_is_shown_as_it_is_encoded() {
+        for reason in [
+            CopyProblemReason::NoContent,
+            CopyProblemReason::UnsupportedName,
+            CopyProblemReason::TooLarge,
+            CopyProblemReason::Unreadable,
+            CopyProblemReason::OtherMount,
+            CopyProblemReason::Jj,
+            CopyProblemReason::Changing,
+            CopyProblemReason::NotStoredHere,
+            CopyProblemReason::Kept,
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), reason.to_string());
         }
     }
 

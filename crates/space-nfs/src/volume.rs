@@ -7,7 +7,7 @@ use space_core::{
 };
 use std::{
     io::{self, ErrorKind},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// Size and free space of a volume.
@@ -40,22 +40,25 @@ impl VolumeSpace {
 pub(crate) type Measure = Box<dyn Fn() -> io::Result<VolumeSpace> + Send + Sync>;
 
 /// Measure the volume that holds `dir`.
-pub(crate) fn measure_volume_of(dir: PathBuf) -> Measure {
-    Box::new(move || {
-        let stat = statvfs(&dir)?;
-        // The kernel counts in fragments. The types of the counts differ between systems.
-        #[allow(clippy::useless_conversion)]
-        let bytes = |fragments| u64::from(fragments).saturating_mul(stat.fragment_size());
-        #[allow(clippy::useless_conversion)]
-        Ok(VolumeSpace {
-            total_bytes: bytes(stat.blocks()),
-            free_bytes: bytes(stat.blocks_free()),
-            available_bytes: bytes(stat.blocks_available()),
-            total_files: u64::from(stat.files()),
-            free_files: u64::from(stat.files_free()),
-            available_files: u64::from(stat.files_available()),
-        })
+pub fn measure_volume(dir: &Path) -> io::Result<VolumeSpace> {
+    let stat = statvfs(dir)?;
+    // The kernel counts in fragments. The types of the counts differ between systems.
+    #[allow(clippy::useless_conversion)]
+    let bytes = |fragments| u64::from(fragments).saturating_mul(stat.fragment_size());
+    #[allow(clippy::useless_conversion)]
+    Ok(VolumeSpace {
+        total_bytes: bytes(stat.blocks()),
+        free_bytes: bytes(stat.blocks_free()),
+        available_bytes: bytes(stat.blocks_available()),
+        total_files: u64::from(stat.files()),
+        free_files: u64::from(stat.files_free()),
+        available_files: u64::from(stat.files_available()),
     })
+}
+
+/// The same, as often as it is asked for.
+pub(crate) fn measure_volume_of(dir: PathBuf) -> Measure {
+    Box::new(move || measure_volume(&dir))
 }
 
 fn is_full(kind: ErrorKind) -> bool {

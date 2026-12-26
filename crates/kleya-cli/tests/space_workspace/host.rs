@@ -224,6 +224,7 @@ impl Host {
             sealed_subkeys_b64: sealed.sealed_subkeys_b64,
             mountpoint: Some(self.mountpoint.display().to_string()),
             headless: false,
+            copy: false,
             workspace: Some(WorkspaceName::new("agent-1").unwrap()),
             lease_mode: None,
         };

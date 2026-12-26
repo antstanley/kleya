@@ -920,6 +920,7 @@ fn build_attach_grant_request(
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
         mountpoint: options.mountpoint.clone(),
         headless: options.headless,
+        copy: false,
         workspace: options.scope.attached().cloned(),
         lease_mode: options.lease_mode,
     };
