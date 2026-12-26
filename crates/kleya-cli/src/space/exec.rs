@@ -1,6 +1,8 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
-use super::{map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc};
+use super::{
+    map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc, sign_commit,
+};
 use crate::output;
 use kleya_core::{Error, Result};
 use nix::{
@@ -19,6 +21,11 @@ use tokio::process::{Child, Command};
 
 const LEASE_POLL: Duration = Duration::from_secs(EXEC_LEASE_POLL_SECONDS);
 const STOP_GRACE: Duration = Duration::from_secs(EXEC_STOP_GRACE_SECONDS);
+
+/// How a `kleya-spaced` from before `sign_program` begins its answer to `exec-env`.
+///
+/// `kleya update` leaves the daemon of a mounted Space running, so this is what follows one.
+const OLD_DAEMON_REFUSAL: &str = "invalid SpaceIpcRequest JSON: unknown field `sign_program`";
 
 /// Workspace in which a command runs.
 struct Target {
@@ -151,14 +158,28 @@ impl Target {
         let request = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: self.workspace.clone(),
+            sign_program: sign_commit::program()?,
         };
         match send_local_space_ipc(self.space.as_str(), &request).await? {
             SpaceIpcResponse::ExecEnv { env } => Ok(env),
+            SpaceIpcResponse::Error { reason, .. } if reason.starts_with(OLD_DAEMON_REFUSAL) => {
+                Err(self.old_daemon())
+            }
             SpaceIpcResponse::Error { code, reason } => {
                 let (space, workspace) = (self.space.as_str(), self.workspace.as_str());
                 Err(map_space_ipc_error(code, space, Some(workspace), reason))
             }
             _ => Err(Error::Io(io::Error::other("unexpected ExecEnv reply"))),
+        }
+    }
+
+    fn old_daemon(&self) -> Error {
+        let space = &self.space;
+        Error::ConfigInvalid {
+            reason: format!(
+                "the kleya-spaced that serves space '{space}' is older than this kleya; run \
+                 `kleya space unmount {space}` and mount the space again"
+            ),
         }
     }
 

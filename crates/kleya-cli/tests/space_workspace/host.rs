@@ -1,0 +1,209 @@
+//! One host with the Space `demo` attached and mounted.
+
+use crate::nfs_client::kernel::MountGuard;
+use kleya_net::{bind_endpoint, close_endpoint, BusRouter, BusServer, HostIdentity};
+use space_core::{
+    crypto::{
+        seal_attach_subkeys, sign_space_grant, AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
+    },
+    fakes::{first_access, InMemoryObjectStore},
+    limits::IPC_VERSION_V1,
+    model::{
+        AuthorIdentity, GrantRole, KeyId, KeyStoreKind, SpaceConfig, SpaceIpcRequest,
+        SpaceIpcResponse, SpaceName, WorkspaceName,
+    },
+    ports::{Clock as _, SystemClock},
+};
+use space_daemon::{
+    bus::KleyadSockets,
+    ipc::ipc_request,
+    limits::LAST_WRITE_BACK_TIMEOUT,
+    os_mount::SystemMounts,
+    run::{start, RunningDaemon},
+    service::DaemonOptions,
+};
+use std::{fs, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use tokio::{process::Command, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+/// Longest time for a command.
+const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+
+/// What a command printed, and its exit code.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Out {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub struct Host {
+    // Unmounts before the directories are removed.
+    _guard: MountGuard,
+    pub home: tempfile::TempDir,
+    pub mountpoint: PathBuf,
+    router: Arc<BusRouter>,
+    kleyad: JoinHandle<kleya_core::Result<()>>,
+    cancel: CancellationToken,
+    pub daemon: RunningDaemon,
+}
+
+/// Configuration of the Space `demo`, whose root key is `root`.
+fn config(root: &HybridSigningKeyPair, author: Option<AuthorIdentity>) -> SpaceConfig {
+    SpaceConfig {
+        space_name: SpaceName::new("demo").unwrap(),
+        space_id: root.space_id(),
+        bucket: "test-bucket".into(),
+        prefix: String::new(),
+        endpoint_url: None,
+        region: Some("us-east-1".into()),
+        key_store: KeyStoreKind::File,
+        key_selector: None,
+        cache_max_gib: 1,
+        commit_signing: true,
+        credential_sources: kleya_core::sources::SessionSources::default(),
+        author_template: author,
+        hydration: None,
+    }
+}
+
+impl Host {
+    /// A host that holds the workspace `agent-1`.
+    pub async fn start(author: Option<AuthorIdentity>) -> Self {
+        // The path of a socket has to be short.
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let mountpoint = home.path().join("mnt");
+        let guard = MountGuard::new(&mountpoint);
+        let run_dir = home.path().join("run");
+        fs::write(home.path().join("config.toml"), "").unwrap();
+
+        let identity = Arc::new(HostIdentity::generate_ephemeral().unwrap());
+        let endpoint = bind_endpoint(identity.transport.clone(), vec![], true);
+        let endpoint = endpoint.await.unwrap();
+        let router = Arc::new(BusRouter::new(endpoint, identity, "test-kleyad".into()));
+        let server = BusServer::bind(&run_dir, Arc::clone(&router), None).unwrap();
+        let cancel = CancellationToken::new();
+        let kleyad = tokio::spawn(server.run(cancel.clone()));
+        let options = DaemonOptions {
+            space: SpaceName::new("demo").unwrap(),
+            sockets: KleyadSockets::in_run_dir(&run_dir),
+            run_dir,
+            state_dir: home.path().join("state"),
+            object_store_override: Some(Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)))),
+            cache_max_bytes_override: None,
+            os_mounts: Arc::new(SystemMounts),
+            clock: Arc::new(SystemClock),
+            last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
+            heartbeats_on_request: false,
+            flushes_in_background: false,
+            follows_contributions: false,
+        };
+        let daemon = start(options, CancellationToken::new()).unwrap();
+        let host = Self {
+            _guard: guard,
+            home,
+            mountpoint,
+            router,
+            kleyad,
+            cancel,
+            daemon,
+        };
+        host.attach(author).await;
+        host
+    }
+
+    async fn ask(&self, request: &SpaceIpcRequest) -> SpaceIpcResponse {
+        let answer = ipc_request(self.daemon.control_socket(), request).await;
+        answer.unwrap()
+    }
+
+    async fn attach(&self, author: Option<AuthorIdentity>) {
+        let enroll = SpaceIpcRequest::EnrollInfo {
+            ipc_version: IPC_VERSION_V1,
+        };
+        let SpaceIpcResponse::EnrollInfo {
+            endpoint_id,
+            member_public_key,
+            mlkem768_encaps_key_b64,
+            ..
+        } = self.ask(&enroll).await
+        else {
+            panic!("not enrolled");
+        };
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let keys = SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST);
+        let now = SystemClock.now_unix();
+        let grant = sign_space_grant(
+            &root,
+            &first_access(&keys),
+            endpoint_id,
+            member_public_key,
+            GrantRole::Writer,
+            Vec::new(),
+            now - 10,
+            now + 3_600,
+        );
+        let grant = grant.unwrap();
+        let subkeys = AttachSubkeys {
+            domain_keys: keys,
+            root_public_key: root.public_key().clone(),
+            s3_credentials: None,
+        };
+        let sealed = seal_attach_subkeys(&mlkem768_encaps_key_b64, &grant, &subkeys).unwrap();
+        let attach = SpaceIpcRequest::AttachGrant {
+            ipc_version: IPC_VERSION_V1,
+            config: Box::new(config(&root, author)),
+            grant: Box::new(grant),
+            mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
+            sealed_subkeys_b64: sealed.sealed_subkeys_b64,
+            mountpoint: Some(self.mountpoint.display().to_string()),
+            workspace: Some(WorkspaceName::new("agent-1").unwrap()),
+            lease_mode: None,
+        };
+        assert_eq!(self.ask(&attach).await, SpaceIpcResponse::Ok);
+    }
+
+    /// `kleya <args>`, without any Git setting or credential of whoever runs the tests.
+    pub fn kleya(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kleya"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", self.home.path())
+            .env("KLEYA_RUNTIME_DIR", self.home.path().join("run"))
+            .env("KLEYA_CONFIG", self.home.path().join("config.toml"))
+            .current_dir(self.home.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Run a shell script with `kleya space exec` in `agent-1`.
+    pub async fn exec(&self, script: &str) -> Out {
+        let exec = ["space", "exec", "demo", "--ws", "agent-1", "--"];
+        let script = ["/bin/sh", "-ec", script];
+        ended(self.kleya(&[&exec[..], &script].concat())).await
+    }
+
+    /// Unmount, and stop both daemons.
+    pub async fn end(self) {
+        let stopped = tokio::time::timeout(COMMAND_LIMIT, self.daemon.shutdown()).await;
+        stopped.expect("the daemon does not end").unwrap();
+        self.cancel.cancel();
+        let _ = self.kleyad.await;
+        close_endpoint(self.router.endpoint()).await;
+    }
+}
+
+pub async fn ended(mut command: Command) -> Out {
+    let output = tokio::time::timeout(COMMAND_LIMIT, command.output()).await;
+    let output = output.expect("the command does not end").unwrap();
+    Out {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
