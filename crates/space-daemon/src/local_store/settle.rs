@@ -7,7 +7,7 @@
 
 use super::{
     place_err,
-    target::{Found, Target},
+    target::{check_taken, Found, Target},
     volume::volume_of,
     StoreDir,
 };
@@ -104,6 +104,7 @@ impl StoreDir {
             match self.row(&location, wish)? {
                 Row::HasAnotherPath(place) => {
                     info!(place = %place.path, "the place of the local store has another path");
+                    forget_path(&mut location, &place.path);
                     location.current = StorePlace::Chosen(place);
                     self.write_location(&location)?;
                 }
@@ -114,6 +115,8 @@ impl StoreDir {
                 Row::TwoStores(reason) | Row::Refused(reason) => return Err(refused(reason)),
                 Row::DefaultCounts => self.let_default_count(&mut location)?,
                 Row::FinishTakeover(place) => {
+                    check_taken(&place)
+                        .map_err(|missing| self.takeover_missing(&place, &missing))?;
                     self.take_over(&mut location, Path::new(&place.path))?;
                     taken_over = true;
                 }
@@ -124,6 +127,10 @@ impl StoreDir {
                 Row::DropTakeover(place) => self.drop_takeover(&mut location, &place)?,
                 Row::UseEmpty(target) => self.use_empty(&mut location, target)?,
                 row @ (Row::Ready | Row::Differs) => {
+                    if row == Row::Ready && !wish.is_open {
+                        // Before a key is asked for, and not only when the store is opened.
+                        self.hold_place(&self.path_of(&location.current), false)?;
+                    }
                     if row == Row::Ready && !wish.is_open && self.location()?.is_none() {
                         self.write_location(&location)?;
                     }
@@ -316,6 +323,17 @@ impl StoreDir {
         )
     }
 
+    fn takeover_missing(&self, place: &ChosenPlace, missing: &Missing) -> SpaceError {
+        let space = self.space();
+        refused(format!(
+            "space '{space}' is about to go on with the local store of an earlier version at {}, \
+             {}. Nothing was changed. Connect the disk and repeat the command. To go on without \
+             that store, change `spaces.store_dir` or `spaces.{space}.store_dir`",
+            quoted(Path::new(&place.path)),
+            missing.why()
+        ))
+    }
+
     /// Row 5. The place that counted before has no store.
     fn let_default_count(&self, location: &mut StoreLocation) -> Result<()> {
         assert!(!location.current.is_default());
@@ -387,6 +405,18 @@ pub(super) fn set_leftover(location: &mut StoreLocation, place: Option<StorePlac
         );
     }
     location.leftover = place;
+}
+
+/// Forget other entries with the path at which the current place is now. Their disk was there
+/// before.
+fn forget_path(location: &mut StoreLocation, path: &str) {
+    for entry in [&mut location.leftover, &mut location.takeover] {
+        let is_there = matches!(entry, Some(StorePlace::Chosen(other)) if other.path == path);
+        if is_there {
+            warn!(place = %path, "another disk is there now, and the one before is forgotten");
+            *entry = None;
+        }
+    }
 }
 
 /// Rows 11, 12 and 13.

@@ -926,6 +926,19 @@ async fn a_record_of_an_earlier_version_is_judged_like_one_that_is_read() {
             assert_eq!(std::fs::read(path("access.other")).unwrap(), other);
             line.before_each(|_| async { Act::Go });
         }
+        // One that cannot be read now may be the newer one.
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(path("access.other"), mode).unwrap();
+        };
+        set_mode(0o000);
+        if std::fs::read(path("access.other")).is_err() {
+            let follower = AccessFollower::new(path("access.signed"));
+            assert!(follower.load(&source).await.is_err());
+        }
+        set_mode(0o600);
+        assert_eq!(std::fs::read(path("access.other")).unwrap(), other);
         let follower = AccessFollower::new(path("access.signed"));
         follower.load(&source).await.unwrap();
         assert_eq!(&std::fs::read(path("access.signed")).unwrap(), in_force);

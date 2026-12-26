@@ -13,8 +13,8 @@ use kleya_core::{limits::STORE_PLACE_CHECK_TIMEOUT_SECONDS, Error, ParsedConfig,
 use kleya_ipc::{
     has_local_store, is_system_runtime_dir, spaces_state_dir_beside,
     store_place::{
-        answer_within, has_store_in, is_same_dir, named_place, names_place, quoted, StoreLocation,
-        StorePlace, LEASE_MARKS_FILE, STORE_FILE_SYSTEMS,
+        answer_within, counting_place, has_store_in, is_same_dir, named_place, names_place, quoted,
+        StoreLocation, StorePlace, LEASE_MARKS_FILE, STORE_FILE_SYSTEMS,
     },
 };
 use space_core::{
@@ -403,10 +403,9 @@ fn state_dir() -> Result<PathBuf> {
     spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir)
 }
 
-/// The place that counts by the record of this host. It may be missing.
+/// The place that counts on this host. It may be missing.
 fn current_place(state_dir: &Path, space: &SpaceName) -> Result<StorePlace> {
-    let recorded = StoreLocation::read(state_dir, space.as_str())?;
-    Ok(recorded.map_or(StorePlace::DEFAULT, |location| location.current))
+    counting_place(state_dir, space.as_str())
 }
 
 /// The place that counts, and the one that the setting names, which is the same path if they

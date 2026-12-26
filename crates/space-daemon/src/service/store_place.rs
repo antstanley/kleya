@@ -98,7 +98,8 @@ impl SpaceDaemon {
     /// Fail if a mount at `mountpoint` would hide the store, or would be inside its place.
     pub(super) fn check_mountpoint(&self, mountpoint: &Path) -> Result<()> {
         let place = self.store_dir.place();
-        if !mountpoint.starts_with(&place) && !place.starts_with(mountpoint) {
+        let hides = |place: &Path| mountpoint.starts_with(place) || place.starts_with(mountpoint);
+        if !hides(&place) && !hides(&self.store_dir.resolved_place()) {
             return Ok(());
         }
         Err(SpaceError::Validation {

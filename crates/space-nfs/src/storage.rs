@@ -68,6 +68,8 @@ const DATABASE_FILE: &str = "meta.redb";
 const COMPARE_BYTES: usize = 1_048_576;
 /// Directory with a file for each extent.
 const EXTENTS_DIR: &str = "upper";
+/// Directory of the chunk cache.
+const CACHE_DIR: &str = "cache";
 /// Database that is still being created.
 const DATABASE_FILE_NEW: &str = "meta.redb.new";
 /// File whose space is given up when the volume is full.
@@ -479,6 +481,15 @@ fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
 }
 
 impl EncryptedLocalStore {
+    /// Everything that a store has directly in its directory.
+    pub const NAMES: [&'static str; 5] = [
+        DATABASE_FILE,
+        DATABASE_FILE_NEW,
+        EXTENTS_DIR,
+        CACHE_DIR,
+        RESERVE_FILE,
+    ];
+
     /// Whether `state_dir` has a store whose creation was completed.
     pub fn exists(state_dir: &Path) -> Result<bool> {
         Ok(state_dir.join(DATABASE_FILE).try_exists()?)
@@ -577,7 +588,7 @@ impl EncryptedLocalStore {
         reserve: Reserve,
     ) -> Result<Self> {
         let upper_dir = state_dir.join(EXTENTS_DIR);
-        let cache_dir = state_dir.join("cache");
+        let cache_dir = state_dir.join(CACHE_DIR);
         for dir in [&upper_dir, &cache_dir] {
             make_dir(dir)?;
             restrict(dir, 0o700)?;
