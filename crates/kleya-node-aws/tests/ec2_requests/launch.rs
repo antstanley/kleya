@@ -343,6 +343,7 @@ async fn a_new_security_group_may_take_half_a_minute_to_show() {
     let fake = FakeEc2::answering(calls);
     let err = launch(&fake, &spec(), &config()).await.unwrap_err();
     assert_eq!(err.code(), ProviderErrorCode::Provider);
+    assert!(err.to_string().contains("launch again"), "{err}");
     fake.calls();
 }
 

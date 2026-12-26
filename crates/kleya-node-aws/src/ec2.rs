@@ -440,9 +440,11 @@ impl AwsEc2Provider {
                 return Ok(group);
             }
             if !patience.again().await? {
-                return Err(AwsPluginError::MissingField(
-                    "service security group after creation",
-                ));
+                let missing = AwsPluginError::MissingField("service security group after creation");
+                return Err(missing.leaving(format!(
+                    "no Node was started. The security group {SERVICE_SECURITY_GROUP_NAME} was \
+                     made in {vpc}, but EC2 does not show it yet: launch again in a minute"
+                )));
             }
         }
     }
