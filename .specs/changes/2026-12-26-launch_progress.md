@@ -17,6 +17,7 @@ On the first launch of Kleya v0.1.0-rc.8 for its own development, a Node never b
 - **A Node that is still starting looks like a fault.** `kleya node exec` shortly after a launch or reboot says nothing for 15 seconds or more and then fails with `timed out waiting for authenticated kleya/core/1 session`.
 - **`kleya list` hides running Nodes.** It asks the provider for one region. After `region` was changed, the Nodes of the old region were missing without a word, although they were paired, reachable and billed.
 - **A failed bootstrap is waited for.** `cloud-init` runs the bootstrap script once for each instance. If it has ended with an error, waiting longer changes nothing.
+- **Different versions look like a lost connection.** Both ends of `kleya/node/1` send their revision at once, and `kleya-noded` closes the session as soon as it has read another one. That drops its own revision if `kleya` has not received it yet. `kleya node exec` then says `io: unexpected end of file`, and `kleya launch` waits for 15 minutes for what cannot succeed. The same launch hides that `kleyad` on the Node has another revision, which its attempts to pair do name.
 
 ---
 
@@ -24,13 +25,14 @@ On the first launch of Kleya v0.1.0-rc.8 for its own development, a Node never b
 
 | Canonical page | Nature of change |
 |---|---|
-| [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Reasons in `Ready`; `ignore_readiness` in `Start` |
+| [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Reasons in `Ready`; `ignore_readiness` in `Start`; order of the revision check |
 | [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Progress lines, end of the wait, meaning of `ready:`, Nodes that do not answer |
 | [`02-cli-surface.md`](../02-cli-surface.md) | `--ignore-readiness`, hint of `kleya list` |
-| [`core/specs/03-capability-bus-ipc.md`](../core/specs/03-capability-bus-ipc.md) | Error code `no-answer`; what `io` still covers |
-| [`07-error-model.md`](../07-error-model.md) | What `CloudInitFailed` says |
+| [`core/specs/03-capability-bus-ipc.md`](../core/specs/03-capability-bus-ipc.md) | Error codes `no-answer` and `revision-mismatch`; what `io` still covers |
+| [`07-error-model.md`](../07-error-model.md) | What `CloudInitFailed` says; `RevisionMismatch` |
 | [`design-guidelines.md`](../design-guidelines.md) | Progress of a long wait |
 | [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) and [`core`](../core/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
+| [`canonical-types.schema.json`](../canonical-types.schema.json) | `Error` gets the variant `RevisionMismatch` with a `reason` |
 
 User documentation: [`docs/nodes.md`](../../docs/nodes.md), [`docs/troubleshooting.md`](../../docs/troubleshooting.md) (exit `8`), [`docs/cli-reference.md`](../../docs/cli-reference.md) (`launch`, `connect`, `node exec`, exit `8`) and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md) (exit `8`).
 
@@ -71,6 +73,12 @@ A new subsection after the list of probes:
 > A record can hold an error of any length and content, so `<why>`, `<stage>` and `<first error>` are cleaned and cut like every reason. `is_final` is only ever a hint for waiting: a Node that sets it wrongly delays nothing and gains nothing, because `kleya` ends its own wait and changes nothing on the Node.
 >
 > `kleya-noded` also logs the reason at `info` whenever it differs from the last one.
+
+### `.specs/nodes/specs/01-protocol-and-readiness.md` → Stream roles and control framing (Add)
+
+After the paragraph about the first stream:
+
+> **Order of the revision check.** `kleya` sends only the length of its revision, reads that of the Node, and then sends the rest. A Node of any release sends its own before it needs more than that first byte, so `kleya` always learns it. If the two differ, `kleya` fails with `RevisionMismatch` (74), names both and `kleya node update HANDLE`, and closes the session. `kleya-noded` that refuses a revision first waits until the controller has closed the session, for at most `NODE_REVISION_REFUSAL_SECONDS` (3), so that an older `kleya` receives its revision too.
 
 ### `.specs/06-launch-and-connect.md` → Launch ↔ connect chaining (Modify)
 
@@ -122,6 +130,12 @@ Two new sections after this one:
 >
 > Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (8) and `the Node is not ready: <reason>`. `kleya node exec` and `kleya connect` accept `--ignore-readiness`, which runs the program or shell all the same. stderr then begins with `the Node is not ready: <reason>`. Pairing and the check of the build revision are still required. The flag also passes over the check that SSH is off, so the line on stderr is the only sign of an open port.
 
+A third one after "Progress of a launch":
+
+> ## A Node of another version
+>
+> A launch pairs with `Park` and `allow_revision_mismatch`, because `kleya node update` needs a paired Node. If `kleyad` or `kleya-noded` on the Node has another revision than `kleya`, the launch ends at once with `RevisionMismatch` (74), which names both and `kleya node update`. The Node keeps running. `KLEYA_ALLOW_REVISION_MISMATCH=1` lets the launch go on.
+
 ### `.specs/06-launch-and-connect.md` → Handle resolution (`connect`, `node`, `terminate`) (Add)
 
 A new section after this one:
@@ -154,7 +168,8 @@ In the entry **Failed remote requests**, current text:
 
 Becomes:
 
-> - `io` — the Node cannot have acted on the request. The connection was lost or a time limit passed during the handshake, the revisions differ, or the frame or the pushed body was not completely handed to the connection.
+> - `io` — the Node cannot have acted on the request. The connection was lost or a time limit passed during the handshake, or the frame or the pushed body was not completely handed to the connection.
+> - `revision-mismatch` — the `kleyad` of the Node has another revision and was not asked. The exit code is that of `io` (74).
 > - `no-answer` — no connection with the Node was reached in time, so it cannot have acted on the request. The exit code is that of `io` (74), and `kleya` says that the Node did not answer.
 
 ### `.specs/07-error-model.md` → Exit-code mapping (Modify)
@@ -166,6 +181,8 @@ Current text:
 Becomes:
 
 > | 8 | `CloudInitFailed` | The Node is not ready, its bootstrap has failed, or it did not become ready within 900 seconds. The text has the Node's reason |
+
+In the row of `Io` (74), the variants become `Io`, `RevisionMismatch`.
 
 ### `.specs/design-guidelines.md` → Interaction and adaptation (Modify)
 
@@ -220,19 +237,20 @@ The variant `start` gets one optional field:
 
 In Rust, `NodeFrame::Ready { ready, reason: Option<String>, is_final: bool }`, and `NodeFrame::validate` refuses a `reason` with `ready: true` and a missing one with `ready: false`.
 
-In `core/specs/canonical-types.schema.json`, `code` of the bus error gets the value `no-answer`.
+In `core/specs/canonical-types.schema.json`, `code` of the bus error gets the values `no-answer` and `revision-mismatch`.
 
 ---
 
 ## Implementation notes
 
-Five pull requests. The first three are in this order, and the last two are independent.
+Six parts. The first three are in this order, and the others are independent.
 
 1. **Reasons.** `readiness::evaluate` returns `Result<(), NotReady>` with `NotReady { reason, is_final }`. `sanitize_reason` in `session.rs` cleans the text. `open_verified_node_session` puts the reason into `CloudInitFailed.status`. The variant prints `bootstrap readiness failed: {status}` now; it becomes `{status}` alone, so that the texts of this change are printed as they stand. This applies on top of *Recognise the end of the first boot*, whose reader of the record gives most of the reasons.
 2. **Progress.** One type `WaitReport` in `kleya-cli` decides when to print. It takes the current time as an argument, so tests need no clock. `enroll_and_wait_node_ready` passes it the error of each attempt instead of dropping it, and gives up on `is_final`. The line `ready:` moves into `finish_launch_bootstrap`, behind the wait.
 3. **`--ignore-readiness`.** The server reads the `Start` that follows a refused `Check`. The replay rules stay the same.
 4. **Unanswered Nodes.** The last error of `acquire_fresh_controller_session` in `crates/kleya-daemon/src/core_session.rs`, which also covers a dial that failed, gets its own `BusErrorCode`, `no-answer`, from which `kleya` makes the text. The hint is printed by `kleya`, which knows how long its request to `kleyad` has taken.
 5. **`kleya list`.** Reads the records with `BindingStore` and compares `host_id`. *More AWS compute backends for Nodes* (`2026-12-26-aws_compute_backends.md` on the branch `spec/aws-compute-backends`) changes the columns of the same command and adds `unread`, the backends that the plugin could not read. Whichever is merged second leaves out the hint while `unread` is not empty.
+6. **Versions.** `exchange_node_revision` in `node.rs` and `verify_revision` in `session.rs` change the order. `kleya_core::Error` gets `RevisionMismatch { reason }`.
 
 Tests:
 
@@ -240,6 +258,7 @@ Tests:
 - `WaitReport`: same reason after 59, 60 and 61 seconds; a changed reason at once; no line for a reason that alternates faster than the poll.
 - `crates/kleya-cli/tests/unified_cli.rs`, with the fake provider and real loopback daemons: stdout has no `ready:` before the Node is ready; a final reason ends the command with `8` long before the budget; `--no-wait-bootstrap` prints `running:`.
 - A paired Node that is not running: no hint after 2 seconds and one after 3, the text, and `74`. A Node that answers after 5 seconds: the hint, and success.
+- Two revisions, over a stream whose Node acts as `kleya-noded` of v0.1.0-rc.8 and closes at once, and over one whose controller acts as `kleya` of that release: both learn the other revision. A launch whose Node has another `kleyad` or `kleya-noded` ends with `74` long before the budget, and its Node is paired.
 - `kleya list` with the fake provider: no record, all listed, one missing, 10 and 11 missing, a revoked and a pending one (neither is named), and `--json` with an unchanged stdout.
 - Loopback session: a not-ready Node refuses `Run`, runs it with `ignore_readiness`, and refuses `Configure`, `Store`, `Fetch`, `Apply` and `Terminal` with it.
 
@@ -265,6 +284,7 @@ Tests:
 - *A way into an unready Node.* **An explicit flag on two commands.** The controller is already authenticated, and the check protects against using a half-installed Node by accident, not against its owner. A job, a copy or machine settings are not needed to read a log.
 - *Asking all regions in `kleya list`.* **No, only a hint.** A request to each region is slow, needs permission in each, and a Node of another account would still be missing. The local records know which Nodes there are.
 - *Provisional results.* **stdout has `ready:` only for a ready Node.** Scripts read it, and the word was wrong.
+- *Which end speaks first.* **The Node.** Only `kleya` can say what to do, and Nodes of v0.1.0-rc.8 are in use. Sending one byte first costs no round trip and needs nothing new on the Node.
 
 **Open questions**
 
