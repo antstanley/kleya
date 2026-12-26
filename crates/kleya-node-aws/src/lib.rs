@@ -11,7 +11,12 @@ pub mod config;
 pub mod ec2;
 pub mod enrollment;
 pub mod error;
+pub mod limits;
 pub mod mapping;
+pub mod purchase;
+mod refusal;
 pub mod rpc;
+mod run_request;
+mod spot;
 
 pub use error::{AwsPluginError, Result};

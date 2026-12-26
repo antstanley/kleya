@@ -1,6 +1,6 @@
 # 02 — CLI Surface
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` parses argv, constructs the Tokio runtime, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. See [`cli/specs/01-command-tree.md`](cli/specs/01-command-tree.md) for the complete per-package command matrix.
 
@@ -49,9 +49,9 @@ Provider-specific environment variables (such as AWS KMS enrollment ARNs or init
 ```text
 kleya daemon <status | stop | fingerprint>
 kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
-kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--market spot|on-demand]
-             [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap] [--enrollment secret|fingerprint]
-             [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
+kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
+             [--market spot|on-demand] [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap]
+             [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
              [--lease-mode strict|optimistic] [--site LABEL]] [--connect]
 kleya list [--provider NAME] [--json]
 kleya connect HANDLE [--provider NAME] [--ignore-readiness]

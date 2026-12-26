@@ -105,6 +105,14 @@ pub enum Error {
         message: String,
     },
 
+    /// The provider has no room for the requested Node now. Nothing was started.
+    #[error("provider {provider} has no capacity: {message}")]
+    CapacityUnavailable { provider: String, message: String },
+
+    /// A limit of the provider account is reached. Nothing was started.
+    #[error("quota of provider {provider} reached: {message}")]
+    QuotaExceeded { provider: String, message: String },
+
     #[error("adapter {provider}: {source}")]
     Adapter {
         provider: &'static str,
@@ -175,6 +183,24 @@ mod tests {
     fn user_aborted_renders() {
         let e = Error::UserAborted;
         assert!(format!("{e}").contains("aborted by user"));
+    }
+
+    #[test]
+    fn capacity_and_quota_name_the_provider_and_the_reason() {
+        let capacity = Error::CapacityUnavailable {
+            provider: "aws".into(),
+            message: "no m8g.xlarge in eu-west-1a".into(),
+        };
+        let quota = Error::QuotaExceeded {
+            provider: "aws".into(),
+            message: "L-34B43A08".into(),
+        };
+        let shown = format!("{capacity}");
+        assert!(shown.contains("aws") && shown.contains("eu-west-1a"));
+        assert!(shown.contains("no capacity"));
+        let shown = format!("{quota}");
+        assert!(shown.contains("aws") && shown.contains("L-34B43A08"));
+        assert!(shown.contains("quota"));
     }
 
     #[test]

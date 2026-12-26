@@ -14,7 +14,7 @@ Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init wai
 
 ## Zero-config defaults
 
-Provider-specific compute defaults (`region`, `instance_type`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume), while `kleya` enforces shared wait budgets:
+Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB), while `kleya` enforces shared wait budgets:
 
 | Constant | Value | Purpose |
 |---|---|---|
