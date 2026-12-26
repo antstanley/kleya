@@ -22,6 +22,7 @@ pub mod fakes;
 pub mod hydration;
 pub mod leases;
 pub mod limits;
+pub mod local_copy;
 pub mod lost_files;
 pub mod merkle;
 pub mod model;

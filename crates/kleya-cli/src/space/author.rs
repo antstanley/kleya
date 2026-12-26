@@ -40,7 +40,7 @@ fn from_git((name, email): (String, String)) -> Option<AuthorIdentity> {
 
 /// Line of `space init` about the author of commits in the Space that `config` is the file of.
 ///
-/// It does not suggest another `init`, which would replace the root key of the Space.
+/// It does not suggest another `init`, which would be refused.
 pub(super) fn of_commits(author: Option<&AuthorIdentity>, config: &Path) -> String {
     author.map_or_else(
         || {

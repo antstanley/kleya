@@ -158,6 +158,7 @@ mod flusher;
 mod heartbeat;
 mod names;
 mod narrow;
+mod place;
 mod publish;
 mod quarantine;
 mod release;
@@ -171,6 +172,7 @@ use attach::AttachRequest;
 use author::{author_env, space_author};
 use contribute::Contributions;
 use names::NameCalls;
+use place::Place;
 use publish::Publications;
 use quarantine::RestoreRequest;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
@@ -185,6 +187,8 @@ pub struct DaemonOptions {
     pub run_dir: PathBuf,
     /// Base local state directory (`<state>/<space>/store`).
     pub state_dir: PathBuf,
+    /// Home directory below which a Space is mounted if nobody says where.
+    pub home_dir: Option<PathBuf>,
     /// Paths to `kleyad.sock` and `kleyad-streams.sock`.
     pub sockets: KleyadSockets,
     /// Optional in-memory or custom object store (used by integration tests).
@@ -601,6 +605,7 @@ impl SpaceDaemon {
                 mlkem768_ciphertext_b64,
                 sealed_subkeys_b64,
                 mountpoint,
+                headless,
                 workspace,
                 lease_mode,
                 ..
@@ -610,7 +615,7 @@ impl SpaceDaemon {
                     grant: *grant,
                     mlkem768_ciphertext_b64,
                     sealed_subkeys_b64,
-                    mountpoint: mountpoint.map(PathBuf::from),
+                    place: Place::asked_for(mountpoint, headless),
                     workspace,
                     lease_mode,
                 }))
@@ -1172,7 +1177,9 @@ impl SpaceDaemon {
         env.insert("KLEYA_SPACE".into(), space);
         env.insert("KLEYA_SPACE_WS".into(), workspace.as_str().to_owned());
         env.extend(git_signing_env(attached, workspace, sign_program)?);
-        Ok(SpaceIpcResponse::ExecEnv { env })
+        let mountpoint = attached.mounted_at();
+        let mountpoint = mountpoint.map(|path| path.display().to_string());
+        Ok(SpaceIpcResponse::ExecEnv { env, mountpoint })
     }
 
     async fn handle_sign_commit(

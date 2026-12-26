@@ -1,6 +1,6 @@
 # 06 — Local Spaces IPC, Daemon Lifecycle and CLI Dispatch
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../07-error-model.md`](../../07-error-model.md).
 
@@ -23,7 +23,7 @@ kleya space ws flush <name> <ws>
 kleya space ws release <name> <ws>
 kleya space ws list <name> [--json]
 kleya space attach <name> --node <handle> (--ws <ws>... | --shared-write [--ws <ws>])
-                   [--mountpoint <path>] [--lease-mode strict|optimistic]
+                   [--mountpoint <path> | --no-mount] [--lease-mode strict|optimistic]
                    [--grant-ttl-hours <hours>] [--site <label>]
 kleya space scratch <path|clean> <name>
 kleya space artifact publish <name> <file> [--key <relpath>]
@@ -36,7 +36,7 @@ kleya space creds sync <name> --preset <preset>... [--persist-s3] [--node <handl
 kleya space creds revoke <name> [--node <handle>]
 kleya space verify-commit <name> <rev> [--json]
 kleya space sign-commit -Y <sign|verify|check-novalidate|find-principals> [ssh-keygen-args...]
-kleya space exec --ws <ws> <name> -- <program> [arg...]
+kleya space exec --ws <ws> [--no-watch] <name> [-- <program> [arg...]]
 kleya space gc <name> [--dry-run]
 kleya space recover <name> [--copied | --ws <ws> [--mark <epoch>:<updated_at>:<root_snapshot>] [--accept-loss]
                            | --shared [--mark <slice>:<seq>:<updated_at>:<root_snapshot>]... [--accept-loss]
@@ -50,13 +50,27 @@ kleya space daemon stop <name> [--force]
 
 `kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`; a command that reads it refuses a file whose `space_name` is not `<name>` with `ConfigInvalid`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker` when `kleya-spaced` is installed in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
 
-Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would replace the root key. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
+**`init` creates and never replaces.** `kleya space init <name>` returns `ConfigInvalid` (2), whatever its other options are, if the host has `<name>.json`, `<name>.key` or `<name>.access`, or on macOS a keychain item of the service `dev.kleya.space.<name>`. It looks before it changes anything on the host or in the bucket. Every directory entry counts, also a symbolic link that leads nowhere, and `init` stops if it cannot look. The message names what is there and what the user may have wanted: `kleya space mount <name>`, a change in `<name>.json`, or another name. It proposes `mount` only if the configuration can be used and the root key is where the configuration says, as far as `init` can see without reading the key. Otherwise it names what is missing or damaged.
+
+`init` then creates the configuration, the key and the manifest, in this order and each only if nothing has its name. Of two `init` at once, one creates the Space and the other refuses. A `--key-store` that `init` cannot write to is refused before the first of them.
+
+| `init` ended | On this host | Way on |
+|---|---|---|
+| Before the key was stored | `<name>.json` alone. If storing the key failed, `init` has removed it again. A file that may not have reached the disk counts as not stored and is removed too | No key existed and nothing is in the bucket. Move the file away and repeat `init` |
+| Before the manifest was known to be stored | Configuration and key | Both stay, because the manifest may be in the bucket. Move both to another directory and repeat `init`; stderr says so if `init` could still report. A keychain item is renamed or left, and another name is used |
+| Without a `kleya-spaced` that can be used | Configuration and key, and nothing is in the bucket | `init` exits `0`, and stderr names the reason and the way on: install `kleya-spaced`, then as in the row above |
+
+Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would be refused. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
 
 **Default lease mode.** `kleya space mount` defaults to `optimistic`: it runs on an operator's own machine, which may sleep or lose its network, and it keeps its workspace writable while offline. `kleya space attach --node` and `kleya launch --space` default to `strict`, because a Node that loses its network is usually about to be replaced. `kleya node harness --space` has no `--lease-mode`: it leaves a workspace that the Node holds in its mode, and attaches any other as `strict`. `kleya space ws attach` without `--lease-mode` uses the mode with which the Space was last mounted or attached on that host, and `strict` if there was none. `--lease-mode` overrides each default, for example `optimistic` for a Node with an unreliable connection. The daemon applies a new mode at once, and the next flush records it in the lease. What the modes mean is in [Lease heartbeats and offline limits](05-loopback-nfs-and-recovery.md#lease-heartbeats-and-offline-limits).
 
 **`--shared-write`** signs a grant for the whole Space, which includes the [shared slices](02-namespace-and-vcs.md#shared-slices): branches, tags, `jj` operations, `artifacts/` and `shared/`. Without it, the grant is limited to the workspaces named with `--ws` ([What a grant for a Node allows](04-mesh-and-credentials.md#what-a-grant-for-a-node-allows)). `kleya space members` shows `shared-write` for a member with an unlimited writer grant, and `kleya space status` shows it for this host.
 
-**`exec`** starts the program with the terminal and streams of `kleya`, asks the daemon every `EXEC_LEASE_POLL_SECONDS` about the workspace (`ws-lease`), and exits with the status of the program. When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. A program started by `kleya node harness` is not watched in this way. It gets read-only errors from the mount.
+**Mountpoint on a Node.** `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` mount the Space where it was mounted there before, or else at `~/space/<name>` of the Node's user, which `kleya-spaced` resolves. `--mountpoint <PATH>` of `kleya space attach` replaces that. `kleya space attach --no-mount` attaches the Space without a mount, for a Node that may not mount or that only serves chunks to others. A Space that is mounted already stays where it is, and `--mountpoint` with another path or `--no-mount` is then refused (`2`). If the directory exists and is not empty, nothing is mounted and the command fails (`2`). A `.DS_Store` of the macOS Finder does not count.
+
+`kleya-spaced` applies the last two rules to every `attach-grant`, because it cannot tell a Node from the machine of the owner. `kleya space mount` therefore follows them too. A Space attached with `--no-mount` forgets where it was mounted before.
+
+**`exec`** starts the program with the terminal and streams of `kleya`, asks the daemon every `EXEC_LEASE_POLL_SECONDS` about the workspace (`ws-lease`), and exits with the status of the program. The program starts in `ws/<ws>` of the mount, or in the current directory if that is inside this workspace. If the Space is not mounted, `exec` starts nothing and exits `2` with the command that mounts it. Without a program it starts the login shell of the user. With `--no-watch`, `exec` replaces itself by the program, so that signals and the exit status are those of the program. Variables of the synced packet replace those of the caller, and if it has one of the `agent` preset, the others of that preset are removed, so that a program never has two logins. When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. With `--no-watch`, `exec` does not ask about the workspace after the start, and the program gets read-only errors from the mount. `kleya node harness --space` and `kleya launch --space --connect` start their program with it, so that a short loss of the network does not end a session.
 
 **What an unmount keeps.** `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a local store is [retained](05-loopback-nfs-and-recovery.md#retained-local-store), `unmount` says so on stderr, names the unflushed workspaces, unpublished areas and edits in quarantine, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
 
@@ -456,6 +470,9 @@ released workspace 'agent-1'
 - *Deliver keys through the store.* **Do not require the operator to reach each host.** Agents are often offline or behind a `kleyad` that the operator's machine cannot reach at that moment.
 - *Exit `1` for a change with steps left.* **Do not reuse `76` or `74`.** `76` belongs to `kleya node revoke`, and `74` would suggest that the member still has access.
 - *Revoking with the Node.* **`kleya node revoke` offers to do the same for each Space in which the Node is a live member, and `kleya terminate` does not.** It asks because this interrupts the member's work and may ask for the root key, and `--spaces` agrees in advance. `kleya terminate` ends the machine that holds the grant, after its Spaces have unmounted there. If the machine may have been copied, revoke the Node first or run `kleya space revoke`, which accepts any endpoint ID later too.
+- *No option to replace a Space.* **`init` has no `--force`.** Moving the files away has the same effect and keeps the key.
+- *Configuration before key.* **The configuration decides which of two `init` goes on.** It has one name for every key store, while keychain items of two Spaces differ in their account. An interruption between the two also leaves no key about which somebody has to judge whether it is needed.
+- *`init` never deletes a key.* **Once both files are stored, it keeps them, also when the upload fails.** A lost answer looks like a failure, and the manifest is then in the bucket.
 
 **Open questions**
 

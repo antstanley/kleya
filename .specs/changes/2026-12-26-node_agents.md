@@ -459,7 +459,7 @@ Becomes:
 
 After the first sentence of the paragraph **`exec`**:
 
-> The program starts in `ws/<ws>` of the mount, or in the current directory if that is inside this workspace. If the Space is not mounted, `exec` starts nothing and exits `2` with the command that mounts it. Without a program it starts the login shell of the user. Variables of the synced packet replace those of the caller, and if it has one of the `agent` preset, the others of that preset are removed, so that a program never has two logins.
+> The program starts in `ws/<ws>` of the mount, or in the current directory if that is inside this workspace. If the Space is not mounted, `exec` starts nothing and exits `2` with the command that mounts it. Without a program it starts the login shell of the user. With `--no-watch`, `exec` replaces itself by the program, so that signals and the exit status are those of the program. Variables of the synced packet replace those of the caller, and if it has one of the `agent` preset, the others of that preset are removed, so that a program never has two logins.
 >
 > `kleya node harness --space` and the shell of `kleya launch --space --connect` pass the hidden option `--own-variable VARIABLE` to `exec` on the Node, once for each variable of the secrets that they deliver. `exec` keeps these variables of its own environment and leaves out those of the packet. If one is of the `agent` preset, it leaves out all of that preset from the packet. `JJ_USER` and `JJ_EMAIL` follow `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`. An operator who names a secret for one program so gets it whatever the Space has. If an own variable is absent from the environment, nothing is started (`74`).
 >
@@ -522,13 +522,15 @@ Becomes:
 
 After the paragraph on `kleya space init`:
 
-> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would replace the root key. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
+> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would be refused. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
 
 After "Default lease mode":
 
-> **Mountpoint on a Node.** `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` mount the Space where it was mounted there before, or else at `~/space/<name>` of the Node's user, which `kleya-spaced` resolves. `--mountpoint <PATH>` of `kleya space attach` replaces that. `kleya space attach --no-mount` attaches the Space without a mount, for a Node that may not mount or that only serves chunks to others. A Space that is mounted already stays where it is, and `--mountpoint` with another path or `--no-mount` is then refused (`2`). If the directory exists and is not empty, nothing is mounted and the command fails.
+> **Mountpoint on a Node.** `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` mount the Space where it was mounted there before, or else at `~/space/<name>` of the Node's user, which `kleya-spaced` resolves. `--mountpoint <PATH>` of `kleya space attach` replaces that. `kleya space attach --no-mount` attaches the Space without a mount, for a Node that may not mount or that only serves chunks to others. A Space that is mounted already stays where it is, and `--mountpoint` with another path or `--no-mount` is then refused (`2`). If the directory exists and is not empty, nothing is mounted and the command fails (`2`). A `.DS_Store` of the macOS Finder does not count.
+>
+> `kleya-spaced` applies the last two rules to every `attach-grant`, because it cannot tell a Node from the machine of the owner. `kleya space mount` therefore follows them too. A Space attached with `--no-mount` forgets where it was mounted before.
 
 ### `.specs/02-cli-surface.md` → Subcommands (Add)
 
@@ -711,7 +713,7 @@ A row after "Self-update":
 }
 ```
 
-In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), the variant `attach-grant` of `SpaceIpcRequest` gets the optional property `headless`. `true` together with a `mountpoint` is answered with `invalid`. These two variants are replaced, the first in `SpaceIpcRequest` and the second in `SpaceIpcResponse`. `mountpoint` is absent if the Space is not mounted:
+In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), the variant `attach-grant` of `SpaceIpcRequest` gets the optional property `headless`. `true` together with a `mountpoint` is answered with `invalid`. These two variants are replaced, the first in `SpaceIpcRequest` and the second in `SpaceIpcResponse`. `mountpoint` is absent if the Space is not mounted. If neither `mountpoint` nor `headless` is given, the daemon chooses the place as described above:
 
 ```json
 [
