@@ -132,6 +132,11 @@ pub enum Cmd {
         #[command(subcommand)]
         action: SpaceCommand,
     },
+    /// Check a Library of skills, MCP servers and plugins for coding harnesses
+    Library {
+        #[command(subcommand)]
+        action: LibraryCommand,
+    },
     /// Inspect local configuration
     Config {
         #[command(subcommand)]
@@ -142,6 +147,18 @@ pub enum Cmd {
     /// Update kleya, kleyad, and installed capability/provider binaries
     #[command(visible_alias = "upgrade")]
     Update(UpdateArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LibraryCommand {
+    /// Validate a Library and print what it contains. Contacts no other host
+    Check {
+        /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+        library: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

@@ -32,6 +32,20 @@
       "minLength": 1,
       "maxLength": 32
     },
+    "LibraryName": {
+      "type": "string",
+      "description": "Name of a Library of skills, MCP servers and plugins.",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "not": {
+        "const": "kleya-library"
+      }
+    },
+    "SecretName": {
+      "type": "string",
+      "description": "Name of a secret that the operator has stored, or of a session preset.",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "maxLength": 32
+    },
     "AlpnName": {
       "type": "string",
       "description": "Validated Kleya QUIC ALPN protocol identifier.",
