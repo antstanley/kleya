@@ -15,7 +15,7 @@ use crate::{
         COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT,
         LAST_WRITE_BACK_PATIENCE, PEER_ADDRS_MAX, SIGNING_STORE_TIMEOUT,
     },
-    local_store::{StoreDir, Wish},
+    local_store::{Setting, StoreDir, Wish},
     mesh::{Mesh, PeerClient},
     os_mount::OsMounts,
     peers::PeerConnector,

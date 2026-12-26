@@ -225,7 +225,9 @@ async fn a_daemon_deletes_what_an_interrupted_move_has_left() {
 async fn two_commands_with_two_settings_make_one_store() {
     let (node, (_disk, dir)) = (Node::new().await, disk());
     let dirs = [dir.join("a"), dir.join("b")];
-    dirs.iter().for_each(|dir| fs::create_dir(dir).unwrap());
+    for dir in &dirs {
+        fs::create_dir(dir).unwrap();
+    }
     let t = Timed::plain(0x76);
     let daemon = t.spawn(&node);
     let mount = |dir: PathBuf| {

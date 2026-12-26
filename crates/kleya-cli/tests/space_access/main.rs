@@ -10,7 +10,7 @@ mod hosts;
 mod interrupted;
 mod lost;
 #[path = "../../../space-nfs/tests/support/mod.rs"]
-#[allow(dead_code)]
+#[allow(clippy::expect_used)]
 mod nfs_client;
 mod node_revoke;
 #[path = "../on_terminal/mod.rs"]

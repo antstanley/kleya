@@ -69,8 +69,8 @@ impl Places {
         if !self.agree() {
             let command = Setting::of(cfg, space)?.command(&format!("store move {space}"));
             output::hint(format_args!(
-                "the local store of space '{space}' is not where the configuration says; `{command}` \
-                 moves it there once the Space is unmounted"
+                "the local store of space '{space}' is not where the configuration says; \
+                 `{command}` moves it there once the Space is unmounted"
             ));
         }
         Ok(())

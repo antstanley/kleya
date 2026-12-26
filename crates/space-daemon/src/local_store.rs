@@ -5,7 +5,7 @@
 //!
 //! | In the directory `store/` of its place | Meaning |
 //! |---|---|
-//! | no `store.json` | No store. Anything else there was left by an interrupted creation or deletion |
+//! | no `store.json` | No store. The rest is what an interrupted creation or deletion has left |
 //! | `store.json` without a database | A damaged store, because the database is stored first |
 //! | both, `flushed` is false | Edits or commit attestations may exist here only |
 //! | both, `flushed` is true | Every edit and commit attestation is in the bucket too |
@@ -44,10 +44,13 @@ mod target;
 mod volume;
 
 use leftover::text_of;
-pub(crate) use settle::{Settled, Wish};
+pub(crate) use settle::{Setting, Settled, Wish};
 
 /// Lock in the state directory of a Space, and in the place of an earlier version.
 pub(crate) const LOCK_FILE: &str = "lock";
+
+/// A place of an earlier version, and its lock.
+type HeldPlace = (PathBuf, Flock<File>);
 
 /// Where the local store of a Space is, whether or not there is one.
 #[derive(Debug, Clone)]
@@ -55,7 +58,7 @@ pub(crate) struct StoreDir {
     state_dir: PathBuf,
     space: SpaceName,
     /// The lock of a place that an earlier version has used, and that place.
-    held: Arc<Mutex<Option<(PathBuf, Flock<File>)>>>,
+    held: Arc<Mutex<Option<HeldPlace>>>,
 }
 
 /// The open or locked local store of a Space.

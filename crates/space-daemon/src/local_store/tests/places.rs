@@ -44,7 +44,7 @@ impl Lab {
 
     fn wish(&self, setting: Option<&str>) -> Result<Settled> {
         let dir = setting.map(|name| self.at(name));
-        let setting = Some(dir.as_deref());
+        let setting = Setting::Is(dir.as_deref());
         self.dir().settle(Wish {
             setting,
             is_open: false,
@@ -52,14 +52,14 @@ impl Lab {
     }
 
     fn attach(&self) -> Result<Settled> {
-        let (setting, is_open) = (None, false);
+        let (setting, is_open) = (Setting::Unknown, false);
         self.dir().settle(Wish { setting, is_open })
     }
 
     /// Settle on a chosen place without a store.
     fn choose(&self, name: &str) {
         let settled = self.wish(Some(name)).unwrap();
-        assert!(settled.agrees && !settled.has_store);
+        assert!(settled.agrees() && !settled.has_store);
         assert_eq!(settled.place, self.at(name).join("alpha"));
     }
 
@@ -130,13 +130,13 @@ fn without_a_setting_the_default_place_counts_and_is_recorded() {
     for wish in [|lab: &Lab| lab.wish(None), Lab::attach] {
         let lab = Lab::new();
         let settled = wish(&lab).unwrap();
-        assert!(settled.agrees && !settled.has_store && !settled.was_recorded);
+        assert!(settled.agrees() && !settled.has_store && !settled.was_recorded);
         assert_eq!(settled.place, lab.at("state/alpha"));
         assert!(settled.volume.is_some());
         assert_eq!(lab.location(), StoreLocation::new(StorePlace::DEFAULT));
         assert!(wish(&lab).unwrap().was_recorded);
         // The state directory as a setting means the same.
-        assert!(lab.wish(Some("state")).unwrap().agrees);
+        assert!(lab.wish(Some("state")).unwrap().agrees());
     }
 }
 
@@ -160,9 +160,9 @@ fn row_2_a_disk_under_another_path_is_found() {
     let place = lab.at("usb/alpha").display().to_string();
     lab.assert_refused(|| lab.wish(Some("usb")), &[&place, "not there"]);
     let settled = lab.wish(Some("disk")).unwrap();
-    assert!(settled.agrees && settled.has_store);
+    assert!(settled.agrees() && settled.has_store);
     assert_eq!(read_edit(&lab.dir()).unwrap(), b"mine");
-    assert!(lab.attach().unwrap().agrees);
+    assert!(lab.attach().unwrap().agrees());
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn rows_4_and_5_a_store_at_the_default_place_is_never_overlooked() {
     // Without a store at the chosen place, the other one counts again.
     lab_without_chosen_store(&lab);
     let settled = lab.wish(Some("usb")).unwrap();
-    assert!(!settled.agrees && settled.has_store);
+    assert!(!settled.agrees() && settled.has_store);
     assert_eq!(settled.place, lab.at("state/alpha"));
     assert_eq!(settled.configured, lab.at("usb/alpha"));
     assert!(!lab.at("usb/alpha").exists() && lab.at("usb").exists());
@@ -259,12 +259,12 @@ fn rows_8_and_10_a_difference_changes_nothing() {
     // One that suits, one with files of somebody, one that is not there, a file.
     for name in ["usb", "disk", "none", "disk/alpha/other"] {
         let settled = lab.wish(Some(name)).unwrap();
-        assert!(!settled.agrees && settled.has_store, "{name}");
+        assert!(!settled.agrees() && settled.has_store, "{name}");
         assert_eq!(settled.place, lab.at("state/alpha"));
         assert_eq!(settled.configured, lab.at(name).join("alpha"));
         assert_eq!(settled.volume, None);
     }
-    assert!(lab.wish(None).unwrap().agrees && lab.attach().unwrap().agrees);
+    assert!(lab.wish(None).unwrap().agrees() && lab.attach().unwrap().agrees());
     assert_eq!(lab.listing(), before);
 }
 
@@ -278,15 +278,15 @@ fn while_the_store_is_open_only_a_difference_is_reported() {
     let before = lab.listing();
     let open_wish = |name: &str| {
         let dir = lab.at(name);
-        let setting = Some(Some(dir.as_path()));
+        let setting = Setting::Is(Some(dir.as_path()));
         lab.dir().settle(Wish {
             setting,
             is_open: true,
         })
     };
-    assert!(open_wish("usb").unwrap().agrees);
+    assert!(open_wish("usb").unwrap().agrees());
     for other in ["disk", "state", "none"] {
-        assert!(!open_wish(other).unwrap().agrees, "{other}");
+        assert!(!open_wish(other).unwrap().agrees(), "{other}");
     }
     assert_eq!(lab.listing(), before);
     fs::rename(lab.at("usb"), lab.at("away")).unwrap();
@@ -305,7 +305,7 @@ fn row_9_two_stores_are_refused() {
         &["/usb/alpha", &state, "alpha.store_dir"],
     );
     // Without a setting, only the recorded one counts.
-    assert!(lab.attach().unwrap().agrees);
+    assert!(lab.attach().unwrap().agrees());
 
     let lab = Lab::new();
     lab.choose("usb");
@@ -321,7 +321,7 @@ fn row_9_two_stores_are_refused() {
     );
     // The way that the message gives.
     fs::rename(lab.at("usb/alpha"), lab.at("usb/alpha.other")).unwrap();
-    assert!(lab.wish(Some("disk")).unwrap().agrees);
+    assert!(lab.wish(Some("disk")).unwrap().agrees());
     assert_eq!(read_edit(&lab.dir()).unwrap(), b"mine");
 }
 
@@ -348,7 +348,7 @@ fn row_12_an_unsuitable_place_is_refused() {
     // The place of another host on the same disk.
     let other = Lab::new();
     let dir = lab.at("usb");
-    let setting = Some(Some(dir.as_path()));
+    let setting = Setting::Is(Some(dir.as_path()));
     other
         .dir()
         .settle(Wish {
@@ -411,7 +411,7 @@ fn row_13_an_empty_place_is_used_at_once() {
         lab.dir().delete().unwrap();
         assert!(lab.at(name).join("alpha").join(STORE_PLACE_FILE).exists());
     }
-    assert!(lab.wish(None).unwrap().agrees);
+    assert!(lab.wish(None).unwrap().agrees());
     assert!(!lab.at("usb/alpha").exists());
     assert_eq!(lab.location(), StoreLocation::new(StorePlace::DEFAULT));
 
@@ -432,14 +432,14 @@ fn row_11_a_store_of_an_earlier_version_is_taken_over() {
     fs::write(theirs.join(ACCESS_FILE), "theirs").unwrap();
     let dir = lab.dir();
     let usb = lab.at("usb");
-    let setting = Some(Some(usb.as_path()));
+    let setting = Setting::Is(Some(usb.as_path()));
     let settled = dir
         .settle(Wish {
             setting,
             is_open: false,
         })
         .unwrap();
-    assert!(settled.agrees && settled.taken_over && settled.has_store);
+    assert!(settled.agrees() && settled.taken_over && settled.has_store);
     assert!(fs::read_to_string(own.join(LEASE_MARKS_FILE))
         .unwrap()
         .contains("\"epoch\":7"));
@@ -658,13 +658,13 @@ fn a_store_that_is_given_up_is_not_deleted_if_it_is_missing() {
     lab.choose("usb");
     leave_edit(&lab.dir(), b"mine");
     assert!(lab.dir().discard().unwrap());
-    assert!(!lab.dir().has_store() && lab.wish(Some("usb")).unwrap().agrees);
+    assert!(!lab.dir().has_store() && lab.wish(Some("usb")).unwrap().agrees());
 }
 
 /// What a child process does: settle with the setting that it is given.
 pub(super) fn settle_child(dir: &StoreDir) {
     let setting = std::env::var_os(SETTING_VAR).map(PathBuf::from);
-    let setting = Some(setting.as_deref());
+    let setting = Setting::Is(setting.as_deref());
     dir.settle(Wish {
         setting,
         is_open: false,
@@ -747,7 +747,7 @@ fn a_crash_while_a_store_is_taken_over_loses_neither_edits_nor_marks() {
                 assert_eq!(settled.taken_over, was_recorded, "crash at {step}");
             }
             let settled = lab.wish(Some(again.unwrap_or("usb"))).unwrap();
-            assert!(settled.agrees && settled.has_store, "crash at {step}");
+            assert!(settled.agrees() && settled.has_store, "crash at {step}");
             assert_eq!(read_edit(&lab.dir()).unwrap(), b"theirs", "crash at {step}");
             let own = lab.at("state/alpha");
             let marks = fs::read_to_string(own.join(LEASE_MARKS_FILE)).unwrap();

@@ -273,15 +273,15 @@ fn difference(
     let current = Path::new(current);
     let above = current.parent().unwrap_or(current);
     let move_store = setting.command(&format!("store move {space}"));
-    let mut text = format!(
+    let mut lines = vec![format!(
         "the local store of space '{space}' is not where the configuration says. Nothing was \
-         mounted or changed.\n  it is at:            {}\n  it should be at:     {} {}\n",
+         mounted or changed.\n  it is at:            {}\n  it should be at:     {} {}",
         quoted(current),
         quoted(Path::new(configured)),
         setting.source()
-    );
+    )];
     match open {
-        None => text.push_str(&format!("to move it there:      {move_store}\n")),
+        None => lines.push(format!("to move it there:      {move_store}")),
         Some(open) => {
             let state = if open.is_mounted {
                 "stays mounted"
@@ -290,18 +290,18 @@ fn difference(
             };
             let until = open.grant_ends.map(utc);
             let until = until.map_or_else(String::new, |end| format!(", and its grant ends {end}"));
-            text.push_str(&format!(
+            lines.push(format!(
                 "the Space {state}{until}\nto move it there, run these and repeat the command:\n  \
-                 {}\n  {move_store}\n",
+                 {}\n  {move_store}",
                 setting.command(&format!("unmount {space} --offline"))
             ));
         }
     }
-    text.push_str(&format!(
+    lines.push(format!(
         "to leave it there:     set spaces.{space}.store_dir to {}",
         quoted(above)
     ));
-    text
+    lines.join("\n")
 }
 
 /// Say on stderr what the attach has made of `place`, if that is new. `now` is the place that the

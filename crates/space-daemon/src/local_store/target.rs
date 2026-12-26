@@ -121,22 +121,22 @@ fn checked_path(place: &Path) -> Result<String, String> {
 }
 
 fn find_in(place: &Path) -> Result<Found, String> {
-    let named = || quoted(place);
+    let shown = || quoted(place);
     let meta = match fs::symlink_metadata(place) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Found::Empty),
-        meta => meta.map_err(|err| format!("{}: {err}", named()))?,
+        meta => meta.map_err(|err| format!("{}: {err}", shown()))?,
     };
     if !meta.is_dir() {
-        return Err(format!("{} is not a directory", named()));
+        return Err(format!("{} is not a directory", shown()));
     }
     if meta.uid() != nix::unistd::geteuid().as_raw() {
-        return Err(format!("{} belongs to another user", named()));
+        return Err(format!("{} belongs to another user", shown()));
     }
-    let names = names_in(place).map_err(|err| format!("{}: {err}", named()))?;
-    let has_store = has_store_in(place).map_err(|err| format!("{}: {err}", named()))?;
+    let names = names_in(place).map_err(|err| format!("{}: {err}", shown()))?;
+    let has_store = has_store_in(place).map_err(|err| format!("{}: {err}", shown()))?;
     if names.iter().any(|name| name == STORE_PLACE_FILE) {
         let marker = read_marker(place).map_err(|err| err.to_string())?;
-        let marker = marker.ok_or_else(|| format!("{} changes", named()))?;
+        let marker = marker.ok_or_else(|| format!("{} changes", shown()))?;
         let place_id = marker.place_id;
         return Ok(Found::Marked {
             place_id,
@@ -152,11 +152,11 @@ fn find_in(place: &Path) -> Result<Found, String> {
     {
         return Err(format!(
             "{} is not empty: it has '{other}', which is not of a local store",
-            named()
+            shown()
         ));
     }
     if meta.mode() & 0o777 != 0o700 {
-        return Err(format!("{} has files, and its mode is not 0700", named()));
+        return Err(format!("{} has files, and its mode is not 0700", shown()));
     }
     Ok(Found::Earlier { has_store })
 }

@@ -1,7 +1,7 @@
 //! The place of the local store, as requests see it.
 
 use super::attach::daemon_is_stopping;
-use super::{SpaceDaemon, SpaceState, StoreDir, Wish};
+use super::{Setting, SpaceDaemon, SpaceState, StoreDir, Wish};
 use crate::local_store::Settled;
 use space_core::{
     model::{SpaceIpcResponse, StorePlaceState},
@@ -31,7 +31,7 @@ impl SpaceDaemon {
     }
 
     /// Decide which place counts. Nothing is changed while the store is open.
-    async fn settle(&self, setting: Option<Option<PathBuf>>) -> Result<Settled> {
+    async fn settle(&self, setting: Setting<PathBuf>) -> Result<Settled> {
         let state = self.state.lock().await;
         if state.ended || state.closing {
             return Err(daemon_is_stopping());
@@ -41,7 +41,10 @@ impl SpaceDaemon {
         let _alone = self.placing.lock().await;
         drop(state);
         self.beside(move |dir| {
-            let setting = setting.as_ref().map(Option::as_deref);
+            let setting = match &setting {
+                Setting::Unknown => Setting::Unknown,
+                Setting::Is(dir) => Setting::Is(dir.as_deref()),
+            };
             dir.settle(Wish { setting, is_open })
         })
         .await
@@ -54,10 +57,10 @@ impl SpaceDaemon {
         dir: Option<PathBuf>,
     ) -> Result<SpaceIpcResponse> {
         let _alone = self.attaching.lock().await;
-        let settled = self.settle(Some(dir)).await?;
+        let settled = self.settle(Setting::Is(dir)).await?;
         let shown = |place: &Path| place.display().to_string();
         Ok(SpaceIpcResponse::StorePlace {
-            state: if settled.agrees {
+            state: if settled.agrees() {
                 StorePlaceState::Ready
             } else {
                 StorePlaceState::Differs
@@ -82,7 +85,7 @@ impl SpaceDaemon {
         }
         if matches!(self.state.lock().await.space, SpaceState::Detached) {
             let _alone = self.attaching.lock().await;
-            self.settle(None).await?;
+            self.settle(Setting::Unknown).await?;
         }
         mountpoint.map_or(Ok(()), |mountpoint| self.check_mountpoint(mountpoint))
     }

@@ -22,12 +22,19 @@ use tracing::{info, warn};
 /// Rows that change the record and have the table read again. Each can come once.
 const SETTLE_STEPS_MAX: usize = 6;
 
+/// The `store_dir` of the configuration, as far as the caller knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setting<P> {
+    /// The caller has not looked at a configuration.
+    Unknown,
+    /// This directory, or none, which means the default place.
+    Is(Option<P>),
+}
+
 /// Who asks for the place, and what they know.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Wish<'a> {
-    /// The `store_dir` of the configuration. `None` if the caller has not looked at one, and
-    /// `Some(None)` if there is none, which means the default place.
-    pub(crate) setting: Option<Option<&'a Path>>,
+    pub(crate) setting: Setting<&'a Path>,
     /// Whether this daemon has the store open, so that nothing may be changed.
     pub(crate) is_open: bool,
 }
@@ -35,15 +42,20 @@ pub(crate) struct Wish<'a> {
 /// The place that counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settled {
-    /// Whether the setting names it. Always true without a setting.
-    pub(crate) agrees: bool,
     pub(crate) place: PathBuf,
+    /// The place that the setting names. The same if it agrees, and without a setting.
     pub(crate) configured: PathBuf,
     pub(crate) has_store: bool,
     /// Whether this host had a record or a store before.
     pub(crate) was_recorded: bool,
     pub(crate) taken_over: bool,
     pub(crate) volume: Option<StoreVolume>,
+}
+
+impl Settled {
+    pub(crate) fn agrees(&self) -> bool {
+        self.place == self.configured
+    }
 }
 
 /// The rows of the table. Row 1, a record that cannot be read, is an error before that.
@@ -129,13 +141,12 @@ impl StoreDir {
     fn settled(&self, location: &StoreLocation, wish: Wish<'_>, agrees: bool) -> Result<Settled> {
         let place = self.path_of(&location.current);
         let configured = match wish.setting {
-            Some(dir) if !agrees => named_place(dir, self.state_dir(), self.space()),
+            Setting::Is(dir) if !agrees => named_place(dir, self.state_dir(), self.space()),
             _ => place.clone(),
         };
         // It only informs the user.
         let volume = volume_of(&place).inspect_err(|err| warn!(error = %err, "unknown volume"));
         Ok(Settled {
-            agrees,
             has_store: has_store_in(&place)?,
             configured,
             place,
@@ -154,9 +165,10 @@ impl StoreDir {
         };
         if !wish.is_open {
             if !current.is_default() && has_store_in(&self.default_place())? {
-                return Ok(match has_store {
-                    true => Row::TwoStores(self.two_stores_default(current)),
-                    false => Row::DefaultCounts,
+                return Ok(if has_store {
+                    Row::TwoStores(self.two_stores_default(current))
+                } else {
+                    Row::DefaultCounts
                 });
             }
             if let Some(StorePlace::Chosen(taken)) = &location.takeover {
@@ -165,7 +177,7 @@ impl StoreDir {
                 }
             }
         }
-        let Some(dir) = wish.setting else {
+        let Setting::Is(dir) = wish.setting else {
             return Ok(Row::Ready);
         };
         if names_place(dir, self.state_dir(), current) {
@@ -175,15 +187,16 @@ impl StoreDir {
             return Ok(Row::Differs);
         }
         let target = Target::find(self.state_dir(), self.space(), dir);
-        Ok(match has_store {
-            true => self.row_beside_store(current, target),
-            false => row_without_store(target),
+        Ok(if has_store {
+            self.row_beside_store(current, target)
+        } else {
+            row_without_store(target)
         })
     }
 
     /// Rows 2 and 3.
     fn row_of_missing(&self, current: &StorePlace, missing: Missing, wish: Wish<'_>) -> Row {
-        let (StorePlace::Chosen(chosen), Some(Some(dir)), false) =
+        let (StorePlace::Chosen(chosen), Setting::Is(Some(dir)), false) =
             (current, wish.setting, wish.is_open)
         else {
             return Row::Missing(missing);
@@ -206,17 +219,17 @@ impl StoreDir {
     fn row_of_takeover(&self, taken: &ChosenPlace, has_store: bool, wish: Wish<'_>) -> Option<Row> {
         let place = StorePlace::Chosen(taken.clone());
         let is_named = match wish.setting {
-            None => true,
-            Some(Some(dir)) => {
+            Setting::Unknown => true,
+            Setting::Is(Some(dir)) => {
                 // Its disk may not be connected now, which is no reason to forget it.
                 dir.join(self.space()) == Path::new(&taken.path)
                     || names_place(Some(dir), self.state_dir(), &place)
             }
-            Some(None) => false,
+            Setting::Is(None) => false,
         };
         match (is_named, has_store) {
             (true, false) => Some(Row::FinishTakeover(taken.clone())),
-            (true, true) if wish.setting.is_none() => None,
+            (true, true) if wish.setting == Setting::Unknown => None,
             _ => Some(Row::DropTakeover(taken.clone())),
         }
     }
@@ -308,7 +321,7 @@ impl StoreDir {
         assert!(!location.current.is_default());
         warn!("a local store at the default place counts again; an earlier version has made it");
         let before = std::mem::replace(&mut location.current, StorePlace::DEFAULT);
-        self.set_leftover(location, Some(before));
+        set_leftover(location, Some(before));
         self.write_location(location)?;
         self.release_place();
         Ok(())
@@ -324,7 +337,7 @@ impl StoreDir {
                     place_id: super::new_place_id()?,
                 };
                 // First, so that a crash leaves nothing that this host does not know.
-                self.set_leftover(location, Some(StorePlace::Chosen(place.clone())));
+                set_leftover(location, Some(StorePlace::Chosen(place.clone())));
                 self.write_location(location)?;
                 super::make_place(&place)?;
                 StorePlace::Chosen(place)
@@ -349,17 +362,6 @@ impl StoreDir {
         self.write_location(location)
     }
 
-    /// Record `place` as a leftover. There is room for one, so another one is forgotten.
-    pub(super) fn set_leftover(&self, location: &mut StoreLocation, place: Option<StorePlace>) {
-        if let Some(StorePlace::Chosen(forgotten)) = &location.leftover {
-            warn!(
-                place = %forgotten.path,
-                "an old local store could not be deleted and is not remembered any more; delete it"
-            );
-        }
-        location.leftover = place;
-    }
-
     /// Whether the place is there, and has a store.
     pub(super) fn look_at(&self, place: &StorePlace) -> std::result::Result<bool, Missing> {
         match place {
@@ -374,6 +376,17 @@ impl StoreDir {
     pub(super) fn location(&self) -> Result<Option<StoreLocation>> {
         StoreLocation::read(self.state_dir(), self.space()).map_err(place_err)
     }
+}
+
+/// Record `place` as a leftover. There is room for one, so another one is forgotten.
+pub(super) fn set_leftover(location: &mut StoreLocation, place: Option<StorePlace>) {
+    if let Some(StorePlace::Chosen(forgotten)) = &location.leftover {
+        warn!(
+            place = %forgotten.path,
+            "an old local store could not be deleted and is not remembered any more; delete it"
+        );
+    }
+    location.leftover = place;
 }
 
 /// Rows 11, 12 and 13.

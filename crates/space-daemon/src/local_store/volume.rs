@@ -105,7 +105,7 @@ mod tests {
     fn a_directory_has_a_volume_with_a_type_and_room() {
         let volume = volume_of(Path::new("/")).unwrap();
         assert_eq!(volume.mountpoint, "/");
-        assert!(!volume.file_system.is_empty());
+        assert_ne!(volume.file_system, "");
         assert!(volume_of(Path::new("/no-such-directory")).is_err());
     }
 

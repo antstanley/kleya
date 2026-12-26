@@ -3,7 +3,10 @@
 //! Nothing of the store is copied. What the state directory has to know, the lease marks and the
 //! access record, is brought there before the place counts. Every step can be repeated.
 
-use super::{settle::refused, StoreDir};
+use super::{
+    settle::{refused, set_leftover},
+    StoreDir,
+};
 use crate::{
     access::{ACCESS_FILE, ACCESS_OTHER_FILE},
     lease_marks::{merge_marks, replace_file, space_of_marks, LEASE_MARKS_FILE},
@@ -45,7 +48,7 @@ impl StoreDir {
         location.takeover = None;
         let current = StorePlace::Chosen(place);
         let before = std::mem::replace(&mut location.current, current);
-        self.set_leftover(location, Some(before).filter(|before| !before.is_default()));
+        set_leftover(location, Some(before).filter(|before| !before.is_default()));
         self.write_location(location)?;
         info!("took over the local data of an earlier version");
         Ok(())
@@ -124,7 +127,8 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>> {
         Ok(meta) if !meta.is_file() => {
             return Err(refused(format!("{} is not a regular file", quoted(path))));
         }
-        meta => drop(meta?),
+        Ok(_) => {}
+        Err(err) => return Err(err.into()),
     }
     let limit = ACCESS_RECORD_BYTES_MAX;
     let mut bytes = Vec::new();
