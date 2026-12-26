@@ -484,7 +484,9 @@ The kernel of the Node ended a process of your session because memory ran out, a
 
 - **`which reached its limit of …`:** this session used up what [one session may use](nodes.md#memory). Run fewer jobs at once, for example `cargo build -j 4`, or launch a larger Node.
 - **`all programs on the Node together reached …`:** several sessions were large at the same time. Run them one after the other, or on Nodes of their own.
-- **`the machine had no memory left`:** something outside of the sessions used it, or the Node has [no limits yet](nodes.md#nodes-that-you-set-up-or-launched-earlier).
+- **`the machine had no memory left`:** something outside of the sessions used it.
+
+A Node that has [no limits yet](nodes.md#nodes-that-you-set-up-or-launched-earlier) cannot tell why a program was ended. You see only its status, often `137`, and no such line. A program can also end with `77` itself: then there is no such line either.
 
 If a session loses processes although its programs are small, look for large files in `/tmp`, which are memory on Amazon Linux 2023: `du -sh /tmp`.
 

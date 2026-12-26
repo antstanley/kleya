@@ -400,7 +400,7 @@
       "properties": {
         "ended": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "scope": { "enum": ["session", "node", "machine"] },
-        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine, or if it is not known." }
+        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine, or if it is not known or a program set it." }
       },
       "if": { "properties": { "scope": { "const": "machine" } } },
       "then": { "properties": { "limit_bytes": false } }
