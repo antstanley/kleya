@@ -304,6 +304,11 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         let text = fs::read_to_string(list_path(&root)).unwrap();
         assert!(text.starts_with("\n{") && text.ends_with("}\n"));
+
+        for other in ["other.jsonl", "deliveries.txt"] {
+            fs::write(root.join(other), "not a part of the list").unwrap();
+        }
+        assert_eq!(read(&root).unwrap().problems.len(), 0);
     }
 
     #[test]

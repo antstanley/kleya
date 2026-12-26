@@ -351,6 +351,8 @@ mod tests {
         }
         let parsed = serde_json::from_str::<SecretVariable>(&format!("\"{MARKER}\""));
         assert!(!parsed.unwrap_err().to_string().contains("marker"));
+        let json = serde_json::to_string(&SecretVariable::new("NPM_TOKEN").unwrap()).unwrap();
+        assert_eq!(json, "\"NPM_TOKEN\"");
     }
 
     #[test]
