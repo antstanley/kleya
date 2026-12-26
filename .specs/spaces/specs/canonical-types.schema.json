@@ -55,6 +55,18 @@
       "enum": ["held", "paused", "fenced", "absent"],
       "description": "Whether programs may go on in a workspace on this host: it is held and writable; a strict one is read-only until its lease could be checked; another host has taken it; or the daemon does not hold it."
     },
+    "MountSupport": {
+      "type": "object",
+      "description": "Whether the host of a daemon can mount a Space. A daemon that does not send it is an earlier one.",
+      "additionalProperties": false,
+      "required": ["result"],
+      "properties": {
+        "result": { "enum": ["yes", "impossible", "failed"] },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 1024 }
+      },
+      "if": { "properties": { "result": { "const": "yes" } } },
+      "else": { "required": ["reason"] }
+    },
     "VcsMode": {
       "type": "string",
       "enum": ["jj", "git", "both"]
@@ -1365,7 +1377,8 @@
             "grant": { "$ref": "#/$defs/SpaceGrant" },
             "mlkem768_ciphertext_b64": { "type": "string", "minLength": 1452, "maxLength": 1452 },
             "sealed_subkeys_b64": { "type": "string", "minLength": 1 },
-            "mountpoint": { "type": ["string", "null"], "minLength": 1 },
+            "mountpoint": { "type": ["string", "null"], "minLength": 1, "description": "Without it and without headless, the Space is mounted where it was before on this host, or else at ~/space/<name> of the user who runs the daemon." },
+            "headless": { "type": "boolean", "default": false, "description": "Attach without a mount. True together with a mountpoint is invalid." },
             "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
             "lease_mode": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/LeaseMode" }] }
           }
@@ -1380,7 +1393,7 @@
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "list-quarantines" }, "name": { "$ref": "#/$defs/QuarantineName", "description": "Only those with this name." }, "after": { "$ref": "#/$defs/QuarantineId", "description": "The last one that the client knows. Without it, the listing begins." } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id", "snapshot", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "restore-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "dry_run": { "type": "boolean", "default": false } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "id"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "delete-quarantine" }, "id": { "$ref": "#/$defs/QuarantineId" }, "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest", "description": "The snapshot that its record names, as the user was told. Absent if there was no record." }, "discard_commits": { "type": "boolean", "default": false, "description": "Delete it also if it has commits, branches or artifacts that the host has nowhere else." } } },
-        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "sign_program"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "sign_program": { "type": "string", "pattern": "^/", "maxLength": 4096 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "rev"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "verify-commit" }, "rev": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "sealed", "persist_s3"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "install-creds" }, "sealed": { "$ref": "#/$defs/SealedCredentials" }, "persist_s3": { "type": "boolean" } } },
@@ -1494,7 +1507,8 @@
             "kind": { "const": "enroll-info" },
             "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
             "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
-            "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 }
+            "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 },
+            "mount_support": { "$ref": "#/$defs/MountSupport" }
           }
         },
         {
@@ -1612,7 +1626,7 @@
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "state"], "properties": { "kind": { "const": "ws-lease" }, "state": { "$ref": "#/$defs/WorkspaceLeaseState" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } }, "mountpoint": { "type": "string", "pattern": "^/", "maxLength": 4096, "description": "Absent if the Space is not mounted." } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
       ]
     },

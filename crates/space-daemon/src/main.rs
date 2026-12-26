@@ -13,7 +13,7 @@ use space_daemon::{
     limits::{DAEMON_REVISION, LAST_WRITE_BACK_TIMEOUT},
     os_mount::SystemMounts,
     run::run,
-    service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
+    service::DaemonOptions,
     worker::run_stdio_worker,
 };
 use std::{io::Write as _, path::PathBuf, process::ExitCode, sync::Arc};
@@ -43,15 +43,18 @@ enum Command {
         /// Use system-wide paths (`/run/kleya` and `/var/lib/kleya/spaces`).
         #[arg(long)]
         system_node: bool,
-        /// Program invoked by Git `gpg.ssh.program` inside `kleya space exec`.
-        #[arg(long, default_value = DEFAULT_SIGN_PROGRAM)]
-        sign_program: String,
     },
     /// Execute one unmounted S3 operation (`init`, `gc`, `recover`, `members`, `revoke`,
     /// `rotate-keys`, `verify-commit`) over JSON.
     Worker,
     /// Print the daemon revision string and exit.
     Revision,
+}
+
+/// Home directory of the user who runs this daemon, below which a Space is mounted by default.
+fn home_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    home.filter(|home| home.is_absolute())
 }
 
 /// The log on stderr. An event can quote another host, so each is written as one escaped line.
@@ -140,7 +143,6 @@ fn main() -> ExitCode {
                 run_dir,
                 state_dir,
                 system_node,
-                sign_program,
             } => {
                 let run_dir = resolve_runtime_dir(run_dir.as_deref(), system_node)
                     .map_err(|e| SpaceError::Io(std::io::Error::other(e.to_string())))?;
@@ -150,11 +152,11 @@ fn main() -> ExitCode {
                     space: SpaceName::new(space)?,
                     run_dir,
                     state_dir,
+                    home_dir: home_dir(),
                     sockets,
                     object_store_override: None,
                     cache_max_bytes_override: None,
                     last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-                    sign_program,
                     os_mounts: Arc::new(SystemMounts),
                     clock: Arc::new(SystemClock),
                     heartbeats_on_request: false,

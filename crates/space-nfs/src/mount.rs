@@ -23,7 +23,9 @@ use tokio::{
 };
 
 mod forced;
+mod trial;
 pub use forced::{force_unmount_space, OwnMount, StuckMount};
+pub use trial::try_mounting;
 
 /// Most symbolic links that are followed to find a mountpoint.
 const MOUNTPOINT_LINKS_MAX: usize = 8;
@@ -130,19 +132,28 @@ pub async fn mount_space(address: &NfsAddress, request: MountRequest<'_>) -> Res
     let Err(failure) = run_command(&mut cmd, limit).await else {
         return Ok(());
     };
-    // A command that was stopped may have mounted the server already.
+    remove_late_mount(request).await?;
+    Err(io_error(&format!("NFSv3 mount {failure}")))
+}
+
+/// Remove what a mount command has mounted although it was stopped.
+async fn remove_late_mount(request: MountRequest<'_>) -> Result<()> {
     if is_mounted(request.mountpoint, Some(request.token)).await {
         let limit = Duration::from_millis(OS_COMMAND_KILL_TIMEOUT_MS);
         let _ = run_command(&mut unmount_command(request.mountpoint, true)?, limit).await;
     }
-    Err(io_error(&format!("NFSv3 mount {failure}")))
+    Ok(())
 }
+
+/// Settings of a folder that someone has looked at.
+const FINDER_FILE: &str = ".DS_Store";
 
 /// Create `mountpoint` if it is missing, and return its path without symbolic links, by which the
 /// mount table lists it and by which it can be unmounted.
 ///
 /// Fails if a mount of `space` is there already. A daemon that crashed leaves one behind, and
-/// even looking at such a directory would wait for the server that is gone.
+/// even looking at such a directory would wait for the server that is gone. It also fails if files
+/// are in the directory, because a mount would hide them.
 pub async fn prepare_mountpoint(space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
     let limit = Duration::from_secs(OS_MOUNT_PREPARE_TIMEOUT_SECONDS);
     let table = read_mount_table(limit).await;
@@ -160,7 +171,33 @@ pub async fn prepare_mountpoint(space: &SpaceName, mountpoint: &Path) -> Result<
     fs::create_dir_all(&path)?;
     let path = fs::canonicalize(path)?;
     assert!(path.is_absolute());
+    check_empty(&path)?;
     Ok(path)
+}
+
+/// The path without symbolic links, as [`prepare_mountpoint`] returns it. What is mounted there is
+/// not looked at, and nothing is created.
+pub async fn locate_mountpoint(mountpoint: &Path) -> Result<PathBuf> {
+    let limit = Duration::from_secs(OS_MOUNT_PREPARE_TIMEOUT_SECONDS);
+    let table = read_mount_table(limit).await;
+    let table = table.ok_or_else(|| io_error("the mount table cannot be read"))?;
+    Ok(resolve_mountpoint(mountpoint, &table))
+}
+
+/// Refuse a directory that holds anything but what the Finder of macOS leaves in each one.
+fn check_empty(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != FINDER_FILE {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "the directory '{}' is not empty, and a mount would hide what is in it; move \
+                     its files away or choose another mountpoint",
+                    dir.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn mount_command(address: &NfsAddress, request: MountRequest<'_>) -> Result<Command> {
@@ -578,6 +615,30 @@ mod tests {
         assert!(prepare_mountpoint(&space, &root.join("file"))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_mount_hides_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let space = SpaceName::new("alpha").unwrap();
+        fs::write(root.join(FINDER_FILE), b"").unwrap();
+        prepare_mountpoint(&space, &root).await.unwrap();
+        fs::write(root.join("notes"), b"kept").unwrap();
+        let refused = prepare_mountpoint(&space, &root).await.unwrap_err();
+        assert!(matches!(&refused, SpaceError::Validation { reason }
+            if reason.contains("is not empty")));
+        assert_eq!(fs::read(root.join("notes")).unwrap(), b"kept");
+    }
+
+    #[tokio::test]
+    async fn a_mountpoint_is_located_without_creating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let found = locate_mountpoint(&root.join("link")).await.unwrap();
+        assert_eq!(found, root.join("real"));
+        assert!(!found.exists());
     }
 
     #[test]

@@ -140,8 +140,14 @@ impl Machine {
         let (role, until) = (GrantRole::Writer, now + DAY);
         let named = self.limited_to.clone();
         let mut request = build_custom_attach_request(&self.auth, &enroll, role, named, now, until);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut request {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut request
+        {
             *mountpoint = Some(self.mountpoint.clone());
+            *headless = mountpoint.is_none();
         }
         self.ask(request).await
     }

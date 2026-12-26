@@ -58,6 +58,7 @@ github = { provider = "gh", selector = "github.com", identity = "alice" }
 region = "eu-west-1"
 profile = "default"
 instance_type = "m8g.xlarge"
+disk_gib = 100               # 8-16384
 market = "spot"
 spot_type = "one-time"
 ami_alias = "amazon-linux-2023-arm64"

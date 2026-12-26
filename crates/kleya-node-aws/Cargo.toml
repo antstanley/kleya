@@ -41,6 +41,9 @@ tracing-subscriber = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]
+aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x"] }
+aws-smithy-types = "1"
+form_urlencoded = "1"
 tempfile = "3"
 insta = { workspace = true }
 kleya-ipc = { path = "../kleya-ipc" }

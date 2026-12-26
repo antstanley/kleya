@@ -4,12 +4,13 @@ use clap::Parser as _;
 use std::process::ExitCode;
 use tokio_util::sync::CancellationToken;
 
-use kleya_cli::{clap_args, dispatch, exit_code, logging, output};
+use kleya_cli::{clap_args, dispatch, exit_code, logging, output, space};
 use kleya_core::display_text;
 
 fn main() -> ExitCode {
     display_text::escape_panics(logging::log_writer);
-    let cli = match clap_args::Cli::try_parse() {
+    let arguments = space::with_shim_command(std::env::args_os().collect());
+    let cli = match clap_args::Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(answer) => return show_usage(&answer),
     };

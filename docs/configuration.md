@@ -63,8 +63,9 @@ region = "eu-west-1"                  # default: "eu-west-1"
 # profile = "sandbox"                 # optional AWS CLI profile; default: SDK default chain
 # endpoint_url = "http://localhost:4566" # optional custom endpoint (e.g. Floci emulator)
 instance_type = "m8g.xlarge"          # default: "m8g.xlarge"
+disk_gib = 100                        # root disk in GiB, 8-16384; default: 100
 market = "spot"                       # "spot" (default) or "on-demand"
-spot_type = "one-time"                # "one-time" (default) or "persistent"
+spot_type = "one-time"                # "one-time" (default) or "persistent"; not with market = "on-demand"
 ami_alias = "amazon-linux-2023-arm64" # "amazon-linux-2023-arm64" (default) or "amazon-linux-2023-x86_64"
 # ami_id = "ami-0123456789abcdef0"    # optional explicit AMI ID overriding ami_alias
 # subnet_id = "subnet-0123456789abcd" # optional subnet overriding default VPC lookup
@@ -135,10 +136,10 @@ kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-spaced-a
 | `cache_max_gib` | `20` (`1..=16384`) | Local NVMe chunk cache LRU budget in GiB |
 | `commit_signing` | `true` | Unattended per-(workspace, epoch) commit signing |
 | `credential_sources` | Copied from `[credentials]` on `init` | Per-Space `SessionSources` overrides merged on top of `[credentials]` during `kleya space creds sync` |
-| `author_template` | `null` | Optional `{ author_name, author_email }` for commits |
+| `author_template` | From the options of `space init` or your Git settings | Optional `{ author_name, author_email }` for [commits](spaces.md#author-of-commits). `{workspace}` in them becomes the name of the workspace |
 | `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
 
-When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory).
+When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory). `kleya space init` creates the configuration and the key and never replaces them, so edit this file to change a setting.
 
 ### Hydration rules
 
@@ -199,9 +200,8 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `KLEYA_REGION` | `--region` | Unset | Pass-through provider region forwarded to `kleya-node-<provider>` |
 | `KLEYA_LOG_FORMAT` | `--log-format` | `text` | Diagnostic log formatter on stderr: `text` or `json` |
 | `KLEYA_EXPECTED_ACCOUNT` | `--expected-account` *(hidden)* | Unset | Pins verified provider scope across local terminal adapter child spawns |
-| `KLEYA_SPACE` | `space sign-commit --space` | Unset | Space handle for Git/Jujutsu commit signing shim (also exported by `kleya space exec`) |
-| `KLEYA_WORKSPACE` | `space sign-commit --ws` | Unset | Workspace handle read by `kleya space sign-commit` |
-| `KLEYA_SPACE_WS` | — | Set by `kleya-spaced` | Leased workspace handle exported into `kleya space exec` child environments |
+| `KLEYA_SPACE` | `space sign-commit --space` | Set by `kleya space exec` | Space for which Git signs a commit |
+| `KLEYA_SPACE_WS` | `space sign-commit --ws` | Set by `kleya space exec` | Workspace for which Git signs a commit |
 | `KLEYA_RUNTIME_DIR` | — | Auto-resolved | Override `kleyad` Unix socket runtime directory, also for the daemons that `kleya` starts. `kleya-noded` sets it for the programs that it starts. With `/run/kleya`, `kleya` also looks for the local stores of Spaces where the daemons of a Node keep them (`/var/lib/kleya/spaces`) |
 | `KLEYA_BINDINGS_DIR` | — | `~/.config/kleya/bindings` | Override local `HostBinding` trust store directory |
 | `KLEYA_SPACES_DIR` | — | `~/.config/kleya/spaces` | Override per-Space config and key envelope directory |

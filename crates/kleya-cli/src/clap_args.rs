@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use node_core::NODE_DISK_GIB_MAX;
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
 };
@@ -219,6 +220,13 @@ pub struct LaunchArgs {
     /// Override the compute instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
+    /// Size of the root disk in GiB [default: set by the provider, 100 on AWS]
+    #[arg(
+        long,
+        value_name = "GIB",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(NODE_DISK_GIB_MAX))
+    )]
+    pub disk: Option<u32>,
     /// Select the compute market (spot or on-demand)
     #[arg(long, value_enum)]
     pub market: Option<Market>,
@@ -483,46 +491,50 @@ pub enum ProviderCommand {
     },
 }
 
+/// Options of `kleya space init`.
+#[derive(Args, Debug)]
+pub struct SpaceInitArgs {
+    /// Local Space handle
+    pub name: String,
+    /// S3 bucket name
+    #[arg(long)]
+    pub bucket: String,
+    /// Optional key prefix within the bucket
+    #[arg(long, default_value = "")]
+    pub prefix: String,
+    /// Optional custom S3-compatible endpoint URL
+    #[arg(long)]
+    pub endpoint_url: Option<String>,
+    /// Optional S3 region name
+    #[arg(long)]
+    pub region: Option<String>,
+    /// Keyring backend storing the root KeyEnvelope
+    #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
+    pub key_store: KeyStoreArg,
+    /// Selector required when --key-store op is used
+    #[arg(long)]
+    pub key_selector: Option<String>,
+    /// Enabled VCS mode for this Space
+    #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
+    pub vcs: VcsModeArg,
+    /// Local NVMe cache LRU budget in GiB
+    #[arg(long, default_value_t = 20)]
+    pub cache_max_gib: u32,
+    /// Disable unattended per-(workspace, epoch) commit signing
+    #[arg(long)]
+    pub no_commit_signing: bool,
+    /// Default commit author name
+    #[arg(long)]
+    pub author_name: Option<String>,
+    /// Default commit author email
+    #[arg(long)]
+    pub author_email: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
     /// Initialize a new encrypted Space and store its root KeyEnvelope
-    Init {
-        /// Local Space handle
-        name: String,
-        /// S3 bucket name
-        #[arg(long)]
-        bucket: String,
-        /// Optional key prefix within the bucket
-        #[arg(long, default_value = "")]
-        prefix: String,
-        /// Optional custom S3-compatible endpoint URL
-        #[arg(long)]
-        endpoint_url: Option<String>,
-        /// Optional S3 region name
-        #[arg(long)]
-        region: Option<String>,
-        /// Keyring backend storing the root KeyEnvelope
-        #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
-        key_store: KeyStoreArg,
-        /// Selector required when --key-store op is used
-        #[arg(long)]
-        key_selector: Option<String>,
-        /// Enabled VCS mode for this Space
-        #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
-        vcs: VcsModeArg,
-        /// Local NVMe cache LRU budget in GiB
-        #[arg(long, default_value_t = 20)]
-        cache_max_gib: u32,
-        /// Disable unattended per-(workspace, epoch) commit signing
-        #[arg(long)]
-        no_commit_signing: bool,
-        /// Default commit author name
-        #[arg(long)]
-        author_name: Option<String>,
-        /// Default commit author email
-        #[arg(long)]
-        author_email: Option<String>,
-    },
+    Init(SpaceInitArgs),
     /// Mount a Space locally via kleya-spaced and loopback NFSv3
     Mount {
         /// Space handle
@@ -590,9 +602,13 @@ pub enum SpaceCommand {
         /// hosts, and not only workspaces that you name
         #[arg(long)]
         shared_write: bool,
-        /// Remote mountpoint override
+        /// Absolute path on the Node at which to mount the Space [default: where it was mounted
+        /// there before, or else ~/space/<NAME>]
         #[arg(long)]
         mountpoint: Option<String>,
+        /// Attach the Space without mounting it
+        #[arg(long, conflicts_with = "mountpoint")]
+        no_mount: bool,
         /// What happens to workspaces while the Node cannot check their leases
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
         lease_mode: LeaseModeArg,
@@ -638,16 +654,24 @@ pub enum SpaceCommand {
     },
     /// OpenSSH ssh-keygen -Y compatible commit signing shim for git and jj
     SignCommit(SignCommitArgs),
-    /// Run a child command with scoped Space workspace credentials
-    #[command(override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       -- <ARGV>...")]
+    /// Run a program in a workspace, with the credentials and the author of the Space
+    ///
+    /// The program starts in the directory of the workspace, or in the current one if that is
+    /// inside it.
+    #[command(
+        override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       [-- <ARGV>...]"
+    )]
     Exec {
         /// Space handle
         name: String,
         /// Target leased workspace
         #[arg(long)]
         ws: String,
-        /// Executable and literal arguments
-        #[arg(last = true, required = true)]
+        /// Let the program go on if this host loses the workspace. Its writes then fail
+        #[arg(long)]
+        no_watch: bool,
+        /// Executable and literal arguments [default: your login shell]
+        #[arg(last = true)]
         argv: Vec<String>,
     },
     /// Garbage-collect unreachable Space snapshots and packlets
@@ -972,11 +996,20 @@ pub struct SignCommitArgs {
     /// Signer principal identity (for verify)
     #[arg(short = 'I', value_name = "PRINCIPAL")]
     pub principal: Option<String>,
+    /// The signing key is in an agent (for sign, where it has no effect)
+    #[arg(short = 'U')]
+    pub agent_key: bool,
+    /// Option for ssh-keygen, such as verify-time (not for sign)
+    #[arg(short = 'O', value_name = "OPTION")]
+    pub options: Vec<String>,
+    /// File with revoked keys (not for sign)
+    #[arg(short = 'r', value_name = "FILE")]
+    pub revocation_file: Option<PathBuf>,
     /// Target Space handle override (also read from KLEYA_SPACE)
     #[arg(long, env = "KLEYA_SPACE", hide_env_values = true)]
     pub space: Option<String>,
-    /// Target workspace override (also read from KLEYA_WORKSPACE)
-    #[arg(long, env = "KLEYA_WORKSPACE", hide_env_values = true)]
+    /// Target workspace override (also read from KLEYA_SPACE_WS)
+    #[arg(long, env = "KLEYA_SPACE_WS", hide_env_values = true)]
     pub ws: Option<String>,
     /// Payload file path (reads stdin when omitted)
     pub files: Vec<PathBuf>,

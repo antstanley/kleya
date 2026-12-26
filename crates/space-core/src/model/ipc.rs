@@ -3,7 +3,10 @@
 use crate::{
     artifacts::{validate_artifact_key, ArtifactEntry},
     error::{Result, SpaceError},
-    limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
+    limits::{
+        IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN, MOUNTPOINT_BYTES_MAX,
+        SIGN_PROGRAM_BYTES_MAX,
+    },
     model::{
         durability::{DurabilityStatus, WorkspaceLeaseState},
         hydration::HydrationStatus,
@@ -11,6 +14,7 @@ use crate::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
             SpaceName, WorkspaceName,
         },
+        mount_support::MountSupport,
         quarantine::{
             QuarantineId, QuarantineInfo, QuarantineName, RefusedQuarantine, RestoreReport,
         },
@@ -58,9 +62,13 @@ pub enum SpaceIpcRequest {
         mlkem768_ciphertext_b64: String,
         /// Base64 of the AEAD-sealed subkey + optional scoped S3 credential bundle.
         sealed_subkeys_b64: String,
-        /// Optional mountpoint path to mount immediately.
+        /// Where to mount the Space. Without it, where it was mounted before on this host, or else
+        /// `~/space/<name>` of the user who runs the daemon.
         #[serde(default)]
         mountpoint: Option<String>,
+        /// Attach without a mount.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        headless: bool,
         /// Optional workspace handle to attach immediately.
         #[serde(default)]
         workspace: Option<WorkspaceName>,
@@ -175,6 +183,8 @@ pub enum SpaceIpcRequest {
         ipc_version: u32,
         /// Target workspace handle.
         workspace: WorkspaceName,
+        /// Absolute path of the `kleya` that asks, which Git calls to sign and to verify.
+        sign_program: String,
     },
     /// Sign a Git or Jujutsu commit payload using the memory-only workspace subkey.
     SignCommit {
@@ -257,6 +267,7 @@ impl SpaceIpcRequest {
                 mlkem768_ciphertext_b64,
                 sealed_subkeys_b64,
                 mountpoint,
+                headless,
                 ..
             } => {
                 config.validate()?;
@@ -277,6 +288,11 @@ impl SpaceIpcRequest {
                         reason: "mountpoint must not be empty when set".into(),
                     });
                 }
+                if *headless && mountpoint.is_some() {
+                    return Err(SpaceError::Validation {
+                        reason: "a Space that is not to be mounted has no mountpoint".into(),
+                    });
+                }
             }
             Self::ListArtifacts {
                 after: Some(after), ..
@@ -285,6 +301,9 @@ impl SpaceIpcRequest {
                 return Err(SpaceError::Validation {
                     reason: "payload_b64 must not be empty".into(),
                 });
+            }
+            Self::ExecEnv { sign_program, .. } => {
+                validate_path("sign_program", sign_program, SIGN_PROGRAM_BYTES_MAX)?;
             }
             Self::VerifyCommit { rev, .. } if rev.is_empty() => {
                 return Err(SpaceError::Validation {
@@ -295,6 +314,15 @@ impl SpaceIpcRequest {
         }
         Ok(())
     }
+}
+
+fn validate_path(field: &str, path: &str, bytes_max: usize) -> Result<()> {
+    if !path.starts_with('/') || path.len() > bytes_max {
+        return Err(SpaceError::Validation {
+            reason: format!("{field} must be an absolute path of at most {bytes_max} bytes"),
+        });
+    }
+    Ok(())
 }
 
 /// Local `0600` Unix-socket control response returned by `kleya-spaced`.
@@ -311,6 +339,9 @@ pub enum SpaceIpcResponse {
         member_public_key: HybridSigningPublicKey,
         /// Base64 of the 1,184-byte `ML-KEM-768` encapsulation key (1,580 chars).
         mlkem768_encaps_key_b64: String,
+        /// Whether the host can mount a Space. An earlier daemon does not say it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mount_support: Option<MountSupport>,
     },
     /// Current mounted Space status summary.
     Status {
@@ -411,6 +442,9 @@ pub enum SpaceIpcResponse {
     ExecEnv {
         /// Key-value environment map.
         env: BTreeMap<String, String>,
+        /// Absolute path of the mount, unless the Space is not mounted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mountpoint: Option<String>,
     },
     /// Structured error response.
     Error {
@@ -428,9 +462,13 @@ impl SpaceIpcResponse {
             Self::EnrollInfo {
                 mlkem768_encaps_key_b64,
                 member_public_key,
+                mount_support,
                 ..
             } => {
                 let _ = member_public_key.decode_raw()?;
+                if let Some(support) = mount_support {
+                    support.validate()?;
+                }
                 if mlkem768_encaps_key_b64.len() != ML_KEM_768_EK_B64_LEN {
                     return Err(SpaceError::Validation {
                         reason: format!(
@@ -439,6 +477,10 @@ impl SpaceIpcResponse {
                     });
                 }
             }
+            Self::ExecEnv {
+                mountpoint: Some(mountpoint),
+                ..
+            } => validate_path("mountpoint", mountpoint, MOUNTPOINT_BYTES_MAX)?,
             // Who asks for the next files names the last one, and would go on for ever.
             Self::Artifacts { artifacts, more } if *more && artifacts.is_empty() => {
                 return Err(SpaceError::Validation {
@@ -480,5 +522,52 @@ impl SpaceIpcResponse {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mountpoint_in_an_answer_is_an_absolute_path_within_its_limit() {
+        let answer = |mountpoint: Option<String>| SpaceIpcResponse::ExecEnv {
+            env: BTreeMap::new(),
+            mountpoint,
+        };
+        for (bytes, accepted) in [
+            (MOUNTPOINT_BYTES_MAX - 1, true),
+            (MOUNTPOINT_BYTES_MAX, true),
+            (MOUNTPOINT_BYTES_MAX + 1, false),
+        ] {
+            let path = format!("/{}", "m".repeat(bytes - 1));
+            assert_eq!(answer(Some(path)).validate().is_ok(), accepted, "{bytes}");
+        }
+        for refused in ["", "space", "~/space"] {
+            assert!(answer(Some(refused.into())).validate().is_err());
+        }
+        answer(None).validate().unwrap();
+        let text = serde_json::to_string(&answer(None)).unwrap();
+        assert_eq!(text, r#"{"kind":"exec-env","env":{}}"#);
+    }
+
+    #[test]
+    fn a_signing_program_is_an_absolute_path_of_bounded_length() {
+        let request = |sign_program: String| SpaceIpcRequest::ExecEnv {
+            ipc_version: IPC_VERSION_V1,
+            workspace: WorkspaceName::new("main").unwrap(),
+            sign_program,
+        };
+        for (bytes, accepted) in [
+            (SIGN_PROGRAM_BYTES_MAX - 1, true),
+            (SIGN_PROGRAM_BYTES_MAX, true),
+            (SIGN_PROGRAM_BYTES_MAX + 1, false),
+        ] {
+            let path = format!("/{}", "k".repeat(bytes - 1));
+            assert_eq!(request(path).validate().is_ok(), accepted, "{bytes}");
+        }
+        for refused in ["", "kleya", "./kleya", " /kleya"] {
+            assert!(request(refused.into()).validate().is_err(), "{refused:?}");
+        }
     }
 }

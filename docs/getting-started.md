@@ -278,9 +278,9 @@ You can attach a Space to an already-running Node, or launch and attach in a sin
 ```bash
 # Attach and mount on an existing paired Node (mints a bounded SpaceGrant + ML-KEM-768 wrapped subkeys)
 kleya cap enable spaces --node dev
-kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1
+kleya space attach work --node dev --ws agent-1
 
-# Or provision a new Node with Spaces enabled and attached in one pass
+# Or provision a new Node with the Space attached, and open a shell in the workspace
 kleya launch --name worker --space work --ws agent-1 --connect
 ```
 

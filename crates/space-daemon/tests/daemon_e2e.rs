@@ -50,7 +50,7 @@ use space_daemon::{
     os_mount::OsMounts,
     records::put_sealed,
     run::{start, RunningDaemon},
-    service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
+    service::DaemonOptions,
     worker::execute_worker,
 };
 use space_nfs::{
@@ -92,6 +92,7 @@ mod last_writes;
 mod mounts;
 #[path = "../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
+mod places;
 mod retained;
 mod shared_work;
 mod system_mount;
@@ -108,6 +109,8 @@ mod connections;
 mod hydration_rules;
 #[path = "daemon_e2e/inbound_sessions.rs"]
 mod inbound_sessions;
+#[path = "daemon_e2e/mount_support.rs"]
+mod mount_support;
 #[path = "daemon_e2e/real_sources.rs"]
 mod real_sources;
 #[path = "daemon_e2e/stream_cost.rs"]
@@ -216,6 +219,7 @@ impl SpaceAuthority {
             endpoint_id,
             member_public_key,
             mlkem768_encaps_key_b64,
+            ..
         } = enroll
         else {
             panic!("expected EnrollInfo, got {enroll:?}");
@@ -245,6 +249,7 @@ impl SpaceAuthority {
             grant: Box::new(grant),
             mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
             sealed_subkeys_b64: sealed.sealed_subkeys_b64,
+            headless: mountpoint.is_none(),
             mountpoint,
             workspace: None,
             lease_mode: None,
@@ -266,11 +271,11 @@ fn spawn_daemon(
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
+        home_dir: None,
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-        sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
@@ -746,11 +751,12 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         &SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: ws.clone(),
+            sign_program: "/opt/kleya/bin/kleya".into(),
         },
     )
     .await
     .unwrap();
-    let SpaceIpcResponse::ExecEnv { env } = env_resp else {
+    let SpaceIpcResponse::ExecEnv { env, .. } = env_resp else {
         panic!("expected ExecEnv, got {env_resp:?}");
     };
     assert_eq!(
@@ -779,6 +785,9 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
     assert!(env
         .get("GIT_CONFIG_VALUE_2")
         .is_some_and(|v| v.starts_with("key::ssh-ed25519 ")));
+    // The program is that of whoever asks.
+    let program = env.get("GIT_CONFIG_VALUE_3").map(String::as_str);
+    assert_eq!(program, Some("/opt/kleya/bin/kleya"));
 
     // Revoke credentials: GH_TOKEN disappears, S3 grants/current.sealed deleted, replay rejected.
     assert_eq!(
@@ -797,15 +806,19 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         .await
         .unwrap()
         .is_none());
-    let SpaceIpcResponse::ExecEnv { env: after_revoke } = ipc_request(
+    let SpaceIpcResponse::ExecEnv {
+        env: after_revoke, ..
+    } = ipc_request(
         daemon.control_socket(),
         &SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: ws.clone(),
+            sign_program: "/opt/kleya/bin/kleya".into(),
         },
     )
     .await
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected ExecEnv");
     };
     assert!(!after_revoke.contains_key("GH_TOKEN"));
@@ -1370,11 +1383,11 @@ fn daemon_options(
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
+        home_dir: None,
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-        sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts,
         clock,
         flushes_in_background: false,
@@ -1411,6 +1424,7 @@ fn build_attach_request_of(
         endpoint_id,
         member_public_key,
         mlkem768_encaps_key_b64,
+        ..
     } = enroll
     else {
         panic!("expected EnrollInfo, got {enroll:?}");
@@ -1439,6 +1453,7 @@ fn build_attach_request_of(
         mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: sealed.sealed_subkeys_b64,
         mountpoint: None,
+        headless: true,
         workspace: None,
         lease_mode: None,
     }
@@ -1977,6 +1992,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         &SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: ws,
+            sign_program: "/opt/kleya/bin/kleya".into(),
         },
     )
     .await
@@ -2046,11 +2062,11 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         space: SpaceName::new("alpha").unwrap(),
         run_dir: run_dir.clone(),
         state_dir: state_dir.clone(),
+        home_dir: None,
         sockets: KleyadSockets::in_run_dir(&run_dir),
         object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-        sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
@@ -2296,8 +2312,14 @@ impl Timed {
         let role = GrantRole::Writer;
         let mut request =
             build_custom_attach_request(&self.auth, enroll, role, vec![], issued_at, expires_at);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut request {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut request
+        {
             *mountpoint = self.mountpoint.as_ref().map(|p| p.display().to_string());
+            *headless = mountpoint.is_none();
         }
         request
     }
@@ -2674,6 +2696,36 @@ async fn commits_signed_offline_verify_once_their_attestation_is_stored_in_time(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_author_gets_a_certificate_once_the_store_can_be_reached() {
+    let mut t = Timed::plain(0xA7);
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    let cert_of = |signed| match signed {
+        SpaceIpcResponse::CommitSigned { cert_id, .. } => cert_id,
+        other => panic!("expected CommitSigned, got {other:?}"),
+    };
+    let first = cert_of(t.sign(&daemon, b"tree 1\n").await);
+
+    // The same author again changes nothing.
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 2\n").await), first);
+
+    let author = AuthorIdentity::new("Another", "another@example.com").unwrap();
+    t.auth.config.author_template = Some(author);
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    t.store.inner.set_offline(true);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 3\n").await), first);
+    t.store.inner.set_offline(false);
+    let second = cert_of(t.sign(&daemon, b"tree 4\n").await);
+    assert_ne!(second, first);
+    assert_eq!(cert_of(t.sign(&daemon, b"tree 5\n").await), second);
+
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_signing_ends_when_the_estimated_time_reaches_the_certificates_end() {
     let mut t = Timed::plain(0xA5);
     // The host's clock is an hour behind, so it would still allow signing.
@@ -2764,6 +2816,7 @@ async fn a_commit_whose_attestation_missed_its_deadline_is_not_verified_by_its_o
     let exec_env = SpaceIpcRequest::ExecEnv {
         ipc_version: IPC_VERSION_V1,
         workspace: t.ws.clone(),
+        sign_program: "/opt/kleya/bin/kleya".into(),
     };
     for (past_expiry, verifies) in [(200, true), (301, false)] {
         t.server.set(T0 + 86_400 + past_expiry);

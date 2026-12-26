@@ -384,7 +384,7 @@ Becomes:
 
 And as a new bullet:
 
-> - **Author.** Each of name and email comes from the `git` preset if that was synced, or else from `SpaceConfig.author_template`, or else is `kleya-space-<ws>` and `<ws>@<space>.kleya.invalid`. In the last case `kleya space exec` says on stderr that commits get an invented author, and how to change that. `JJ_USER` and `JJ_EMAIL` have the values of the author.
+> - **Author.** Each of name and email comes from the `git` preset if that was synced, or else from `SpaceConfig.author_template`, or else is `kleya-space-<ws>` and `<ws>@<space>.kleya.invalid`. In the last case `kleya space exec` says on stderr that commits get an invented author, and how to change that. The operator can leave out any variable of the preset, and the one for the other role (author or committer) then stands in for it. The certificate of the signing key names the author of the Space, not that of the preset, and so does `kleya space verify-commit`. If the Space is attached again with another author, the next signature gets a new certificate, or the first one after the store can be reached again. `JJ_USER` and `JJ_EMAIL` have the values of the author.
 
 ### `.specs/spaces/specs/04-mesh-and-credentials.md` → Space-attached credentials and identities (Modify)
 
@@ -459,7 +459,7 @@ Becomes:
 
 After the first sentence of the paragraph **`exec`**:
 
-> The program starts in `ws/<ws>` of the mount, or in the current directory if that is inside this workspace. If the Space is not mounted, `exec` starts nothing and exits `2` with the command that mounts it. Without a program it starts the login shell of the user. Variables of the synced packet replace those of the caller, and if it has one of the `agent` preset, the others of that preset are removed, so that a program never has two logins.
+> The program starts in `ws/<ws>` of the mount, or in the current directory if that is inside this workspace. If the Space is not mounted, `exec` starts nothing and exits `2` with the command that mounts it. Without a program it starts the login shell of the user. With `--no-watch`, `exec` replaces itself by the program, so that signals and the exit status are those of the program. Variables of the synced packet replace those of the caller, and if it has one of the `agent` preset, the others of that preset are removed, so that a program never has two logins.
 >
 > `kleya node harness --space` and the shell of `kleya launch --space --connect` pass the hidden option `--own-variable VARIABLE` to `exec` on the Node, once for each variable of the secrets that they deliver. `exec` keeps these variables of its own environment and leaves out those of the packet. If one is of the `agent` preset, it leaves out all of that preset from the packet. `JJ_USER` and `JJ_EMAIL` follow `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`. An operator who names a secret for one program so gets it whatever the Space has. If an own variable is absent from the environment, nothing is started (`74`).
 >
@@ -522,13 +522,15 @@ Becomes:
 
 After the paragraph on `kleya space init`:
 
-> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. stdout ends with `commits are made as 'Name <email>'`, or with `no author: commits get an invented one` and the two options. `{workspace}` in either is replaced only if it was given as an option.
+> Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would be refused. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
 
 After "Default lease mode":
 
-> **Mountpoint on a Node.** `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` mount the Space where it was mounted there before, or else at `~/space/<name>` of the Node's user, which `kleya-spaced` resolves. `--mountpoint <PATH>` of `kleya space attach` replaces that. `kleya space attach --no-mount` attaches the Space without a mount, for a Node that may not mount or that only serves chunks to others. A Space that is mounted already stays where it is, and `--mountpoint` with another path or `--no-mount` is then refused (`2`). If the directory exists and is not empty, nothing is mounted and the command fails.
+> **Mountpoint on a Node.** `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` mount the Space where it was mounted there before, or else at `~/space/<name>` of the Node's user, which `kleya-spaced` resolves. `--mountpoint <PATH>` of `kleya space attach` replaces that. `kleya space attach --no-mount` attaches the Space without a mount, for a Node that may not mount or that only serves chunks to others. A Space that is mounted already stays where it is, and `--mountpoint` with another path or `--no-mount` is then refused (`2`). If the directory exists and is not empty, nothing is mounted and the command fails (`2`). A `.DS_Store` of the macOS Finder does not count.
+>
+> `kleya-spaced` applies the last two rules to every `attach-grant`, because it cannot tell a Node from the machine of the owner. `kleya space mount` therefore follows them too. A Space attached with `--no-mount` forgets where it was mounted before.
 
 ### `.specs/02-cli-surface.md` → Subcommands (Add)
 
@@ -711,7 +713,7 @@ A row after "Self-update":
 }
 ```
 
-In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), the variant `attach-grant` of `SpaceIpcRequest` gets the optional property `headless`. `true` together with a `mountpoint` is answered with `invalid`. These two variants are replaced, the first in `SpaceIpcRequest` and the second in `SpaceIpcResponse`. `mountpoint` is absent if the Space is not mounted:
+In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), the variant `attach-grant` of `SpaceIpcRequest` gets the optional property `headless`. `true` together with a `mountpoint` is answered with `invalid`. These two variants are replaced, the first in `SpaceIpcRequest` and the second in `SpaceIpcResponse`. `mountpoint` is absent if the Space is not mounted. If neither `mountpoint` nor `headless` is given, the daemon chooses the place as described above:
 
 ```json
 [
@@ -909,8 +911,8 @@ A Node that was sent a packet directly with `kleya space creds sync --node` uses
 Each is independent unless it says otherwise.
 
 1. **Find the daemon.** `Settings::resolve` in `crates/node-daemon/src/process.rs` gets the runtime directory of the session context. `space/status.rs` calls `spaces_state_dir(false)`; it takes the Node's directory if the runtime directory is `/run/kleya`, and so does the worker of `kleya-spaced` for the lease marks. With that directory, `kleya` neither starts nor stops `kleyad`, which belongs to systemd: a second one would replace the sockets of the first and cut off the Node. It waits up to 10 seconds for a restart, and `kleya daemon stop` is refused (`2`). `kleyad serve` refuses this directory without `--system-node`, because a Node can have a newer `kleyad` and `kleya-noded` than `kleya`. A `kleya-spaced` that `kleya` starts gets `--run-dir`, and there also `--system-node`.
-2. **Sign commits.** The rewrite of a first argument `-Y` in `main.rs`, the three options, the variable, and `sign_program` in `exec-env`. `--sign-program` of `kleya-spaced`, `DEFAULT_SIGN_PROGRAM` and `KLEYA_WORKSPACE` are removed.
-3. **Author.** `space init` and `handle_exec_env`.
+2. **Sign commits.** The rewrite of a first argument `-Y` in `main.rs`, the three options, the variable, and `sign_program` in `exec-env`. `--sign-program` of `kleya-spaced`, `DEFAULT_SIGN_PROGRAM` and `KLEYA_WORKSPACE` are removed. This pull request already changes the canonical pages and `sign_program` in the schema; the bullet on the author and the rest of `exec-env` come with their own pull requests.
+3. **Author.** `space init` and `handle_exec_env`. This pull request already changes the canonical pages on the author.
 4. **Enter the workspace.** After 1. `AttachOptions::to_enter` and the resolution in `finish_attach` of `service/attach.rs`; the start directory, `--no-watch` and login shell in `space/exec.rs`, for which `exec-env` returns the mountpoint; and the two callers in `node.rs`, `run_node_shell` and `run_node_exec`.
 5. **Harnesses on Nodes.** The template, its snapshots and the message for a missing program. Codex is installed with `curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh`. The template runs with `set -e` and `pipefail`, so this step is wrapped to end in a warning. The installer checks SHA-256 digests that it downloads itself, so the trust is in the site, as with Claude Code. The test of the space left in the user data stays green.
 6. **Stored secrets.** `kleya creds store`, `remove` and `status`, the source `stored`, the list of deliveries, and with them `kleya space creds sync --preset NAME[=VARIABLE]` and `--ttl-hours`.

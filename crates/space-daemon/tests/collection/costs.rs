@@ -280,10 +280,10 @@ impl Bench {
             sockets: KleyadSockets::in_run_dir(&run_dir),
             run_dir,
             state_dir: host.node.state_dir(),
+            home_dir: None,
             object_store_override: Some(Arc::clone(&self.link) as Arc<dyn ObjectStore>),
             cache_max_bytes_override: Some(setting("CACHE_MIB", 20 * 1_024) << 20),
             last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-            sign_program: "kleya-spaced".into(),
             os_mounts,
             clock: Arc::clone(&self.lab.clock) as Arc<dyn Clock>,
             flushes_in_background: false,
@@ -298,8 +298,14 @@ impl Bench {
         let (role, auth) = (GrantRole::Writer, &self.lab.auth);
         let mut attach =
             build_custom_attach_request(auth, &enroll, role, vec![], now, now + 400 * DAY);
-        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut attach {
+        if let SpaceIpcRequest::AttachGrant {
+            mountpoint,
+            headless,
+            ..
+        } = &mut attach
+        {
             *mountpoint = mounts.map(|path| path.display().to_string());
+            *headless = mountpoint.is_none();
         }
         assert_eq!(host.ipc(attach).await, SpaceIpcResponse::Ok);
         host
