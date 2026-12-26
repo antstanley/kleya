@@ -457,11 +457,12 @@ impl SpaceVfs {
                 content.has_name = !done.left_out.contains(&file.path);
             }
         }
-        self.store.catch_up()?;
         Ok(done)
     }
 
     fn take_over_once(&self, taken: &TakeOver<'_>) -> Result<TakenOver> {
+        // Before the change and not after it: this can fail on a full volume.
+        self.store.catch_up()?;
         let ignore = self.current_ignore();
         // Something can always be deleted.
         let is_removal = taken.store.is_empty();

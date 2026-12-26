@@ -165,6 +165,8 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > What a pass finds goes into the store as if a client of the mount had changed it: under the same checks, with the same edit marks and names, and with the state of the file on the disk in the same transaction. A crash therefore never leaves a file that counts as stored although its content is not. A file that is read again and has the same content is no edit, and only its noted state changes.
 >
+> The transaction is durable a moment later and not at once, as for a client that has not asked for `fsync`. A power failure can undo the latest ones, content and noted states together, and the next pass finds the changes again. So the store is synced before a file is deleted from the disk because the store has it.
+>
 > Each copying in of a tree gets a number, and the noted states carry it. So what an earlier copy has noted never counts for a new one, whose directory may be empty, and nothing has to be deleted for that.
 >
 > The repository on the disk can also name worktrees of workspaces that this host does not hold, for example after a takeover, and `kleya-space/`, which only the daemon writes. The store keeps its own version of both, `status` names the worktrees as `not-stored-here`, and the rest of the Git state is stored.

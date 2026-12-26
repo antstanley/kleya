@@ -640,15 +640,18 @@ impl SpaceVfs {
         })
     }
 
-    /// Append `data`, which is one extent, or the last part of the object.
+    /// Append `data`, which is one extent, or the last part of the object. If this fails, nothing
+    /// was appended, so it can be tried again.
     pub fn append_object(&self, object: &mut NewObject, data: &[u8]) -> Result<()> {
         assert!(data.len() <= LOCAL_EXTENT_BYTES);
         assert!(object.len.is_multiple_of(LOCAL_EXTENT_BYTES as u64));
+        // Before the change and not after it: this can fail on a full volume.
+        self.store.catch_up()?;
         let mut tx = self.store.begin(Room::Free)?;
         tx.write_extents(object.ino, object.len, data)?;
         tx.commit_unsynced()?;
         object.len += data.len() as u64;
-        self.store.catch_up()
+        Ok(())
     }
 
     /// Give a complete object, whose content has been checked, its name.

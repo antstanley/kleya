@@ -949,6 +949,12 @@ impl EncryptedLocalStore {
         self.cache.is_failing()
     }
 
+    /// See [`ChunkCache::has_no_room_for_sync`].
+    #[cfg(test)]
+    pub(crate) fn has_no_room_for_sync(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.cache.has_no_room_for_sync()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_unread_prefetch(&self, digest: &Blake3Digest) -> bool {
         self.cache.is_unread(digest)

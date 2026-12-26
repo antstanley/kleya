@@ -46,12 +46,13 @@ impl SpaceVfs {
     /// Everything that is noted about the files of `tree`, as it is at one moment. Nothing is, if
     /// the tree has no state.
     pub fn noted_files(&self, tree: &DiskTree) -> Result<NotedFiles> {
-        let (record, view) = {
+        let (record, root, view) = {
             let _guard = self.lock_metadata();
-            (self.store.tree_record(tree)?, self.store.view()?)
+            let root = self.lookup_rel_path(&tree.path())?;
+            (self.store.tree_record(tree)?, root, self.store.view()?)
         };
         let mut noted = NotedFiles::new();
-        let (Some(record), Some(root)) = (record, self.lookup_rel_path(&tree.path())?) else {
+        let (Some(record), Some(root)) = (record, root) else {
             return Ok(noted);
         };
         let ignore = self.current_ignore();
@@ -83,8 +84,10 @@ impl SpaceVfs {
     /// transactions, which are not durable before the next [`SpaceVfs::set_disk_tree`].
     pub fn note_written(&self, tree: &DiskTree, files: &[WrittenFile]) -> Result<()> {
         for batch in files.chunks(TAKEN_BATCH_FILES) {
-            self.with_space(1, || self.note_batch(tree, batch))?;
-            self.store.catch_up()?;
+            self.with_space(1, || {
+                self.store.catch_up()?;
+                self.note_batch(tree, batch)
+            })?;
         }
         Ok(())
     }

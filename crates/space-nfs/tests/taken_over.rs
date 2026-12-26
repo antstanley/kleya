@@ -3,6 +3,9 @@
 //!
 //! Programs change real files, and the same is done by the calls of an `NFSv3` client in another
 //! Space. After each pass both stores have to say the same.
+//!
+//! Only Linux has local copies. Links have other modes on macOS, and its `touch` other options.
+#![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "taken_over/disk.rs"]
@@ -402,9 +405,6 @@ fn fill_store(vfs: &SpaceVfs, len: usize) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_volume_loses_neither_the_last_version_nor_the_new_one() {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
     let volume = Volume::mounted().await;
     let vfs = open(&volume.path().join("store"));
     place(&vfs);
@@ -489,9 +489,6 @@ fn flushed(vfs: &SpaceVfs, path: &str) -> FlushedFile {
 /// Files that are uploaded give up their space for a pass as they do for a client.
 #[tokio::test(flavor = "multi_thread")]
 async fn flushed_files_make_room_for_new_ones() {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
     let volume = Volume::mounted().await;
     let vfs = open_with(&volume.path().join("store"), Arc::new(Sevens));
     place(&vfs);

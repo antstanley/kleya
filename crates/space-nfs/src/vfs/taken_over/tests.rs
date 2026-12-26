@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     crash::{steps_taken, CRASH_AT_VAR},
-    flights::{ColdReadPolicy, OfflineChunkHydrator},
-    limits::TAKEN_MEMORY_BYTES_MAX,
+    flights::{ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator},
+    limits::{STORE_BACKLOG_CHANGES_MAX, STORE_BACKLOG_EXTENTS_MAX, TAKEN_MEMORY_BYTES_MAX},
     storage::{
         disk::power::{Dice, Recording},
         EditLedger, EncryptedLocalStore,
@@ -13,14 +13,17 @@ use space_core::{
     limits::{CHUNK_MAX_BYTES, FILE_BYTES_MAX, FILE_NAME_BYTES_MAX, LOCAL_EXTENT_BYTES},
     local_copy::DiskState,
     merkle::build_file_entry,
-    model::{InodePayload, SpaceName, UnpublishedArea, WorkspaceName},
+    model::{Blake3Digest, InodePayload, SpaceName, UnpublishedArea, WorkspaceName},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Cursor,
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 const KEY: [u8; 32] = [7; 32];
@@ -39,8 +42,11 @@ fn main() -> DiskTree {
 
 fn open(dir: &Path) -> SpaceVfs {
     let store = EncryptedLocalStore::open(dir, KEY, 1 << 20).unwrap();
+    open_with(store, Arc::new(OfflineChunkHydrator))
+}
+
+fn open_with(store: EncryptedLocalStore, hydrator: Arc<dyn ChunkHydrator>) -> SpaceVfs {
     let space = SpaceName::new("work").unwrap();
-    let hydrator = Arc::new(OfflineChunkHydrator);
     let policy = ColdReadPolicy::default();
     let vfs = SpaceVfs::new(space, Arc::new(store), hydrator, policy).unwrap();
     vfs.activate_workspace_lease(&main_ws()).unwrap();
@@ -835,6 +841,96 @@ fn content_that_gets_no_name_is_deleted() {
     put(&vfs, "a", &large, 1);
     vfs.store.sync().unwrap();
     assert_eq!(extents(), LARGE.div_ceil(LOCAL_EXTENT_BYTES));
+}
+
+/// Another program fills the volume until the space of a flushed file is asked for.
+struct FullUntilAsked(Arc<AtomicBool>);
+
+#[async_trait::async_trait]
+impl ChunkHydrator for FullUntilAsked {
+    async fn fetch_chunk(&self, _: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn can_find(&self, _: &Blake3Digest) -> bool {
+        self.0.store(false, Ordering::SeqCst);
+        true
+    }
+}
+
+/// So much waits for the disk that the next piece has to wait, too, and there is no room for that.
+/// The piece must not be stored a second time once there is.
+#[test]
+fn a_piece_that_waits_for_a_full_disk_is_stored_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedLocalStore::open(dir.path(), KEY, 1 << 20).unwrap();
+    let is_full = store.has_no_room_for_sync();
+    let vfs = open_with(store, Arc::new(FullUntilAsked(Arc::clone(&is_full))));
+    place(&vfs, &main());
+    let old = vec![5; LOCAL_EXTENT_BYTES];
+    put(&vfs, "flushed", &old, 1);
+    let flushed = inode(&vfs, "ws/main/flushed").unwrap();
+    let built = build_file_entry("f", 0o644, 0, &old).unwrap();
+    let digest = Blake3Digest::hash(&old);
+    vfs.carry_chunks(&main_ws(), Arc::new([digest].into()));
+    vfs.record_flushed(&[crate::FlushedFile {
+        ino: flushed.ino,
+        content_ns: flushed.content_ns,
+        payload: built.entry.payload,
+        manifest: None,
+    }])
+    .unwrap();
+    vfs.store.sync().unwrap();
+
+    is_full.store(true, Ordering::SeqCst);
+    let len = (STORE_BACKLOG_EXTENTS_MAX + 9) * LOCAL_EXTENT_BYTES;
+    let data: Vec<u8> = (0..len / 4)
+        .flat_map(|at| u32::try_from(at).unwrap().to_le_bytes())
+        .collect();
+    put(&vfs, "large", &data, 1);
+    assert!(!is_full.load(Ordering::SeqCst), "the volume was never full");
+    let large = inode(&vfs, "ws/main/large").unwrap();
+    assert_eq!(large.size, len as u64);
+    assert!(content(&vfs, &large) == data);
+}
+
+/// A pass that is told of a failure takes the store for unchanged.
+#[test]
+fn a_disk_that_is_far_behind_and_full_fails_a_change_before_it_is_made() {
+    let (_dir, vfs) = placed();
+    put(&vfs, "a", b"one", 1);
+    let a = inode(&vfs, "ws/main/a").unwrap();
+    vfs.store.sync().unwrap();
+    let is_full = vfs.store.has_no_room_for_sync();
+    is_full.store(true, Ordering::SeqCst);
+    for number in 0..STORE_BACKLOG_CHANGES_MAX - 1 {
+        let value = number.to_le_bytes();
+        let mut tx = vfs.store.begin(Room::Free).unwrap();
+        tx.put_meta("other", &value).unwrap();
+        tx.commit_unsynced().unwrap();
+    }
+    // The last one that need not wait.
+    put(&vfs, "a", b"two", 2);
+    let before = (tree(&vfs, "ws/main"), vfs.store.edits().unwrap());
+    let written = WrittenFile {
+        path: "a".into(),
+        ino: inode(&vfs, "ws/main/a").unwrap().ino,
+        content_ns: inode(&vfs, "ws/main/a").unwrap().content_ns,
+        noted: noted(state(DiskKind::File, 8, 3, 8)),
+    };
+    assert_ne!(written.ino, a.ino);
+    for refused in [
+        store(&vfs, main(), [file(&vfs, &main(), "a", b"three", 3)]).map(drop),
+        remove(&vfs, main(), &["a"]).map(drop),
+        vfs.note_written(&main(), std::slice::from_ref(&written)),
+    ] {
+        assert!(crate::is_out_of_space(&refused.unwrap_err()));
+        let after = (tree(&vfs, "ws/main"), vfs.store.edits().unwrap());
+        assert_eq!(after, before);
+    }
+    is_full.store(false, Ordering::SeqCst);
+    vfs.note_written(&main(), &[written]).unwrap();
+    assert_eq!(remove(&vfs, main(), &["a"]).unwrap().edited, ["a"]);
 }
 
 #[test]
