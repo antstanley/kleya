@@ -43,7 +43,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [AWS resource setup and teardown](changes/2026-12-26-aws_resource_setup.md)
 - [More AWS compute backends for Nodes](changes/2026-12-26-aws_compute_backends.md)
 - [Keep installed packages and build files outside the mount](changes/2026-12-26-packages_outside_the_mount.md)
-- [Shared dependency and build cache for Spaces](changes/2026-12-26-spaces_cache.md)
+- [Shared cache of compiled results for Spaces](changes/2026-12-26-spaces_cache.md)
 - [Use a Space on a host that cannot mount it](changes/2026-12-26-space_without_mount.md)
 - [Say what a launch waits for and why a Node is not ready](changes/2026-12-26-launch_progress.md)
 - [Keep macOS attribute files local and make checkouts on a mount faster](changes/2026-12-26-macos_mount_files.md)

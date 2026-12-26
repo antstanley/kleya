@@ -1,8 +1,10 @@
 # Change: Keep installed packages and build files outside the mount
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, with additions to cli and testing
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, with additions to cli and testing
 
-Programs under `kleya space exec` will keep the files that pnpm and uv install in a directory on the disk of the host, and the workspace will hold only links to them. An install then takes seconds and not minutes. Kleya sets this up below the settings of the project and the user, so whatever they choose wins. The directory belongs to one workspace on one host, is never uploaded, and is deleted when the Space is unmounted. Its files are not encrypted, unlike those in the mount. The same is proposed for the intermediate files of Cargo, as a part of its own that the [first open question](#assumptions-and-open-questions) decides.
+Programs under `kleya space exec` will keep the files that pnpm and uv install, and the intermediate build files of Cargo, in a directory on the disk of the host. The workspace will hold links to the packages, and `target/` the finished programs. An install then takes seconds and not minutes. Kleya sets this up below the settings of the project and the user, so whatever they choose wins. The directory belongs to one workspace on one host, is never uploaded, and is deleted when the Space is unmounted. Its files are not encrypted, unlike those in the mount. `.pnpm-store/` will be ignored in every workspace.
+
+The owner has accepted that pnpm, uv and Cargo keep these files on the host, and that `target/` lies there unencrypted. The [Decisions](#assumptions-and-open-questions) name what was chosen without asking the owner, and the open questions what is still to be confirmed.
 
 ---
 
@@ -29,7 +31,7 @@ A cache does not help, because writing the files is what takes the time. pnpm an
 | Adds `.specs/spaces/specs/09-host-files.md` | The whole mechanism |
 | [`spaces/specs/00-overview.md`](../spaces/specs/00-overview.md) | A non-goal |
 | [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | `HostFilesConfig`, `HostFilesStatus`, limits |
-| [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Slice 4 and host files; `.venv` in `info/exclude`; a Decision and an Open question that this change settles |
+| [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Slice 4 and host files; `.pnpm-store/` as Slice 4; `.venv` in `info/exclude`; a Decision and an Open question that this change settles |
 | [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | What `exec` adds |
 | [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Deletion at a teardown |
 | [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | `--no-host-files`, `scratch clean --host-files`, `status` |
@@ -210,7 +212,7 @@ Links in the quoted text resolve from the page that it goes to.
 > - *A file for uv, not `UV_PREVIEW_FEATURES`.* **The variable replaces the list of the project.** Its other features would be lost without a word. The file is below everything else.
 > - *Variables for pnpm, after a look.* **pnpm 11 has no place below the project for this setting.** A pnpm hook file could decide at each install, but pnpm notes its hash in the lockfile of the project.
 > - *One directory for each workspace.* **Separate stores, at the price of a second download.** pnpm shares what install scripts have built between all projects of a store.
-> - *Delete at every end.* **An unmount that keeps the edits does not keep these files.** They are not encrypted, and an install brings them back in seconds.
+> - *Delete at every end.* **An unmount that keeps the edits does not keep these files.** They are not encrypted, and an install or a build makes them again.
 > - *No limit.* **Show the size and warn.** Deleting parts would break a project while it is used.
 > - *No general mechanism in the mount.* **The server creates directories where it is asked to.** A program that has made a directory cannot be given a link, and the tools without a setting of their own do not accept one that is there already.
 >
@@ -265,6 +267,16 @@ Current text:
 Becomes:
 
 > Slice 4 directories are in place inside `kleya-spaced`'s encrypted loopback upper store, encrypted at rest under its memory-only key. Programs under `kleya space exec` are the exception: pnpm, uv and Cargo keep packages and intermediate build files [unencrypted on the host](09-host-files.md), and Slice 4 then has the links to them.
+
+### `.specs/spaces/specs/02-namespace-and-vcs.md` → Local scratch (Slice 4) and `/artifacts` (Slice 1) (Modify)
+
+Current text:
+
+> (seeded with built-in defaults `**/target/`, `**/node_modules/`, `**/.venv/`, `**/__pycache__/`, `**/.pytest_cache/`, `**/*.local`, `**/.env.local`)
+
+Becomes:
+
+> (seeded with built-in defaults `**/target/`, `**/node_modules/`, `**/.pnpm-store/`, `**/.venv/`, `**/__pycache__/`, `**/.pytest_cache/`, `**/*.local`, `**/.env.local`)
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Assumptions and open questions (Modify)
 
@@ -337,6 +349,7 @@ As new paragraphs:
 > - Verify that a choice wins for each tool: a setting in the project, in a nested project, in the configuration of the user and in the environment of the caller, and that another entry in `preview-features` stays in force. An `exec` inside another one behaves like a single one.
 > - Verify versions with a fake `uv` that reports 0.11.21, 0.11.24, 0.11.25 and nothing at all.
 > - Verify the lifetime: no host files are left after each way to end a mount, after a release, a takeover and a start following a crash. A refresh of the grant and a failed unmount keep them. A link in the place of the directory is not followed.
+> - Verify that a file in `.pnpm-store/` of a workspace is in no snapshot.
 > - Verify that `git status` does not show a `.venv` that is a link, with `.venv/` in `.gitignore`.
 
 ### `.specs/spaces/README.md` → page index (Add)
@@ -462,7 +475,8 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 
 1. **Directory and lifetime.** `host_files` in the types, `exec-env`, creation, deletion and the sweep at the start in `kleya-spaced`, `status`, `scratch clean --host-files`, and `.venv` in `info/exclude`.
 2. **pnpm and uv.** The look at settings and versions, the variables, `--no-host-files`, user documentation and the skill.
-3. **Cargo**, if the first open question is answered with yes. It adds one row of settings and the look at `.cargo/config.toml`. Without it, `cargo` leaves `HostFilesTool`, and the rows and paragraphs on Cargo leave the new page.
+3. **Cargo**, by itself. `CARGO_BUILD_BUILD_DIR`, the look at `.cargo/config.toml`, and its part of the documentation.
+4. **`.pnpm-store/`**, by itself and at any time. One more entry in `DEFAULT_SPACEIGNORE_PATTERNS`, and the list in `docs/spaces.md`. It works in existing Spaces too, because `space init` stores no patterns in the manifest and each host uses its own defaults. What was uploaded leaves the workspace's next snapshot. A host with an older version goes on to upload it.
 
 Nothing here needs the build cache, which comes afterwards and refers to this change. *Agents on Nodes* ([pull request 4](2026-12-26-node_agents.md)) makes shells and harnesses on a Node run through `exec`. Without it, only a command that is written with `kleya space exec` has host files there.
 
@@ -474,6 +488,7 @@ Nothing here needs the build cache, which comes afterwards and refers to this ch
 | [`crates/space-daemon/src/service.rs`](../../crates/space-daemon/src/service.rs) (`handle_exec_env`) | Create the directory and answer with it |
 | `crates/space-daemon/src/host_files.rs` (new) | Paths, creation, renaming, deletion, sizes |
 | [`crates/space-core/src/model/records.rs`](../../crates/space-core/src/model/records.rs), [`ipc.rs`](../../crates/space-core/src/model/ipc.rs) | Types |
+| [`crates/space-core/src/slices.rs`](../../crates/space-core/src/slices.rs) (`DEFAULT_SPACEIGNORE_PATTERNS` at 9) | `**/.pnpm-store/` |
 
 `kleya` reads the settings, because only it has the environment and the `PATH` of the caller. The daemon owns the files. YAML and TOML are read with the parsers that `kleya-core` has.
 
@@ -508,12 +523,15 @@ Checked on 2026-12-26: pnpm on the [global virtual store](https://pnpm.io/global
 **Decisions**
 
 - *On by default for pnpm and uv.* **The owner has decided this for programs under `kleya space exec`.** The gain is a factor of 14 to 30.
+- *Cargo's build files too.* **The owner has agreed that they lie on the host unencrypted.** A small build in the mount took 31.5 s in place of 49.7 s.
+- *`CARGO_BUILD_BUILD_DIR`, not `CARGO_TARGET_DIR`.* **Chosen by the orchestrator of the work, as this document recommended.** It was as fast (31.5 s and 31.1 s). Finished programs stay in `target/`, and `target-dir` of a project stays in force. Only programs that look into `target/*/deps` or `target/*/build` find nothing.
+- *`.pnpm-store/` is ignored.* **Chosen by the orchestrator, as this document recommended.** With host files off, pnpm puts its store into the workspace, where it was uploaded.
+- *Deleted at every unmount.* **Also if the local store is kept. Chosen by the orchestrator, as this document recommended.** The files are not encrypted, and nobody may ever mount that Space again. The price is an install and a full build after the next mount.
 - *A page of its own.* **Not a part of the build cache page.** The cache moves content between hosts and is optional, and this does neither.
 - *Encryption is given up for these files.* **The price of the speed.** The mount encrypts what it holds, and what is slow is writing into the mount.
 - *Before the build cache.* **It saves more, and the cache needs to know where `target/` is.**
 
 **Open questions**
 
-- *Should Cargo's build files go to the host too?* The intermediate files are then outside, and a small build in the mount took 31.5 s in place of 49.7 s. The price is that compiled code of the workspace lies on the disk unencrypted, and that programs which look into `target/*/deps` find nothing. **Recommended:** yes, with `CARGO_BUILD_BUILD_DIR` and not with `CARGO_TARGET_DIR`, which was proposed first. It is as fast, finished programs stay in `target/`, and `target-dir` of a project stays in force.
-- *Should `.pnpm-store/` be ignored by default?* With host files off, pnpm puts its store into the workspace, where it is uploaded. That is so today. **Recommended:** yes, add `**/.pnpm-store/` to the default patterns of `.spaceignore`, in a small change of its own.
-- *Should the files survive an unmount that keeps the local store?* A Space that is mounted again would then need no install. **Recommended:** no. They are not encrypted, and nobody may ever mount that Space again.
+- *Does it hold on macOS, and when a Mac and a Node take turns?* Neither was tried. **Recommended:** try both before pull request 2 is merged, and leave a tool off on macOS if it fails there.
+- *Are the choices that nobody was asked about right?* These are a store for each workspace, which downloads packages once more for each, no limit on the disk space, and the names `--no-host-files`, `KLEYA_HOST_DIR` and `scratch clean --host-files`. **Recommended:** yes to all. The first one keeps workspaces from running what others have built, and the size is shown.
