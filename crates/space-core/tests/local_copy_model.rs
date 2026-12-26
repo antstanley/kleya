@@ -35,6 +35,13 @@ struct Looked {
     named: Cell<u32>,
 }
 
+/// The name under which the store has a file with this content.
+fn name_of(store: &Store, content: u64) -> Option<String> {
+    let mut files = store.files.iter();
+    let found = files.find(|(_, (_, stored))| *stored == Content::Data(content));
+    found.map(|(path, _)| path.clone())
+}
+
 /// Check what a flush would now take from the store. `before` is the store from before the pass.
 /// A file that is not there must be one that the status names.
 fn check_flushable(pass: &Pass<'_>, before: &Store, looked: &Looked) {
@@ -49,6 +56,10 @@ fn check_flushable(pass: &Pass<'_>, before: &Store, looked: &Looked) {
             looked.found.set(looked.found.get() + 1);
         } else if is_named(ino) {
             looked.named.set(looked.named.get() + 1);
+            // Another file may have its name now, but the name does not go while the file waits.
+            let old = name_of(before, *content);
+            let is_left = old.is_none_or(|path| pass.store.files.contains_key(&path));
+            assert!(is_left, "the name of {ino} with {content} went too early");
         } else {
             // It is new, nobody waits for it, and the next pass finds it.
             let may_be_missed = pass.purpose == PassPurpose::Background && !before.has(*content);
@@ -176,13 +187,8 @@ fn a_crash_at_every_step_of_a_pass_is_repaired_by_the_next_one() {
 
 /// Files that had their only name taken by another one: content and that name.
 fn rotated(disk: &Disk, before: &Store) -> Vec<(u64, String)> {
-    let name_of = |content: u64| {
-        let mut files = before.files.iter();
-        let found = files.find(|(_, (_, stored))| *stored == Content::Data(content));
-        found.map(|(path, _)| path.clone())
-    };
     let renamed = disk.untouched.values().filter(|(_, times)| *times == 1);
-    let named = renamed.filter_map(|(content, _)| Some((*content, name_of(*content)?)));
+    let named = renamed.filter_map(|(content, _)| Some((*content, name_of(before, *content)?)));
     named.filter(|(_, path)| disk.at(path).is_some()).collect()
 }
 

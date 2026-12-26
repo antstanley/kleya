@@ -5,6 +5,8 @@ use space_core::local_copy::{DiskKind, DiskState, DiskTime, Found, Listing};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const WS: &str = "ws/";
+/// Another workspace, to which files are moved too.
+pub const OTHER_WS: &str = "wt/";
 pub const REPO: &str = "repo/";
 const NAMES: [&str; 4] = ["a", "b", "x", "y"];
 const BRANCHES: [&str; 4] = ["m", "n", "n/o", "p"];
@@ -95,7 +97,7 @@ impl Disk {
     }
 
     fn is_dir(&self, path: &str) -> bool {
-        matches!(path, "ws" | "repo")
+        matches!(path, "ws" | "wt" | "repo")
             || self
                 .at(path)
                 .is_some_and(|node| node.state.kind == DiskKind::Dir)
@@ -108,6 +110,10 @@ impl Disk {
             .take_while(|name| name.starts_with(&dir))
             .cloned()
             .collect()
+    }
+
+    fn in_workspaces(&self) -> Vec<String> {
+        [self.below("ws"), self.below("wt")].concat()
     }
 
     /// The names in one directory, as a listing reads them at one moment.
@@ -123,7 +129,7 @@ impl Disk {
         let files = self
             .nodes
             .iter()
-            .filter(|(path, node)| path.starts_with(WS) && node.state.kind == DiskKind::File);
+            .filter(|(path, node)| !path.starts_with(REPO) && node.state.kind == DiskKind::File);
         let (mut untouched, mut in_place) = (BTreeMap::new(), BTreeSet::new());
         for (path, node) in files {
             let Content::Data(content) = node.content else {
@@ -308,11 +314,11 @@ impl Disk {
     }
 
     fn plan_edit(&mut self, random: &mut Random) {
-        let there: Vec<String> = self.below("ws");
+        let there = self.in_workspaces();
         // Not too deep, so that names meet again and again.
         let is_open = |path: &&String| self.is_dir(path) && path.matches('/').count() < 3;
         let mut dirs: Vec<String> = there.iter().filter(is_open).cloned().collect();
-        dirs.push("ws".into());
+        dirs.extend(["ws".into(), "wt".into()]);
         let path = format!("{}/{}", random.pick(&dirs), random.pick(&NAMES));
         let old = if there.is_empty() {
             path.clone()
@@ -353,7 +359,7 @@ impl Disk {
 
     fn plan_rotation(&mut self, random: &mut Random) {
         let (dirs, files): (Vec<String>, Vec<String>) = self
-            .below("ws")
+            .in_workspaces()
             .into_iter()
             .partition(|path| self.is_dir(path));
         if !dirs.is_empty() && !files.is_empty() {
@@ -367,7 +373,7 @@ impl Disk {
         let name = format!("refs/heads/{}", random.pick(&BRANCHES));
         let path = format!("repo/.git/{name}");
         let refs = self.refs();
-        match random.below(8) {
+        match random.below(9) {
             0..=3 => {
                 let id = self.tick();
                 let is_blocked = refs.keys().any(|other| {
@@ -396,10 +402,32 @@ impl Disk {
                 self.waiting.push_back(Op::Remove(path));
             }
             5 | 6 => self.waiting.push_back(Op::PackRefs),
+            7 => self.plan_worktree(),
             _ => {
                 let id = self.tick();
                 self.waiting.push_back(Op::Repack(id));
             }
+        }
+    }
+}
+
+impl Disk {
+    /// Add a worktree with a submodule, or remove it.
+    fn plan_worktree(&mut self) {
+        let all = "repo/.git/worktrees";
+        if self.is_dir(all) {
+            let below = self.below(all).into_iter().rev().map(Op::Remove);
+            self.waiting.extend(below);
+            self.waiting.push_back(Op::Remove(all.into()));
+            return;
+        }
+        for dir in ["", "/w", "/w/modules"] {
+            self.waiting.push_back(Op::Mkdir(format!("{all}{dir}")));
+        }
+        for file in ["/w/HEAD", "/w/modules/s"] {
+            let content = Content::Data(self.tick());
+            self.waiting
+                .push_back(Op::Write(format!("{all}{file}"), content));
         }
     }
 }

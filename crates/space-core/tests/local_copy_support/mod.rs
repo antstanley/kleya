@@ -4,7 +4,7 @@
 pub mod disk;
 
 pub use super::shared_support::{for_seeds, Random};
-use disk::{relative, Content, Disk, REPO, WS};
+use disk::{relative, Content, Disk, OTHER_WS, REPO, WS};
 use space_core::{
     local_copy::{
         after_reading, compare, git_state_change, AfterReading, Change, Comparison, DiskKind,
@@ -103,7 +103,7 @@ pub struct Pass<'a> {
     unsteady: BTreeMap<&'static str, Vec<Change>>,
 }
 
-const TREES: [&str; 2] = [WS, REPO];
+const TREES: [&str; 3] = [WS, OTHER_WS, REPO];
 
 impl<'a> Pass<'a> {
     pub fn new(
@@ -176,10 +176,10 @@ impl<'a> Pass<'a> {
     }
 
     fn rules(&self, tree: &str) -> TreeRules<'_> {
-        if tree == WS {
-            TreeRules::Workspace(&self.ignore)
-        } else {
+        if tree == REPO {
             TreeRules::Repository
+        } else {
+            TreeRules::Workspace(&self.ignore)
         }
     }
 
@@ -256,10 +256,8 @@ impl<'a> Pass<'a> {
         for (path, found) in relative(REPO, files) {
             let is_object = self.rules(REPO).part(&path) == Part::Object || path == ".git";
             let Found::Seen(state) = found else { continue };
-            let known = self.store.noted(REPO);
-            let is_known = known
-                .get(&path)
-                .is_some_and(|n| !n.state.differs_from(&state));
+            let known = self.store.noted.get(REPO).and_then(|all| all.get(&path));
+            let is_known = known.is_some_and(|n| !n.state.differs_from(&state));
             if is_object && !is_known && !self.take(REPO, &Change { path, state })? {
                 return Ok(false);
             }
@@ -356,21 +354,24 @@ impl<'a> Pass<'a> {
         Ok(StepEnd::Done)
     }
 
+    /// Each step is done for all trees before the next one, because files move between them.
     fn list_again(&mut self) -> Step<StepEnd> {
         for tree in TREES {
             let compared = self.compare(tree)?;
             let unsteady = self.unsteady.remove(tree).unwrap_or_default().into_iter();
             let left = unsteady.filter(|change| !compared.has_seen(change.state.ino));
             self.unstored.insert(tree, left.collect());
-            let changes = self.proof(tree, &compared, |proof| proof.confirm_changes());
+            self.second.insert(tree, compared);
+        }
+        for tree in TREES {
+            let changes = self.proof(tree, |proof| proof.confirm_changes());
             for change in &changes.store {
                 self.take(tree, change)?;
             }
-            self.unstored
-                .entry(tree)
-                .or_default()
-                .extend(changes.deferred);
-            let dirs = self.proof(tree, &compared, |proof| proof.confirm_dirs());
+            self.defer(tree, changes.deferred);
+        }
+        for tree in TREES {
+            let dirs = self.proof(tree, |proof| proof.confirm_dirs());
             for change in &dirs.into_dirs {
                 self.tick()?;
                 self.store.remove(tree, &change.path);
@@ -379,49 +380,70 @@ impl<'a> Pass<'a> {
             for change in &dirs.below {
                 self.take(tree, change)?;
             }
-            self.unstored.entry(tree).or_default().extend(dirs.deferred);
-            self.second.insert(tree, compared);
+            self.defer(tree, dirs.deferred);
         }
         Ok(StepEnd::Done)
     }
 
-    fn proof<T>(&self, tree: &str, second: &Comparison, prove: impl Fn(Proof<'_>) -> T) -> T {
-        let noted = &self.store.noted(tree);
-        let unstored = self.unstored.get(tree).map_or(&[][..], Vec::as_slice);
+    fn defer(&mut self, tree: &'static str, changes: Vec<Change>) {
+        self.unstored.entry(tree).or_default().extend(changes);
+    }
+
+    fn proof<T>(&self, tree: &str, prove: impl Fn(Proof<'_>) -> T) -> T {
+        let noted = TREES.map(|tree| self.store.noted(tree));
+        let mut all = TREES.iter().zip(&noted).map(|(tree, noted)| {
+            let proof = Proof {
+                rules: self.rules(tree),
+                noted,
+                first: &self.first[tree],
+                second: &self.second[tree],
+                unstored: self.unstored.get(tree).map_or(&[][..], Vec::as_slice),
+                others: &[],
+            };
+            (*tree, proof)
+        });
+        let own = all.clone().find(|(name, _)| *name == tree).unwrap().1;
+        let others: Vec<_> = all
+            .by_ref()
+            .filter(|(name, _)| *name != tree)
+            .map(|(_, proof)| proof)
+            .collect();
         prove(Proof {
-            noted,
-            first: &self.first[tree],
-            second,
-            unstored,
+            others: &others,
+            ..own
         })
     }
 
     fn remove(&mut self, may_remove_objects: bool) -> Step<StepEnd> {
+        let mut read = BTreeMap::new();
         for tree in TREES {
-            let second = self.second[tree].clone();
-            let mut read = BTreeMap::new();
-            for change in second.turned.iter().filter(|c| !c.state.kind.is_dir()) {
+            let turned = self.second[tree].turned.clone();
+            for change in turned.iter().filter(|c| !c.state.kind.is_dir()) {
                 if let Some(file) = self.read(tree, change)? {
-                    read.insert(change.path.clone(), file);
+                    read.insert((tree, change.path.clone()), file);
                 }
             }
-            let last = self.proof(tree, &second, |proof| {
-                proof.confirm_removals(self.rules(tree), may_remove_objects)
-            });
+        }
+        let all = TREES.map(|tree| {
+            let last = self.proof(tree, |proof| proof.confirm_removals(may_remove_objects));
+            (tree, last)
+        });
+        for (tree, last) in all {
             for exchange in &last.into_files {
                 self.tick()?;
                 let path = &exchange.change.path;
                 for name in exchange.removed.iter().chain([path]) {
                     self.store.remove(tree, name);
                 }
-                let (change, content) = read.remove(path).expect("it was not read");
+                let file = read.remove(&(tree, path.clone()));
+                let (change, content) = file.expect("it was not read");
                 self.store.put(tree, &change, content);
             }
             for name in &last.remove {
                 self.tick()?;
                 self.store.remove(tree, name);
             }
-            self.unstored.entry(tree).or_default().extend(last.deferred);
+            self.defer(tree, last.deferred);
         }
         Ok(StepEnd::Done)
     }
