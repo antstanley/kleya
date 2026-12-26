@@ -38,5 +38,15 @@ async fn only_an_answer_that_stays_true_is_kept() {
             assert_eq!(answer.as_ref(), Some(&known));
         }
         assert_eq!(mounts.trials(), 3);
+        // Stopping the daemon is the way to have a repaired host tried again.
+        let stop = SpaceIpcRequest::Unmount {
+            ipc_version: IPC_VERSION_V1,
+            force: false,
+            offline: false,
+            discard: false,
+        };
+        let stopped = ipc_request(daemon.control_socket(), &stop).await.unwrap();
+        assert!(matches!(stopped, SpaceIpcResponse::Unmounted { .. }));
+        daemon.wait().await.unwrap();
     }
 }

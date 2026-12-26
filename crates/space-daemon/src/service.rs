@@ -696,12 +696,15 @@ impl SpaceDaemon {
 
     async fn handle_enroll_info(&self) -> Result<SpaceIpcResponse> {
         let endpoint_id = self.resolve_host_endpoint().await?;
+        // A trial can take seconds, in which a grant can end. The key is replaced then, and the
+        // earlier one would be of no use, so it is read afterwards.
+        let mount_support = Some(self.mount_support().await);
         Ok(SpaceIpcResponse::EnrollInfo {
             endpoint_id,
             member_public_key: self.member_signer.public_key().clone(),
             mlkem768_encaps_key_b64: self
                 .with_encapsulation_key(MlKem768KeyPair::encapsulation_key_b64)?,
-            mount_support: Some(self.mount_support().await),
+            mount_support,
         })
     }
 

@@ -79,6 +79,8 @@ pub struct FakeMounts {
     /// Whether a daemon that ended without unmounting has left its mount.
     left: AtomicBool,
     refuse_pages: AtomicBool,
+    /// Held by a test to keep a trial whether the host can mount from ending.
+    pub trying: tokio::sync::Mutex<()>,
     /// Held by a test to keep a write-back from beginning.
     pub writing_back: tokio::sync::Mutex<()>,
     /// Held by a test to keep an unmount from ending.
@@ -225,8 +227,9 @@ impl OsMounts for FakeMounts {
     }
 
     async fn mount_support(&self, _run_dir: &Path, _space: &SpaceName) -> MountSupport {
+        self.host().trials += 1;
+        let _ended = self.trying.lock().await;
         let mut host = self.host();
-        host.trials += 1;
         if host.support.is_empty() {
             return MountSupport::Yes;
         }
