@@ -244,6 +244,42 @@ fn a_harness_gets_only_its_servers() {
 }
 
 #[test]
+fn check_names_the_places_that_the_adapters_write() {
+    let (_, rendered) = rendered();
+    for harness in HarnessId::ALL {
+        let skill = format!("{}/review/SKILL.md", harness.skills_directory());
+        assert!(rendered.files.contains_key(&skill), "{harness}");
+        let table = rendered.tables.iter().find(|t| t.harness == harness);
+        match table {
+            Some(table) => assert_eq!(table.files[0], harness.servers_file()),
+            None => assert!(rendered.files.contains_key(harness.servers_file())),
+        }
+    }
+}
+
+#[test]
+fn a_harness_that_is_not_named_gets_nothing() {
+    let skill = tree(&[("SKILL.md", "---\nname: a\ndescription: d\n---\n")]);
+    for (harness, count) in [("codex", 1), ("claude-code", 2)] {
+        let manifest = serde_json::json!({
+            "version": 1,
+            "name": "team",
+            "harnesses": [harness],
+            "skills": { "a": { "path": "a" } },
+        });
+        let manifest: LibraryManifest = serde_json::from_value(manifest).unwrap();
+        let mut sources = LibrarySources::default();
+        let label = LibraryLabel::new("a").unwrap();
+        sources.skills.insert(label, skill.clone());
+        let (library, _) = assemble(&manifest, sources).unwrap();
+        let rendered = render(&library, &NodePaths::new("/h", "/s").unwrap()).unwrap();
+        // The shared directory is written for every Library.
+        assert!(rendered.files.contains_key(".agents/skills/a/SKILL.md"));
+        assert_eq!(rendered.files.len(), count, "{harness}");
+    }
+}
+
+#[test]
 fn directories_of_the_node_are_absolute_and_literal() {
     NodePaths::new("/home/my dev", "/s").unwrap();
     for bad in [

@@ -91,7 +91,7 @@ fn an_entry_is_one_skill_or_a_directory_of_skills() {
         files,
         [("skills/a/SKILL.md", false), ("skills/a/x/run.sh", true)]
     );
-    assert!(notes.is_empty());
+    assert_eq!(notes, Vec::new());
 
     let (a, b) = (skill("a"), skill("b"));
     // The directory does not decide the name.
@@ -391,6 +391,8 @@ fn the_manifest_is_checked() {
     }
 }
 
+type Build<'a> = &'a dyn Fn(usize) -> Result<(Library, Vec<Note>)>;
+
 #[test]
 fn every_count_is_bounded() {
     let servers = |count: usize| {
@@ -412,7 +414,6 @@ fn every_count_is_bounded() {
         all.extend((1..count).map(|at| (format!("f{at}"), file(""))));
         build(&json!({}), Some(all), None)
     };
-    type Build<'a> = &'a dyn Fn(usize) -> Result<(Library, Vec<Note>)>;
     let cases: [(usize, Build<'_>); 5] = [
         (LIBRARY_SERVERS_MAX, &servers),
         (LIBRARY_CREDENTIAL_VALUES_MAX, &credentials),
