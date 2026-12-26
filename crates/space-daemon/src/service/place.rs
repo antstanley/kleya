@@ -55,10 +55,10 @@ impl SpaceDaemon {
     /// if no store has to be moved for that.
     pub(super) async fn handle_use_store_dir(
         &self,
-        dir: Option<PathBuf>,
+        dir: Option<String>,
     ) -> Result<SpaceIpcResponse> {
         let _alone = self.attaching.lock().await;
-        let settled = self.settle(Setting::Is(dir)).await?;
+        let settled = self.settle(Setting::Is(dir.map(PathBuf::from))).await?;
         let shown = |place: &Path| place.display().to_string();
         Ok(SpaceIpcResponse::StorePlace {
             state: if settled.agrees() {

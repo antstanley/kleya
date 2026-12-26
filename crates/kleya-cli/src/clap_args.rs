@@ -575,6 +575,11 @@ pub enum SpaceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Move the local store of a Space on this host
+    Store {
+        #[command(subcommand)]
+        action: SpaceStoreCommand,
+    },
     /// Manage Space workspaces and exclusive leases
     Ws {
         #[command(subcommand)]
@@ -867,6 +872,22 @@ pub enum SpaceQuarantineCommand {
         /// Delete those as well
         #[arg(long)]
         discard_commits: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceStoreCommand {
+    /// Move the local store to the place that the configuration names
+    ///
+    /// The place is `store_dir` under `[spaces]` or `[spaces.<name>]`. The Space must not be
+    /// mounted: `kleya space unmount <name> --offline` keeps every edit in the store. The old
+    /// store is deleted once the new one is complete, compared and in use.
+    Move {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
     },
 }
 

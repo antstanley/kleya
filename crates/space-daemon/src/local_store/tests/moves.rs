@@ -98,6 +98,7 @@ fn answered(progress: &Progress) -> (StoreMoveState, String, u64, u64, Option<St
 
 #[test]
 fn a_store_is_moved_with_everything_in_it() {
+    use StoreMoveState::{Checking, Comparing, Copying, Deleting};
     for way in WAYS {
         let lab = Lab::new();
         leave_store_at(&lab, way.0);
@@ -122,7 +123,6 @@ fn a_store_is_moved_with_everything_in_it() {
         let (after, before) = (relative(after, way.1), relative(before, way.0));
         assert!(after.keys().eq(before.keys()), "{:?}", after.keys());
         assert!(after == before, "{way:?}");
-        use StoreMoveState::{Checking, Comparing, Copying, Deleting};
         assert_eq!(
             *seen.lock().unwrap(),
             [Checking, Copying, Comparing, Deleting]
@@ -393,7 +393,7 @@ fn without_a_store_only_the_place_is_recorded() {
     let (_, store_dir, _, total, _) = answered(&chosen);
     assert_eq!(Path::new(&store_dir), lab.at("usb/alpha"));
     assert_eq!(total, 0);
-    assert!(stores(&lab).is_empty());
+    assert_eq!(stores(&lab), [""; 0]);
     leave_edit(&lab.dir(), b"mine");
     assert_eq!(stores(&lab), ["usb"]);
 }

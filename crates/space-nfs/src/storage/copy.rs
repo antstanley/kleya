@@ -107,7 +107,7 @@ impl StoreFiles {
     /// Copy everything from the store `from` to the directory `to`, and sync it with its names
     /// below `to`. No file may be there yet.
     pub fn copy(&self, from: &Path, to: &Path, advance: &impl Advance) -> Result<()> {
-        assert!(from != to);
+        assert_ne!(from, to);
         for dir in &self.dirs {
             DirBuilder::new().mode(0o700).create(to.join(dir))?;
         }
@@ -261,7 +261,7 @@ mod tests {
         for name in ["store/upper/deep", "store/cache", "copy"] {
             fs::create_dir_all(dir.path().join(name)).unwrap();
         }
-        let of = |bytes: usize| (0..bytes).map(|at| (at % 251) as u8).collect::<Vec<_>>();
+        let of = |bytes: usize| (0..=250).cycle().take(bytes).collect::<Vec<u8>>();
         let files = BTreeMap::from([
             ("meta.redb", of(STORE_COPY_BUFFER_BYTES * 2 + 7)),
             ("store.json", of(90)),

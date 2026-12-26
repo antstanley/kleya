@@ -646,12 +646,8 @@ impl SpaceDaemon {
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
-            SpaceIpcRequest::UseStoreDir { dir, .. } => {
-                self.handle_use_store_dir(dir.map(PathBuf::from)).await
-            }
-            SpaceIpcRequest::MoveStore { dir, cancel, .. } => {
-                self.moves.handle(dir.map(PathBuf::from), cancel).await
-            }
+            SpaceIpcRequest::UseStoreDir { dir, .. } => self.handle_use_store_dir(dir).await,
+            SpaceIpcRequest::MoveStore { dir, cancel, .. } => self.moves.handle(dir, cancel).await,
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
                 state: self.leases.lease_state(&workspace),
             }),

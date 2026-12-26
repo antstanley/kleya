@@ -201,10 +201,10 @@ impl Moves {
     /// Answer one request.
     pub(crate) async fn handle(
         &self,
-        dir: Option<PathBuf>,
+        dir: Option<String>,
         cancel: bool,
     ) -> Result<SpaceIpcResponse> {
-        let Some(found) = self.find_or_begin(dir, cancel)? else {
+        let Some(found) = self.find_or_begin(dir.map(PathBuf::from), cancel)? else {
             let daemon = self.daemon.upgrade().ok_or_else(busy)?;
             let progress = Progress::new(daemon.shown_place());
             progress.show(StoreMoveState::Cancelled);

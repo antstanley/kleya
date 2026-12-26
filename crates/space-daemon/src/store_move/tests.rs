@@ -86,9 +86,12 @@ async fn is_given_up_after(pause: Duration) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn a_move_for_which_nobody_asks_is_given_up() {
-    let second = Duration::from_secs(1);
-    assert!(!is_given_up_after(ABANDONED - second).await);
-    assert!(is_given_up_after(ABANDONED + second).await);
+    let [less, more] = [
+        STORE_MOVE_ABANDONED_SECONDS - 1,
+        STORE_MOVE_ABANDONED_SECONDS + 1,
+    ];
+    assert!(!is_given_up_after(Duration::from_secs(less)).await);
+    assert!(is_given_up_after(Duration::from_secs(more)).await);
     // Exactly then.
     let last = Instant::now();
     let followers = |open| Followers { open, last };

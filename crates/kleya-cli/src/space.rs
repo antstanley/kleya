@@ -12,7 +12,7 @@ use crate::{
     cap::map_core_error,
     clap_args::{
         KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceCredsCommand, SpaceDaemonCommand,
-        SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
+        SpaceScratchCommand, SpaceStoreCommand, SpaceWsCommand, VcsModeArg,
     },
     envelope::{print_json_data, print_json_list},
     output, session,
@@ -71,6 +71,7 @@ mod quarantine;
 mod recover;
 mod sign_commit;
 mod status;
+mod store;
 mod unmount;
 
 pub(crate) use access::Change;
@@ -232,6 +233,9 @@ pub async fn run_space(
         SpaceCommand::Status { name, json } => {
             status::run_status(cfg, &parse_space_name(&name)?, json).await
         }
+        SpaceCommand::Store {
+            action: SpaceStoreCommand::Move { name, json },
+        } => store::run_move(cfg, &parse_space_name(&name)?, json, cancel).await,
         SpaceCommand::Ws { action } => run_space_ws(action, cancel).await,
         SpaceCommand::Attach {
             name,

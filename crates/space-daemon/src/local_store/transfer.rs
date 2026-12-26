@@ -48,12 +48,15 @@ struct Shown {
     has_switched: bool,
 }
 
+#[cfg(test)]
+pub(crate) type OnState = Box<dyn Fn(&Progress, StoreMoveState) + Send + Sync>;
+
 /// How far a move is, for whoever asks meanwhile, and whether it is to go on.
 pub(crate) struct Progress {
     shown: Mutex<Shown>,
     /// Called when a state begins.
     #[cfg(test)]
-    pub(crate) on_state: Box<dyn Fn(&Self, StoreMoveState) + Send + Sync>,
+    pub(crate) on_state: OnState,
 }
 
 fn stopped() -> SpaceError {

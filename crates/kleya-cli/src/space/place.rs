@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 /// How a daemon of an earlier version begins its answer to a request that it does not know. Its
 /// code alone would also stand for a place that cannot be used.
-const OLDER_REASON: &str = "invalid SpaceIpcRequest JSON: unknown variant";
+pub(super) const OLDER_REASON: &str = "invalid SpaceIpcRequest JSON: unknown variant";
 
 const STATUS: SpaceIpcRequest = SpaceIpcRequest::Status {
     ipc_version: IPC_VERSION_V1,
@@ -94,11 +94,9 @@ impl Setting {
 
     /// `kleya space <words>` with the same configuration.
     pub(super) fn command(&self, words: &str) -> String {
-        match &self.file {
-            Some(file) if self.needs_option => {
-                format!("kleya --config {} space {words}", quoted(file))
-            }
-            _ => format!("kleya space {words}"),
+        match self.option() {
+            Some(option) => format!("kleya {option} space {words}"),
+            None => format!("kleya space {words}"),
         }
     }
 
@@ -110,14 +108,33 @@ impl Setting {
         })
     }
 
-    fn request(&self) -> Result<SpaceIpcRequest> {
+    /// The option that another command needs to have the same configuration.
+    pub(super) fn option(&self) -> Option<String> {
+        let file = self.file.as_ref().filter(|_| self.needs_option);
+        file.map(|file| format!("--config {}", quoted(file)))
+    }
+
+    /// The directory as a request names it.
+    fn dir_text(&self) -> Result<Option<String>> {
         let text = |dir: &PathBuf| {
             let text = dir.to_str().map(str::to_owned);
             text.ok_or_else(|| invalid(format!("{} is not valid UTF-8", quoted(dir))))
         };
+        self.dir.as_ref().map(text).transpose()
+    }
+
+    fn request(&self) -> Result<SpaceIpcRequest> {
         Ok(SpaceIpcRequest::UseStoreDir {
             ipc_version: IPC_VERSION_V1,
-            dir: self.dir.as_ref().map(text).transpose()?,
+            dir: self.dir_text()?,
+        })
+    }
+
+    pub(super) fn move_request(&self, cancel: bool) -> Result<SpaceIpcRequest> {
+        Ok(SpaceIpcRequest::MoveStore {
+            ipc_version: IPC_VERSION_V1,
+            dir: self.dir_text()?,
+            cancel,
         })
     }
 }
@@ -350,7 +367,7 @@ pub(super) fn report_attached(
 }
 
 /// `volume '/', apfs, 212 GiB free`.
-fn describe(volume: &StoreVolume) -> String {
+pub(super) fn describe(volume: &StoreVolume) -> String {
     format!(
         "volume {}, {}, {} free",
         quoted(Path::new(&volume.mountpoint)),
@@ -360,7 +377,7 @@ fn describe(volume: &StoreVolume) -> String {
 }
 
 /// Say what a store on `volume` cannot rely on.
-fn warn_of_volume(volume: &StoreVolume) {
+pub(super) fn warn_of_volume(volume: &StoreVolume) {
     let mountpoint = quoted(Path::new(&volume.mountpoint));
     if volume.ignores_owners {
         output::hint(format_args!(
@@ -380,7 +397,23 @@ fn warn_of_volume(volume: &StoreVolume) {
 }
 
 /// `bytes` in the largest unit of which there is one, with a decimal below 100.
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
+    let (name, unit) = unit_of(bytes);
+    format!("{} {name}", in_units(bytes, unit))
+}
+
+/// `3.1 of 12.4 GiB`: both in the unit of `total`.
+pub(super) fn part(done: u64, total: u64) -> String {
+    let (name, unit) = unit_of(total);
+    format!(
+        "{} of {} {name}",
+        in_units(done, unit),
+        in_units(total, unit)
+    )
+}
+
+/// The largest unit of which `bytes` has one, and its size.
+fn unit_of(bytes: u64) -> (&'static str, u64) {
     const STEP: u64 = 1024;
     let units = [
         ("TiB", STEP.pow(4)),
@@ -388,15 +421,17 @@ fn size(bytes: u64) -> String {
         ("MiB", STEP.pow(2)),
         ("KiB", STEP),
     ];
-    match units.into_iter().find(|(_, unit)| bytes >= *unit) {
-        None => format!("{bytes} bytes"),
-        Some((name, unit)) if bytes / unit >= 100 => format!("{} {name}", bytes / unit),
-        // Rounded down, so that it never says there is more than there is.
-        Some((name, unit)) => {
-            let tenths = (bytes % unit) * 10 / unit;
-            format!("{}.{tenths} {name}", bytes / unit)
-        }
+    let found = units.into_iter().find(|(_, unit)| bytes >= *unit);
+    found.unwrap_or(("bytes", 1))
+}
+
+/// Rounded down, so that it never says there is more than there is.
+fn in_units(bytes: u64, unit: u64) -> String {
+    let whole = bytes / unit;
+    if unit == 1 || whole >= 100 {
+        return whole.to_string();
     }
+    format!("{whole}.{}", (bytes % unit) * 10 / unit)
 }
 
 fn state_dir() -> Result<PathBuf> {
