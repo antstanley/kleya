@@ -83,6 +83,14 @@ Every instance launched by `kleya-node-aws` is tagged `kleya:managed=true` and `
    ```
    `kleya launch --wait-bootstrap` must return `0` on the first boot, without a reboot of the Node. Check this on Amazon Linux 2023 before each release: no automated test covers the file modes of a real first boot.
 
+4. Check the coding harnesses of a newly launched Node. No automated test runs their real installers:
+   ```bash
+   kleya node exec e2e-smoke -- claude --version
+   kleya node exec e2e-smoke -- codex --version
+   kleya node exec e2e-smoke -- grep hasCompletedOnboarding .claude.json
+   kleya node exec e2e-smoke -- no-such-program      # 74, names the program and the PATH
+   ```
+
 ## Manual `kleyad` update and rollback
 
 Restart and rollback of `kleyad` depend on `kleyad.service`, which the automated tests do not run. Check both on a launched Node, with `kleyad` and `kleya-noded` built for it from a newer commit and with `kleya` and the local `kleyad` built from that same commit:

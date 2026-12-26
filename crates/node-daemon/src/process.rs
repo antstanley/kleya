@@ -103,6 +103,11 @@ impl Settings {
         Ok(Self { cwd, env })
     }
 
+    /// The directories in which a program without `/` in its name is sought.
+    fn search_path(&self) -> &str {
+        self.env.get("PATH").map_or("", String::as_str)
+    }
+
     /// Apply clean `current_dir` and `env_clear` + `envs` to a `tokio::process::Command`.
     pub fn configure(&self, cmd: &mut Command) {
         cmd.current_dir(&self.cwd).env_clear().envs(&self.env);
@@ -223,10 +228,35 @@ fn spawn_piped(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => failure("program not found"),
-            io::ErrorKind::PermissionDenied => failure("program is not executable"),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                start_failure(&argv[0], settings.search_path(), &settings.cwd)
+            }
             _ => e.into(),
         })
+}
+
+/// Why `program` did not start, with its name and, if it has no `/`, the `PATH` it was sought in.
+pub(crate) fn start_failure(program: &str, search_path: &str, cwd: &Path) -> kleya_core::Error {
+    use std::os::unix::fs::PermissionsExt as _;
+    debug_assert!(!program.is_empty(), "validate_argv has refused it");
+    let by_path = program.contains('/');
+    let candidates: Vec<PathBuf> = if by_path {
+        vec![cwd.join(program)]
+    } else {
+        let dirs = std::env::split_paths(search_path);
+        dirs.map(|dir| cwd.join(dir).join(program)).collect()
+    };
+    let found = candidates.iter().filter_map(|path| path.metadata().ok());
+    let mut files = found.filter(std::fs::Metadata::is_file).peekable();
+    if files.peek().is_none() {
+        let place = if by_path { "" } else { " in " };
+        let searched = if by_path { "" } else { search_path };
+        return failure(&format!("program '{program}' not found{place}{searched}"));
+    }
+    if files.any(|file| file.permissions().mode() & 0o111 != 0) {
+        return failure(&format!("program '{program}' could not be started"));
+    }
+    failure(&format!("program '{program}' is not executable"))
 }
 
 /// Bridged unidirectional streams for one pipe-mode child process.
@@ -389,7 +419,7 @@ fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result
     let child = pair
         .slave
         .spawn_command(cmd)
-        .map_err(|_| failure("PTY child failed to start"))?;
+        .map_err(|_| start_failure(&argv[0], settings.search_path(), &settings.cwd))?;
     let group = ProcessGroup::new(child.process_id())?;
     Ok(PtyChild {
         master: pair.master,
@@ -523,6 +553,55 @@ mod tests {
         let refused = Settings::resolve(home.path(), run, &machine, None);
         let reason = refused.err().map_or_default(|e| e.to_string());
         assert!(reason.contains("invalid runtime directory"), "{reason}");
+        Ok(())
+    }
+
+    fn reason(program: &str, search_path: &str, cwd: &Path) -> String {
+        start_failure(program, search_path, cwd).to_string()
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_is_named_with_the_directories_searched() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("bin/folder"))?;
+        std::fs::write(cwd.join("bin/plain"), "text")?;
+        std::fs::set_permissions(cwd.join("bin/plain"), PermissionsExt::from_mode(0o644))?;
+        std::fs::write(cwd.join("bin/orphan"), "#!/no/such/interpreter\n")?;
+        std::fs::set_permissions(cwd.join("bin/orphan"), PermissionsExt::from_mode(0o755))?;
+
+        for (program, expected) in [
+            ("codex", "program 'codex' not found in /none:bin"),
+            ("folder", "program 'folder' not found in /none:bin"),
+            ("./codex", "program './codex' not found"),
+            ("/none/codex", "program '/none/codex' not found"),
+            ("plain", "program 'plain' is not executable"),
+            ("bin/plain", "program 'bin/plain' is not executable"),
+            ("orphan", "program 'orphan' could not be started"),
+        ] {
+            let got = reason(program, "/none:bin", cwd);
+            assert!(got.ends_with(expected), "{program}: {got}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_modes_name_a_missing_program() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let machine = RemoteMachine::parse(br#"{"version":1,"env":{"PATH":"/none"}}"#)?;
+        let settings = Settings::resolve(home.path(), Path::new("/run/kleya"), &machine, None)?;
+        let argv = ["codex".to_owned(), "exec".to_owned()];
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let piped = spawn_piped(&settings, &argv, false).err();
+        let pty = spawn_pty(&settings, &argv, size).err();
+        for error in [piped, pty] {
+            let text = error.map_or_default(|e| e.to_string());
+            assert!(
+                text.ends_with("program 'codex' not found in /none"),
+                "{text}"
+            );
+        }
         Ok(())
     }
 

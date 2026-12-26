@@ -69,6 +69,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags every instance with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
+- **Tools:** The first boot installs zsh, tmux, Git, GitHub CLI, Rust, Node.js, Python, uv, `jj` and the coding harnesses Claude Code and Codex. If Codex cannot be installed, the Node becomes ready without it, and `/var/log/cloud-init-output.log` has a warning. To add another harness, install it with a job (`kleya node apply`) into `~/.local/bin`, which is on the `PATH` of every program that Kleya starts.
 - **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
 
@@ -291,6 +292,7 @@ kleya connect dev
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
 - A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
+- If the program does not exist on the Node, the error names it and the directories that were searched: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.

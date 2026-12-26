@@ -314,7 +314,7 @@ A new section after this one:
 > | `RemoteMachine.env`, then `RemoteJob.env` | As configured |
 > | Secrets of the command | Those of `--preset` and `required_presets`, for a program, a shell, a terminal adapter or every step of a job. If they have a variable of the `agent` preset, the other variables of that preset are removed, so that a program never has two logins |
 >
-> If a program is not found, the reason names it and the `PATH`: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
+> If a program is not found, the reason names it and the `PATH`: `program 'codex' not found in /home/ec2-user/.local/bin:…`. A program that was named with a `/` is not sought there, and the reason has no `PATH`. Pipes, a PTY, the steps of a job and a remote `TerminalAdapter` give the same reason.
 
 ### `.specs/nodes/specs/01-protocol-and-readiness.md` → Replay protection, start semantics and readiness (Add)
 
@@ -348,7 +348,7 @@ Current text:
 
 Becomes:
 
-> installs zsh, GitHub CLI, tmux, Rust, Node, jj, Python, uv, Claude Code, Codex, and optionally `xterm-ghostty` terminfo via `tic`. It sets `hasCompletedOnboarding` in `~/.claude.json` and keeps the other fields, which the installer of Claude Code may have written, because Claude Code otherwise shows its login screen even if the environment has a token. If the installer of Codex or this setting fails, the bootstrap goes on and writes a warning to its log. Another harness is installed by a `RemoteJob` into `~/.local/bin`, which is on the `PATH` of programs.
+> installs zsh, GitHub CLI, tmux, Rust, Node, jj, Python, uv, Claude Code, Codex, and optionally `xterm-ghostty` terminfo via `tic`. It sets `hasCompletedOnboarding` in `~/.claude.json` and keeps the other fields, which the installer of Claude Code may have written, because Claude Code otherwise shows its login screen even if the environment has a token. If the installer of Codex fails or takes longer than five minutes, or this setting fails, the bootstrap goes on and writes a warning to its log. Another harness is installed by a `RemoteJob` into `~/.local/bin`, which is on the `PATH` of programs.
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Unattended commit signing (`git` and `jj`) (Modify)
 
@@ -996,7 +996,7 @@ The limits are in `limits.rs` of `kleya-core`, with compile-time assertions that
 - `claude setup-token` gives a token that is valid for one year, works with a subscription, and is read from `CLAUDE_CODE_OAUTH_TOKEN`, as the documentation of Claude Code says. It is not read with `--bare`.
 - `hasCompletedOnboarding` is not documented. If a later version ignores it, the interactive program shows its login screen again, and `claude -p` still works.
 - `codex exec` reads `CODEX_API_KEY`, as its [documentation](https://learn.chatgpt.com/docs/non-interactive-mode) says. The interactive Codex is not named there. It needs `codex login --device-auth` on the Node, which is in beta and stores a login in `~/.codex/auth.json` there.
-- The installer of Codex puts the program into `~/.local/bin`. Pull request 5 checks this on a Node.
+- The installer of Codex puts the program into `~/.local/bin`. Checked with Codex 0.180.0 on Amazon Linux 2023 for pull request 5.
 - The login Keychain of macOS stays unlocked while the screen is locked or the operator is away, and gives an item to the `kleya` that stored it without a question. Pull request 9 checks this on a Mac, also after an update of `kleya`.
 
 **Decisions**

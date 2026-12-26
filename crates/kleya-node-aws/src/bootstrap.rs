@@ -375,6 +375,7 @@ mod tests {
     use crate::config::ReleaseArtifacts;
     use kleya_core::{limits::USER_DATA_BASE64_BYTES_MAX, model::market::MarketKind};
     use serde_json::json;
+    use std::io::Write as _;
 
     fn sample_pin(name: &str, scheme: &str) -> ArtifactPin {
         ArtifactPin {
@@ -455,6 +456,116 @@ mod tests {
             render_install_section(&spec, &sample_cfg("https", false, false), false, false)
                 .unwrap();
         insta::assert_snapshot!("install_fingerprint_nodes_only", install_only);
+        insta::assert_snapshot!("user_setup", user_setup(&script));
+    }
+
+    /// What the bootstrap runs as the development user.
+    fn user_setup(script: &str) -> &str {
+        script.split("KLEYA_USER_SETUP").nth(1).unwrap()
+    }
+
+    /// Run the steps for the coding harnesses in `home`, as the bootstrap does: from stdin, with
+    /// `-e` and `pipefail`. `claude` and `codex` are what `curl` gives for their installers.
+    fn install_harnesses(home: &std::path::Path, claude: &str, codex: &str) -> (bool, String) {
+        use std::{os::unix::fs::PermissionsExt as _, process::Stdio};
+        let bin = home.join("stubs");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*//claude.ai/*) {claude} ;;\n*//chatgpt.com/*) {codex} ;;\n\
+             *) exit 9 ;;\nesac\n"
+        );
+        for (name, text) in [
+            ("curl", curl.as_str()),
+            ("timeout", "#!/bin/sh\nshift\nexec \"$@\"\n"),
+        ] {
+            std::fs::write(bin.join(name), text).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join(name), mode).unwrap();
+        }
+        let cfg = sample_cfg("https", false, false);
+        let spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
+        let script = render_node_bootstrap(&spec, &cfg).unwrap();
+        let steps = user_setup(&script)
+            .split("# Coding harnesses.")
+            .nth(1)
+            .unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let mut bash = std::process::Command::new("/bin/bash")
+            .env("HOME", home)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = format!("set -exo pipefail\n#{steps}\ntouch \"$HOME/finished\"\n");
+        bash.stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = bash.wait_with_output().unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        let finished = output.status.success() && home.join("finished").exists();
+        (finished, log)
+    }
+
+    fn claude_settings(home: &std::path::Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(home.join(".claude.json")).unwrap()).unwrap()
+    }
+
+    const CODEX_WARNING: &str = "\nkleya: warning: Codex was not installed\n";
+    const CLAUDE_WARNING: &str = "\nkleya: warning: Claude Code will show its first start\n";
+
+    #[test]
+    fn the_harnesses_are_installed_and_claude_code_keeps_its_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = r#"echo 'echo "{\"installMethod\":\"native\"}" >~/.claude.json'"#;
+        let codex =
+            r#"echo 'mkdir -p ~/.local/bin; echo "$CODEX_NON_INTERACTIVE" >~/.local/bin/codex'"#;
+        let (finished, log) = install_harnesses(home.path(), claude, codex);
+        assert!(finished, "{log}");
+        assert!(
+            !log.contains(CODEX_WARNING) && !log.contains(CLAUDE_WARNING),
+            "{log}"
+        );
+        let expected = json!({"installMethod": "native", "hasCompletedOnboarding": true});
+        assert_eq!(claude_settings(home.path()), expected);
+        let installed = std::fs::read_to_string(home.path().join(".local/bin/codex")).unwrap();
+        assert_eq!(installed, "1\n");
+    }
+
+    #[test]
+    fn a_codex_installer_that_fails_leaves_a_ready_node() {
+        for codex in ["exit 22", "echo 'exit 1'"] {
+            let home = tempfile::tempdir().unwrap();
+            let (finished, log) = install_harnesses(home.path(), "echo true", codex);
+            assert!(finished && log.contains(CODEX_WARNING), "{codex}: {log}");
+            assert!(!log.contains(CLAUDE_WARNING), "{log}");
+            let expected = json!({"hasCompletedOnboarding": true});
+            assert_eq!(claude_settings(home.path()), expected);
+        }
+    }
+
+    #[test]
+    fn claude_settings_that_cannot_be_read_stay_and_the_bootstrap_goes_on() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = "echo 'echo damaged >~/.claude.json'";
+        let (finished, log) = install_harnesses(home.path(), claude, "echo true");
+        assert!(finished && log.contains(CLAUDE_WARNING), "{log}");
+        assert!(!log.contains(CODEX_WARNING), "{log}");
+        let kept = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
+        assert_eq!(kept, "damaged\n");
+    }
+
+    #[test]
+    fn a_claude_code_installer_that_fails_ends_the_bootstrap() {
+        let home = tempfile::tempdir().unwrap();
+        let (finished, log) = install_harnesses(home.path(), "exit 22", "echo true");
+        assert!(
+            !finished && !home.path().join(".claude.json").exists(),
+            "{log}"
+        );
     }
 
     /// The `cloud-init` probe of `kleya-noded` needs this order: during a later boot, the record
