@@ -9,6 +9,7 @@
 
 examine_globs = [
     "crates/kleya-cli/src/space/grants.rs",
+    "crates/kleya-cli/src/update/first_boot.rs",
     "crates/kleya-core/src/model/**/*.rs",
     "crates/kleya-core/src/parsed_config.rs",
     "crates/kleya-core/src/config.rs",

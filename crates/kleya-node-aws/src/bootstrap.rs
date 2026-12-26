@@ -558,13 +558,12 @@ mod tests {
 
     /// A digest that compresses as badly as a real one, and differs for each name.
     fn digest_of(name: &str) -> String {
-        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-        let part = |i: u8| {
-            let mut hasher = DefaultHasher::new();
-            (i, name).hash(&mut hasher);
-            format!("{:016x}", hasher.finish())
+        let mix = |state: u64, byte: u8| {
+            let mixed = (state ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            mixed ^ (mixed >> 29)
         };
-        (0..4).map(part).collect()
+        let part = |start: u64| format!("{:016x}", name.bytes().fold(start, mix));
+        (1..=4).map(part).collect()
     }
 
     /// The binaries of a release for both targets, each with a digest of its own.

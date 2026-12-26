@@ -744,7 +744,7 @@ fn completions_and_the_configuration_are_printed_as_they_are() {
     let host = Host::new();
     let note = "\u{9b}31m\u{202e}";
     let config = fs::read_to_string(&host.cfg_path).unwrap();
-    let config = format!("{config}[providers.mock]\nnote = \"{note}\"\n");
+    let config = format!("{config}note = \"{note}\"\n");
     fs::write(&host.cfg_path, config).unwrap();
     let (code, out, err) = shown(host.command(&["config", "show"]).output().unwrap());
     assert_eq!(code, 0, "{err}");
