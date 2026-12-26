@@ -203,14 +203,14 @@ async fn a_disk_or_market_that_is_not_possible_makes_no_call() {
         wrong.disk_gib = Some(gib);
         let err = launch(&fake, &wrong, &cfg).await.unwrap_err();
         assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid, "{gib}");
-        assert!(fake.calls().is_empty());
+        assert_eq!(fake.calls(), Vec::new());
     }
     cfg.market = MarketKind::OnDemand;
     cfg.spot_type = Some(SpotType::OneTime);
     let fake = FakeEc2::default();
     let err = launch(&fake, &spec(), &cfg).await.unwrap_err();
     assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::new());
 }
 
 #[tokio::test]

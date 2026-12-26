@@ -38,9 +38,8 @@ async fn check_disk_and_tags(ec2: &aws_sdk_ec2::Client, instance_id: &str) {
         .build();
     let volumes = ec2.describe_volumes().filters(attached).send().await;
     let volumes = volumes.expect("describe volumes");
-    let [root] = volumes.volumes() else {
-        panic!("expected one volume, got {:?}", volumes.volumes());
-    };
+    assert_eq!(volumes.volumes().len(), 1, "{:?}", volumes.volumes());
+    let root = &volumes.volumes()[0];
     assert_eq!(root.size(), Some(20));
     let instances = ec2.describe_instances().instance_ids(instance_id);
     let instances = instances.send().await.expect("describe the instance");

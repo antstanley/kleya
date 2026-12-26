@@ -685,7 +685,7 @@ fn capacity_and_quota_have_exit_codes_of_their_own() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(status), "{code}: {stderr}");
         assert!(stderr.contains("the reason of AWS"), "{stderr}");
-        assert!(out.stdout.is_empty());
+        assert_eq!(out.stdout, b"");
     }
 }
 
