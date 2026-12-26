@@ -30,6 +30,33 @@ fn pin(name: &str) -> ArtifactPin {
     }
 }
 
+/// Check the size of the root disk, and the tags of the instance and of that disk.
+async fn check_disk_and_tags(ec2: &aws_sdk_ec2::Client, instance_id: &str) {
+    let attached = aws_sdk_ec2::types::Filter::builder()
+        .name("attachment.instance-id")
+        .values(instance_id)
+        .build();
+    let volumes = ec2.describe_volumes().filters(attached).send().await;
+    let volumes = volumes.expect("describe volumes");
+    let [root] = volumes.volumes() else {
+        panic!("expected one volume, got {:?}", volumes.volumes());
+    };
+    assert_eq!(root.size(), Some(20));
+    let instances = ec2.describe_instances().instance_ids(instance_id);
+    let instances = instances.send().await.expect("describe the instance");
+    let instance = &instances.reservations()[0].instances()[0];
+    for tags in [root.tags(), instance.tags()] {
+        for (key, value) in [
+            ("Name", "floci-node-test"),
+            ("kleya:managed", "true"),
+            ("kleya:transport", "iroh"),
+        ] {
+            let found = tags.iter().find(|tag| tag.key() == Some(key));
+            assert_eq!(found.and_then(|tag| tag.value()), Some(value), "{key}");
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires KLEYA_TEST_FLOCI=1 and a running floci endpoint"]
 async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
@@ -82,7 +109,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         delivery_key: None,
         instance_type: None,
         market: Some(MarketKind::OnDemand),
-        disk_gib: None,
+        disk_gib: Some(20),
         enabled_capabilities: vec!["nodes".into()],
         dry_run: false,
         provider_config: json!({}),
@@ -94,6 +121,8 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
     };
     assert_eq!(node.name.as_deref(), Some("floci-node-test"));
     assert!(node.managed);
+
+    check_disk_and_tags(&ec2, node.node_id.as_str()).await;
 
     let described = provider.describe(&node.node_id).await.expect("describe");
     assert_eq!(described.node_id, node.node_id);
