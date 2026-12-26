@@ -124,6 +124,8 @@ pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
 /// Time since the last change of a flushed file after which its local extents are given up, in
 /// seconds.
 pub const RECLAIM_QUIET_SECONDS: u64 = 600;
+/// Longest time that `kleya space init` waits for each of its two worker requests, in seconds.
+pub const INIT_WORKER_SECONDS: u64 = 60;
 /// Interval at which a holder checks each of its stored leases, and limit on one check, in
 /// seconds.
 pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;

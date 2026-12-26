@@ -499,27 +499,27 @@ pub struct SpaceInitArgs {
     /// S3 bucket name
     #[arg(long)]
     pub bucket: String,
-    /// Optional key prefix within the bucket
-    #[arg(long, default_value = "")]
-    pub prefix: String,
+    /// Optional key prefix within the bucket. Nothing of another Space may be there
+    #[arg(long)]
+    pub prefix: Option<String>,
     /// Optional custom S3-compatible endpoint URL
     #[arg(long)]
     pub endpoint_url: Option<String>,
     /// Optional S3 region name
     #[arg(long)]
     pub region: Option<String>,
-    /// Keyring backend storing the root KeyEnvelope
-    #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
-    pub key_store: KeyStoreArg,
+    /// Keyring backend storing the root KeyEnvelope [default: file]
+    #[arg(long, value_enum)]
+    pub key_store: Option<KeyStoreArg>,
     /// Selector required when --key-store op is used
     #[arg(long)]
     pub key_selector: Option<String>,
-    /// Enabled VCS mode for this Space
-    #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
-    pub vcs: VcsModeArg,
-    /// Local NVMe cache LRU budget in GiB
-    #[arg(long, default_value_t = 20)]
-    pub cache_max_gib: u32,
+    /// Enabled VCS mode for this Space [default: both]
+    #[arg(long, value_enum)]
+    pub vcs: Option<VcsModeArg>,
+    /// Local NVMe cache LRU budget in GiB [default: 20]
+    #[arg(long)]
+    pub cache_max_gib: Option<u32>,
     /// Disable unattended per-(workspace, epoch) commit signing
     #[arg(long)]
     pub no_commit_signing: bool,
@@ -529,6 +529,9 @@ pub struct SpaceInitArgs {
     /// Default commit author email
     #[arg(long)]
     pub author_email: Option<String>,
+    /// The file of the global `--config`, for the commands that messages print.
+    #[arg(skip)]
+    pub config_file: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]

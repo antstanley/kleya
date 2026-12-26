@@ -6,7 +6,10 @@ use aws_credential_types::Credentials;
 use aws_sdk_s3::{
     config::{BehaviorVersion, Region},
     error::SdkError,
-    operation::get_object::{GetObjectError, GetObjectOutput},
+    operation::{
+        get_object::{GetObjectError, GetObjectOutput},
+        list_objects_v2::ListObjectsV2Output,
+    },
     primitives::{ByteStream, DateTime},
     types::Object,
     Client,
@@ -21,6 +24,10 @@ use space_core::{
 };
 
 const S3_PROVIDER: &str = "s3";
+
+/// Pages without an object after which a listing of the first ones is given up. A bucket with
+/// versions can have such pages where many objects were deleted.
+const EMPTY_PAGES_MAX: usize = 100;
 
 /// S3-compatible object store adapter implementing [`ObjectStore`].
 #[derive(Debug, Clone)]
@@ -126,6 +133,40 @@ impl S3ObjectStore {
         }
     }
 
+    async fn first_page(
+        &self,
+        full_prefix: &str,
+        max: usize,
+        continuation: Option<String>,
+    ) -> Result<ListObjectsV2Output> {
+        let max_keys = i32::try_from(max).unwrap_or(i32::MAX);
+        let request = self.client.list_objects_v2().bucket(&self.bucket);
+        let request = request.prefix(full_prefix).max_keys(max_keys);
+        let sent = request.set_continuation_token(continuation).send().await;
+        sent.map_err(|err| bad_response(explained(&err)))
+    }
+
+    /// The first `max` entries of a page. One that was not asked for makes the page unusable.
+    fn first_listed(
+        &self,
+        contents: &[Object],
+        full_prefix: &str,
+        max: usize,
+    ) -> Result<Vec<ObjectMeta>> {
+        let mut out = Vec::new();
+        for object in contents {
+            let is_wanted = object.key().is_some_and(|key| key.starts_with(full_prefix));
+            let listed = self.listed(object)?.filter(|_| is_wanted);
+            out.push(listed.ok_or_else(|| {
+                bad_response("S3 listing has an object that was not asked for".into())
+            })?);
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out.truncate(max);
+        assert!(out.len() <= max);
+        Ok(out)
+    }
+
     /// Convert one entry of a listing. An entry that lacks a field makes the listing unusable.
     fn listed(&self, object: &Object) -> Result<Option<ObjectMeta>> {
         let raw_key = object
@@ -228,6 +269,28 @@ fn service_error_code<E: aws_smithy_types::error::metadata::ProvideErrorMetadata
         SdkError::ServiceError(se) => se.err().code(),
         _ => None,
     }
+}
+
+/// What a failed request says to the operator: the code of the store, or each cause in turn.
+///
+/// The error of the SDK itself is only `service error` or `dispatch failure`.
+fn explained<E>(err: &SdkError<E, aws_smithy_runtime_api::http::Response>) -> String
+where
+    E: aws_smithy_types::error::metadata::ProvideErrorMetadata + std::error::Error + 'static,
+{
+    if let Some(status) = http_status(err) {
+        return service_error_code(err).map_or_else(
+            || format!("HTTP status {status}"),
+            |code| format!("{code} (HTTP status {status})"),
+        );
+    }
+    let mut said = err.to_string();
+    let mut cause = std::error::Error::source(err);
+    while let Some(err) = cause {
+        said = format!("{said}: {err}");
+        cause = err.source();
+    }
+    said
 }
 
 /// The reply to a range request while it arrives.
@@ -504,6 +567,28 @@ impl ObjectStore for S3ObjectStore {
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+
+    async fn list_first(&self, prefix: &str, max: usize) -> Result<Vec<ObjectMeta>> {
+        let full_prefix = self.full_list_prefix(prefix)?;
+        let mut continuation = None;
+        for _ in 0..EMPTY_PAGES_MAX {
+            let page = self.first_page(&full_prefix, max, continuation.take());
+            let page = page.await?;
+            if !page.contents().is_empty() {
+                return self.first_listed(page.contents(), &full_prefix, max);
+            }
+            if page.is_truncated() != Some(true) {
+                return Ok(Vec::new());
+            }
+            let next = page.next_continuation_token().map(ToOwned::to_owned);
+            continuation = Some(next.ok_or_else(|| {
+                bad_response(format!("S3 listing of '{prefix}' stops before its end"))
+            })?);
+        }
+        Err(bad_response(format!(
+            "S3 listing of '{prefix}' has {EMPTY_PAGES_MAX} pages without an object and goes on"
+        )))
     }
 }
 

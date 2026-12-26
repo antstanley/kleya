@@ -246,6 +246,26 @@ pub mod s3_keys {
         WorkspaceName,
     };
 
+    /// Every name that a Space has directly below its prefix. One that ends in `/` stands for all
+    /// objects under it, and any other for exactly this object.
+    ///
+    /// A prefix without any of them is empty, whatever else is there. `init` depends on it, so a
+    /// new kind of object needs its name here. The names of earlier releases stay.
+    pub const SPACE_LAYOUT_NAMES: [&str; 12] = [
+        manifest(),
+        access(),
+        ACCESS_HELD_PREFIX,
+        "roots/",
+        PEERS_PREFIX,
+        "leases/",
+        "refs/",
+        "grants/",
+        "commits/",
+        "quarantine/",
+        "snapshots/",
+        "packlets/",
+    ];
+
     /// Prefix of the presence records.
     pub const PEERS_PREFIX: &str = "peers/";
 
@@ -370,5 +390,73 @@ pub mod s3_keys {
     #[must_use]
     pub fn packlet(digest: &Blake3Digest) -> String {
         format!("packlets/{digest}.spack")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::LayoutName;
+
+    /// Every function of [`s3_keys`] that makes a key, with one that it has made.
+    fn every_key() -> Vec<(&'static str, String)> {
+        let keys = SpaceDomainKeys::derive_from_master(&[7; AEAD_KEY_BYTES], KeyId::FIRST);
+        let endpoint = IrohEndpointId::from_bytes([1; 32]);
+        let digest = Blake3Digest::hash(b"content");
+        let workspace = WorkspaceName::new("main").unwrap();
+        let op = OpId::new("ab".repeat(64)).unwrap();
+        let claim = ClaimName::new("task").unwrap();
+        let root = |slice| s3_keys::slice_root(slice).unwrap().to_owned();
+        vec![
+            ("access", s3_keys::access().into()),
+            ("access_held", s3_keys::access_held(&KeyId::FIRST)),
+            ("manifest", s3_keys::manifest().into()),
+            ("slice_root", root(SliceKind::UnionCas)),
+            ("slice_root", root(SliceKind::Coord)),
+            ("peer_presence", s3_keys::peer_presence(&keys, &endpoint)),
+            (
+                "workspace_lease",
+                s3_keys::workspace_lease(&keys, &workspace),
+            ),
+            ("op_head", s3_keys::op_head(&keys, &op)),
+            ("claim", s3_keys::claim(&keys, &claim)),
+            ("git_lock", s3_keys::git_lock().into()),
+            ("grants_current", s3_keys::grants_current().into()),
+            ("commit_cert", s3_keys::commit_cert(&keys, &digest)),
+            ("commit_sig", s3_keys::commit_sig(&keys, &digest)),
+            (
+                "quarantine",
+                s3_keys::quarantine(&keys, &workspace, 1, &endpoint),
+            ),
+            ("snapshot", s3_keys::snapshot(&digest)),
+            ("packlet", s3_keys::packlet(&digest)),
+        ]
+    }
+
+    #[test]
+    fn every_kind_of_object_makes_a_prefix_one_in_use() {
+        let made = every_key();
+        for (function, key) in &made {
+            assert!(LayoutName::all().any(|name| name.covers(key)), "{function}");
+        }
+        for name in LayoutName::all() {
+            assert!(made.iter().any(|(_, key)| name.covers(key)), "{name}");
+        }
+        // A new function of the module has to be in the list above.
+        let source = include_str!("kdf.rs");
+        let (_, module) = source.split_once("pub mod s3_keys {").unwrap();
+        let (module, _) = module.split_once("\n}\n").unwrap();
+        let functions = module.lines().filter_map(|line| {
+            let line = line.trim_start().strip_prefix("pub ")?;
+            let name = line
+                .strip_prefix("const ")
+                .unwrap_or(line)
+                .strip_prefix("fn ")?;
+            name.split(['(', '<']).next()
+        });
+        let missing: Vec<_> = functions
+            .filter(|name| !made.iter().any(|(function, _)| function == name))
+            .collect();
+        assert_eq!(missing, ["parse_access_held"]);
     }
 }

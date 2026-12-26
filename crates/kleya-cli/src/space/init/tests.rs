@@ -278,3 +278,29 @@ fn the_advice_knows_the_keychain() {
     );
     assert!(!unconfigured.contains("directory"), "{unconfigured}");
 }
+
+/// A worker that answers after `answer_after`, and whether `init` still waited for it.
+async fn is_waited_for(answer_after: Duration) -> bool {
+    let answer = async {
+        tokio::time::sleep(answer_after).await;
+        Ok(())
+    };
+    match in_time(answer).await {
+        Ok(()) => true,
+        Err(late) => {
+            assert_eq!(crate::exit_code::code_for(&late), 74);
+            assert!(late.to_string().contains("no answer within 60 s"), "{late}");
+            false
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_has_a_minute_to_answer() {
+    let limit = Duration::from_secs(INIT_WORKER_SECONDS);
+    let step = Duration::from_millis(1);
+    assert!(is_waited_for(limit - step).await);
+    // At the limit itself the answer is there, and counts.
+    assert!(is_waited_for(limit).await);
+    assert!(!is_waited_for(limit + step).await);
+}

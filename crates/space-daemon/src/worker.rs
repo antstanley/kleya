@@ -1,4 +1,4 @@
-//! One-shot, unmounted `kleya-spaced worker` operations (`init`, `gc`, `recover`, `members`,
+//! One-shot, unmounted `kleya-spaced worker` operations (`init-check`, `init`, `gc`, `recover`, `members`,
 //! `revoke`, `rotate-keys`, `verify-commit`).
 //!
 //! Reads one [`WorkerRequest`] JSON document from stdin and writes one [`WorkerResponse`]
@@ -6,6 +6,7 @@
 
 use crate::{
     gc::run_gc,
+    prefix::first_in_use,
     records::{
         put_sealed, read_commit_object, verify_commit_object, S3CommitRecords, MANIFEST_AAD,
     },
@@ -21,7 +22,7 @@ use space_core::{
     limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
-        SpaceConfig, SpaceManifest,
+        InitState, SpaceConfig, SpaceManifest,
     },
     ports::{ObjectStore, PutCondition},
     Result, SpaceError,
@@ -125,6 +126,9 @@ pub async fn execute_worker(
     req.validate()?;
     let store = store_override.as_ref();
     match req {
+        WorkerRequest::InitCheck { config, subkeys } => {
+            run_init_check(&config, &subkeys, store).await
+        }
         WorkerRequest::Init {
             config,
             manifest,
@@ -248,13 +252,28 @@ async fn run_opened(
                 Some(plan) => repair_roots(&context, &request, authority, plan).await,
             }
         }
-        WorkerRequest::Init { .. }
+        WorkerRequest::InitCheck { .. }
+        | WorkerRequest::Init { .. }
         | WorkerRequest::AccessRead { .. }
         | WorkerRequest::AccessSearch { .. }
         | WorkerRequest::AccessReplace { .. } => Err(SpaceError::Validation {
             reason: "this request does not start from the current access record".into(),
         }),
     }
+}
+
+/// Say what is in the prefix, without a change to it.
+async fn run_init_check(
+    config: &SpaceConfig,
+    subkeys: &AttachSubkeys,
+    store_override: Option<&Arc<dyn ObjectStore>>,
+) -> Result<WorkerResponse> {
+    check_root_key(config, subkeys)?;
+    let store = build_object_store(config, subkeys, store_override).await?;
+    let found = first_in_use(store.as_ref()).await?;
+    let state = found.map_or(InitState::Empty, |_| InitState::Occupied);
+    assert!(state.fits(found));
+    Ok(WorkerResponse::InitState { state, found })
 }
 
 async fn run_init(

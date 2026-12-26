@@ -1220,6 +1220,7 @@ case "$request" in
 esac
 printf '%s\n' "$request" >> '{dir}/requests'
 case "$request" in
+  '{{"kind":"init-check"'*) echo '{{"kind":"init-state","state":"empty","found":null}}' ;;
   '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
   '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
   '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
@@ -1766,7 +1767,12 @@ fn space_init_refuses_a_directory_bucket() {
 #[test]
 fn space_init_takes_the_author_from_the_options_or_from_git() {
     let init = |settings: &str, options: &[&str]| {
-        let (tmp, _, _, cfg_path) = setup_env_dir();
+        let (tmp, bin_dir, _, cfg_path) = setup_env_dir();
+        let worker = r#"case "$(cat)" in
+  '{"kind":"init-check"'*) echo '{"kind":"init-state","state":"empty","found":null}' ;;
+  *) echo '{"kind":"ok"}' ;;
+esac"#;
+        write_exec(&bin_dir.join("kleya-spaced"), worker);
         fs::write(tmp.path().join(".gitconfig"), settings).unwrap();
         let included = "[user]\nname = A B\nemail = a@example.com\n";
         fs::write(tmp.path().join("included"), included).unwrap();

@@ -149,6 +149,10 @@ impl ObjectStore for SampledStore {
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         self.inner.list(prefix).await
     }
+
+    async fn list_first(&self, prefix: &str, max: usize) -> Result<Vec<ObjectMeta>> {
+        self.inner.list_first(prefix, max).await
+    }
 }
 
 #[cfg(test)]

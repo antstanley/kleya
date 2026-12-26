@@ -1,13 +1,16 @@
 //! `kleya space init`: create a Space, and never replace what this host has of another one.
 //!
-//! The configuration, the root key and the manifest are created in this order, each only if
-//! nothing has its name. The configuration comes first because it has one name for every key
+//! It first looks at this host and at the prefix in the bucket, and stops before it writes
+//! anything if either has something of a Space. Then the configuration, the root key and the
+//! manifest are created in this order, each only if nothing has its name. The configuration comes first because it has one name for every key
 //! store, so that it decides which of two `init` goes on.
 
 use super::{
+    access::{interrupted, INTERRUPTED},
     author, find_trusted_spaced, invoke_spaced_worker, load_space_config_in, map_key_store_arg,
-    map_space_err, map_space_ipc_error, now_unix, output, owner::unexpected, parse_space_name,
-    spaces_config_dir,
+    map_space_err, map_space_ipc_error, now_unix, output,
+    owner::unexpected,
+    parse_space_name, spaces_config_dir,
 };
 use crate::{
     bindings::create_private,
@@ -18,17 +21,24 @@ use space_core::{
     crypto::{
         random_bytes, sign_space_manifest, AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
     },
+    limits::{CACHE_MAX_GIB_DEFAULT, INIT_WORKER_SECONDS},
     model::{
         worker::{WorkerRequest, WorkerResponse},
         KeyEnvelope, KeyId, KeyStoreKind, SpaceConfig, SpaceName, VcsMode,
     },
 };
 use std::{
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
+
+mod command;
+mod prefix;
 
 /// Keychain status: no item matches.
 #[cfg(any(test, target_os = "macos"))]
@@ -55,41 +65,76 @@ pub(super) async fn run_init(
     let dir = spaces_config_dir()?;
     refuse_existing(&dir, &name)?;
 
-    let vcs = map_vcs_mode(args.vcs);
     let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
     let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
-    let config = new_config(args, name, &signer, cfg)?;
+    let config = new_config(&args, name, &signer, cfg)?;
     config.validate().map_err(map_space_err)?;
     check_key_store(config.key_store)?;
+    let spaced = usable_spaced(cfg)?;
+    let root = (&signer, &*master_key);
+
+    let looked = prefix::require_empty(&spaced, &args, &config, first_keys(root), cancel).await;
+    if cancel.is_cancelled() || matches!(looked, Err(Error::UserAborted)) {
+        return Ok(interrupted());
+    }
+    if matches!(looked, Err(Error::ConfigInvalid { .. })) {
+        // What is there may be of another `init` on this host, which has been faster.
+        refuse_existing(&dir, &config.space_name)?;
+    }
+    looked?;
     create_in(&dir, &config, &signer.to_key_envelope(&master_key))?;
 
-    match find_trusted_spaced(cfg) {
-        Ok(spaced) => {
-            let root = (&signer, &*master_key);
-            let stored = store_manifest(&spaced, &config, vcs, root, cancel).await;
-            if stored.is_err() {
-                let kept = kept_and_way_on(&dir, &config);
-                output::hint(format_args!(
-                    "the new Space is not known to be in the bucket. {kept}"
-                ));
-            }
-            stored?;
-        }
-        Err(e) => {
-            let kept = kept_and_way_on(&dir, &config);
-            output::hint(format_args!(
-                "nothing is in the bucket yet, because kleya-spaced cannot be used: {e}. Correct \
-                 this first. {kept}"
-            ));
-        }
+    let vcs = args.vcs.map_or(VcsMode::Both, map_vcs_mode);
+    let stored = store_manifest(&spaced, &config, vcs, root, cancel).await;
+    if stored.is_err() {
+        let kept = kept_and_way_on(&dir, &config);
+        output::hint(format_args!(
+            "the new Space is not known to be in the bucket. {kept}"
+        ));
     }
+    if matches!(stored, Err(Error::UserAborted)) {
+        return Ok(INTERRUPTED);
+    }
+    stored?;
+    report(&dir, &config)?;
+    Ok(0)
+}
+
+fn report(dir: &Path, config: &SpaceConfig) -> Result<()> {
     let (name, space_id) = (&config.space_name, &config.space_id);
     output::line(format_args!(
         "initialized space '{name}' (space_id={space_id})"
     ))?;
-    let path = config_path(&dir, name);
-    output::line(author::of_commits(config.author_template.as_ref(), &path))?;
-    Ok(0)
+    let path = config_path(dir, name);
+    output::line(author::of_commits(config.author_template.as_ref(), &path))
+}
+
+/// The `kleya-spaced` that looks at the bucket and stores the manifest.
+fn usable_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
+    find_trusted_spaced(cfg).map_err(|e| {
+        let why = match e {
+            Error::ConfigInvalid { reason } => reason,
+            other => other.to_string(),
+        };
+        let enable = "kleya cap enable spaces";
+        let way_on = if why.contains(enable) {
+            String::new()
+        } else {
+            format!(". Correct this, or run: {enable}")
+        };
+        Error::ConfigInvalid {
+            reason: format!("a Space cannot be made without kleya-spaced: {why}{way_on}"),
+        }
+    })
+}
+
+/// Keys of the first generation, as a worker needs them.
+fn first_keys((signer, master_key): (&HybridSigningKeyPair, &[u8; 32])) -> AttachSubkeys {
+    AttachSubkeys {
+        domain_keys: SpaceDomainKeys::derive_from_master(master_key, KeyId::FIRST),
+        root_public_key: signer.public_key().clone(),
+        s3_credentials: None,
+    }
 }
 
 fn map_vcs_mode(arg: VcsModeArg) -> VcsMode {
@@ -101,22 +146,23 @@ fn map_vcs_mode(arg: VcsModeArg) -> VcsMode {
 }
 
 fn new_config(
-    args: SpaceInitArgs,
+    args: &SpaceInitArgs,
     space_name: SpaceName,
     signer: &HybridSigningKeyPair,
     cfg: &ParsedConfig,
 ) -> Result<SpaceConfig> {
-    let author_template = author::template_for_init(args.author_name, args.author_email)?;
+    let author_template =
+        author::template_for_init(args.author_name.clone(), args.author_email.clone())?;
     Ok(SpaceConfig {
         space_name,
         space_id: signer.space_id(),
-        bucket: args.bucket,
-        prefix: args.prefix,
-        endpoint_url: args.endpoint_url,
-        region: args.region,
-        key_store: map_key_store_arg(args.key_store),
-        key_selector: args.key_selector,
-        cache_max_gib: args.cache_max_gib,
+        bucket: args.bucket.clone(),
+        prefix: args.prefix.clone().unwrap_or_default(),
+        endpoint_url: args.endpoint_url.clone(),
+        region: args.region.clone(),
+        key_store: args.key_store.map_or(KeyStoreKind::File, map_key_store_arg),
+        key_selector: args.key_selector.clone(),
+        cache_max_gib: args.cache_max_gib.unwrap_or(CACHE_MAX_GIB_DEFAULT),
         commit_signing: !args.no_commit_signing,
         credential_sources: cfg.credentials.clone(),
         author_template,
@@ -366,25 +412,21 @@ async fn store_manifest(
     spaced: &Path,
     config: &SpaceConfig,
     vcs: VcsMode,
-    (signer, master_key): (&HybridSigningKeyPair, &[u8; 32]),
+    root: (&HybridSigningKeyPair, &[u8; 32]),
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let domain_keys = SpaceDomainKeys::derive_from_master(master_key, KeyId::FIRST);
+    let subkeys = first_keys(root);
     let name = config.space_name.clone();
     let ignore = Vec::new();
-    let manifest = sign_space_manifest(signer, &domain_keys, name, vcs, now_unix()?, ignore)
-        .map_err(map_space_err)?;
-    let subkeys = AttachSubkeys {
-        domain_keys,
-        root_public_key: signer.public_key().clone(),
-        s3_credentials: None,
-    };
+    let manifest =
+        sign_space_manifest(root.0, &subkeys.domain_keys, name, vcs, now_unix()?, ignore)
+            .map_err(map_space_err)?;
     let request = WorkerRequest::Init {
         config: Box::new(config.clone()),
         manifest: Box::new(manifest),
         subkeys: Box::new(subkeys),
     };
-    match invoke_spaced_worker(spaced, &request, Some(cancel)).await? {
+    match ask(spaced, &request, cancel).await? {
         WorkerResponse::Ok => Ok(()),
         WorkerResponse::Error { code, reason } => {
             let name = config.space_name.as_str();
@@ -392,6 +434,27 @@ async fn store_manifest(
         }
         _ => Err(unexpected("init")),
     }
+}
+
+/// Send a request to the worker, and wait for at most `INIT_WORKER_SECONDS`.
+///
+/// The worker ends with the wait, so an upload can then have reached the store or not.
+async fn ask(
+    spaced: &Path,
+    request: &WorkerRequest,
+    cancel: &CancellationToken,
+) -> Result<WorkerResponse> {
+    in_time(invoke_spaced_worker(spaced, request, Some(cancel))).await
+}
+
+async fn in_time<T>(answer: impl Future<Output = Result<T>>) -> Result<T> {
+    let limit = Duration::from_secs(INIT_WORKER_SECONDS);
+    let answered = tokio::time::timeout(limit, answer).await;
+    answered.unwrap_or_else(|_| {
+        let reason = format!("no answer within {INIT_WORKER_SECONDS} s");
+        let late = io::Error::new(io::ErrorKind::TimedOut, reason);
+        Err(Error::Io(late))
+    })
 }
 
 /// What this host keeps of a Space whose manifest may not be in the bucket, and how to go on.

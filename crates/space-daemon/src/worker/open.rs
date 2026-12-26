@@ -1,4 +1,4 @@
-//! What every worker request except `init` begins with: the access record, which decides
+//! What every worker request except `init-check` and `init` begins with: the access record, which decides
 //! whether the keys in the request are the current ones, and then the manifest.
 
 use crate::{
@@ -96,6 +96,10 @@ impl ObjectStore for WatchedStore {
 
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         self.inner.list(prefix).await
+    }
+
+    async fn list_first(&self, prefix: &str, max: usize) -> Result<Vec<ObjectMeta>> {
+        self.inner.list_first(prefix, max).await
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
