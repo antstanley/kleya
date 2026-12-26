@@ -113,7 +113,7 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > The root has mode `0700`, so no other user but root can read anything. The root, `ws/`, `repo/`, and everything in `shared/` have no write permission (`0555`, `0444`). Git therefore cannot add a worktree in `ws/` that nobody would store, and a program that writes to `shared/` gets `EACCES`. The daemon gives itself the permission for the moment of a change there. These modes stop mistakes. They do not stop root, or a program of the same user that changes them. `status` names files that have appeared where nothing is stored.
 >
-> **The record of the copy.** `<state_dir>/<space>/copy.json` ([`LocalCopyRecord`](canonical-types.schema.json)) has the path of the copy and its `copy-id`. It is written before the first file and removed after the last one. It is not encrypted, so that a daemon without a key can say where files are and `unmount --discard` can delete them. The daemon reads, changes and deletes files only in a directory whose `copy-id` is the one in the record.
+> **The record of the copy.** `<state_dir>/<space>/copy.json` ([`LocalCopyRecord`](canonical-types.schema.json)) has the path of the copy, its `copy-id`, and the `boot_id` of the kernel under which it was made. It is written before the first file and removed after the last one. It is not encrypted, so that a daemon without a key can say where files are and `unmount --discard` can delete them. The daemon reads, changes and deletes files only in a directory whose `copy-id` is the one in the record.
 >
 > The directory must be empty or be the copy in the record. It must be on ext4, XFS, or an overlay file system that is not mounted `volatile`. Others are refused with `Validation`: on `tmpfs`, on network file systems and with `volatile`, the daemon could miss changes ([Changes without a new time](#changes-without-a-new-time)).
 >
@@ -175,7 +175,7 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > 1. Read the refs, `HEAD` and the files of `worktrees/<ws>/`, among them the index, and keep them in memory. Submodule repositories in `worktrees/<ws>/modules/` can be too large for that and are stored as other files in step 4, or in step 6 if step 5 has to store the directory of the worktree first. If `repo/.git/` or its `HEAD`, `objects/` or `refs/` is not there, the pass fails and changes nothing. `repo/` is read-only, so `rm -rf repo/.git` leaves an empty directory. Loose refs are read before `packed-refs`, as Git does.
 > 2. Store new files in `repo/.git/objects/`. Git writes objects before what names them, so the objects that step 1 needs are there by now. `git gc` can move objects from loose files or old packs into a new pack meanwhile. The pass therefore lists loose objects before packs, and lists the packs again until two listings agree and every file listed could be read.
-> 3. Read again what step 1 has read. If anything is different, begin again at step 1, up to `COPY_READ_ATTEMPTS_MAX` times. Objects that do not keep still in step 2 count as such an attempt too. After that the store keeps the Git state of the last pass, and the next pass tries again. A `HEAD` of one branch is therefore not stored with the index of another, and no ref without objects that were deleted meanwhile.
+> 3. Read again what step 1 has read. If anything is different, begin again at step 1, up to `COPY_READ_ATTEMPTS_MAX` times. Objects that do not keep still in step 2 count as such an attempt too. So does an object that cannot be stored, because a ref could need it. After that the store keeps the Git state of the last pass, and the next pass tries again. A `HEAD` of one branch is therefore not stored with the index of another, and no ref without objects that were deleted meanwhile.
 > 4. Store new and changed files of the workspaces, and the rest of `repo/.git/`.
 > 5. Store what step 1 has read, in one transaction. It also removes the names that both readings lack. The directory of a worktree that has submodules in the store goes with them in step 8.
 > 6. List the trees once more if one of these is true, and store what is new in that listing:
@@ -340,7 +340,14 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > ## Restarts
 >
-> A daemon that has crashed leaves the files and its store. Programs go on, and nothing is brought back until the Space is attached again. As the grant is only in memory, the operator has to do that, as with a mount. The daemon then goes on from the [state of each tree](#copying-in), runs a pass before anything else, and [resumes the store](05-loopback-nfs-and-recovery.md#retained-local-store). Edits made without a daemon are therefore edits like any other. If another host has taken the workspace meanwhile, they go to quarantine.
+> A daemon that has crashed leaves the files and its store. Programs go on, and nothing is brought back until the Space is attached again. As the grant is only in memory, the operator has to do that, as with a mount. The daemon then goes on from the [state of each tree](#copying-in), runs a pass before anything else, and [resumes the store](05-loopback-nfs-and-recovery.md#retained-local-store). Edits made without a daemon are therefore edits like any other, as long as the host has not been restarted. If another host has taken the workspace meanwhile, they go to quarantine.
+>
+> **A copy belongs to the boot in which it was made.** After a power failure the disk can have an older version of a file than the store: the store was synced, and the pages of the file were not. Nothing on the disk tells an older file from a newer one, because even its times can be older or newer than its content. A pass would take the older file for an edit, and replace the newer content in the store and then in the bucket. So the daemon compares the `boot_id` in the record with `/proc/sys/kernel/random/boot_id`. If they differ, **no pass ever reads these trees again**, whatever ended the last boot:
+>
+> 1. Note each tree as `ended`, and rename it to `.kleya/ended/`.
+> 2. Delete each file that is as the store has noted it. The store has this version or a newer one.
+> 3. Keep every other file there, and name it in `status` as `kept`. It is an edit that no pass had seen, or an older version. The user decides, and nothing is lost either way.
+> 4. Write a new record, and copy the trees in anew from the store, with all edits that it has.
 >
 > Until then `status` works without a key: it says that the store is kept, that `flushed` is false, and where the files are.
 >
@@ -370,6 +377,7 @@ Links in the quoted text resolve from the page that it goes to.
 > - *A deletion needs proof.* **Two listings, a placed tree and the right `copy-id`.** The absence of a file is the one change that a scan can see by mistake, and the one that destroys work.
 > - *Take the directory away.* **Rename a lost workspace instead of making it read-only.** Modes do not stop files that are open, and changing them on 100,000 files takes time in which programs go on. A path that is gone cannot be mistaken for a workspace that is held.
 > - *Never delete what is not stored.* **Leave the file and fail.** A copy exists because of what programs write there, so the end is where a silent loss would hurt most.
+> - *One boot.* **After a restart of the host the store is the source, and never the disk.** Syncing the file system before each transaction would keep the disk at least as new as the store, but makes every pass wait for all writers of the volume, and one file that is synced too late is enough to lose an edit. A rule for each file would need an order between the two versions, which nothing gives. The cost is small: a Fargate task and a MicroVM never see their disk again after a restart, and on other hosts the few edits that no pass had seen are kept beside the new copy.
 > - *Refuse to end under a writer.* **A second pass takes the place of a busy mountpoint.** Moving the trees away before the flush, and back if it fails, would leave more states after a crash.
 > - *Git only.* **`jj` waits.** Operation heads would have to be merged in both directions while `jj` runs. Agents with Git worktrees do not need that.
 >
@@ -444,7 +452,7 @@ Becomes:
 ### `.specs/spaces/specs/01-domain-model.md` → Entities (Add)
 
 > - **`MountSupport`** — what `EnrollInfo` says of the host: `result` (`yes`, `impossible` or `failed`) and a `reason` for the last two.
-> - **`LocalCopyRecord`** — plaintext `0600` file `<state_dir>/<space>/copy.json` for a [local copy](08-local-copy.md#what-is-on-the-disk), holding `version` (`1`), `space_id`, the absolute `path` of the copy and its random `copy_id`.
+> - **`LocalCopyRecord`** — plaintext `0600` file `<state_dir>/<space>/copy.json` for a [local copy](08-local-copy.md#what-is-on-the-disk), holding `version` (`1`), `space_id`, the absolute `path` of the copy, its random `copy_id`, and the `boot_id` of the kernel under which it was made. After a restart of the host its files are [not read any more](08-local-copy.md#restarts).
 > - **`LocalCopyStatus`** — what `Status` says of a local copy: its `path`, its `state`, the workspaces that are still being copied in, files and bytes so far and in all, the end and length of the last pass, the number of problems with the first of them, and the last error. A `CopyProblem` is a `path` with a `reason`: `no-content`, `unsupported-name`, `too-large`, `unreadable`, `other-mount`, `jj`, `changing`, `not-stored-here` or `kept`.
 >
 >   | `state` | Meaning |
@@ -651,7 +659,8 @@ Becomes:
         "version",
         "space_id",
         "path",
-        "copy_id"
+        "copy_id",
+        "boot_id"
       ],
       "properties": {
         "version": {
@@ -668,6 +677,11 @@ Becomes:
         "copy_id": {
           "type": "string",
           "pattern": "^[0-9a-f]{32}$"
+        },
+        "boot_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+          "description": "/proc/sys/kernel/random/boot_id when the copy was made."
         }
       }
     },
@@ -820,8 +834,9 @@ Each can be tested on an ordinary Linux host without AWS. The store is `space-co
 | C1 | Whether the host can mount, `mount_support`, exit `2` of `mount` | — | A mount of version 2 stands for a kernel without a client; `setpriv` without `CAP_SYS_ADMIN`, and without `mount.nfs`; no new privileges; `sudo` missing; an answer just below and at `COPY_PROBE_TIMEOUT_SECONDS`; `failed` and then `yes` |
 | C2 | Decisions in `space-core` | — | Tables and generated histories: each attribute changed alone; names that appear and vanish between two listings; a crash in each state of a tree; gap at 0, 199, 200, 201 ms, 2,999, 3,000 and 3,001 ms |
 | C3 | Taking over in `space-nfs` | — | Same store content as after the same calls over NFS; refused while fenced or not leased; power failure after each transaction; full volume |
-| C4 | Copying in and passes for workspaces and repository, `--copy`, `ws flush`, the end, `status` | C1–C3 | [Below](#boundary-and-failure-tests) |
-| C5 | Refs and objects of others, fence, pause, narrower grant, expiry, `SIGTERM`, crash and resume | C4 | Two hosts, one with a mount and one with a copy: commits, index, an unfinished rebase and a contributed pack cross in both directions; Git changes refs while the daemon writes its own 1,000 times; a crash after each step; edits made while no daemon ran; a program that goes on writing |
+| C4a | The engine: copying in, passes for workspaces and repository, settling and the end, as a library of `space-daemon` that nothing calls yet | C1–C3 | [Below](#boundary-and-failure-tests), on real files with real Git and a real local store |
+| C4b | `--copy`, the record with its `boot_id`, `ws flush`, the end, `status`. An attach over a copy that a daemon has left is refused, in the same boot or a later one | C4a | [Below](#boundary-and-failure-tests), with real daemons |
+| C5 | Refs and objects of others, fence, pause, narrower grant, expiry, `SIGTERM`, crash and resume, with the rule for [another boot](#restarts) | C4b | Two hosts, one with a mount and one with a copy: commits, index, an unfinished rebase and a contributed pack cross in both directions; Git changes refs while the daemon writes its own 1,000 times; a crash after each step; edits made while no daemon ran; a program that goes on writing |
 | C6 | `attach`, `launch` and `harness` choose the form, `exec` waits and warns, `shared/`, documentation and skill | C5 | `unified_cli` against loopback daemons; the whole path in a container without `CAP_SYS_ADMIN` |
 
 C1, C2 and C3 can start at once. Live runs on Fargate and a MicroVM belong to the pull requests of the AWS backends.
