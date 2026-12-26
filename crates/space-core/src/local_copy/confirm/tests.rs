@@ -116,6 +116,37 @@ fn only_a_name_that_both_listings_lack_is_removed() {
 }
 
 #[test]
+fn a_new_file_takes_no_name_that_the_second_listing_cannot_give_away() {
+    let known: Files<'_> = &[("a", 'f', 1)];
+    let taken: Files<'_> = &[("a", 'f', 2), ("n", 'f', 3)];
+    let moved: Files<'_> = &[("a", 'f', 2), ("b", 'f', 1), ("n", 'f', 3)];
+    // Only the third may be a file that was renamed while the disk was listed again.
+    for (first, second, waits) in [
+        (taken, taken, false),
+        (known, moved, false),
+        (known, taken, true),
+    ] {
+        let known = noted(known);
+        let ignore = SpaceIgnore::with_defaults();
+        let rules = TreeRules::Workspace(&ignore);
+        let compared =
+            |files| compare(rules, &known, &listing(files), PassPurpose::Awaited).unwrap();
+        let (first, second) = (&compared(first), &compared(second));
+        let (noted, unstored) = (&known, &[][..]);
+        let proof = Proof {
+            noted,
+            first,
+            second,
+            unstored,
+        };
+        let changes = proof.confirm_changes();
+        assert!(changes.store.iter().any(|change| change.path == "n"));
+        assert_eq!(changes.deferred.len(), usize::from(waits));
+        assert!(changes.deferred.iter().all(|change| change.path == "a"));
+    }
+}
+
+#[test]
 fn no_name_goes_while_a_new_file_waits() {
     let known: Files<'_> = &[("d", 'd', 1), ("d/a", 'f', 2), ("d/b", 'f', 3)];
     // `x` may be a copy of any of them, or have the name of one that was renamed.

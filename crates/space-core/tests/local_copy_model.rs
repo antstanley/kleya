@@ -8,10 +8,10 @@ mod local_copy_support;
 mod shared_support;
 
 use local_copy_support::{
-    disk::{objects_of, refs_of, Disk, WS},
+    disk::{objects_of, refs_of, Content, Disk},
     for_seeds, Pass, Random, Store,
 };
-use space_core::local_copy::{DiskKind, PassPurpose};
+use space_core::local_copy::PassPurpose;
 use std::{cell::Cell, collections::BTreeMap};
 
 /// Every ref in the store leads only to objects that are there too.
@@ -160,11 +160,23 @@ fn a_crash_at_every_step_of_a_pass_is_repaired_by_the_next_one() {
     });
 }
 
+/// Files that had their only name taken by another one: content and that name.
+fn rotated(disk: &Disk, before: &Store) -> Vec<(u64, String)> {
+    let name_of = |content: u64| {
+        let mut files = before.files.iter();
+        let found = files.find(|(_, (_, stored))| *stored == Content::Data(content));
+        found.map(|(path, _)| path.clone())
+    };
+    let renamed = disk.untouched.values().filter(|(_, times)| *times == 1);
+    let named = renamed.filter_map(|(content, _)| Some((*content, name_of(*content)?)));
+    named.filter(|(_, path)| disk.at(path).is_some()).collect()
+}
+
 /// `mv a b; touch a` in the middle of a listing: no name is gone, and `b` was not there when its
 /// directory was read.
 #[test]
 fn a_file_whose_name_is_taken_again_is_found() {
-    let (is_hit, looked) = (Cell::new(0), Looked::default());
+    let (hits, looked) = (Cell::new(0), Looked::default());
     for_seeds(3_000, |seed| {
         let mut random = Random(seed);
         let (mut disk, mut store) = (Disk::new(), Store::default());
@@ -173,35 +185,15 @@ fn a_file_whose_name_is_taken_again_is_found() {
         }
         disk.settle();
         let world = (&mut disk, &mut store, &mut random);
-        Pass::new(world, PassPurpose::Background, false, usize::MAX)
-            .run()
-            .unwrap();
+        let mut first = Pass::new(world, PassPurpose::Background, false, usize::MAX);
+        assert!(first.run().unwrap().may_flush());
         let before = store.clone();
+        disk.only_rotates = true;
         let world = (&mut disk, &mut store, &mut random);
         let mut pass = Pass::new(world, PassPurpose::Background, true, usize::MAX);
-        pass.run().unwrap();
+        assert!(pass.run().unwrap().may_flush());
         check_flushable(&pass, &before, &looked);
-        // The file is in the store, and its old name stands for another one.
-        let renamed = pass
-            .disk
-            .untouched
-            .iter()
-            .filter(|(_, (_, renames))| *renames == 1);
-        for (_, (content, _)) in renamed {
-            let mut old = before.files.iter();
-            let old =
-                old.find(|(_, (_, c))| *c == local_copy_support::disk::Content::Data(*content));
-            is_hit.set(
-                is_hit.get()
-                    + usize::from(old.is_some_and(|(path, _)| {
-                        path.starts_with(WS)
-                            && pass
-                                .disk
-                                .at(path)
-                                .is_some_and(|node| node.state.kind == DiskKind::File)
-                    })),
-            );
-        }
+        hits.set(hits.get() + rotated(pass.disk, &before).len());
     });
-    assert!(is_hit.get() > 20, "{}", is_hit.get());
+    assert!(hits.get() > 200, "{}", hits.get());
 }

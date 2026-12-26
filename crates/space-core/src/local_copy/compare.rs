@@ -28,6 +28,16 @@ pub struct Change {
     pub state: DiskState,
 }
 
+impl Change {
+    /// Whether the name stood for another file than the listed one when it was `read`. That one is
+    /// stored under the name. The listed file may have been renamed and is not stored, so it
+    /// belongs to [`super::Proof::unstored`], and after the first listing the pass lists again.
+    #[must_use]
+    pub const fn was_replaced(&self, read: &DiskState) -> bool {
+        self.state.ino != read.ino
+    }
+}
+
 /// What a pass has to do for the files of a tree, apart from the [state of Git](Part::GitState).
 /// Every list has parents before what is below them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

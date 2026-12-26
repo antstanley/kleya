@@ -29,10 +29,11 @@ pub enum PassStep {
 pub enum StepEnd {
     /// It has done its work.
     Done,
-    /// In a step that reads the state of Git or its objects: something has changed meanwhile, or was gone when it was read.
+    /// In a step that reads the state of Git or its objects: something has changed meanwhile, or
+    /// was gone when it was read.
     Unsteady,
     /// The trees have to be listed again: [`super::Comparison::needs_second_listing`], or a file
-    /// was gone when it was to be read.
+    /// was gone or replaced when it was to be read.
     ListAgain,
 }
 

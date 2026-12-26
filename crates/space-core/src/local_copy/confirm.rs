@@ -17,9 +17,19 @@ pub struct Proof<'a> {
     pub first: &'a Comparison,
     /// Comparison with the second listing.
     pub second: &'a Comparison,
-    /// Files of the second listing that could not be stored, because they have changed or were
-    /// gone when they were to be read. For those of the first, see [`Comparison::has_seen`].
+    /// Files of the second listing that could not be stored, because they have changed, or were
+    /// gone or [replaced](Change::was_replaced) when they were to be read. For those of the first,
+    /// see [`Comparison::has_seen`].
     pub unstored: &'a [Change],
+}
+
+/// New and changed files of the second listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfirmedChanges {
+    /// Store these.
+    pub store: Vec<Change>,
+    /// Files that wait for the next pass, as in [`ConfirmedDirs`].
+    pub deferred: Vec<Change>,
 }
 
 /// Files that have become directories in both listings.
@@ -57,6 +67,24 @@ pub struct Removals {
 }
 
 impl<'a> Proof<'a> {
+    /// Find the changed files of the second listing that may take their names. Call it first, before
+    /// any of them is stored.
+    ///
+    /// A new file must not take the name of one that the first listing still had and the second has
+    /// not. That one may have been renamed during the second listing, which can miss it then, and
+    /// the store has it only under this name.
+    #[must_use]
+    pub fn confirm_changes(&self) -> ConfirmedChanges {
+        let is_proven = |change: &&Change| {
+            let noted = self.noted.get(&change.path).map(|noted| noted.state.ino);
+            noted.is_none_or(|ino| self.second.has_seen(ino) || !self.first.has_seen(ino))
+        };
+        let changed = self.second.changed.iter().cloned();
+        let (store, deferred): (Vec<_>, Vec<_>) = changed.partition(|change| is_proven(&change));
+        assert_eq!(store.len() + deferred.len(), self.second.changed.len());
+        ConfirmedChanges { store, deferred }
+    }
+
     /// Find the files that have become directories in both listings. Call it when everything else
     /// that is new in the second listing is stored, as far as possible.
     #[must_use]

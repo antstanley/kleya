@@ -56,6 +56,8 @@ pub struct Disk {
     pub untouched: BTreeMap<u64, (u64, u32)>,
     /// Paths of the workspace that have had the same file since then.
     pub in_place: BTreeSet<String>,
+    /// Whether programs do nothing but rotate files.
+    pub only_rotates: bool,
     next: u64,
     waiting: VecDeque<Op>,
 }
@@ -283,7 +285,9 @@ impl Disk {
     /// Let a program do one step.
     pub fn step(&mut self, random: &mut Random) {
         if self.waiting.is_empty() {
-            if random.one_in(3) {
+            if self.only_rotates {
+                self.plan_rotation(random);
+            } else if random.one_in(3) {
                 self.plan_git(random);
             } else {
                 self.plan_edit(random);
@@ -320,11 +324,7 @@ impl Disk {
             3 => self.waiting.push_back(Op::Mkdir(path)),
             4 => self.waiting.push_back(Op::Remove(old)),
             5 | 6 => self.waiting.push_back(Op::Rename(old, path)),
-            7 => {
-                // As a program does that rotates a log.
-                self.waiting.push_back(Op::Rename(old.clone(), path));
-                self.waiting.push_back(Op::Write(old, content));
-            }
+            7 => self.rotate(old, path, content),
             8 => {
                 // Everything below a directory, and a file in its place.
                 let below = self.below(&old).into_iter().rev().map(Op::Remove);
@@ -340,6 +340,24 @@ impl Disk {
                 self.waiting.push_back(Op::Mkdir(old));
                 self.waiting.push_back(Op::Rename(away, into));
             }
+        }
+    }
+
+    /// As a program does with a log.
+    fn rotate(&mut self, old: String, path: String, content: Content) {
+        self.waiting.push_back(Op::Rename(old.clone(), path));
+        self.waiting.push_back(Op::Write(old, content));
+    }
+
+    fn plan_rotation(&mut self, random: &mut Random) {
+        let (dirs, files): (Vec<String>, Vec<String>) = self
+            .below("ws")
+            .into_iter()
+            .partition(|path| self.is_dir(path));
+        if !dirs.is_empty() && !files.is_empty() {
+            let id = self.tick();
+            let path = format!("{}/{id}", random.pick(&dirs));
+            self.rotate(random.pick(&files), path, Content::Data(id));
         }
     }
 

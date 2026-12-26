@@ -279,6 +279,9 @@ impl<'a> Pass<'a> {
             }
             match after_reading(&before.state, &after.state, attempt, Duration::ZERO) {
                 AfterReading::Store => {
+                    if change.was_replaced(&before.state) {
+                        self.unstored.entry(tree).or_default().push(change.clone());
+                    }
                     let (path, state) = (change.path.clone(), before.state);
                     return Ok(Some((Change { path, state }, before.content)));
                 }
@@ -295,12 +298,12 @@ impl<'a> Pass<'a> {
 
     /// Read and store one file. Returns whether that was possible.
     fn take(&mut self, tree: &'static str, change: &Change) -> Step<bool> {
-        let Some((change, content)) = self.read(tree, change)? else {
+        let Some((read, content)) = self.read(tree, change)? else {
             return Ok(false);
         };
         self.tick()?;
-        self.store.put(tree, &change, content);
-        Ok(true)
+        self.store.put(tree, &read, content);
+        Ok(!change.was_replaced(&read.state))
     }
 
     fn compare(&mut self, tree: &'static str) -> Step<Comparison> {
@@ -346,9 +349,14 @@ impl<'a> Pass<'a> {
             let unsteady = self.unsteady.remove(tree).unwrap_or_default().into_iter();
             let left = unsteady.filter(|change| !compared.has_seen(change.state.ino));
             self.unstored.insert(tree, left.collect());
-            for change in &compared.changed {
+            let changes = self.proof(tree, &compared, |proof| proof.confirm_changes());
+            for change in &changes.store {
                 self.take(tree, change)?;
             }
+            self.unstored
+                .entry(tree)
+                .or_default()
+                .extend(changes.deferred);
             let dirs = self.proof(tree, &compared, |proof| proof.confirm_dirs());
             for change in &dirs.into_dirs {
                 self.tick()?;

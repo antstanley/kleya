@@ -96,7 +96,10 @@ fn an_unsettled_file_is_read_again_only_if_someone_waits() {
         known.get_mut(path).unwrap().is_settled = false;
     }
     let found = listing(&[("a", file(1)), ("d", dir(2)), ("s", file(3))]);
-    assert_eq!(quiet(&known, &found), Comparison::default());
+    let nobody_waits = quiet(&known, &found);
+    assert_eq!(paths(&nobody_waits.unsettled).len(), 0);
+    assert_eq!(nobody_waits.changed.len(), 0);
+    assert!(!nobody_waits.needs_second_listing());
     let awaited = in_workspace(&known, &found, PassPurpose::Awaited);
     assert_eq!(paths(&awaited.unsettled), ["a"]);
     assert!(awaited.changed.is_empty() && !awaited.needs_second_listing());
@@ -195,6 +198,19 @@ fn a_file_that_lost_its_name_to_another_is_looked_for_again() {
         assert!(!quiet(&known, &found).needs_second_listing(), "{found:?}");
     }
     assert!(quiet(&known, &listing(&[("a", file(1))])).needs_second_listing());
+}
+
+#[test]
+fn a_name_that_was_read_as_another_file_is_recognized() {
+    let (path, listed) = ("a".to_owned(), file(1));
+    let change = Change {
+        path,
+        state: listed,
+    };
+    let mut written = file(1);
+    written.size += 1;
+    assert!(!change.was_replaced(&listed) && !change.was_replaced(&written));
+    assert!(change.was_replaced(&file(2)));
 }
 
 #[test]
