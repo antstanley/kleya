@@ -1678,8 +1678,12 @@ fn space_init_takes_the_author_from_the_options_or_from_git() {
     let init = |settings: &str, options: &[&str]| {
         let (tmp, _, _, cfg_path) = setup_env_dir();
         fs::write(tmp.path().join(".gitconfig"), settings).unwrap();
+        let included = "[user]\nname = A B\nemail = a@example.com\n";
+        fs::write(tmp.path().join("included"), included).unwrap();
         let args = [&["init", "alpha", "--bucket", "b"], options].concat();
-        let output = kleya_in(&tmp, &cfg_path, &args).output().unwrap();
+        let mut command = kleya_in(&tmp, &cfg_path, &args);
+        // Git would read the settings of whoever runs the tests there.
+        let output = command.env_remove("XDG_CONFIG_HOME").output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let config = fs::read(tmp.path().join("spaces/alpha.json")).unwrap();
@@ -1689,9 +1693,11 @@ fn space_init_takes_the_author_from_the_options_or_from_git() {
         (author.map(str::to_owned), last)
     };
     let both = "[user]\nname = A B\nemail = a@example.com\n";
-    let (author, told) = init(both, &[]);
-    assert_eq!(author.as_deref(), Some("a@example.com"));
-    assert_eq!(told, "commits are made as 'A B <a@example.com>'");
+    for settings in [both, "[include]\npath = included\n"] {
+        let (author, told) = init(settings, &[]);
+        assert_eq!(author.as_deref(), Some("a@example.com"), "{settings}");
+        assert_eq!(told, "commits are made as 'A B <a@example.com>'");
+    }
 
     let options = ["--author-name", "C", "--author-email", "{workspace}@c.d"];
     let (author, told) = init(both, &options);
@@ -1707,6 +1713,8 @@ fn space_init_takes_the_author_from_the_options_or_from_git() {
         assert_eq!(author, None, "{incomplete}");
         assert!(told.starts_with("no author: commits get an invented one"));
         assert!(told.contains("--author-name") && told.contains("--author-email"));
+        // The Space exists by now, and another `init` would replace its root key.
+        assert!(told.contains("author_template") && told.contains("spaces/alpha.json"));
     }
 }
 

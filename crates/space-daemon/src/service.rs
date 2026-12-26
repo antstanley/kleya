@@ -1092,6 +1092,9 @@ impl SpaceDaemon {
     /// Return the time at which `workspace` signs now, after replacing a certificate that has
     /// expired by then or whose grant was revoked. While the store cannot be reached, such a
     /// certificate ends signing.
+    ///
+    /// A certificate with another author than the Space has now is replaced too, but stays in use
+    /// while the store cannot be reached.
     async fn ensure_fresh_commit_signer(
         &self,
         attached: &mut AttachedSpace,
@@ -1111,10 +1114,15 @@ impl SpaceDaemon {
         let active = attached.active_lease(workspace)?;
         let signer = active.commit_signer.as_ref();
         let revocations = attached.known.revocations();
-        if signer.is_some_and(|signer| signer.is_valid(time.unix(), revocations)) {
+        let is_estimated = matches!(time, SigningTime::Estimated(_));
+        let author = space_author(&attached.config, workspace)?;
+        if signer.is_some_and(|signer| {
+            let is_current = is_estimated || signer.cert.author == author;
+            is_current && signer.is_valid(time.unix(), revocations)
+        }) {
             return Ok(Some(time));
         }
-        if matches!(time, SigningTime::Estimated(_)) {
+        if is_estimated {
             return Err(SpaceError::Unauthorized {
                 reason: format!(
                     "the commit-signing certificate of workspace '{workspace}' has expired, \

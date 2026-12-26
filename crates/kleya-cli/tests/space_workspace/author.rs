@@ -1,7 +1,7 @@
 //! Who commits in `kleya space exec` are made by.
 
 use crate::{
-    host::{files_with, Host, Log},
+    host::{ended, files_with, Host, Log},
     nfs_client::kernel::can_mount,
 };
 use space_core::model::AuthorIdentity;
@@ -73,5 +73,48 @@ async fn an_invented_author_is_named_and_no_credential_is_stored() {
     assert_eq!(found.unwrap(), Vec::<std::path::PathBuf>::new());
     assert!(!log.contains(token) && !hint.contains(token));
     assert!(log.contains("demo"), "nothing was logged at all");
+    host.end().await;
+}
+
+/// Signing keys have certificates that name the author, and live longer than an attachment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_author_is_also_that_of_new_signatures() {
+    if !can_mount() {
+        return;
+    }
+    let host = Host::start(None).await;
+    let setup = format!(
+        "cd '{}'
+         git -C repo rev-parse --git-dir >/dev/null 2>&1 || git init --quiet repo
+         git -C repo worktree add --quiet --orphan -b agent-1 ../ws/agent-1",
+        host.mountpoint.display()
+    );
+    let out = host.exec(&setup).await;
+    assert_eq!(out.code, Some(0), "{out:?}");
+    let commit = format!(
+        "cd '{}/ws/agent-1'; git commit --quiet --allow-empty -m x; git log -1 --format='%G? %GS'",
+        host.mountpoint.display()
+    );
+    let chosen = AuthorIdentity::new("A B", "a@example.com").unwrap();
+    for (attach, name, email) in [
+        (None, "kleya-space-agent-1", "agent-1@demo.kleya.invalid"),
+        (Some(chosen), "A B", "a@example.com"),
+    ] {
+        if attach.is_some() {
+            host.attach(attach).await;
+        }
+        let made = host.exec(&commit).await;
+        assert_eq!(made.stdout.trim(), format!("G {email}"), "{made:?}");
+        let verified = ended(host.kleya(&["space", "verify-commit", "demo", "agent-1"])).await;
+        let author = format!("author={name} <{email}>");
+        assert!(verified.stdout.contains(&author), "{verified:?}");
+        assert_eq!(verified.code, Some(0), "{verified:?}");
+    }
+    // Both keys stay valid for the commits that they have signed.
+    let log = format!(
+        "git -C '{}/ws/agent-1' log --format=%G?",
+        host.mountpoint.display()
+    );
+    assert_eq!(host.exec(&log).await.stdout, "G\nG\n");
     host.end().await;
 }

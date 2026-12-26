@@ -139,7 +139,8 @@ pub async fn run_space(
             space_cfg.validate().map_err(map_space_err)?;
             save_space_config(&space_cfg)?;
             save_key_envelope(&space_cfg, &envelope)?;
-            let commits = author::of_commits(space_cfg.author_template.as_ref());
+            let config_path = spaces_config_dir()?.join(format!("{space_name}.json"));
+            let commits = author::of_commits(space_cfg.author_template.as_ref(), &config_path);
 
             if let Ok(spaced) = find_trusted_spaced(cfg) {
                 let vcs_mode = match vcs {
