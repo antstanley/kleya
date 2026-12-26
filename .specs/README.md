@@ -52,6 +52,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Start an agent on a Node in one step](changes/2026-12-26-node_agents.md)
 - [Choose where the local store of a Space lies, and move it](changes/2026-12-26-local_store_location.md)
 - [Keep a lack of memory inside one session](changes/2026-12-26-node_session_limits.md)
+- [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 
 ### Merged
 
