@@ -1,7 +1,7 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
 use super::{
-    map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc, sign_commit,
+    author, map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc, sign_commit,
 };
 use crate::output;
 use kleya_core::{Error, Result};
@@ -97,6 +97,9 @@ pub(super) async fn run_space_exec(name: &str, ws: &str, command: &[String]) -> 
     let env = target.exec_env().await?;
     if let Some(lost) = target.lost().await {
         return Err(target.refusal(lost, "not started"));
+    }
+    if let Some(hint) = author::invented_hint(&env, &target.space, &target.workspace) {
+        output::hint(hint);
     }
     let terminal = Terminal::read();
     let mut child = Command::new(program).args(args).envs(env).spawn()?;
