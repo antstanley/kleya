@@ -13,9 +13,11 @@ use kleya_core::{
 use kleya_ipc::{has_local_store, spaces_with_state, validate_instance_id};
 use kleya_net::router::BusRouter;
 use std::{path::PathBuf, time::Duration};
-use tokio::task::JoinSet;
+use tokio::{task::JoinSet, time::Instant};
 
 const START_LIMIT: Duration = Duration::from_secs(SPACE_START_SECONDS_MAX);
+/// Pause between two looks at a unit that runs and is not registered.
+const ENDING_POLL: Duration = Duration::from_secs(1);
 
 // A controller still waits when a start has reached its limit, and one start fits into it.
 const _: () = assert!(SPACE_START_SECONDS_MAX < CORE_RPC_TIMEOUT.as_secs());
@@ -53,10 +55,7 @@ impl CapabilitySupervisor {
         if router.find_capability(&spaces, space).is_some() {
             return Ok(());
         }
-        let start = async {
-            self.run_unit_of(&spaces, space).await?;
-            registered(router, (&spaces, space), None, 0, self.probation).await
-        };
+        let start = self.run_until_registered(&spaces, space, router);
         let late = || {
             failure(format!(
                 "the daemon of space '{space}' did not start within {} s",
@@ -67,14 +66,53 @@ impl CapabilitySupervisor {
         started.map_err(|_| late())?
     }
 
+    /// Start the unit of `space` unless it runs, and wait until its daemon is registered.
+    ///
+    /// A unit that runs may be ending after an unmount. Nothing else starts it again then, so it
+    /// is looked at until the wait is over.
+    async fn run_until_registered(
+        &self,
+        spaces: &CapabilityName,
+        space: &str,
+        router: &BusRouter,
+    ) -> Result<()> {
+        let mut is_started = self.run_unit_of(spaces, space).await?;
+        let mut deadline = Instant::now() + self.probation;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let limit = self.probation.as_secs();
+                return Err(failure(format!(
+                    "capability {spaces}/{space} failed to register within {limit}s"
+                )));
+            }
+            let wait = if is_started {
+                left
+            } else {
+                left.min(ENDING_POLL)
+            };
+            if registered(router, (spaces, space), None, 0, wait)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if !is_started && self.run_unit_of(spaces, space).await? {
+                is_started = true;
+                deadline = Instant::now() + self.probation;
+            }
+        }
+    }
+
     /// Start the unit of a Space. One that runs is left alone, because it may have a mount.
-    async fn run_unit_of(&self, spaces: &CapabilityName, space: &str) -> Result<()> {
+    /// Returns whether it was started here.
+    async fn run_unit_of(&self, spaces: &CapabilityName, space: &str) -> Result<bool> {
         let _one = self.starting.lock().await;
         if self.units.is_running(spaces, space).await? {
-            return Ok(());
+            return Ok(false);
         }
         // A restart starts a stopped unit, and it is the one right that `kleyad` has.
-        self.units.restart(spaces, space).await
+        self.units.restart(spaces, space).await.map(|()| true)
     }
 
     /// Start the daemon of every Space that has left a local store here. Called once, when
@@ -98,7 +136,7 @@ impl CapabilitySupervisor {
         while let Some(looked) = looks.join_next().await {
             let Ok(Some(space)) = looked else { continue };
             match self.run_unit_of(&spaces, &space).await {
-                Ok(()) => tracing::info!(space, "the daemon of a Space with a local store runs"),
+                Ok(_) => tracing::info!(space, "the daemon of a Space with a local store runs"),
                 Err(err) => {
                     tracing::warn!(space, error = %err, "a Space with a local store has no daemon");
                 }
@@ -209,6 +247,32 @@ mod tests {
         assert_eq!(*units.started.lock().unwrap(), ["work", "broken", "absent"]);
         let invalid = supervisor.start_space("../x", &units.router).await;
         assert!(invalid.is_err());
+    }
+
+    /// An unmount has just been answered: the daemon has no registration any more, and its unit
+    /// runs until the process has ended.
+    #[tokio::test]
+    async fn a_unit_that_is_still_ending_is_started_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (supervisor, units) = lab(tmp.path()).await;
+        let supervisor = supervisor.with_probation(ENDING_POLL * 3);
+        units.running.lock().unwrap().insert("work".into());
+        let ending = async {
+            tokio::time::sleep(ENDING_POLL / 2).await;
+            units.running.lock().unwrap().remove("work");
+        };
+        let (started, ()) = tokio::join!(supervisor.start_space("work", &units.router), ending);
+        started.unwrap();
+        assert_eq!(*units.started.lock().unwrap(), ["work"]);
+
+        // One that does not end is not restarted, because it may have a mount.
+        units.running.lock().unwrap().insert("stays".into());
+        let stays = supervisor.start_space("stays", &units.router).await;
+        assert!(stays
+            .unwrap_err()
+            .to_string()
+            .contains("failed to register"));
+        assert_eq!(*units.started.lock().unwrap(), ["work"]);
     }
 
     #[tokio::test]

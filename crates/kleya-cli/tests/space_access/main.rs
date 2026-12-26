@@ -17,6 +17,7 @@ mod on_node;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
 mod place;
+mod start;
 mod store_move;
 
 use bench::{Bench, Fate, Machine, Out, When, DAY};

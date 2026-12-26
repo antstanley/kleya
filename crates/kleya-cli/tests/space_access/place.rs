@@ -116,8 +116,12 @@ impl Site {
     /// Start the daemon, as `kleya` does if none runs.
     pub fn serve(&mut self) {
         assert!(self.daemon.is_none());
+        self.daemon = Some(start(self.options(), CancellationToken::new()).unwrap());
+    }
+
+    pub fn options(&self) -> DaemonOptions {
         let run_dir = self.bench.machine.path("run");
-        let options = DaemonOptions {
+        DaemonOptions {
             space: SpaceName::new("alpha").unwrap(),
             sockets: KleyadSockets::in_run_dir(&run_dir),
             run_dir,
@@ -131,8 +135,7 @@ impl Site {
             heartbeats_on_request: false,
             flushes_in_background: false,
             follows_contributions: false,
-        };
-        self.daemon = Some(start(options, CancellationToken::new()).unwrap());
+        }
     }
 
     /// Wait for the end of a daemon that was asked to end, and start the next one.

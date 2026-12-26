@@ -5,7 +5,8 @@ use super::{
     access::INTERRUPTED,
     load_space_config,
     place::{self, both_places, Setting, OLDER_REASON},
-    send_local_space_ipc, start_local_space, SPACED_AUTOSTART_POLL,
+    send_local_space_ipc,
+    start::{start_local_space, SPACED_AUTOSTART_POLL},
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},

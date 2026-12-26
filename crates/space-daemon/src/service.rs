@@ -182,6 +182,7 @@ use teardown::Teardown;
 use turns::Flushes;
 
 /// Configuration for launching a [`SpaceDaemon`].
+#[derive(Clone)]
 pub struct DaemonOptions {
     /// Space handle served by this process.
     pub space: SpaceName,
@@ -511,6 +512,11 @@ impl SpaceDaemon {
     pub fn retained_store(&self) -> Option<PathBuf> {
         let dir = &self.store_dir;
         dir.has_store().then(|| dir.path())
+    }
+
+    /// Give up the lock of a place that an earlier version has used, when the daemon ends.
+    pub(crate) fn release_place(&self) {
+        self.store_dir.release_place();
     }
 
     /// Whether decrypted Space domain subkeys are currently resident in memory.

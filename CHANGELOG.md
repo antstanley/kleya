@@ -18,6 +18,8 @@
 
 If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again.
 
+**A mount right after an unmount works.** `kleya space mount` failed with `did not start within 5s` if the `kleya-spaced` of the unmounted Space had not quite ended. It now waits for that one. If `kleya-spaced` cannot start, the command says why at once.
+
 `kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
 
 **Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there or shows its status. It also refuses a configuration that has `[spaces]`, so add that after the update.

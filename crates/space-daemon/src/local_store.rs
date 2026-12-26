@@ -291,7 +291,7 @@ impl StoreDir {
         is_held.map(|(_, lock)| lock)
     }
 
-    fn release_place(&self) {
+    pub(crate) fn release_place(&self) {
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

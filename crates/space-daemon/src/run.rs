@@ -102,6 +102,8 @@ impl RunningDaemon {
         // Until then, what the teardown stores is announced as well.
         self.announcing_task.abort();
         let retained = self.daemon.retained_store();
+        // The next daemon starts as soon as the instance lock is free, and needs both.
+        self.daemon.release_place();
         drop(self.instance_lock);
         res.map(|()| retained)
     }

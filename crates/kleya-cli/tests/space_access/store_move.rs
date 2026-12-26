@@ -55,7 +55,7 @@ fn commands(out: &Out) -> Vec<&str> {
     lines.filter(|line| line.starts_with("kleya ")).collect()
 }
 
-async fn write(site: &Site, path: &str, bytes: &[u8]) {
+pub async fn write(site: &Site, path: &str, bytes: &[u8]) {
     let vfs = site.daemon.as_ref().unwrap().daemon().vfs().await.unwrap();
     let (dir, name) = path.rsplit_once('/').unwrap();
     let dir = vfs.lookup_rel_path(dir).unwrap().unwrap();
@@ -64,7 +64,7 @@ async fn write(site: &Site, path: &str, bytes: &[u8]) {
     vfs.write(file.ino, 0, bytes).await.unwrap();
 }
 
-async fn read(site: &Site, path: &str) -> Vec<u8> {
+pub async fn read(site: &Site, path: &str) -> Vec<u8> {
     let vfs = site.daemon.as_ref().unwrap().daemon().vfs().await.unwrap();
     let ino = vfs.lookup_rel_path(path).unwrap().unwrap();
     vfs.read(ino, 0, 1_024).await.unwrap().data

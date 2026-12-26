@@ -18,15 +18,10 @@ use crate::{
     output, session,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::{
-    limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
-    remote::FRAME_MAX,
-    CapabilityName, Error, ParsedConfig, Result,
-};
+use kleya_core::{remote::FRAME_MAX, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
-    capability_socket_path, ensure_private_dir, is_system_runtime_dir, verify_trusted_bin_dir,
-    verify_trusted_executable, BusErrorCode, CoreErrorCode, CoreFrame, HostBinding,
-    HostBindingState, RemoteCoreOptions,
+    capability_socket_path, ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable,
+    BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
 };
 use space_core::{
     access::AccessState,
@@ -72,6 +67,7 @@ mod place;
 mod quarantine;
 mod recover;
 mod sign_commit;
+mod start;
 mod status;
 mod store;
 mod unmount;
@@ -82,14 +78,13 @@ pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub use sign_commit::with_shim_command;
+use start::start_local_space;
 pub(crate) use unmount::unmount_at;
 
 /// Instance by which a Node knows a capability that has no instances of its own.
 const CAPABILITY_INSTANCE: &str = "default";
 /// Lifetime of a grant for which the operator has not chosen one.
 const GRANT_TTL_HOURS: u64 = 24;
-const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
-const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
 /// Longest `kleya-spaced worker` response in bytes (16 MiB). A plan of `recover --ws` can list
 /// `RECOVER_LOST_BYTES_MAX` of paths.
 const WORKER_STDOUT_MAX: u64 = 16 * 1024 * 1024;
@@ -800,57 +795,6 @@ async fn enroll_local_space(
     start_local_space(cfg, name, &request, cancel).await
 }
 
-/// The command that starts the daemon of a Space, apart from this process.
-///
-/// The daemon gets the runtime directory of this process, where its answer is awaited. On a Node
-/// it also has its state where systemd starts it, so that `kleyad` finds a local store there.
-///
-/// `has_arenas` says that the user has set [`MALLOC_ARENAS_VARIABLE`], which then stays.
-fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) -> Command {
-    let mut command = Command::new(spaced);
-    command
-        .args(["serve", "--space", name, "--run-dir"])
-        .arg(run_dir)
-        .args(is_system_runtime_dir(run_dir).then_some("--system-node"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    if cfg!(target_os = "linux") && !has_arenas {
-        command.env(MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX.to_string());
-    }
-    command
-}
-
-/// Start the daemon of a Space, and return its first answer to `request`.
-async fn start_local_space(
-    cfg: &ParsedConfig,
-    name: &str,
-    request: &SpaceIpcRequest,
-    cancel: &CancellationToken,
-) -> Result<SpaceIpcResponse> {
-    let spaced = find_trusted_spaced(cfg)?;
-    let paths = resolve_runtime_paths()?;
-    let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
-    let has_arenas = std::env::var_os(MALLOC_ARENAS_VARIABLE).is_some();
-    let _child = serve_command(&spaced, name, &paths.runtime_dir, has_arenas).spawn()?;
-    let deadline = std::time::Instant::now() + SPACED_AUTOSTART_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        if cancel.is_cancelled() {
-            return Err(Error::UserAborted);
-        }
-        match send_local_space_ipc(name, request).await {
-            Err(e) if !is_invalid_reply(&e) => {}
-            answered => return answered,
-        }
-        tokio::time::sleep(SPACED_AUTOSTART_POLL).await;
-    }
-    Err(Error::Io(io::Error::other(format!(
-        "kleya-spaced for '{name}' did not start within {}s",
-        SPACED_AUTOSTART_TIMEOUT.as_secs()
-    ))))
-}
-
 /// Mint a signed `SpaceGrant` and wrap the current keys under the daemon's `ML-KEM-768`
 /// encapsulation key bound to it.
 fn build_attach_grant_request(
@@ -1520,44 +1464,6 @@ mod tests {
     use space_core::model::{
         DurabilityStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     };
-
-    #[test]
-    fn the_daemon_gets_few_arenas_unless_the_user_has_chosen() {
-        let set = |has_arenas| {
-            let (spaced, run_dir) = (Path::new("/bin/kleya-spaced"), Path::new("/tmp/run"));
-            let command = serve_command(spaced, "work", run_dir, has_arenas);
-            let command = command.as_std();
-            let args: Vec<_> = command.get_args().collect();
-            assert_eq!(args, ["serve", "--space", "work", "--run-dir", "/tmp/run"]);
-            let envs = command.get_envs();
-            let envs = envs.map(|(name, value)| (name.to_owned(), value.unwrap().to_owned()));
-            envs.collect::<Vec<_>>()
-        };
-        let few = vec![("MALLOC_ARENA_MAX".into(), "4".into())];
-        let expected = if cfg!(target_os = "linux") {
-            few
-        } else {
-            vec![]
-        };
-        assert_eq!(set(false), expected);
-        assert_eq!(set(true), vec![]);
-    }
-
-    #[test]
-    fn a_daemon_on_a_node_keeps_its_state_where_its_service_does() {
-        let run_dir = Path::new("/run/kleya");
-        let command = serve_command(Path::new("/bin/kleya-spaced"), "work", run_dir, true);
-        let args: Vec<_> = command.as_std().get_args().collect();
-        let expected = [
-            "serve",
-            "--space",
-            "work",
-            "--run-dir",
-            "/run/kleya",
-            "--system-node",
-        ];
-        assert_eq!(args, expected);
-    }
 
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
         SpaceIpcResponse::Unmounted {
