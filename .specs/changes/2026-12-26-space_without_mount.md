@@ -827,7 +827,8 @@ They are on branches of their own and are not linked, because the files are not 
 | `node_agents` | Brings the default mountpoint, `--no-mount`, and `exec` that starts in the workspace. `exec-env` returns `mountpoint`, which for a copy is its path. `--no-mount` and `--copy` exclude each other. Merge it before C6 |
 | `space_repository` | `import` and `ws attach --branch` run Git in the mount. On a copy `import` needs an unlimited grant and is refused. `--branch` works with `git worktree add` into the empty `ws/<ws>/`, and leaves out `jj` |
 | `space_command_output` | Changes the output of `attach` and `status`, which get a line for the copy |
-| `spaces_cache` | Adds `07-build-cache.md`, hence the number 08 here. Its directories and endpoint do not use the mount and work beside a copy. Its reason for copying into `node_modules/`, another file system, does not hold there: hard links are possible |
+| `spaces_cache` | Adds `07-build-cache.md`, hence the number 08 here. Its directory lies outside the mount and works beside a copy. It holds only compiled results. `SCCACHE_BASEDIRS` then has the path of the copy in place of the mountpoint |
+| `packages_outside_the_mount` | Adds `09-host-files.md`. Its settings for pnpm, uv and Cargo are not used on a copy, which is on the local disk already, so `exec` neither creates a directory nor sets their variables there |
 | `node_library` | None in the design. It refuses a Library inside a mounted Space, and has to treat a copy the same way |
 
 ---
