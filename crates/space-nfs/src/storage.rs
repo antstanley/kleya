@@ -481,6 +481,15 @@ fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
 }
 
 impl EncryptedLocalStore {
+    /// Everything that a store has directly in its directory.
+    pub const NAMES: [&'static str; 5] = [
+        DATABASE_FILE,
+        DATABASE_FILE_NEW,
+        EXTENTS_DIR,
+        CACHE_DIR,
+        RESERVE_FILE,
+    ];
+
     /// Whether `state_dir` has a store whose creation was completed.
     pub fn exists(state_dir: &Path) -> Result<bool> {
         Ok(state_dir.join(DATABASE_FILE).try_exists()?)

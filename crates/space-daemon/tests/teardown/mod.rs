@@ -10,7 +10,7 @@ use space_core::{
     crypto::s3_keys,
     limits::{IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
     model::{
-        DurabilityStatus, GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest,
+        DurabilityStatus, GrantRole, LeaseMode, MountSupport, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease,
         WorkspaceLeaseState, WorkspaceName,
     },
@@ -117,7 +117,14 @@ async fn expire_grant(t: &mut Timed, daemon: &RunningDaemon) {
 /// Attach again, with `workspace` named in the request.
 async fn attach_with(t: &Timed, daemon: &RunningDaemon, name: Option<&str>) -> SpaceIpcResponse {
     let mut request = t.attach_request(&t.enroll(daemon).await);
-    if let SpaceIpcRequest::AttachGrant { workspace, .. } = &mut request {
+    if let SpaceIpcRequest::AttachGrant {
+        workspace,
+        headless,
+        ..
+    } = &mut request
+    {
+        // Without a mountpoint, it is mounted where it was.
+        *headless = false;
         *workspace = name.map(|name| WorkspaceName::new(name).unwrap());
     }
     send(daemon, &request).await
@@ -369,6 +376,31 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
     node.kleyad.stop().await;
 }
 
+/// A trial takes seconds, and an answer with the keys from before it could not be used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_that_ends_during_a_trial_leaves_an_answer_that_can_be_used() {
+    let node = Node::new().await;
+    let unknown = MountSupport::failed("no answer in time");
+    node.mounts.will_support([unknown.clone(), unknown]);
+    let (mut t, daemon) = mounted(0xD7, &node).await;
+    let trials = node.mounts.trials();
+    let trial = node.mounts.trying.lock().await;
+    let request = SpaceIpcRequest::EnrollInfo {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let asked = send(&daemon, &request);
+    let expired = async {
+        wait_until(PATIENCE, || async { node.mounts.trials() > trials }).await;
+        expire_grant(&mut t, &daemon).await;
+        drop(trial);
+    };
+    let (enrolled, ()) = tokio::join!(asked, expired);
+    let answer = send(&daemon, &t.attach_request(&enrolled)).await;
+    assert_eq!(answer, SpaceIpcResponse::Ok);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_suspended_space_continues_with_its_unflushed_edits() {
     let node = Node::new().await;
@@ -543,7 +575,7 @@ async fn a_workspace_outside_the_new_grant_is_stored_and_read_only() {
     t.write(&daemon, "edit.txt", b"1").await;
     // The kernel would write this back only after the workspace has become read-only.
     node.mounts.leave_dirty("agent-1", "dirty.txt", b"2");
-    let narrow = build_custom_attach_request(
+    let mut narrow = build_custom_attach_request(
         &t.auth,
         &t.enroll(&daemon).await,
         GrantRole::Writer,
@@ -551,6 +583,9 @@ async fn a_workspace_outside_the_new_grant_is_stored_and_read_only() {
         t.grant.0,
         t.grant.1,
     );
+    if let SpaceIpcRequest::AttachGrant { headless, .. } = &mut narrow {
+        *headless = false;
+    }
     assert_eq!(send(&daemon, &narrow).await, SpaceIpcResponse::Ok);
     assert_eq!(status(&daemon).await, (true, vec!["agent-1".into()]));
     let ipc_version = IPC_VERSION_V1;

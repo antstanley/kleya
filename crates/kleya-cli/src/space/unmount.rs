@@ -222,7 +222,8 @@ pub(super) async fn run_discard(
     }
     // A daemon that has the store open deletes it, or says why it cannot.
     let is_open = matches!(status, Ok(SpaceIpcResponse::Status { .. }));
-    let missing = if is_open { None } else { missing_place(space)? };
+    let looked = missing_place(space)?;
+    let missing = if is_open { None } else { looked.clone() };
     if !yes {
         let question = match &missing {
             Some(place) => format!(
@@ -234,6 +235,15 @@ pub(super) async fn run_discard(
             None => discard_question(space, status.ok().as_ref(), options),
         };
         confirm_on_terminal(question, cancel).await?;
+        // The disk can have come or gone meanwhile. Then the answer was to another question.
+        if missing_place(space)? != looked {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "the disk with the local store of space '{space}' was connected or removed \
+                     since the question. Nothing was changed. Repeat the command"
+                ),
+            });
+        }
     }
     if !is_running {
         start_local_space(cfg, space.as_str(), &STATUS, cancel).await?;

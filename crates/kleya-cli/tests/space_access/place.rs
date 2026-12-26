@@ -4,6 +4,7 @@
 use crate::{
     bench::{finish, Bench, Out},
     nfs_client::RpcClient,
+    on_terminal::OnTerminal,
 };
 use async_trait::async_trait;
 use kleya_core::CapabilityName;
@@ -121,6 +122,7 @@ impl Site {
             sockets: KleyadSockets::in_run_dir(&run_dir),
             run_dir,
             state_dir: self.state(),
+            home_dir: None,
             object_store_override: Some(self.bench.disk.clone()),
             cache_max_bytes_override: None,
             os_mounts: Arc::new(NoMounts),
@@ -679,4 +681,65 @@ async fn a_setting_that_cannot_be_used_is_refused_before_a_daemon_starts() {
         let out = site.mount().await.exits(2);
         assert!(!out.stderr.contains("did not start"), "{out:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_counts_only_for_the_disk_that_the_question_was_about() {
+    let mut site = Site::new().await;
+    site.set_dir(&site.disk(0));
+    site.leave_store().await;
+    let away = site.disks.path().join("away");
+    let (there, gone) = (site.disk(0), away.as_path());
+    // It is given up without being deleted, so it must not be there when the answer comes. Nor
+    // must one that is to be deleted be gone by then.
+    for (before, after, question) in [
+        (gone, there.as_path(), "give up the local store"),
+        (there.as_path(), gone, "delete the local store"),
+    ] {
+        if !before.exists() {
+            fs::rename(after, before).unwrap();
+        }
+        let command = site
+            .bench
+            .machine
+            .command(&["unmount", "alpha", "--discard"]);
+        let mut asked = OnTerminal::start(command.into_std(), "");
+        asked.wait_for(question).await;
+        fs::rename(before, after).unwrap();
+        let listing = site.listing();
+        asked.enter("y\n");
+        let (code, _, screen) = asked.end().await;
+        assert_eq!(code, 2, "{screen}");
+        assert!(screen.contains("since the question"), "{screen}");
+        assert_eq!(site.listing(), listing);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_of_an_older_version_beside_an_empty_place_is_shown() {
+    let mut site = Site::new().await;
+    site.leave_store().await;
+    let (own, aside) = (
+        site.state().join("alpha/store"),
+        site.state().join("alpha/aside"),
+    );
+    fs::rename(&own, &aside).unwrap();
+    site.set_dir(&site.disk(0));
+    site.mount().await.exits(0);
+    site.run(&["unmount", "alpha"]).await.exits(0);
+    site.restart().await;
+    fs::rename(&aside, &own).unwrap();
+
+    let place = site.state().join("alpha").display().to_string();
+    for _ in 0..2 {
+        let status = site.status().await;
+        assert_eq!(status["store_retained"], true);
+        assert_eq!(status["store_dir"], place.as_str());
+        if let Some(daemon) = site.daemon.take() {
+            daemon.shutdown().await.unwrap();
+        }
+    }
+    site.serve();
+    let out = site.run(&["unmount", "alpha", "--offline"]).await.exits(0);
+    has(&out, &["the local store of space 'alpha' is kept"]);
 }

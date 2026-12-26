@@ -262,6 +262,8 @@ impl AccessFollower {
                 record,
             },
             Err(err) => {
+                // One that cannot be read now may still be the newer one.
+                std::fs::read(&path)?;
                 warn!(error = %err, "deleting an access record that cannot be used");
                 return Ok(std::fs::remove_file(&path)?);
             }

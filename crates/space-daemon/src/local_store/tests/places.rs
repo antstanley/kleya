@@ -807,3 +807,203 @@ fn a_crash_while_an_old_store_is_deleted_leaves_the_new_one() {
     });
     assert!(steps >= 4, "{steps} steps");
 }
+
+/// A takeover that a crash has interrupted once the record named the place.
+fn interrupted_takeover(marker: bool) -> Lab {
+    let lab = Lab::new();
+    leave_earlier(&lab.at("usb/alpha"), b"theirs");
+    let place = ChosenPlace {
+        path: text_of(&lab.at("usb/alpha")).unwrap(),
+        place_id: new_place_id().unwrap(),
+    };
+    if marker {
+        write_marker(&place).unwrap();
+    }
+    let mut location = StoreLocation::new(StorePlace::DEFAULT);
+    location.takeover = Some(StorePlace::Chosen(place));
+    lab.dir().write_location(&location).unwrap();
+    lab
+}
+
+#[test]
+fn another_disk_at_the_path_of_a_takeover_is_not_taken_over() {
+    type Swap = fn(&Lab);
+    let swaps: [(&str, Swap); 4] = [
+        ("the place of another host", |lab| {
+            let place = ChosenPlace {
+                path: text_of(&lab.at("usb/alpha")).unwrap(),
+                place_id: new_place_id().unwrap(),
+            };
+            leave_earlier(&lab.at("usb/alpha"), b"another");
+            write_marker(&place).unwrap();
+        }),
+        ("files of somebody", |lab| {
+            private(&lab.at("usb/alpha"));
+            fs::write(lab.at("usb/alpha/notes"), "").unwrap();
+        }),
+        ("an empty directory", |lab| private(&lab.at("usb/alpha"))),
+        ("a symbolic link", |lab| {
+            symlink(lab.at("away"), lab.at("usb/alpha")).unwrap();
+        }),
+    ];
+    for (what, swap) in swaps {
+        for marker in [true, false] {
+            let lab = interrupted_takeover(marker);
+            fs::rename(lab.at("usb/alpha"), lab.at("away")).unwrap();
+            swap(&lab);
+            for wish in [|lab: &Lab| lab.wish(Some("usb")), Lab::attach] {
+                lab.assert_refused(|| wish(&lab), &["/usb/alpha"]);
+            }
+            // With the right disk again, it is finished.
+            fs::rename(lab.at("usb/alpha"), lab.at("other")).unwrap();
+            fs::rename(lab.at("away"), lab.at("usb/alpha")).unwrap();
+            assert!(lab.attach().unwrap().taken_over, "{what}");
+            assert_eq!(read_edit(&lab.dir()).unwrap(), b"theirs", "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_disk_at_the_path_of_another_recorded_place_is_followed() {
+    for is_leftover in [true, false] {
+        let lab = Lab::new();
+        lab.choose("usb");
+        leave_edit(&lab.dir(), b"mine");
+        let other = StorePlace::Chosen(ChosenPlace {
+            path: text_of(&lab.at("disk/alpha")).unwrap(),
+            place_id: new_place_id().unwrap(),
+        });
+        let mut location = lab.location();
+        if is_leftover {
+            location.leftover = Some(other);
+        } else {
+            location.takeover = Some(other);
+        }
+        lab.dir().write_location(&location).unwrap();
+        // The disk with the store is now where the other one was.
+        fs::rename(lab.at("usb/alpha"), lab.at("disk/alpha")).unwrap();
+        let settled = lab.wish(Some("disk")).unwrap();
+        assert!(settled.agrees() && settled.has_store);
+        assert_eq!(lab.location(), StoreLocation::new(lab.location().current));
+        assert_eq!(read_edit(&lab.dir()).unwrap(), b"mine");
+    }
+}
+
+#[test]
+fn files_of_somebody_are_not_taken_for_what_is_left_of_a_store() {
+    let lab = Lab::new();
+    lab.wish(None).unwrap();
+    let place = lab.at("usb/alpha");
+    private(&place);
+    fs::create_dir(place.join("store")).unwrap();
+    fs::write(place.join("store/orders.csv"), "1").unwrap();
+    lab.assert_refused(
+        || lab.wish(Some("usb")),
+        &["not empty", "'store/orders.csv'"],
+    );
+    // The place of a Space with the name "store" is there too.
+    fs::remove_file(place.join("store/orders.csv")).unwrap();
+    fs::write(place.join("store").join(STORE_PLACE_FILE), "{}").unwrap();
+    lab.assert_refused(|| lab.wish(Some("usb")), &["not empty", STORE_PLACE_FILE]);
+    fs::remove_file(place.join("store").join(STORE_PLACE_FILE)).unwrap();
+    // What an interrupted creation or deletion leaves.
+    fs::create_dir(place.join("store/upper")).unwrap();
+    fs::write(place.join("store/meta.redb"), "").unwrap();
+    assert!(lab.wish(Some("usb")).unwrap().taken_over);
+    leave_edit(&lab.dir(), b"mine");
+}
+
+#[test]
+fn a_place_is_not_made_inside_another_one() {
+    let lab = Lab::new();
+    lab.choose("usb");
+    leave_edit(&lab.dir(), b"mine");
+    let inner = StoreDir::new(&lab.state(), &SpaceName::new("store").unwrap());
+    let before = lab.listing();
+    for dir in ["usb/alpha", "usb/alpha/store"] {
+        let dir = lab.at(dir);
+        let setting = Setting::Is(Some(dir.as_path()));
+        let is_open = false;
+        let said = inner.settle(Wish { setting, is_open }).unwrap_err();
+        assert!(
+            said.to_string().contains("place of a local store"),
+            "{said}"
+        );
+        assert_eq!(lab.listing(), before);
+    }
+}
+
+#[test]
+fn a_store_that_counts_only_at_the_next_mount_is_not_hidden() {
+    let lab = Lab::new();
+    lab.choose("usb");
+    assert!(!lab.dir().has_store() && lab.dir().record().unwrap().is_none());
+    // An older version makes one at the default place.
+    leave_earlier(&lab.at("state/alpha"), b"theirs");
+    assert!(lab.dir().has_store(), "an unmount says that it is kept");
+    assert!(lab.dir().record().unwrap().is_some());
+    assert!(lab.attach().unwrap().has_store);
+}
+
+#[test]
+fn a_store_of_an_older_daemon_is_not_deleted_while_that_runs() {
+    let lab = Lab::new();
+    leave_earlier(&lab.at("usb/alpha"), b"theirs");
+    assert!(lab.wish(Some("usb")).unwrap().taken_over);
+    let older = crate::run::lock_in(&lab.at("usb/alpha")).unwrap();
+    let before = lab.listing();
+    let said = lab.dir().discard().unwrap_err().to_string();
+    assert!(said.contains("earlier version still uses"), "{said}");
+    lab.assert_refused(|| lab.wish(Some("usb")), &["earlier version still uses"]);
+    assert_eq!(lab.listing(), before);
+    drop(older);
+    assert!(lab.dir().discard().unwrap() && !lab.dir().has_store());
+}
+
+#[test]
+fn a_default_place_is_known_by_its_path_without_links() {
+    let lab = Lab::new();
+    symlink(lab.at("state"), lab.at("link")).unwrap();
+    let dir = dir_in(&lab.at("link"));
+    assert_eq!(dir.place(), lab.at("link/alpha"));
+    // A mountpoint has no links either when it is compared.
+    assert_eq!(dir.resolved_place(), lab.at("state/alpha"));
+    lab.choose("usb");
+    assert_eq!(dir.resolved_place(), lab.at("usb/alpha"));
+}
+
+#[test]
+fn an_open_store_is_deleted_only_where_it_was_opened() {
+    let lab = Lab::new();
+    lab.choose("usb");
+    leave_edit(&lab.dir(), b"mine");
+    let local = open(&lab.dir()).local;
+    local.seal().unwrap();
+    // Whatever changes the record meanwhile, the store that counts then is another one.
+    lab.dir()
+        .write_location(&StoreLocation::new(StorePlace::DEFAULT))
+        .unwrap();
+    leave_edit(&lab.dir(), b"later");
+    assert!(local.delete().is_err());
+    assert_eq!(read_edit(&lab.dir()).unwrap(), b"later");
+    assert!(lab.at("usb/alpha/store/store.json").exists());
+}
+
+#[test]
+fn an_old_chosen_store_stays_while_the_new_one_is_missing() {
+    let lab = Lab::new();
+    lab.choose("disk");
+    leave_edit(&lab.dir(), b"mine");
+    let old = lab.location().current;
+    fs::remove_file(lab.at("state/alpha").join(STORE_LOCATION_FILE)).unwrap();
+    lab.choose("usb");
+    leave_edit(&lab.dir(), b"new");
+    remember_leftover(&lab, old);
+    fs::rename(lab.at("usb"), lab.at("away")).unwrap();
+    let before = lab.listing();
+    lab.dir().tidy().unwrap();
+    assert!(lab.attach().is_err() && lab.wish(Some("usb")).is_err());
+    assert_eq!(lab.listing(), before, "it may be the only one");
+    assert!(!lab.dir().discard().unwrap());
+    assert_eq!(read_edit(&lab.dir()).unwrap(), b"mine");
+}

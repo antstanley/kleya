@@ -203,23 +203,29 @@ pub enum Missing {
 }
 
 impl Missing {
-    /// The message for the user of `space`, whose store is at `place`.
+    /// The reason, after a comma.
     #[must_use]
-    pub fn message(&self, space: &str, place: &Path) -> String {
-        let why = match self {
+    pub fn why(&self) -> String {
+        match self {
             Self::Absent => "which is not there".to_owned(),
             Self::Unfit(why) => format!("which is not there as it was made: {why}"),
             Self::Silent => {
                 format!("which did not answer within {STORE_PLACE_CHECK_TIMEOUT_SECONDS} s")
             }
-        };
+        }
+    }
+
+    /// The message for the user of `space`, whose store is at `place`.
+    #[must_use]
+    pub fn message(&self, space: &str, place: &Path) -> String {
         format!(
-            "the local store of space '{space}' is at {}, {why}. It may have edits that are \
+            "the local store of space '{space}' is at {}, {}. It may have edits that are \
              stored nowhere else. Nothing was changed. Connect the disk and repeat the command. \
              If the disk has another path now, set `spaces.store_dir` or \
              `spaces.{space}.store_dir` to the directory that has '{space}' in it. If the store \
              is lost, `kleya space unmount {space} --discard` gives it up",
-            quoted(place)
+            quoted(place),
+            self.why()
         )
     }
 }
@@ -365,12 +371,29 @@ impl StoreLocation {
     }
 }
 
-/// Where the local store of `space` is or will be, by the record alone. Fails if the record
-/// cannot be used or the place is missing, and says what to do.
+/// The place whose store counts when the Space is attached next.
+///
+/// That is the recorded one, unless it has no store and an earlier version has made one at the
+/// default place. The daemon records that before it opens a store.
+pub fn counting_place(state_dir: &Path, space: &str) -> Result<StorePlace> {
+    let Some(StoreLocation { current, .. }) = StoreLocation::read(state_dir, space)? else {
+        return Ok(StorePlace::DEFAULT);
+    };
+    let StorePlace::Chosen(chosen) = &current else {
+        return Ok(current);
+    };
+    // In this order, because the volume of the chosen place may not answer.
+    if has_store_in(&state_dir.join(space))? && chosen.look() == Ok(false) {
+        return Ok(StorePlace::DEFAULT);
+    }
+    Ok(current)
+}
+
+/// Where the local store of `space` is or will be. Fails if the record cannot be used or the
+/// place is missing, and says what to do.
 pub fn store_place(state_dir: &Path, space: &str) -> Result<StoreAt> {
-    let recorded = StoreLocation::read(state_dir, space)?;
-    let is_recorded = recorded.is_some();
-    let current = recorded.map_or(StorePlace::DEFAULT, |location| location.current);
+    let is_recorded = StoreLocation::read(state_dir, space)?.is_some();
+    let current = counting_place(state_dir, space)?;
     let place = current.path(state_dir, space);
     if let StorePlace::Chosen(chosen) = &current {
         let looked = chosen.look();

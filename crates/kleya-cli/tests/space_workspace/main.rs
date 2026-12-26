@@ -5,6 +5,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod author;
 mod host;
 #[path = "../../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;

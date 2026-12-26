@@ -1,6 +1,9 @@
 //! Trusted `bin_dir` plugin discovery and `node-provider/v1` stdio JSON-RPC client.
 
-use crate::bus::{invalid_reply, resolve_bin_dir};
+use crate::{
+    bus::{invalid_reply, resolve_bin_dir},
+    output,
+};
 use kleya_core::{
     model::instance::InstanceId, remote::FRAME_MAX, Error, ParsedConfig, PluginName, Result,
 };
@@ -497,7 +500,8 @@ impl NodeProviderClient {
     }
 }
 
-/// Add to an I/O error that the provider may have done what it was asked for.
+/// Say that the provider may have done what it was asked for: in the I/O error, or on stderr if
+/// the operator has interrupted the call.
 ///
 /// The request was sent, and only its answer is missing or cannot be used.
 fn unsettled(error: Error, outcome: &str) -> Error {
@@ -505,6 +509,10 @@ fn unsettled(error: Error, outcome: &str) -> Error {
         Error::Io(e) => {
             let message = format!("{e}; {outcome}");
             Error::Io(std::io::Error::new(e.kind(), message))
+        }
+        Error::UserAborted => {
+            output::hint(format_args!("interrupted; {outcome}"));
+            Error::UserAborted
         }
         refused => refused,
     }
@@ -555,6 +563,14 @@ fn map_provider_error(plugin: &str, code: ProviderErrorCode, message: String) ->
             }
         }
         ProviderErrorCode::Cancelled => Error::UserAborted,
+        ProviderErrorCode::Capacity => Error::CapacityUnavailable {
+            provider: plugin.to_owned(),
+            message,
+        },
+        ProviderErrorCode::Quota => Error::QuotaExceeded {
+            provider: plugin.to_owned(),
+            message,
+        },
         ProviderErrorCode::Provider => Error::PluginFailed {
             plugin: plugin.to_owned(),
             code: "provider".into(),

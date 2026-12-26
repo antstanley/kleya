@@ -1,6 +1,7 @@
 //! Deleting a place where nothing counts any more, and giving up one that is gone.
 
 use super::{delete_store_in, remove_marker, settle::refused, target, StoreDir, LOCK_FILE};
+use crate::run::lock_in;
 use kleya_ipc::store_place::{
     has_store_in, store_in, ChosenPlace, Missing, StoreLocation, StorePlace,
 };
@@ -84,6 +85,7 @@ impl StoreDir {
             self.give_up(&location)?;
             return Ok(false);
         }
+        self.hold_place(&self.path_of(&location.current), false)?;
         let location = self.clear_leftover(location)?;
         let is_default = location.current.is_default();
         if !is_default && has_store_in(&self.default_place())? {
@@ -124,6 +126,13 @@ fn delete_chosen(old: &ChosenPlace, current: &Path) -> Entry {
         Ok(has_store) => {
             // An earlier version could have used it, because it knows no marker.
             let was_shared = place.join(LOCK_FILE).exists();
+            let _lock = match was_shared.then(|| lock_in(place)).transpose() {
+                Ok(lock) => lock,
+                Err(err) => {
+                    warn!(place = %old.path, error = %err, "an old local store is still in use");
+                    return Entry::Keep;
+                }
+            };
             let is_same = || is_same_store(&store_in(place), current).unwrap_or(false);
             if was_shared && has_store && !is_same() {
                 warn!(place = %old.path, "an old local store was used again and is not deleted");
@@ -145,7 +154,14 @@ fn delete_chosen(old: &ChosenPlace, current: &Path) -> Entry {
             Entry::Keep
         }
         // A crash can leave a directory without its marker, and an empty one is nobody's store.
-        Err(Missing::Absent) if !place.exists() => Entry::Drop,
+        Err(Missing::Absent) if !place.exists() => {
+            warn!(
+                place = %old.path,
+                "nothing is at the place of an old local store; if it is on a disk that is not \
+                 connected, delete it there"
+            );
+            Entry::Drop
+        }
         Err(Missing::Absent | Missing::Unfit(_)) if target::is_empty(place) => {
             let _ = fs::remove_file(place.join("place.json.tmp"));
             let _ = fs::remove_dir(place);

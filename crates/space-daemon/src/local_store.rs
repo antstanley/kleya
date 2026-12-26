@@ -15,8 +15,8 @@ use kleya_core::Blake3Digest as PlaceId;
 use kleya_ipc::{
     ensure_private_dir,
     store_place::{
-        store_in, ChosenPlace, StoreLocation, StorePlace, StorePlaceMarker, STORE_LOCATION_FILE,
-        STORE_PLACE_FILE,
+        counting_place, store_in, ChosenPlace, StoreLocation, StorePlace, StorePlaceMarker,
+        STORE_LOCATION_FILE, STORE_PLACE_FILE,
     },
 };
 use nix::fcntl::Flock;
@@ -108,12 +108,20 @@ impl StoreDir {
         place.path(&self.state_dir, self.space())
     }
 
-    /// The recorded place, for messages. It may be missing.
+    /// The place that counts, for messages. It may be missing.
     #[must_use]
     pub(crate) fn place(&self) -> PathBuf {
-        let recorded = self.location().ok().flatten();
-        let current = recorded.map_or(StorePlace::DEFAULT, |location| location.current);
-        self.path_of(&current)
+        let counts = counting_place(&self.state_dir, self.space());
+        self.path_of(&counts.unwrap_or(StorePlace::DEFAULT))
+    }
+
+    /// The same without symbolic links. A chosen place never has any on its path.
+    pub(crate) fn resolved_place(&self) -> PathBuf {
+        let place = self.place();
+        if place != self.default_place() {
+            return place;
+        }
+        fs::canonicalize(&place).unwrap_or(place)
     }
 
     /// Path of the directory of the store, for messages.
@@ -195,7 +203,7 @@ impl StoreDir {
     /// Clear what an interrupted creation or deletion has left, and make the record of a new
     /// store. Nothing above a chosen place is ever created, because its volume may be gone.
     fn prepare(&self, path: &Path, space_id: SpaceId) -> Result<LocalStoreRecord> {
-        self.delete()?;
+        self.delete_at(path)?;
         if path.starts_with(self.default_place()) {
             ensure_private_dir(path).map_err(place_err)?;
         } else {
@@ -206,11 +214,18 @@ impl StoreDir {
         LocalStoreRecord::new(space_id)
     }
 
-    /// Delete the store and everything in it, but not its place.
+    /// Delete the store that counts and everything in it, but not its place.
     pub(crate) fn delete(&self) -> Result<()> {
+        self.delete_at(&self.found()?)
+    }
+
+    /// Delete the store at `path`, if it is the one that counts.
+    fn delete_at(&self, path: &Path) -> Result<()> {
         // Without this look, a volume that has vanished would count as a store that is deleted.
-        let path = self.found()?;
-        let place = path.parent().unwrap_or(&path);
+        if self.found()? != path {
+            return Err(self.unusable("another one counts now"));
+        }
+        let place = path.parent().unwrap_or(path);
         delete_store_in(place)?;
         self.found().map(drop)
     }
@@ -445,7 +460,7 @@ impl LocalStore {
     pub(crate) fn delete(&self) -> Result<()> {
         // The cache writes files of its own accord, which could make this fail.
         self.retain();
-        self.dir.delete()
+        self.dir.delete_at(&self.path)
     }
 }
 

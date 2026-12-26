@@ -10,7 +10,7 @@ use std::{fs, path::PathBuf};
 /// Takes any disk longer to copy than the few requests that come meanwhile.
 const LARGE_BYTES: u64 = 512 << 20;
 
-fn move_to(dir: Option<&Path>, cancel: bool) -> SpaceIpcRequest {
+pub(super) fn move_to(dir: Option<&Path>, cancel: bool) -> SpaceIpcRequest {
     SpaceIpcRequest::MoveStore {
         ipc_version: IPC_VERSION_V1,
         dir: dir.map(|dir| dir.display().to_string()),
@@ -26,7 +26,7 @@ fn state_of(answer: &SpaceIpcResponse) -> StoreMoveState {
 }
 
 /// Repeat the request until the move has ended.
-async fn follow(daemon: &RunningDaemon, dir: Option<&Path>) -> SpaceIpcResponse {
+pub(super) async fn follow(daemon: &RunningDaemon, dir: Option<&Path>) -> SpaceIpcResponse {
     let begun = Instant::now();
     loop {
         let answer = send(daemon, &move_to(dir, false)).await;
@@ -60,7 +60,7 @@ fn is_busy(answer: &SpaceIpcResponse) -> bool {
 }
 
 /// Return once the daemon at `socket` has a move under way.
-async fn begun(socket: &Path) {
+pub(super) async fn begun(socket: &Path) {
     let asked = Instant::now();
     while !is_busy(&ipc_request(socket, &use_dir(None)).await.unwrap()) {
         assert!(asked.elapsed() < PATIENCE, "no move has begun");
@@ -70,7 +70,7 @@ async fn begun(socket: &Path) {
 
 /// A daemon without a grant, whose store at the default place has `edit.txt` and is so large
 /// that a move of it is seen under way.
-async fn with_large_store(seed: u8, node: &Node) -> (Timed, RunningDaemon) {
+pub(super) async fn with_large_store(seed: u8, node: &Node) -> (Timed, RunningDaemon) {
     let t = Timed::plain(seed);
     let daemon = t.start(node).await;
     assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
@@ -90,9 +90,13 @@ async fn a_moved_store_goes_on_at_its_new_place() {
     t.write(&daemon, "edit.txt", b"1").await;
     // It is open.
     let refused = invalid(send(&daemon, &move_to(None, false)).await);
-    for command in ["unmount alpha --offline", "store move alpha", "mount alpha"] {
-        let command = format!("\n  kleya space {command}");
-        assert!(refused.contains(&command), "{refused}");
+    // Only another machine attaches a Space without a mount.
+    for command in [
+        "\n  kleya space unmount alpha --offline",
+        "\n  kleya space store move alpha",
+        "`kleya space attach alpha --no-mount`",
+    ] {
+        assert!(refused.contains(command), "{refused}");
     }
     assert!(has_store(&dir) && !node.store_dir().exists());
     // It is where the request wants it, so there is nothing to do.

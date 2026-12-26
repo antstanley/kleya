@@ -39,8 +39,8 @@ use space_core::{
     },
     leases::HeldLease,
     model::{
-        worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
-        CommitVcs, ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode,
+        worker::validate_rev, Blake3Digest, CommitAttestation, CommitSigningCert, CommitVcs,
+        ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode, MountSupport,
         SealedCredentials, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, SpaceName, WorkspaceName,
     },
@@ -151,6 +151,7 @@ fn stopped(what: &str) -> SpaceError {
 mod access;
 mod announced;
 mod attach;
+mod author;
 mod contribute;
 mod durable;
 mod flush;
@@ -163,14 +164,17 @@ mod publish;
 mod quarantine;
 mod release;
 mod state;
+mod store_place;
 mod takeover;
 mod teardown;
 mod turns;
 
 use access::AccessAttempts;
 use attach::AttachRequest;
+use author::{author_env, space_author};
 use contribute::Contributions;
 use names::NameCalls;
+use place::Place;
 use publish::Publications;
 use quarantine::RestoreRequest;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
@@ -185,6 +189,8 @@ pub struct DaemonOptions {
     pub run_dir: PathBuf,
     /// Base local state directory (`<state>/<space>/store`).
     pub state_dir: PathBuf,
+    /// Home directory below which a Space is mounted if nobody says where.
+    pub home_dir: Option<PathBuf>,
     /// Paths to `kleyad.sock` and `kleyad-streams.sock`.
     pub sockets: KleyadSockets,
     /// Optional in-memory or custom object store (used by integration tests).
@@ -386,6 +392,9 @@ pub struct SpaceDaemon {
     has_refused_writes: Arc<AtomicBool>,
     /// What mounts that were removed by force have left, the oldest first.
     stuck_mounts: std::sync::Mutex<Vec<StuckMount>>,
+    /// Whether this host can mount, once that is known for good. Locked during a trial, and with
+    /// no other lock.
+    mount_support: Mutex<Option<MountSupport>>,
     state: Mutex<DaemonState>,
 }
 
@@ -446,6 +455,7 @@ impl SpaceDaemon {
             lost_writes: std::sync::Mutex::default(),
             has_refused_writes: Arc::default(),
             stuck_mounts: std::sync::Mutex::default(),
+            mount_support: Mutex::default(),
             state: Mutex::new(DaemonState::default()),
         }))
     }
@@ -630,6 +640,7 @@ impl SpaceDaemon {
                 mlkem768_ciphertext_b64,
                 sealed_subkeys_b64,
                 mountpoint,
+                headless,
                 workspace,
                 lease_mode,
                 ..
@@ -639,7 +650,7 @@ impl SpaceDaemon {
                     grant: *grant,
                     mlkem768_ciphertext_b64,
                     sealed_subkeys_b64,
-                    mountpoint: mountpoint.map(PathBuf::from),
+                    place: Place::asked_for(mountpoint, headless),
                     workspace,
                     lease_mode,
                 }))
@@ -730,12 +741,33 @@ impl SpaceDaemon {
 
     async fn handle_enroll_info(&self) -> Result<SpaceIpcResponse> {
         let endpoint_id = self.resolve_host_endpoint().await?;
+        // A trial can take seconds, in which a grant can end. The key is replaced then, and the
+        // earlier one would be of no use, so it is read afterwards.
+        let mount_support = Some(self.mount_support().await);
         Ok(SpaceIpcResponse::EnrollInfo {
             endpoint_id,
             member_public_key: self.member_signer.public_key().clone(),
             mlkem768_encaps_key_b64: self
                 .with_encapsulation_key(MlKem768KeyPair::encapsulation_key_b64)?,
+            mount_support,
         })
+    }
+
+    /// Whether this host can mount. A trial that failed is repeated the next time.
+    async fn mount_support(&self) -> MountSupport {
+        let mut known = self.mount_support.lock().await;
+        if let Some(support) = known.as_ref() {
+            return support.clone();
+        }
+        let (mounts, run_dir) = (&self.options.os_mounts, &self.options.run_dir);
+        let support = mounts.mount_support(run_dir, &self.options.space).await;
+        match &support {
+            MountSupport::Yes | MountSupport::Impossible { .. } => *known = Some(support.clone()),
+            MountSupport::Failed { reason } => {
+                warn!(%reason, "cannot tell whether this host can mount a Space");
+            }
+        }
+        support
     }
 
     /// Publish this host's presence. It only helps peers to connect, so a failure is logged.
@@ -1085,7 +1117,7 @@ impl SpaceDaemon {
         let now = self.options.clock.now_unix();
         let keys = attached.current_subkeys(now)?.domain_keys.clone();
         let key = HybridSigningKeyPair::generate()?;
-        let author = resolve_author(&attached.config, workspace)?;
+        let author = space_author(&attached.config, workspace)?;
         let cert_id = key.public_key().commit_cert_id()?;
         let cert_key = s3_keys::commit_cert(&keys, &cert_id);
         let sampled = StoreTime::sample(attached.store.as_ref(), &attached.known).await?;
@@ -1128,6 +1160,9 @@ impl SpaceDaemon {
     /// Return the time at which `workspace` signs now, after replacing a certificate that has
     /// expired by then or whose grant was revoked. While the store cannot be reached, such a
     /// certificate ends signing.
+    ///
+    /// A certificate with another author than the Space has now is replaced too, but stays in use
+    /// while the store cannot be reached.
     async fn ensure_fresh_commit_signer(
         &self,
         attached: &mut AttachedSpace,
@@ -1147,10 +1182,15 @@ impl SpaceDaemon {
         let active = attached.active_lease(workspace)?;
         let signer = active.commit_signer.as_ref();
         let revocations = attached.known.revocations();
-        if signer.is_some_and(|signer| signer.is_valid(time.unix(), revocations)) {
+        let is_estimated = matches!(time, SigningTime::Estimated(_));
+        let author = space_author(&attached.config, workspace)?;
+        if signer.is_some_and(|signer| {
+            let is_current = is_estimated || signer.cert.author == author;
+            is_current && signer.is_valid(time.unix(), revocations)
+        }) {
             return Ok(Some(time));
         }
-        if matches!(time, SigningTime::Estimated(_)) {
+        if is_estimated {
             return Err(SpaceError::Unauthorized {
                 reason: format!(
                     "the commit-signing certificate of workspace '{workspace}' has expired, \
@@ -1191,27 +1231,18 @@ impl SpaceDaemon {
         let _ = attached.require_live_subkeys(now)?;
         self.ensure_fresh_commit_signer(attached, workspace).await?;
 
-        let mut env = BTreeMap::new();
-        for (k, v) in self.content.active_creds_values(now) {
-            if is_allowed_exec_env_key(&k) {
-                env.insert(k, v);
-            }
-        }
-        let author = resolve_author(&attached.config, workspace)?;
-        env.insert(
-            "KLEYA_SPACE".into(),
-            attached.config.space_name.as_str().to_owned(),
-        );
+        let credentials = self.content.active_creds_values(now);
+        let author = space_author(&attached.config, workspace)?;
+        let mut env = author_env(&credentials, &author);
+        let allowed = |(name, _): &(String, String)| is_allowed_exec_env_key(name);
+        env.extend(credentials.into_iter().filter(allowed));
+        let space = attached.config.space_name.as_str().to_owned();
+        env.insert("KLEYA_SPACE".into(), space);
         env.insert("KLEYA_SPACE_WS".into(), workspace.as_str().to_owned());
-        env.insert("GIT_AUTHOR_NAME".into(), author.author_name.clone());
-        env.insert("GIT_AUTHOR_EMAIL".into(), author.author_email.clone());
-        env.insert("GIT_COMMITTER_NAME".into(), author.author_name.clone());
-        env.insert("GIT_COMMITTER_EMAIL".into(), author.author_email.clone());
-        env.insert("JJ_USER".into(), author.author_name);
-        env.insert("JJ_EMAIL".into(), author.author_email);
-
         env.extend(git_signing_env(attached, workspace, sign_program)?);
-        Ok(SpaceIpcResponse::ExecEnv { env })
+        let mountpoint = attached.mounted_at();
+        let mountpoint = mountpoint.map(|path| path.display().to_string());
+        Ok(SpaceIpcResponse::ExecEnv { env, mountpoint })
     }
 
     async fn handle_sign_commit(
@@ -1439,20 +1470,6 @@ fn git_signing_env(
             ]
         });
     Ok(numbered.chain([count]).collect())
-}
-
-fn resolve_author(config: &SpaceConfig, workspace: &WorkspaceName) -> Result<AuthorIdentity> {
-    let ws = workspace.as_str();
-    match &config.author_template {
-        Some(tpl) => AuthorIdentity::new(
-            tpl.author_name.replace("{workspace}", ws),
-            tpl.author_email.replace("{workspace}", ws),
-        ),
-        None => AuthorIdentity::new(
-            format!("kleya-space-{ws}"),
-            format!("{ws}@{}.kleya.invalid", config.space_name),
-        ),
-    }
 }
 
 /// Check whether `name` is safe to inject from a `SessionPacket` into `kleya space exec`.
