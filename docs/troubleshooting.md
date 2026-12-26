@@ -433,6 +433,10 @@ Your edits are not yet safely in the bucket. They are kept on this host. In a mo
 
 `kleya space unmount --force` ends the daemon although the edits are not stored. They [stay on this host](spaces.md#what-stays-on-a-host) until you mount the Space again. Only `--discard` deletes them.
 
+### `the kleya-spaced that serves space '...' is older than this kleya`
+
+`kleya update` replaced `kleya` while the Space was mounted, and the mount keeps the `kleya-spaced` that it was started with. `kleya space exec` needs both of the same release. End the programs that use the mount, run `kleya space unmount <NAME>`, and mount the Space again with the same `--mountpoint`.
+
 ### `the local store at '...' cannot be used`
 
 The encrypted local store of the Space on this host is damaged, was made by another version of Kleya, or belongs to another Space of the same name. It may have edits that are stored nowhere else, so Kleya leaves it alone and does not mount the Space.
