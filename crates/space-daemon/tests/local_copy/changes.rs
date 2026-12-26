@@ -161,29 +161,37 @@ fn stored(copy: &Copy, path: &str) -> String {
     String::from_utf8(data).unwrap()
 }
 
-#[test]
-fn writes_through_a_mapping_are_found_by_an_awaited_pass_and_after_settling_by_any() {
+/// Whether writes that no time shows were found. Another write-back of the volume, such as that of
+/// a test beside this one, can make them show, and then this proves nothing.
+fn hidden_writes_are_found() -> bool {
     let (_dir, mut copy) = copy_with(&[("a", "0bc")]);
     let mut program = Mapped::new(&copy.at("ws/dev/a"));
     program.write('1');
     copy.background();
     assert_eq!(stored(&copy, "a"), "1bc");
     // The page is open for writes that nobody sees.
-    let before = fs::metadata(copy.at("ws/dev/a")).unwrap();
+    let changed_at = |copy: &Copy| {
+        let found = fs::metadata(copy.at("ws/dev/a")).unwrap();
+        (found.ctime(), found.ctime_nsec())
+    };
+    let before = changed_at(&copy);
     program.write('2');
-    let after = fs::metadata(copy.at("ws/dev/a")).unwrap();
-    assert_eq!(
-        (before.ctime_nsec(), before.ctime()),
-        (after.ctime_nsec(), after.ctime())
-    );
     copy.background();
-    assert_eq!(stored(&copy, "a"), "1bc");
+    let in_background = stored(&copy, "a");
+    if changed_at(&copy) != before {
+        return false;
+    }
+    assert_eq!(in_background, "1bc");
     copy.settled_pass();
     assert_eq!(stored(&copy, "a"), "2bc");
 
     // Settling reads it as well, and then every write shows.
     program.write('3');
-    assert!(copy.settle() > 0);
+    let settled = copy.settle();
+    if changed_at(&copy) != before {
+        return false;
+    }
+    assert!(settled > 0);
     assert_eq!(stored(&copy, "a"), "3bc");
     for byte in ['4', '5'] {
         program.write(byte);
@@ -194,6 +202,13 @@ fn writes_through_a_mapping_are_found_by_an_awaited_pass_and_after_settling_by_a
         assert_eq!(stored(&copy, "a"), format!("{byte}bc"));
         copy.settle();
     }
+    true
+}
+
+#[test]
+fn writes_through_a_mapping_are_found_by_an_awaited_pass_and_after_settling_by_any() {
+    let mut attempts = 0..50;
+    assert!(attempts.any(|_| hidden_writes_are_found()));
 }
 
 #[test]

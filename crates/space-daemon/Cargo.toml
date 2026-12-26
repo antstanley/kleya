@@ -42,7 +42,7 @@ zstd = "0.14"
 
 [dev-dependencies]
 hex = "0.4"
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.31", features = ["mount", "signal"] }
 kleya-net = { path = "../kleya-net" }
 space-nfs = { path = "../space-nfs", features = ["crash-points"] }
 tempfile = "3"

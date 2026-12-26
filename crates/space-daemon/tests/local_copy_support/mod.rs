@@ -38,8 +38,11 @@ pub fn workspace(name: &str) -> DiskTree {
 }
 
 /// A directory on a disk, because `/tmp` can be in memory, where no copy is made.
+/// `KLEYA_COPY_TEST_DIR` names one on another file system.
 pub fn disk_dir() -> tempfile::TempDir {
-    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+    let other = std::env::var_os("KLEYA_COPY_TEST_DIR").map(PathBuf::from);
+    let dir = other.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+    tempfile::tempdir_in(dir).unwrap()
 }
 
 pub struct Copy {

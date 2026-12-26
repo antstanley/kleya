@@ -17,3 +17,5 @@ mod ending;
 mod git;
 #[path = "local_copy/placing.rs"]
 mod placing;
+#[path = "local_copy/volumes.rs"]
+mod volumes;
