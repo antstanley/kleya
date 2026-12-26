@@ -51,6 +51,12 @@ enum Command {
     Revision,
 }
 
+/// Home directory of the user who runs this daemon, below which a Space is mounted by default.
+fn home_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    home.filter(|home| home.is_absolute())
+}
+
 /// The log on stderr. An event can quote another host, so each is written as one escaped line.
 #[allow(clippy::disallowed_methods)] // The writer escapes what reaches stderr.
 fn log_writer() -> EscapedWriter<std::io::Stderr> {
@@ -153,6 +159,7 @@ fn main() -> ExitCode {
                     space: SpaceName::new(space)?,
                     run_dir,
                     state_dir,
+                    home_dir: home_dir(),
                     sockets,
                     object_store_override: None,
                     cache_max_bytes_override: None,

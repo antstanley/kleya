@@ -79,6 +79,13 @@ fn io(reason: &str) -> Error {
     Error::Io(std::io::Error::other(reason.to_owned()))
 }
 
+/// Variables of the `agent` preset, each of which is a login. A program gets one of them.
+pub(crate) const AGENT_VARIABLES: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
 fn allowed(preset: &str, grant: &Grant) -> bool {
     let keys: &[&str] = match preset {
         "aws" => &[
@@ -87,11 +94,7 @@ fn allowed(preset: &str, grant: &Grant) -> bool {
             "AWS_SESSION_TOKEN",
         ],
         "github" => &["GH_TOKEN"],
-        "agent" => &[
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-        ],
+        "agent" => AGENT_VARIABLES,
         "gcp" => &["CLOUDSDK_AUTH_ACCESS_TOKEN"],
         "azure" => &["AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_CLIENT_SECRET"],
         "cloudflare" => &["CLOUDFLARE_API_TOKEN"],
@@ -155,6 +158,13 @@ fn source<T: serde::de::DeserializeOwned>(
 
 fn parse<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(|_| invalid("invalid provider response"))
+}
+
+/// Name and email address in the global Git settings of the user. `None` unless both can be read.
+pub(crate) fn git_author() -> Option<(String, String)> {
+    let name = providers::global_git_setting("user.name").ok()?;
+    let email = providers::global_git_setting("user.email").ok()?;
+    Some((name, email))
 }
 
 fn fingerprint() -> Result<String> {

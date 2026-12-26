@@ -121,6 +121,7 @@ impl Site {
             sockets: KleyadSockets::in_run_dir(&run_dir),
             run_dir,
             state_dir: self.state(),
+            home_dir: None,
             object_store_override: Some(self.bench.disk.clone()),
             cache_max_bytes_override: None,
             os_mounts: Arc::new(NoMounts),

@@ -1,0 +1,420 @@
+//! `kleya space init`: create a Space, and never replace what this host has of another one.
+//!
+//! The configuration, the root key and the manifest are created in this order, each only if
+//! nothing has its name. The configuration comes first because it has one name for every key
+//! store, so that it decides which of two `init` goes on.
+
+use super::{
+    author, find_trusted_spaced, invoke_spaced_worker, load_space_config_in, map_key_store_arg,
+    map_space_err, map_space_ipc_error, now_unix, output, owner::unexpected, parse_space_name,
+    spaces_config_dir,
+};
+use crate::{
+    bindings::create_private,
+    clap_args::{SpaceInitArgs, VcsModeArg},
+};
+use kleya_core::{Error, ParsedConfig, Result};
+use space_core::{
+    crypto::{
+        random_bytes, sign_space_manifest, AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
+    },
+    model::{
+        worker::{WorkerRequest, WorkerResponse},
+        KeyEnvelope, KeyId, KeyStoreKind, SpaceConfig, SpaceName, VcsMode,
+    },
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+/// Keychain status: no item matches.
+#[cfg(any(test, target_os = "macos"))]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25_300;
+/// Keychain status: the user has no keychain, and so no item in one.
+#[cfg(any(test, target_os = "macos"))]
+const ERR_SEC_NO_DEFAULT_KEYCHAIN: i32 = -25_307;
+/// Keychain status: an item of this service and account exists.
+#[cfg(target_os = "macos")]
+const ERR_SEC_DUPLICATE_ITEM: i32 = -25_299;
+
+/// Service under which the macOS keychain holds the root key of a Space.
+pub(super) fn keychain_service(name: &SpaceName) -> String {
+    format!("dev.kleya.space.{name}")
+}
+
+/// Dispatch `kleya space init`.
+pub(super) async fn run_init(
+    args: SpaceInitArgs,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let name = parse_space_name(&args.name)?;
+    let dir = spaces_config_dir()?;
+    refuse_existing(&dir, &name)?;
+
+    let vcs = map_vcs_mode(args.vcs);
+    let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
+    let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
+    let config = new_config(args, name, &signer, cfg)?;
+    config.validate().map_err(map_space_err)?;
+    check_key_store(config.key_store)?;
+    create_in(&dir, &config, &signer.to_key_envelope(&master_key))?;
+
+    match find_trusted_spaced(cfg) {
+        Ok(spaced) => {
+            let root = (&signer, &*master_key);
+            let stored = store_manifest(&spaced, &config, vcs, root, cancel).await;
+            if stored.is_err() {
+                let kept = kept_and_way_on(&dir, &config);
+                output::hint(format_args!(
+                    "the new Space is not known to be in the bucket. {kept}"
+                ));
+            }
+            stored?;
+        }
+        Err(e) => {
+            let kept = kept_and_way_on(&dir, &config);
+            output::hint(format_args!(
+                "nothing is in the bucket yet, because kleya-spaced cannot be used: {e}. Correct \
+                 this first. {kept}"
+            ));
+        }
+    }
+    let (name, space_id) = (&config.space_name, &config.space_id);
+    output::line(format_args!(
+        "initialized space '{name}' (space_id={space_id})"
+    ))?;
+    let path = config_path(&dir, name);
+    output::line(author::of_commits(config.author_template.as_ref(), &path))?;
+    Ok(0)
+}
+
+fn map_vcs_mode(arg: VcsModeArg) -> VcsMode {
+    match arg {
+        VcsModeArg::Git => VcsMode::Git,
+        VcsModeArg::Jj => VcsMode::Jj,
+        VcsModeArg::Both => VcsMode::Both,
+    }
+}
+
+fn new_config(
+    args: SpaceInitArgs,
+    space_name: SpaceName,
+    signer: &HybridSigningKeyPair,
+    cfg: &ParsedConfig,
+) -> Result<SpaceConfig> {
+    let author_template = author::template_for_init(args.author_name, args.author_email)?;
+    Ok(SpaceConfig {
+        space_name,
+        space_id: signer.space_id(),
+        bucket: args.bucket,
+        prefix: args.prefix,
+        endpoint_url: args.endpoint_url,
+        region: args.region,
+        key_store: map_key_store_arg(args.key_store),
+        key_selector: args.key_selector,
+        cache_max_gib: args.cache_max_gib,
+        commit_signing: !args.no_commit_signing,
+        credential_sources: cfg.credentials.clone(),
+        author_template,
+        hydration: None,
+    })
+}
+
+/// What this host has under the name of a Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Existing {
+    /// `<name>.json`, if anything has this name.
+    config: Option<PathBuf>,
+    /// `<name>.key`, if anything has this name.
+    key: Option<PathBuf>,
+    /// `<name>.access`, if anything has this name.
+    access: Option<PathBuf>,
+    /// Service of an item in the macOS keychain.
+    keychain: Option<String>,
+}
+
+impl Existing {
+    fn find(dir: &Path, name: &SpaceName) -> Result<Self> {
+        let service = keychain_service(name);
+        Ok(Self {
+            config: entry(config_path(dir, name))?,
+            key: entry(key_path(dir, name))?,
+            access: entry(dir.join(format!("{name}.access")))?,
+            keychain: has_keychain_item(&service)?.then_some(service),
+        })
+    }
+
+    /// Everything that was found, as a message names it.
+    fn listed(&self) -> Vec<String> {
+        let files = [&self.config, &self.key, &self.access];
+        let files = files.into_iter().flatten();
+        let mut listed: Vec<_> = files.map(|path| format!("'{}'", path.display())).collect();
+        let item = self.keychain.iter();
+        listed.extend(item.map(|service| format!("the keychain item of service '{service}'")));
+        listed
+    }
+}
+
+fn config_path(dir: &Path, name: &SpaceName) -> PathBuf {
+    dir.join(format!("{name}.json"))
+}
+
+fn key_path(dir: &Path, name: &SpaceName) -> PathBuf {
+    dir.join(format!("{name}.key"))
+}
+
+/// `path`, if a directory entry has this name. A symbolic link counts wherever it leads.
+fn entry(path: PathBuf) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(Some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(io::Error::new(
+            e.kind(),
+            format!("cannot look at '{}': {e}", path.display()),
+        ))),
+    }
+}
+
+/// Fail if this host has anything under the name of the Space, and say what the user may want.
+fn refuse_existing(dir: &Path, name: &SpaceName) -> Result<()> {
+    let existing = Existing::find(dir, name)?;
+    let listed = existing.listed();
+    if listed.is_empty() {
+        return Ok(());
+    }
+    let advice = advice(dir, name, &existing);
+    Err(Error::ConfigInvalid {
+        reason: format!(
+            "this host already has a Space '{name}': {}. Nothing was changed, because nobody can \
+             open a Space as its owner without its root key. {advice}",
+            listed.join(", ")
+        ),
+    })
+}
+
+fn advice(dir: &Path, name: &SpaceName, existing: &Existing) -> String {
+    let path = config_path(dir, name);
+    let path = path.display();
+    // A keychain item cannot be moved to a directory, so its name stays in use.
+    let new = if existing.keychain.is_some() {
+        "For a new Space, choose another name; do not delete a key"
+    } else {
+        "For a new Space, choose another name, or move what is there to another directory and \
+         repeat this command; do not delete a key"
+    };
+    if existing.config.is_none() {
+        return format!(
+            "To use that Space, put a copy of its configuration back at '{path}'. {new}"
+        );
+    }
+    let Ok(config) = load_space_config_in(dir, name.as_str()) else {
+        return format!(
+            "Its configuration '{path}' cannot be used. To use that Space, put a good copy in its \
+             place. {new}"
+        );
+    };
+    if let Some(place) = missing_key(dir, &config, existing) {
+        return format!(
+            "Its root key is not in {place}. If you have a copy, put it back. If `kleya space \
+             init` was interrupted before it stored a key, there is none to lose. {new}"
+        );
+    }
+    format!(
+        "To use it, run: kleya space mount {name}. To change its settings, edit '{path}'. For a \
+         new Space, choose another name"
+    )
+}
+
+/// Where the root key of `config` should be, if this host can see that it is not there.
+fn missing_key(dir: &Path, config: &SpaceConfig, existing: &Existing) -> Option<String> {
+    let name = &config.space_name;
+    let (is_there, place) = match config.key_store {
+        KeyStoreKind::File => {
+            let key = key_path(dir, name);
+            // Commands that read the key do not follow a link.
+            let is_there = fs::symlink_metadata(&key).is_ok_and(|key| key.is_file());
+            (is_there, format!("'{}'", key.display()))
+        }
+        KeyStoreKind::MacosKeychain => {
+            let place = format!("the keychain (service '{}')", keychain_service(name));
+            (existing.keychain.is_some(), place)
+        }
+        KeyStoreKind::Op | KeyStoreKind::WindowsCredentialManager => return None,
+    };
+    (!is_there).then_some(place)
+}
+
+/// Fail for a key store that [`create_key`] cannot write to.
+fn check_key_store(store: KeyStoreKind) -> Result<()> {
+    match store {
+        KeyStoreKind::File => Ok(()),
+        KeyStoreKind::MacosKeychain if cfg!(target_os = "macos") => Ok(()),
+        KeyStoreKind::MacosKeychain => Err(Error::ConfigInvalid {
+            reason: "macos-keychain key store is only supported on macOS".into(),
+        }),
+        KeyStoreKind::WindowsCredentialManager | KeyStoreKind::Op => Err(Error::ConfigInvalid {
+            reason: format!(
+                "key store '{store:?}' requires importing the KeyEnvelope into that store \
+                 manually or using --key-store file"
+            ),
+        }),
+    }
+}
+
+/// Create the configuration and then the key of a Space, and replace neither.
+///
+/// If the key cannot be created, the configuration of a Space without a key is removed again.
+pub(super) fn create_in(dir: &Path, config: &SpaceConfig, envelope: &KeyEnvelope) -> Result<()> {
+    config.validate().map_err(map_space_err)?;
+    assert_eq!(config.space_id, envelope.space_id);
+    let name = &config.space_name;
+    let path = config_path(dir, name);
+    let bytes = serde_json::to_vec_pretty(config).map_err(|e| Error::Io(io::Error::other(e)))?;
+    create_private(dir, &path, &bytes).map_err(|e| overtaken_or(dir, name, e))?;
+
+    let Err(failure) = create_key(dir, config, envelope) else {
+        return Ok(());
+    };
+    if let Err(e) = fs::remove_file(&path) {
+        let path = path.display();
+        output::hint(format_args!(
+            "'{path}' names a Space without a key and cannot be removed: {e}"
+        ));
+    }
+    Err(overtaken_or(dir, name, failure))
+}
+
+/// The refusal of an `init` that found a name in use only when it wanted to create it.
+fn overtaken_or(dir: &Path, name: &SpaceName, failure: Error) -> Error {
+    let is_taken = matches!(&failure, Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists);
+    match refuse_existing(dir, name) {
+        Err(refusal) if is_taken => refusal,
+        _ => failure,
+    }
+}
+
+fn create_key(dir: &Path, config: &SpaceConfig, envelope: &KeyEnvelope) -> Result<()> {
+    check_key_store(config.key_store)?;
+    let bytes = serde_json::to_vec(envelope).map_err(|e| Error::Io(io::Error::other(e)))?;
+    let bytes = Zeroizing::new(bytes);
+    if config.key_store == KeyStoreKind::File {
+        return create_private(dir, &key_path(dir, &config.space_name), &bytes);
+    }
+    let service = keychain_service(&config.space_name);
+    add_keychain_item(&service, &config.space_id.to_hex(), &bytes)
+}
+
+/// Add an item to the default keychain. Fails with `AlreadyExists` instead of updating one.
+#[cfg(target_os = "macos")]
+fn add_keychain_item(service: &str, account: &str, bytes: &[u8]) -> Result<()> {
+    let keychain = security_framework::os::macos::keychain::SecKeychain::default();
+    let added = keychain.and_then(|k| k.add_generic_password(service, account, bytes));
+    added.map_err(|e| {
+        let kind = match e.code() {
+            ERR_SEC_DUPLICATE_ITEM => io::ErrorKind::AlreadyExists,
+            _ => io::ErrorKind::Other,
+        };
+        let reason = format!("macOS keychain store failed: {e}");
+        Error::Io(io::Error::new(kind, reason))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn add_keychain_item(_service: &str, _account: &str, _bytes: &[u8]) -> Result<()> {
+    check_key_store(KeyStoreKind::MacosKeychain)
+}
+
+/// Whether the keychain has an item of `service`, whatever its account. Does not read the key.
+#[cfg(target_os = "macos")]
+fn has_keychain_item(service: &str) -> Result<bool> {
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+    let found = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service(service)
+        .load_attributes(true)
+        .limit(1)
+        .search();
+    let found = found.map(|items| items.len());
+    read_keychain_search(
+        service,
+        found.map_err(security_framework::base::Error::code),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unnecessary_wraps)] // The search on macOS can fail.
+fn has_keychain_item(_service: &str) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn read_keychain_search(service: &str, found: std::result::Result<usize, i32>) -> Result<bool> {
+    match found {
+        Ok(items) => Ok(items > 0),
+        Err(ERR_SEC_ITEM_NOT_FOUND | ERR_SEC_NO_DEFAULT_KEYCHAIN) => Ok(false),
+        Err(code) => Err(Error::Io(io::Error::other(format!(
+            "cannot look for service '{service}' in the macOS keychain (status {code})"
+        )))),
+    }
+}
+
+async fn store_manifest(
+    spaced: &Path,
+    config: &SpaceConfig,
+    vcs: VcsMode,
+    (signer, master_key): (&HybridSigningKeyPair, &[u8; 32]),
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let domain_keys = SpaceDomainKeys::derive_from_master(master_key, KeyId::FIRST);
+    let name = config.space_name.clone();
+    let ignore = Vec::new();
+    let manifest = sign_space_manifest(signer, &domain_keys, name, vcs, now_unix()?, ignore)
+        .map_err(map_space_err)?;
+    let subkeys = AttachSubkeys {
+        domain_keys,
+        root_public_key: signer.public_key().clone(),
+        s3_credentials: None,
+    };
+    let request = WorkerRequest::Init {
+        config: Box::new(config.clone()),
+        manifest: Box::new(manifest),
+        subkeys: Box::new(subkeys),
+    };
+    match invoke_spaced_worker(spaced, &request, Some(cancel)).await? {
+        WorkerResponse::Ok => Ok(()),
+        WorkerResponse::Error { code, reason } => {
+            let name = config.space_name.as_str();
+            Err(map_space_ipc_error(code, name, None, reason))
+        }
+        _ => Err(unexpected("init")),
+    }
+}
+
+/// What this host keeps of a Space whose manifest may not be in the bucket, and how to go on.
+///
+/// The key is kept in any case, because the answer to a successful upload can be lost.
+fn kept_and_way_on(dir: &Path, config: &SpaceConfig) -> String {
+    let name = &config.space_name;
+    let (path, key) = (config_path(dir, name), key_path(dir, name));
+    let path = path.display();
+    if config.key_store == KeyStoreKind::File {
+        return format!(
+            "This host keeps its configuration '{path}' and its root key '{}'. To try again with \
+             this name, move both to another directory first; do not delete them",
+            key.display()
+        );
+    }
+    format!(
+        "This host keeps its configuration '{path}' and its root key in the keychain (service \
+         '{}'). To try again, choose another name",
+        keychain_service(name)
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

@@ -1,126 +1,89 @@
-//! The place of the local store, as requests see it.
+//! Where an attached Space is mounted.
 
-use super::attach::daemon_is_stopping;
-use super::{Setting, SpaceDaemon, SpaceState, StoreDir, Wish};
-use crate::local_store::Settled;
-use space_core::{
-    model::{SpaceIpcResponse, StorePlaceState},
-    Result, SpaceError,
-};
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
-};
-use tracing::warn;
+use super::{state::AttachedSpace, SpaceDaemon, SpaceState};
+use space_core::{Result, SpaceError};
+use std::path::{Path, PathBuf};
+
+/// Directory in the home of the user below which each Space is mounted by default.
+const SPACES_DIR: &str = "space";
+
+/// Where the host that attaches wants the Space to be mounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Where it was mounted before on this host, or else in the home of the user.
+    Usual,
+    At(PathBuf),
+    Nowhere,
+}
+
+impl Place {
+    pub(super) fn asked_for(mountpoint: Option<String>, headless: bool) -> Self {
+        debug_assert!(!(headless && mountpoint.is_some()), "it is validated");
+        match mountpoint {
+            Some(mountpoint) => Self::At(mountpoint.into()),
+            None if headless => Self::Nowhere,
+            None => Self::Usual,
+        }
+    }
+}
 
 impl SpaceDaemon {
-    /// Run `work` on the local store's directory, on a thread that a volume may hold up.
-    pub(super) async fn beside<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&StoreDir) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let dir = self.store_dir.clone();
-        let worked = tokio::task::spawn_blocking(move || work(&dir)).await;
-        worked.map_err(|err| SpaceError::Io(io::Error::other(err)))?
-    }
-
-    /// The place, for a reply.
-    pub(super) fn shown_place(&self) -> String {
-        self.store_dir.place().display().to_string()
-    }
-
-    /// Decide which place counts. Nothing is changed while the store is open.
-    async fn settle(&self, setting: Setting<PathBuf>) -> Result<Settled> {
-        let state = self.state.lock().await;
-        if state.ended || state.closing {
-            return Err(daemon_is_stopping());
-        }
-        let is_open = !matches!(state.space, SpaceState::Detached);
-        // In this order everywhere. Whoever opens the store afterwards waits for this.
-        let _alone = self.placing.lock().await;
-        drop(state);
-        self.beside(move |dir| {
-            let setting = match &setting {
-                Setting::Unknown => Setting::Unknown,
-                Setting::Is(dir) => Setting::Is(dir.as_deref()),
-            };
-            dir.settle(Wish { setting, is_open })
-        })
-        .await
-    }
-
-    /// Compare `dir`, the setting of this host, with the record, and use the place that it names
-    /// if no store has to be moved for that.
-    pub(super) async fn handle_use_store_dir(
-        &self,
-        dir: Option<PathBuf>,
-    ) -> Result<SpaceIpcResponse> {
-        let _alone = self.attaching.lock().await;
-        let settled = self.settle(Setting::Is(dir)).await?;
-        let shown = |place: &Path| place.display().to_string();
-        Ok(SpaceIpcResponse::StorePlace {
-            state: if settled.agrees() {
-                StorePlaceState::Ready
-            } else {
-                StorePlaceState::Differs
-            },
-            store_dir: shown(&settled.place),
-            configured_store_dir: shown(&settled.configured),
-            has_store: settled.has_store,
-            was_recorded: settled.was_recorded,
-            taken_over: settled.taken_over,
-            volume: settled.volume,
-        })
-    }
-
-    /// Get the place ready for an attach, which goes by the record alone, and refuse a mount that
-    /// would hide the store.
-    pub(super) async fn settle_for_attach(&self, mountpoint: Option<&Path>) -> Result<()> {
-        if self.is_tidying.load(Ordering::SeqCst) {
-            return Err(SpaceError::Io(io::Error::other(
-                "what is left of an old local store is still being deleted; repeat the command in \
-                 a moment",
-            )));
-        }
-        if matches!(self.state.lock().await.space, SpaceState::Detached) {
-            let _alone = self.attaching.lock().await;
-            self.settle(Setting::Unknown).await?;
-        }
-        mountpoint.map_or(Ok(()), |mountpoint| self.check_mountpoint(mountpoint))
-    }
-
-    /// Fail if a mount at `mountpoint` would hide the store, or would be inside its place.
-    pub(super) fn check_mountpoint(&self, mountpoint: &Path) -> Result<()> {
-        let place = self.store_dir.place();
-        if !mountpoint.starts_with(&place) && !place.starts_with(mountpoint) {
+    /// Refuse to move or take away a mount in which programs may work.
+    pub(super) async fn check_place(&self, place: &Place) -> Result<()> {
+        let mounted_at = match &self.state.lock().await.space {
+            SpaceState::Attached(attached) => attached.mounted_at(),
+            SpaceState::Suspended(_) | SpaceState::Detached => None,
+        };
+        let Some(mounted_at) = mounted_at else {
+            return Ok(());
+        };
+        let stays = match place {
+            Place::Usual => true,
+            Place::At(path) => self.options.os_mounts.locate(path).await? == mounted_at,
+            Place::Nowhere => false,
+        };
+        if stays {
             return Ok(());
         }
+        let space = &self.options.space;
         Err(SpaceError::Validation {
             reason: format!(
-                "'{}' cannot be the mountpoint, because the local store of the Space is at '{}'",
-                mountpoint.display(),
-                place.display()
+                "space '{space}' is already mounted at '{}' and stays there; to change that, run \
+                 `kleya space unmount {space}` on that host first",
+                mounted_at.display()
             ),
         })
     }
 
-    /// Delete what an interrupted change of the place has left. An attach is refused until that
-    /// is done, and `use-store-dir` waits.
-    pub fn tidy_place(self: &Arc<Self>) {
-        if !self.store_dir.has_leftover() {
-            return;
+    /// The directory for `place`, if the Space is to be mounted. `earlier` is that of the last
+    /// mount.
+    pub(super) fn mountpoint_for(
+        &self,
+        place: &Place,
+        earlier: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        let home = self.options.home_dir.as_deref();
+        let usual = || home.map(|home| home.join(SPACES_DIR).join(self.options.space.as_str()));
+        match place {
+            Place::Nowhere => Ok(None),
+            Place::At(path) => Ok(Some(path.clone())),
+            Place::Usual => match earlier.map(Path::to_path_buf).or_else(usual) {
+                Some(path) => Ok(Some(path)),
+                None => Err(SpaceError::Validation {
+                    reason: "kleya-spaced runs without HOME, so it needs a mountpoint".into(),
+                }),
+            },
         }
-        self.is_tidying.store(true, Ordering::SeqCst);
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let _alone = this.attaching.lock().await;
-            let _placing = this.placing.lock().await;
-            // Whoever opens the store does this again, and is refused if it fails.
-            if let Err(err) = this.beside(StoreDir::tidy).await {
-                warn!(error = %err, "what is left of an old local store was not deleted");
-            }
-            this.is_tidying.store(false, Ordering::SeqCst);
-        });
+    }
+}
+
+impl AttachedSpace {
+    /// Go on without a mount, also after a restart.
+    pub(super) fn forget_mountpoint(&mut self) -> Result<()> {
+        assert!(self.nfs.is_none());
+        // The store can also name a place at which a mount has failed.
+        self.save_with_mountpoint(None, |_| Ok(()))?;
+        self.mountpoint = None;
+        Ok(())
     }
 }

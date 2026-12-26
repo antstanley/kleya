@@ -242,8 +242,14 @@ async fn mount(store: &Arc<dyn ObjectStore>, auth: &SpaceAuthority, limit: Durat
     let now = SystemClock.now_unix();
     let (role, until) = (GrantRole::Writer, now + 86_400);
     let mut request = build_custom_attach_request(auth, &enroll, role, vec![], now, until);
-    if let SpaceIpcRequest::AttachGrant { mountpoint: to, .. } = &mut request {
+    if let SpaceIpcRequest::AttachGrant {
+        mountpoint: to,
+        headless,
+        ..
+    } = &mut request
+    {
         *to = Some(mountpoint.display().to_string());
+        *headless = to.is_none();
     }
     let attached = ipc_request(daemon.control_socket(), &request).await;
     assert_eq!(attached.unwrap(), SpaceIpcResponse::Ok);

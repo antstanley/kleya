@@ -46,6 +46,7 @@ pub(super) async fn run(
     let absolute = std::path::absolute(&mountpoint)?;
     let attach = AttachOptions {
         mountpoint: Some(absolute.display().to_string()),
+        headless: false,
         scope: Scope::of_owner(options.workspace),
         lease_mode: Some(options.lease_mode),
         grant_ttl_hours: GRANT_TTL_HOURS,

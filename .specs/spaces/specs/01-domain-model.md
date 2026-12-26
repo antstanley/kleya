@@ -103,6 +103,8 @@
 | `QUARANTINE_PAGE_BYTES_MAX` | `32_768` | Entries in one answer to `list-quarantines`, as the answer encodes them (32 KiB) |
 | `REFUSED_QUARANTINES_MAX` | `16` | Refused records that the last of these answers names. It counts all |
 | `QUARANTINE_REASON_CHARS_MAX` | `256` | Characters of a reason in an answer about quarantines |
+| `COPY_PROBE_TIMEOUT_SECONDS` | `5` | Trial whether the host can mount |
+| `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
 | `RESTORED_PATHS_BYTES_MAX` | `32_768` | Files that the answer to `restore-quarantine` names, as it encodes them (32 KiB). It counts all |
 | `RESTORE_FETCHES_MAX` / `RESTORE_CHUNKS_AHEAD` | `8` / `8` | Files that a restore fetches at the same time, and chunks of each that it asks for ahead (`space-daemon`) |
 | `RESTORE_ATTEMPTS_MAX` | `5` | How often a restore looks again at files that programs change meanwhile (`space-daemon`) |
@@ -269,6 +271,7 @@ Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < 
 - **`GitRefLock` & `QuarantineRecord`** — short-lived lock record held during garbage collection and repair, and while an old claim record is replaced, and recovery pointer published when a fenced host preserves orphaned offline edits, both binding `space_id`, `signer_public_key`, optional `grant`, and `signature`. A holder renews the lock by writing a newly signed record with `If-Match`, and releases it by writing one whose `expires_at` is `acquired_at + 1`, also with `If-Match`. A holder that lost the lock therefore cannot remove its successor's, and the next holder replaces the expired record.
 - **`QuarantineName` & `QuarantineId`** — `<ws>@epoch-<E>`, the name of the directory of a quarantine, whose epoch counts from 1 and has no leading zeros, and the same with the `IrohEndpointId` of the fenced host. The key of a `QuarantineRecord` follows from the second. `QuarantineInfo` is what [`kleya space quarantine list`](06-ipc-and-daemon.md#single-quarantines) shows of one, and `RestoreReport` what a restore has done with each edited file.
 - **`ControlFrame`** — encrypted `kleya/space/1` CBOR peer message (`AnnounceSnapshot`, `AnnounceOpHeads`, `AnnounceCredentials`, or `RevokeCredentials`).
+- **`MountSupport`** — what `EnrollInfo` says of the host: `result` (`yes`, `impossible` or `failed`) and a `reason` for the last two. [How it is found out](06-ipc-and-daemon.md#whether-the-host-can-mount).
 - **`SpaceIpcRequest` & `SpaceIpcResponse`** — versioned local `0600` Unix-socket RPC frames (`caps/spaces/<space>.sock`) exchanged between `kleya space ...` and `kleya-spaced`.
 - **`AttachSubkeys`, `ScopedS3Credentials`, `WorkerLockAuthority`, `WorkerRequest`, & `WorkerResponse`** — derived domain subkey bundle (`SpaceDomainKeys` + `root_public_key` + optional `ScopedS3Credentials`) sealed under `ML-KEM-768` during `AttachGrant` and one-shot `kleya-spaced worker` stdio JSON messages for unmounted `init`, `gc`, `verify-commit`, `recover`, `members`, `revoke`, and `rotate-keys`. The `member` of a `WorkerLockAuthority` is no endpoint: it is `COMMAND_MEMBER_TAG` (the 16 bytes `kleya-root-cmd-1`) and 16 random bytes, so that records of the owner's own commands can be told from those of hosts.
 
