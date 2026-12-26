@@ -46,14 +46,24 @@ pub fn close_inherited_fds() {
     }
 }
 
+/// Limit with which the kernel makes no core dump at all, in bytes.
+///
+/// With 0, Linux still gives the memory to a program that `core_pattern` names, such as
+/// `systemd-coredump`, and only that program decides what to keep. With 1 it starts none, and no
+/// file is that small.
+const NO_CORE_DUMP_BYTES: u64 = if cfg!(target_os = "linux") { 1 } else { 0 };
+
 /// Keep the memory of this process, and of those that it starts, out of core dumps.
 ///
 /// Call before a secret is read. A crash would otherwise write it to the disk.
 pub fn forbid_core_dumps() -> Result<()> {
-    use rustix::process::{setrlimit, Resource, Rlimit};
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    // Nobody can raise a limit of 0 again, and somebody has chosen it.
+    let allowed = getrlimit(Resource::Core).maximum;
+    let bytes = allowed.map_or(NO_CORE_DUMP_BYTES, |most| most.min(NO_CORE_DUMP_BYTES));
     let none = Rlimit {
-        current: Some(0),
-        maximum: Some(0),
+        current: Some(bytes),
+        maximum: Some(bytes),
     };
     setrlimit(Resource::Core, none).map_err(|errno| Error::Io(errno.into()))
 }

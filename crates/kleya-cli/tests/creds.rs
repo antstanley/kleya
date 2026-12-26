@@ -1,5 +1,10 @@
 //! `kleya creds` as a program: what it takes, refuses and prints. No daemon runs.
+//!
+//! Not on macOS. There the program has the values in the Keychain of whoever runs the tests, where
+//! `store` and `remove` would replace and delete secrets of the same names. The unit tests of
+//! `creds` use a Keychain in memory, and run there too.
 
+#![cfg(not(target_os = "macos"))]
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "on_terminal/mod.rs"]
@@ -182,6 +187,16 @@ fn nothing_that_was_typed_in_the_wrong_place_is_repeated() {
             "creds",
             "sync",
             "work",
+            &format!("--prest=npm={MARKER}"),
+        ],
+        &["node", "exec", "dev", &format!("--prest=npm={MARKER}")],
+        &["node", "exec", "dev", &format!("--pre=npm={MARKER}")],
+        &["node", "exec", "dev", &format!("-preset=npm={MARKER}")],
+        &[
+            "space",
+            "creds",
+            "sync",
+            "work",
             "--preset",
             &format!("npm={MARKER}"),
         ],
@@ -354,8 +369,8 @@ async fn a_terminal_never_shows_the_value_and_is_restored() {
     let args = ["creds", "store", "npm", "--variable", "NPM_TOKEN"];
     let prompt = "value of npm, which is not shown: ";
     let mut store = OnTerminal::start(home.command(&args), "");
+    // At once, as a program or a quick hand does.
     store.wait_for(prompt).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     store.enter(&format!("{MARKER}\r"));
     let (code, stdout, screen) = store.end().await;
     assert_eq!(code, 0, "{screen}");
@@ -365,12 +380,19 @@ async fn a_terminal_never_shows_the_value_and_is_restored() {
         .unwrap()
         .contains(MARKER));
 
-    // `end` checks the modes of the terminal each time.
+    // `end` checks the modes of the terminal each time. Ctrl-\ would end the command with a
+    // signal that nobody catches, and leave the terminal without echo.
     fs::remove_file(home.file("npm")).unwrap();
+    let mut store = OnTerminal::start(home.command(&args), "");
+    store.wait_for(prompt).await;
+    store.enter("Mark\x1c\r");
+    let (code, _, screen) = store.end().await;
+    assert_eq!(code, 2, "{screen}");
+    assert!(!screen.contains("Mark"), "{screen}");
+    assert!(!home.file("npm").exists());
     for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         let mut store = OnTerminal::start(home.command(&args), "");
         store.wait_for(prompt).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         store.enter("Mark");
         if signal == Signal::SIGINT {
             store.interrupt();

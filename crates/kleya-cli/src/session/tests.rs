@@ -342,6 +342,19 @@ async fn a_plugin_for_another_name_gives_one_secret() {
 }
 
 #[tokio::test]
+async fn a_session_without_a_real_end_is_refused_and_does_not_stop_kleya() {
+    let mut machine = Machine::new();
+    machine.plugin("docs", &grant(u64::MAX, "\"DOCS_TOKEN\":\"x\""));
+    let refusal = machine.refusal("docs").await;
+    assert!(matches!(refusal, Error::ConfigInvalid { .. }), "{refusal}");
+    machine.ttl_hours = Some(1);
+    assert!(matches!(
+        machine.refusal("docs").await,
+        Error::ConfigInvalid { .. }
+    ));
+}
+
+#[tokio::test]
 async fn a_missing_secret_names_the_command_that_stores_it() {
     let machine = Machine::new();
     machine.put("npm", "NPM_TOKEN", MARKER);

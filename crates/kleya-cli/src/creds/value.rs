@@ -202,7 +202,8 @@ impl From<Salt> for String {
 ///
 /// Lines are not collected by the terminal, which would cut them at 4,096 bytes on Linux and
 /// 1,024 on macOS. An interrupt still sends its signal, and `kleya` catches that. Suspending is
-/// off, because the shell would show what is typed after `fg`.
+/// off, because the shell would show what is typed after `fg`, and so is the key that quits,
+/// because nothing would restore the modes after its signal.
 struct Unseen<'a> {
     terminal: BorrowedFd<'a>,
     before: Termios,
@@ -221,6 +222,7 @@ impl<'a> Unseen<'a> {
         modes.local_flags.remove(hidden);
         modes.local_flags.insert(LocalFlags::ISIG);
         modes.control_chars[SpecialCharacterIndices::VSUSP as usize] = _POSIX_VDISABLE;
+        modes.control_chars[SpecialCharacterIndices::VQUIT as usize] = _POSIX_VDISABLE;
         modes.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
         modes.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
         // What was typed before the question does not count, and has been shown.
@@ -293,10 +295,16 @@ fn read_chunk(
     }
 }
 
-/// Read one line that is not shown. More input right behind it means that a value of several
-/// lines was pasted, and is refused.
-fn read_unseen(terminal: BorrowedFd<'_>, cancel: &CancellationToken) -> Result<SecretValue> {
+/// Ask with `ask` and read one line that is not shown. More input right behind it means that a
+/// value of several lines was pasted, and is refused.
+fn read_unseen(
+    terminal: BorrowedFd<'_>,
+    ask: impl FnOnce() -> Result<()>,
+    cancel: &CancellationToken,
+) -> Result<SecretValue> {
     let _unseen = Unseen::enter(terminal)?;
+    // Only now, because whoever sees the question can begin to type.
+    ask()?;
     let mut entered = Entered::new();
     let mut chunk = Zeroizing::new([0; INPUT_CHUNK_BYTES]);
     let mut has_ended = false;
@@ -364,11 +372,15 @@ fn read_piped(from: BorrowedFd<'_>, cancel: &CancellationToken) -> Result<Secret
     }
 }
 
-/// Read a value from stdin: without showing it if that is a terminal, or else to its end.
-pub(super) fn read_value(cancel: &CancellationToken) -> Result<SecretValue> {
+/// Read a value from stdin: after `ask` and without showing it if that is a terminal, or else to
+/// its end.
+pub(super) fn read_value(
+    ask: impl FnOnce() -> Result<()>,
+    cancel: &CancellationToken,
+) -> Result<SecretValue> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
-        read_unseen(stdin.as_fd(), cancel)
+        read_unseen(stdin.as_fd(), ask, cancel)
     } else {
         read_piped(stdin.as_fd(), cancel)
     }
@@ -410,7 +422,12 @@ mod tests {
         let reader: thread::JoinHandle<(Result<SecretValue>, OwnedFd)> = {
             let slave = pty.slave.try_clone().unwrap();
             thread::spawn(move || {
-                let outcome = read_unseen(slave.as_fd(), &CancellationToken::new());
+                let ask = || {
+                    let modes = tcgetattr(&slave).unwrap().local_flags;
+                    assert!(!modes.contains(LocalFlags::ECHO), "asked while it is shown");
+                    Ok(())
+                };
+                let outcome = read_unseen(slave.as_fd(), ask, &CancellationToken::new());
                 (outcome, slave)
             })
         };
@@ -549,6 +566,11 @@ mod tests {
         assert_eq!(outcome.unwrap().expose(), "marker");
         let (outcome, _) = typed(&[b"marker\x04"]);
         assert!(matches!(outcome, Err(Error::UserAborted)));
+        // The keys that quit and suspend are no signals here, which would skip the restoring.
+        for key in [&b"mar\x1cker\r"[..], b"mar\x1aker\r"] {
+            let (outcome, _) = typed(&[key]);
+            assert!(matches!(outcome, Err(Error::ConfigInvalid { .. })));
+        }
     }
 
     #[test]
@@ -560,7 +582,7 @@ mod tests {
         assert!(matches!(outcome, Err(Error::UserAborted)));
         let pty = openpty(None, None).unwrap();
         let before = tcgetattr(&pty.slave).unwrap();
-        let outcome = read_unseen(pty.slave.as_fd(), &cancel);
+        let outcome = read_unseen(pty.slave.as_fd(), || Ok(()), &cancel);
         assert!(matches!(outcome, Err(Error::UserAborted)));
         assert_eq!(tcgetattr(&pty.slave).unwrap(), before);
     }

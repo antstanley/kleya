@@ -146,7 +146,8 @@ async fn a_stored_secret_reaches_the_memory_of_the_node_and_nothing_else() {
         let limits = String::from_utf8(of("limits").unwrap()).unwrap();
         let core = limits.lines().find(|line| line.contains("core file size"));
         let core: Vec<_> = core.unwrap().split_whitespace().skip(4).collect();
-        assert_eq!(core, ["0", "0", "bytes"]);
+        // The kernel gives a dump to a program such as systemd-coredump even if the limit is 0.
+        assert_eq!(core, ["1", "1", "bytes"]);
     }
     sync.enter("y\n");
     let (code, stdout, screen) = sync.end().await;

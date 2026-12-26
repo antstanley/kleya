@@ -105,7 +105,7 @@ Six new sections after this one:
 >
 > **Where it may go.** Only into the memory of one host for each consent: to one program, to the `kleya-spaced` of the host that `kleya space creds sync` names, or to `kleya-noded` for MCP servers. The operator consents at the terminal or [in advance](../11-credentials-and-sso.md). `--persist-s3` together with a stored secret is refused (`2`) before anything is asked or sent. Every member of a Space can read `grants/current.sealed`, also a Node with access to a single workspace, and whoever has read a stored secret can use it until its issuer ends it.
 >
-> **Core dumps.** `kleya creds store`, `kleya space creds sync` and `kleya-spaced` set the limit of their core dumps to 0 before they hold a value. On Linux, `kleya space exec` makes itself undumpable until its program starts.
+> **Core dumps.** `kleya creds store`, `kleya space creds sync` and `kleya-spaced` forbid their core dumps before they hold a value. On macOS the limit is 0. On Linux it is 1 byte: with 0, the kernel still gives the memory to the program that `core_pattern` names, such as `systemd-coredump`, and with 1 it gives it to nobody. On Linux, `kleya space exec` makes itself undumpable until its program starts.
 >
 > **If a Node is not trusted any more**, `kleya node revoke` and `kleya space revoke` are not enough: the operator ends the secret at its issuer. Both commands say so and name the secrets that this Node got according to the list of deliveries. If the list is not complete, they say that too.
 >

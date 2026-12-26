@@ -28,7 +28,7 @@ pub(super) fn of_this_machine() -> Option<Box<dyn Keychain>> {
     None
 }
 
-/// What a status of the Keychain means for the command.
+/// What a status of the Keychain means for the command. Says on stderr what helps.
 #[cfg(any(test, target_os = "macos"))]
 fn refusal(status: i32) -> kleya_core::Error {
     use kleya_core::Error;
@@ -36,7 +36,15 @@ fn refusal(status: i32) -> kleya_core::Error {
     const AUTH_FAILED: i32 = -25_293;
     const INTERACTION_NOT_ALLOWED: i32 = -25_308;
     match status {
-        USER_CANCELED | AUTH_FAILED | INTERACTION_NOT_ALLOWED => Error::UserAborted,
+        USER_CANCELED | AUTH_FAILED | INTERACTION_NOT_ALLOWED => {
+            // The error itself only says that a person did not agree.
+            crate::output::hint(
+                "the Keychain did not give access: it was denied, or the Keychain is locked and \
+                 macOS cannot ask here. Repeat the command in a terminal window on this Mac, or \
+                 run first: security unlock-keychain",
+            );
+            Error::UserAborted
+        }
         // The number says what happened, and nothing about the value.
         _ => Error::Io(std::io::Error::other(format!(
             "the Keychain failed with status {status} for service {SERVICE}"

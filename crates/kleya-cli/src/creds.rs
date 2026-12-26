@@ -91,12 +91,17 @@ pub fn record(store: &SecretStore, entries: &[SecretDelivery], now: u64) -> Resu
     deliveries::record(store.root(), entries, now)
 }
 
+/// Whether there is something at `path`, or this user may not see whether there is.
+fn can_exist(path: &Path) -> bool {
+    path.try_exists().unwrap_or(true)
+}
+
 /// Refuse to store a secret on the disk of a Node, which can go to somebody else.
 fn refuse_on_node() -> Result<()> {
     let is_chosen = std::env::var_os("KLEYA_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty());
     let daemon = Path::new(SYSTEM_RUNTIME_DIR).join(KLEYAD_SOCKET_NAME);
     let is_node = is_system_runtime_dir(&resolve_runtime_paths()?.runtime_dir)
-        || (!is_chosen && daemon.exists());
+        || (!is_chosen && can_exist(&daemon));
     if is_node {
         return Err(invalid(
             "this machine is a Node, and a secret would stay on its disk; store it on your own \
@@ -151,15 +156,15 @@ async fn run_store(
 /// interrupt, so that the modes of the terminal are always restored.
 async fn enter_value(name: &SecretName, cancel: &CancellationToken) -> Result<SecretValue> {
     let is_asked = io::IsTerminal::is_terminal(&io::stdin());
-    if is_asked {
-        output::prompt(format_args!("value of {name}, which is not shown: "))?;
-    }
+    let question = format!("value of {name}, which is not shown: ");
     let stop = cancel.child_token();
     let _stops_reader = stop.clone().drop_guard();
     let mut terminated = signal(SignalKind::terminate())?;
     let mut hung_up = signal(SignalKind::hangup())?;
     let reader = stop.clone();
-    let mut reading = tokio::task::spawn_blocking(move || value::read_value(&reader));
+    let mut reading = tokio::task::spawn_blocking(move || {
+        value::read_value(|| output::prompt(question), &reader)
+    });
     let read = loop {
         tokio::select! {
             read = &mut reading => break read,
@@ -309,6 +314,21 @@ mod tests {
         }
         for other in ["agent", "npm", "codex", "mcp-docs"] {
             assert!(can_be_stored(&name(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_another_user_hides_can_exist() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let (hidden, socket) = (tmp.path().join("run"), tmp.path().join("run/kleyad.sock"));
+        assert!(!can_exist(&socket));
+        fs::create_dir(&hidden).unwrap();
+        assert!(!can_exist(&socket));
+        if !rustix::process::geteuid().is_root() {
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(can_exist(&socket));
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
 

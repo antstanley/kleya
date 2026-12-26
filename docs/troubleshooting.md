@@ -121,6 +121,10 @@ The file or directory is a link, belongs to somebody else, can be read by others
 
 The Keychain asks when a `kleya` that did not store the secret reads it, for example after an update. If you have just updated `kleya`, choose **Always Allow**. Without a terminal, `kleya` does not let macOS ask, and exits `10`.
 
+### `the Keychain did not give access` (exit `10`)
+
+You chose **Deny**, or the Keychain is locked and macOS cannot ask, for example in an SSH session. Repeat the command in a terminal window on the Mac, or run `security unlock-keychain` first.
+
 ## `\u001b`, `\n` or similar in output
 
 The value contains a control character or a bidirectional control, and `kleya` shows it instead of sending it to your terminal. Most often a tool put a line feed or a color code into a name or message. `--json` gives the exact value to a program.

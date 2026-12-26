@@ -408,6 +408,8 @@ impl Agreed<'_, '_> {
             || grant.identity != self.identity
             || !allowed(name.as_str(), &grant)
             || grant.expires <= now_unix()?
+            // A plugin says so if it does not know the end, and that is refused.
+            || grant.expires == u64::MAX
         {
             return Err(choice.diagnostic(invalid(
                 "session authorization invalid, expired or identity changed",
