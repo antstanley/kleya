@@ -30,6 +30,7 @@ Putting these directories into a shared slice would not help. They hold absolute
 | [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | Add `cache` to the local Spaces commands |
 | [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | Start shells and harnesses of a Space through `kleya space exec` |
 | [`05-bootstrap-rendering.md`](../05-bootstrap-rendering.md) | Install `sccache` |
+| [`07-error-model.md`](../07-error-model.md) | Add the exits of `gc` and `cache` |
 | [`08-testing.md`](../08-testing.md) | Add coverage of the cache |
 | [`spaces/README.md`](../spaces/README.md) | Index the new page |
 | [`canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json) | Add and extend the `$defs` under [Type changes](#type-changes) |
@@ -74,7 +75,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `compiled` | `objects` | `host` | `sccache` entries: Rust libraries and C and C++ objects | `target/`, with everything that is linked |
 > | `cargo` | `directory` | `any` | `registry/index`, `registry/cache` and `git/db` of `CARGO_HOME` | `registry/src`, `git/checkouts` |
 > | `npm` | `directory` | `any` | `_cacache` | `node_modules/` |
-> | `pnpm` | `directory` | `host` | The store without its `links` and `projects` | The global virtual store and `node_modules/` |
+> | `pnpm` | `directory` | `host` | The store without its `links` and `projects` | `node_modules/`, and the global virtual store if the project uses it |
 > | `uv` | `directory` | `host` | The cache without `environments-*`, `interpreter-*` and `builds-*` | `.venv/` |
 > | `pip` | `directory` | `host` | The HTTP cache and the wheels built on the host | `.venv/` |
 >
@@ -100,6 +101,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > - A limited writer can already change the files that the next holder of its workspace builds. Sharing entries between hosts of one workspace gives it nothing new. It cannot reach a host that works on another workspace.
 > - A cache writer never uses an entry of a limited one, because it would pass it on to everybody.
+> - A Node with several workspaces joins them. What a host of one stored can reach the hosts of the others through it, as it can through the builds on that Node.
 > - `--cache-write` makes a Node a cache writer without letting it change branches or artifacts. **It lets that Node run code of its choice on every host of the Space that builds.** It suits a Node that builds reviewed code, and not one that runs an agent on untrusted input.
 > - A host whose grant changes so that it would no longer accept what its directories were filled with deletes them, and its stored index of `compiled`, before the new grant takes effect.
 >
@@ -136,7 +138,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > **Restore.** On attach, `kleya-spaced` restores each `directory` cache whose program is installed and that this host does not have yet. It takes the newest accepted state for the platform, reads its packlets whole, `BUILD_CACHE_FETCHES_MAX` at a time, writes into a temporary directory beside the final one, and renames that when every file is there. No tool ever sees a partial cache, and nothing is merged into a directory that a tool uses. Paths have to be relative and without `..`, links have to stay inside the directory, and files get mode `0644` or `0755`. If a file is missing or damaged, the next newest state is tried, `BUILD_CACHE_RESTORE_CANDIDATES` in all. Without any, the directory starts empty. A restore that would leave less than the [reserve](03-sparse-storage-and-s3.md#local-cache-reclamation) is not begun.
 >
-> **Links.** An absolute link into the directory, which uv makes, is stored relative to its root and made absolute again for the new place. Any other link that leaves the directory is not stored.
+> **Links.** Only relative links that stay inside the directory are stored, such as those that uv makes between its buckets. Any other link is left out.
 >
 > **Capture.** `kleya-spaced` stores the state of the caches in its record. It looks at a directory once `BUILD_CACHE_CAPTURE_INTERVAL_SECONDS` have passed since the last capture, and stores it if it has changed and nothing in it has changed for `BUILD_CACHE_QUIET_SECONDS`. It lists the directory again after reading and discards the capture if anything differs. So a database and its write-ahead log always fit together. Only chunks that no named packlet has are uploaded, in the order packlets, listing parts, record. A capture has less priority than flushes and reads of the Space: it waits while either is under way.
 >
@@ -146,7 +148,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > |---|---|---|
 > | `cargo` | `CARGO_HOME={dir}` | `bin` and `credentials.toml` in it are links to those in the user's own `~/.cargo`, and `config.toml` too unless Cargo finds it from the mountpoint upwards. Links are not captured |
 > | `npm` | `NPM_CONFIG_CACHE={dir}` | |
-> | `pnpm` | `PNPM_CONFIG_STORE_DIR={dir}`, `PNPM_CONFIG_VIRTUAL_STORE_TYPE=global` | Needs pnpm 12. The second variable puts the files of packages beside the store, where hard links work, and only links into `node_modules/` |
+> | `pnpm` | `PNPM_CONFIG_STORE_DIR={dir}` | Needs pnpm 11, the first that reads variables of this form only. pnpm copies into `node_modules/`, because the mount is another file system. In a project with `virtualStoreType: global` it puts the files beside the store with hard links, and only links into `node_modules/` |
 > | `uv` | `UV_CACHE_DIR={dir}` | uv copies into `.venv/`, because the mount is another file system |
 > | `pip` | `PIP_CACHE_DIR={dir}` | |
 >
@@ -356,9 +358,23 @@ A row for the table of records:
 > |---|---|---|
 > | `BuildCacheRecord` | `updated_at` | Any writer. [Trust](07-build-cache.md#trust) decides which hosts use it. One that fails is ignored and never stops anything |
 
-A sentence after the table, where the objects are listed that storage time does not judge:
+### `03-sparse-storage-and-s3.md` → Authority of stored records (Modify)
 
-> `BuildCacheClear` is signed by the root key, and the one with the latest `cleared_at` that a host has seen counts.
+Current text:
+
+> Four objects are not judged by storage time.
+
+Becomes:
+
+> Five objects are not judged by storage time. `BuildCacheClear` is signed by the root key, and the one with the latest `cleared_at` that a host has seen counts.
+
+Current text:
+
+> A `ClaimRecord` is the exception: one that fails does not count as a claim and stops nothing.
+
+Becomes:
+
+> Two kinds of records are exceptions, because nothing depends on them: a `ClaimRecord` that fails does not count as a claim, and a `BuildCacheRecord` that fails gives no entries. Neither stops anything.
 
 ### `03-sparse-storage-and-s3.md` → Garbage collection (Add)
 
@@ -389,7 +405,7 @@ Current text:
 Becomes:
 
 > ```text
-> kleya space exec --ws <ws> <name> [--chdir] [-- <program> [arg...]]
+> kleya space exec --ws <ws> [--chdir] <name> [-- <program> [arg...]]
 > kleya space cache status <name> [--json]
 > kleya space cache save <name>
 > kleya space cache clear <name> [--local] [--yes]
@@ -411,6 +427,7 @@ Becomes:
 >
 > ```text
 > cache <name> state=<state> platform=<platform> files=<n> size=<bytes> hits=<n> misses=<n> last_saved=<time> last_error=<error>
+> bucket size=<bytes> limit=<bytes>
 > ```
 >
 > `--json` has the same as a list of [`BuildCacheStatus`](canonical-types.schema.json). `kleya space status` shows one line, `cache ready=<n> restoring=<n> failing=<n>`, and its `--json` has the list as `build_cache`. A failing cache does not change the exit code of either.
@@ -421,7 +438,7 @@ Becomes:
 >
 > **`gc`** also collects the [build cache](07-build-cache.md#limits-and-collection), and `gc-report` has the result as `build_cache`. If only that part fails, the command says so on stderr and exits `1`.
 
-### `02-cli-surface.md` → Commands (Modify)
+### `02-cli-surface.md` → Subcommands (Modify)
 
 In the usage of `kleya launch`, current text:
 
@@ -445,7 +462,11 @@ Becomes:
 
 > - `kleya launch` and `kleya node harness` accept `--site LABEL` and `--cache-write` only together with `--space`; without it they exit `2`. `--cache-write` lets the [build cache](spaces/specs/07-build-cache.md#trust) entries of the Node reach every host of the Space.
 
-### `cli/specs/01-command-tree.md` → command table (Modify)
+### `02-cli-surface.md` → Output conventions (Add)
+
+> - `kleya space cache status --json` emits `BuildCacheStatus` items in a `JsonList`. `kleya space cache clear` asks on **stderr** before it empties the cache for all hosts, and `--yes` answers in advance.
+
+### `cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Modify)
 
 In the row **Spaces (local)**, `exec\|gc` becomes `exec\|cache\|gc`. In the row **Spaces (remote attach)**, current text:
 
@@ -463,9 +484,9 @@ Current text:
 
 Becomes:
 
-> 5. Applies `RemoteMachine`, runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly. The shell or harness is an ordinary `kleya/node/1` run of `kleya space exec --ws <ws> <space> --chdir` on the Node, which gives it the credentials, VCS identity and [build cache](../../spaces/specs/07-build-cache.md) of the Space. Neither `kleya-noded` nor its protocol knows about Spaces.
+> 5. Applies `RemoteMachine`, runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly. The shell or harness is an ordinary `kleya/node/1` run of `kleya space exec --ws <ws> --chdir <space>` on the Node, which gives it the credentials, VCS identity and [build cache](../../spaces/specs/07-build-cache.md) of the Space. Neither `kleya-noded` nor its protocol knows about Spaces.
 
-### `05-bootstrap-rendering.md` → template contents (Modify)
+### `05-bootstrap-rendering.md` → Template body (Modify)
 
 Current text:
 
@@ -475,7 +496,11 @@ Becomes:
 
 > installs zsh, GitHub CLI, tmux, Rust, Node, jj, `sccache`, Python, uv, Claude Code, and optionally `xterm-ghostty` terminfo via `tic`. `sccache` has a pinned version, because the [build cache of Spaces](spaces/specs/07-build-cache.md#endpoint) depends on its options.
 
-### `08-testing.md` → Per-crate test conventions (Add)
+### `07-error-model.md` → Exit-code mapping (Add)
+
+> `kleya space gc` exits `1` when it has finished with the data of the Space and only the collection of the [build cache](spaces/specs/07-build-cache.md#limits-and-collection) failed. `kleya space cache save` and `cache clear` return `Io` (74) when the bucket cannot be reached or a directory does not come to rest. A cache that fails in the background changes no exit code.
+
+### `08-testing.md` → Regression coverage (Add)
 
 > - Verify the build cache of Spaces with explicit grants: every combination of cache writer, limited writer of the same and of another workspace, and reader, for both kinds; that a change of the grant deletes what it would no longer accept; that a record of a revoked, expired or foreign member, or from before a clear, gives nothing; and that a tampered record, listing part or chunk never reaches a tool.
 > - Verify restores and captures: a tool sees a complete directory or none; paths with `..`, absolute paths and links out of the directory are refused in stored lists; a directory that changes while it is read is not stored; a failed read of the bucket never leads to a newer, emptier state; credentials are not stored whatever a definition says.
@@ -618,8 +643,7 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
               "size": { "type": "integer", "minimum": 0 },
               "inline_b64": { "type": "string", "maxLength": 1368 },
               "chunks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ChunkRef" } },
-              "link": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Target of a symbolic link, relative to the root of the directory." },
-              "link_absolute": { "type": "boolean", "default": false }
+              "link": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Relative target of a symbolic link that stays inside the directory." }
             },
             "oneOf": [
               { "required": ["size", "inline_b64"] },
@@ -713,9 +737,11 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "caches"],
+          "required": ["kind", "caches", "bucket_limit_bytes"],
           "properties": {
             "kind": { "const": "cache-status" },
+            "bucket_bytes": { "type": "integer", "minimum": 0, "description": "Size of the packlets that the records read so far name. Absent before the first look." },
+            "bucket_limit_bytes": { "type": "integer", "minimum": 1 },
             "caches": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/BuildCacheStatus" } }
           }
         }
@@ -757,3 +783,97 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
 ---
 
 ## Implementation notes
+
+### Measure first
+
+The design rests on reasoning from measured limits of the mount, not on measurements of the cache. PR 1 delivers a script and its numbers for one Linux Node in the region of the bucket, before anything that is hard to change is built:
+
+| Question | Compare | What the answer decides |
+|---|---|---|
+| Is a restored store faster than the registry? | `pnpm install --frozen-lockfile`, `npm ci`, `uv sync` and `cargo fetch` with an empty store, and with one unpacked from 8 MiB objects of the same bucket, download included | A `directory` cache that does not at least halve the time is off by default. uv itself advises CI jobs to keep only the wheels they built and to download the others |
+| What do small files in the mount cost? | `pnpm install` with a warm store and `virtualStoreType` `project` and `global`; `uv sync` with a warm cache and `.venv` in the mount and beside the cache | The first open question |
+| What does `sccache` save? | A clean build of this workspace with no cache, a local `sccache`, and `sccache` against an HTTP server that adds 30 ms to each first read of a packlet, all with `target/` in the mount | The target is a third of the time of the build without a cache. If writing `target/` dominates, that has to be solved first |
+| What does a capture cost? | Listing and hashing a store of 100,000 files twice, during a build | `BUILD_CACHE_CAPTURE_INTERVAL_SECONDS` |
+| How large is it? | Bytes of each cache for this repository, and of `compiled` after a day of edits | The default limits |
+
+### Order of the work
+
+Each PR passes the full test suite and is useful or invisible by itself.
+
+1. **Measurements.** Script under `scripts/`, numbers in the PR. Adjust the limits and defaults here.
+2. **`exec` on Nodes.** `--chdir`, the login shell, and `kleya launch --space --connect` and `kleya node harness --space` through `kleya space exec`. It is independent of the cache and closes a gap: the canonical page says that a harness opens in the workspace, but [`node.rs:621`](../../crates/kleya-cli/src/node.rs) only attaches the Space and runs the program with the plain environment of `kleya-noded`.
+3. **Types and trust in `space-core`.** Names, limits, definitions, records, listing codec, division into parts, `cache_write`, and one pure function that decides from two grants whether an entry may be used. Schema and unit tests.
+4. **Storage in `space-daemon`.** Reading and writing records, listings and packlets under `build-cache/`, with the object-store fake; the collection pass; `cache clear`.
+5. **`compiled`.** Endpoint, `exec-env`, `cache status`, `cache save`, and `sccache` in the bootstrap template with its snapshots. This is the largest saving and needs no directory.
+6. **Directories.** Restore, capture and the `cargo` definition, then `npm`, `pnpm`, `uv` and `pip` as data.
+7. **Owner's controls and documentation.** `--cache-write` on the three commands, custom definitions, user documentation and the skill.
+
+`cache_write` exists in the types from PR 3 on, so that no signed format changes later.
+
+### Entry points
+
+| Code | Change |
+|---|---|
+| [`crates/space-core/src/model/records.rs`](../../crates/space-core/src/model/records.rs) (`SpaceConfig` at 202, `SpaceGrant` at 459) | New fields; `allows_cache_write` beside `allows_shared_write` |
+| [`crates/space-core/src/model/ipc.rs`](../../crates/space-core/src/model/ipc.rs) | New requests, `caches` in `ExecEnv` |
+| [`crates/space-core/src/packlet.rs`](../../crates/space-core/src/packlet.rs), [`crypto/kdf.rs:371`](../../crates/space-core/src/crypto/kdf.rs) | Packlets are reused as they are; new object keys |
+| [`crates/space-daemon/src/service.rs`](../../crates/space-daemon/src/service.rs) (`handle_exec_env` at 1144) | Variables of the caches. The name check is `is_allowed_exec_env_key` |
+| `crates/space-daemon/src/build_cache/` (new) | `records`, `restore`, `capture`, `endpoint` |
+| [`crates/space-daemon/src/gc.rs`](../../crates/space-daemon/src/gc.rs) (`run_gc` at 96) | The pass after `sweep` |
+| [`crates/kleya-cli/src/space/exec.rs`](../../crates/kleya-cli/src/space/exec.rs) | Waiting, `PATH` lookup, `--chdir`, login shell |
+| [`crates/kleya-cli/src/space/grants.rs`](../../crates/kleya-cli/src/space/grants.rs) (`keep_grant` at 341) | `--cache-write` when a live grant is compared |
+| [`crates/kleya-cli/src/node.rs`](../../crates/kleya-cli/src/node.rs) (471, 621) | The two callers that open a shell or harness |
+| [`setup_devbox.sh.j2`](../../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) (40) | Pinned `sccache` with the `cargo binstall` call that installs `jj` |
+
+`space-daemon` gets `hyper` and `hyper-util` as direct dependencies. Both are in `Cargo.lock` already. No other crate changes its dependencies, and none of the boundaries in `AGENTS.md` moves: `kleya-cli` sees the cache only through IPC types, and the worker does everything that needs the bucket.
+
+### User documentation
+
+- `docs/spaces.md`: a section "Build cache" after "Attaching Spaces to remote Nodes", with a first example of two Nodes, who may write, secrets, `target-cpu=native`, clearing after an incident, and a custom definition for `ccache`. "What a Node may change", "Garbage collection" and "What stays on a host" each get a paragraph.
+- `docs/configuration.md`: `build_cache` in the file of a Space, the directory in "Local files and directories". `docs/cli-reference.md`: `kleya space cache`, `--cache-write`, `exec --chdir`, exit `1` of `gc`. `docs/troubleshooting.md`: no hits, a cache above its limit, and `sccache --show-stats`.
+- `skills/using-kleya/SKILL.md`: builds in a Space run through a harness or `kleya space exec`; when to give `--cache-write`, and that an agent does not decide that alone.
+
+### References
+
+- `sccache` `0.23.0`: [Rust](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Rust.md), [WebDAV](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Webdav.md), [configuration](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Configuration.md). The options used here are first documented in the tag `v0.20.0`.
+- Cargo: [Cargo home](https://doc.rust-lang.org/cargo/guide/cargo-home.html). `src/sources/registry/download.rs` returns a cached `.crate` that is not empty without checking it.
+- pnpm: [store settings](https://pnpm.io/settings/store), [global virtual store](https://pnpm.io/global-virtual-store).
+- uv: [cache](https://docs.astral.sh/uv/concepts/cache/), [project environments](https://docs.astral.sh/uv/concepts/projects/layout/).
+
+---
+
+## Merge plan
+
+1. Apply each block of [Proposed changes](#proposed-changes) to its page and set the date of every changed page.
+2. Fold the `$defs` of [Type changes](#type-changes) into `canonical-types.schema.json`, merging the changed ones into their existing definitions and dropping each `$comment`.
+3. Create `.specs/spaces/specs/07-build-cache.md` and add it to the indexes in `.specs/spaces/README.md` and `AGENTS.md`.
+4. Set the status of this document to `Merged` and add `**Merged:** <date>`.
+5. Move it to `.specs/changes/merged/` and add `../` to its relative links.
+6. In `.specs/README.md`, move its entry from Proposed to Merged.
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- Nodes of one Space mostly run the same image, so they share a platform name.
+- The bucket is in or near the region of the Nodes that build. A distant laptop gains less, and can disable the cache for itself in its own `SpaceConfig`, after which its grants give Nodes the same setting.
+- Nobody uses Spaces in production yet, so formats change without a migration.
+
+**Decisions**
+
+- *One page for the mechanism.* **`07-build-cache.md` holds it, and the other pages only point there.** The cache shares formats with the Space but none of its guarantees, and a reader of the storage page should not have to separate the two.
+- *`sccache` is installed on every Node.* **The bootstrap script installs it, also without Spaces.** The script does not know whether a Space will be attached later, and an unused program changes nothing: only `kleya space exec` sets `RUSTC_WRAPPER`.
+- *pnpm is not installed.* **The cache is used once pnpm is there.** A project chooses its package manager and version, and the bootstrap script installs none beyond npm today.
+- *The environment travels through `kleya space exec`.* **Programs of a Space on a Node are started by the `kleya` that every Node already has.** The alternatives were variables in `NodeRequest::Run`, which would carry the endpoint's token through two more daemons, and a file that `kleya-noded` reads, which would tie Nodes to Spaces.
+- *Not a pull-through registry proxy.* **Stores are kept as the tools write them.** A proxy would let lockfiles protect against a hostile writer, but needs the protocol, the URLs and the logins of each registry, and gives nothing for compiled results.
+- *Limited Nodes do not feed all others by default.* **A second Node with another `--ws` starts with what cache writers have stored, and with nothing if there is none.** This gives up part of the benefit. Any other default would let each agent Node run code on every other one.
+
+**Open questions**
+
+- *Where should installed packages be?* With a warm store, `node_modules/` and `.venv/` are still copied file by file into the mount. pnpm and uv can both keep the files beside the store and only link to them: pnpm with `virtualStoreType: global`, which it calls experimental for projects, and uv with the preview feature `centralized-project-envs`. A variable would impose either on every project. **Recommended:** set neither by default, and describe both in `docs/spaces.md`. If PR 1 shows that a warm install into the mount takes more than half as long as a cold one, set the variable for that tool in its built-in definition, because the cache then has no other way to keep its promise.
+- *Should the build of incremental crates be shared?* `SCCACHE_ALLOW_INCREMENTAL=cache` stores a result after every edit, and a hit can make the next rebuild slower. **Recommended:** yes, because the workspace's own crates are most of a rebuild on a new Node; decide again with the sizes from PR 1.
+- *Should the owner be able to make cache writing the default for a Space?* A field in `BuildCacheConfig` would save the flag for a team that trusts all its Nodes. **Recommended:** no. The flag is one word, and the consequence should be visible where a Node is launched.
+- *Should `build-cache/` be collected without the owner?* Only `kleya space gc` deletes anything, so a Space whose owner never runs it grows without end. **Recommended:** keep it so for this change. `kleya space cache status` shows the size beside the limit.
+- *Should a build with native CPU flags be detected?* Results for another processor fail with an illegal instruction. **Recommended:** document it, and do not add the processor to the platform name, which would split the cache of otherwise equal Nodes.
