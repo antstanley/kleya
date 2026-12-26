@@ -11,6 +11,7 @@ use crate::{
     purchase::Purchase,
     refusal::{classify, Wanted},
     run_request::{self, RunPlan},
+    spot::has_ended,
     AwsPluginError, Result,
 };
 use aws_sdk_ec2::{
@@ -494,6 +495,7 @@ impl AwsEc2Provider {
             purchase: plan.purchase,
             region: &self.region,
             zone,
+            name: plan.name,
         };
         let out = run_request::build(&self.ec2, plan)
             .send()
@@ -708,22 +710,47 @@ impl AwsEc2Provider {
             .send()
             .await;
         if let Err(err) = answer {
-            let failure = AwsPluginError::sdk(err);
-            return Err(match &ended.cancelled {
-                Some(request) => failure.leaving(format!(
-                    "the spot request {request} is cancelled, but {node_id} may still run: \
-                     repeat the command"
-                )),
-                None => failure,
+            let cancelled = ended.cancelled.map_or_else(String::new, |request| {
+                format!("the spot request {request} is cancelled, but ")
             });
+            return Err(AwsPluginError::sdk(err).leaving(format!(
+                "{cancelled}{node_id} may still run: repeat the command"
+            )));
         }
         match ended.replacement {
-            Some(other) => Err(AwsPluginError::Replaced {
-                ended: node_id.as_str().to_owned(),
-                other,
-            }),
+            Some(other) => self.check_replacement(node_id, &other).await,
             None => Ok(()),
         }
+    }
+
+    /// Name the instance that a spot request had started in place of `ended`, unless it has
+    /// ended too. It is not touched: nobody asked for its end.
+    async fn check_replacement(
+        &self,
+        ended: &ProviderNodeId,
+        other: &ProviderNodeId,
+    ) -> Result<()> {
+        assert_ne!(ended, other, "a replacement is another instance");
+        // One that cannot be read is named as well: it can be too new to be shown.
+        let found = self.describe_instance(other).await.ok();
+        if found.as_ref().is_some_and(has_ended) {
+            return Ok(());
+        }
+        // AWS does not promise it the tags of a Node, and `kleya` refuses one without them.
+        let managed = found
+            .and_then(|instance| map_instance(&instance, &self.scope).ok())
+            .is_some_and(|node| node.managed);
+        let way_on = if managed {
+            format!("kleya terminate {other}")
+        } else {
+            let region = &self.region;
+            format!("aws ec2 terminate-instances --region {region} --instance-ids {other}")
+        };
+        Err(AwsPluginError::Replaced {
+            ended: ended.as_str().to_owned(),
+            other: other.as_str().to_owned(),
+            way_on,
+        })
     }
 }
 

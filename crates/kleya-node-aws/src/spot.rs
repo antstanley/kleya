@@ -8,6 +8,7 @@ use crate::{
     AwsPluginError, Result,
 };
 use aws_sdk_ec2::types as e;
+use node_core::ProviderNodeId;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What `terminate` has to do about a spot request.
@@ -26,8 +27,9 @@ enum Action {
 pub(crate) struct EndedRequest {
     /// The request that this call has cancelled.
     pub cancelled: Option<String>,
-    /// An instance that the request had already started in place of the one to terminate.
-    pub replacement: Option<String>,
+    /// An instance that the request had started in place of the one to terminate, now or before
+    /// an earlier call cancelled it.
+    pub replacement: Option<ProviderNodeId>,
 }
 
 fn action_for(request: &e::SpotInstanceRequest) -> Action {
@@ -65,6 +67,24 @@ fn age_seconds(instance: &e::Instance) -> Result<i64> {
     Ok(now.saturating_sub(started.secs()))
 }
 
+/// The instance that `request` has started in place of `instance`.
+fn replacement_of(
+    request: &e::SpotInstanceRequest,
+    instance: &e::Instance,
+) -> Result<Option<ProviderNodeId>> {
+    let other = request
+        .instance_id()
+        .filter(|other| !other.is_empty() && Some(*other) != instance.instance_id());
+    Ok(other.map(ProviderNodeId::new).transpose()?)
+}
+
+/// Whether `instance` ends or has ended, so that an open request can already replace it.
+pub(crate) fn has_ended(instance: &e::Instance) -> bool {
+    use e::InstanceStateName::{ShuttingDown, Terminated};
+    let state = instance.state().and_then(e::InstanceState::name);
+    matches!(state, Some(ShuttingDown | Terminated))
+}
+
 impl AwsEc2Provider {
     /// Make sure that the spot request of `instance` starts no other one.
     ///
@@ -73,11 +93,19 @@ impl AwsEc2Provider {
     /// Returns an error whenever that is not certain. The instance then has to stay: ending it
     /// would start another.
     pub(crate) async fn end_spot_request(&self, instance: &e::Instance) -> Result<EndedRequest> {
-        let Some(id) = instance.spot_instance_request_id() else {
+        let Some(id) = instance
+            .spot_instance_request_id()
+            .filter(|id| !id.is_empty())
+        else {
+            let spot = instance.instance_lifecycle() == Some(&e::InstanceLifecycleType::Spot);
+            if spot && !is_gone(age_seconds(instance)?) {
+                return Err(AwsPluginError::MissingField(
+                    "the ID of the spot request, which is not visible yet",
+                ));
+            }
             return Ok(EndedRequest::default());
         };
-        assert_ne!(id, "", "a spot request has an ID");
-        let Some(request) = self.find_spot_request(id).await? else {
+        let Some(mut request) = self.find_spot_request(id).await? else {
             if is_gone(age_seconds(instance)?) {
                 return Ok(EndedRequest::default());
             }
@@ -85,8 +113,9 @@ impl AwsEc2Provider {
                 "the spot request, which is not visible yet",
             ));
         };
-        match action_for(&request) {
-            Action::Leave => return Ok(EndedRequest::default()),
+        let action = action_for(&request);
+        match action {
+            Action::Leave => {}
             Action::Refuse => {
                 return Err(AwsPluginError::ConfigInvalid(format!(
                     "the request lacks the tag kleya:managed=true and would start another \
@@ -95,14 +124,18 @@ impl AwsEc2Provider {
                     self.region
                 )));
             }
-            Action::Cancel => self.cancel_spot_request(id).await?,
+            Action::Cancel => {
+                self.cancel_spot_request(id).await?;
+                if has_ended(instance) {
+                    // The request can have started another one since it was read.
+                    let again = self.find_spot_request(id).await?;
+                    request = again.ok_or(AwsPluginError::MissingField("the cancelled request"))?;
+                }
+            }
         }
-        let replacement = request
-            .instance_id()
-            .filter(|other| !other.is_empty() && Some(*other) != instance.instance_id());
         Ok(EndedRequest {
-            cancelled: Some(id.to_owned()),
-            replacement: replacement.map(str::to_owned),
+            cancelled: (action == Action::Cancel).then(|| id.to_owned()),
+            replacement: replacement_of(&request, instance)?,
         })
     }
 

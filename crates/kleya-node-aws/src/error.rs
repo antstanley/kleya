@@ -46,14 +46,17 @@ pub enum AwsPluginError {
     },
     /// The Node is terminated, but its spot request had started another instance before.
     #[error(
-        "{ended} is terminated and its spot request cancelled, but the request had already started \
-         {other} in its place, which still runs: terminate that too"
+        "{ended} is terminated and its spot request has ended, but the request had already \
+         started {other} in its place, which still costs money. If you do not need it, run: \
+         {way_on}"
     )]
     Replaced {
         /// The instance that is terminated.
         ended: String,
-        /// The instance that still runs.
+        /// The instance that is still there.
         other: String,
+        /// The command that terminates it.
+        way_on: String,
     },
     /// Upstream AWS SDK failure with flattened cause chain.
     #[error("aws sdk: {}", causes(.0))]

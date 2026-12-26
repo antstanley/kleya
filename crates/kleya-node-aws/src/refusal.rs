@@ -14,6 +14,7 @@ pub(crate) struct Wanted<'a> {
     pub purchase: Purchase,
     pub region: &'a str,
     pub zone: &'a str,
+    pub name: &'a str,
 }
 
 /// Whether the vCPUs of this type count towards the quotas of the standard families A, C, D, H,
@@ -29,22 +30,31 @@ fn is_standard_family(instance_type: &str) -> bool {
 }
 
 fn no_capacity(code: &str, wanted: &Wanted<'_>) -> Option<String> {
-    let advice = match code {
-        "InsufficientInstanceCapacity" => {
-            "Try again later, or change --instance-type, --market, or subnet_id for another zone"
-        }
-        "InsufficientFreeAddressesInSubnet" => {
-            "The subnet has no free address: set subnet_id to another one"
-        }
-        "SpotMaxPriceTooLow" => "Try again later, or change --instance-type or --market",
-        _ => return None,
-    };
     let Wanted {
         instance_type,
         purchase,
         region,
         zone,
+        name,
     } = wanted;
+    let advice = match code {
+        "InsufficientInstanceCapacity" => {
+            "Try again later, or change --instance-type, --market, or subnet_id for another zone"
+                .to_owned()
+        }
+        "InsufficientFreeAddressesInSubnet" => {
+            "The subnet has no free address: set subnet_id to another one".to_owned()
+        }
+        // The error reference of EC2 says that the request remains open. It would start an
+        // instance later.
+        "SpotMaxPriceTooLow" => format!(
+            "Its spot request can stay open and start one later. Look with: aws ec2 \
+             describe-spot-instance-requests --region {region} --filters \
+             Name=tag:Name,Values={name} Name=state,Values=open,active and end it with \
+             cancel-spot-instance-requests. Then change --instance-type or --market"
+        ),
+        _ => return None,
+    };
     let market = purchase.market();
     Some(format!(
         "no {instance_type} ({market}) in zone {zone} of {region} now, and nothing was started. \
@@ -64,6 +74,7 @@ fn quota_reached(code: &str, wanted: &Wanted<'_>) -> Option<String> {
         purchase,
         region,
         zone,
+        ..
     } = wanted;
     let market = purchase.market();
     let quota = match purchase {
@@ -114,6 +125,7 @@ mod tests {
             purchase,
             region: "eu-west-1",
             zone: "eu-west-1b",
+            name: "devbox",
         };
         classify(Some(code), Some("AWS says so."), &wanted)
     }
@@ -188,6 +200,7 @@ mod tests {
             purchase: SPOT,
             region: "eu-west-1",
             zone: "eu-west-1b",
+            name: "devbox",
         };
         assert!(classify(None, None, &wanted).is_none());
     }

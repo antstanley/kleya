@@ -120,7 +120,7 @@ const fn default_disk_gib() -> u32 {
 pub fn check_disk_gib(gib: u32) -> Result<u32> {
     if !(EC2_DISK_GIB_MIN..=EC2_DISK_GIB_MAX).contains(&gib) {
         return Err(AwsPluginError::ConfigInvalid(format!(
-            "a disk of {gib} GiB is not possible on EC2: \
+            "a disk of {gib} GiB is out of range for an EC2 Node: \
              choose {EC2_DISK_GIB_MIN} to {EC2_DISK_GIB_MAX} GiB"
         )));
     }

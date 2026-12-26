@@ -267,3 +267,25 @@ async fn a_launch_without_a_clear_answer_says_that_a_node_may_run() {
         assert_eq!(fake.calls().len(), 4);
     }
 }
+
+#[tokio::test]
+async fn a_price_that_is_too_low_names_the_request_that_can_stay_open() {
+    for kind in [SpotType::OneTime, SpotType::Persistent] {
+        let refused = Answer::Refusal(400, "SpotMaxPriceTooLow");
+        let fake = FakeEc2::answering(script(refused));
+        let mut cfg = config();
+        cfg.spot_type = Some(kind);
+        let err = launch(&fake, &spec(), &cfg).await.unwrap_err();
+        assert_eq!(err.code(), ProviderErrorCode::Capacity);
+        let text = err.sanitized_message();
+        for part in [
+            "can stay open",
+            "aws ec2 describe-spot-instance-requests --region eu-west-1 \
+             --filters Name=tag:Name,Values=devbox Name=state,Values=open,active",
+            "cancel-spot-instance-requests",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(text.contains("SpotMaxPriceTooLow"), "cut: {text}");
+    }
+}

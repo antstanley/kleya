@@ -125,7 +125,7 @@ If a security group named `kleya-service` already exists in the VPC with any inb
 
 Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.
 
-- **Exit `71` (`CapacityUnavailable`):** AWS has no room for this request now, or the subnet has no free address. Try again later, choose another `--instance-type`, pass `--market on-demand`, or set `subnet_id` to a subnet in another zone. `kleya` never tries another zone, size or market by itself.
+- **Exit `71` (`CapacityUnavailable`):** AWS has no room for this request now, or the subnet has no free address. Try again later, choose another `--instance-type`, pass `--market on-demand`, or set `subnet_id` to a subnet in another zone. `kleya` never tries another zone, size or market by itself. After `SpotMaxPriceTooLow` the spot request can stay open and start an instance later: run the command from the message to look for it, and cancel it.
 - **Exit `72` (`QuotaExceeded`):** Your account has reached a limit, and repeating does not help. Terminate Nodes that you do not need, choose a smaller type, or ask for an increase of the quota in the message in Service Quotas for EC2: `L-1216C47A` for on-demand and `L-34B43A08` for spot instances of the standard families (A, C, D, H, I, M, R, T, Z).
 
 ### A Node "was not terminated" because of its spot request (exit `2` or `70`)
@@ -134,7 +134,7 @@ Nothing was started in either case. The message names the instance type, market,
 
 - **`UnauthorizedOperation`:** Allow `ec2:DescribeSpotInstanceRequests` and `ec2:CancelSpotInstanceRequests`, and repeat the command.
 - **The request lacks the tag `kleya:managed=true`:** An earlier version of Kleya made it, or somebody else did. If it is yours, run the `aws ec2 create-tags` command from the message, and repeat `kleya terminate`.
-- **The request had already started another instance:** The Node is gone, but the instance that the message names still runs. Terminate that too.
+- **The request had already started another instance:** The Node is gone, but the instance that the message names still costs money. If you do not need it, run the command from the message. That is an `aws ec2` command if the instance lacks Kleya's tags, because `kleya terminate` refuses it then (exit `9`). Afterwards repeat `kleya terminate` for the Node, which also removes its record on this host.
 
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
