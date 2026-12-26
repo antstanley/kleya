@@ -857,7 +857,7 @@ async fn attach_space(
         };
         check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
         if matches!(host, AttachHost::Local) {
-            check_can_mount_here(&enrolled)?;
+            check_can_mount_here(&name, &enrolled)?;
         }
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
@@ -959,8 +959,9 @@ fn check_enrolled(paired: Option<&str>, enrolled: &SpaceIpcResponse) -> Result<(
 
 /// Refuse to sign a grant for a mount that this machine can never make.
 ///
-/// If the daemon could not find out, the mount itself says what is wrong.
-fn check_can_mount_here(enrolled: &SpaceIpcResponse) -> Result<()> {
+/// If the daemon could not find out, the mount itself says what is wrong. A daemon keeps its answer
+/// and goes on running, so the message says how to have the machine tried again.
+fn check_can_mount_here(space: &SpaceName, enrolled: &SpaceIpcResponse) -> Result<()> {
     let SpaceIpcResponse::EnrollInfo {
         mount_support: Some(MountSupport::Impossible { reason }),
         ..
@@ -969,7 +970,10 @@ fn check_can_mount_here(enrolled: &SpaceIpcResponse) -> Result<()> {
         return Ok(());
     };
     Err(Error::ConfigInvalid {
-        reason: format!("this machine cannot mount a Space: {reason}"),
+        reason: format!(
+            "this machine cannot mount a Space: {reason}; if that has changed since, run `kleya \
+             space daemon stop {space}` and repeat the command"
+        ),
     })
 }
 

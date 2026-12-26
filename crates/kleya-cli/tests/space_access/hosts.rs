@@ -482,6 +482,8 @@ async fn a_machine_that_can_never_mount_gets_no_grant() {
         .stderr
         .contains("this machine cannot mount a Space: no client"));
     assert!(!out.stderr.contains('\u{1b}'), "{}", out.stderr);
+    // The daemon keeps its answer, so whoever has repaired the machine has to end it.
+    assert!(out.stderr.contains("kleya space daemon stop alpha"));
     // What is not known, or not said, is for the mount itself to find out.
     for support in [
         None,
