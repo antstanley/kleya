@@ -39,6 +39,8 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 ### Proposed
 
 - [Say what a launch waits for and why a Node is not ready](changes/2026-12-26-launch_progress.md)
+- [Keep macOS attribute files local and make checkouts on a mount faster](changes/2026-12-26-macos_mount_files.md)
+- [Bring a repository into a Space and check out workspaces](changes/2026-12-26-space_repository.md)
 
 ### Merged
 

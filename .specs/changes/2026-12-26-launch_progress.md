@@ -75,7 +75,7 @@ Current text:
 
 Becomes:
 
-> On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and reports as [Progress of a launch](#proposed-changes) describes.
+> On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and reports its progress as described in "Progress of a launch".
 
 ### `.specs/06-launch-and-connect.md` → Progress of a launch (Add)
 
@@ -95,15 +95,13 @@ A new section after "Launch ↔ connect chaining":
 >
 > A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
 >
-> stdout gets the result, after the last stage that was asked for:
+> stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings or a job, whose failure does not make the Node less ready:
 >
 > | Launch | stdout |
 > |---|---|
-> | Waited until the Node was ready | `ready: id=<id> name=<name>`, then `connect with: kleya connect <name>` unless `--connect` is given |
+> | Waited until the Node was ready | `ready: id=<id> name=<name>`, and at the end `connect with: kleya connect <name>` unless `--connect` is given |
 > | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 > | `--enrollment fingerprint` | `running: id=<id> name=<name>`. The hints for the enrollment stay on stderr |
->
-> With `--connect`, `ready:` is printed before the shell opens. When a job follows, its output comes after `ready:`.
 >
 > `kleya` stops waiting when the budget is used up, or at once when `Ready` has `is_final`. Both are `CloudInitFailed` (8). The Node keeps running. stderr then shows the reason and what can be done:
 >
@@ -195,7 +193,7 @@ In Rust, `NodeFrame::Ready { ready, reason: Option<String>, is_final: bool }`, a
 Three pull requests, in this order. Each is useful alone.
 
 1. **Reasons.** `readiness::evaluate` returns `Result<(), NotReady>` with `NotReady { reason, is_final }`. `sanitize_reason` in `session.rs` cleans the text. `open_verified_node_session` puts the reason into `CloudInitFailed.status`. This applies on top of [Recognise the end of the first boot](2026-12-26-first_boot_readiness.md), whose reader of the record gives most of the reasons.
-2. **Progress.** One type `WaitReport` in `kleya-cli` decides when to print. It takes the current time as an argument, so tests need no clock. `enroll_and_wait_node_ready` passes it the error of each attempt instead of dropping it, and gives up on `is_final`. The line `ready:` moves behind `finish_launch_bootstrap`.
+2. **Progress.** One type `WaitReport` in `kleya-cli` decides when to print. It takes the current time as an argument, so tests need no clock. `enroll_and_wait_node_ready` passes it the error of each attempt instead of dropping it, and gives up on `is_final`. The line `ready:` moves into `finish_launch_bootstrap`, behind the wait.
 3. **`--ignore-readiness`.** The server reads the `Start` that follows a refused `Check`. The replay rules stay the same.
 
 Tests:
