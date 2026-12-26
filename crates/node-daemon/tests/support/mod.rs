@@ -253,6 +253,30 @@ impl Host {
         read_frame(&mut rx).await.unwrap()
     }
 
+    /// Apply a job without a script, whose `steps` print nothing, and return the last answer.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn apply(&self, document: &str, steps: usize) -> NodeFrame {
+        let (connection, mut tx, mut rx) = self.session().await;
+        let request = NodeRequest::Apply {
+            document: Payload::from_bytes(document.as_bytes()).unwrap(),
+            script: None,
+        };
+        let start = self.start_frame(request);
+        write_frame(&mut tx, &start).await.unwrap();
+        let mut stream = connection.open_uni().await.unwrap();
+        stream.write_u8(StreamRole::Job.as_u8()).await.unwrap();
+        stream.write_all(document.as_bytes()).await.unwrap();
+        stream.finish().unwrap();
+        for _ in 0..steps {
+            let begun: NodeFrame = read_frame(&mut rx).await.unwrap();
+            assert!(matches!(begun, NodeFrame::Step { .. }), "{begun:?}");
+            let done: NodeFrame = read_frame(&mut rx).await.unwrap();
+            assert_eq!(done, NodeFrame::StepDone);
+            write_frame(&mut tx, &NodeFrame::Drained).await.unwrap();
+        }
+        read_frame(&mut rx).await.unwrap()
+    }
+
     /// Start `argv` through the configured terminal adapter, and return the answer.
     #[allow(dead_code)] // Not every test file does.
     pub async fn terminal(&self, argv: &[&str]) -> NodeFrame {

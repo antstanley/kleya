@@ -16,14 +16,14 @@
 
 mod support;
 
-use node_core::NodeFrame;
+use node_core::{NodeFrame, TerminalSize};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
 };
-use support::{noded, wait_for, Host};
+use support::{noded, terminal_request, wait_for, Host};
 
 const MIB: u64 = 1 << 20;
 const SLICE_BYTES: u64 = 128 * MIB;
@@ -217,6 +217,40 @@ async fn a_session_that_grows_loses_a_process_and_the_others_go_on() {
     assert_eq!(service.main_process(), daemon);
     let of_daemon = fs::read_to_string(service.group().join("daemon/cgroup.procs"));
     assert_eq!(of_daemon.unwrap().trim(), daemon);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_and_jobs_run_in_a_group_too() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    let in_a_group = |text: &str| text.contains(&format!("{}/session-", service.unit));
+
+    let size = TerminalSize {
+        rows: 24,
+        cols: 200,
+    };
+    let request = terminal_request(&["cat", "/proc/self/cgroup"], size);
+    let ended = host.begin(request).await.ended().await;
+    assert!(in_a_group(&ended.stdout), "{ended:?}");
+
+    let adapter = r#"{"version":1,"terminal":
+        {"name":"t","launch":["/usr/bin/cut","-d:","-f3"],"result":"line"}}"#;
+    assert_eq!(host.configure(adapter).await, finished(0));
+    let created = host.terminal(&["/proc/self/cgroup"]).await;
+    assert!(
+        matches!(&created, NodeFrame::Created { reference } if in_a_group(reference)),
+        "{created:?}"
+    );
+
+    let job = r#"{"version":1,"commands":[["cp","/proc/self/cgroup","one"],
+        ["cp","/proc/self/cgroup","two"]]}"#;
+    assert_eq!(host.apply(job, 2).await, finished(0));
+    let [one, two] = ["home/one", "home/two"].map(|f| fs::read_to_string(host.path(f)).unwrap());
+    assert!(in_a_group(&one) && one == two, "{one} {two}");
+    assert_eq!(service.sessions(), Vec::<String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
