@@ -11,8 +11,8 @@ use crate::{
     },
     cap::map_core_error,
     clap_args::{
-        KeyStoreArg, LeaseModeArg, SignCommitArgs, SpaceCommand, SpaceCredsCommand,
-        SpaceDaemonCommand, SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
+        KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceCredsCommand, SpaceDaemonCommand,
+        SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
     },
     envelope::{print_json_data, print_json_list},
     output, session,
@@ -20,7 +20,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
     limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
-    remote::{FILE_MAX, FRAME_MAX},
+    remote::FRAME_MAX,
     CapabilityName, Error, ParsedConfig, Result,
 };
 use kleya_ipc::{
@@ -37,14 +37,14 @@ use space_core::{
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        AuthorIdentity, CommitVcs, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyId, KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
+        AuthorIdentity, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope, KeyId,
+        KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
         SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
 };
 use std::{
     fs,
-    io::{self, IsTerminal as _, Read as _},
+    io::{self, IsTerminal as _},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -66,6 +66,7 @@ mod node_access;
 mod owner;
 mod quarantine;
 mod recover;
+mod sign_commit;
 mod status;
 mod unmount;
 
@@ -74,6 +75,7 @@ use access::INTERRUPTED;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
+pub use sign_commit::with_shim_command;
 pub(crate) use unmount::unmount_at;
 
 /// Instance by which a Node knows a capability that has no instances of its own.
@@ -262,7 +264,7 @@ pub async fn run_space(
         SpaceCommand::VerifyCommit { name, rev, json } => {
             run_verify_commit(cfg, &name, &rev, json, cancel).await
         }
-        SpaceCommand::SignCommit(args) => run_sign_commit(&args).await,
+        SpaceCommand::SignCommit(args) => sign_commit::run(&args).await,
         SpaceCommand::Exec { name, ws, argv } => exec::run_space_exec(&name, &ws, &argv).await,
         SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
         SpaceCommand::Recover {
@@ -662,97 +664,6 @@ async fn run_space_creds(
             output::line(format_args!("revoked credentials for space '{name}'"))?;
             Ok(0)
         }
-    }
-}
-
-/// Implement the `ssh-keygen -Y <sign|verify|check-novalidate|find-principals>` shim.
-pub async fn run_sign_commit(args: &SignCommitArgs) -> Result<i32> {
-    match args.operation.as_str() {
-        "sign" => {
-            let space = args.space.as_deref().ok_or_else(|| Error::ConfigInvalid {
-                reason: "sign-commit requires --space or KLEYA_SPACE".into(),
-            })?;
-            let ws = args.ws.as_deref().ok_or_else(|| Error::ConfigInvalid {
-                reason: "sign-commit requires --ws or KLEYA_WORKSPACE".into(),
-            })?;
-            let space_name = parse_space_name(space)?;
-            let ws_name = parse_ws_name(ws)?;
-
-            let mut payload = Vec::new();
-            let output_file = if let Some(file) = args.files.first() {
-                payload = read_bounded_file(file, FILE_MAX)?;
-                Some(PathBuf::from(format!("{}.sig", file.display())))
-            } else {
-                io::stdin()
-                    .take(FILE_MAX as u64 + 1)
-                    .read_to_end(&mut payload)?;
-                if payload.len() > FILE_MAX {
-                    return Err(Error::ConfigInvalid {
-                        reason: "sign-commit stdin payload exceeds 1 MiB limit".into(),
-                    });
-                }
-                None
-            };
-            let vcs = if args.namespace == "git" {
-                CommitVcs::Git
-            } else {
-                CommitVcs::Jj
-            };
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::SignCommit {
-                    ipc_version: IPC_VERSION_V1,
-                    workspace: ws_name.clone(),
-                    vcs,
-                    payload_b64: B64.encode(&payload),
-                },
-            )
-            .await?;
-            match resp {
-                SpaceIpcResponse::CommitSigned { sshsig_pem, .. } => {
-                    if let Some(sig_path) = output_file {
-                        fs::write(sig_path, &sshsig_pem)?;
-                    } else {
-                        output::document(&sshsig_pem)?;
-                    }
-                    Ok(0)
-                }
-                SpaceIpcResponse::Error { code, reason } => Err(map_space_ipc_error(
-                    code,
-                    space_name.as_str(),
-                    Some(ws_name.as_str()),
-                    reason,
-                )),
-                _ => Err(Error::Io(io::Error::other(
-                    "unexpected response from SignCommit",
-                ))),
-            }
-        }
-        "verify" | "check-novalidate" | "find-principals" => {
-            let mut cmd = Command::new("ssh-keygen");
-            cmd.arg("-Y").arg(&args.operation);
-            if let Some(ref f) = args.key_file {
-                cmd.arg("-f").arg(f);
-            }
-            cmd.arg("-n").arg(&args.namespace);
-            if let Some(ref s) = args.sig_file {
-                cmd.arg("-s").arg(s);
-            }
-            if let Some(ref p) = args.principal {
-                cmd.arg("-I").arg(p);
-            }
-            cmd.args(&args.files);
-            let status = cmd
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .await?;
-            Ok(status.code().unwrap_or(1))
-        }
-        other => Err(Error::ConfigInvalid {
-            reason: format!("unsupported ssh-keygen -Y operation '{other}'"),
-        }),
     }
 }
 

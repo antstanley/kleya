@@ -50,7 +50,7 @@ use space_daemon::{
     os_mount::OsMounts,
     records::put_sealed,
     run::{start, RunningDaemon},
-    service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
+    service::DaemonOptions,
     worker::execute_worker,
 };
 use space_nfs::{
@@ -270,7 +270,6 @@ fn spawn_daemon(
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-        sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
@@ -746,6 +745,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         &SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: ws.clone(),
+            sign_program: "/opt/kleya/bin/kleya".into(),
         },
     )
     .await
@@ -802,6 +802,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
         &SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: ws.clone(),
+            sign_program: "/opt/kleya/bin/kleya".into(),
         },
     )
     .await
@@ -1374,7 +1375,6 @@ fn daemon_options(
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-        sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts,
         clock,
         flushes_in_background: false,
@@ -1977,6 +1977,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         &SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: ws,
+            sign_program: "/opt/kleya/bin/kleya".into(),
         },
     )
     .await
@@ -2050,7 +2051,6 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-        sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
@@ -2764,6 +2764,7 @@ async fn a_commit_whose_attestation_missed_its_deadline_is_not_verified_by_its_o
     let exec_env = SpaceIpcRequest::ExecEnv {
         ipc_version: IPC_VERSION_V1,
         workspace: t.ws.clone(),
+        sign_program: "/opt/kleya/bin/kleya".into(),
     };
     for (past_expiry, verifies) in [(200, true), (301, false)] {
         t.server.set(T0 + 86_400 + past_expiry);

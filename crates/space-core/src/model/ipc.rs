@@ -3,7 +3,9 @@
 use crate::{
     artifacts::{validate_artifact_key, ArtifactEntry},
     error::{Result, SpaceError},
-    limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
+    limits::{
+        IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN, SIGN_PROGRAM_BYTES_MAX,
+    },
     model::{
         durability::{DurabilityStatus, WorkspaceLeaseState},
         hydration::HydrationStatus,
@@ -175,6 +177,8 @@ pub enum SpaceIpcRequest {
         ipc_version: u32,
         /// Target workspace handle.
         workspace: WorkspaceName,
+        /// Absolute path of the `kleya` that asks, which Git calls to sign and to verify.
+        sign_program: String,
     },
     /// Sign a Git or Jujutsu commit payload using the memory-only workspace subkey.
     SignCommit {
@@ -286,6 +290,7 @@ impl SpaceIpcRequest {
                     reason: "payload_b64 must not be empty".into(),
                 });
             }
+            Self::ExecEnv { sign_program, .. } => validate_sign_program(sign_program)?,
             Self::VerifyCommit { rev, .. } if rev.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "rev must not be empty".into(),
@@ -295,6 +300,17 @@ impl SpaceIpcRequest {
         }
         Ok(())
     }
+}
+
+fn validate_sign_program(path: &str) -> Result<()> {
+    if !path.starts_with('/') || path.len() > SIGN_PROGRAM_BYTES_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "sign_program must be an absolute path of at most {SIGN_PROGRAM_BYTES_MAX} bytes"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Local `0600` Unix-socket control response returned by `kleya-spaced`.
@@ -480,5 +496,30 @@ impl SpaceIpcResponse {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signing_program_is_an_absolute_path_of_bounded_length() {
+        let request = |sign_program: String| SpaceIpcRequest::ExecEnv {
+            ipc_version: IPC_VERSION_V1,
+            workspace: WorkspaceName::new("main").unwrap(),
+            sign_program,
+        };
+        for (bytes, accepted) in [
+            (SIGN_PROGRAM_BYTES_MAX - 1, true),
+            (SIGN_PROGRAM_BYTES_MAX, true),
+            (SIGN_PROGRAM_BYTES_MAX + 1, false),
+        ] {
+            let path = format!("/{}", "k".repeat(bytes - 1));
+            assert_eq!(request(path).validate().is_ok(), accepted, "{bytes}");
+        }
+        for refused in ["", "kleya", "./kleya", " /kleya"] {
+            assert!(request(refused.into()).validate().is_err(), "{refused:?}");
+        }
     }
 }

@@ -1,6 +1,8 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
-use super::{map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc};
+use super::{
+    map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc, sign_commit,
+};
 use crate::output;
 use kleya_core::{Error, Result};
 use nix::{
@@ -151,6 +153,7 @@ impl Target {
         let request = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: self.workspace.clone(),
+            sign_program: sign_commit::program()?,
         };
         match send_local_space_ipc(self.space.as_str(), &request).await? {
             SpaceIpcResponse::ExecEnv { env } => Ok(env),
