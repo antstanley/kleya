@@ -121,6 +121,18 @@ async fn an_interruption_ends_the_wait_for_a_step() {
 }
 
 #[tokio::test]
+async fn an_interruption_between_two_steps_leaves_the_next_one_unsent() {
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut script = Script::of([]);
+    let mut report = report(vec![step("one", SetupAction::Create)]);
+    let ended = apply(&mut script, &mock(), &mut report, &cancel).await;
+    assert!(matches!(ended, Err(Error::UserAborted)));
+    assert_eq!(report.result, SetupResult::Cancelled);
+    assert_eq!(report.outcomes[0].state, SetupStepState::NotStarted);
+}
+
+#[tokio::test]
 async fn only_steps_that_change_something_are_asked_for_and_the_first_failure_ends_it() {
     let steps = vec![
         step("one", SetupAction::Keep),

@@ -1,11 +1,16 @@
 //! `kleya node provider setup` with a plugin that answers from files.
 
-use crate::{kleya_bin, on_terminal::OnTerminal, setup_env_dir, write_exec};
+use crate::{
+    kleya_bin,
+    on_terminal::{OnTerminal, PATIENCE},
+    setup_env_dir, write_exec,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
     process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 const PIN: [&str; 2] = ["--account", "111122223333"];
@@ -337,9 +342,11 @@ async fn an_interrupt_during_a_step_starts_no_other() {
     let mut command = lab.command(&[&PIN[..], &["--yes", "--json"]].concat());
     command.stdout(Stdio::piped());
     let terminal = OnTerminal::start(command, "");
-    terminal
-        .wait_for("[1/2] create thing kleya-key: done")
-        .await;
+    let started = Instant::now();
+    while lab.asked().len() < 3 {
+        assert!(started.elapsed() < PATIENCE, "{}", terminal.screen());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     terminal.interrupt();
     let (status, stdout, screen) = terminal.end().await;
     assert_eq!(status, 130, "{screen}");
