@@ -229,7 +229,7 @@ fn found(
         {
             Ok(None)
         }
-        Err(err) => Err(SpaceError::storage(S3_PROVIDER, err)),
+        Err(err) => Err(bad_response(explained(&err))),
     }
 }
 
@@ -500,7 +500,7 @@ impl ObjectStore for S3ObjectStore {
                         key: key.to_owned(),
                     });
                 }
-                return Err(SpaceError::storage(S3_PROVIDER, err));
+                return Err(bad_response(explained(&err)));
             }
         };
 
@@ -530,7 +530,7 @@ impl ObjectStore for S3ObjectStore {
                 {
                     return Ok(());
                 }
-                Err(SpaceError::storage(S3_PROVIDER, err))
+                Err(bad_response(explained(&err)))
             }
         }
     }
@@ -549,10 +549,7 @@ impl ObjectStore for S3ObjectStore {
             if let Some(token) = continuation.take() {
                 req = req.continuation_token(token);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
+            let resp = req.send().await.map_err(|e| bad_response(explained(&e)))?;
             for obj in resp.contents() {
                 out.extend(self.listed(obj)?);
             }
