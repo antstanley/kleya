@@ -1,6 +1,6 @@
 # Change: Attach a Library of skills, MCP servers and plugins to Nodes
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Target:** nodes, cli
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Target:** nodes, cli
 
 An operator will define a Library once: a directory with a manifest of skills, MCP servers and plugins. `kleya library attach` and `kleya launch --library` will send it to Nodes over `kleya/node/1`. `kleya-noded` will install it at user level for Claude Code, Codex, OpenCode, Grok Build and Antigravity CLI, record what it wrote, and report drift. Secrets of MCP servers will be delivered separately from existing session presets, and Kleya will write none of them to disk.
 
@@ -327,7 +327,12 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > - *Credentials as environment variables.* **Not a Kleya process between the harness and its servers.** Such a process could give each server only its own secret, but it would have to carry HTTP for remote servers and run for as long as the harness, and programs of the same user could still read its memory.
 > - *Copies, not symlinks.* **Each skill is written twice if `claude-code` is selected.** Only some harnesses document that they follow symlinks.
 >
-> **Open questions**
+> 
+- *Local files only.* **Do not fetch skills and plugins from Git.** A submodule or a copy gives the same result, and a fetch needs a lock file, a cache, update commands and a hardened `git`. It can be added if operators maintain many foreign sources.
+- *Cursor gets the skills only.* **No adapter for `cursor-agent`.** Its vendor calls it the legacy CLI, and it reads `~/.agents/skills/` already.
+- *No API key without an expiry.* **Keep the rule of the session contract for MCP servers.** A key that is stolen from a Node would work until someone revokes it. The cost is that servers of vendors that issue only such keys cannot be used on Nodes. Dedicated items with an expiry that are rotated work.
+
+**Open questions**
 >
 > - (None at this stage.)
 
@@ -890,8 +895,6 @@ Read on 2026-12-26. The implementer should read them again, because these produc
 
 **Open questions**
 
-- Should a Library fetch skills and plugins from Git by itself? *Recommendation:* not in this change. A submodule or a copy gives the same result, and a fetch needs a lock file, a cache, update commands and a hardened `git`. Add it if operators maintain many foreign sources.
 - Should a Library in a mounted Space be allowed? *Recommendation:* keep the refusal. If it is needed, allow it only with a digest that the operator gives on the command line.
-- Should a long-lived API key be accepted for an MCP server? Many vendors issue only keys without an expiry, and the session contract refuses these. *Recommendation:* keep the rule for this change. Use dedicated items with an expiry and rotate them, and decide on an exception for the whole session contract if operators cannot work with it.
 - Should HTTP servers with a credential work in Antigravity CLI? It reads only literal headers, so the secret would have to be in a file. *Recommendation:* no. Leave such servers out with `harnesses`.
 - Should hooks of plugins be installed? *Recommendation:* not until most supported harnesses run the events of the Agent Plugins format.
