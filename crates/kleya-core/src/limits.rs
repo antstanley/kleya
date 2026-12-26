@@ -20,6 +20,8 @@ pub const LAUNCH_WAIT_SECONDS_MAX: u32 = 600;
 pub const LAUNCH_POLL_INTERVAL_SECONDS: u32 = 5;
 /// Overall budget for the remote cloud-init command, including SSH startup.
 pub const CLOUD_INIT_TIMEOUT_SECONDS: u64 = 900;
+/// Node: what is read of the status record of `cloud-init` (64 KiB).
+pub const CLOUD_INIT_STATUS_BYTES_MAX: u64 = 64 * 1024;
 pub const SSH_PROBE_PORT: u16 = 22;
 pub const SSH_PROBE_TIMEOUT_SECONDS: u32 = 180;
 pub const SSH_PROBE_INTERVAL_SECONDS: u32 = 3;

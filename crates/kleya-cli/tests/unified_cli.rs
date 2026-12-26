@@ -1086,6 +1086,22 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         assert_eq!(exec_out.stdout, b"stdin-payload:pqc-verified");
         assert_eq!(exec_out.stderr, b"err-stream");
 
+        // 7b. `kleya` on the Node reaches the daemons that started it.
+        let listed = run_cli(
+            &[],
+            &["node", "exec", "studio", "--", kleya_bin(), "cap", "list", "--json"],
+            None,
+        );
+        let said = String::from_utf8_lossy(&listed.stderr);
+        assert_eq!(listed.status.code(), Some(0), "{said}");
+        let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        let nodes = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["capability"] == "nodes");
+        assert_eq!(nodes.unwrap()["running"], true, "{listed}");
+
         // 8. `kleya node apply` executes script + commands, draining step stdout/stderr before Drained.
         let script_path = work_dir.join("setup.sh");
         fs::write(&script_path, "printf 'step1-ok\\n'\n").unwrap();

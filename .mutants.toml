@@ -15,9 +15,13 @@ examine_globs = [
     "crates/kleya-core/src/config.rs",
     "crates/kleya-core/src/commands/connect.rs",
     "crates/kleya-core/src/bootstrap/encode.rs",
+<<<<<<< HEAD
     "crates/kleya-node-aws/src/purchase.rs",
     "crates/kleya-node-aws/src/refusal.rs",
     "crates/kleya-node-aws/src/spot.rs",
+=======
+    "crates/node-daemon/src/readiness/cloud_init.rs",
+>>>>>>> origin/main
     "crates/space-core/src/access/*.rs",
     "crates/space-core/src/artifacts.rs",
     "crates/space-core/src/claims.rs",

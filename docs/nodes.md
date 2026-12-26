@@ -177,7 +177,7 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 
 `kleya launch` executes post-bootstrap steps in deterministic order (waiting up to 15 minutes for enrollment and `kleya-noded` readiness unless `--no-wait-bootstrap` is set):
 
-1. Enroll and verify `kleya-noded` readiness (`cloud-init status` = `done` and SSH masked/closed).
+1. Enroll and verify `kleya-noded` readiness (`cloud-init` ended without errors, and SSH masked/closed).
 2. Attach a Space if `--space <SPACE>` is given (default workspace `main`, which is then the only one that the Node [may change](spaces.md#what-a-node-may-change), default `--lease-mode strict`, 24-hour grant TTL).
 3. Apply persistent machine config if `--machine <FILE>` is given.
 4. Run a job snapshot if `--remote-job <FILE>` is given.
@@ -230,6 +230,8 @@ To run `kleya-noded` with a custom readiness probe on a non-EC2 host, pass `--co
   "kleyad_socket": "/run/kleya/kleyad.sock"
 }
 ```
+
+With `cloud-init`, start `kleya-noded` only after the last stage of `cloud-init`: put `After=cloud-final.service` in its systemd unit, or in the unit of `kleyad` with `After=kleyad.service` in that of `kleya-noded`. Otherwise the Node can report that it is ready while a reboot is still in progress, because the record of the earlier boot can still be there. Nodes that `kleya launch` creates have this order.
 
 ## Persistent machine settings (`RemoteMachine`)
 
@@ -301,6 +303,7 @@ kleya connect dev
 ```
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
+- A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.

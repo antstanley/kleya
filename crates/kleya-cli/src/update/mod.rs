@@ -358,6 +358,13 @@ async fn retire_daemon(json: bool) -> Result<()> {
             report(json, "stopped the local kleyad of the previous version")?;
         }
         Ok(DaemonHalt::Absent) => (),
+        Ok(DaemonHalt::Service) => {
+            return report(
+                json,
+                "kleyad is a service of this Node: run `sudo systemctl restart kleyad` when ready \
+                 to switch to the updated daemon",
+            )
+        }
         Ok(DaemonHalt::Busy) => {
             return report(
                 json,

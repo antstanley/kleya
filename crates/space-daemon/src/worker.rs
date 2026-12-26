@@ -15,7 +15,7 @@ use crate::{
     service::{build_object_store, error_code},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_ipc::spaces_state_dir;
+use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
     crypto::{s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair},
     limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
@@ -26,7 +26,11 @@ use space_core::{
     ports::{ObjectStore, PutCondition},
     Result, SpaceError,
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -69,7 +73,12 @@ pub async fn run_stdio_worker() -> Result<()> {
             return Err(err);
         }
     };
-    let res = execute_worker(req, None, &spaces_state_dir(false)).await;
+    let res = execute_worker(
+        req,
+        None,
+        &state_dir_for(std::env::var_os("KLEYA_RUNTIME_DIR")),
+    )
+    .await;
     match res {
         Ok(resp) => {
             write_worker_response(&resp).await?;
@@ -80,6 +89,11 @@ pub async fn run_stdio_worker() -> Result<()> {
             Err(err)
         }
     }
+}
+
+/// Where the daemon of the Space keeps its lease marks. `kleya` hands on its `KLEYA_RUNTIME_DIR`.
+fn state_dir_for(runtime_dir: Option<OsString>) -> PathBuf {
+    spaces_state_dir_beside(Path::new(&runtime_dir.unwrap_or_default()))
 }
 
 async fn write_worker_response(resp: &WorkerResponse) -> Result<()> {
@@ -355,4 +369,19 @@ pub(crate) fn lock_signer(authority: &WorkerLockAuthority) -> Result<HybridSigni
         });
     }
     Ok(signer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kleya_ipc::spaces_state_dir;
+
+    #[test]
+    fn lease_marks_are_those_of_the_daemons_that_kleya_uses() {
+        let node = state_dir_for(Some("/run/kleya".into()));
+        assert_eq!(node, Path::new("/var/lib/kleya/spaces"));
+        for other in [None, Some("".into()), Some("/tmp/run".into())] {
+            assert_eq!(state_dir_for(other), spaces_state_dir(false));
+        }
+    }
 }

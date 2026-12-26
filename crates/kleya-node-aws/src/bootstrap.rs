@@ -508,6 +508,27 @@ mod tests {
         insta::assert_snapshot!("install_fingerprint_nodes_only", install_only);
     }
 
+    /// The `cloud-init` probe of `kleya-noded` needs this order: during a later boot, the record
+    /// that it reads looks finished between two stages of `cloud-init`.
+    #[test]
+    fn the_daemons_start_after_the_last_stage_of_cloud_init() {
+        let cfg = sample_cfg("https", false, false);
+        let spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
+        let script = render_node_bootstrap(&spec, &cfg).unwrap();
+
+        for (unit, predecessor) in [
+            ("KLEYAD_UNIT", "cloud-final.service"),
+            ("NODED_UNIT", "kleyad.service"),
+        ] {
+            let text = script.split(unit).nth(1).unwrap();
+            let mut after = text.lines().filter_map(|line| line.strip_prefix("After="));
+            assert!(
+                after.any(|names| names.split(' ').any(|name| name == predecessor)),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn secret_nodes_and_spaces_bootstrap_includes_enroll_and_spaced() {
         let cfg = sample_cfg("s3", true, true);
