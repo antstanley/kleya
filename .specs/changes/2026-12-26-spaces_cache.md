@@ -68,7 +68,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `compiled` | `host` | Yes | `*/*/*` | `preprocessor`, `**/.sccachetmp*` | `target/`, with everything that is linked |
 > | `cargo` | `any` | Yes | `registry/index`, `registry/cache` | `registry/index/*/.git` | `registry/src` |
 > | `npm` | `any` | Yes | `_cacache/content-v2`, `_cacache/index-v5` | | `node_modules/` |
-> | `pnpm` | `host` | No | `*/files`, `*/index.db*` | | `node_modules/`, and the global virtual store if the project uses it |
+> | `pnpm` | `host` | No | `*/files`, `*/index.db*` | | `node_modules/`, and the installed packages in its `links/` |
 > | `uv` | `host` | No | Everything | `environments-*`, `interpreter-*`, `builds-*`, `.lock` | `.venv/` |
 > | `pip` | `host` | Yes | `http-v2`, `wheels` | | `.venv/` |
 >
@@ -85,8 +85,8 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `compiled` | See [`sccache`](#sccache) | Needs `sccache` on `PATH` |
 > | `cargo` | `CARGO_HOME={dir}` | `bin`, `credentials`, `credentials.toml`, `.crates.toml` and `.crates2.json` in it are links to those in the user's own `~/.cargo`, so logins and `cargo install` go on as before. `config.toml` is one too, unless the mountpoint is below the home directory, where Cargo finds the file by itself |
 > | `npm` | `NPM_CONFIG_CACHE={dir}` | npm compares each package with the hash in `package-lock.json` |
-> | `pnpm` | `PNPM_CONFIG_STORE_DIR={dir}` | Needs pnpm 11 or later. pnpm copies into `node_modules/`, because the mount is another file system |
-> | `uv` | `UV_CACHE_DIR={dir}` | uv copies into `.venv/`, for the same reason |
+> | `pnpm` | `PNPM_CONFIG_STORE_DIR={dir}` | Needs pnpm 11 or later. Takes the place of the store among the [host files](09-host-files.md) of each workspace, so the workspaces of a host then share one |
+> | `uv` | `UV_CACHE_DIR={dir}` | Takes the place of the cache among the [host files](09-host-files.md) in the same way. The environments lie in it and are not captured |
 > | `pip` | `PIP_CACHE_DIR={dir}` | pip asks the index about each package even if it has the files, so it always needs the network |
 >
 > **Other tools.** `SpaceConfig.build_cache.definitions` adds definitions or replaces a built-in one of the same name, for at most `BUILD_CACHE_DEFINITIONS_MAX` in all. Every tool whose directory can be moved can have one. A definition that does not say so is no union. Names of variables have to pass the same check as those of a session credential. Values can contain these placeholders, and no other `{`:
@@ -95,6 +95,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > |---|---|
 > | `{dir}`, `{dir:<name>}` | The directory of this cache, or of another one. If that one is `off` or has no definition, `{dir:cargo}` is `~/.cargo`, and any other name makes this cache `off` too |
 > | `{workspace}` | `<mountpoint>/ws/<ws>` |
+> | `{host}` | The directory of the [host files](09-host-files.md#directory) of the workspace |
 > | `{max_gib}` | The size limit of this cache |
 > | `{socket}` | `sc-<id>.sock` in the runtime directory of `kleya`. `<id>` is the first 8 hexadecimal characters of a `BLAKE3` hash of the Space, the workspace and the `id` of the directory in [`origin.json`](#directories). It is shorter than the name of `kleyad-streams.sock`, so it always fits into a socket address |
 >
@@ -122,7 +123,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > **Only programs under `kleya space exec` use the cache**, on every host. A build in an ordinary shell in the mount neither reads nor fills it. See [Environment of programs](#environment-of-programs).
 >
-> **What stays slow.** The cache saves compilation, and downloads with the definitions for package stores. `node_modules/`, `.venv/` and `target/` are still written into the mount file by file, also with a warm cache, and each file that is created there costs calls that [wait for the disk](05-loopback-nfs-and-recovery.md#syncing-the-local-store).
+> **What stays slow.** The cache saves compilation, and downloads with the definitions for package stores. Installed packages and build files are still written on each host. pnpm, uv and Cargo write them [outside the mount](09-host-files.md). npm and pip write them into it, also with a warm cache, and each file that is created there costs calls that [wait for the disk](05-loopback-nfs-and-recovery.md#syncing-the-local-store).
 >
 > ---
 >
@@ -198,9 +199,9 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE` | `{dir}`, `{max_gib}G` | The directory and its limit |
 > | `SCCACHE_SERVER_UDS` | `{socket}` | Its server keeps the settings and the list of files with which it was started. Another workspace, or a directory that was restored anew, gets another server |
 > | `SCCACHE_IGNORE_SERVER_IO_ERROR` | `1` | Without it a build fails if the server cannot be reached |
-> | `SCCACHE_BASEDIRS` | `{workspace}:{dir:cargo}` | Workspaces with other paths share results |
+> | `SCCACHE_BASEDIRS` | `{workspace}:{host}:{dir:cargo}` | Workspaces with other paths share results, also if Cargo's build directory is among the [host files](09-host-files.md) |
 > | `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS` | `CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH` | A crate that embeds its own path is not shared between paths |
-> | `SCCACHE_CACHE_PROC_MACROS` | `1` | Procedural macros are cached too. Some, such as `rustversion`, contain the path of `target/`. Compiled anew in another workspace they differ, and every crate above them is a miss |
+> | `SCCACHE_CACHE_PROC_MACROS` | `1` | Procedural macros are cached too. Some, such as `rustversion`, contain the path of the build directory. Compiled anew in another workspace they differ, and every crate above them is a miss |
 > | `SCCACHE_ALLOW_INCREMENTAL` | `1` | `sccache` otherwise refuses a build with `CARGO_INCREMENTAL=1`. Crates that Cargo compiles incrementally are not cached. With `cache` they are, but in the measured project each rebuild after an edit took 15 % longer and added 35 MB |
 >
 > - **What is compiled all the same.** Programs and dynamic libraries are linked on each host. So are the crates of the workspace itself, unless the project turns incremental compilation off, as `incremental = false` under `[build]` in `.cargo/config.toml` does.
@@ -1043,14 +1044,16 @@ This repository turns incremental compilation off, so its own crates are cached 
 | # | Rule | Result | Consequence |
 |---|---|---|---|
 | 1 | A cache whose restored time is more than half of the cold one is not enabled by default | Cargo needs 51 % of the cold time, npm 80 %, pip 87 %, uv 96 %, pnpm 100 % | None of the five is built in. This holds for a Node beside a fast registry mirror. A host with a slow line gains more, and was not measured |
-| 2 | If the restored time in the mount is more than half of the cold one, the first open question is answered before PR 5 | It is as long as the cold one. Writing the files into the mount is nearly all of it | The question comes before PR 4 |
+| 2 | If the restored time in the mount is more than half of the cold one, where packages are installed is settled before PR 5 | It is as long as the cold one. Writing the files into the mount is nearly all of it | [Packages outside the mount](2026-12-26-packages_outside_the_mount.md) is built before this change |
 | 3 | A third of the time without a cache for the same commit, half for the older one | Same commit: 18 % on the local disk and 45 % in the mount. Older: 25 % with the same dependencies, no gain after a change low in the tree | `compiled` is built. `SCCACHE_CACHE_PROC_MACROS` is added, without which another workspace gains 7 % |
 | 3 | If the restore takes more than a quarter of the build, or the directory is above 10 GiB, results are fetched one by one | 0.9 s, and 0.57 GB | The directory is restored whole |
-| 3 | If writing `target/` takes more than half of the time, that is solved first | 25 of 37 s with a restored cache, 28 of 83 s without | The first open question comes before PR 4 |
+| 3 | If writing `target/` takes more than half of the time, that is solved first | 25 of 37 s with a restored cache, 28 of 83 s without | The same. Whether it covers Cargo is its first open question |
 | 4 | If a rebuild is more than a tenth slower, or a day of edits adds more than 2 GiB, incremental crates are not cached | 9.86 s in place of 8.55 s, 15 % more, and 35 MB for each edit | `SCCACHE_ALLOW_INCREMENTAL` is `1`. This has a price, which the third open question describes |
 | 5 | Restoring all six directories takes at most half of `BUILD_CACHE_EXEC_WAIT_SECONDS` | 1.1 s for 0.91 GB | Nothing |
 | 6 | Captures make a build at most a twentieth slower | 4.6 % with captures that follow each other without a pause, 4.0 % at the lowest priority. Listing 100,000 files takes 0.12 s, hashing and packing 1 GiB 1.2 s | Nothing. Upload and `FastCDC` are not in these numbers |
 | 7 | The limits fit the sizes | `compiled` has 848 files and 0.57 GB, 52 packlets. The largest number of files is 24,373 for pnpm, the largest size 0.48 GB for uv | `BUILD_CACHE_GIB_DEFAULT` is 5, room for nine sets of dependencies of this repository. `BUILD_CACHE_FILES_MAX` stays |
+
+**With the build directory outside the workspace**, as [Packages outside the mount](2026-12-26-packages_outside_the_mount.md) proposes: after a build of `kleya-enroll-aws` in one workspace on the local disk (34.3 s), one in another workspace had 567 hits of 567 and took 6.9 s. `SCCACHE_BASEDIRS` had the directory of each workspace outside. One run each.
 
 **Not measured:** macOS, a host far from the bucket or the registries, a restore on a second Node, writing to the bucket, and packlets of ten real captures. After an edit with `SCCACHE_ALLOW_INCREMENTAL=1` there is nothing to capture.
 
@@ -1059,7 +1062,7 @@ This repository turns incremental compilation off, so its own crates are cached 
 
 **Dependency.** *Agents on Nodes* (`2026-12-26-node_agents.md` on the branch `spec/rough-edges`) carries the way into a workspace in its pull request 4: `exec` starts in the workspace, `--no-watch`, the login shell, and `kleya launch --space --connect` and `kleya node harness --space` through `kleya space exec`. PR 4 here needs it, because without it no shell or harness on a Node has the cache. The PRs before that do not. Both change the paragraph **`exec`**, the `exec-env` response and the list of tools in the bootstrap template. What is merged later takes the merged text and adds its own part.
 
-**Before PR 4:** the first open question, where installed packages and build output are. It gains more than the cache for every tool but Cargo, and for Cargo 25 of the 37 seconds that remain with a restored cache.
+**Built before:** [Packages outside the mount](2026-12-26-packages_outside_the_mount.md), which decides where installed packages and build files are. It gains more than the cache for pnpm and uv, and for Cargo up to 25 of the 37 seconds that remain with a restored cache. It does not need this change. Both change the paragraph **`exec`**, the `exec-env` response, `SpaceConfig` and `status`.
 
 Each PR passes the full test suite and is useful or invisible by itself.
 
@@ -1142,7 +1145,7 @@ Checked on 2026-12-26:
 
 **Open questions**
 
-- *Where should installed packages and build output be?* This is the largest cost that the measurements found, and no cache removes it. Written into the mount, `uv sync` takes 36 s in place of 2.4 s, `npm ci` 123 s in place of 5 s, `pnpm install` 263 s in place of 7.5 s, and a Rust build 28 s more. uv and pnpm can keep the files outside the mount: `uv sync` with the preview feature `centralized-project-envs` took 2.5 s, and pnpm with `virtualStoreType: global`, which it calls experimental, 8.7 s. For Cargo, `CARGO_TARGET_DIR` does it. npm and pip have nothing like it. **Recommended:** a change spec of its own, before PR 4, that lets `kleya space exec` set `CARGO_TARGET_DIR` to a directory of the host for each workspace, and describes the settings of uv and pnpm in `docs/spaces.md`. It has to say what happens to programs that expect `target/` in the project, and that build output then lies unencrypted on the host.
+- *Where should installed packages and build output be?* This is the largest cost that the measurements found, and no cache removes it. [Packages outside the mount](2026-12-26-packages_outside_the_mount.md) answers it for pnpm and uv. What is open is Cargo, the [first open question](2026-12-26-packages_outside_the_mount.md#assumptions-and-open-questions) there.
 - *Should there be caches other than `compiled` at all?* Only pnpm and uv need the rules for caches that are no union, and they save nothing. Without them, the retries of a restore with an older state, the second listing of a capture, `union`, `home_links`, patterns and `definitions` go away. **Recommended:** yes, drop PR 5 and everything that only it needs, and keep `name` in the formats so that another cache can follow.
 - *Should incremental crates be cached after all?* The rule of row 4 says no, and this document follows it. A project with incremental compilation then gains 43 % on a new Node in place of 78 %. In the measured project, `cache` saved 20 s on the first build and cost 1.3 s for each edit, so it pays for a Node with fewer than about 16 rebuilds. **Recommended:** keep `1`, and tell owners of short-lived Nodes to turn incremental compilation off, as this repository does. That caches the project's own crates too.
 - *Should `build-cache/` be collected without the owner?* Only `kleya space gc` deletes anything, so a Space whose owner never runs it grows without end. **Recommended:** keep it so for this change. `kleya space cache status` shows the size beside the limit.

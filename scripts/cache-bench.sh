@@ -263,7 +263,7 @@ install() { # TOOL CACHE_DIR
     cargo) CARGO_HOME=$2 cargo fetch --locked ;;
     npm) NPM_CONFIG_CACHE=$2 npm ci --ignore-scripts ;;
     pnpm | pnpm-global)
-      # A CI variable would turn the global virtual store off.
+      # In pnpm 10 a CI variable turns the global virtual store off, in 11 and 12 it does not.
       env -u CI PNPM_CONFIG_STORE_DIR="$2" "$PNPM" install --frozen-lockfile --ignore-scripts
       ;;
     uv) UV_CACHE_DIR=$2 uv sync --locked --all-packages -p "$PYTHON" ;;
