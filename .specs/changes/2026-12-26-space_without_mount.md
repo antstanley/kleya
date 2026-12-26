@@ -152,7 +152,7 @@ Links in the quoted text resolve from the page that it goes to.
 > The order makes every state in between a safe one:
 >
 > 1. Read `HEAD`, the refs and the files of `worktrees/<ws>/`, among them the index, and keep them in memory. Loose refs are read before `packed-refs`, as Git does.
-> 2. Store new files in `repo/.git/objects/`. Git writes objects before what names them, so every object that the values of step 1 need is there by now.
+> 2. Store new files in `repo/.git/objects/`. Git writes objects before what names them, so every object that the values of step 1 need is there by now. `git gc` can move objects from loose files or old packs into a new pack meanwhile. The pass therefore lists loose objects before packs, and lists the packs again until two listings agree and every file listed could be read.
 > 3. Store new and changed files of the workspace.
 > 4. Store what step 1 has read.
 > 5. Remove what is gone from the disk. A renamed file is a new and a gone one, so it is there twice for a moment and never missing.
@@ -183,7 +183,7 @@ Links in the quoted text resolve from the page that it goes to.
 > - **What others contribute** comes to the disk in the same order as on a mount: first the checked objects, then the refs. Before the daemon runs a Git command, which reads the disk, it writes the objects that the store has gained.
 > - **No branch moves under a checkout.** While it changes branches, the daemon holds `HEAD.lock` of each worktree, which `git switch` needs as well. If Git has a lock, the change waits for the next pass.
 > - **Config.** The daemon changes `repo/.git/config` under `config.lock` and only if the file is the one that it has read last. The [managed settings](02-namespace-and-vcs.md#git-git-worktree-mechanics) are the same.
-> - **Removed objects**, for example after `git gc`, are removed from the store once the new packs are in it.
+> - **Removed objects**, for example after `git gc`, leave the store only when two passes in a row have not found them. Whatever replaces them is stored by then.
 > - Hooks, reflogs of branches, `info/` and the rest that is [host-local](02-namespace-and-vcs.md#directory-layout-and-slice-routing) is not read. A stash is a ref, so `status` names it under `local_only`.
 >
 > Commits are signed as on a mount, because `kleya space sign-commit` talks to the daemon and not to the disk.
@@ -206,7 +206,7 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > | Part | Time |
 > |---|---|
-> | Until the next pass | About 2 s, up to 30 s if a pass takes 3 s or more |
+> | Until a pass has seen the change | About 2 s, up to 30 s if a pass takes 3 s or more, and the length of the pass |
 > | Until the flush begins | At most 10 s after the last flush in a workspace that comes to rest, up to 30 s in one that never does, and more on a slow connection, [as on a mount](03-sparse-storage-and-s3.md#flush) |
 > | The flush itself | Usually a few seconds. A large new file takes as long as its upload |
 >
@@ -688,7 +688,7 @@ C1, C2, C3 and C8 can start at once. Live runs on Fargate and a MicroVM belong t
 - A file that is written with its old size and modification time; replaced by a rename; changed through a mapping after it was read; changed in the same tick; changed on every reading; growing without end.
 - `COPY_READ_ATTEMPTS_MAX` and `COPY_UNSTEADY_SECONDS` one below, equal and one above, with a paused clock.
 - File to directory and back, file to link, a link that leads out of the workspace, names that differ in case, empty directories, mode `0000`, a socket, a pipe, a name that is not UTF-8, a mounted file system in the workspace.
-- A branch switch that replaces 10,000 files, with the daemon killed at random: every snapshot in the bucket opens, and its refs have their objects (`git fsck --connectivity-only`).
+- A branch switch that replaces 10,000 files, with the daemon killed at random, and `git gc` and `git repack -ad` in a loop beside running passes: every snapshot in the bucket opens, and its refs have their objects (`git fsck --connectivity-only`).
 - `target/` with 100,000 files is neither listed nor stored, and costs no pass more than its own entry.
 - The end with a program that still writes: nothing that is not in the store is deleted.
 - A marker value in a workspace file is found nowhere in the state directory and the logs, and nowhere on the disk after a clean end except in free blocks.
