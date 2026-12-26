@@ -21,7 +21,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
     },
 };
@@ -112,6 +112,8 @@ struct MockS3State {
     times: RwLock<Times>,
     listings: RwLock<Listings>,
     conditions: RwLock<ReadConditions>,
+    /// Whether every request for one object is refused.
+    refuses_objects: AtomicBool,
     objects: RwLock<BTreeMap<String, MockObj>>,
     etag_seq: AtomicU64,
     requests: RwLock<Vec<RequestLog>>,
@@ -465,6 +467,9 @@ fn dispatch_s3(
         );
     }
 
+    if state.refuses_objects.load(Ordering::SeqCst) {
+        return xml_error("403 Forbidden", "AccessDenied", "words of the store");
+    }
     match method {
         "PUT" => {
             let mut guard = state.objects.write().unwrap();
@@ -1109,6 +1114,28 @@ async fn pages_without_an_object_do_not_hide_the_first_one() {
         } else {
             assert!(found.is_err() && nothing.unwrap_err().contains("goes on"));
         }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_request_for_an_object_says_the_reason_of_the_store() {
+    let server = MockS3Server::start().await;
+    let store = server.store("b", "work").await;
+    server.state.refuses_objects.store(true, Ordering::SeqCst);
+    let put = store.put("a", b"x".to_vec(), PutCondition::IfNoneMatchStar);
+    let refusals = [
+        put.await.unwrap_err(),
+        store.get("a").await.unwrap_err(),
+        store.delete("a").await.unwrap_err(),
+    ];
+    *server.state.listings.write().unwrap() = Listings::Refused("403 Forbidden", "AccessDenied");
+    let listing = store.list("").await.unwrap_err();
+    for refusal in refusals.into_iter().chain([listing]) {
+        assert!(matches!(refusal, SpaceError::Storage { .. }), "{refusal}");
+        assert_eq!(
+            refusal.to_string(),
+            "storage adapter s3: AccessDenied (HTTP status 403)"
+        );
     }
 }
 

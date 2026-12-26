@@ -325,21 +325,27 @@ async fn run_init(
     let put = tokio::time::timeout(Duration::from_secs(INIT_UPLOAD_SECONDS), put);
     let failure = match put.await {
         Ok(Ok(_)) => return Ok(WorkerResponse::Ok),
-        Ok(Err(err)) => err.to_string(),
-        Err(_) => format!("the upload took longer than {INIT_UPLOAD_SECONDS} s"),
+        Ok(Err(err)) => err,
+        Err(_) => unconfirmed(format!(
+            "the upload took longer than {INIT_UPLOAD_SECONDS} s"
+        )),
     };
     let look = after_unconfirmed(store, manifest, subkeys);
     let look = tokio::time::timeout(Duration::from_secs(INIT_READ_BACK_SECONDS), look);
-    let unknown = match look.await {
+    let read_back = match look.await {
         Ok(Ok(Some(answer))) => return Ok(answer),
-        Ok(Ok(None)) => failure,
-        Ok(Err(err)) => format!("{failure}; reading it back also failed: {err}"),
-        Err(_) => {
-            format!("{failure}; reading it back took longer than {INIT_READ_BACK_SECONDS} s")
-        }
+        Ok(Ok(None)) if matches!(failure, SpaceError::Storage { .. }) => return Err(failure),
+        Ok(Ok(None)) => return Err(unconfirmed(failure.to_string())),
+        Ok(Err(err)) => format!("also failed: {err}"),
+        Err(_) => format!("took longer than {INIT_READ_BACK_SECONDS} s"),
     };
-    let unknown = std::io::Error::other(unknown);
-    Err(SpaceError::storage("object-store", unknown))
+    let reason = format!("{failure}; reading it back {read_back}");
+    Err(unconfirmed(reason))
+}
+
+/// The error of an upload of which nobody knows whether it is stored.
+fn unconfirmed(reason: String) -> SpaceError {
+    SpaceError::storage("object-store", std::io::Error::other(reason))
 }
 
 /// What is stored after an upload of `sent` that the store did not confirm: nothing, or a
