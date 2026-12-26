@@ -1,7 +1,7 @@
 name: Deploy docs (staging)
 
 # Publishes the Astro Starlight documentation site to https://staging.kleya.dev
-# (in the `kleya-nonprod` AWS account) on every push to `main` touching docs or
+# (in the `kleya-sandbox` AWS account) on every push to `main` touching docs or
 # site config, or on manual dispatch.
 on:
   push:
@@ -46,7 +46,7 @@ jobs:
         run: |
           if [ -z "$ROLE_ARN" ]; then
             echo "error: repository variable AWS_STAGING_DOCS_ROLE_ARN is not set." >&2
-            echo "Bootstrap staging in kleya-nonprod and configure variables per infra/README.md." >&2
+            echo "Bootstrap staging in kleya-sandbox and configure variables per infra/README.md." >&2
             exit 1
           fi
       - uses: actions/checkout@v7.0.1

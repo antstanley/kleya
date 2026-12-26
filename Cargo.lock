@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "kleya-auth-aws"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2628,11 +2628,11 @@ dependencies = [
 
 [[package]]
 name = "kleya-bootstrap-assets"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 
 [[package]]
 name = "kleya-cli"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "kleya-core"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "kleya-daemon"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2719,7 +2719,7 @@ dependencies = [
 
 [[package]]
 name = "kleya-enroll-aws"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "kleya-ipc"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "base64 0.23.1",
  "kleya-core",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "kleya-net"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "kleya-node-aws"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3189,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "node-core"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "node-daemon"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-compression",
  "blake3",
@@ -4363,7 +4363,7 @@ dependencies = [
 
 [[package]]
 name = "space-core"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -4385,7 +4385,7 @@ dependencies = [
 
 [[package]]
 name = "space-daemon"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "space-nfs"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4434,7 +4434,7 @@ dependencies = [
 
 [[package]]
 name = "space-s3"
-version = "0.1.0-rc.7"
+version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "aws-config",

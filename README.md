@@ -4,7 +4,7 @@ Kleya is a modular, post-quantum-secured platform for launching and controlling 
 
 All peer networking runs over outbound **iroh** QUIC tunnels managed by a single headless Core daemon (`kleyad`). SSH stays disabled on cloud Nodes, zero inbound ports are opened, and cloud compute provisioning and session authentication live in isolated, pluggable binaries.
 
-> **Status:** `v0.1.0-rc.7` prerelease. Unix only (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`). Intel Macs and native Windows are out of scope (a signed WSL bridge is provided for Windows Credential Manager session grants).
+> **Status:** `v0.1.0-rc.8` prerelease. Unix only (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`). Intel Macs and native Windows are out of scope (a signed WSL bridge is provided for Windows Credential Manager session grants).
 
 ## Architecture at a glance
 

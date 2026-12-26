@@ -1,6 +1,6 @@
 # Kleya Downloads Infrastructure (`dl.kleya.dev`)
 
-AWS CDK stack that provisions the immutable release download host at `https://dl.kleya.dev` in `us-east-1` (`kleya-prod` account):
+AWS CDK stack that provisions the immutable release download host at `https://dl.kleya.dev` in `us-east-1` (`kleya-sandbox` account):
 
 - **S3 bucket** (`kleya-downloads-<account>`): `BLOCK_ALL`, TLS-only (`enforceSSL`), versioned, `S3_MANAGED` encryption, `BUCKET_OWNER_ENFORCED`, `RemovalPolicy.RETAIN`.
 - **ACM certificate**: `dl.kleya.dev` with DNS validation in the `kleya.dev` Route 53 hosted zone.
@@ -17,10 +17,10 @@ AWS CDK stack that provisions the immutable release download host at `https://dl
 
 ## Prerequisites
 
-1. AWS account `kleya-prod` with a Route 53 hosted zone for `kleya.dev`.
+1. AWS account `kleya-sandbox` with a Route 53 hosted zone for `kleya.dev`.
 2. AWS CDK bootstrapped in `us-east-1`:
    ```bash
-   pnpm --dir infra/downloads exec cdk bootstrap aws://<ACCOUNT_ID>/us-east-1
+   pnpm --dir infra/downloads exec cdk bootstrap --profile kleya-sandbox aws://827035358615/us-east-1
    ```
 3. GitHub Actions OIDC identity provider (`token.actions.githubusercontent.com`) in IAM:
    - By default, this stack **imports** the existing provider created by `blogwright bootstrap production` (AWS rejects creating a second provider for the same URL).
@@ -33,12 +33,12 @@ pnpm install --frozen-lockfile
 pnpm infra:downloads:check
 ```
 
-## Deploy to `kleya-prod`
+## Deploy to `kleya-sandbox`
 
 ```bash
-pnpm --dir infra/downloads exec cdk deploy \
-  -c account=<12-DIGIT-ACCOUNT-ID> \
-  -c hostedZoneId=<ROUTE53-HOSTED-ZONE-ID>
+pnpm --dir infra/downloads exec cdk deploy --profile kleya-sandbox \
+  -c account=827035358615 \
+  -c hostedZoneId=Z084875113PBUSM4EK8OK
 ```
 
 Add `-c createOidcProvider=true` only on an account that does not already have `token.actions.githubusercontent.com` configured in IAM.
