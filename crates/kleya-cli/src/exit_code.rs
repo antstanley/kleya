@@ -17,6 +17,8 @@ pub fn code_for(err: &Error) -> i32 {
         Error::UnmanagedInstance { .. } | Error::UnmanagedNode { .. } => 9,
         Error::UserAborted => 10,
         Error::Adapter { .. } | Error::PluginFailed { .. } => 70,
+        Error::CapacityUnavailable { .. } => 71,
+        Error::QuotaExceeded { .. } => 72,
         Error::Io(_) => 74,
         Error::LeaseFenced { .. } => 75,
         Error::RevokeNotAcknowledged { .. } => 76,
@@ -58,6 +60,17 @@ mod tests {
             instance: kleya_core::model::instance::InstanceId::new("i-cafef00d").unwrap(),
         };
         assert_eq!(code_for(&e), 9);
+    }
+
+    #[test]
+    fn capacity_maps_to_71_and_quota_to_72() {
+        let (provider, message) = ("aws".to_owned(), "none".to_owned());
+        let capacity = Error::CapacityUnavailable {
+            provider: provider.clone(),
+            message: message.clone(),
+        };
+        assert_eq!(code_for(&capacity), 71);
+        assert_eq!(code_for(&Error::QuotaExceeded { provider, message }), 72);
     }
 
     #[test]

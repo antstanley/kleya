@@ -65,12 +65,31 @@ kleya node provider list
 
 Every EC2 instance launched by `kleya-node-aws` enforces:
 - **Zero-ingress security group (`kleya-service`):** Reuses or creates a security group in the target VPC with zero inbound rules and unrestricted outbound IPv4 (`-1`, `0.0.0.0/0`). If an existing `kleya-service` group allows any ingress, launch fails.
-- **Encrypted root EBS volume:** Inspects the AMI via `ec2:DescribeImages` and sets `Encrypted = true` (AWS-managed `aws/ebs`) and `DeleteOnTermination = true` while preserving the AMI's root device name, size, type, IOPS, and throughput.
+- **Encrypted root EBS volume:** Inspects the AMI via `ec2:DescribeImages` and sets `Encrypted = true` (AWS-managed `aws/ebs`) and `DeleteOnTermination = true` while preserving the AMI's root device name, type, IOPS, and throughput. [Its size](#disk-size) is 100 GiB unless you choose another.
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
-- **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags every instance with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
+- **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags the instance, its volumes, its network interface and its spot request with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. A new `kleya-service` group gets the same tags with its own name. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
 - **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
+
+### Disk size
+
+A Node has a root disk of **100 GiB**. Choose 8 to 16,384 GiB with `--disk`, or set `disk_gib` in `[providers.aws]`:
+
+```bash
+kleya launch --name big --disk 300
+```
+
+AWS bills the disk while the Node exists. A disk smaller than the AMI is refused (exit `2`). Disks cannot be resized with `kleya`.
+
+### Spot, on-demand and shutdown
+
+- `--market spot` (default) or `--market on-demand` chooses the market of one launch, and `market` in `[providers.aws]` that of every launch.
+- `spot_type = "one-time"` (default) ends the Node when AWS takes it back. With `spot_type = "persistent"` AWS stops it and starts it again when there is room. A configuration with `market = "on-demand"` may not set `spot_type`. `--market on-demand` works with either.
+- A Node that shuts itself down is terminated, and its disk is deleted. With `persistent` it is only stopped, and its disk goes on costing money until `kleya terminate`.
+- `kleya terminate` cancels the spot request before it terminates the instance, so AWS starts no other one. If it cannot be sure of that, the Node stays and the message says why. Repeat the command once the cause is gone.
+
+If AWS has no room, `kleya launch` exits `71`. If a quota of your account is reached, it exits `72` and names the quota. Nothing was started in either case. See [Troubleshooting](troubleshooting.md#no-capacity-exit-71-or-quota-reached-exit-72).
 
 ### Pinning Linux release artifacts
 
@@ -82,6 +101,7 @@ default_provider = "aws"
 [providers.aws]
 region = "eu-west-1"
 instance_type = "m8g.xlarge"
+disk_gib = 100
 market = "spot"
 ami_alias = "amazon-linux-2023-arm64"
 
@@ -148,7 +168,7 @@ For hands-free bootstrap and pairing:
 
 If hosting binaries in private S3, also allow `s3:GetObject` on those exact object ARNs.
 
-4. Ensure your operator credentials allow EC2 launch/describe/subnet/SG/AMI reads, `ssm:GetParameter` on `/aws/service/ami-amazon-linux-latest/*`, `sts:GetCallerIdentity`, `iam:GetInstanceProfile`, `iam:PassRole` for the enrollment role, and `kms:DescribeKey` + `kms:Encrypt` on the enrollment key.
+4. Ensure your operator credentials allow EC2 launch/describe/subnet/SG/AMI reads, `ec2:DescribeSpotInstanceRequests` and `ec2:CancelSpotInstanceRequests`, `ssm:GetParameter` on `/aws/service/ami-amazon-linux-latest/*`, `sts:GetCallerIdentity`, `iam:GetInstanceProfile`, `iam:PassRole` for the enrollment role, and `kms:DescribeKey` + `kms:Encrypt` on the enrollment key.
 5. Export the two ARNs and launch:
 
 ```bash
@@ -172,7 +192,7 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 
 ```bash
 kleya launch --name worker \
-  --instance-type c7g.4xlarge \
+  --instance-type c7g.4xlarge --disk 200 \
   --space work --ws agent-1 \
   --machine machine.json \
   --remote-job job.json \
@@ -450,7 +470,7 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
 - **Requests (`"kind"` tag, kebab-case):**
   - `describe-provider` → reply `provider-info` (`provider`, `protocol`, `version`, `node_kinds`, `enrollment_modes`).
   - `enrollment-preflight` (`provider_config`) → reply `preflight` (`scope`, `delivery_key`).
-  - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`).
+  - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`). `spec` has `disk_gib` only with `--disk`. Refuse a size that you cannot give with `config-invalid`.
   - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node`.
   - `list` (`name`, `provider_config`) → reply `nodes`.
   - `describe` (`node_id`, `provider_config`) → reply `node`.
@@ -458,7 +478,7 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `terminate` (`node_id`, `provider_config`) → reply `ok`.
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
-- **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), or `provider` (exit `70`).
+- **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), `provider` (exit `70`), `capacity` (exit `71`), or `quota` (exit `72`). Use the last two only if nothing was started.
 - **Text fields:** Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines. `kleya` shows control characters in them [as escapes](cli-reference.md#stream----json-output-contract), a line feed as `\n`.
 - **Stderr** goes directly to the operator's terminal. Escape control characters there yourself, above all in text that came from a cloud API.
 - **Invalid replies:** A line that is too long, is not the expected JSON or breaks a rule of the schema exits `74`. The message names the plugin and does not quote the line.
