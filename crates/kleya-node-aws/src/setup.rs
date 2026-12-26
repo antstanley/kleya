@@ -1,13 +1,16 @@
 //! `kleya node provider setup aws`: the resources that Nodes need in an account and region.
 //!
 //! [`plan`] decides what has to happen, from what was read alone. [`Setup`] reads, and carries
-//! out one step at a time, after it has read everything again.
+//! out one step at a time, after it has read everything again. [`teardown`] removes them.
 
+mod ec2;
 mod iam;
 mod kms;
 pub(crate) mod plan;
+mod removal;
 mod s3;
 mod space;
+mod teardown;
 
 use crate::{
     config::AwsProviderConfig,
@@ -114,6 +117,15 @@ pub(crate) enum Acted {
     LookAgain,
 }
 
+/// How far a step of a plan has come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stepped {
+    /// The resource is as the plan says.
+    Done,
+    /// AWS refuses it for now, for this reason. It can be asked for again.
+    Pending(String),
+}
+
 /// The resources that a launch with `--enrollment secret` uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enrollment {
@@ -134,7 +146,17 @@ pub struct Setup {
 
 /// A plan that was shown, with what it takes to carry it out.
 #[derive(Debug, Clone)]
-pub struct Prepared {
+pub struct Prepared(Way);
+
+#[derive(Debug, Clone)]
+enum Way {
+    Make(Box<Making>),
+    Remove(Box<teardown::Teardown>),
+}
+
+/// A setup that was shown.
+#[derive(Debug, Clone)]
+struct Making {
     setup: Setup,
     wanted: Wanted,
     planned: Vec<Planned>,
@@ -143,9 +165,6 @@ pub struct Prepared {
 /// Refuse what this version cannot set up, and two pins that differ, before any call.
 fn check_spec(spec: &SetupSpec, cfg: &AwsProviderConfig) -> Result<()> {
     let refused = |what: &str| Err(AwsPluginError::ConfigInvalid(what.into()));
-    if spec.direction != SetupDirection::Setup {
-        return refused("this kleya-node-aws cannot tear down");
-    }
     if let Some(region) = &spec.space_region {
         if spec.spaces.is_empty() {
             return refused(
@@ -163,7 +182,7 @@ fn check_spec(spec: &SetupSpec, cfg: &AwsProviderConfig) -> Result<()> {
     }
     if let Some(other) = spec.backends.iter().find(|name| *name != BACKEND_EC2) {
         return Err(AwsPluginError::ConfigInvalid(format!(
-            "this kleya-node-aws cannot set up the backend '{other}', only '{BACKEND_EC2}'"
+            "this kleya-node-aws does not know the backend '{other}', only '{BACKEND_EC2}'"
         )));
     }
     match (&spec.account, &cfg.account_id) {
@@ -247,14 +266,14 @@ fn next_lines(place: &Place, cfg: &AwsProviderConfig) -> Vec<String> {
     lines
 }
 
-/// Read what exists, and plan what is missing. Changes nothing.
+/// Read what exists, and plan what is missing, or for a teardown what goes. Changes nothing.
 ///
 /// The account is compared with the pinned one before anything else is asked.
 ///
 /// # Errors
 ///
 /// Returns [`AwsPluginError::ConfigInvalid`] for a `spec` that this version cannot carry out and
-/// for another account than the pinned one, and [`AwsPluginError::Sdk`] if anything cannot be
+/// for another account than the pinned one, for a teardown while the region has Nodes, and [`AwsPluginError::Sdk`] if anything cannot be
 /// read.
 pub async fn prepare(
     sdk: &SdkConfig,
@@ -265,6 +284,11 @@ pub async fn prepare(
     let pin = spec.account.as_deref().or(cfg.account_id.as_deref());
     let identity = identity::resolve(sdk, pin).await?;
     let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
+    if spec.direction == SetupDirection::Teardown {
+        let teardown = teardown::prepare(sdk, place, identity.arn, spec);
+        let (teardown, shown) = Box::pin(teardown).await?;
+        return Ok((Prepared(Way::Remove(Box::new(teardown))), shown));
+    }
     let setup = Setup::new(sdk, place);
     let wanted = wanted(&setup.place, spec);
     let readings = setup.read(&wanted).await?;
@@ -288,12 +312,12 @@ pub async fn prepare(
     };
     let shown = shown.fitted();
     shown.validate()?;
-    let prepared = Prepared {
+    let making = Making {
         setup,
         wanted,
         planned,
     };
-    Ok((prepared, shown))
+    Ok((Prepared(Way::Make(Box::new(making))), shown))
 }
 
 impl Setup {
@@ -445,7 +469,16 @@ impl Prepared {
     /// [`AwsPluginError::Conflict`] if the resource has changed since the plan, so that nothing
     /// is changed, [`AwsPluginError::Timeout`] if AWS does not show in time what earlier steps
     /// made, and the failure of a call with what it leaves behind.
-    pub async fn step(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
+    pub async fn step(&self, id: &str, cancel: &CancellationToken) -> Result<Stepped> {
+        match &self.0 {
+            Way::Make(making) => making.step(id, cancel).await.map(|()| Stepped::Done),
+            Way::Remove(teardown) => Box::pin(teardown.step(id, cancel)).await,
+        }
+    }
+}
+
+impl Making {
+    async fn step(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
         let changes = |(_, verdict): &&Planned| verdict.action.changes();
         let conflict = |(_, verdict): &Planned| verdict.action == SetupAction::Conflict;
         let mut found = self.planned.iter().filter(|(c, _)| c.id() == id);

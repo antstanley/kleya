@@ -2,10 +2,15 @@
 
 use super::{
     plan::{ownership_tags, trust_policy, Profile, Role, Tags},
+    removal::Holder,
     Acted, Place,
 };
 use crate::{ec2::has_code, patience::Patience, AwsPluginError, Result};
-use aws_sdk_iam::{types::Tag, Client};
+use aws_sdk_iam::{
+    error::{ProvideErrorMetadata, SdkError},
+    types::Tag,
+    Client,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -219,4 +224,93 @@ pub async fn add_role(iam: &Client, place: &Place, patience: Patience<'_>) -> Re
         }
         Err(err) => Err(AwsPluginError::sdk(err)),
     }
+}
+
+/// Read the role of the Nodes with everything that others may have tied to it.
+pub async fn read_holder(iam: &Client, place: &Place) -> Result<Option<Holder>> {
+    let name = place.node_role();
+    let Some(role) = read_role(iam, place, true).await? else {
+        return Ok(None);
+    };
+    let unread = |err: AwsPluginError, what: &str| {
+        err.leaving(format!("cannot list the {what} of the IAM role {name}"))
+    };
+    let (mut attached, mut profiles) = (Vec::new(), Vec::new());
+    let request = iam.list_attached_role_policies().role_name(&name);
+    let mut pages = request.into_paginator().send();
+    while let Some(page) = pages.next().await {
+        match page {
+            Ok(page) => {
+                let policies = page.attached_policies().iter();
+                attached.extend(policies.filter_map(|p| p.policy_arn().map(ToOwned::to_owned)));
+            }
+            Err(err) if has_code(&err, UNSEEN) => return Ok(None),
+            Err(err) => return Err(unread(AwsPluginError::sdk(err), "attached policies")),
+        }
+    }
+    let request = iam.list_instance_profiles_for_role().role_name(&name);
+    let mut pages = request.into_paginator().send();
+    while let Some(page) = pages.next().await {
+        match page {
+            Ok(page) => {
+                let found = page.instance_profiles().iter();
+                profiles.extend(found.map(|p| p.instance_profile_name().to_owned()));
+            }
+            Err(err) if has_code(&err, UNSEEN) => return Ok(None),
+            Err(err) => return Err(unread(AwsPluginError::sdk(err), "instance profiles")),
+        }
+    }
+    Ok(Some(Holder {
+        role,
+        attached,
+        profiles,
+    }))
+}
+
+/// Whether a deletion is done, or something is in its way that a new reading can show.
+fn deleted<T, E>(answer: Result<T, SdkError<E>>) -> Result<Acted>
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    match answer {
+        Ok(_) => Ok(Acted::Done),
+        Err(err) if has_code(&err, UNSEEN) => Ok(Acted::Done),
+        Err(err) if has_code(&err, AT_ONCE) || has_code(&err, "DeleteConflict") => {
+            Ok(Acted::LookAgain)
+        }
+        Err(err) => Err(AwsPluginError::sdk(err)),
+    }
+}
+
+/// Delete the inline policy `name` of the role.
+pub async fn delete_policy(iam: &Client, place: &Place, name: &str) -> Result<Acted> {
+    assert!(name.starts_with("kleya-"), "other policies are not kleya's");
+    let request = iam.delete_role_policy().role_name(place.node_role());
+    deleted(request.policy_name(name).send().await)
+}
+
+/// Take the role out of the instance profile, which holds no other, and delete the profile.
+pub async fn delete_profile(iam: &Client, place: &Place, profile: &Profile) -> Result<Acted> {
+    let name = place.node_role();
+    assert!(profile.roles.iter().all(|role| *role == name));
+    if !profile.roles.is_empty() {
+        let request = iam.remove_role_from_instance_profile();
+        let request = request.instance_profile_name(&name).role_name(&name);
+        if deleted(request.send().await)? != Acted::Done {
+            return Ok(Acted::LookAgain);
+        }
+    }
+    let request = iam.delete_instance_profile();
+    let answer = request.instance_profile_name(&name).send().await;
+    deleted(answer).map_err(|err| {
+        err.leaving(format!(
+            "the IAM instance profile {name} exists, but without its role"
+        ))
+    })
+}
+
+/// Delete the role, which IAM refuses while anything is left on it.
+pub async fn delete_role(iam: &Client, place: &Place) -> Result<Acted> {
+    let request = iam.delete_role().role_name(place.node_role());
+    deleted(request.send().await)
 }

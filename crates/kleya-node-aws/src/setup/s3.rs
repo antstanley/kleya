@@ -1,7 +1,8 @@
 //! The bucket for Spaces. No call here reads, writes or deletes an object.
 
 use super::{
-    plan::{ownership_tags, Tags},
+    plan::{check_owner, ownership_tags, Tags},
+    removal::Store,
     space::{Bucket, BucketReading, Elsewhere, Setting},
     Acted, Place,
 };
@@ -185,6 +186,79 @@ impl Storage {
             lifecycle: lifecycle.and_then(|out| out.rules).unwrap_or_default(),
             region,
         })
+    }
+
+    /// Read what a teardown has to know about the bucket `name`. Only `with_content` does it look
+    /// whether one that is kleya's is empty.
+    pub async fn read_store(&self, place: &Place, name: &str, with_content: bool) -> Result<Store> {
+        let region = match self.locate(name).await? {
+            Located::Absent => return Ok(Store::Absent),
+            Located::Refused => return Ok(Store::Refused),
+            Located::At(region) => region,
+        };
+        let s3 = self.client(&region);
+        let request = s3.get_bucket_tagging().bucket(name);
+        let answer = request.expected_bucket_owner(&self.account).send().await;
+        let tags = unless(answer, "NoSuchTagSet", name, "the tags")?;
+        let tags = tags.map_or_default(|out| out.tag_set).into_iter();
+        let tags: Tags = tags.map(|tag| (tag.key, tag.value)).collect();
+        let own = check_owner(&tags, &place.region).is_ok();
+        let holds = if with_content && own {
+            self.content(&s3, name).await?
+        } else {
+            None
+        };
+        Ok(Store::Found {
+            region,
+            tags,
+            holds,
+        })
+    }
+
+    /// What the first page of the bucket holds, in words, or `None` if it is empty.
+    async fn content(&self, s3: &Client, name: &str) -> Result<Option<String>> {
+        let request = s3.list_object_versions().bucket(name);
+        let answer = request.expected_bucket_owner(&self.account).send().await;
+        let what = "the versions";
+        // A bucket that has just been seen and cannot be listed is not an empty one.
+        let page = unless(answer, NEVER, name, what)?.ok_or(AwsPluginError::MissingField(what))?;
+        let (versions, markers) = (page.versions(), page.delete_markers());
+        let current = |v: &&aws_sdk_s3::types::ObjectVersion| v.is_latest() == Some(true);
+        let objects = versions.iter().filter(current).count();
+        let more = if page.is_truncated() == Some(true) {
+            " or more"
+        } else {
+            ""
+        };
+        if !versions.is_empty() || !markers.is_empty() || !more.is_empty() {
+            return Ok(Some(format!(
+                "{objects} objects, {} old versions and {} delete markers{more}",
+                versions.len() - objects,
+                markers.len()
+            )));
+        }
+        let request = s3.list_multipart_uploads().bucket(name);
+        let answer = request.expected_bucket_owner(&self.account).send().await;
+        let what = "the unfinished uploads";
+        let page = unless(answer, NEVER, name, what)?.ok_or(AwsPluginError::MissingField(what))?;
+        let uploads = page.uploads().len();
+        let empty = uploads == 0 && page.is_truncated() != Some(true);
+        Ok((!empty).then(|| format!("{uploads} unfinished uploads")))
+    }
+
+    /// Delete the bucket `name`, which S3 refuses if it holds anything.
+    pub async fn delete(&self, name: &str, region: &str) -> Result<Acted> {
+        let request = self.client(region).delete_bucket().bucket(name);
+        let answer = request.expected_bucket_owner(&self.account).send().await;
+        match answer {
+            Ok(_) => Ok(Acted::Done),
+            Err(err) if has_code(&err, UNSEEN) => Ok(Acted::Done),
+            // The new reading shows what has arrived.
+            Err(err) if has_code(&err, "BucketNotEmpty") || has_code(&err, AT_ONCE) => {
+                Ok(Acted::LookAgain)
+            }
+            Err(err) => Err(AwsPluginError::sdk(err)),
+        }
     }
 
     /// Find out what a Node could destroy for good in a bucket that setup did not make.

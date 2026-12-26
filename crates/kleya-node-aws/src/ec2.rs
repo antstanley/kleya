@@ -83,7 +83,7 @@ impl Placement {
     }
 }
 
-fn filter(key: &str, value: &str) -> e::Filter {
+pub(crate) fn filter(key: &str, value: &str) -> e::Filter {
     e::Filter::builder().name(key).values(value).build()
 }
 

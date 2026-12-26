@@ -9,7 +9,7 @@ use crate::{
     ec2::{AwsEc2Provider, LaunchOutcome},
     enrollment::{self, SealRequest},
     identity,
-    setup::{self, Place, Prepared, Setup},
+    setup::{self, Place, Prepared, Setup, Stepped},
     AwsPluginError, Result,
 };
 use async_trait::async_trait;
@@ -273,8 +273,11 @@ impl NodeProviderBackend for AwsBackend {
         let prepared = kept.as_ref().ok_or_else(|| {
             AwsPluginError::ConfigInvalid("ask for a setup-plan before its steps".into())
         })?;
-        prepared.step(step, cancel).await?;
-        Ok(SetupStepOutcome::new(step, SetupStepState::Done, None))
+        let (state, detail) = match prepared.step(step, cancel).await? {
+            Stepped::Done => (SetupStepState::Done, None),
+            Stepped::Pending(why) => (SetupStepState::Pending, Some(why)),
+        };
+        Ok(SetupStepOutcome::new(step, state, detail))
     }
 }
 

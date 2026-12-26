@@ -32,6 +32,8 @@ pub const MULTIPART_ABORT_DAYS: i32 = 7;
 pub const SPACE_VERSION_DAYS: i32 = 14;
 /// Most characters without white space that IAM allows in all inline policies of a role.
 pub const ROLE_INLINE_POLICY_CHARS_MAX: usize = 10_240;
+/// Most Nodes that a refused teardown names. The rest is counted.
+pub const NODES_NAMED_MAX: usize = 8;
 
 const _: () = assert!(SECURITY_GROUP_VISIBLE_SECONDS_MAX <= IAM_PROPAGATION_SECONDS_MAX);
 // What KMS accepts.

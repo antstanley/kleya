@@ -206,6 +206,9 @@ impl SetupSpec {
             SetupDirection::Teardown if makes => {
                 Err(config_invalid("a teardown makes no storage for Spaces"))
             }
+            SetupDirection::Teardown if deletes && !self.space_access.is_empty() => Err(
+                config_invalid("a teardown with space_access removes that access and nothing else"),
+            ),
             _ => match &self.delete_space_bucket {
                 Some(name) if !is_bucket_name(name) => {
                     Err(config_invalid("delete_space_bucket is not a bucket name"))
