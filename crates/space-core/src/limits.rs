@@ -101,6 +101,23 @@ pub const FLUSH_INTERVAL_MAX_SECONDS: u64 = 300;
 /// Age of the oldest unflushed edit at which a workspace that is never quiet is flushed, in
 /// seconds.
 pub const FLUSH_DELAY_MAX_SECONDS: u64 = 30;
+/// Local copy: shortest time between two passes, in seconds.
+pub const COPY_PASS_GAP_MIN_SECONDS: u64 = 2;
+/// Local copy: that time as a multiple of the last pass, and the time between two readings of a
+/// file as a multiple of the last one.
+pub const COPY_PASS_GAP_FACTOR: u32 = 10;
+/// Local copy: longest time between two passes, in seconds.
+pub const COPY_PASS_GAP_MAX_SECONDS: u64 = 30;
+/// Local copy: shortest time between two write-backs in the background, in seconds.
+pub const COPY_SETTLE_SECONDS: u64 = 60;
+/// Local copy: readings of a file, or of the state of Git, that changes, in one pass.
+pub const COPY_READ_ATTEMPTS_MAX: u32 = 3;
+/// Local copy: time after which a file that never keeps still is stored as it was read, in seconds.
+pub const COPY_UNSTEADY_SECONDS: u64 = 60;
+/// Local copy: files that the status names because they are not stored.
+pub const COPY_PROBLEMS_MAX: usize = 64;
+/// Local copy: length of the paths of these files together, in bytes (8 KiB).
+pub const COPY_PROBLEMS_BYTES_MAX: usize = 8_192;
 /// Longest wait before a failed background flush is repeated, in seconds. It starts at one second
 /// and doubles.
 pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
@@ -538,6 +555,11 @@ const _: () = assert!(DISK_RESERVE_PERCENT < 100);
 const _: () = assert!(CACHE_RECENCY_PERSIST_SECONDS < PREFETCH_PROTECT_SECONDS);
 const _: () = assert!(INLINE_FILE_B64_MAX == 1_368);
 const _: () = assert!(SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000);
+const _: () = assert!(COPY_PASS_GAP_MIN_SECONDS < COPY_PASS_GAP_MAX_SECONDS);
+const _: () = assert!(COPY_PASS_GAP_MAX_SECONDS <= FLUSH_DELAY_MAX_SECONDS);
+const _: () = assert!(COPY_PASS_GAP_FACTOR > 0 && COPY_READ_ATTEMPTS_MAX > 0);
+// `kleyad` forwards the answer that names them.
+const _: () = assert!(COPY_PROBLEMS_BYTES_MAX < kleya_core::remote::FRAME_MAX / 4);
 const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(FLUSH_DELAY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(FLUSH_INTERVAL_MAX_SECONDS < FLUSH_COMMIT_SECONDS_MAX);

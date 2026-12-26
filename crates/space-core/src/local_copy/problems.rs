@@ -1,0 +1,162 @@
+//! Files of a local copy that are not in the store, and why.
+
+use crate::limits::{COPY_PROBLEMS_BYTES_MAX, COPY_PROBLEMS_MAX};
+use serde::{Deserialize, Serialize};
+
+/// Why a file of a copy is not in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CopyProblemReason {
+    /// A socket, a pipe or a device.
+    NoContent,
+    /// Its name is not UTF-8.
+    UnsupportedName,
+    /// It is larger than `FILE_BYTES_MAX`.
+    TooLarge,
+    /// The user of the daemon cannot read it.
+    Unreadable,
+    /// Another file system is mounted there.
+    OtherMount,
+    /// A program has made a `.jj/` in the copy.
+    Jj,
+    /// It does not keep still.
+    Changing,
+    /// It has appeared where nothing is stored.
+    NotStoredHere,
+    /// It is left of a copy that has ended.
+    Kept,
+}
+
+impl CopyProblemReason {
+    /// Whether a flush, or the end of the copy, fails because of it: content would be lost that
+    /// the command promises to store.
+    #[must_use]
+    pub const fn loses_content(self) -> bool {
+        match self {
+            Self::NoContent | Self::NotStoredHere => false,
+            Self::UnsupportedName
+            | Self::TooLarge
+            | Self::Unreadable
+            | Self::OtherMount
+            | Self::Jj
+            | Self::Changing
+            | Self::Kept => true,
+        }
+    }
+}
+
+/// One file of a copy that is not in the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyProblem {
+    /// Its path. Bytes that are not UTF-8 are replaced.
+    pub path: String,
+    /// Why it is not stored.
+    pub reason: CopyProblemReason,
+}
+
+/// The first problems by name, and the number of all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyProblems {
+    named: Vec<CopyProblem>,
+    named_bytes: usize,
+    count: u64,
+    loses_content: bool,
+}
+
+impl CopyProblems {
+    /// Count `problem`, and keep its name if there is room for it.
+    pub fn add(&mut self, problem: CopyProblem) {
+        self.count = self.count.saturating_add(1);
+        self.loses_content |= problem.reason.loses_content();
+        let bytes = self.named_bytes.saturating_add(problem.path.len());
+        if self.named.len() < COPY_PROBLEMS_MAX && bytes <= COPY_PROBLEMS_BYTES_MAX {
+            self.named_bytes = bytes;
+            self.named.push(problem);
+        }
+        assert!(self.named.len() as u64 <= self.count);
+        assert!(self.named_bytes <= COPY_PROBLEMS_BYTES_MAX);
+    }
+
+    /// Those that there was room for.
+    #[must_use]
+    pub fn named(&self) -> &[CopyProblem] {
+        &self.named
+    }
+
+    /// How many there are.
+    #[must_use]
+    pub const fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether one of them, named or not, makes a flush fail.
+    #[must_use]
+    pub const fn loses_content(&self) -> bool {
+        self.loses_content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problem(bytes: usize, reason: CopyProblemReason) -> CopyProblem {
+        let path = "p".repeat(bytes);
+        CopyProblem { path, reason }
+    }
+
+    #[test]
+    fn every_problem_is_counted_and_the_first_are_named() {
+        for (count, named) in [
+            (COPY_PROBLEMS_MAX - 1, COPY_PROBLEMS_MAX - 1),
+            (COPY_PROBLEMS_MAX, COPY_PROBLEMS_MAX),
+            (COPY_PROBLEMS_MAX + 1, COPY_PROBLEMS_MAX),
+        ] {
+            let mut problems = CopyProblems::default();
+            for _ in 0..count {
+                problems.add(problem(1, CopyProblemReason::NoContent));
+            }
+            assert_eq!(problems.named().len(), named);
+            assert_eq!(problems.count(), count as u64);
+            assert!(!problems.loses_content());
+        }
+    }
+
+    #[test]
+    fn names_have_a_common_limit() {
+        for (last, named) in [(0, 2), (1, 2), (2, 1)] {
+            let mut problems = CopyProblems::default();
+            problems.add(problem(
+                COPY_PROBLEMS_BYTES_MAX - 1,
+                CopyProblemReason::NoContent,
+            ));
+            problems.add(problem(last, CopyProblemReason::Unreadable));
+            assert_eq!((problems.named().len(), problems.count()), (named, 2));
+            // Also if there was no room for its name.
+            assert!(problems.loses_content());
+        }
+    }
+
+    #[test]
+    fn only_what_has_no_content_or_no_place_lets_a_flush_succeed() {
+        let all = [
+            ("no-content", false),
+            ("unsupported-name", true),
+            ("too-large", true),
+            ("unreadable", true),
+            ("other-mount", true),
+            ("jj", true),
+            ("changing", true),
+            ("not-stored-here", false),
+            ("kept", true),
+        ];
+        for (name, loses_content) in all {
+            let json = format!(r#"{{"path":"a","reason":"{name}"}}"#);
+            let problem: CopyProblem = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&problem).unwrap(), json);
+            assert_eq!(problem.reason.loses_content(), loses_content, "{name}");
+        }
+        assert!(serde_json::from_str::<CopyProblem>(r#"{"path":"a","reason":"x"}"#).is_err());
+    }
+}

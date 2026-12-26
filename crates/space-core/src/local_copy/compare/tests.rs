@@ -1,0 +1,268 @@
+use super::*;
+use crate::{local_copy::DiskTime, slices::SpaceIgnore};
+
+pub(crate) const fn time(seconds: i64) -> DiskTime {
+    DiskTime { seconds, nanos: 0 }
+}
+
+pub(crate) const fn state(kind: DiskKind, ino: u64) -> DiskState {
+    DiskState {
+        ino,
+        kind,
+        mode: 0o644,
+        size: 1,
+        mtime: time(1),
+        ctime: time(1),
+    }
+}
+
+fn file(ino: u64) -> DiskState {
+    state(DiskKind::File, ino)
+}
+
+fn dir(ino: u64) -> DiskState {
+    state(DiskKind::Dir, ino)
+}
+
+fn noted(files: &[(&str, DiskState)]) -> NotedFiles {
+    let note = |(path, state): &(&str, DiskState)| {
+        let (state, is_settled) = (*state, true);
+        ((*path).to_owned(), Noted { state, is_settled })
+    };
+    files.iter().map(note).collect()
+}
+
+fn listing(files: &[(&str, DiskState)]) -> Listing {
+    let seen = |(path, state): &(&str, DiskState)| ((*path).to_owned(), Found::Seen(*state));
+    files.iter().map(seen).collect()
+}
+
+fn hidden(ino: Option<u64>) -> Found {
+    let reason = CopyProblemReason::Unreadable;
+    Found::Hidden { ino, reason }
+}
+
+fn in_workspace(noted: &NotedFiles, found: &Listing, purpose: PassPurpose) -> Comparison {
+    let ignore = SpaceIgnore::with_defaults();
+    compare(TreeRules::Workspace(&ignore), noted, found, purpose).unwrap()
+}
+
+fn quiet(noted: &NotedFiles, found: &Listing) -> Comparison {
+    in_workspace(noted, found, PassPurpose::Background)
+}
+
+fn paths(changes: &[Change]) -> Vec<&str> {
+    changes.iter().map(|change| change.path.as_str()).collect()
+}
+
+#[test]
+fn each_attribute_alone_makes_a_file_change() {
+    type Edit = fn(&mut DiskState);
+    let edits: [(&str, Edit, bool); 8] = [
+        ("inode", |s| s.ino = 9, true),
+        ("mode", |s| s.mode = 0o600, true),
+        ("size", |s| s.size = 9, false),
+        ("mtime", |s| s.mtime.seconds = 9, false),
+        ("mtime in ns", |s| s.mtime.nanos = 9, false),
+        ("ctime", |s| s.ctime.seconds = 9, false),
+        ("ctime in ns", |s| s.ctime.nanos = 9, false),
+        ("nothing", |_| {}, false),
+    ];
+    for (name, edit, counts_for_dir) in edits {
+        for (was, counts) in [
+            (file(1), name != "nothing"),
+            (state(DiskKind::Symlink, 1), name != "nothing"),
+            (dir(1), counts_for_dir),
+        ] {
+            let mut now = was;
+            edit(&mut now);
+            let result = quiet(&noted(&[("a", was)]), &listing(&[("a", now)]));
+            assert_eq!(result.changed.len(), usize::from(counts), "{name} {was:?}");
+            assert!(result.gone.is_empty() && result.turned.is_empty());
+        }
+    }
+    // A link in the place of a file needs no exchange.
+    let link = listing(&[("a", state(DiskKind::Symlink, 1))]);
+    assert_eq!(
+        paths(&quiet(&noted(&[("a", file(1))]), &link).changed),
+        ["a"]
+    );
+}
+
+#[test]
+fn an_unsettled_file_is_read_again_only_if_someone_waits() {
+    let mut known = noted(&[("a", file(1)), ("d", dir(2)), ("s", file(3))]);
+    for path in ["a", "d"] {
+        known.get_mut(path).unwrap().is_settled = false;
+    }
+    let found = listing(&[("a", file(1)), ("d", dir(2)), ("s", file(3))]);
+    assert_eq!(quiet(&known, &found), Comparison::default());
+    let awaited = in_workspace(&known, &found, PassPurpose::Awaited);
+    assert_eq!(paths(&awaited.unsettled), ["a"]);
+    assert!(awaited.changed.is_empty() && !awaited.needs_second_listing());
+}
+
+#[test]
+fn a_name_is_gone_only_if_nothing_hides_it() {
+    let known = noted(&[
+        ("d", dir(1)),
+        ("d/a", file(2)),
+        ("d/e", dir(3)),
+        ("d/e/b", file(4)),
+    ]);
+    assert_eq!(
+        quiet(&known, &Listing::new()).gone,
+        ["d", "d/a", "d/e", "d/e/b"]
+    );
+    for ino in [None, Some(1)] {
+        let mut found = listing(&[]);
+        found.insert("d".into(), hidden(ino));
+        let result = quiet(&known, &found);
+        assert_eq!((result.gone.len(), result.problems.len()), (0, 1));
+        assert_eq!(result.unstorable.len(), usize::from(ino.is_some()));
+    }
+    let mut found = listing(&[("d", dir(1)), ("d/a", file(2))]);
+    found.insert("d/e".into(), hidden(None));
+    assert_eq!(quiet(&known, &found).gone.len(), 0);
+    found.remove("d/a");
+    assert_eq!(quiet(&known, &found).gone, ["d/a"]);
+    // A socket in the place of a file does not keep the file.
+    let socket = listing(&[("d", dir(1)), ("d/a", state(DiskKind::Special, 9))]);
+    let result = quiet(&known, &socket);
+    assert_eq!(result.gone, ["d/a", "d/e", "d/e/b"]);
+    assert_eq!(result.problems[0].reason, CopyProblemReason::NoContent);
+}
+
+#[test]
+fn a_file_over_the_limit_leaves_its_last_version_in_the_store() {
+    let known = noted(&[("a", file(1))]);
+    for (size, is_stored) in [
+        (FILE_BYTES_MAX - 1, true),
+        (FILE_BYTES_MAX, true),
+        (FILE_BYTES_MAX + 1, false),
+    ] {
+        let mut now = file(1);
+        now.size = size;
+        let result = quiet(&known, &listing(&[("a", now)]));
+        assert_eq!(result.changed.len(), usize::from(is_stored), "{size}");
+        assert_eq!(result.problems.len(), usize::from(!is_stored));
+        assert_eq!(result.gone.len(), 0);
+    }
+}
+
+#[test]
+fn what_a_copy_does_not_hold_is_neither_stored_nor_gone() {
+    let known = noted(&[("target", dir(1)), ("target/a", file(2)), (".jj", dir(3))]);
+    assert_eq!(quiet(&known, &Listing::new()), Comparison::default());
+    let found = listing(&[("target", dir(1)), (".jj", dir(3)), ("a", file(4))]);
+    let result = quiet(&NotedFiles::new(), &found);
+    assert_eq!(paths(&result.changed), ["a"]);
+    assert_eq!(result.problems.len(), 1);
+    assert_eq!(result.problems[0].reason, CopyProblemReason::Jj);
+}
+
+#[test]
+fn a_turned_name_holds_back_what_is_below_it() {
+    let known = noted(&[("a", file(1)), ("b", dir(2)), ("b/c", file(3))]);
+    let found = listing(&[
+        ("a", dir(4)),
+        ("a-b", file(5)),
+        ("a/x", dir(6)),
+        ("a/x/y", file(7)),
+        ("b", file(8)),
+    ]);
+    let result = quiet(&known, &found);
+    assert_eq!(paths(&result.turned), ["a", "b"]);
+    assert_eq!(paths(&result.below_turned), ["a/x", "a/x/y"]);
+    assert_eq!(paths(&result.changed), ["a-b"]);
+    assert_eq!(result.gone, ["b/c"]);
+}
+
+#[test]
+fn a_file_that_lost_its_name_to_another_is_looked_for_again() {
+    let known = noted(&[("a", file(1)), ("b", file(2))]);
+    let replaced = quiet(&known, &listing(&[("a", file(3)), ("b", file(2))]));
+    assert!(replaced.gone.is_empty() && replaced.needs_second_listing());
+    // It is seen at its new name, or was written in place.
+    let mut written = file(1);
+    written.ctime = time(2);
+    for found in [
+        listing(&[("a", file(3)), ("b", file(2)), ("c", file(1))]),
+        listing(&[("a", written), ("b", file(2))]),
+        listing(&[("a", file(2)), ("b", file(1))]),
+        listing(&[("a", file(1)), ("b", file(2)), ("c", file(4))]),
+    ] {
+        assert!(!quiet(&known, &found).needs_second_listing(), "{found:?}");
+    }
+    assert!(quiet(&known, &listing(&[("a", file(1))])).needs_second_listing());
+}
+
+#[test]
+fn a_repository_that_is_gone_deletes_nothing() {
+    let git = [
+        (".git", dir(1)),
+        (".git/HEAD", file(2)),
+        (".git/objects", dir(3)),
+        (".git/objects/aa", file(4)),
+        (".git/refs", dir(5)),
+        (".git/refs/heads", dir(6)),
+        (".git/refs/heads/a", file(7)),
+    ];
+    let known = noted(&git);
+    let look = |found: &Listing| {
+        compare(TreeRules::Repository, &known, found, PassPurpose::Awaited).map(|c| c.gone)
+    };
+    assert!(look(&Listing::new()).is_err());
+    assert!(look(&listing(&[(".git", file(1))])).is_err());
+    assert_eq!(look(&listing(&git[..3])).unwrap(), [".git/objects/aa"]);
+    assert_eq!(look(&listing(&git)).unwrap().len(), 0);
+
+    let state = |found: &Listing| git_state_change(&known, found, PassPurpose::Background);
+    assert!(state(&Listing::new()).is_err());
+    assert_eq!(state(&listing(&git)).unwrap(), GitStateChange::default());
+    let left = state(&listing(&git[..5])).unwrap();
+    assert_eq!(left.remove, [".git/refs/heads/a", ".git/refs/heads"]);
+    assert_eq!(left.store.len(), 0);
+}
+
+#[test]
+fn the_state_of_git_changes_as_one() {
+    let known = noted(&[
+        (".git/HEAD", file(1)),
+        (".git/refs/heads/a", file(2)),
+        (".git/refs/heads/b", dir(3)),
+        (".git/refs/heads/b/c", file(4)),
+        (".git/refs/remotes/space/x", file(5)),
+    ]);
+    let mut found = listing(&[
+        (".git/HEAD", file(1)),
+        (".git/refs/heads/a", dir(6)),
+        (".git/refs/heads/a/d", file(7)),
+        (".git/refs/heads/b", file(8)),
+        (".git/refs/heads/c", state(DiskKind::Special, 9)),
+        (".git/objects/aa", file(10)),
+    ]);
+    found.insert(".git/worktrees".into(), hidden(None));
+    let result = git_state_change(&known, &found, PassPurpose::Background).unwrap();
+    let removed = [
+        ".git/refs/heads/b/c",
+        ".git/refs/heads/b",
+        ".git/refs/heads/a",
+    ];
+    assert_eq!(result.remove, removed);
+    let stored = [
+        ".git/refs/heads/a",
+        ".git/refs/heads/a/d",
+        ".git/refs/heads/b",
+    ];
+    assert_eq!(paths(&result.store), stored);
+    let reasons: Vec<_> = result
+        .problems
+        .iter()
+        .map(|problem| problem.reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [CopyProblemReason::NoContent, CopyProblemReason::Unreadable]
+    );
+}
