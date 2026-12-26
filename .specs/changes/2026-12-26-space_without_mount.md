@@ -1,6 +1,6 @@
 # Change: Use a Space on a host that cannot mount it
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, with additions to cli and testing
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, with additions to cli and testing
 
 On a Linux host whose kernel or container allows no NFSv3 mount, `kleya-spaced` will put the repository and the leased workspace on the local disk as ordinary files, a **local copy**. It will look for changes there every few seconds and take them into the encrypted local store that a mount writes to. From there everything stays as it is: flush, encryption in the bucket, leases, epochs, quarantine, and the way in which commits reach other hosts. A copy cannot refuse a write and is not encrypted on the disk, and the spec says what takes the place of each guarantee. Claims and `kleya space artifact publish` and `get` need a mount and do not work on a copy. Hosts that can mount go on to use NFSv3, and nothing changes for them.
 
@@ -861,10 +861,10 @@ The Decision on NFSv3 and NFSv4 describes what exists and can be merged at once.
 - *Limited grants only.* **`--shared-write` is refused.** Every rule for merging shared data relies on the daemon seeing changes in one store with transactions. The Nodes that need full access are few and can mount.
 - *The smallest form that keeps edits.* **Only the workspace, the repository and a view of `shared/`.** The request was to copy the workspace to the local disk. A smaller form, in which agents push commits to a bare repository, would need no passes. It would lose uncommitted edits, the index and unfinished merges when a task ends, and the fence and the quarantine with them.
 - *Nothing new for claims and artifacts.* **`kleya space claim`, and artifacts that pass through the daemon, are left out.** An earlier draft had both. No agent needs them to work in its worktree, and each adds commands, IPC and rules for failures.
+- *A Node uses a copy without being asked.* **Only where a mount is impossible, and with the lines on stderr.** They say that the files, and the whole history of the repository, are plaintext on that host. An extra flag would be part of every such command and soon mean nothing. If an owner wants to rule copies out, a field `local_copy: never` in `SpaceConfig` can follow.
 
 **Open questions**
 
-- *May a Node use a copy without being asked?* The operator has chosen a backend that cannot mount, but may not know that the files, and the whole history of the repository, are then plaintext. **Recommendation:** yes, on Nodes, and only where a mount is impossible, with the lines on stderr. An extra flag would be part of every such command and soon mean nothing. If the owner wants to rule copies out, a field `local_copy: never` in `SpaceConfig` can follow.
 - *Should the owner's `kleya space mount` fall back to a copy as well?* **Recommendation:** no. On an own machine an impossible mount is a surprise, and exit `2` with the name of the option is the better answer.
 - *Should agents on a copy take claims themselves?* It needs a command, such as `kleya space claim take`, because a file on the local disk decides nothing. **Recommendation:** a change spec of its own once several agents on such hosts choose their own tasks. Until then the orchestrator claims for them.
 - *Should `artifact publish` and `get` work on a copy?* The daemon would read and write the files that `kleya` names. **Recommendation:** add it when an agent on such a host has to hand over build results. Small ones can be committed.
