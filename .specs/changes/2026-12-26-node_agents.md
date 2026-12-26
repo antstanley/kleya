@@ -77,7 +77,7 @@ Becomes:
 
 ### `.specs/11-credentials-and-sso.md` → Session provider contract (Add)
 
-Five new sections after this one:
+Six new sections after this one:
 
 > ## Stored secrets
 >
@@ -117,7 +117,7 @@ Five new sections after this one:
 >
 > `kleya space exec` has no `--preset`, because it runs on the host where its program runs. It gets what `kleya space creds sync SPACE --preset NAME[=VARIABLE]... [--node HANDLE]` has brought to that host, for every program that is started in the Space there. MCP servers of a Library get theirs with `kleya library creds sync`.
 >
-> **All or nothing.** If one secret is missing, has ended, is refused or cannot be delivered, none is sent and no program starts. stderr names the secret and the command that helps. Two secrets for the same variable are refused (`2`), and so are two variables of the `agent` preset, whichever names they have. A program thus gets one login, which the operator chooses: `--preset agent -- claude` or `--preset codex -- codex exec`. A command names at most `PRESETS_MAX` secrets.
+> **All or nothing.** If one secret is missing, has ended, is refused or cannot be delivered, none is sent and no program starts. stderr names the secret and the command that helps. Two secrets for the same variable are refused (`2`), and so are two variables of the `agent` preset, whichever names they have. A program thus gets one login, which the operator chooses: `--preset agent -- claude` or `--preset codex -- codex exec`. A command names at most `PRESETS_MAX` secrets. All of this holds for `kleya space creds sync` too.
 >
 > **The question.** Presets with an expiry ask one by one, as `kleya space creds sync` does. All stored secrets that no approval covers are in one question. An operator who wants only some of them declines and names fewer:
 >
@@ -201,7 +201,7 @@ Five new sections after this one:
 >
 > ## Deliveries of stored secrets
 >
-> `~/.config/kleya/creds/deliveries.json` lists each delivery of a stored secret to a Node, with an approval or after a question: the time, the name of the Node that the command used and its immutable host ID, the name of the secret, the variable, the fingerprint, whether an approval covered it, and until when a daemon on the Node keeps a copy. That time is absent for a delivery to one program. The value is never in the list.
+> `~/.config/kleya/creds/deliveries.json` lists each delivery of a stored secret to a Node, with an approval or after a question: the time, the name of the Node that the command used and its immutable host ID, the name of the secret, the variable, the fingerprint, whether an approval covered it, and until when a daemon on the Node keeps a copy. That time is absent for a delivery to one program. The value is never in the list. What another source supplies ends by itself and is not listed.
 >
 > - A delivery is recorded before it is sent. If that fails, nothing is sent (`74`). A delivery that fails afterwards stays in the list, because the Node may have got the secret.
 > - Reading, adding and replacing the file happen under an exclusive lock on `creds/lock`, so two deliveries at once are both in the list.
