@@ -582,10 +582,11 @@ Verifies a Git or Jujutsu commit's hybrid PQ attestation and OpenSSH `SSHSIG` ch
 
 ```text
 kleya space sign-commit -Y <OP> [-f <FILE>] [-n <NAMESPACE>] [-s <SIGFILE>]
-                        [-I <PRINCIPAL>] [--space <SPACE>] [--ws <WS>] [FILES]...
+                        [-I <PRINCIPAL>] [-U] [-O <OPTION>]... [-r <FILE>]
+                        [--space <SPACE>] [--ws <WS>] [FILES]...
 ```
 
-OpenSSH `ssh-keygen -Y` compatible commit signing shim. Inside `kleya space exec`, `kleya-spaced` sets `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `gpg.ssh.program` (default `kleya-space-sign-commit`, configurable via `kleya-spaced serve --sign-program`); `kleya space sign-commit` reads `--space` / `KLEYA_SPACE` and `--ws` / `KLEYA_WORKSPACE`.
+Signs commits and checks signatures for Git, which calls it like `ssh-keygen -Y`. You do not need to run it yourself. `kleya space exec` sets `gpg.ssh.program` to its own `kleya`, and `kleya -Y <OP> ...` means `kleya space sign-commit -Y <OP> ...`. An option that is not listed here is refused, so that a signature is never checked less strictly than Git asked for.
 
 | Flag | Env | Default | Description |
 |---|---|---|---|
@@ -594,8 +595,11 @@ OpenSSH `ssh-keygen -Y` compatible commit signing shim. Inside `kleya space exec
 | `-n <NAMESPACE>` | — | `git` | OpenSSH signature namespace |
 | `-s <SIGFILE>` | — | Unset | Signature file path (for verification operations) |
 | `-I <PRINCIPAL>` | — | Unset | Signer principal identity (for `verify`) |
+| `-U` | — | Off | The key is in an agent. Git sets it, and it has no effect. Only for `sign` |
+| `-O <OPTION>` | — | None | Option for `ssh-keygen`, such as `verify-time=<TIME>`. Repeatable. Not for `sign` |
+| `-r <FILE>` | — | Unset | File with revoked keys, for `ssh-keygen`. Not for `sign` |
 | `--space <SPACE>` | `KLEYA_SPACE` | Unset | Target Space handle (required for `-Y sign`) |
-| `--ws <WS>` | `KLEYA_WORKSPACE` | Unset | Target workspace handle (required for `-Y sign`) |
+| `--ws <WS>` | `KLEYA_SPACE_WS` | Unset | Target workspace handle (required for `-Y sign`) |
 | `[FILES]...` | — | stdin | Payload file(s) (`-Y sign` writes `<file>.sig`, or prints PEM to stdout when reading stdin; max 1 MiB) |
 
 ### `kleya space exec`
@@ -849,12 +853,12 @@ kleya-noded revision
 
 ```text
 kleya-spaced serve --space <NAME> [--run-dir <DIR>] [--state-dir <DIR>]
-                   [--system-node] [--sign-program <PROG>]
+                   [--system-node]
 kleya-spaced worker
 kleya-spaced revision
 ```
 
-- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
+- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
 - `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 

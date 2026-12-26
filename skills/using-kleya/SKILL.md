@@ -153,7 +153,8 @@ kleya space creds sync work --preset github --preset agent --node dev
 kleya space exec work --ws main -- gh pr status
 kleya space creds revoke work --node dev
 
-# Verify unattended hybrid PQ commit signatures
+# Git commits made in `kleya space exec` are signed by themselves; those of jj are not. Do not set up GPG or SSH
+# signing keys there. Verify the hybrid PQ commit signatures
 kleya space verify-commit work HEAD --json
 
 # Claim a task that agents on other hosts could also take: exactly one of them succeeds

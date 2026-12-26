@@ -148,7 +148,6 @@ impl World {
                 object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
                 cache_max_bytes_override: Some(1 << 30),
                 last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-                sign_program: DEFAULT_SIGN_PROGRAM.into(),
                 os_mounts: Arc::new(FakeMounts::default()),
                 clock: Arc::new(SystemClock),
                 heartbeats_on_request: false,

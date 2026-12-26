@@ -42,13 +42,15 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Attach a Library of skills, MCP servers and plugins to Nodes](changes/2026-12-26-node_library.md)
 - [AWS resource setup and teardown](changes/2026-12-26-aws_resource_setup.md)
 - [More AWS compute backends for Nodes](changes/2026-12-26-aws_compute_backends.md)
-- [Shared dependency and build cache for Spaces](changes/2026-12-26-spaces_cache.md)
+- [Keep installed packages and build files outside the mount](changes/2026-12-26-packages_outside_the_mount.md)
+- [Shared cache of compiled results for Spaces](changes/2026-12-26-spaces_cache.md)
 - [Use a Space on a host that cannot mount it](changes/2026-12-26-space_without_mount.md)
 - [Say what a launch waits for and why a Node is not ready](changes/2026-12-26-launch_progress.md)
 - [Keep macOS attribute files local and make checkouts on a mount faster](changes/2026-12-26-macos_mount_files.md)
 - [Bring a repository into a Space and check out workspaces](changes/2026-12-26-space_repository.md)
 - [Give Space commands a profile, a quiet log and complete answers](changes/2026-12-26-space_command_output.md)
 - [Start an agent on a Node in one step](changes/2026-12-26-node_agents.md)
+- [Choose where the local store of a Space lies, and move it](changes/2026-12-26-local_store_location.md)
 
 ### Merged
 
