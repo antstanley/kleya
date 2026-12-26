@@ -108,7 +108,7 @@ A new section before "Node revocation":
 > | A `HANDLE` is not paired | As for every command: `3`, `4`, or `2` if it is revoked |
 > | SIGINT. Nothing is printed on stdout | `130` |
 >
-> `--json` emits an `items` envelope with one [`HostStatus`](canonical-types.schema.json) for each host, also with `1` and `74`. It has the problems, all measured values, every workspace, and times as Unix seconds.
+> `--json` emits an `items` envelope with one [`HostStatus`](../cli/specs/canonical-types.schema.json) for each host, also with `1` and `74`. It has the problems, all measured values, every workspace, and times as Unix seconds.
 >
 > ### What a Node can do
 >
