@@ -385,7 +385,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 - **`NODES_ASKED_AT_ONCE` and `NODES_ASKED_SECONDS`** are also used by `kleya task list` of [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md), which needs pull request 1 from here.
 - **[Say what a launch waits for](2026-12-26-launch_progress.md)** gives the reasons for `not-ready`, `NODE_WAIT_HINT_SECONDS` and the answer `no-answer`. It also names paired Nodes that `kleya list` does not show; that stays. Pull requests 2 and 3 come after it, and pull request 1 changes functions next to its own.
 - **[Give Space commands a profile, a quiet log and complete answers](2026-12-26-space_command_output.md)** shows workspaces and branches of one Space on all hosts. This change shows all Spaces of each host.
-- **[Choose where the local store of a Space lies](2026-12-26-local_store_location.md)** adds the place of the store to `Status`. `store_volume.path` is that place.
+- **[Choose where the local store of a Space lies](merged/2026-12-26-local_store_location.md)** adds the place of the store to `Status`. `store_volume.path` is that place.
 
 ---
 

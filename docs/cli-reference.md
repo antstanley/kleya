@@ -431,7 +431,7 @@ The place goes to stdout, and progress to stderr. `--json` prints `space_name`, 
 | Exit | Meaning |
 |---|---|
 | `0` | The store is where the configuration says |
-| `2` | The Space is mounted, the place of the store is not there, there are two stores, or the new place is not suitable. Nothing was changed |
+| `2` | The Space is mounted, the place of the store is not there, there are two stores, an earlier version of Kleya still uses one of the places, or the new place is not suitable. The old store counts |
 | `3` | This host does not know the Space |
 | `74` | Copying or comparing failed, there is too little room, or another move is under way. The old store counts, unless the message says that both were kept. Repeat the command |
 | `130` | Interrupted. The old store counts, and the copy is deleted |

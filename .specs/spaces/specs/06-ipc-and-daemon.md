@@ -127,9 +127,9 @@ The last line of the move goes to stdout and everything else to stderr, with a l
 | Outcome | Exit |
 |---|---|
 | The store is at the new place, or was there already. An old store that could not be deleted is a warning | `0` |
-| The Space is mounted or suspended and the setting names another place, the present place is missing, there are two stores, or the new place fails a check. Nothing has changed | `2` |
+| The Space is mounted or suspended and the setting names another place, the present place is missing, there are two stores, a daemon of an earlier version uses one of the places, or the new place fails a check. The old store counts | `2` |
 | A workstation has neither a configuration nor a state directory for the Space | `3` |
-| Copying or comparing failed, there is too little room, or another move is under way. The old store counts | `74` |
+| Copying or comparing failed, there is too little room, another move is under way, or the daemon was told to end. The old store counts | `74` |
 | The record was replaced but could not be synced. Both stores are kept, and the message names both. Repeating the command settles it | `74` |
 | Interrupted. The old store counts and the copy is deleted. If the new one counted already, the command finishes with `0` | `130` |
 
