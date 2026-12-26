@@ -19,6 +19,7 @@ examine_globs = [
     "crates/space-core/src/claims.rs",
     "crates/space-core/src/hydration/*.rs",
     "crates/space-core/src/leases/held.rs",
+    "crates/space-core/src/local_copy/*.rs",
     "crates/space-core/src/lost_files.rs",
     "crates/space-core/src/model/access.rs",
     "crates/space-core/src/model/access_search.rs",
