@@ -59,6 +59,8 @@ kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
 kleya node provider setup <provider> [--backend NAME]... [--space NAME]... [--space-region R]
              [--space-access BUCKET/PREFIX]... [--account ID] [--dry-run] [--yes] [--json]
+kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]... [--delete-space-bucket NAME]
+             [--delete-enrollment-key] [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
 kleya space <init|mount|unmount|status|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
@@ -82,7 +84,7 @@ kleya completions <shell>
 
 ### `kleya node` and `kleya space`
 
-- `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`. [`setup`](cli/specs/01-command-tree.md#provider-setup) makes what they need in the account of the operator, after a plan and a question.
+- `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`. [`setup`](cli/specs/01-command-tree.md#provider-setup) makes what they need in the account of the operator, and `teardown` removes it, each after a plan and a question.
 - `kleya launch` and `kleya node harness` accept `--site LABEL` only together with `--space`; without it they exit `2`.
 - `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).

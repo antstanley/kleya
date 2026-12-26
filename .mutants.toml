@@ -20,6 +20,7 @@ examine_globs = [
     "crates/kleya-node-aws/src/purchase.rs",
     "crates/kleya-node-aws/src/refusal.rs",
     "crates/kleya-node-aws/src/setup/plan.rs",
+    "crates/kleya-node-aws/src/setup/removal.rs",
     "crates/kleya-node-aws/src/setup/space.rs",
     "crates/kleya-node-aws/src/spot.rs",
     "crates/node-core/src/library/**/*.rs",

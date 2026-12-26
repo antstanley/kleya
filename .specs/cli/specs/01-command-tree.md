@@ -14,7 +14,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Capabilities (local)** | `kleya cap list\|enable\|disable\|update` | No | Local `kleyad` (for `list`) |
 | **Capabilities (remote)** | `kleya cap ... --node HANDLE` | Only if cloud lookup | Local `kleyad` + remote `kleyad` |
 | **Compute providers** | `kleya node provider list\|enable\|disable\|update` | No | None |
-| **Provider resources** | `kleya node provider setup <provider>` | Yes | None |
+| **Provider resources** | `kleya node provider setup\|teardown <provider>` | Yes | None |
 | **Node lifecycle** | `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` | Yes (for cloud Nodes) | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
@@ -43,20 +43,27 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 kleya node provider setup <provider> [--backend NAME]... [--space NAME]... [--space-region R]
                                      [--space-access BUCKET/PREFIX]... [--account ID]
                                      [--dry-run] [--yes] [--json]
+kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]...
+                                     [--delete-space-bucket NAME] [--delete-enrollment-key]
+                                     [--account ID] [--dry-run] [--yes] [--json]
 ```
 
-It makes what Nodes need in the account of the operator. `--profile` and `--region` are the global flags. With them, no config file is needed. `--region` is the region of the Nodes, and `--space-region` that of the bucket for Spaces. The words "bucket" and "account" mean what the provider says they mean. A bucket, prefix or Space name with any other character than those of [`SpaceAccess` and `SetupSpec`](../../nodes/specs/canonical-types.schema.json) is refused before the plugin starts, so none can put a wildcard into a policy. A provider without setup answers `config-invalid`, and the command exits `2`.
+`setup` makes what Nodes need in the account of the operator, and `teardown` removes it. `--profile` and `--region` are the global flags. With them, no config file is needed. `--region` is the region of the Nodes, and `--space-region` that of the bucket for Spaces. The words "bucket" and "account" mean what the provider says they mean. A bucket, prefix or Space name with any other character than those of [`SpaceAccess` and `SetupSpec`](../../nodes/specs/canonical-types.schema.json) is refused before the plugin starts, so none can put a wildcard into a policy. A provider without setup answers `config-invalid`, and the command exits `2`.
 
 1. **Plan.** `kleya` starts the plugin and sends `setup-plan`. The plugin reads the account and answers with a `SetupPlan`: the account and region, the caller, and one `SetupStep` for each resource, in the order in which they are carried out. Reading changes nothing.
-2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`, unless `--json` needs stdout. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep` and `conflict`. Steps that cost money while idle say so.
+2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`, unless `--json` needs stdout. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep`, `delete` and `conflict`. A plan with an action that does not belong to the command, such as `delete` in a setup, is refused with exit `2` before it is shown. Steps that cost money while idle say so.
 3. **Stop on conflict.** A plan with a `conflict` is never applied. The command exits `2`, and the plan names each such resource, why it is not kleya's, and what the operator can do.
-4. **Confirm.** The question names the account, the region and the number of changes, and defaults to no. What was typed before it appeared does not count. `--yes` answers it, but only if the account is pinned by `--account` or `[providers.<name>] account_id`; otherwise the command exits `2` before it starts the plugin. A plan without changes asks nothing and exits `0`. Without a terminal and without `--yes` the command exits `2` and changes nothing.
+4. **Confirm.** The question names what it does (`make 2 changes` or `remove 5 resources`), the account and the region, and defaults to no. What was typed before it appeared does not count. `--yes` answers it, but only if the account is pinned by `--account` or `[providers.<name>] account_id`; otherwise the command exits `2` before it starts the plugin. A plan without changes asks nothing and exits `0`. Without a terminal and without `--yes` the command exits `2` and changes nothing.
 5. **Apply.** `kleya` sends one `setup-step` for each step that changes something, in order, and prints a line on stderr when it is done. A step that finds its work already done, because another operator was faster, is done too. A step that answers `pending` is sent again after `SETUP_STEP_POLL_SECONDS` (5), for at most `SETUP_STEP_WAIT_SECONDS_MAX` (1,800).
-6. **Finish.** One line on stdout says how many changes were made. The lines of the plugin on what to do next go to stderr.
+6. **Finish.** One line on stdout says how many changes were made. The lines of the plugin on what to do next go to stderr. `teardown` first names there each resource that stays, with what it costs.
 
 **Pinned account.** `--account` and `account_id` must agree if both are given. The plugin compares the pin with the account of its credentials before any other call and refuses a difference with `config-invalid`. `account_id` also applies to `launch`, `list` and `terminate`.
 
-**Interruption and failure.** The first step that fails ends the command. It names the step, says how many changes were made, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that the provider has already accepted takes effect.
+**Interruption and failure.** The first step that fails ends the command. It names the step, says how many changes were made or resources removed, and repeats the command that continues. Nothing is rolled back. A repeated command plans again from what exists, so what a setup finished becomes `keep`, and what a teardown removed is no longer in the plan. SIGINT ends the wait and starts no further step. A call that the provider has already accepted takes effect.
+
+**What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a bucket for Spaces unless `--delete-space-bucket` names it, and never one that holds anything: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and refuses the two `--delete-*` flags. A resource that the operator names and that does not exist is a `keep` step that says so.
+
+**The way back.** At the end, `teardown` prints the `setup` command that makes again what was removed.
 
 **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. `pending` stands for a step whose end `kleya` did not learn. If nobody could be asked, `result` is `planned`. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 

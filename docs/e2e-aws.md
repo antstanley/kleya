@@ -4,7 +4,7 @@ This page documents opt-in verification of `kleya-node-aws` against a live AWS s
 
 ## Emulator check (Floci)
 
-`crates/kleya-node-aws/tests/floci_node_lifecycle.rs` exercises EC2 Node launch, encrypted root EBS mappings, zero-ingress `kleya-service` security groups, `describe`, `list`, `find-by-nonce`, `terminate` (including refusal to terminate unmanaged instances), and two setups in a row, with and without a Space, against [Floci](https://floci.io/):
+`crates/kleya-node-aws/tests/floci_node_lifecycle.rs` exercises EC2 Node launch, encrypted root EBS mappings, zero-ingress `kleya-service` security groups, `describe`, `list`, `find-by-nonce`, `terminate` (including refusal to terminate unmanaged instances), two setups in a row, with and without a Space, and a teardown with the way back, against [Floci](https://floci.io/):
 
 ```bash
 docker run -d --rm --name kleya-floci -p 4566:4566 \
@@ -18,11 +18,11 @@ AWS_REGION=eu-west-1 \
 
 ## Live AWS IAM permissions
 
-[AWS Setup](aws-setup.md#permissions) has one policy for setting up and one for launching. Use exactly these in the checks below, with a principal for each, so that a right that is missing there shows.
+[AWS Setup](aws-setup.md#permissions) has one policy each for setting up, tearing down and launching. Use exactly these in the checks below, with a principal for each, so that a right that is missing there shows.
 
 ## Setup and secret enrollment
 
-Use a sandbox account and a region without a setup. Setting up needs only `kleya` and a `kleya-node-aws` of the same commit in `bin_dir`. For the launches, a `kleya` that is not a release also needs [binaries of the same commit](nodes.md#binaries-on-first-boot), which that page also says how to upload. `admin` is a profile that may do everything, `setup` and `launch` have only the policies above.
+Use a sandbox account and a region without a setup. Setting up needs only `kleya` and a `kleya-node-aws` of the same commit in `bin_dir`. For the launches, a `kleya` that is not a release also needs [binaries of the same commit](nodes.md#binaries-on-first-boot), which that page also says how to upload. `admin` is a profile that may do everything, `setup`, `teardown` and `launch` have only the policies above.
 
 ```bash
 region=<region>
@@ -52,9 +52,9 @@ account=<account-id>
    The last command must fail with `AccessDeniedException`. With the ARN of the Node itself in `other`, it must print the plaintext `dGVzdA==`.
 8. **The launch policy.** Five minutes after step 4, `kleya --provider aws --profile launch --region $region launch --name e2e-policy --wait-bootstrap` exits `0`. If the account never had a spot instance, the profile also needs `iam:CreateServiceLinkedRole`.
 9. **Terminate** with the same policy: `kleya --provider aws --profile launch --region $region terminate e2e-setup --yes`, and the same for `e2e-policy`. Both exit `0`.
-10. **Remove everything**, with `AWS_PROFILE=admin`, [as described](aws-setup.md#remove-everything). `delete-role` succeeds only if nothing else was attached to the role.
+10. **Tear down**, as described [below](#teardown), and return here.
 11. **Bring the key back.** Step 1 now prints `update` for `kms-key` with `cancel its deletion, enable it, rotate it each year, give it the alias`, and three `create` lines. Apply it as in step 4: `4 changes made`, and the alias names the same key as before.
-12. **Clean up.** Remove everything again. Then look for what is left:
+12. **Clean up.** `kleya --profile teardown --region $region node provider teardown aws --delete-enrollment-key`, answered with `y`. Then look for what is left:
 
     ```bash
     aws --profile admin kms list-aliases --region $region \
@@ -65,7 +65,23 @@ account=<account-id>
       --tag-filters Key=kleya:managed,Values=true --query 'ResourceTagMappingList[].ResourceARN'
     ```
 
-    The first prints `[]`, the next two fail with `NoSuchEntity`. The last can still list the key, which KMS deletes after 30 days and does not charge until then, the terminated instances with their volumes for about an hour, and the security group `kleya-service`. The group costs nothing. Once the instances are gone, delete it with `aws ec2 delete-security-group --region $region --group-id <id>` if nobody else launches in this VPC.
+    The first prints `[]`, the next two fail with `NoSuchEntity`. The last can still list the key, which KMS deletes after 30 days and does not charge until then, and the terminated instances with their volumes for about an hour.
+
+## Teardown
+
+Run this as step 10 of the setup above, after the checks of the [storage for Spaces](#storage-for-spaces) up to step 7. `kleya` is short here for `kleya --profile teardown --region $region`.
+
+1. **Nodes are left.** Before you terminate `e2e-space`: `kleya node provider teardown aws` exits `2`, says `still has Nodes of kleya`, and names `e2e-space` with its ID and `running`. Terminate it with `--profile launch`, and repeat at once: it is named with `shutting-down`. Go on when `kleya list` shows it as `terminated`.
+2. **Plan.** `kleya node provider teardown aws --dry-run` exits `0` and prints `delete` for the policy of the Space, `kleya-enroll`, the instance profile, the role and the security group, in this order, and `keep` for `s3-bucket` and `kms-key`, the latter with `about 1 US dollar a month`.
+3. **One access.** `kleya node provider teardown aws --space-access $bucket/e2e`, answered with `y`, prints `[1/1] delete iam-role-policy …: done` and the setup that brings it back. Run that with `--profile setup`: `1 change made`.
+4. **A filled bucket.** `kleya node provider teardown aws --delete-space-bucket $bucket --dry-run` exits `2`, with `conflict  s3-bucket` and `it holds … kleya never empties a bucket`.
+5. **Something of others.** `aws --profile admin iam attach-role-policy --role-name kleya-node-$region --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore`. The command of step 2 exits `2`, with `conflict  iam-role` and a `detach-role-policy` command. Run that with `--profile admin`.
+6. **Decline.** `kleya node provider teardown aws`, answered with `n`, exits `10`. Step 2 still prints the same.
+7. **Tear down.** The same, answered with `y`, prints `[1/5]` to `[5/5]`, each with `done`, then `5 resources removed`, `not removed:` for the bucket and the key, and the way back. A line `waiting for security-group …` can come first. It exits `0`.
+8. **Repeat.** It prints two `keep` lines and `there was nothing to remove`, asks nothing, and exits `0`.
+9. **An empty bucket.** Destroy the Space, as in step 8 of the storage for Spaces, up to `delete-objects` until nothing is left. `kleya node provider teardown aws --delete-space-bucket $bucket --delete-enrollment-key`, answered with `y`, prints `2 resources removed`. `aws --profile admin s3api head-bucket --bucket $bucket` fails with `404`.
+
+What AWS does here and the tests cannot show: how long EC2 holds the security group, whether IAM answers `DeleteConflict` for a while after a deletion, and whether the policy is enough.
 
 ## Storage for Spaces
 
@@ -109,17 +125,16 @@ kleya --profile setup --region $region node provider setup aws --space e2e --spa
 5. **A deleted object can be restored.** `run delete-object --bucket $bucket --key e2e/probe` exits `0`. `aws --profile admin s3api list-object-versions --bucket $bucket --prefix e2e/probe` then shows one delete marker and one version.
 6. **Use it.** Run the `kleya space init e2e …` command, with `AWS_PROFILE=admin`. Attach the Space to `e2e-space`, write a file on the Node, and read it on the workstation, as in the [Spaces guide](spaces.md).
 7. **A name that is taken.** `kleya --profile setup --region $region node provider setup aws --space-access <bucket-that-does-not-exist>/x --dry-run` exits `2`, with `conflict` and `there is no bucket …`.
-8. **Clean up.** Unmount the Space, terminate the Node, and delete the bucket with its versions. This destroys the Space, so check the name first:
+8. **Clean up**, within the [teardown](#teardown). Unmount the Space, and empty the bucket with its versions. This destroys the Space, so check the name first:
 
    ```bash
    echo $bucket
    aws --profile admin s3api list-object-versions --bucket $bucket --output json \
      --query '{Objects: [Versions, DeleteMarkers][][].{Key: Key, VersionId: VersionId}}' > versions.json
    aws --profile admin s3api delete-objects --bucket $bucket --delete file://versions.json
-   aws --profile admin s3api delete-bucket --bucket $bucket --region $other
    ```
 
-   `delete-objects` takes at most 1,000 at a time: repeat both commands until the first finds nothing. `delete-bucket` fails while anything is left. The policies go with the role in step 10 of the setup.
+   `delete-objects` takes at most 1,000 at a time: repeat both commands until the first finds nothing. Step 9 of the teardown deletes the bucket.
 
 ## Manual live smoke procedure
 
@@ -191,4 +206,4 @@ aws ec2 describe-instances \
   --output table
 ```
 
-Terminate stale test instances with `kleya terminate <name>` (or `aws ec2 terminate-instances`). Leave the zero-ingress `kleya-service` security group in place — `kleya-node-aws` reuses it idempotently across runs. A setup is [removed by hand](aws-setup.md#remove-everything).
+Terminate stale test instances with `kleya terminate <name>` (or `aws ec2 terminate-instances`). The zero-ingress `kleya-service` security group can stay for the next run. `kleya node provider teardown aws` [removes the setup](aws-setup.md#remove-everything).

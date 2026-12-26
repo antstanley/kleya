@@ -130,6 +130,24 @@ For `s3-bucket`:
 - `S3 refuses it to account …` means that another account has a bucket of this name, or that you may not read yours. With the rights [for a setup](aws-setup.md#to-set-up), it is the former. Make a bucket of your own and use `--space-access`.
 - `its lifecycle rule … deletes objects by their age` and the like mean that somebody added a rule that would destroy a Space. Remove or disable that rule.
 
+### `still has Nodes of kleya` in a teardown (exit `2`)
+
+The region has a Node that is not terminated, also one that is stopped or shutting down, or a spot request that can start another one. Terminate each with the command from the message, and wait until `kleya list` shows it as `terminated`. For a spot request without an instance (`sir-…`), run `aws ec2 cancel-spot-instance-requests --region <region> --spot-instance-request-ids <id>`.
+
+If the message comes during a teardown, somebody launched a Node meanwhile. What was removed is gone, and that Node can lack its role.
+
+### `the plan has 1 conflict` in a teardown (exit `2`)
+
+Nothing was removed. The `conflict` line says why:
+
+- `somebody added the policy …`, `somebody attached the policy …` and `the instance profile … holds it too`: other people use the role. Ask them, and then run the command from the line.
+- `it holds …, and kleya never empties a bucket`: see [Remove everything](aws-setup.md#remove-everything). Leave `--delete-space-bucket` out to remove the rest.
+- `a newer kleya made it`: run `kleya update`.
+
+### `waiting for security-group …` in a teardown
+
+EC2 refuses to delete a group that something uses. An instance lets go of it some minutes after its end, and the command goes on by itself. If it does not, run the command from the message to see what uses the group. After 30 minutes the teardown ends with exit `6`; run it again later.
+
 ### `another setup works on it, or AWS has not finished an earlier change to it` (exit `2`)
 
 Two setups ran at the same time, or a bucket of that name was deleted a short while ago. S3 can refuse the name for an hour or more. Run the command again later.

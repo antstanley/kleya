@@ -317,7 +317,16 @@
           "delete_enrollment_key": { "const": false }
         }
       },
-      "else": { "properties": { "spaces": { "maxItems": 0 }, "space_region": { "type": "null" } } }
+      "else": {
+        "properties": { "spaces": { "maxItems": 0 }, "space_region": { "type": "null" } },
+        "if": { "properties": { "space_access": { "minItems": 1 } } },
+        "then": {
+          "properties": {
+            "delete_space_bucket": { "type": "null" },
+            "delete_enrollment_key": { "const": false }
+          }
+        }
+      }
     },
     "SetupStep": {
       "type": "object",

@@ -602,7 +602,7 @@ S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits f
 
 **Applied.** S1 has applied its parts of the blocks above to the canonical pages: "First-boot digests" and its two decisions, the "Override semantics" of the bootstrap, and `ReleaseArtifact` and `release_artifacts` in the schema. `setup-plan` is not named there yet. The "Current text" of those blocks is therefore out of date.
 
-S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 has added the bucket, Space access, the `--space*` flags and their limits. S4 adds everything about teardown. Until then, the plugin answers `config-invalid` to a `SetupSpec` that asks for it. These rules were settled while S2 was built and reviewed:
+S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 has added the bucket, Space access, the `--space*` flags and their limits. S4 has added everything about teardown. These rules were settled while S2 was built and reviewed:
 
 - `enrollment_key_arn` and `instance_profile_arn` are set together or not at all, because the role in the profile must be allowed to use that key.
 - `CreateKey` is not repeated by the SDK. A second key after a lost reply would cost money and nobody would know of it.
@@ -620,6 +620,18 @@ These were settled while S3 was built:
 - `--space-access` to a bucket that does not exist is a `conflict`.
 - `--space-region` without `--space` is `config-invalid`.
 - Nothing in S3 is read without `--space` or `--space-access`, so EC2 alone needs no right in S3.
+
+These were settled while S4 was built:
+
+- In a teardown, a resource without kleya's tags is `keep` and not `conflict`. A conflict would block the removal of the rest, and the way out that a setup offers, to add the tags, would delete a resource of somebody else. A newer version stays a `conflict`. A bucket that `--delete-space-bucket` names and that is not kleya's is one too.
+- An inline policy of others on the role is a `conflict`, as an attached managed one is. So is a `kleya-space-…` policy whose text no longer gives the access that its name stands for.
+- A spot request that can still start a Node stops a teardown as a Node does. This needs `ec2:DescribeSpotInstanceRequests`, which the launch policy has already.
+- Each step asks for Nodes again, and not only the plan.
+- `--delete-space-bucket` with any other name than that of the setup is `config-invalid`.
+- A key with the tags that is not of the kind that a setup makes is kept.
+- `kleya` refuses a plan with actions of the other direction.
+- `teardown` prints the setup that brings everything back.
+- `iam:ListAttachedRolePolicies` and `iam:ListInstanceProfilesForRole` are needed for a teardown only.
 
 ### Tests
 
