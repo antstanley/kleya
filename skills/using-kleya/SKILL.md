@@ -73,7 +73,7 @@ kleya node exec dev -- git status --short
 # Run a coding harness over pipes or a PTY (PTY requires a local terminal)
 kleya node harness dev -- codex exec -
 kleya node harness dev --pty -- claude
-kleya node harness dev --pty --space work --ws agent-1 -- claude
+kleya node harness dev --pty --space work --ws agent-1 -- claude   # runs in ws/agent-1 on the Node
 
 # Start a persistent detached session via a configured RemoteMachine TerminalAdapter (e.g. Rex)
 kleya node terminal dev -- claude
@@ -129,8 +129,9 @@ kleya space ws list work --json
 kleya space ws flush work agent-1     # wait until every edit so far is in the bucket
 kleya space ws release work agent-1
 
-# Attach and mount a Space on a paired remote Node (mints a bounded SpaceGrant + ML-KEM-768 subkeys)
-kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
+# Attach a Space on a paired remote Node and mount it at ~/space/work there. --mountpoint names another place,
+# --no-mount mounts nothing. A Space that is mounted stays where it is
+kleya space attach work --node dev --ws agent-1 --grant-ttl-hours 24
 # A Node can change only the workspaces named with --ws (repeat it for more). --shared-write lets it change the
 # whole Space, with the branches, artifacts and shared/ of all hosts: use it only if the user asks for it.
 # Every attach replaces the last grant, so repeat all options
@@ -150,6 +151,7 @@ kleya space artifact get work ci/report.tar.zst ./report.tar.zst
 
 # Sync memory-only session credentials (interactive consent on stderr; requires TTY)
 kleya space creds sync work --preset github --preset agent --node dev
+# Runs in ws/main of the mount, with the synced credentials. Without `-- <cmd>` it opens a login shell
 kleya space exec work --ws main -- gh pr status
 kleya space creds revoke work --node dev
 
@@ -259,7 +261,7 @@ Read `data.entries[].action` from `kleya update --check --json`: `replace` and `
 
 Update the workstation first, then each paired Node with `kleya node update`, before any other command to that Node. The files come from `bin_dir` and must be built for the Node, so a macOS workstation needs both flags for a Linux Node. The command waits up to four minutes for the Node to return and ends open sessions on it. If it exits `74`, read the reason: a refused binary changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe.
 
-If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
+If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, unless it was given `--no-watch`. `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
 
 If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache and files that are already in the bucket have made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
 

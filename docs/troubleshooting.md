@@ -204,9 +204,13 @@ fuser -vm ~/space/work    # Linux
 
 The last `kleya space attach` did not name it. Repeat the command with a `--ws` for each workspace that the Node is to change. Nothing is lost: the Node has stored the edits or [kept them](spaces.md#what-a-node-may-change).
 
+### `the directory ... is not empty, and a mount would hide what is in it`
+
+Something has written to the directory while the Space was not mounted there, for example an agent that went on after its grant had expired. Look at the files, move what you need elsewhere, and repeat the command.
+
 ### A Space is no longer mounted
 
-Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint`. For a Space on a Node, run `kleya space attach <NAME> --node <HANDLE>` with a `--ws` for each workspace that the Node had, or with `--shared-write` if it had that. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
+Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint`. For a Space on a Node, which is mounted at the same place again, run `kleya space attach <NAME> --node <HANDLE>` with a `--ws` for each workspace that the Node had, or with `--shared-write` if it had that. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
 
 A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
 

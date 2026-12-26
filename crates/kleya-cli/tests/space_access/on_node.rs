@@ -31,8 +31,10 @@ use space_daemon::{
 };
 use std::{
     fs,
+    io::Read as _,
     net::SocketAddr,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -158,13 +160,44 @@ impl Node {
         home.join("space/alpha")
     }
 
-    /// Run `kleya <args>` on the machine of the owner.
-    async fn kleya(&self, machine: &Machine, args: &[&str]) -> Out {
+    /// `kleya <args>` on the machine of the owner.
+    fn command(&self, machine: &Machine, args: &[&str]) -> tokio::process::Command {
         let mut command = machine.kleya(args);
         command
             .env("KLEYA_PEER_DIRECT_ADDRS", self.kleyad.addresses())
             .env("KLEYA_ALLOW_REVISION_MISMATCH", "1");
-        super::bench::finish(command.spawn().unwrap()).await
+        command
+    }
+
+    async fn kleya(&self, machine: &Machine, args: &[&str]) -> Out {
+        super::bench::finish(self.command(machine, args).spawn().unwrap()).await
+    }
+
+    /// Run `kleya <args>` on a terminal. Returns its exit code and what the terminal showed.
+    async fn on_terminal(&self, machine: &Machine, args: &[&str]) -> (Option<i32>, String) {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = self.command(machine, args);
+        for set in [
+            tokio::process::Command::stdin,
+            tokio::process::Command::stdout,
+            tokio::process::Command::stderr,
+        ] {
+            set(&mut command, Stdio::from(pty.slave.try_clone().unwrap()));
+        }
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let mut screen = fs::File::from(pty.master);
+        let shown = tokio::task::spawn_blocking(move || {
+            let (mut shown, mut chunk) = (Vec::new(), [0; 256]);
+            // The end of a terminal is an error on Linux.
+            while let Ok(count @ 1..) = screen.read(&mut chunk) {
+                shown.extend_from_slice(&chunk[..count]);
+            }
+            String::from_utf8(shown).unwrap()
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+        drop(pty.slave);
+        (ended.unwrap().unwrap().code(), shown.await.unwrap())
     }
 
     async fn enroll(&self, machine: &Machine) {
@@ -275,6 +308,20 @@ async fn a_harness_works_in_its_workspace_with_what_was_synced() {
     let out = out.exits(0);
     assert_eq!(out.stdout, "made\nsynced\n");
     assert!(out.stderr.contains("keeps its grant"), "{out:?}");
+
+    // `launch --connect` starts a shell in the same way.
+    let run = [
+        "--pty",
+        "--",
+        "/bin/sh",
+        "-c",
+        "test -t 0 && pwd -P; exit 4",
+    ];
+    let (code, shown) = node
+        .on_terminal(machine, &[&HARNESS[..], &run].concat())
+        .await;
+    assert_eq!(code, Some(4), "{shown}");
+    assert!(shown.contains(&format!("{root}\r\n")), "{shown}");
 
     // Another place is refused, and nothing changes.
     let attach = ["space", "attach", "alpha", "--node", "studio", "--ws"];

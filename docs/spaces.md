@@ -108,6 +108,8 @@ kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 
 `<token>` is a random value that works for this one mount.
 
+If the directory for the mount has files in it, nothing is mounted and the command exits `2`. A Space that is mounted already stays where it is. To move it, unmount it first.
+
 **Only you can use the mount.** Its files can be read and changed only by the user who runs `kleya-spaced`. Other local users and root get `Permission denied`, whatever the mode of a file says, so `sudo` commands inside the mount fail as well. Every file belongs to you, and setuid and setgid bits are dropped. A file can be at most 16 GiB.
 
 Check mount, peer, and lease state:
@@ -395,17 +397,20 @@ In other languages, open the file with `O_CREAT | O_EXCL`. Do not look whether t
 ### Option 1: Attach to an already-paired Node
 
 ```bash
-# Attach and mount the Space at /home/ec2-user/space/work on the remote Node
-kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
+# Attach the Space and mount it at ~/space/work on the remote Node
+kleya space attach work --node dev --ws agent-1 --grant-ttl-hours 24
 ```
 
 `kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, reads the current access record from the bucket through your local `kleya-spaced`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key. Your own machine therefore needs `kleya-spaced` (`kleya cap enable spaces`) and access to the bucket.
 
 `--ws` names the [workspaces that the Node may change](#what-a-node-may-change). Optional overrides:
-- `--mountpoint <PATH>`: target directory on the remote Node where `kleya-spaced` performs the OS loopback NFSv3 mount (if omitted, `kleya-spaced` attaches the Space VFS, `kleya/space/1` mesh, and workspace lease without mounting into the remote OS directory tree)
+- `--mountpoint <PATH>`: where to mount the Space on the Node. Without it, the Space is mounted where it was before on that Node, or else at `~/space/<NAME>` of the Node's user
+- `--no-mount`: attach without a mount, for a Node that may not mount, or that only passes file contents on to other hosts
 - `--lease-mode strict|optimistic`: [offline lease policy](#lease-heartbeats-and-offline-modes) (default `strict` on Nodes; use `optimistic` if the Node has an unreliable connection)
 - `--grant-ttl-hours <HOURS>`: grant validity window (default `24`)
 - `--site <LABEL>`: where the Node is, for [rules about sources](#choosing-sources-yourself)
+
+A Space that is mounted stays where it is: another `--mountpoint`, or `--no-mount`, is then refused with exit `2`. If the directory for the mount has files in it, nothing is mounted and the command exits `2`, because the mount would hide them.
 
 ### Option 2: Single-pass launch + attach
 
@@ -418,6 +423,10 @@ You can also attach on demand right before starting a coding harness:
 ```bash
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 ```
+
+The harness, and the shell that `launch --connect` opens, run in `ws/agent-1` of the Space on the Node, with its [credentials](#space-credentials-kleya-space-creds) and [author](#author-of-commits). Both do what [`kleya space exec`](#programs-in-a-workspace) does there with `--no-watch`. A `RemoteJob` runs outside of the workspace.
+
+A Node that was launched with an earlier release refuses this, because `kleya node update` does not replace the `kleya` of its programs. Launch it again.
 
 The harness goes on under the grant that the Node has if that is live and allows what you ask for. stderr then says what it allows, which can be more than you asked for, and when it ends. Otherwise the Node gets a new one for 24 hours.
 
@@ -608,11 +617,19 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 
 - **Cold reads while offline:** Wait for a source and fail with an I/O error after 15 seconds (`COLD_READ_TIMEOUT_SECONDS`). Files that are cached or changed locally stay readable meanwhile. See [Where file contents come from](#where-file-contents-come-from).
 
+### Programs in a workspace
+
+`kleya space exec work --ws agent-1 -- <cmd>` starts `<cmd>` in `ws/agent-1` of the mount. If you are in a directory inside that workspace already, it starts there. Without `-- <cmd>` it opens your login shell. If the Space is not mounted, it starts nothing, exits `2` and says which command mounts it.
+
+The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`, the other two are removed, so that a coding agent never finds two logins.
+
 ### Programs in a workspace that was lost
 
 `kleya space exec` checks its workspace every two seconds. If the workspace is paused, or another host has taken it, the program is asked to end (`SIGTERM`), is killed 10 seconds later, and the command exits `75`. If the workspace is lost already, the program is not started. Only the program itself is stopped, so one that starts others must end them.
 
-`kleya node harness` does not stop its program. A coding agent there gets `Read-only file system` for every write, and may report this as a problem of the files or the machine. Look at `kleya space status` for the Space on the Node before you follow its advice.
+With `--no-watch` the program goes on, and only its writes fail. It is still not started in a workspace that is lost already.
+
+`kleya node harness --space` and `kleya launch --space --connect` use `--no-watch`, so that a short loss of the network does not end a session. A coding agent there gets `Read-only file system` for every write, and may report this as a problem of the files or the machine. Look at `kleya space status` for the Space on the Node before you follow its advice.
 
 ### Chunk cache and disk space
 
