@@ -316,16 +316,36 @@ pub(crate) fn read_private_secret_file(
     Ok(buf)
 }
 
+/// Write `dest` in `dir` whole, with mode `0600`. Replaces a file that has the name.
 pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".kleya-tmp-")
-        .tempfile_in(dir)?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dest).map_err(|e| Error::Io(e.error))?;
+    let staged = stage_private(dir, dest, bytes)?;
+    staged.persist(dest).map_err(|e| Error::Io(e.error))?;
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// Write `dest` in `dir` whole, with mode `0600`, unless something has the name.
+///
+/// Then the error is `Io` of the kind `AlreadyExists`, also for a symbolic link that leads nowhere.
+pub(crate) fn create_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
+    let staged = stage_private(dir, dest, bytes)?;
+    staged
+        .persist_noclobber(dest)
+        .map_err(|e| Error::Io(e.error))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Write `bytes` to the disk under a temporary name in the directory of `dest`.
+fn stage_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    debug_assert_eq!(dest.parent(), Some(dir));
+    let mut staged = tempfile::Builder::new()
+        .prefix(".kleya-tmp-")
+        .tempfile_in(dir)?;
+    fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -423,6 +443,30 @@ mod tests {
         assert!(saved.recv().unwrap());
         thread.join().unwrap().unwrap();
         assert!(store.read_by_id("one")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_replacing_writer_takes_a_name_that_is_in_use() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let (dir, dest) = (tmp.path(), tmp.path().join("file"));
+        create_private(dir, &dest, b"first")?;
+        assert_eq!(fs::metadata(&dest)?.mode() & 0o777, 0o600);
+        let refused = create_private(dir, &dest, b"second").unwrap_err();
+        assert!(
+            matches!(&refused, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&dest)?, b"first");
+        write_private_atomic(dir, &dest, b"second")?;
+        assert_eq!(fs::read(&dest)?, b"second");
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &link)?;
+        assert!(create_private(dir, &link, b"third").is_err());
+        assert!(fs::symlink_metadata(&link)?.is_symlink());
+        // Neither writer leaves its temporary file behind.
+        assert_eq!(fs::read_dir(dir)?.count(), 2);
         Ok(())
     }
 

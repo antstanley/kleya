@@ -483,46 +483,50 @@ pub enum ProviderCommand {
     },
 }
 
+/// Options of `kleya space init`.
+#[derive(Args, Debug)]
+pub struct SpaceInitArgs {
+    /// Local Space handle
+    pub name: String,
+    /// S3 bucket name
+    #[arg(long)]
+    pub bucket: String,
+    /// Optional key prefix within the bucket
+    #[arg(long, default_value = "")]
+    pub prefix: String,
+    /// Optional custom S3-compatible endpoint URL
+    #[arg(long)]
+    pub endpoint_url: Option<String>,
+    /// Optional S3 region name
+    #[arg(long)]
+    pub region: Option<String>,
+    /// Keyring backend storing the root KeyEnvelope
+    #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
+    pub key_store: KeyStoreArg,
+    /// Selector required when --key-store op is used
+    #[arg(long)]
+    pub key_selector: Option<String>,
+    /// Enabled VCS mode for this Space
+    #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
+    pub vcs: VcsModeArg,
+    /// Local NVMe cache LRU budget in GiB
+    #[arg(long, default_value_t = 20)]
+    pub cache_max_gib: u32,
+    /// Disable unattended per-(workspace, epoch) commit signing
+    #[arg(long)]
+    pub no_commit_signing: bool,
+    /// Default commit author name
+    #[arg(long)]
+    pub author_name: Option<String>,
+    /// Default commit author email
+    #[arg(long)]
+    pub author_email: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
     /// Initialize a new encrypted Space and store its root KeyEnvelope
-    Init {
-        /// Local Space handle
-        name: String,
-        /// S3 bucket name
-        #[arg(long)]
-        bucket: String,
-        /// Optional key prefix within the bucket
-        #[arg(long, default_value = "")]
-        prefix: String,
-        /// Optional custom S3-compatible endpoint URL
-        #[arg(long)]
-        endpoint_url: Option<String>,
-        /// Optional S3 region name
-        #[arg(long)]
-        region: Option<String>,
-        /// Keyring backend storing the root KeyEnvelope
-        #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
-        key_store: KeyStoreArg,
-        /// Selector required when --key-store op is used
-        #[arg(long)]
-        key_selector: Option<String>,
-        /// Enabled VCS mode for this Space
-        #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
-        vcs: VcsModeArg,
-        /// Local NVMe cache LRU budget in GiB
-        #[arg(long, default_value_t = 20)]
-        cache_max_gib: u32,
-        /// Disable unattended per-(workspace, epoch) commit signing
-        #[arg(long)]
-        no_commit_signing: bool,
-        /// Default commit author name
-        #[arg(long)]
-        author_name: Option<String>,
-        /// Default commit author email
-        #[arg(long)]
-        author_email: Option<String>,
-    },
+    Init(SpaceInitArgs),
     /// Mount a Space locally via kleya-spaced and loopback NFSv3
     Mount {
         /// Space handle

@@ -7,6 +7,7 @@
 mod bench;
 mod grants;
 mod hosts;
+mod init;
 mod interrupted;
 mod lost;
 mod node_revoke;
