@@ -39,6 +39,7 @@ kleya/
 │   └── using-kleya/                # companion coding-agent skill (SKILL.md + dev evals/)
 ├── scripts/                        # skill packaging/installer, glibc release checker, installer tests
 ├── tools/
+│   ├── library-harness-check/      # runs the Library adapters in real coding harnesses, by hand
 │   └── windows-session/            # signed WSL PowerShell bridge for Windows Credential Manager
 ├── .github/workflows/
 │   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, macOS mounts, floci
