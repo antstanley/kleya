@@ -81,14 +81,14 @@ A new section after "Retained local store":
 >
 > `unmount --discard` asks as usual, and the question says that the store at the missing place is given up and not deleted. It then records `"default"`. If the default place still has the whole store that a move was about to delete, that one counts again, and the command says so.
 >
-> **Two stores.** A store at the default place that is not `current` was made by an older Kleya, which does not know `store-location.json`, or by somebody's copy. It may have edits. An attach and a move are therefore refused with both paths, and neither store is changed. A default place that is the `leftover` is no exception, unless its database is byte for byte the one of `current`: an older Kleya may have used it after a move was cut short. The message gives one of two ways:
+> **Two stores.** A store at the default place that is not `current` was made by an older Kleya, which does not know `store-location.json`, or by somebody's copy. It may have edits. If `current` is not missing, an attach, a move and `unmount --discard` are therefore refused with both paths, and neither store is changed. A default place that is the `leftover` is no exception, unless its database is byte for byte the one of `current`: an older Kleya may have used it after a move was cut short. The message gives one of two ways:
 >
 > | The store at `current` | What the message says |
 > |---|---|
 > | Is there | Set the other one aside with `mv '<state_dir>/work/store' '<state_dir>/work/store.other'`, and mount. After a clean unmount, which deletes the store at `current`, move `store.other` back in the same way and run `kleya space store move work --default` |
 > | Does not exist | Run `kleya space store move work --default`. The store at the default place then counts as it is |
 >
-> The next mount goes on with that store by the rules for a [retained one](../spaces/specs/05-loopback-nfs-and-recovery.md#retained-local-store). Edits of a workspace that went on in the other store meanwhile go to quarantine.
+> If `current` is missing, that is said first. The next mount goes on with the store at the default place by the rules for a [retained one](../spaces/specs/05-loopback-nfs-and-recovery.md#retained-local-store). Edits of a workspace that went on in the other store meanwhile go to quarantine.
 >
 > **Checks.** Whenever a place is used, the daemon checks what the table above says. When one is chosen, it also checks this, on a thread of its own and for at most `STORE_PLACE_CHECK_TIMEOUT_SECONDS`:
 >
@@ -108,7 +108,7 @@ A new section after "Retained local store":
 > **Volumes that ignore owners.** macOS mounts volumes on external disks with `noowners` unless the user has changed that. Every user of the Mac then counts as the owner of every file, so mode `0700` protects nothing there. Such a volume is accepted, and `kleya` says what that means and how to change it, with `sudo diskutil enableOwnership <mountpoint>`:
 >
 > - Other users can copy, delete and replace the files. They cannot read content, and a changed record or extent fails its authentication.
-> - They can put back an older copy of the whole store. Nothing in it shows that. The lease marks are not on the volume, so older work never replaces newer work in the bucket: a workspace whose lease has moved on goes to quarantine.
+> - They can put back an older copy of the whole store. Nothing in it shows that. A workspace whose lease has another epoch by now goes to quarantine. Under the same epoch, the host goes on from the older work.
 > - They can put a symbolic link in the place of a directory. The daemon looks for links before it opens or deletes anything there, but not in the same moment.
 >
 > **What is not encrypted.** Contents, file names, attributes and symbolic links are. Whoever has the disk sees the names of the Space and of this directory, `store.json` with the `SpaceId`, the salt and `flushed`, how many inodes and extents there are and of what size, the object keys of commit attestations that wait, and the times of all these files. On a disk that is carried around, that is more visible than on a system disk.
@@ -121,7 +121,7 @@ A new section after "Retained local store":
 > 2. If there is a store, it writes the marker beside it.
 > 3. It writes `store-location.json`, with that directory as `current` if it has a store, and with `"default"` otherwise.
 >
-> Nothing is copied, so this needs no room. The store works there already, so a file system that is not on the list is a warning and no refusal. If the default place has a store as well, or one of the files belongs to another `SpaceId`, nothing is changed and the start fails with both paths. As long as the place has a `lock`, the daemon holds that one too whenever it runs. Once a place is recorded, the variable decides nothing. If it is set and there is a store below it that is neither `current` nor the `leftover`, each mount names that store in a warning.
+> Nothing is copied, so this needs no room. The store works there already, so a file system that is not on the list is a warning and no refusal. If the default place has a store as well, or one of the files belongs to another `SpaceId`, nothing is changed, and an attach is refused with both paths. `kleya space store move <name> --default` then chooses the default place. To choose the other one, the user sets the store at the default place aside. As long as the place has a `lock`, the daemon holds that one too whenever it runs. Once a place is recorded, the variable decides nothing. If it is set and there is a store below it that is neither `current` nor the `leftover`, each mount names that store in a warning.
 
 ### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Moving the local store (Add)
 
@@ -157,24 +157,24 @@ A new section after "Place of the local store":
 >
 > | Step | After a crash or failure here |
 > |---|---|
-> | 1. [Delete the `leftover`](../spaces/specs/05-loopback-nfs-and-recovery.md#moving-the-local-store) of an earlier move, if there is one. Check the new place. Add up the files to copy, and refuse if they and `STORE_RESERVE_BYTES` do not fit | The old store counts. Nothing is new |
+> | 1. Delete the `leftover` of an earlier move, if there is one. Check the new place. Add up the files to copy, and refuse if they and `STORE_RESERVE_BYTES` do not fit | The old store counts. Nothing is new |
 > | 2. Record the new place as `leftover`, with a new `place_id` | The old store counts. The `leftover` does not exist yet |
 > | 3. Create `<dir>/<space>/`, the marker and then `store/` | The old store counts. The next start or move deletes the `leftover` |
-> | 4. Copy every file of the store, `store.json` last. Sync the files, then the directories up to and with `<dir>`. Read all of them back from the disk and compare them with the `BLAKE3` digests that were computed while copying | The same |
+> | 4. Copy every file of the store but `store.json`. Sync the files, then the directories up to and with `<dir>`. Read the files back from the disk and compare them with the `BLAKE3` digests that were computed while copying. Then copy, sync and compare `store.json` in the same way | The same. What has a `store.json` is a whole copy |
 > | 5. In one replacement of `store-location.json`, make the new place `current` and the old one `leftover` | Either the old store counts or the new one. Both are whole and equal |
 > | 6. Delete the old store, `store.json` first, then its marker, and its directory if that is empty | The new store counts. The next start or move goes on with the deletion |
 > | 7. Remove `leftover` from the record | The same, with nothing left to delete |
 >
 > - **What is copied.** Every regular file below `store/` except the chunk cache, `reserve` and a database that is still being created. An orderly end has deleted the first two already, and no content is only in the cache. A symbolic link or special file fails the move. If the store was left by a crash, its database is copied as it is, and is repaired when it is next opened, as it would have been in the old place.
 > - **On the same volume** the files are copied as well, and need room for a second copy until step 6.
-> - **When a `leftover` is deleted.** First, `current` has to be there, with its marker and, if the `leftover` has a `store.json`, with a store or an earlier completed step 6. As long as `current` is missing, the old store may be the only one left, and it stays. Second, a chosen place needs its marker with the recorded `place_id`, or has to be empty. The default place has no marker, and one with a `store.json` is deleted only if its database is equal to that of `current`. Otherwise there are [two stores](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store).
-> - **When it cannot be deleted.** A chosen place that cannot be reached is a warning, stays recorded, and holds up neither a mount nor a move. A move that needs the entry for itself names the path of the forgotten one, which the user can delete. A place that is there without its marker is not touched, and the entry is dropped with a warning that names it.
+> - **When a `leftover` is deleted.** First, `current` must not be missing. Otherwise the old store may be the only one left, and it stays. Second, a chosen place needs its marker with the recorded `place_id`, or has to be empty. The default place has no marker, and one with a `store.json` is deleted only if its database is equal to that of `current`. Otherwise there are [two stores](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store). The same comparison protects a place that was taken over from `XDG_STATE_HOME`, which has a `lock`, because an older Kleya can have used that too. If it differs, it is not touched and is named in a warning.
+> - **When it cannot be deleted.** A chosen place that cannot be reached is a warning, stays recorded, and holds up neither a mount nor a move. A move that needs the entry for itself names the path of the forgotten one, which the user can delete. If a store at the default place cannot be deleted, the daemon opens nothing and names the error, because it would soon be a second store. A chosen place that is there without its marker is not touched, and the entry is dropped with a warning that names it.
 > - **Before a store is opened,** a daemon that finds a `leftover` writes `store-location.json` anew, by all steps of a replacement, so that a power failure cannot undo step 5 after new edits. To sync the old file again would not be enough, because a sync that has failed can report success the next time. If the replacement fails, the daemon opens nothing. If it fails in step 5 itself, the move ends with `Io` and neither store is deleted.
 > - **A store that is at the target already.** `--default` with a store at the default place and none at `current` copies nothing and records `"default"`. This is the way out of two stores.
 > - **A disk under another path.** If `current` is missing and `<dir>/<space>/` has its `place_id`, the disk or directory has only got another path. The daemon records the new path and copies nothing. A clone of the disk has the same `place_id`, and is then taken for the disk like a restored backup.
 > - **No room on the system disk** for the few hundred bytes of the record fails step 2 or 5. The old store counts, and no edit is touched.
 >
-> **Progress and interruption.** `kleya` repeats `MoveStore` with the same target. Each is answered within `STORE_MOVE_ANSWER_SECONDS` with the state and the bytes done, except the first one, which waits for step 1. A failure is the answer to the next request. A request with another target during a move is refused with `Io`. Two commands with the same target follow the same move. With `cancel` the daemon stops copying, deletes the new place and answers `cancelled`, or goes on to `done` if step 5 is over. If no request has been open for `STORE_MOVE_ABANDONED_SECONDS` before step 5, it cancels the move by itself, so a killed `kleya` leaves no copy behind. `AttachGrant` and `Unmount` return `Io` during a move. A termination signal ends it like a crash, without a wait.
+> **Progress and interruption.** `kleya` repeats `MoveStore` with the same target. Each is answered within `STORE_MOVE_ANSWER_SECONDS` with the state and the bytes done, also during step 1 (`checking`) and step 6 (`deleting`). A failure is the answer to the next request. A request with another target during a move is refused with `Io`. Two commands with the same target follow the same move. With `cancel` the daemon stops copying, deletes the new place and answers `cancelled`, or goes on to `done` if step 5 is over. If no request has been open for `STORE_MOVE_ABANDONED_SECONDS` before step 5, it cancels the move by itself, so a killed `kleya` leaves no copy behind. `AttachGrant` and `Unmount` return `Io` during a move. A termination signal ends it like a crash, without a wait.
 
 ### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → NFSv3 correctness and mount parameters (Modify)
 
@@ -226,35 +226,45 @@ Becomes:
 
 After the paragraph on **`--discard`**:
 
-> **`store move`** puts the local store of the Space on this host into `<dir>/<name>/`, or with `--default` back to `<state_dir>/<name>/store/`, and makes that the place for all later mounts. `<dir>` has to exist. A store that is there moves along with every edit in it ([Moving the local store](../spaces/specs/05-loopback-nfs-and-recovery.md#moving-the-local-store)), and without one only the place is recorded. The Space must not be mounted. `kleya` starts the daemon if none runs, and ends it again afterwards. The command asks nothing, because nothing can be lost: the old store is deleted only once the new one is complete, compared and in use.
+> **`store move`** puts the local store of the Space on this host into `<dir>/<name>/`, or with `--default` back to `<state_dir>/<name>/store/`, and makes that the place for all later mounts. `<dir>` has to exist. It works before the first mount as well: without a store, only the place is recorded. A store that is there moves along with every edit in it ([Moving the local store](../spaces/specs/05-loopback-nfs-and-recovery.md#moving-the-local-store)). The Space must not be mounted. `kleya` starts the daemon if none runs, and leaves it running for the next mount. The command asks nothing, because nothing can be lost: the old store is deleted only once the new one is complete, compared and in use.
 >
 > ```text
 > $ kleya space unmount work --offline
 > $ kleya space store move work /Volumes/usb/kleya
 > copying 12.4 GiB to '/Volumes/usb/kleya/work' (volume '/Volumes/usb', apfs, 1.6 TiB free)
-> this volume ignores owners: other users of this computer can delete or replace the files there, but not read their content
+> this volume ignores owners: other users of this computer can delete or replace the files there, but not read their content; `sudo diskutil enableOwnership '/Volumes/usb'` changes that
 > copied 3.1 of 12.4 GiB
 > comparing the copy
 > the local store of space 'work' is at '/Volumes/usb/kleya/work'
 > $ kleya space mount work
 > ```
 >
-> The last line goes to stdout and everything else to stderr, with a line of progress every `STORE_MOVE_PROGRESS_SECONDS`. The volume is named so that a mistyped path is noticed. `--json` emits `JsonData` with `space_name`, `store_dir`, `copied_bytes` (`0` for links or without a store) and `leftover`, which is the path of an old store that could not be deleted, or `null`.
+> The last line goes to stdout and everything else to stderr, with a line of progress every `STORE_MOVE_PROGRESS_SECONDS`. The volume is named so that a mistyped path is noticed. `--json` emits `JsonData` with `space_name`, `store_dir`, `copied_bytes` (`0` without a store) and `leftover`, which is the path of an old store that could not be deleted, or `null`.
 >
 > | Outcome | Exit |
 > |---|---|
 > | The store is at the new place, or was there already. An old store that could not be deleted is a warning | `0` |
 > | The Space is mounted or suspended, the present place is missing, there are two stores, or the new place fails a check. Nothing has changed | `2` |
-> | This host has neither a configuration nor a state directory for the Space | `3` |
-> | Copying or comparing failed, or there is too little room. The old store counts | `74` |
+> | A workstation has neither a configuration nor a state directory for the Space | `3` |
+> | Copying or comparing failed, there is too little room, or another move is under way. The old store counts | `74` |
 > | The record was replaced but could not be synced. Both stores are kept, and the message names both. Repeating the command settles it | `74` |
 > | Interrupted. The old store counts and the copy is deleted. If the new one counted already, the command finishes with `0` | `130` |
 >
 > Repeating the command after any of these is safe. After an interruption the copy begins again.
 >
+> **The first mount on a host.** If no daemon of the Space runs, and this host has neither a store of it at the default place nor a `store-location.json`, `kleya space mount` starts nothing and exits `2`:
+>
+> ```text
+> Kleya does not know where the local store of space 'work' is on this host. If the Space was mounted with XDG_STATE_HOME set, set it to the same directory and repeat the command once. Otherwise choose a place, and then repeat the command:
+>   kleya space store move work --default    # in ~/.config/kleya/spaces/work/store
+>   kleya space store move work <dir>        # for example on another disk
+> ```
+>
+> If the variable is set and has nothing of the Space below it, the message names the directory that was looked in, because its disk may not be connected. If it has, the command goes on, and the daemon [takes that over](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store). `kleya space init` records the default place, so a new Space is mounted without this question. It says so on stderr and names `store move`, as do `kleya space init --help` and `kleya space mount --help`. On a Node there is no such question.
+>
 > `kleya space status` shows the place as `store_dir=`, and `--json` as `store_dir`. If it is missing, the command fails with the [message](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) that says so, with or without a running daemon.
 >
-> **On a Node** the same command works in `kleya connect` or `kleya node exec`, for example to use an instance volume, and `kleyad` and the units find the place in `/var/lib/kleya/spaces/<name>/store-location.json`. An unmount takes the grant away, so the Space has to be attached again from the controller. `kleya space attach --node` and `kleya launch --space` cannot name a place. What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket.
+> **On a Node** the same command works in `kleya connect` or `kleya node exec`, for example to use an instance volume, also before the Space is attached there for the first time. `kleyad` and the units find the place in `/var/lib/kleya/spaces/<name>/store-location.json`. An unmount takes the grant away, so the Space has to be attached again from the controller. `kleya space attach --node` and `kleya launch --space` cannot name a place. What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → Daemon lifecycle and unmounted worker mode (Modify)
 
@@ -268,27 +278,29 @@ Becomes:
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → Decisions (Add)
 
-> - *One command for the setting and the move.* **`store move` records a place also if there is nothing to move, and `init` and `mount` have no option for it.** Whoever changes a setting by itself expects the store to follow. With an option on `mount`, a mount could also find that it has to copy first.
+> - *One command for the setting and the move.* **`store move` records a place also if there is nothing to move, and `init` and `mount` have no option for it.** Whoever changes a setting by itself expects the store to follow. With an option on `mount`, a mount could also find that it has to copy first. The help texts, `init` and the first mount name the command, because that is where a user looks.
 > - *Unmount by hand.* **`store move` refuses a mounted Space instead of unmounting it.** The mount needs the root key and the options of the user again, and a command that fails between the two would leave a Space unmounted that nobody wanted to unmount.
+> - *Leave the daemon running.* **`store move` does not end the daemon that it has started.** Another `kleya space mount` may use it by then, and ending it would unmount that.
 
 ### `.specs/spaces/specs/01-domain-model.md` → Entities (Add)
 
 After `LocalStoreRecord`:
 
-> - **`StoreLocation`** — plaintext `0600` file `<state_dir>/<space>/store-location.json` that says where the [local store](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) lies: `version` (`1`), `current` and an optional `leftover`. Each is a `StorePlace` with the absolute `path` of `<dir>/<space>` without symbolic links and its `place_id`, or `null` for the default place. The two are never the same place.
+> - **`StoreLocation`** — plaintext `0600` file `<state_dir>/<space>/store-location.json` that says where the [local store](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) lies: `version` (`1`), `current` and an optional `leftover`. Each is a `StorePlace`. The two are never the same place.
+> - **`StorePlace`** — `"default"`, or the absolute `path` of `<dir>/<space>` without symbolic links and its `place_id`.
 > - **`StorePlaceMarker`** — plaintext `0600` file `place.json` in a chosen place, holding `version` (`1`) and the random `place_id`.
 
 ### `.specs/spaces/specs/01-domain-model.md` → Identifiers and named limits (Add)
 
 After `STORE_SYNC_THREADS`:
 
-> | `STORE_PATH_BYTES_MAX` | `1_024` | Longest path of a chosen place |
+> | `STORE_PATH_BYTES_MAX` | `1_024` | Longest path of a chosen place, with the name of the Space |
 > | `STORE_LOCATION_BYTES_MAX` | `16_384` | Largest `store-location.json` or `place.json` a host will read (16 KiB) |
-> | `STORE_PLACE_CHECK_TIMEOUT_SECONDS` | `5` | Limit on looking at a place, whose volume may not answer |
+> | `STORE_PLACE_CHECK_TIMEOUT_SECONDS` | `5` | Limit on looking at a chosen place, whose volume may not answer |
 > | `STORE_COPY_BUFFER_BYTES` | `1_048_576` | Read at once when a store is copied or compared (1 MiB) |
-> | `STORE_MOVE_ANSWER_SECONDS` | `1` | Longest wait for an answer to `MoveStore` after the checks |
+> | `STORE_MOVE_ANSWER_SECONDS` | `1` | Longest wait for an answer to `MoveStore` |
 > | `STORE_MOVE_PROGRESS_SECONDS` | `5` | Time between two lines of progress |
-> | `STORE_MOVE_ABANDONED_SECONDS` | `10` | Time without a request after which a move is cancelled |
+> | `STORE_MOVE_ABANDONED_SECONDS` | `10` | Time without an open request after which a move is cancelled |
 
 ### `.specs/core/specs/04-supervision-and-updates.md` → Rights to control units (Modify)
 
@@ -298,7 +310,7 @@ In the entry **Spaces with a local store**, current text:
 
 Becomes:
 
-> it looks in `/var/lib/kleya/spaces/<space>/` for a local store, or for the record of the [place](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) of one, and starts the unit of each such Space that does not run. A place that is missing counts as a store, because it may have one.
+> it looks in `/var/lib/kleya/spaces/<space>/` for a local store, or for the record of the chosen [place](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) of one, and starts the unit of each such Space that does not run. A place that is missing counts as a store, because it may have one.
 
 ### `.specs/cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Modify)
 
@@ -334,7 +346,7 @@ Becomes:
 
 After the paragraph that begins with "Operator config remains local.":
 
-> Where the local store of a Space lies on this host is in neither file. `kleya space store move` records it in the state directory of the Space, where also programs without a configuration find it, such as the daemons of a Node. That directory does not follow `XDG_STATE_HOME`.
+> Where the local store of a Space lies on this host is in neither file. `kleya space store move` records it in the state directory of the Space, where also programs without a configuration find it, such as the daemons of a Node. That directory does not follow `XDG_STATE_HOME`, which is read once to [take over](../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) a store that an earlier version has put there.
 
 ### `.specs/03-configuration.md` → Decisions (Add)
 
@@ -348,11 +360,11 @@ Current text:
 
 Becomes:
 
-> So does a local store that cannot be used, for example because it is damaged or belongs to another Space; the message names its path. The same holds if the place of the store is missing, if there are two stores, if a place is not suitable, and if `kleya space store move` finds the Space mounted. A move that fails while it copies, compares or records returns `Io` (74).
+> So does a local store that cannot be used, for example because it is damaged or belongs to another Space; the message names its path. The same holds if the place of the store is missing, if there are two stores, if a place is not suitable, if `kleya space store move` finds the Space mounted, and if `kleya space mount` does not know where the store is. A move that fails while it copies, compares or records returns `Io` (74).
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
-> - Verify the place of a local store: a missing place, an empty mountpoint and a foreign marker are refused by every command, and nothing is created anywhere; every program finds the same store with and without `XDG_STATE_HOME`; two stores are refused with both paths. Verify the move: after a crash at each step, a full disk and a damaged copy, exactly one whole store counts, every edit that is not in the bucket is in it, and the repeated command completes.
+> - Verify the place of a local store: a missing place, an empty mountpoint and a foreign marker are refused by every command, and nothing is created anywhere; a workstation without a store and without a record of its place begins none; every program finds the same store with and without `XDG_STATE_HOME`; two stores are refused with both paths, and the commands in the message end with the edits of both. Verify the move: after a crash at each step, a full disk and a damaged copy, exactly one whole store counts, every edit that is not in the bucket is in it, and the repeated command completes; no old store is deleted while the new place is missing, or after an older version has used it.
 
 ---
 
@@ -360,34 +372,39 @@ Becomes:
 
 ```json
 {
-  "$comment": "Folds into the spaces canonical-types.schema.json on merge. New: StorePlace, StoreLocation, StorePlaceMarker. SpaceIpcRequest and SpaceIpcResponse get the variants below in their oneOf. The variant 'status' of SpaceIpcResponse gets the required property store_dir, a string with minLength 1.",
+  "$comment": "Folds into the spaces canonical-types.schema.json on merge. New: StorePlace, StoreLocation, StorePlaceMarker. SpaceIpcRequest and SpaceIpcResponse get the variants below in their oneOf. The variant 'status' of SpaceIpcResponse gets the optional property store_dir, a string with minLength 1, which a daemon of an earlier version does not send.",
   "$defs": {
     "StorePlace": {
-      "description": "A place for the local store of one Space that the user has chosen.",
-      "type": "object",
-      "required": ["path", "place_id"],
-      "additionalProperties": false,
-      "properties": {
-        "path": {
-          "type": "string",
-          "pattern": "^/",
-          "maxLength": 1024,
-          "description": "Absolute path of <dir>/<space> in UTF-8, without symbolic links. At most 1024 bytes."
-        },
-        "place_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
-      }
+      "description": "A place for the local store of one Space: the default one, or one that the user has chosen.",
+      "oneOf": [
+        { "const": "default" },
+        {
+          "type": "object",
+          "required": ["path", "place_id"],
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^/",
+              "maxLength": 1024,
+              "description": "Absolute path of <dir>/<space> in UTF-8, without symbolic links. At most 1024 bytes."
+            },
+            "place_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          }
+        }
+      ]
     },
     "StoreLocation": {
-      "description": "Plaintext store-location.json in the state directory of a Space. null stands for the default place.",
+      "description": "Plaintext store-location.json in the state directory of a Space.",
       "type": "object",
       "required": ["version", "current"],
       "additionalProperties": false,
       "properties": {
         "version": { "const": 1 },
-        "current": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/StorePlace" }] },
+        "current": { "$ref": "#/$defs/StorePlace" },
         "leftover": {
-          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/StorePlace" }],
-          "description": "A place where nothing counts and that is to be deleted. Absent if there is none, which is not the same as null."
+          "$ref": "#/$defs/StorePlace",
+          "description": "A place where nothing counts and that is to be deleted. Absent if there is none."
         }
       }
     },
@@ -414,6 +431,7 @@ Becomes:
             "dir": {
               "type": ["string", "null"],
               "pattern": "^/",
+              "maxLength": 1024,
               "description": "Directory that gets the directory of the Space. null for the default place."
             },
             "cancel": { "type": "boolean", "default": false }
@@ -430,13 +448,13 @@ Becomes:
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "store-move" },
-            "state": { "enum": ["copying", "comparing", "done", "cancelled"] },
+            "state": { "enum": ["checking", "copying", "comparing", "deleting", "done", "cancelled"] },
             "store_dir": { "type": "string", "minLength": 1, "description": "The place that counts now." },
             "done_bytes": { "type": "integer", "minimum": 0 },
             "total_bytes": { "type": "integer", "minimum": 0 },
             "volume": {
               "type": "object",
-              "description": "The volume of the new place.",
+              "description": "The volume of the new place. Absent until it is checked.",
               "required": ["mountpoint", "file_system", "available_bytes", "ignores_owners"],
               "additionalProperties": false,
               "properties": {
@@ -467,18 +485,34 @@ Two pull requests. The first is useful without the second.
 
 `kleya space store move` for a Space without a store. If there is one, the command is refused (`2`) and asks for a clean `kleya space unmount`, which deletes the store if everything is stored.
 
-- `crates/kleya-ipc/src/paths.rs`: `spaces_state_dir` loses `XDG_STATE_HOME`. A new `store_place(state_dir, space)` reads `store-location.json`, checks the place and returns the directory of the store, or why it cannot be used. `has_local_store` and `spaces_with_local_store` call it, and answer `true` for a missing place. `kleyad` (`supervision/spaces.rs`), `kleya` and `kleya-spaced` all come here, so none has rules of its own. `StoreLocation` and `StorePlaceMarker` live in this crate, because `kleyad` does not use `space-core`. Before a daemon has taken over a store below `XDG_STATE_HOME`, `store_place` returns that one, so that `status` is right too.
-- `crates/space-daemon/src/local_store.rs`: `StoreDir` asks `store_place` instead of `LocalStoreRecord::store_dir`, before `open`, `record`, `has_store` and `delete`. `delete` treats "not found" as success today, so without the look for the marker a vanished volume would count as a deleted store. `EncryptedLocalStore::open_existing` must no longer create `upper/`.
+- `crates/kleya-ipc/src/paths.rs`: `spaces_state_dir` loses `XDG_STATE_HOME`. A new `store_place(state_dir, space)` reads `store-location.json`, checks the place and returns the directory of the store, that nothing is recorded, or why the place cannot be used. `has_local_store` and `spaces_with_local_store` call it, and answer `true` for a missing place. `kleyad` (`supervision/spaces.rs`), `kleya` and `kleya-spaced` all come here, so none has rules of its own. `StoreLocation` and `StorePlaceMarker` live in this crate, because `kleyad` does not use `space-core`. Before a daemon has taken over a store below `XDG_STATE_HOME`, `store_place` returns that one, so that `status` is right too.
+- `crates/space-daemon/src/local_store.rs`: `StoreDir` asks `store_place` instead of `LocalStoreRecord::store_dir`, before `open`, `record`, `has_store` and `delete`. `delete` treats "not found" as success today, so without the look for the marker a vanished volume would count as a deleted store. `prepare` calls `ensure_private_dir`, which creates every missing directory above the store, and `EncryptedLocalStore` uses `create_dir_all` in `create` and `with_database`. At a chosen place each of them may create only `store/` and what is below it.
 - `crates/space-nfs/src/volume.rs`: `measure_volume_of` keeps the directory open and uses `fstatvfs`.
-- `crates/space-daemon/src/run.rs`: the takeover from `XDG_STATE_HOME`, after `acquire_space_lock`. The worker needs no change: it reads only the marks, which are in `<state_dir>`. `space_unmount/mod.rs` in the tests of `kleya-cli` sets the variable and needs `HOME` instead.
-- The file system and `MNT_IGNORE_OWNERSHIP` come from `nix::sys::statfs` without `unsafe`. ext2 and ext3 have the same number as ext4 and are accepted with it.
+- `crates/space-daemon/src/run.rs`: the takeover from `XDG_STATE_HOME`, after `acquire_space_lock`. The marks can be merged without a key, because `lease-marks.json` is plaintext with `space_id` and hashed names. `kleya-spaced worker` can run before the takeover, for example for `kleya space gc`. `LeaseMarksFile::open_read_only` therefore also reads the marks below the variable while there is no `store-location.json`, and takes the newer ones.
+- `crates/kleya-cli/src/space.rs`: the check of the first mount is in `enroll_local_space`, after no daemon has answered and before `start_local_space`. `SpaceCommand::Init` takes the lock and records `"default"`, unless there is a record already. `space_unmount/mod.rs` in the tests sets the variable and needs `HOME` instead.
+- **The file system,** without `unsafe`:
+
+  | System | File system | Mountpoint and owners |
+  |---|---|---|
+  | macOS | `f_fstypename` is `apfs` | `f_mntonname`, both from `rustix::fs::fstatfs` (feature `fs`), and `MNT_IGNORE_OWNERSHIP` from `nix::mount::MntFlags` (feature `mount`) |
+  | Linux | The type field in the line of `/proc/self/mountinfo` whose mount ID is the `mnt_id` in `/proc/self/fdinfo/<fd>` of the open directory. `statfs` cannot serve, because ext2, ext3 and ext4 have the same number | The mountpoint field of that line. Octal escapes such as `\040` are decoded |
+
+  A new dependency feature is needed in `kleya-ipc` or `space-daemon`, and no new crate.
 - `unmount --discard` for a missing place, the check of the mountpoint in `service/attach.rs`, `store_dir` in `status`, and the documentation.
 
 ### 2. The move
 
-- A new `crates/space-daemon/src/store_move.rs` with the steps, called with `SpaceState::Detached` only, and with the `attaching` lock held. It runs on a blocking thread. Each step that changes a disk is followed by `crash_point()`, as in `local_store.rs`.
-- Extents are copied by `STORE_SYNC_THREADS` threads. Before the comparison, Linux drops the pages of the copy from memory as `forget_cached` in `storage/disk.rs` does, and macOS reads with `rustix::fs::fcntl_nocache`. The database of the source is read in the same way, for the reason given there.
-- On a Node, systemd starts the daemon again five seconds after an `unmount --offline`. `kleya` uses the one that answers, and starts one only if none does. It ends only a daemon that it has started, with an `Unmount` that has `offline` set. The one of systemd then gets the lock at its next attempt.
+- A new `crates/space-daemon/src/store_move.rs` with the steps, called with `SpaceState::Detached` only, and with the `attaching` and `teardown` locks held. It runs on a blocking thread. Each step that changes a disk is followed by `crash_point()`, as in `local_store.rs`.
+- Extents are copied by `STORE_SYNC_THREADS` threads. Before the comparison, Linux drops the pages of the copy from memory as `forget_cached` in `storage/disk.rs` does. macOS uses `rustix::fs::fcntl_nocache` when it writes the copy and when it reads it: with `F_NOCACHE` on the reader alone, pages that are still in memory are [used all the same](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_cluster.c) (`cluster_read_direct`). The database of the source is read past the cache too, for the reason given at `forget_cached`.
+- The commands for a mounted Space are made by the daemon, which knows the mountpoint, the lease mode and the site of the grant. Every path is put in single quotes, with `'\''` for a quote in it.
+- On a Node, systemd starts the daemon again five seconds after an `unmount --offline`. `kleya` therefore waits for that one if the Space has a store or a place, and starts one itself only if none answers within the usual time for a start. That one registers with `kleyad`, which uses it for the next attach. systemd does not start it again if it crashes, but `kleyad` starts the unit when it starts next.
+- A daemon that was started before the update does not know `move-store` and answers with an error. `kleya` then asks for `kleya space daemon stop <name>`.
+
+### For the update
+
+`CHANGELOG.md` gets this, marked as a breaking change:
+
+> `XDG_STATE_HOME` no longer moves the local store of a Space. If you have set it for `kleya`, also in a shell function or alias, unmount each Space before the update with `kleya space unmount <name> --offline`. After the update, run `kleya space mount <name>` once with the variable still set. The store stays where it is, and from then on the variable is not needed. Without it, that first mount asks where the store is and begins none.
 
 ### Tests
 
@@ -489,28 +523,36 @@ Crash tests kill a child process at each `crash_point`, like `at_every_step` in 
 | `a_crash_before_the_target_is_recorded_changes_nothing` | Step 1 |
 | `a_crash_after_the_target_is_recorded_leaves_the_old_store` | Step 2, before the directory exists |
 | `a_crash_while_the_place_is_made_leaves_a_leftover_that_is_deleted` | Step 3: with an empty directory, and with the marker |
-| `a_crash_while_files_are_copied_leaves_the_old_store` | Step 4: at each file, after `store.json`, before and after the comparison. Both with copies and with links |
+| `a_crash_while_files_are_copied_leaves_the_old_store` | Step 4: at each file, after `store.json`, before and after each comparison, to a chosen place and to the default one |
 | `a_crash_at_the_switch_leaves_one_store_that_counts` | Step 5: before and after the rename |
 | `a_crash_while_the_old_store_is_deleted_leaves_the_new_one` | Steps 6 and 7: after `store.json`, halfway, and before the record is cleared |
-| `a_switch_that_cannot_be_synced_deletes_nothing` | Step 5 with a failing sync, and an open that syncs again first |
+| `an_old_store_stays_while_the_new_place_is_missing` | A crash after step 5, then a start without the new volume: the old store is whole. `unmount --discard` then makes it count again |
+| `an_old_store_that_was_used_again_is_not_deleted` | A crash after step 4 with `--default`, and after step 5 from the default place. Then a store edit at the default place without `store-location.json`, as an older version makes it: two stores, and both edits are there |
+| `a_switch_that_cannot_be_synced_deletes_nothing` | Step 5 with a failing sync, and an open that replaces the record first, or opens nothing |
 | `a_full_disk_at_any_step_keeps_the_old_store` | Both disks full in turn. Room for one byte less than needed, exactly enough, and one more |
 | `a_damaged_copy_is_noticed` | One byte changed in the database, in an extent and in `store.json` before the comparison |
 | `an_interrupted_move_leaves_no_copy` | `cancel` in each state, and no request for `STORE_MOVE_ABANDONED_SECONDS` less one second, exactly that, and one more |
-| `a_missing_place_is_never_replaced` | No directory, an empty one, another marker, a symbolic link, mode `0750`: `mount`, `status`, `unmount` and `store move` exit `2`, and a listing of both disks is unchanged |
+| `two_commands_do_not_make_two_moves` | The same target twice, another target, `AttachGrant` and `Unmount` during a move, and a mount right after it |
+| `a_missing_place_is_never_replaced` | No directory, an empty one, another marker, a symbolic link, mode `0750`, and no answer for `STORE_PLACE_CHECK_TIMEOUT_SECONDS` less one second, exactly that, and one more: `mount`, `status`, `unmount` and `store move` exit `2`, and a listing of both disks is unchanged. `unmount --force` and `--offline` end the daemon |
 | `a_disk_under_another_path_is_found` | Only the record changes. With both paths present it is refused |
-| `two_stores_are_refused` | And the way out in the message ends with the edits of both |
+| `two_stores_are_refused` | Both rows of the table. The commands in the message are run as printed and end with the edits of both |
+| `a_mount_without_a_record_begins_no_store` | With no state directory, with one that has only `lock` and marks, and with the variable set to a directory without the Space: exit `2`, no daemon and no new file. Then each command in the message, a new Space after `init`, and a daemon that already runs |
+| `the_commands_for_a_mounted_space_work_as_printed` | A mountpoint and a target with a space and a quote, `strict`, a site, two held workspaces with edits. After the three commands, the mount has the same options and workspaces, and the edits |
+| `a_place_is_chosen_before_the_first_mount` | One `store move` on a workstation and on a Node. The first store is created there, and nothing at the default place |
 | `a_volume_that_vanishes_keeps_its_edits` | On Linux with a loop device and `dmsetup`, as root and `#[ignore]`: nothing is written below the mountpoint, and synced edits are there afterwards |
-| `the_state_directory_does_not_follow_the_environment` | `kleya`, `kleyad`, `kleya-spaced` and its worker with and without `XDG_STATE_HOME`; the takeover, with a crash at each step, older and newer marks, and a running older daemon |
-| `an_unsuitable_place_is_refused` | `tmpfs`, an NFS mount, the state directory, a path of 1,024 and 1,025 bytes, a file, a directory with content, a mountpoint around the place |
+| `the_state_directory_does_not_follow_the_environment` | `kleya`, `kleyad`, `kleya-spaced` and its worker with and without `XDG_STATE_HOME` |
+| `a_store_below_xdg_state_home_is_taken_over` | With a crash at each step, older and newer marks, another `SpaceId`, a store at both places, only marks, a running older daemon, an older daemon that starts afterwards, and a full disk with room for the record alone |
+| `an_unsuitable_place_is_refused` | `tmpfs`, ext2, an NFS mount, the state directory, a path of 1,023, 1,024 and 1,025 bytes, one that is not UTF-8, a file, a directory with content, a mountpoint around the place |
+| `a_record_of_the_wrong_size_or_version_is_refused` | 16,383, 16,384 and 16,385 bytes, `version` `2`, an unknown field, two equal places. Two of the longest paths fit |
 
-By hand on a Mac, with the results in the pull request: a USB volume with `noowners` that is unplugged while the Space is mounted, and a move of a store of at least 10 GiB to it and back.
+By hand on a Mac, with the results in the pull request: a USB volume with `noowners` that is unplugged while the Space is mounted, a move of a store of at least 10 GiB to it and back, and the update of a Space whose store is below `XDG_STATE_HOME`, once with the variable and once without.
 
 ### Other change specs
 
 | Change spec | Overlap |
 |---|---|
 | [`macos_mount_files`](2026-12-26-macos_mount_files.md) | Covers `._*` files. APFS stores attributes itself, so macOS writes none into a place |
-| [`space_without_mount`](2026-12-26-space_without_mount.md) | `copy.json` stays in `<state_dir>/<space>/` and the plaintext copy stays where it is. A missing place is not "a `copy.json` without a store". The copy and the store can then be on two volumes, and each has to be measured |
+| [`space_without_mount`](2026-12-26-space_without_mount.md) | `copy.json` stays in `<state_dir>/<space>/` and the plaintext copy stays where it is. The commands for a mounted Space need its option for the form. A missing place is not "a `copy.json` without a store". The copy and the store can then be on two volumes, and each has to be measured |
 | [`spaces_cache`](2026-12-26-spaces_cache.md) | Its directories are below `XDG_CACHE_HOME`, are no part of the store and do not move |
 | [`space_repository`](2026-12-26-space_repository.md) | Changes the same lists of commands |
 | [`space_command_output`](2026-12-26-space_command_output.md) | Its `profile` is in `SpaceConfig`, which goes to other hosts. A path of this host does not belong there |
@@ -523,7 +565,7 @@ By hand on a Mac, with the results in the pull request: a USB volume with `noown
 2. Add the three types, the two variants and `store_dir` to [`canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json).
 3. Set the status here to `Merged` with the date, move the file to `merged/`, correct its links, and move its entry in [`README.md`](../README.md).
 
-Existing stores at the default place need nothing. An older `kleya-spaced` does not know `store-location.json` and would begin a store at the default place. The next newer one refuses that as two stores.
+Existing stores at the default place need nothing. A Space on a workstation that has no store at the update is asked for its place [once](#for-the-update). An older `kleya-spaced` does not know `store-location.json` and begins a store at the default place. The next newer one refuses that as two stores.
 
 ---
 
@@ -531,8 +573,8 @@ Existing stores at the default place need nothing. An older `kleya-spaced` does 
 
 **Assumptions**
 
-- A user who has a store below `XDG_STATE_HOME` starts the first daemon of the new version with the variable still set. Without it, that store cannot be found, as today.
-- `fsync`, `F_FULLFSYNC` and hard links work on an external APFS volume as on an internal one. Some USB enclosures confirm a sync before the data is safe, and nothing can tell.
+- `kleya` and `kleya-spaced` are updated together, as `kleya update` does. An older `kleya` with a newer daemon does not ask at the first mount.
+- `fsync` and `F_FULLFSYNC` work on an external APFS volume as on an internal one. Some USB enclosures confirm a sync before the data is safe, and nothing can tell.
 - macOS can ask whether a program may use files on a removable volume. A refusal is an error of the operating system, and is reported as such with the path.
 - The user mounts a disk at the same path each time, as macOS does unless another volume has the name. Otherwise `store move` records the new path.
 
@@ -540,8 +582,9 @@ Existing stores at the default place need nothing. An older `kleya-spaced` does 
 
 - *Where the setting lies.* **In the state directory of the Space, for one Space, written by a command.** `config.toml` and `spaces/<name>.json` can be edited without the store moving, `kleyad` and the daemons of a Node read neither, and `SpaceConfig` is sent to other hosts, which have other disks.
 - *Drop `XDG_STATE_HOME`.* **The state directory is the same for every program.** A record in a directory that depends on the environment would be missed by whoever lacks the variable, and that is the failure to be ended. The cost is a takeover of stores that were made with it.
-- *A list of accepted file systems.* **APFS, ext4, XFS and Btrfs.** A list of refused ones would accept every one that nobody has thought of. Adding one is a line and a test.
-- *Accept `noowners`.* **Say what it means, and go on.** It is the default for external disks, and the content is encrypted. Refusing would exclude the case that this change is for.
+- *A list of accepted file systems.* **APFS, ext4 and XFS.** A list of refused ones would accept every one that nobody has thought of. The simulated power failures have run on ext4 and XFS. APFS is on the list without them, because it is the file system of every supported Mac.
+- *Ask before the first store.* **A host without a record and without a store begins none by itself.** A warning would not have been enough: the store that was not found can have a stash or edits, and work would go on without them. The question comes once for each Space.
+- *Accept `noowners`.* **Say what it means, and go on.** It is the default for external disks, and the content is encrypted. Refusing would exclude the case that this change is for. The [manual of `diskutil`](https://www.unix.com/man-page/osx/1/diskutil) has the default and the command that changes it.
 - *Compare by reading back.* **It doubles the time and is not optional.** The old store may have the only copy of an edit and is deleted right after.
 - *No place for a Node in `attach`.* **Run the command on the Node.** An instance volume loses unflushed edits when the instance stops, so choosing one should be a step of its own.
 
@@ -549,5 +592,8 @@ Existing stores at the default place need nothing. An older `kleya-spaced` does 
 
 - *Should `store move` unmount and mount a Space by itself?* It would save two commands. It needs the grant, the mountpoint and the lease mode of before, and a rule for each failure between them. **Recommendation:** not now. Add it as an option once the move has proven itself.
 - *Is a default for all Spaces wanted, for example `[spaces] store_dir`?* It could only apply to Spaces that have no store and no record yet. **Recommendation:** no, until somebody has more than a few Spaces on one host.
+- *Should `kleya space init` have an option for the place, for example `--store-dir`?* It would save one command for a new Space, and not for one that exists. **Recommendation:** no. `store move` before the first mount does the same, and `init` names it.
+- *How long is `XDG_STATE_HOME` read for the takeover?* **Recommendation:** remove it with the first minor release after the one that has this change. The question at the first mount stays.
 - *Should a daemon end by itself when the place of its store vanishes?* Programs would then see a dead mount instead of errors. **Recommendation:** no. Files in the kernel's cache stay readable, and the user decides when to unmount.
-- *Should HFS+ be accepted?* Older external disks have it. **Recommendation:** only after the simulated power failures have run on it.
+- *Should an attach notice that a store is older than the last one?* The lease marks lie on the system disk and could show it, for a store that another user of the Mac has put back and for one from a backup. **Recommendation:** yes, as a change of its own, because it also concerns the default place. Until then, whoever shares a Mac should enable owners on the volume.
+- *Should HFS+ and Btrfs be accepted?* Older external disks have the first, and some Linux distributions use the second by default. The default place works on both already. **Recommendation:** each only after the simulated power failures have run on it.
