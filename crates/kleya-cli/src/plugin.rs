@@ -555,6 +555,14 @@ fn map_provider_error(plugin: &str, code: ProviderErrorCode, message: String) ->
             }
         }
         ProviderErrorCode::Cancelled => Error::UserAborted,
+        ProviderErrorCode::Capacity => Error::CapacityUnavailable {
+            provider: plugin.to_owned(),
+            message,
+        },
+        ProviderErrorCode::Quota => Error::QuotaExceeded {
+            provider: plugin.to_owned(),
+            message,
+        },
         ProviderErrorCode::Provider => Error::PluginFailed {
             plugin: plugin.to_owned(),
             code: "provider".into(),
