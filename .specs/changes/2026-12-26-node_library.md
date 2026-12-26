@@ -100,8 +100,8 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > All contents are files below the Library directory. To use a skill or plugin from a Git repository, the operator puts it there, as a copy, a subtree or a submodule. Kleya fetches nothing.
 >
 > - The Library directory and everything that is read from it belongs to the operator or `root` and is not writable by group or others.
-> - A Library inside the mountpoint of a mounted Space is refused, because every host that can write to the Space could change what the operator's other Nodes run.
-> - Symlinks and special files are refused. Paths are printable ASCII without `\`, and no two paths of one directory differ only by case. `.git` and `.DS_Store` are left out at every level.
+> - A Library inside the mountpoint of a mounted Space is refused, after links in its path are resolved, because every host that can write to the Space could change what the operator's other Nodes run.
+> - Symlinks and special files are refused. Paths are printable ASCII without `\`, and no two paths of one directory differ only by case. `.git` and `.DS_Store` are left out at every level, before any other rule applies.
 >
 > **Skills** follow the Agent Skills specification: `name` is 1–64 characters of `a-z`, `0-9` and single inner hyphens, and `description` is 1–1,024 characters. The frontmatter is a YAML mapping without duplicate or merge (`<<`) keys. A skill may contain more than instructions, so these are refused, although some harness accepts them:
 >
@@ -422,7 +422,7 @@ Add to the table:
 >
 > | Command | Effect |
 > |---|---|
-> | `check` | Validate the Library and print its digest, its skills, every command, URL, header name and credential, where each harness gets them, and what deserves a look. Contacts nothing |
+> | `check` | Validate the Library and print its digest, its skills, every command, URL, header name and credential, where each harness gets them, and what deserves a look. Contacts no other host |
 > | `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
 > | `detach` | Remove it |
 > | `status` | State of each named Node, or of every paired one |
@@ -838,7 +838,7 @@ What the documentation does not say, or says elsewhere:
 - Claude Code passes `${V}` on as text if `V` is not set, so the adapters write `${V:-}`.
 - Grok Build also replaces `$V` without braces in `args`, and prints the result in `grok mcp doctor`.
 - Antigravity CLI replaces neither `${V}` nor `$V` in `env`, but passes its environment on to a stdio server. That is enough for the launcher.
-- OpenCode 1 reads `mcp.servers` like version 2. Version 2 reads nothing else, and ignores servers directly under `mcp`.
+- OpenCode 1 and 2 both read `mcp.servers`, and also servers directly under `mcp`. The first `opencode mcp list` of version 2 can answer "No MCP servers configured" while its background service still starts, so the check repeats it.
 - The background service of OpenCode 2 used the old value of a credential after a client with a new one had connected.
 - Grok Build did not load the plugin directory for Claude Code, so it does not start the servers twice.
 
