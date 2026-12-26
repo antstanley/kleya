@@ -178,8 +178,9 @@ impl NodeProviderClient {
         };
         format!(
             "kleya-node-{provider} could not read the request, so it is probably of another \
-             version than this kleya.{optional} Run: kleya node provider update {provider}. If you built \
-             kleya yourself, build the plugin from the same commit. The plugin says: {message}"
+             version than this kleya.{optional} Run: kleya node provider update {provider}. If \
+             you built kleya yourself, build the plugin from the same commit. The plugin says: \
+             {message}"
         )
     }
 
