@@ -16,7 +16,10 @@ use kleya_core::{
         encode::encode_user_data,
         render::{render as render_devbox, BootstrapVars},
     },
-    limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX, SPACE_STOP_TIMEOUT_SECONDS},
+    limits::{
+        MALLOC_ARENAS_VARIABLE, NODE_PROGRAMS_MEMORY_PERCENT, SPACE_MALLOC_ARENAS_MAX,
+        SPACE_STOP_TIMEOUT_SECONDS,
+    },
     remote::Enrollment,
 };
 use node_core::{NodeDaemonConfig, NodeKind, NodeLaunchSpec, NodeReadinessProbe};
@@ -117,6 +120,46 @@ chmod 0755 /usr/local/libexec/kleyad-unconfirmed
     );
 }
 
+/// The service that runs all programs of the Node, and the slice that limits their memory.
+///
+/// With `Delegate=memory`, `kleya-noded` gives each session a control group of its own. A process
+/// that the kernel ends there does not stop the service (`OOMPolicy=continue`).
+fn append_noded_units(out: &mut String) {
+    let _ = write!(
+        out,
+        r"
+cat >/etc/systemd/system/kleya.slice <<'SLICE_UNIT'
+[Unit]
+Description=Programs of the Kleya Node
+
+[Slice]
+MemoryMax={NODE_PROGRAMS_MEMORY_PERCENT}%
+SLICE_UNIT
+
+cat >/etc/systemd/system/kleya-noded.service <<'NODED_UNIT'
+[Unit]
+Description=Kleya remote compute execution capability daemon
+After=network-online.target kleyad.service
+Wants=kleyad.service
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+ExecStart=/opt/kleya/bin/kleya-noded serve --system-node --config /etc/kleya/noded.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target
+NODED_UNIT
+",
+    );
+}
+
 fn append_systemd_units(out: &mut String, spaces_enabled: bool) {
     out.push_str(
         r"cat >/etc/systemd/system/kleyad.service <<'KLEYAD_UNIT'
@@ -143,26 +186,9 @@ MemoryMax=50%
 [Install]
 WantedBy=multi-user.target
 KLEYAD_UNIT
-
-cat >/etc/systemd/system/kleya-noded.service <<'NODED_UNIT'
-[Unit]
-Description=Kleya remote compute execution capability daemon
-After=network-online.target kleyad.service
-Wants=kleyad.service
-
-[Service]
-User=ec2-user
-WorkingDirectory=/home/ec2-user
-ExecStart=/opt/kleya/bin/kleya-noded serve --system-node --config /etc/kleya/noded.json
-Restart=on-failure
-RestartSec=5s
-TimeoutStopSec=10s
-
-[Install]
-WantedBy=multi-user.target
-NODED_UNIT
 ",
     );
+    append_noded_units(out);
     if spaces_enabled {
         let _ = write!(
             out,
@@ -436,6 +462,12 @@ mod tests {
         assert!(script.contains("ExecStart=/opt/kleya/bin/kleyad serve"));
         assert!(script.contains("ExecStart=/opt/kleya/bin/kleya-noded serve"));
         assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
+        let noded = script.split("NODED_UNIT").nth(1).unwrap();
+        assert!(noded.contains("\nSlice=kleya.slice\nDelegate=memory\nOOMPolicy=continue\n"));
+        let slice = script.split("SLICE_UNIT").nth(1).unwrap();
+        assert!(slice.ends_with("\n[Slice]\nMemoryMax=85%\n"), "{slice}");
+        // `kleyad` and the daemons of Spaces stay outside.
+        assert_eq!(script.matches("\nSlice=").count(), 1);
         assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(script.contains("systemctl start --no-block kleyad.service kleya-noded.service"));
 

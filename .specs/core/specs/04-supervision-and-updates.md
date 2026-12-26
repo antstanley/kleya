@@ -1,6 +1,6 @@
 # 04 — Capability Supervision and Atomic Updates
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** core
 
 `kleyad` owns binary verification, atomic replacement, probation rollback for itself, and lifecycle supervision for pluggable capability binaries installed alongside it in `/opt/kleya/bin/` (Linux Nodes) or `~/.local/bin/` / beside `kleya` (workstations).
 
@@ -13,7 +13,8 @@ On Linux Nodes, each component runs as its own unprivileged systemd unit owned b
 | Unit | Binary | Restart / failure behavior |
 |---|---|---|
 | `kleyad.service` | `/opt/kleya/bin/kleyad` | Always enabled; `MemoryMax=50%`; `RuntimeDirectoryPreserve=restart`; `ExecStartPre=/usr/local/libexec/kleyad-restore`, `ExecStopPost=/usr/local/libexec/kleyad-unconfirmed` |
-| `kleya-noded.service` | `/opt/kleya/bin/kleya-noded` | Enabled when `nodes` capability is active; restarts independently and re-registers `kleya/node/1` on `kleyad.sock` |
+| `kleya-noded.service` | `/opt/kleya/bin/kleya-noded` | Enabled when `nodes` capability is active; restarts independently and re-registers `kleya/node/1` on `kleyad.sock`; `Slice=kleya.slice`, `Delegate=memory`, `OOMPolicy=continue`, so that a lack of memory in [one session](../../nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) does not stop it |
+| `kleya.slice` | None | `MemoryMax=85%` for `kleya-noded` and all programs that it starts. `kleyad` and `kleya-spaced` are outside |
 | `kleya-spaced@<space>.service` | `/opt/kleya/bin/kleya-spaced` | Per-Space template unit, never enabled; `kleyad` starts it when a controller attaches the Space, and when `kleyad` starts while the Space has a [local store](../../spaces/specs/05-loopback-nfs-and-recovery.md#retained-local-store); `Restart=on-failure`; survives `kleyad` and `kleya-noded` restarts and upgrades without dropping its `127.0.0.1` NFSv3 mount |
 
 ### Rights to control units

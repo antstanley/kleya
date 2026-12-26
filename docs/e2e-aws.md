@@ -102,6 +102,23 @@ Restart and rollback of `kleyad` depend on `kleyad.service`, which the automated
    ```
    The command prints both `updated` lines. On the Node, `systemctl show -p MainPID kleyad` is unchanged by the update, and `kleyad.pending` does not exist. Three minutes later the new revision still runs.
 
+## Memory of a launched Node
+
+An automated test covers sessions that use too much memory, with a unit of its own. Check the units of a real Node after each change to them. On an instance with 4 GiB or more:
+
+```bash
+kleya node exec e2e-smoke -- systemctl show kleya-noded -p Slice -p Delegate -p OOMPolicy -p NRestarts
+kleya node exec e2e-smoke -- sh -c 'cat /proc/self/cgroup; cat /sys/fs/cgroup/kleya.slice/memory.max'
+```
+
+The first prints `Slice=kleya.slice`, `Delegate=yes`, `OOMPolicy=continue` and `NRestarts=0`, the second a path that ends in `session-` and 64 digits. Keep `kleya connect e2e-smoke` open in one terminal, and use up the memory of a session in another:
+
+```bash
+kleya node exec e2e-smoke -- bash -c 'tail /dev/zero; echo "the shell goes on after $?"'
+```
+
+It prints `the shell goes on after 137`. The shell in the first terminal still answers, and `NRestarts` is still `0`.
+
 ## Restart rule of a launched Node
 
 A test installs the sudo rule with the lines of the bootstrap script, for a temporary account without other sudo rights, and checks what it allows and refuses. It adds an account, a sudo rule and units and removes them again. Run it on a disposable Amazon Linux 2023 host, as a user with passwordless sudo:

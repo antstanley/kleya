@@ -69,7 +69,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags the instance, its volumes, its network interface and its spot request with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. A new `kleya-service` group gets the same tags with its own name. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
-- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
+- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it. All programs together get [85 % of the memory](#memory).
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
 
 ### Disk size
@@ -314,6 +314,41 @@ kleya connect dev
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
+
+## Memory
+
+On a launched Node, a program that uses too much memory does not take the others down with it:
+
+- All programs together may use 85 % of the memory. The rest is for `kleyad`, `kleya-spaced` and the system.
+- One session may use 80 % of that, which is 68 % of the memory. A session is what one `connect`, `node exec`, `node harness`, `node terminal` or `node apply` starts, with everything that its programs start.
+
+If a session reaches its limit, the kernel ends the process in it that uses the most, usually a compiler or linker. The build then fails with an error that its agent can read. Other sessions go on.
+
+- **Several large sessions.** Two sessions that both use much can reach the 85 % together. The kernel then ends the largest process of all of them.
+- **`/tmp` is memory.** On Amazon Linux 2023, files in `/tmp` count as memory of the session that writes them, and stay after it. Put large ones on the disk, for example with `TMPDIR=/var/tmp`.
+- **Change the 85 %.** `sudo systemctl set-property kleya.slice MemoryMax=90%` on the Node changes it at once, also for programs that run. Sessions that start later get 80 % of the new value.
+
+### Nodes that you set up or launched earlier
+
+`kleya node update` replaces binaries and not systemd units. Without the units below, sessions have no limit, and a lack of memory can stop `kleya-noded` with all its programs. Run this on such a host. It ends running sessions, also the one that you run it in:
+
+```bash
+sudo tee /etc/systemd/system/kleya.slice >/dev/null <<'UNIT'
+[Slice]
+MemoryMax=85%
+UNIT
+sudo mkdir -p /etc/systemd/system/kleya-noded.service.d
+sudo tee /etc/systemd/system/kleya-noded.service.d/sessions.conf >/dev/null <<'UNIT'
+[Service]
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl restart kleya-noded
+```
+
+`journalctl -u kleya-noded` then has the line `each session gets a control group of its own`. If it has `sessions have no memory limit`, the line gives the reason. This needs systemd and cgroup v2. macOS and most containers have no control groups that Kleya can use, so there a program can use up all memory.
 
 ## External terminals (`TerminalAdapter`)
 

@@ -87,6 +87,12 @@ kleya node configure dev machine.json
 kleya node apply dev job.json
 ```
 
+### Memory on a Node
+
+On a launched Node, each session may use 68 % of the memory, and all programs together 85 %. At the limit the kernel ends the largest process of the session with `SIGKILL`, usually a compiler or linker, and the others go on. If a build on a Node fails with `signal: 9` or status `137`, repeat it with fewer jobs (for example `cargo build -j 4`), not unchanged. Put large temporary files on the disk with `TMPDIR=/var/tmp`: where `/tmp` is a `tmpfs`, as on Amazon Linux 2023, its files count as memory until they are deleted.
+
+Hosts set up by hand and Nodes launched before this need two systemd files first, see `docs/nodes.md#memory` in the repository. Installing them restarts `kleya-noded` and ends all sessions, so ask the user.
+
 ### Copy files (resumable BLAKE3)
 
 Prefix the path on the Node with `:` (exactly one of `SOURCE` or `DEST` takes `:`):

@@ -30,6 +30,10 @@ The error also gives the exit status of a `kleyad` that stopped at once.
 
 `kleyad.service` may use at most half of the Node's memory. If `journalctl -u kleyad` contains `Failed with result 'oom-kill'`, `kleyad` exceeded that limit, and systemd started it again after five seconds. `systemctl show kleyad -p Result -p NRestarts` shows `Result=oom-kill` only until then, and afterwards the number of restarts. Open connections were lost, and mounted Spaces kept running. Transfers that a slow reader holds up use the most memory, up to 136 MiB for each connection. On a small instance, run fewer of them at once or choose a larger instance type.
 
+### All programs on a Node ended at once
+
+If `journalctl -u kleya-noded` contains `Failed with result 'oom-kill'`, memory ran out and systemd stopped `kleya-noded` with every program that it had started. A Node launched with this version gives each session [a limit of its own](nodes.md#memory), so only the session that uses too much loses a process. [Add the units](nodes.md#nodes-that-you-set-up-or-launched-earlier) to an older Node or one that you set up yourself.
+
 ### `cannot accept a local client; trying again`
 
 A daemon logs this warning when it cannot accept a connection on one of its local sockets, and tries again within a second. Existing sessions are not affected. If it repeats, the process has most likely run out of file descriptors. Compare `ls /proc/<PID>/fd | wc -l` with `grep 'open files' /proc/<PID>/limits` on Linux, or `lsof -p <PID> | wc -l` with `launchctl limit maxfiles` on macOS. Then raise the limit (`LimitNOFILE=` in a systemd unit, `ulimit -n` in a shell) and restart the daemon.

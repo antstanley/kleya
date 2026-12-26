@@ -210,8 +210,8 @@ async fn files_in_memory_count_for_the_session_that_writes_them() {
     let service = Service::start().await;
     let other = service.host.begin_run(&["cat"]).await;
     let file = format!("/dev/shm/{}", service.unit);
-    let fill = format!("dd if=/dev/zero of={file} bs=1M count=200 2>/dev/null; echo $?");
-    let ended = service.host.sh(&fill).await;
+    let command = format!("dd if=/dev/zero of={file} bs=1M count=200 2>/dev/null; echo $?");
+    let ended = service.host.sh(&command).await;
     let size = fs::metadata(&file).unwrap().len();
     fs::remove_file(&file).unwrap();
     // The files stay when `dd` is gone, so the kernel can end the shell too.
@@ -245,7 +245,7 @@ async fn a_program_that_leaves_its_process_group_stays_in_the_control_group() {
     assert_eq!(host.sh(&format!("kill {pid}")).await.frame, finished(0));
     wait_for("the end", || processes().is_empty()).await;
     assert_eq!(host.sh("true").await.frame, finished(0));
-    assert!(service.sessions().is_empty());
+    assert_eq!(service.sessions(), Vec::<String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -281,7 +281,7 @@ async fn a_daemon_that_is_killed_or_restarted_begins_again() {
             now != "0" && now != daemon && service.group().join("daemon").exists()
         })
         .await;
-        assert!(service.sessions().is_empty());
+        assert_eq!(service.sessions(), Vec::<String>::new());
         drop(running);
         host.wait_until_registered(true).await;
         let ended = host.run(&[BASH[0], BASH[1], GROW]).await;

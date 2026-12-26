@@ -1,6 +1,6 @@
 # 08 — Testing
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 [Workspace CI](../.github/workflows/ci.yml) runs `cargo llvm-cov nextest` across all workspace crates. Default suites use local fixtures and loopback daemons; the [manual AWS procedure](../docs/e2e-aws.md) is separate from automated CI.
 
@@ -13,7 +13,7 @@ Use the smallest test that observes the relevant effect. Distinguish pure domain
 | Tier | Subject | Evidence boundary |
 |---|---|---|
 | Unit | Type constructors, limits, config parsing, crypto, chunking, slice routing, framing | Local invariants and failure branches |
-| Component loopback E2E | `kleya-net` router, `node-daemon` (`loopback_e2e`), `space-daemon` (`daemon_e2e`), `space-nfs` (`nfs_protocol`, `nfs_access`, `nfs_dispatch`, `nfs_disk`, `mutation_ordering`, `kernel_mount`, `kernel_replies`, `linux_mount_vcs`), `space-s3` (mock HTTP S3), `kleya-cli` (`unified_cli`, `space_access`, `space_workspace`) | Real `kleyad` + `kleya-noded` + `kleya-spaced` + `kleya` over `AF_UNIX` + loopback `iroh` + loopback `NFSv3` |
+| Component loopback E2E | `kleya-net` router, `node-daemon` (`loopback_e2e`, `programs`, `memory`), `space-daemon` (`daemon_e2e`), `space-nfs` (`nfs_protocol`, `nfs_access`, `nfs_dispatch`, `nfs_disk`, `mutation_ordering`, `kernel_mount`, `kernel_replies`, `linux_mount_vcs`), `space-s3` (mock HTTP S3), `kleya-cli` (`unified_cli`, `space_access`, `space_workspace`) | Real `kleyad` + `kleya-noded` + `kleya-spaced` + `kleya` over `AF_UNIX` + loopback `iroh` + loopback `NFSv3` |
 | CLI & plugin fixtures | [CLI tests](../crates/kleya-cli/tests/) (`cli_smoke`, `config_roundtrip`, `help`, `build_revision`, `release_names`, `unified_cli`) and [`kleya-node-aws/tests/stdio_binary.rs`](../crates/kleya-node-aws/tests/stdio_binary.rs) | Argument parsing, four-format config round-trip, fake `node-provider/v1` RPC, and stream isolation |
 | AWS emulator | [`crates/kleya-node-aws/tests/floci_node_lifecycle.rs`](../crates/kleya-node-aws/tests/floci_node_lifecycle.rs) | Ignored EC2/SSM/IAM/KMS Node lifecycle, encrypted root EBS, and zero-ingress SG cases |
 | Live AWS | [Manual checks](../docs/e2e-aws.md) | Operator-controlled resource lifecycle |
@@ -22,7 +22,7 @@ Use the smallest test that observes the relevant effect. Distinguish pure domain
 
 - `kleya-cli/tests/`: `cli_smoke.rs`, `config_roundtrip.rs`, `help.rs`, `build_revision.rs`, `release_names.rs` (which reads the manifest named by `KLEYA_DIST_MANIFEST`, and requires it when `CI` is set), `node_revoke.rs` (every outcome of `kleya node revoke` against a scripted and a real local `kleyad`), and `unified_cli.rs` (including full `kleya` → controller `kleyad` → QUIC `kleya/core/1` + `kleya/node/1` → node `kleyad` → `kleya-noded` loopback E2E).
 - `kleya-net` and `kleya-daemon`: post-quantum `kleya/core/1` enrollment, held-dial fairness, ALPN and `route_key` multiplexing, `kleyad-streams.sock` claim-token bridging, handshake channel binding, revision admission, peer roles, revocation, and authenticated `kleyad` update, probation and rollback.
-- `node-daemon`: loopback `kleya/node/1` execution, op-ID replay ring, readiness probes, `.config/` rollback, zstd pipes, PTY resize/cancel, and resumable BLAKE3 file copy.
+- `node-daemon`: loopback `kleya/node/1` execution, op-ID replay ring, readiness probes, `.config/` rollback, zstd pipes, PTY resize/cancel, and resumable BLAKE3 file copy. `programs` starts programs through the binary `kleya-noded`, also after its file was replaced. `memory` runs that binary with `sudo systemd-run` in a transient slice of 128 MiB. It fails in CI if `sudo` without a password, systemd or cgroup v2 is missing, and skips with a message elsewhere.
 - `space-core`, `space-s3`, `space-nfs`, `space-daemon`: hybrid `mldsa65-ed25519` + `ML-KEM-768` + `BLAKE3` crypto, FastCDC + `.spack` `Range` hydration, S3 `412` fencing/quarantine, pure-Rust `NFSv3`/`MOUNTv3` + Linux `mount -t nfs` `git worktree`/`jj workspace`, owner-only access and teardown through the kernel clients of Linux and macOS, `route_key` multi-Space isolation, `CapabilityControl` enrollment, and `kleyad` restart survival.
 
 ### Floci
@@ -38,6 +38,7 @@ The separate `floci` job in [ci.yml](../.github/workflows/ci.yml) starts Floci a
 - Release client tests inspect the loopback TLS `ClientHello` to confirm TLS 1.3-only `supported_versions` and an `X25519MLKEM768` key share, and verify `blake3.sum` digest checks with zero SHA-256 fallback.
 - Compare the [release binary table](cli/specs/02-capability-lifecycle.md#release-binaries) with `dist manifest`, and run `kleya update` against a loopback release that uses the package archive names: every installed binary is replaced, and a release that lacks one is refused with every file unchanged.
 - Exercise `kleya-noded` end-to-end over a real loopback `kleyad` capability bus (`kleyad.sock` + `kleyad-streams.sock`), verifying `paired-controller-only` enforcement, 4,096-entry op-ID replay rejection, stream-arrival start semantics, zstd pipe flushing, PTY resize/cleanup, a `Resize` that arrives in two parts around the end of its process, and resumable BLAKE3 file copy. Interrupt the read of a frame at each of its bytes, and check that the next read returns the whole frame.
+- Verify that a lack of memory stays inside one session: one that grows, or fills a `tmpfs`, loses a process while another and the daemon go on; a process that has left its process group stays in the control group; empty groups are removed; and the daemon begins again in an empty group after a restart and after `SIGKILL`. No test can use up the memory of the machine.
 - Exercise `node-provider/v1` stdio JSON-RPC dispatch against a deterministic fake plugin binary (covering `DescribeProvider`, `Launch`, `WaitRunning`, `List`, `Describe`, `Terminate`, `FindByNonce`, `EnrollmentPreflight`, `EnrollmentSeal`, SIGINT `Cancel`, oversized-frame rejection, and untrusted-permission plugin refusal) plus Floci integration tests inside `kleya-node-aws` (verifying encrypted root EBS mappings and zero-ingress security group).
 - Exercise the EC2 calls of `kleya-node-aws` against a fake that rejects unexpected calls (`ec2_requests`): snapshots of the request of each market, the tags of each resource, a lost reply, capacity and quota errors, and a termination with every state of its spot request and a failure of each call. Check that a disk, market or `spot_type` that is not possible makes no call.
 - Exercise `enroll-provider/v1` (`kleya-enroll-aws`) with mock IMDSv2/KMS fixtures confirming zero cloud SDKs in `kleyad` and rejection of mismatched instance IDs or KMS key IDs.

@@ -1,6 +1,6 @@
 # 03 — Process I/O, Compression and Terminal Lifecycle
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** nodes
 
 `kleya-noded` supervises foreground `exec`, `harness`, and interactive login shell processes over role-tagged `UnixStream` bridges from `kleyad`.
 
@@ -17,15 +17,58 @@
 
 ---
 
+## Control groups and memory
+
+On Linux with cgroup v2, `kleya-noded` puts each session into a control group of its own. A session here is what one `Run`, `Shell`, `Terminal` or `Apply` request starts, with everything that these programs start themselves.
+
+```text
+kleya.slice                      MemoryMax=85%
+└── kleya-noded.service          Delegate=memory, OOMPolicy=continue
+    ├── daemon                   kleya-noded itself
+    ├── session-<op-ID>          one session, memory.max=80% of the above
+    └── session-<op-ID>
+```
+
+**How it gets there.** `Delegate=memory` lets the unprivileged `kleya-noded` make groups below its own and set their limits. It needs no `sudo` and no call to systemd. At its start it moves itself into `daemon`, because a group with processes of its own cannot divide memory among its children. It does so only if the group was delegated to it: the group has the mark of systemd (`user.delegate`), or belongs to the user of `kleya-noded` below one that does not. Write access alone is not enough, because systemd takes back what it has not delegated. A program is started through `kleya-noded` itself, which enters the group of the session and then replaces itself by the program. No process of the session is therefore ever outside the group.
+
+**When memory runs out.** The kernel ends one process, the one that uses the most. It does not end the whole session, so an agent whose build lost its linker goes on and can read the error. An agent that itself uses more than each compiler of its build can be the one that is ended. A build in a session of its own rules that out.
+
+| What is used up | Where the kernel looks for a process |
+|---|---|
+| The limit of a session | In that session only |
+| The 85 % for all programs of the Node | In all sessions. It takes at least two that use much, because one alone reaches its own limit first. The process that is ended is usually of the session that grew, but can be of another with a larger process. Only limits that together stay below the 85 % rule that out |
+| The memory of the whole machine | Everywhere, but programs of sessions first |
+
+The last row holds because each program starts with an `oom_score_adj` of at least `SESSION_OOM_SCORE_ADJ` (500), and the daemons of Kleya with 0. On Linux it also applies where there are no control groups. The 15 % outside of the slice are for the kernel, `kleyad`, `kleya-spaced` and the system. Edits in a Space depend on the two daemons, and a program that writes to the mount can only go on if `kleya-spaced` has memory.
+
+**Limits.** A session may use `SESSION_MEMORY_PERCENT` (80) percent of the tightest `memory.max` above it, or of the memory of the machine if that is less. On a launched Node that is 68 % of the memory, and at least 17 % stay for the other sessions. `kleya-noded` computes it when the session starts. The page cache counts as memory, but the kernel gives it up before it ends a process.
+
+**Files in memory.** Files in `/tmp` count as memory where that is a `tmpfs`, as on Amazon Linux 2023. Ending a process does not free them, so a session that fills `/tmp` can lose one process after the other. The limit of the session keeps that inside it. The files stay after the session, and then count for all programs together until somebody deletes them.
+
+**Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs without a limit, and `kleya-noded` logs the reason once. If the group of one session cannot be made although others could, that session starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
+
+**End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. A stop or restart of `kleya-noded.service` ends everything that is left.
+
+---
+
 ## Assumptions and open questions
 
 **Assumptions**
 
 - Process-group termination manages cooperative tools and harnesses; deliberate daemonization remains outside this lifecycle guarantee.
+- The kernel chooses by memory use and `oom_score_adj`. Kleya has no say beyond the latter.
+- A program can lower its `oom_score_adj` to that of `kleya-noded`, change the limit of its own session and move itself to the group of another one. It then still counts for the 85 %. All programs of a Node run as the same user, who is one trust boundary, so the groups protect against accidents and not against malice.
 
 **Decisions**
 
 - *Keep compression inside `kleya-noded` and `kleya` CLI, not `kleyad`.* **Let `kleyad` bridge raw bytes while capabilities choose framing and zstd compression.** Keeps `kleyad` minimal and avoids double-compressing already-compressed `.spack` or `zstd` streams.
+- *Way to a control group.* **Delegation to `kleya-noded`.** A transient scope of the system manager needs root for each session, and Amazon Linux 2023 has no `polkit` that could give that right alone. The manager of the user needs lingering and a second bus, and starts programs outside of the unit that the operator looks at.
+- *One process, not the session.* **`memory.oom.group` stays 0.** The largest process is mostly a compiler or linker, and the agent that started it can use fewer jobs. Ending the session would lose the work of hours for the fault of one command.
+- *Usual limit of a session.* **80 % of what all programs may use.** Without one, a single build that grows can cost another session its largest process, and a full `/tmp` can end all of them. Two large builds at once can still reach the 85 % together. A limit that rules this out for any number of sessions would be too small for one build.
+- *The common limit is a unit of systemd.* **`kleya.slice`, not a group that `kleya-noded` limits.** It also covers `kleya-noded` itself, can hold further units, and `systemctl set-property kleya.slice MemoryMax=…` changes it while programs run.
+- *`oom_score_adj` of programs, not of the daemons.* **Raise the former.** Raising needs no right, so it also works in containers, on hosts set up by hand and after a mere update.
+- *Sessions end with `kleya-noded`.* **No `KillMode=process`.** systemd 252 cannot start a process in a group that already divides its memory, so a restart with programs left would fail with `219/CGROUP`.
+- *Processes that leave their process group.* **They live on, as before.** Terminal servers and build daemons are started this way on purpose.
 
 **Open questions**
 
