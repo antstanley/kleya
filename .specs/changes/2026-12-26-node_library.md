@@ -2,7 +2,7 @@
 
 **Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Target:** nodes, cli
 
-An operator will define a Library once: a directory with a manifest of skills, MCP servers and plugins, and a lock file with a digest of every file. `kleya library attach` and `kleya launch --library` will send it to Nodes over `kleya/node/1`. `kleya-noded` will install it at user level for Claude Code, Codex, OpenCode, Grok Build, Cursor CLI and Antigravity CLI, record what it wrote, and report drift. Secrets of MCP servers will be delivered from existing session presets and stay in memory.
+An operator will define a Library once: a directory with a manifest of skills, MCP servers and plugins. `kleya library attach` and `kleya launch --library` will send it to Nodes over `kleya/node/1`. `kleya-noded` will install it at user level for Claude Code, Codex, OpenCode, Grok Build and Antigravity CLI, record what it wrote, and report drift. Secrets of MCP servers will be delivered separately from existing session presets, and Kleya will write none of them to disk.
 
 ---
 
@@ -18,15 +18,16 @@ Skills and plugins now have vendor-neutral formats that most harnesses read, and
 
 | Canonical page | Nature of change |
 |---|---|
-| Adds `.specs/nodes/specs/06-library.md` | The whole feature: manifest, harness support, lock, attach, status, credentials and limits |
+| Adds `.specs/nodes/specs/06-library.md` | The whole feature: manifest, harness support, bundle, attach, status, credentials and limits |
 | [`01-domain-model.md`](../01-domain-model.md) | Add `LibraryName` |
+| [`architecture-principles.md`](../architecture-principles.md) | Name the new module and user page in the workspace layout |
 | [`nodes/README.md`](../nodes/README.md) | List the new page |
 | [`nodes/specs/00-overview.md`](../nodes/specs/00-overview.md) | Add a goal and a non-goal |
 | [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Add three requests, stream role `9` and the control requests of `kleya-noded` |
 | [`nodes/specs/02-machine-and-jobs.md`](../nodes/specs/02-machine-and-jobs.md) | Refuse a machine document that conflicts with the Library |
 | [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | Add the `kleya library` group, its commands and exit codes |
 | [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | Attach the Library during a launch |
-| [`02-cli-surface.md`](../02-cli-surface.md) | Add `kleya library` and the options of `kleya launch` |
+| [`02-cli-surface.md`](../02-cli-surface.md) | Add `kleya library`, the options of `kleya launch`, JSON output and SIGINT |
 | [`03-configuration.md`](../03-configuration.md) | Add `default_library` |
 | [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Add the Library to the order of a launch |
 | [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | Add `mcp-<name>` presets and delivery to `kleya-noded` |
@@ -47,26 +48,22 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > **Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** nodes
 >
-> A **Library** is a named set of skills, MCP servers and plugins that an operator defines once and attaches to Nodes. `kleya` validates and pins it, and `kleya-noded` installs it for every supported coding harness. The types are in [`canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json).
+> A **Library** is a named set of skills, MCP servers and plugins that an operator defines once and attaches to Nodes. `kleya` validates and packs it, and `kleya-noded` installs it for every supported coding harness. The types are in [`canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json).
 >
 > ---
 >
 > ## Manifest
 >
-> A Library is a directory with a `library.toml`, a `library.lock` and any local contents. `kleya library` finds `<name>` at `~/.config/kleya/libraries/<name>/`, or below `KLEYA_LIBRARIES_DIR` if that is set. An argument that contains `/` is the path of such a directory. The directory can be a Git repository that several operators share.
+> A Library is a directory with a `library.toml` and its contents. A `<LIBRARY>` argument that contains `/` is the path of such a directory. Any other is a name and means `~/.config/kleya/libraries/<name>/`, whose manifest must carry the same `name`.
 >
 > ```toml
 > version = 1
+> name = "team"
 > # Optional. Default: every harness in "Supported harnesses".
-> harnesses = ["claude-code", "codex", "opencode", "grok", "cursor"]
+> harnesses = ["claude-code", "codex", "opencode", "grok"]
 >
-> [skills.review]                         # a directory beside library.toml
+> [skills.review]                         # one skill, or a directory of skills
 > path = "skills/review"
->
-> [skills.release]                        # a directory in a Git repository
-> git = "https://github.com/example/agent-skills"
-> ref = "v1.4.0"
-> subdir = "skills/release"
 >
 > [mcp.docs]                              # Streamable HTTP
 > url = "https://mcp.example.com/docs"
@@ -79,8 +76,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > env = { LOG_LEVEL = "warn", ISSUES_TOKEN = { credential = "github", variable = "GH_TOKEN" } }
 >
 > [plugins.deploy]                        # an Agent Plugins package
-> git = "https://github.com/example/deploy-plugin"
-> ref = "v0.3.0"
+> path = "plugins/deploy"
 > omit = ["hooks"]
 >
 > [plugins.deploy.mcp.deployment-api]     # settings for one server of the plugin
@@ -89,16 +85,32 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > | Item | Meaning |
 > |---|---|
-> | `[skills.<label>]` | A directory with a `SKILL.md`, or a directory whose immediate children have one. The skill's `name` decides where it is installed; the label only names the entry |
-> | `[mcp.<name>]` | One MCP server: either `command` with `args`, `env` and `cwd`, or `url` with `headers` and `bearer`. `cwd` is relative to the home directory of the Node |
-> | `[plugins.<label>]` | A directory with a `plugin.json` |
-> | `harnesses` on a server | Limits this server to some of the Library's harnesses |
+> | `[skills.<label>]` | `path` is a directory with a `SKILL.md`, or one whose immediate children have one. The skill's `name` decides where it is installed; the label only names the entry |
+> | `[mcp.<name>]` | One MCP server: either `command` with `args`, `env` and `cwd`, or `url` with `headers` and `bearer`. `cwd` is relative to the home directory of the Node. Without it, the harness decides |
+> | `[plugins.<label>]` | `path` is a directory with a `plugin.json` |
+> | `[plugins.<label>.mcp.<server>]` | Adds credentials, `harnesses` or `floating` to a server of the plugin. A name that the plugin does not have, or a variable or header that it already sets, is an error |
+> | `harnesses` on a server | Limits this server to some of the Library's harnesses. Any other harness is an error |
 >
 > `library.toml` rejects unknown fields and duplicate keys. Two items that would install a skill or a server of the same name are an error. The name `kleya-library` is reserved.
 >
-> Skills follow the Agent Skills specification: `name` is 1–64 characters of `a-z`, `0-9` and single inner hyphens, and `description` is 1–1,024 characters. A skill that breaks the specification fails validation.
+> **Literals.** A literal in `command`, `args`, `env`, `cwd`, `url` or `headers` that contains `{{`, `{env:`, `{file:`, or a `$` followed by `{`, `_` or a letter is refused, because some harnesses expand it and others do not. In the files of a plugin, `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` are allowed. Literals contain no control characters. A `url` has no user name, password or fragment, and `http://` is accepted for a loopback host only.
 >
-> A literal in `args`, `env`, `cwd`, `url` or `headers` that contains `${`, `{{`, `{env:` or `{file:` is refused, because some harnesses expand it and others do not. Only the placeholders of a plugin are allowed, in its own files.
+> ## Contents
+>
+> All contents are files below the Library directory. To use a skill or plugin from a Git repository, the operator puts it there, as a copy, a subtree or a submodule. Kleya fetches nothing.
+>
+> - The Library directory and everything that is read from it belongs to the operator or `root` and is not writable by group or others.
+> - A Library inside the mountpoint of a mounted Space is refused, because every host that can write to the Space could change what the operator's other Nodes run.
+> - Symlinks and special files are refused. Paths are printable ASCII without `\`, and no two paths of one directory differ only by case. `.git` and `.DS_Store` are left out at every level.
+>
+> **Skills** follow the Agent Skills specification: `name` is 1–64 characters of `a-z`, `0-9` and single inner hyphens, and `description` is 1–1,024 characters. The frontmatter is a YAML mapping without duplicate or merge (`<<`) keys. A skill may contain more than instructions, so these are refused, although some harness accepts them:
+>
+> | In a skill | Reason |
+> |---|---|
+> | Any file or directory whose name begins with `.` | With a `.claude-plugin/plugin.json`, Claude Code loads the skill as a plugin and runs its hooks and MCP servers at the start of a session, without a question |
+> | The frontmatter field `hooks` | Claude Code runs these commands |
+>
+> `kleya library check` names every other frontmatter field that the specification does not have, every `allowed-tools`, every body that contains `` !` `` (a command that Claude Code runs when it loads the skill), and every `agents/openai.yaml` (which can declare MCP servers to Codex). These are accepted, because they take effect only once the skill is used.
 >
 > ## Neutral plugin
 >
@@ -106,15 +118,15 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > | Part of the package | Treatment |
 > |---|---|
-> | `skills/` | Each skill is installed under its own name |
-> | `mcp.json`, `stdio` and `streamable-http` | Each server is installed under its own name |
-> | `${PLUGIN_ROOT}`, `${PLUGIN_DATA}` | Replaced by absolute paths on the Node, and set in the environment of the plugin's stdio servers |
+> | `skills/` | Each skill is installed under its own name, by the same rules as above |
+> | `mcp.json`, `stdio` and `streamable-http` | Each server is installed under its own name, which must be a `LibraryServerName` |
+> | `${PLUGIN_ROOT}`, `${PLUGIN_DATA}` | Replaced by absolute paths on the Node in `args`, `env` and `cwd`, and set in the environment of the plugin's stdio servers |
 > | `mcp.json`, `sse` | No common support. Refused unless `omit` lists `mcp.<server>` |
 > | `hooks.json` | No common support. Refused unless `omit` lists `hooks` |
-> | `extensions` and client-specific directories | Refused unless `omit` lists `extensions` |
-> | Any other entry at the root | Shipped with the package. `kleya library check` names it as unused |
+> | An `extensions` field, or a root directory with a `.` in its name | Belongs to one client. Refused unless `omit` lists `extensions`; then it is not sent |
+> | Any other entry at the root | Sent with the package. `kleya library check` names it |
 >
-> A package with only a client-specific manifest, such as `.claude-plugin/plugin.json`, is not a neutral plugin. Its `skills/` directory can be used as a `[skills.<label>]` source, and its MCP servers are declared in `library.toml`.
+> An `omit` entry that matches nothing is an error. A package with only a client-specific manifest, such as `.claude-plugin/plugin.json`, is not a neutral plugin. Its `skills/` directory can be used as a `[skills.<label>]` path, and its MCP servers are declared in `library.toml`.
 >
 > ## Supported harnesses
 >
@@ -126,153 +138,167 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | `codex` | `~/.agents/skills/<name>/` | `[mcp_servers.<name>]` in `~/.codex/config.toml` |
 > | `opencode` | `~/.agents/skills/<name>/` | `mcp.servers.<name>` in `~/.config/opencode/opencode.json` or `opencode.jsonc` |
 > | `grok` | `~/.agents/skills/<name>/` | `[mcp_servers.<name>]` in `~/.grok/config.toml` |
-> | `cursor` | `~/.agents/skills/<name>/` | `mcpServers.<name>` in `~/.cursor/mcp.json` |
 > | `antigravity` | `~/.agents/skills/<name>/` | `mcpServers.<name>` in `~/.gemini/config/mcp_config.json` |
 >
-> `~/.agents/skills/` is written for every Library, so any other harness that reads the shared location gets the skills too, but no MCP servers. `kleya library check` states this limit.
+> `~/.agents/skills/` is written for every Library. Any other harness that reads this shared location gets the skills too, but no MCP servers, and `kleya library check` states this limit. Only the user-level configuration is written. A project's own configuration is never touched, and where a harness lets a project override the user level, it still does.
 >
-> Only the user-level configuration is written. A project's own configuration is never touched, and where a harness lets a project override the user level, it still does.
+> | Harness | stdio server | Streamable HTTP server | Header with a credential |
+> |---|---|---|---|
+> | `claude-code` | `type = "stdio"`, `command`, `args`, `env` | `type = "http"`, `url`, `headers` | `${V:-}` |
+> | `codex` | `command`, `args`, `env`, `env_vars` | `url`, `http_headers`, `env_http_headers` | `V` in `env_http_headers` |
+> | `opencode` | `type = "local"`, `command` (with the arguments), `environment` | `type = "remote"`, `url`, `headers`, and `oauth = false` if there is a credential | `{env:V}` |
+> | `grok` | `command`, `args`, `env` | `url`, `headers` | `${V:-}` |
+> | `antigravity` | `command`, `args`, `env` | `serverUrl`, `headers` | Refused |
 >
-> | Feature | claude-code | codex | opencode | grok | cursor | antigravity |
-> |---|---|---|---|---|---|---|
-> | stdio, Streamable HTTP, fixed headers | Yes | Yes | Yes | Yes | Yes | Yes |
-> | Credential in `env` | `${X}` | `env_vars` | `{env:X}` | `${X}` | `${env:X}` | Refused |
-> | Credential in a header or `bearer` | `${X}` | `env_http_headers` | `{env:X}` | `${X}` | `${env:X}` | Refused |
-> | `cwd` | Wrapper | Yes | Yes | Wrapper | Wrapper | Yes |
+> `V` is a [variable of the Library](#credentials-for-mcp-servers). *Refused* means that validation fails, on the operator's machine and before any Node is contacted, until the server's `harnesses` leaves that harness out. Nothing is dropped without an entry in the manifest that says so.
 >
-> *Wrapper* means that the server is started as `/bin/sh -c 'cd "$1" && shift && exec "$@"' sh <cwd> <command> <args>`. A plugin's command that begins with `./` becomes an absolute path, and its server starts in the plugin's root unless it says otherwise. *Refused* means that validation fails, on the operator's machine and before any Node is contacted, until the server's `harnesses` leaves that harness out. Nothing is dropped without an entry in the manifest that says so.
+> **Launcher.** A stdio server with a credential or a `cwd` is started through `/bin/sh -c <script> sh [<cwd>] <command> <args>…`, in the same form for every harness:
 >
-> ## Sources, lock and digest
+> ```sh
+> if printenv V >/dev/null; then export NAME="$(printenv V)"; fi; # once for each credential
+> cd "$1" && shift && exec "$@"                                   # without cwd: exec "$@"
+> ```
 >
-> | Source | Fields | Pinned by |
-> |---|---|---|
-> | Local directory | `path`, below the Library directory | BLAKE3 tree digest |
-> | Git | `git` (`https://` or `ssh://`, no password), `ref`, optional `subdir` | Commit ID and BLAKE3 tree digest |
+> The script never contains `$V`, because Grok Build replaces that by the value before the shell sees it. The secret would then appear in the process list and be run as shell text. The comments above are not part of the script. For `codex`, `env_vars` lists each `V`, since Codex passes no other variables on. A plugin's command that begins with `./` becomes an absolute path. Its `cwd` is the plugin's root unless its `mcp.json` names another directory below the root or below `${PLUGIN_DATA}`.
 >
-> `kleya library lock` resolves every item, reads its files and writes `library.lock`. The tree digest covers the path, size, executable bit and BLAKE3 digest of each file. Symlinks, submodules, special files, Git LFS pointers and paths that are absolute, contain `..`, differ only by case or are not UTF-8 are refused.
+> ## Bundle and digest
 >
-> Git items are read with the operator's `git` from a bare repository, without a checkout, hooks or the `ext` transport, and without a password prompt. `kleya` keeps the files in `~/.cache/kleya/library/<tree digest>/` and checks the digest whenever it reads them.
+> `kleya` packs the Library into one **bundle**: the length of the index as four bytes, big-endian, the index (`LibraryIndex` as canonical JSON), and the bytes of each file in the order of the index. The **Library digest** is the BLAKE3 digest of the bundle. It covers every skill, plugin file and server definition, so two Nodes with the same digest were given the same Library. File times, owners and `library.toml` itself are not part of it.
 >
-> Contents are never fetched by the Node. The controller sends a **bundle**: an index (`LibraryIndex`, canonical JSON of at most 1 MiB) followed by the bytes of each file in the order of the index. The **Library digest** is the BLAKE3 digest of the index, which names the digest of every file. Two Nodes with the same Library digest have the same bytes. `library.lock` records it.
+> The index lists each file with its path, size and executable bit. Its paths are `skills/<name>/…` and `plugins/<label>/…`.
 >
-> A Library is **locked** if `library.toml`, the local contents and `library.lock` agree. Commands that contact a Node refuse a Library that is not. A changed file or a moved Git tag therefore reaches a Node only after `kleya library lock` and `kleya library attach`. Without `--update`, `lock` keeps the commit of each Git item whose entry has not changed.
->
-> A server's command often fetches a program when it starts. The program must then be pinned in `args`:
+> A server's command often fetches a program when it starts. The program must then be pinned in `args`, or Nodes with one digest could run different programs:
 >
 > | Command | Requirement |
 > |---|---|
 > | `npx`, `bunx`, `pnpm dlx` | The package has an exact version (`name@1.2.3`) |
 > | `uvx`, `pipx run` | The package has an exact version (`name==1.2.3` or `name@1.2.3`) |
-> | `docker run`, `podman run` | The image has a digest (`@sha256:…`) |
+> | `docker run`, `podman run` | An argument ends with an image digest (`@sha256:` and 64 hexadecimal digits) |
 >
-> `floating = true` on a server lifts this and is shown by `check`, `lock` and `show`. An exact version does not pin the dependencies of a package. For identical bytes, a plugin ships the server and starts it as `./bin/<name>`.
+> The package is the value of each `--package`, `-p`, `--from` or `--spec`, or if there is none, the first argument after the subcommand that does not begin with `-`. If Kleya finds no pinned package this way, the server is refused unless it sets `floating = true`, which `check` shows. This prevents accidents. It does not see through a shell script or another launcher, and an exact version does not pin the dependencies of a package. For identical bytes, a plugin contains the server and starts it as `./bin/<name>`.
 >
 > ## Attach
 >
-> A Node has at most one Library. Attaching another replaces it. `library-attach` carries the index and, if the Node does not have this digest, the files on a `LIBRARY` stream. `kleya-noded` does the following. From step 3 on, it holds the lock that also protects the machine settings, so an upload does not hold up other work.
+> A Node has at most one Library. Attaching another replaces it. `kleya` sends the bundle on a `LIBRARY` stream. `kleya-noded` reads all of it, checks its size and digest, and applies the rules for index, literals, paths and skills again. Then it takes the lock that also protects the machine settings:
 >
-> 1. Check the index and every limit, and run the same validation as the controller.
-> 2. Write the files to a temporary directory (`0700`; files `0600`, or `0700` if executable), and check the size and digest of each.
-> 3. Finish or roll back an interrupted change, and rename the directory to `<state_dir>/library/<digest>/`.
-> 4. Render every adapter, and compare the result with the ownership record and the files on disk. Stop here with a report for `--dry-run`, for a conflict, or if nothing differs.
-> 5. Write the intended state to `pending-library.json`, then the files and entries, each by an atomic rename, then `library.json`. Remove the journal and the contents of the previous digest.
+> 1. Finish an [interrupted change](#interrupted-changes).
+> 2. Render every adapter, and compare the result with the ownership record and the files on disk. Stop here with a report for `--dry-run`, for a conflict, or if nothing differs.
+> 3. Unpack the bundle into a private temporary directory and rename it to `<state_dir>/library/<digest>/`.
+> 4. Write the intended ownership record to `pending-library.json`, then each file and configuration file by an atomic rename, remove owned items that the new Library does not have, and write `library.json`. Remove the journal.
+> 5. Remove all stored contents except those of this digest and the one before it, which running servers may still use.
 > 6. Look up the command of each stdio server.
 >
-> If a write fails, the previous state is restored. If `kleya-noded` stops in the middle, the next request rolls the change forward, or back if that fails, before it does anything else.
+> Files get mode `0600`, or `0700` if executable, and new directories `0700`. A configuration file that exists keeps its mode.
 >
-> **Ownership.** `library.json` records each file that Kleya wrote with its digest and mode, and each configuration entry with the digest of its value. Two shapes are written:
+> ### Ownership
 >
-> - *Owned directory* — a skill, or the plugin directory for `claude-code`. The files are copies, because not every harness documents that it follows symlinks.
-> - *Merged entry* — one key for each server in a file that also holds the user's settings. All other keys, comments and the formatting stay as they are. A file that does not parse, and an OpenCode directory with both `opencode.json` and `opencode.jsonc`, is a conflict.
+> `library.json` records what Kleya wrote:
 >
-> A harness may write its configuration file at the same time. `kleya-noded` reads the file again right before the rename and starts the merge again if it changed, at most `LIBRARY_MERGE_ATTEMPTS_MAX` times. A rollback merges the previous entries back and does not restore the whole file.
+> - *Files* of a skill or of the plugin directory for `claude-code`, each with its digest and mode. They are copies, because not every harness documents that it follows symlinks. A file that Kleya did not write, such as a cache of a script, is neither a change nor removed.
+> - *Entries*, one for each server in a file that also holds the user's settings, with the value of each field that Kleya wrote. Harnesses keep approvals and switches in the same entry. Fields that Kleya did not write are kept by an update and are not a change. If the entry is removed, they go with it.
+> - *Containers*: directories, configuration files and parent tables that Kleya created. `detach` removes them if they are empty.
 >
-> **Conflicts.** These refuse the whole attach, and nothing is changed:
+> Merging changes only the entry. All other values and comments stay, in their order. A harness may write its configuration file at the same time. `kleya-noded` therefore reads the file again right before the rename and starts the merge again if it changed, at most `LIBRARY_MERGE_ATTEMPTS_MAX` times, and then fails with `Failed`. A write that falls between this last look and the rename is lost, and a harness that writes back an old copy removes the entry, which `status` then reports. Neither can be prevented without a lock that the harnesses share.
+>
+> ### Conflicts
+>
+> A conflict refuses the whole attach, and nothing is changed:
 >
 > | Situation | With `--force` |
 > |---|---|
-> | A skill directory or server entry of the same name exists and Kleya did not write it | Refused |
-> | `RemoteMachine.files` manages the file, or its `env` moves a harness's configuration (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`) | Refused |
+> | A file or a server entry that Kleya would write exists, and Kleya did not write it, even if it is equal | Refused |
+> | A configuration file does not parse, has duplicate keys, is larger than `LIBRARY_CONFIG_BYTES_MAX`, or has something other than a table where the servers belong. OpenCode has both `opencode.json` and `opencode.jsonc` | Refused |
+> | `RemoteMachine.files` manages the file, or its `env` sets `HOME`, `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `GROK_HOME` | Refused |
 > | A path leads through a symlink | Refused |
 > | Something that Kleya wrote was changed or removed since | Overwritten |
 >
-> `kleya node configure` refuses a machine document that would cause the second conflict. Otherwise the machine settings and the Library do not depend on each other, and configuring one keeps the other.
+> `kleya node configure` refuses a machine document that would cause the third conflict. Otherwise the machine settings and the Library do not depend on each other, and configuring one keeps the other.
 >
-> **Detach.** Kleya removes the files and entries that it owns, then the directories and files that it created if they are empty, then the stored contents, plugin data and credentials. If an owned item was modified, `detach` removes nothing and names it. `--force` removes modified items as well. An item that is already gone is no obstacle.
+> ### Interrupted changes
+>
+> If a write fails, `kleya-noded` puts back what the ownership record of the previous state says, from the stored contents, and answers with `Failed`. If it stops in the middle, the next request of any kind first carries the pending change out, or puts the previous state back if that fails. An item that by then is neither in the old nor in the new state was edited by someone else. It is left as it is, and `status` reports it as `modified`. A rollback merges entries and never restores a whole configuration file. If recovery fails, the journal stays. Library requests then answer with `Failed` until it succeeds, and all other requests go on.
+>
+> ### Detach
+>
+> Kleya removes the files and entries that it owns, then the containers that are empty, then the stored contents, plugin data and credentials. If an owned item was modified, `detach` removes nothing and names it. `--force` removes modified items as well. An item that is already gone is no obstacle, and a Node without a Library is a success.
 >
 > A plugin's `${PLUGIN_DATA}` is `<state_dir>/library/data/<label>/`. It survives an update and is deleted when the plugin leaves the Library. A running harness keeps the servers that it started. Most harnesses read a changed Library only when they start.
 >
 > ## Status and drift
 >
-> `library-status` compares the disk with the ownership record and changes nothing. `kleya library status` adds the comparison with the lock on the operator's machine:
+> `library-status` compares the disk with the ownership record and changes nothing except to finish an interrupted change. `kleya library status` compares the digest of the Node with the Library on the operator's machine: the one that is named, or else the one in `~/.config/kleya/libraries/` with the name that the Node reports.
 >
 > | State | Meaning |
 > |---|---|
-> | `current` | The Node has the locked digest, and every item is as written |
-> | `outdated` | The Node has another digest of this Library, or a newer `kleya-noded` would write it differently |
-> | `drifted` | An item was changed or removed on the Node. Takes precedence over `outdated` |
-> | `unknown` | The Node has a Library that this machine has no lock for |
+> | `drifted` | An item was changed or removed on the Node |
+> | `outdated` | The Node has another digest or another Library, or a newer `kleya-noded` would write it differently |
+> | `current` | The Node has this digest, and every item is as written |
+> | `unknown` | The Node has a Library that this machine does not have, or whose copy here is invalid |
 > | `none` | No Library is attached |
 > | `unreachable` | The Node did not answer within `LIBRARY_STATUS_TIMEOUT_SECONDS` |
 >
-> The report names at most `LIBRARY_REPORT_ITEMS_MAX` items and gives the total. Status detects accidents and edits. It does not prove anything about a Node whose user account is hostile, because the harness runs under the same account as `kleya-noded`.
+> The first state that applies counts. The report names at most `LIBRARY_REPORT_ITEMS_MAX` items and gives the total. Status detects accidents and edits. It does not prove anything about a Node whose user account is hostile, because the harness runs under the same account as `kleya-noded`. It also does not say whether a harness has loaded or switched off a server.
 >
 > ## Credentials for MCP servers
 >
-> `library.toml` never holds a secret. It names a [session preset](../11-credentials-and-sso.md#session-provider-contract) and one of its variables. A literal value is refused for the headers `Authorization`, `Proxy-Authorization` and `Cookie`, and for any header or environment variable whose last words are `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, in any case and with `-` or `_` between words.
+> `library.toml` never holds a secret. It names a [session preset](../11-credentials-and-sso.md#session-provider-contract) and one of its variables. A literal value is refused for the headers `Authorization`, `Proxy-Authorization` and `Cookie`, and for any header, environment variable or URL query parameter whose last words are `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, in any case and with `-` or `_` between words. `args` are not checked. They show in the process list and must not hold a secret.
 >
-> `kleya library creds sync NAME --node HANDLE` runs the `describe` step for each preset, asks for consent on the terminal, runs `issue`, and sends the packet to `kleya-noded` in `CoreFrame::CapabilityControl` over `kleya/core/1`, which has a post-quantum key exchange. The question names the Node, each server with its command or URL, each variable and the expiry. `--creds` on `kleya library attach` and `kleya launch` does the same after the attach.
+> `kleya library creds sync LIBRARY --node HANDLE` runs the `describe` step for each preset, asks for consent on the terminal, and runs `issue`. It sends the packet to `kleya-noded` in `CoreFrame::CapabilityControl` over `kleya/core/1`, which has a post-quantum key exchange. Before the first question, it lists the Node, each server with its command or URL, and the preset and variable that it gets. The expiry is known only after `issue` and is printed at the end.
 >
 > - `kleya-noded` keeps the values in memory only and wipes them at expiry, on `creds revoke`, on detach, when another digest is attached, and when it stops. No request returns them.
-> - The packet names the Library digest. A Node with another digest refuses it, so a changed server never receives a secret that was approved for an earlier one.
-> - The values are environment variables of programs started with `kleya node harness`, `kleya node terminal` and the shell of `kleya connect`. `kleya node exec` and jobs do not get them.
-> - Configuration files hold only the reference that the harness expands. A stdio variable keeps its name. A header is delivered as `KLEYA_MCP_<SERVER>__<HEADER>`, in upper case with `_` for `-`, and includes `Bearer ` for `bearer`. Two headers of one server that give the same name are refused.
-> - Two servers cannot use one variable name for different sources. Names that Kleya sets (`HOME`, `USER`, `LANG`, `PATH`) and the variables of the `agent` preset are refused, because a harness would use the latter for its own login.
+> - The packet names the Library digest. `kleya-noded` refuses it if it has another one, so a changed server does not receive a secret that was approved for an earlier one.
+> - Each value has a variable of its own: `KLEYA_MCP_<SERVER>__<NAME>`, in upper case with `_` for `-`, where `<NAME>` is the environment variable or header of the server. `bearer` is the header `Authorization`, with `Bearer ` in the value. Two names of one server that give the same variable are refused. Values with control characters are refused.
+> - These variables are set for programs started with `kleya node harness`, `kleya node terminal` and the shell of `kleya connect`. `kleya node exec` and jobs do not get them. No other name is set, so a harness, `gh` or `git` does not take a secret of a server for its own login.
+> - Files hold only the name of the variable. A server without its value starts without it, and `status` names what is missing.
 >
-> A program gets the values that are present when it starts. After an expiry, the operator runs `creds sync` and restarts the harness.
+> A program gets the values that are present when it starts. After an expiry, the operator runs `creds sync` and restarts the harness. A process in the background, such as a terminal multiplexer, keeps its old values. So does the background service of OpenCode 2, which starts the servers and outlives the harness: `opencode service stop` ends it.
 >
-> **What a Node can leak.** Every process of the harness, including each MCP server and each command that the agent runs, can read all delivered values. A credential must therefore be limited in scope and time. `kleya node revoke` cannot take values back from a Node that ignores it; they end at their expiry, or when their issuer revokes them.
+> ## What a hostile party can do
+>
+> | Party | Can | Cannot |
+> |---|---|---|
+> | An MCP server, a skill's script or an agent on the Node | Read every value delivered to that Node, also from the environment of a harness or from the memory of `kleya-noded`, replace or wipe them through the control socket, and change the installed files. All of these run as one user | Reach another Node, or the operator's keyring, through the Library |
+> | A hostile Node | Keep the values until they expire, and report any state | Change the Library, or get a secret without the operator's consent |
+> | The author of a skill or plugin that the operator adds | Run code on every Node that has the Library, once an agent uses the skill or a harness starts the server | Hide a hook, a server or a client-specific plugin from `check` and the refusals above |
+> | Someone with a stolen grant or token | Use it until its issuer ends it | Get more than its scope |
+>
+> A credential must therefore be limited in scope and time. That a job or `kleya node exec` does not get the values prevents accidents and is no protection. `kleya node revoke` cannot take values back from a Node that ignores it.
 >
 > ## Missing programs
 >
-> Kleya installs no harness and no runtime. After an attach and for each status, `kleya-noded` looks up the command of every stdio server on the `PATH` that harnesses get. A command that is missing or not executable is reported with its server. The Library stays attached, because a job or the operator may add the program later.
->
-> ## Reviewing what a Library runs
->
-> A skill is a set of instructions that an agent follows, and an MCP server is a program that runs with the rights of the development user. `kleya library lock` therefore prints what changed before it writes: added, removed and changed files by item, the old and new commit, and every command, URL, header name and credential. `--dry-run` prints it without writing. The digests prove that the Node has what was locked, not that the contents are harmless.
+> Kleya installs no harness and no runtime. After an attach and for each status, `kleya-noded` looks up the command of every stdio server on the `PATH` that harnesses get. A server whose command is missing or not executable is reported. The Library stays attached, because a job or the operator may add the program later.
 >
 > ## Outside the scope
 >
 > - Hooks, subagents, commands, rules, output styles, language servers and every other harness setting.
 > - Project-level configuration, and configuration that belongs to `root`.
 > - Installing harnesses, runtimes or MCP servers, and running a registry or marketplace.
+> - Fetching skills or plugins from Git, npm or an OCI registry.
 > - OAuth logins of remote MCP servers. The harness runs them, and its tokens stay in its own files on the Node.
-> - Several Libraries on one Node, a Library that includes another, and npm or OCI packages as sources.
+> - Several Libraries on one Node, and a Library that includes another.
 > - Sending a Library through a Space.
 >
 > ## Limits
 >
 > | Constant | Value | Purpose |
 > |---|---|---|
-> | `LIBRARY_BYTES_MAX` | `67_108_864` | Sum of the file sizes of one Library (64 MiB) |
-> | `LIBRARY_FILE_BYTES_MAX` | `33_554_432` | One file (32 MiB) |
+> | `LIBRARY_BUNDLE_BYTES_MAX` | `16_777_216` | Bundle, which is held in memory (16 MiB) |
+> | `LIBRARY_INDEX_BYTES_MAX` | `1_048_576` | Index in the bundle |
 > | `LIBRARY_FILES_MAX` | `4_096` | Files in one Library |
 > | `LIBRARY_PATH_BYTES_MAX` | `256` | Path of a file in the index |
-> | `LIBRARY_INDEX_BYTES_MAX` | `1_048_576` | Index; the limit of `Payload` |
-> | `LIBRARY_MANIFEST_BYTES_MAX` | `262_144` | `library.toml`, and `library.lock` |
+> | `LIBRARY_MANIFEST_BYTES_MAX` | `262_144` | `library.toml`, `plugin.json` and `mcp.json`, each |
 > | `LIBRARY_SKILLS_MAX` | `128` | Skills, including those of plugins |
 > | `LIBRARY_SERVERS_MAX` | `32` | MCP servers, including those of plugins |
 > | `LIBRARY_PLUGINS_MAX` | `32` | Plugins |
-> | `LIBRARY_CREDENTIAL_VALUES_MAX` | `32` | Variables in one packet |
-> | `LIBRARY_CREDENTIAL_BYTES_MAX` | `32_768` | Serialized packet; fits `IPC_FRAME_BYTES_MAX` after base64 |
-> | `LIBRARY_CONFIG_BYTES_MAX` | `1_048_576` | Harness configuration file that Kleya edits |
+> | `LIBRARY_CREDENTIAL_VALUES_MAX` | `32` | Variables in one packet, and credentials in one Library |
+> | `LIBRARY_CONTROL_BYTES_MAX` | `32_768` | Serialized `NodeControlRequest`; fits `IPC_FRAME_BYTES_MAX` after base64 |
+> | `LIBRARY_CONFIG_BYTES_MAX` | `1_048_576` | Harness configuration file that Kleya edits, before and after |
 > | `LIBRARY_REPORT_ITEMS_MAX` | `64` | Items named in one report |
 > | `LIBRARY_MERGE_ATTEMPTS_MAX` | `4` | Attempts to merge into a file that changes |
 > | `LIBRARY_STATUS_NODES_MAX` | `8` | Nodes that one `status` asks at a time |
 > | `LIBRARY_STATUS_TIMEOUT_SECONDS` | `10` | Limit for each Node in `status` |
-> | `LIBRARY_GIT_TIMEOUT_SECONDS` | `120` | Limit for one `git` command |
 >
-> Compile-time assertions: `LIBRARY_FILE_BYTES_MAX <= LIBRARY_BYTES_MAX`, `LIBRARY_INDEX_BYTES_MAX == FILE_MAX`, and `LIBRARY_CREDENTIAL_BYTES_MAX.div_ceil(3) * 4 < IPC_FRAME_BYTES_MAX`.
+> A Library above a limit is `ConfigInvalid` (2), on the operator's machine and in the answer of a Node. Compile-time assertions: `LIBRARY_INDEX_BYTES_MAX < LIBRARY_BUNDLE_BYTES_MAX`, and `LIBRARY_CONTROL_BYTES_MAX.div_ceil(3) * 4 + 16_384 < IPC_FRAME_BYTES_MAX`, which leaves 16 KiB for the bus request around it.
 >
 > ---
 >
@@ -281,19 +307,25 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > **Assumptions**
 >
 > - The harnesses read the user-level locations listed under [Supported harnesses](#supported-harnesses).
-> - The harness runs as the development user, with the home directory that `kleya-noded` uses.
+> - The harness runs as the development user, with the home directory that `kleya-noded` uses. The Node has `/bin/sh` and `printenv`.
 >
 > **Decisions**
 >
 > - *One format for all harnesses.* **Skills in the Agent Skills format, plugins in the Agent Plugins format, and MCP servers in Kleya's own table.** The first two are published, vendor-neutral formats. No such format covers credentials for MCP servers.
 > - *Take plugins apart.* **Install the skills and servers of a plugin, not the plugin.** Harnesses differ in how they install plugins and in what they load from them, while all of them load skills and MCP servers.
 > - *Built-in adapters.* **Pure functions in `node-core`, not data files or a third plugin tier.** The harnesses differ in format, placeholders and file ownership, which a table does not cover, and a separate process would get write access to the home directory for little gain.
+> - *An adapter needs a check with the real program.* **No harness is listed before its adapter has started a stdio and an HTTP server in it.** Documentation left out behavior that decides whether a secret leaks.
+> - *No adapter for the older Cursor CLI.* **Its users get the skills.** Its vendor calls `cursor-agent` the legacy CLI and names Grok Build as the successor, which has an adapter.
 > - *Fail instead of dropping.* **Validation refuses what a selected harness cannot express.** The operator records an exception in the manifest, where a reviewer sees it.
-> - *Push over `kleya/node/1`.* **Not through a Space.** Every Node has this path, and one path is enough for at most 64 MiB.
+> - *Local files only.* **No Git sources, no lock file and no cache.** The digest already ties a Node to exact bytes. A lock file beside the contents could be changed by whoever changes the contents, and Git shows the difference to a reviewer.
+> - *Not from a mounted Space.* **Refuse it.** A Node with write access could otherwise reach every other Node of the operator.
+> - *One bundle of 16 MiB.* **Send all of it on each attach.** A typical set of skills is below 1 MiB, and one payload with one digest needs no partial states. Larger programs come from a package registry or `kleya node copy`.
+> - *Push over `kleya/node/1`.* **Not through a Space.** Every Node has this path.
 > - *Separate from `RemoteMachine`.* **Own store, journal and requests.** `RemoteMachine` replaces whole files below `.config/`, while a Library writes outside it and merges into files of the user.
 > - *No replacement of the user's items.* **`--force` covers only what Kleya wrote.** An operator can rename an item in the Library, but Kleya cannot restore a lost one.
-> - *Credentials as environment variables.* **Not a Kleya process between the harness and its servers.** Such a process could give each server only its own secret, but it would have to carry HTTP for remote servers and run for as long as the harness.
-> - *Copies, not symlinks.* **Each skill is written up to twice.** Only some harnesses document that they follow symlinks.
+> - *Own fields, not whole entries.* **A field that a harness adds is no drift.** Codex, for example, stores tool approvals in the entry of the server.
+> - *Credentials as environment variables.* **Not a Kleya process between the harness and its servers.** Such a process could give each server only its own secret, but it would have to carry HTTP for remote servers and run for as long as the harness, and programs of the same user could still read its memory.
+> - *Copies, not symlinks.* **Each skill is written twice if `claude-code` is selected.** Only some harnesses document that they follow symlinks.
 >
 > **Open questions**
 >
@@ -303,15 +335,24 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 
 > | `LibraryName` | `^[a-z][a-z0-9-]{0,31}$`, not `kleya-library` | 32 | [model/primitives.rs](../../crates/kleya-core/src/model/primitives.rs) |
 
+### `.specs/architecture-principles.md` → Workspace layout (Add)
+
+In the tree, below `src/session.rs` of `kleya-cli` and below `nodes.md` of `docs`:
+
+> ```text
+> │       ├── src/library.rs           # library check / attach / detach / status / creds flows
+> │   ├── library.md                   # skills, MCP servers and plugins on Nodes
+> ```
+
 ### `.specs/nodes/README.md` → page table (Add)
 
-> | [`specs/06-library.md`](#specsnodesspecs06-librarymd-add-new-page) | Library of skills, MCP servers and plugins: manifest, harness support, lock, attach, drift and MCP credentials |
+> | [`specs/06-library.md`](#specsnodesspecs06-librarymd-add-new-page) | Library of skills, MCP servers and plugins: manifest, harness support, bundle, attach, drift and MCP credentials |
 
 ### `.specs/nodes/specs/00-overview.md` → Goals and Non-goals (Add)
 
 Goal 6:
 
-> 6. Give every coding harness on every chosen Node the same skills and MCP servers from one pinned definition (see [`06-library.md`](#specsnodesspecs06-librarymd-add-new-page)).
+> 6. Give every coding harness on every chosen Node the same skills and MCP servers from one definition (see [`06-library.md`](#specsnodesspecs06-librarymd-add-new-page)).
 
 Non-goals:
 
@@ -329,11 +370,11 @@ Becomes:
 
 Add to the role table:
 
-> | `9` (`LIBRARY`) | Controller → Node | `LibraryIndex` (`<= 1 MiB`), then the files in its order if `content` is set, as one zstd level 1 stream |
+> | `9` (`LIBRARY`) | Controller → Node | Library bundle (`<= 16 MiB`) |
 
 Add after the role table:
 
-> A `library-*` request is answered with `NodeFrame::Library`, which carries a `LibraryReport`, or with `Invalid` or `Failed`. `Invalid` covers a bad index or content, and `content: false` for a digest that the Node does not have, unless it is a dry run. A request that is refused because of conflicts or changed items gets a `Library` frame with `changed: false` that names them in the state `conflict`, `modified` or `missing`. `library_env` in `run` adds the [credentials of the Library](#specsnodesspecs06-librarymd-add-new-page) to the environment of the program. `kleya node harness` sets it and `kleya node exec` does not.
+> A `library-*` request is answered with `NodeFrame::Library`, which carries a `LibraryReport`, or with `Invalid` or `Failed`. `Invalid` means that the bundle breaks a rule or does not match its size or digest. A request that is refused because of conflicts or changed items gets a `Library` frame with the outcome `refused`, which names them in the state `conflict`, `modified` or `missing`. After a `Library` frame of any outcome, the session can take another request. `library_env` in `run` adds the [credentials of the Library](#specsnodesspecs06-librarymd-add-new-page) to the environment of the program. `kleya node harness` sets it and `kleya node exec` does not. `shell` and `terminal` always add them.
 
 ### `.specs/nodes/specs/01-protocol-and-readiness.md` → Replay protection, start semantics and readiness (Modify)
 
@@ -343,13 +384,13 @@ Current text:
 
 Becomes:
 
-> only when its first controller stream arrives (`MACHINE`, `JOB`, `INPUT`, `STORE`, or `LIBRARY`); `Fetch` and `library-status` change nothing on the Node and are never recorded as begun, while `Terminal` and `library-detach` carry no controller stream and begin on read.
+> only when its first controller stream arrives (`MACHINE`, `JOB`, `INPUT`, `STORE`, or `LIBRARY`); `Fetch` and `library-status` start nothing on the Node and are never recorded as begun, while `Terminal` and `library-detach` carry no controller stream and begin on read.
 
 ### `.specs/nodes/specs/01-protocol-and-readiness.md` → Control socket (Add)
 
 > ## Control socket
 >
-> `<run>/caps/nodes/default.sock` accepts one `NodeControlRequest` for each connection and answers with a `NodeControlReply`. The paired controller reaches it with `CoreFrame::CapabilityControl` over `kleya/core/1`; on the Node, processes of the same user can connect to it. `health` returns the revision. `library-credentials` stores the values for the attached Library digest and replaces all earlier ones. `library-credentials-revoke` wipes them. No request returns a value.
+> `<run>/caps/nodes/default.sock` accepts one `NodeControlRequest` for each connection and answers with a `NodeControlReply`. The paired controller reaches it with `CoreFrame::CapabilityControl` over `kleya/core/1`. Every process of the same user on the Node can connect to it as well, and `kleya-noded` cannot tell them apart. `health` returns the revision. `library-credentials` stores the values for the attached Library digest and replaces all earlier ones. `library-credentials-revoke` wipes them, and is `ok` if there are none. No request returns a value. A request that is not valid gets `invalid`, and its reason quotes nothing from the request.
 
 ### `.specs/nodes/specs/02-machine-and-jobs.md` → Machine settings (`RemoteMachine`) (Add)
 
@@ -361,7 +402,7 @@ Append to the paragraph:
 
 Add to the table:
 
-> | **Library (local)** | `kleya library list\|show\|check\|lock` | No | None |
+> | **Library (local)** | `kleya library check` | No | None |
 > | **Library (Nodes)** | `kleya library attach\|detach\|status\|creds` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 
 ### `.specs/cli/specs/01-command-tree.md` → Library (Add)
@@ -369,41 +410,36 @@ Add to the table:
 > ## Library
 >
 > ```text
-> kleya library list [--json]
-> kleya library show <LIBRARY> [--json]
 > kleya library check <LIBRARY> [--json]
-> kleya library lock <LIBRARY> [--update [<LABEL>...]] [--dry-run] [--json]
-> kleya library attach <LIBRARY> --node HANDLE... [--dry-run] [--force] [--creds] [--json]
+> kleya library attach <LIBRARY> --node HANDLE... [--dry-run] [--force] [--json]
 > kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
-> kleya library status [--node HANDLE...] [--json]
+> kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
 > kleya library creds sync <LIBRARY> --node HANDLE
 > kleya library creds revoke --node HANDLE
 > ```
 >
+> `<LIBRARY>` is a name or a path (see [Manifest](#specsnodesspecs06-librarymd-add-new-page)).
+>
 > | Command | Effect |
 > |---|---|
-> | `list` | The Libraries of this machine, and whether each is locked |
-> | `show` | The resolved skills, servers and plugins, their pins, and where each harness gets them |
-> | `check` | Validate the manifest and, if it is locked, the contents. Contacts neither a Node nor a Git server |
-> | `lock` | Resolve the sources, print the difference and write `library.lock`. `--update` moves Git items to what their `ref` names now: all, or the labels given |
+> | `check` | Validate the Library and print its digest, its skills, every command, URL, header name and credential, where each harness gets them, and what deserves a look. Contacts nothing |
 > | `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
 > | `detach` | Remove it |
 > | `status` | State of each named Node, or of every paired one |
 > | `creds` | Deliver or wipe the credentials of the MCP servers |
 >
-> `attach` and `detach` treat the Nodes one after another, and a failure does not stop the next. For each Node, stdout gets one line with the outcome and one for each item that is changed, in conflict or has a missing command. `--dry-run` prints the same and changes nothing. If credentials are still needed, stderr names the `creds sync` command. `creds sync` and `--creds` need a terminal for the consent.
+> `attach` and `detach` treat the Nodes one after another, and a failure does not stop the next. For each Node, stdout gets one line with the outcome and one for each item that is changed, in conflict or has a missing command. `--dry-run` prints the same and changes nothing. If credentials are still needed, stderr names the `creds sync` command. `creds sync` needs a terminal for the consent. It refuses a Library whose digest the Node does not report, before the first question.
 >
 > | Situation | Exit |
 > |---|---|
-> | Done, and nothing is left to do | `0` |
+> | Done, and nothing is left to do. Also a `--dry-run` without a conflict | `0` |
 > | `attach`: the Library is in force, but a command is missing or a credential has no value | `1` |
-> | `status`: a Node is not `current`, or has a missing command or credential. A Node in the state `none` counts only if it was named | `1` |
-> | `lock --dry-run`: the lock would change | `1` |
-> | Invalid manifest, stale lock, unsupported item, conflict, or changed items without `--force` | `2` |
+> | `status`: a Node is neither `current` nor `unreachable`, or has a missing command or credential. A Node in the state `none` counts only if it was named | `1` |
+> | Invalid Library, conflict, changed items without `--force`, or another digest at `creds sync` | `2` |
 > | Consent declined | `10` |
-> | The Node or a Git server did not answer, or a write failed | `74` |
+> | A Node did not answer, or a write failed there | `74` |
 >
-> If Nodes end differently, the first of `74`, `2`, `10` and `1` that occurred is the exit code.
+> If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
 
 ### `.specs/cli/specs/03-provisioning-and-orchestration.md` → Cross-capability workflows (Modify)
 
@@ -415,7 +451,13 @@ Becomes:
 
 >   5. Applies `RemoteMachine`, attaches the [Library](#specsnodesspecs06-librarymd-add-new-page), runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly.
 
-In step 1, add "the Library and its lock" to the validated local inputs.
+Current text:
+
+> validates local inputs (`SpaceConfig`, `RemoteMachine`, `RemoteJob`, terminal requirement for `--connect`)
+
+Becomes:
+
+> validates local inputs (`SpaceConfig`, `RemoteMachine`, the Library, `RemoteJob`, terminal requirement for `--connect`)
 
 ### `.specs/02-cli-surface.md` → Subcommands (Modify)
 
@@ -425,17 +467,39 @@ Current text:
 
 Becomes:
 
->              [--machine FILE] [--library LIBRARY | --no-library] [--creds]
+>              [--machine FILE] [--library LIBRARY | --no-library]
 >              [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
 
 Add to the block, after `kleya node revoke`:
 
-> kleya library <list|show|check|lock|attach|detach|status|creds> ...
+> kleya library <check|attach|detach|status|creds> ...
 
 Add below [`kleya node` and `kleya space`](../02-cli-surface.md#kleya-node-and-kleya-space):
 
-> - `kleya library` defines a [Library](#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, and attaches it to paired Nodes. See [Library](#specsclispecs01-command-treemd--library-add).
-> - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. `--creds` needs a Library and a terminal, and asks for the credentials of its MCP servers before the Node is launched and issues them after the attach.
+> - `kleya library` checks a [Library](#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, and attaches it to paired Nodes. See [Library](#specsclispecs01-command-treemd--library-add).
+> - `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. If the Library needs credentials, stderr names the `kleya library creds sync` command.
+
+### `.specs/02-cli-surface.md` → Output conventions (Modify)
+
+Current text:
+
+> and `kleya space members --json` emit `CliEnvelope` list items;
+
+Becomes:
+
+> `kleya space members --json`, and `kleya library attach --json`, `detach --json` and `status --json` emit `CliEnvelope` list items;
+
+Current text:
+
+> `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
+
+Becomes:
+
+> `kleya space verify-commit --json`, `kleya library check --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
+
+### `.specs/02-cli-surface.md` → SIGINT handling (Add)
+
+> SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it.
 
 ### `.specs/03-configuration.md` → Canonical schema (Modify)
 
@@ -458,7 +522,7 @@ Becomes:
 
 > - `default_library`, when present, validates as a `LibraryName` (`^[a-z][a-z0-9-]{0,31}$`, not `kleya-library`). Whether it exists is checked when a launch uses it.
 
-### `.specs/06-launch-and-connect.md` → order of a launch (Modify)
+### `.specs/06-launch-and-connect.md` → Launch ↔ connect chaining (Modify)
 
 Current text:
 
@@ -470,15 +534,17 @@ Becomes:
 
 Append to the paragraph:
 
-> `--library` counts as one of these options. `default_library` does not: with `--no-wait-bootstrap`, it is not attached, and stderr names the `kleya library attach` command. `--enrollment fingerprint` returns before the Node is paired and names that command in both cases. An invalid or unlocked Library fails before anything is launched. A missing command of an MCP server is a warning here and does not change the exit code.
+> `--library` counts as one of these options. `default_library` does not: with `--no-wait-bootstrap`, it is not attached, and stderr names the `kleya library attach` command. `--enrollment fingerprint` returns before the Node is paired and names that command in both cases. An invalid Library fails before anything is launched, also with `--dry-run`. A conflict stops the launch like any failed stage and exits with `2`. A missing command or credential of an MCP server is a warning here and does not change the exit code.
 
 ### `.specs/11-credentials-and-sso.md` → Session provider contract (Modify)
 
 Add to the preset table:
 
-> | `mcp-<name>` | The variables that the Library names for this preset. `<name>` is 1–28 characters of `a-z`, `0-9` and `-` |
+> | `mcp-<name>` | The variables that the Library names for this preset, and no other. `<name>` is 1–28 characters of `a-z`, `0-9` and `-`, and does not begin with `-` |
 
-In the table of built-in sources, add `mcp-<name>` to the eligible presets of `op`, `macos-keychain` and `windows-credential-manager`. The plugin of such a preset is `kleya-auth-mcp-<name>`.
+Add below the table of built-in sources:
+
+> `op`, `macos-keychain` and `windows-credential-manager` are also eligible for `mcp-<name>`, with the identity rules of `agent`. The plugin of such a preset is `kleya-auth-mcp-<name>`. Only a [Library](#specsnodesspecs06-librarymd-add-new-page) uses these presets: `kleya space creds` and the `credential_sources` of a Space refuse them.
 
 Current text:
 
@@ -490,12 +556,13 @@ Becomes:
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
-> - Verify the Library manifest, lock and index at each limit, one below and one above it, and the refusal of every unsupported item, secret literal, placeholder, unpinned command, symlink, submodule and unsafe path. Equal contents give equal digests on Linux and macOS.
-> - Verify the output of each harness adapter with `insta` snapshots of one Library that uses every feature. Merge into configuration files with comments, foreign keys and unusual formatting, and check that attach followed by detach gives back the original bytes.
-> - Verify attach on a loopback Node: a first attach, an unchanged one, an update, a replacement by another Library, a dry run and a detach. Stop `kleya-noded` after each write, and check that the next request ends in the old or the new state and that no user setting is lost.
+> - Verify the Library manifest, index and bundle at each limit, one below and one above it, and the refusal of every unsupported item, secret literal, placeholder, unpinned command, symlink, unsafe path, writable directory and Library in a mounted Space. A skill with a `.claude-plugin` directory or a `hooks` field is refused by `kleya` and by `kleya-noded`. Equal contents give equal digests on Linux and macOS.
+> - Verify the output of each harness adapter with `insta` snapshots of one Library that uses every feature. Run the launcher script with values that contain quotes, `$(…)`, backquotes and spaces, and check that the server gets them unchanged and that no rendered file contains `$` followed by a name.
+> - Merge into configuration files with comments, foreign keys, inline tables and unusual formatting. After attach and detach, the file has its original values and comments. A field that a harness added to an entry survives an update and is no drift.
+> - Verify attach on a loopback Node: a first attach, an unchanged one, an update, a replacement by another Library, a dry run and a detach. Stop `kleya-noded` after each write, and check that the next request ends in the old or the new state, that no user setting is lost, and that a failed recovery does not block `exec`.
 > - Verify every conflict with and without `--force`, a configuration file that a second process writes during the merge, and the two-way refusal between `RemoteMachine` and the Library.
-> - Verify that Library credentials reach `harness`, `terminal` and `connect`, but not `exec`, jobs, files, logs, reports or error messages, and that they are gone after expiry, revocation, detach, another digest and a restart. A packet for another digest is refused.
-> - Verify that `kleya launch` attaches the Library between machine settings and the job, that it refuses an unlocked one before it calls the provider, and that a launch that does not wait names the command instead.
+> - Verify that Library credentials reach `harness`, `terminal` and `connect`, but not `exec`, jobs, files, logs, reports or error messages, and that they are gone after expiry, revocation, detach, another digest and a restart. A packet for another digest or above its limit is refused, and one at the limit passes through both `kleyad`.
+> - Verify that `kleya launch` attaches the Library between machine settings and the job, that it refuses an invalid one before it calls the provider, and that a launch that does not wait names the command instead.
 
 ---
 
@@ -538,8 +605,8 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
 ```json
 {
   "$defs": {
-    "HarnessId": {"$comment": "New.", "enum": ["claude-code", "codex", "opencode", "grok", "cursor", "antigravity"]},
-    "SkillName": {"$comment": "New.", "type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
+    "HarnessId": {"$comment": "New.", "enum": ["claude-code", "codex", "opencode", "grok", "antigravity"]},
+    "SkillName": {"$comment": "New.", "type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
     "LibraryServerName": {"$comment": "New.", "type": "string", "maxLength": 32, "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
     "LibraryLabel": {"$comment": "New. Key of a skill or plugin entry.", "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
     "EnvName": {"$comment": "New.", "type": "string", "maxLength": 128, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
@@ -554,48 +621,29 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
         "variable": {"$ref": "#/$defs/EnvName"}
       }
     },
-    "LibrarySource": {
-      "$comment": "New. A manifest entry's origin. The tables of the manifest that use it reject other fields.",
-      "oneOf": [
-        {"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256}}, "not": {"anyOf": [{"required": ["git"]}, {"required": ["ref"]}, {"required": ["subdir"]}]}},
-        {"type": "object", "required": ["git", "ref"], "properties": {"git": {"type": "string", "pattern": "^(https|ssh)://", "maxLength": 1024}, "ref": {"type": "string", "minLength": 1, "maxLength": 256}, "subdir": {"type": "string", "minLength": 1, "maxLength": 256}}, "not": {"required": ["path"]}}
-      ]
-    },
     "LibraryServer": {
       "$comment": "New. http is accepted for a loopback host only. bearer excludes an Authorization header.",
       "oneOf": [
-        {"type": "object", "additionalProperties": false, "required": ["command"], "properties": {"command": {"type": "string", "minLength": 1, "maxLength": 256}, "args": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 4096}}, "env": {"type": "object", "maxProperties": 64, "propertyNames": {"$ref": "#/$defs/EnvName"}, "additionalProperties": {"anyOf": [{"type": "string", "maxLength": 4096}, {"$ref": "#/$defs/CredentialRef"}]}}, "cwd": {"type": "string", "minLength": 1, "maxLength": 256}, "floating": {"type": "boolean", "default": false}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}},
-        {"type": "object", "additionalProperties": false, "required": ["url"], "properties": {"url": {"type": "string", "pattern": "^https?://", "maxLength": 2048}, "headers": {"type": "object", "maxProperties": 32, "propertyNames": {"$ref": "#/$defs/HeaderName"}, "additionalProperties": {"anyOf": [{"type": "string", "maxLength": 4096}, {"$ref": "#/$defs/CredentialRef"}]}}, "bearer": {"$ref": "#/$defs/CredentialRef"}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}}
+        {"type": "object", "additionalProperties": false, "required": ["command"], "properties": {"command": {"type": "string", "minLength": 1, "maxLength": 256}, "args": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 4096}}, "env": {"type": "object", "propertyNames": {"$ref": "#/$defs/EnvName"}, "additionalProperties": {"anyOf": [{"type": "string", "maxLength": 4096}, {"$ref": "#/$defs/CredentialRef"}]}, "maxProperties": 64}, "cwd": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "floating": {"type": "boolean", "default": false}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["url"], "properties": {"url": {"type": "string", "pattern": "^https?://", "maxLength": 2048}, "headers": {"type": "object", "propertyNames": {"$ref": "#/$defs/HeaderName"}, "additionalProperties": {"anyOf": [{"type": "string", "maxLength": 4096}, {"$ref": "#/$defs/CredentialRef"}]}, "maxProperties": 32}, "bearer": {"$ref": "#/$defs/CredentialRef"}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}}
       ]
     },
     "LibraryManifest": {
       "$comment": "New. library.toml, shown as JSON.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["version"],
+      "required": ["version", "name"],
       "properties": {
         "version": {"const": 1},
+        "name": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"},
         "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}},
-        "skills": {"type": "object", "default": {}, "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"$ref": "#/$defs/LibrarySource", "unevaluatedProperties": false}},
-        "mcp": {"type": "object", "default": {}, "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"$ref": "#/$defs/LibraryServer"}},
-        "plugins": {"type": "object", "default": {}, "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"$ref": "#/$defs/LibrarySource", "properties": {"omit": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^(hooks|extensions|mcp\\..+)$"}}, "mcp": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": [], "properties": {"env": {"type": "object", "propertyNames": {"$ref": "#/$defs/EnvName"}, "additionalProperties": {"$ref": "#/$defs/CredentialRef"}}, "headers": {"type": "object", "propertyNames": {"$ref": "#/$defs/HeaderName"}, "additionalProperties": {"$ref": "#/$defs/CredentialRef"}}, "bearer": {"$ref": "#/$defs/CredentialRef"}, "floating": {"type": "boolean", "default": false}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}}}}, "unevaluatedProperties": false}}
-      }
-    },
-    "LibraryLock": {
-      "$comment": "New. library.lock, shown as JSON. manifest is the digest of the bytes of library.toml, digest the Library digest.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["version", "manifest", "digest", "skills", "plugins"],
-      "properties": {
-        "version": {"const": 1},
-        "manifest": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"},
-        "digest": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"},
-        "skills": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["tree"], "properties": {"commit": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"}, "tree": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}}}},
-        "plugins": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["tree"], "properties": {"commit": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"}, "tree": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}}}}
+        "skills": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["path"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}}}, "default": {}},
+        "mcp": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"$ref": "#/$defs/LibraryServer"}, "maxProperties": 32, "default": {}},
+        "plugins": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["path"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "omit": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^(hooks|extensions|mcp\\..+)$"}}, "mcp": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": [], "properties": {"env": {"type": "object", "propertyNames": {"$ref": "#/$defs/EnvName"}, "additionalProperties": {"$ref": "#/$defs/CredentialRef"}}, "headers": {"type": "object", "propertyNames": {"$ref": "#/$defs/HeaderName"}, "additionalProperties": {"$ref": "#/$defs/CredentialRef"}}, "bearer": {"$ref": "#/$defs/CredentialRef"}, "floating": {"type": "boolean", "default": false}, "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}}}}}}}, "maxProperties": 32, "default": {}}
       }
     },
     "LibraryIndex": {
-      "$comment": "New. Skills and plugins map to their root among the files. Object keys and files are sorted by bytes and the JSON has no whitespace, so equal content gives equal bytes. plugin names the plugin of a server, whose command may then start with ./ and whose args, env and cwd may use its placeholders.",
+      "$comment": "New. First part of the bundle. skills maps each skill to its directory, skills/<name> or plugins/<label>/skills/<name>. harnesses is written out, also for a server that names none in the manifest. Object keys, files, plugins and harnesses are sorted by bytes and the JSON has no whitespace, so equal content gives equal bytes. plugin names the plugin of a server, whose command may then start with ./ and whose args, env and cwd may use its placeholders.",
       "type": "object",
       "additionalProperties": false,
       "required": ["version", "name", "harnesses", "skills", "plugins", "servers", "files"],
@@ -603,51 +651,52 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
         "version": {"const": 1},
         "name": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"},
         "harnesses": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/HarnessId"}},
-        "skills": {"type": "object", "maxProperties": 128, "propertyNames": {"$ref": "#/$defs/SkillName"}, "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 256}},
-        "plugins": {"type": "object", "maxProperties": 32, "propertyNames": {"$ref": "#/$defs/LibraryLabel"}, "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 256}},
-        "servers": {"type": "object", "maxProperties": 32, "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["server"], "properties": {"server": {"$ref": "#/$defs/LibraryServer"}, "plugin": {"$ref": "#/$defs/LibraryLabel"}}}},
-        "files": {"type": "array", "maxItems": 4096, "items": {"type": "object", "additionalProperties": false, "required": ["path", "size", "executable", "blake3"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256}, "size": {"type": "integer", "minimum": 0, "maximum": 33554432}, "executable": {"type": "boolean"}, "blake3": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}}}}
+        "skills": {"type": "object", "propertyNames": {"$ref": "#/$defs/SkillName"}, "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "maxProperties": 128},
+        "plugins": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/LibraryLabel"}},
+        "servers": {"type": "object", "propertyNames": {"$ref": "#/$defs/LibraryServerName"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["server"], "properties": {"server": {"$ref": "#/$defs/LibraryServer"}, "plugin": {"$ref": "#/$defs/LibraryLabel"}}}, "maxProperties": 32},
+        "files": {"type": "array", "maxItems": 4096, "items": {"type": "object", "additionalProperties": false, "required": ["path", "size", "executable"], "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -\\[\\]-~]+$"}, "size": {"type": "integer", "minimum": 0, "maximum": 16777216}, "executable": {"type": "boolean"}}}}
+      }
+    },
+    "LibraryPayload": {
+      "$comment": "New. The bundle. blake3 is the Library digest.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "blake3"],
+      "properties": {
+        "size": {"type": "integer", "minimum": 1, "maximum": 16777216},
+        "blake3": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}
       }
     },
     "LibraryItem": {
-      "$comment": "New. item is a path below the home directory, with the entry's key for a merged entry.",
+      "$comment": "New. item is the directory of a skill or the configuration file, below the home directory, and for an entry also # and its key.",
       "type": "object",
       "additionalProperties": false,
       "required": ["item", "state"],
       "properties": {
-        "item": {"type": "string", "minLength": 1, "maxLength": 400},
+        "item": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[ -~]+$"},
         "state": {"enum": ["create", "update", "remove", "modified", "missing", "conflict"]}
       }
     },
     "LibraryReport": {
-      "$comment": "New. stale: this kleya-noded would render the attached Library differently. credentials_needed lists the variables that have no value now.",
+      "$comment": "New. name and digest are those of the Library that is attached when the request ends. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "name",
-        "digest",
-        "changed",
-        "stale",
-        "items",
-        "items_total",
-        "missing_commands",
-        "credentials_needed",
-        "credentials_expire"
-      ],
+      "required": ["name", "digest", "outcome", "stale", "items", "items_total", "missing_commands", "credentials_needed", "credentials_expire"],
       "properties": {
         "name": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"}]},
         "digest": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}]},
-        "changed": {"type": "boolean"},
+        "outcome": {"enum": ["status", "planned", "unchanged", "changed", "refused"]},
         "stale": {"type": "boolean"},
         "items": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/LibraryItem"}},
         "items_total": {"type": "integer", "minimum": 0},
-        "missing_commands": {"type": "array", "maxItems": 32, "items": {"type": "object", "additionalProperties": false, "required": ["server", "command"], "properties": {"server": {"$ref": "#/$defs/LibraryServerName"}, "command": {"type": "string", "maxLength": 256}}}},
-        "credentials_needed": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/EnvName"}},
+        "missing_commands": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/LibraryServerName"}},
+        "credentials_needed": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/LibraryVariable"}},
         "credentials_expire": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]}
       }
     },
+    "LibraryVariable": {"$comment": "New.", "type": "string", "maxLength": 180, "pattern": "^KLEYA_MCP_[A-Z0-9_]+$"},
     "NodeRequest": {
-      "$comment": "Adds library-attach, library-detach and library-status, and library_env to run. content says whether the files follow the index.",
+      "$comment": "Adds library-attach, library-detach and library-status, and library_env to run.",
       "oneOf": [
         {"type": "object", "additionalProperties": false, "required": ["kind", "document"], "properties": {"kind": {"const": "configure"}, "document": {"$ref": "#/$defs/Payload"}}},
         {"type": "object", "additionalProperties": false, "required": ["kind", "document"], "properties": {"kind": {"const": "apply"}, "document": {"$ref": "#/$defs/Payload"}, "script": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Payload"}]}}},
@@ -656,7 +705,7 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
         {"type": "object", "additionalProperties": false, "required": ["kind", "argv"], "properties": {"kind": {"const": "terminal"}, "argv": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteArgv"}}},
         {"type": "object", "additionalProperties": false, "required": ["kind", "path", "zstd"], "properties": {"kind": {"const": "fetch"}, "path": {"type": "string", "minLength": 1}, "resume": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Sum"}]}, "zstd": {"type": "boolean"}}},
         {"type": "object", "additionalProperties": false, "required": ["kind", "path", "name", "mode", "force", "zstd"], "properties": {"kind": {"const": "store"}, "path": {"type": "string", "minLength": 1}, "name": {"type": "string", "minLength": 1}, "mode": {"type": "integer", "minimum": 0, "maximum": 511}, "force": {"type": "boolean"}, "zstd": {"type": "boolean"}}},
-        {"type": "object", "additionalProperties": false, "required": ["kind", "index", "content", "dry_run", "force"], "properties": {"kind": {"const": "library-attach"}, "index": {"$ref": "#/$defs/Payload"}, "content": {"type": "boolean"}, "dry_run": {"type": "boolean"}, "force": {"type": "boolean"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "bundle", "dry_run", "force"], "properties": {"kind": {"const": "library-attach"}, "bundle": {"$ref": "#/$defs/LibraryPayload"}, "dry_run": {"type": "boolean"}, "force": {"type": "boolean"}}},
         {"type": "object", "additionalProperties": false, "required": ["kind", "dry_run", "force"], "properties": {"kind": {"const": "library-detach"}, "dry_run": {"type": "boolean"}, "force": {"type": "boolean"}}},
         {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "library-status"}}}
       ]
@@ -685,7 +734,7 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
       "$comment": "New. JSON payload of CoreFrame::CapabilityControl for capability nodes.",
       "oneOf": [
         {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "health"}}},
-        {"type": "object", "additionalProperties": false, "required": ["kind", "library", "packet"], "properties": {"kind": {"const": "library-credentials"}, "library": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}, "packet": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionPacket"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "library", "packet"], "properties": {"kind": {"const": "library-credentials"}, "library": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}, "packet": {"type": "object", "additionalProperties": false, "required": ["expires", "values"], "properties": {"expires": {"type": "integer", "minimum": 0}, "values": {"type": "object", "minProperties": 1, "maxProperties": 32, "propertyNames": {"$ref": "#/$defs/LibraryVariable"}, "additionalProperties": {"type": "string", "pattern": "\\S", "not": {"pattern": "[\\u0000-\\u001f\\u007f]"}}}}}}},
         {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "library-credentials-revoke"}}}
       ]
     },
@@ -706,26 +755,29 @@ Additions to `.specs/cli/specs/canonical-types.schema.json`:
 ```json
 {
   "$defs": {
-    "LibrarySummary": {
-      "$comment": "New. items of kleya library list --json.",
+    "LibraryCheck": {
+      "$comment": "New. data of kleya library check --json. notes names what is accepted but deserves a look.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "path", "digest", "state"],
+      "required": ["name", "digest", "size", "harnesses", "skills", "servers", "notes"],
       "properties": {
         "name": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"},
-        "path": {"type": "string"},
-        "digest": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"}]},
-        "state": {"enum": ["locked", "stale", "unlocked", "invalid"]}
+        "digest": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"},
+        "size": {"type": "integer", "minimum": 1, "maximum": 16777216},
+        "harnesses": {"type": "array", "items": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/HarnessId"}},
+        "skills": {"type": "array", "items": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/SkillName"}},
+        "servers": {"type": "object", "propertyNames": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryServerName"}, "additionalProperties": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryServer"}},
+        "notes": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["item", "note"], "properties": {"item": {"type": "string"}, "note": {"type": "string"}}}}
       }
     },
     "LibraryNodeStatus": {
-      "$comment": "New. items of kleya library status, attach and detach --json. failed occurs for attach and detach only.",
+      "$comment": "New. items of kleya library status, attach and detach --json. report is null and reason is set if the Node gave no report. state is null for a refused or failed change.",
       "type": "object",
       "additionalProperties": false,
       "required": ["node", "state", "report", "reason"],
       "properties": {
         "node": {"type": "string"},
-        "state": {"enum": ["current", "outdated", "drifted", "unknown", "none", "unreachable", "failed"]},
+        "state": {"enum": ["current", "outdated", "drifted", "unknown", "none", "unreachable", null]},
         "report": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryReport"}]},
         "reason": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason"}]}
       }
@@ -733,8 +785,6 @@ Additions to `.specs/cli/specs/canonical-types.schema.json`:
   }
 }
 ```
-
-`kleya library show`, `check` and `lock` print a `data` envelope whose fields are the resolved items, notes and differences of their text output. Their types will be added to the `cli` schema with the commands.
 
 ---
 
@@ -746,30 +796,53 @@ Each step is one pull request that can be tested without the next.
 
 | PR | Content | Tested by |
 |---|---|---|
-| 1. Model | `node-core::library`: manifest, lock, index and report types, tree and Library digest, validation, the support check, limits and the three schemas. `LibraryName` and `mcp-<name>` in `kleya-core` | Unit and boundary tests, schema checks |
-| 2. Adapters | `node-core::library::harness`: one module for each harness, and lossless merge and removal of an entry in TOML and JSONC | Snapshots, round trips of merge and removal |
-| 3. Local commands | `kleya library list`, `show`, `check` and `lock`, with path and Git sources and the cache | CLI tests with local bare repositories |
-| 4. Attach | `LibraryStore` in `node-daemon`, role `9`, the three requests; `kleya library attach`, `detach`, `status`; the check in `node configure` | Loopback E2E, a stop after each write |
-| 5. Launch | `--library`, `--no-library`, `default_library` | `unified_cli` with the fake provider |
-| 6. Credentials | `NodeControlRequest`, the memory store, environment of `harness`, `terminal` and `connect`; `kleya library creds`, `--creds` | Loopback E2E, scan of files and logs for a marker value |
-| 7. Check with real harnesses | A script in `tools/` that attaches a test Library to a throwaway Linux Node and asks each installed harness for its skills and servers | Run by hand before the merge; results go into this document |
+| 1. Model and `check` | `node-core::library`: manifest, index, bundle and report types, validation, limits and the three schemas. `node-core::library::harness`: one module for each harness. `LibraryName` and `mcp-<name>` in `kleya-core`. `kleya library check` | Unit and boundary tests, snapshots, schema checks, [check with real harnesses](#check-with-real-harnesses) |
+| 2. Attach | Lossless merge and removal of an entry in TOML and JSONC, `LibraryStore` in `node-daemon`, role `9`, the three requests; `kleya library attach`, `detach`, `status`; the check in `node configure` | Round trips, loopback E2E, a stop after each write |
+| 3. Launch | `--library`, `--no-library`, `default_library` | `unified_cli` with the fake provider |
+| 4. Credentials | `NodeControlRequest`, the memory store, environment of `harness`, `terminal` and `connect`; `kleya library creds` | Loopback E2E, scan of files and logs for a marker value |
 
-PR 2 depends on 1, PR 3 on 1 and 2, PR 4 on 3, and PRs 5 and 6 on 4. PR 7 should start as soon as 4 is in, because it can change an adapter.
+PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a Library with credentials, and names them as missing.
 
 ### Code
 
-- [`crates/node-core/src/wire.rs`](../../crates/node-core/src/wire.rs) — `StreamRole` (l. 30), `NodeRequest` (l. 238), `NodeFrame` (l. 381) and their `validate`.
+- [`crates/node-core/src/wire.rs`](../../crates/node-core/src/wire.rs) — `StreamRole` (l. 30), `Payload` (l. 152), `NodeRequest` (l. 238), `NodeFrame` (l. 381) and their `validate`. `Payload` stops at 1 MiB, so the bundle gets the type `LibraryPayload`.
 - [`crates/node-core/src/document.rs`](../../crates/node-core/src/document.rs) — reuse `relative`, `validate_argv` and `parse_bounded`. `parse_bounded` rejects duplicate keys.
-- [`crates/node-daemon/src/storage.rs`](../../crates/node-daemon/src/storage.rs) — `MachineStore` (l. 158) is the pattern for journal, recovery and rollback. Reuse `beneath`, `atomic_write`, `read_optional` and `remove_durable`. `beneath` already refuses symlinks. Unlike `MachineStore`, the Library must reject an unowned file with equal bytes as well, or a detach would delete it.
-- [`crates/node-daemon/src/session.rs`](../../crates/node-daemon/src/session.rs) — `execute` (l. 450) dispatches requests, `receive_payload` (l. 260) reads the index, and `with_machine_store` holds `machine.lock`, which the Library shares. The file part of the stream is read in chunks into the temporary directory, never into memory as a whole. `SessionContext` (l. 129) gets the credential store.
+- [`crates/node-daemon/src/storage.rs`](../../crates/node-daemon/src/storage.rs) — `MachineStore` (l. 158) is the pattern for journal, recovery and rollback. Reuse `beneath`, `atomic_write`, `read_optional` and `remove_durable`. `beneath` already refuses symlinks. `atomic_write` sets `0600`, so the mode of an existing configuration file must be kept separately. Unlike `MachineStore`, the Library must reject an unowned file with equal bytes as well, or a detach would delete it.
+- [`crates/node-daemon/src/session.rs`](../../crates/node-daemon/src/session.rs) — `execute` (l. 450) dispatches requests, `receive_payload` (l. 260) reads a stream whose size and digest are known, and `with_machine_store` (l. 406) holds `machine.lock`, which the Library shares and where its recovery belongs. `serve_session` (l. 313) ends the session after every answer except `Finished { status: 0 }` and `Created`; `Library` joins these two. `SessionContext` (l. 129) gets the credential store.
 - [`crates/node-daemon/src/process.rs`](../../crates/node-daemon/src/process.rs) — `Settings::resolve` (l. 64) builds the environment. Add the credentials in the callers for `harness`, `terminal` and `shell` only. `run` serves both `exec` and `harness` today, which is why it gets the field `library_env`.
-- [`crates/node-daemon/src/bus.rs`](../../crates/node-daemon/src/bus.rs) — `handle_local_control` (l. 131) ignores its payload today and becomes the server of `NodeControlRequest`.
+- [`crates/node-daemon/src/bus.rs`](../../crates/node-daemon/src/bus.rs) — `handle_local_control` (l. 130) ignores its payload today and becomes the server of `NodeControlRequest`.
 - [`crates/kleya-cli/src/node.rs`](../../crates/kleya-cli/src/node.rs) — `validate_launch_flags` (l. 232) and `finish_launch_bootstrap` (l. 435).
-- [`crates/kleya-cli/src/session.rs`](../../crates/kleya-cli/src/session.rs) — `allowed` (l. 82) has a fixed list for each preset and must take the variables for `mcp-<name>` from the Library. Generalize `consent` (l. 286) for the text of a Library. `kleya space creds` keeps refusing `mcp-<name>`.
-- [`crates/kleya-core/src/sources.rs`](../../crates/kleya-core/src/sources.rs) — `valid_identity` (l. 124) and `compatible` (l. 162) for `mcp-<name>`, with the rules of `agent`.
-- [`crates/kleya-cli/src/space.rs`](../../crates/kleya-cli/src/space.rs) — l. 1383 shows a `CapabilityControl` round trip.
+- [`crates/kleya-cli/src/session.rs`](../../crates/kleya-cli/src/session.rs) — `allowed` (l. 82) has a fixed list for each preset and must take the variables for `mcp-<name>` from the Library. Print the list of servers before `authorize_presets` (l. 184) asks.
+- [`crates/kleya-core/src/sources.rs`](../../crates/kleya-core/src/sources.rs) — `valid_identity` (l. 124) and `compatible` (l. 162) for `mcp-<name>`, with the rules of `agent`. `compatible` lets the three stores serve every preset except `git` already.
+- [`crates/kleya-cli/src/space.rs`](../../crates/kleya-cli/src/space.rs) — l. 1383 shows a `CapabilityControl` round trip, and `default_mountpoint` (l. 1467) is where a Space is mounted unless `kleya-spaced` reports another mountpoint.
+- [`crates/kleya-ipc/src/trust.rs`](../../crates/kleya-ipc/src/trust.rs) — `verify_trusted_bin_dir` (l. 25) shows the check of owner and mode.
 
-`node-core` needs two parsers that keep formatting. `jsonc-parser` 0.34 is a dependency already and has a `cst` feature for this. `toml_edit` 0.25 is in `Cargo.lock` through `toml` and becomes a direct dependency. Its `Table::insert` drops the comments on a replaced value, which is right for an entry that Kleya owns. Neither adds a network, cloud or mount dependency.
+`node-core` needs two parsers that keep formatting, and one for YAML. `jsonc-parser` 0.34 is a dependency of the workspace already and has a `cst` feature for this. `toml_edit` 0.25 is in `Cargo.lock` and becomes a direct dependency. `serde-saphyr` 3 is a dependency of the workspace. None adds a network, cloud or mount dependency. `kleya-cli` reads the Library directory and parses `library.toml` with the `toml` crate that it has.
+
+### Check with real harnesses
+
+On 2026-12-26, these programs ran on Linux arm64 with an empty home directory, without a login, and with one stdio and one HTTP test server configured at user level as described above. "Hostile value" is a secret with quotes, `$(…)` and backquotes.
+
+| Harness | Version | stdio server through the launcher, hostile value | HTTP server with a credential header | Skill in `~/.agents/skills/` |
+|---|---|---|---|---|
+| Claude Code | 2.1.358 | Started, value unchanged | Header received | Not read there; uses its own copy |
+| Codex | 0.180.0 | Started, value unchanged | Header received | Found |
+| OpenCode | 1.19.6 | Started, value unchanged | Header received | Found once, although both copies exist |
+| OpenCode | 2.6.7 | Started, value unchanged | Header received | Not checked |
+| Grok Build | 1.0.116 | Started, value unchanged | Header received | Found once, although both copies exist |
+| Antigravity CLI | 1.6.4 | Started, value unchanged | Not checked; literal headers only | Not checked |
+
+What the documentation does not say, or says elsewhere:
+
+- Claude Code loads `~/.claude/skills/<name>/` as a plugin if it has a `.claude-plugin/plugin.json`. A `SessionStart` hook and an MCP server from such a "skill" ran in a directory that had never been trusted.
+- Claude Code passes `${V}` on as text if `V` is not set, so the adapters write `${V:-}`.
+- Grok Build also replaces `$V` without braces in `args`, and prints the result in `grok mcp doctor`.
+- Antigravity CLI replaces neither `${V}` nor `$V` in `env`, but passes its environment on to a stdio server. That is enough for the launcher.
+- OpenCode 1 reads `mcp.servers` like version 2. Version 2 reads nothing else, and ignores servers directly under `mcp`.
+- The background service of OpenCode 2 used the old value of a credential after a client with a new one had connected.
+- Grok Build did not load the plugin directory for Claude Code, so it does not start the servers twice.
+
+PR 1 turns this into a script in `tools/` that runs the adapters' real output in each installed harness, and adds the entries that say "Not checked". It is run by hand on a throwaway Node, and again whenever an adapter changes.
 
 ### Sources for harness behaviour
 
@@ -777,14 +850,13 @@ Read on 2026-12-26. The implementer should read them again, because these produc
 
 | Subject | Sources |
 |---|---|
-| Neutral formats | [Agent Skills](https://agentskills.io/specification), [Agent Plugins 1.1.0](https://agent-plugins.org/specification) and its [clients](https://agent-plugins.org/compatible-clients). Claude Code and OpenCode are not on that list |
-| Claude Code | [Skills](https://code.claude.com/docs/en/skills), [MCP](https://code.claude.com/docs/en/mcp), [plugin loading](https://code.claude.com/docs/en/plugins/loading). A directory with `.claude-plugin/plugin.json` below `~/.claude/skills/` loads in place. The other user-level location for MCP servers, `~/.claude.json`, also holds state that Claude Code rewrites, so Kleya does not edit it. Managed settings can block such plugins |
+| Neutral formats | [Agent Skills](https://agentskills.io/specification), [Agent Plugins 1.1.0](https://agent-plugins.org/specification) and its [clients](https://agent-plugins.org/compatible-clients) |
+| Claude Code | [Skills](https://code.claude.com/docs/en/skills), [MCP](https://code.claude.com/docs/en/mcp), [plugin loading](https://code.claude.com/docs/en/plugins/loading). The other user-level location for MCP servers, `~/.claude.json`, also holds state that Claude Code rewrites, so Kleya does not edit it. Managed settings can block plugins from the skills directory |
 | Codex | [Skills](https://learn.chatgpt.com/docs/build-skills), [MCP](https://learn.chatgpt.com/docs/extend/mcp), [configuration](https://learn.chatgpt.com/docs/config-file/config-reference) |
-| OpenCode | [Skills](https://opencode.ai/docs/skills/), [MCP servers](https://opencode.ai/docs/mcp-servers/), [configuration](https://opencode.ai/docs/config/). Version 2 has the servers under `mcp.servers`. Its plugins are JavaScript modules and not portable |
-| Grok Build | [MCP servers](https://docs.grok.com/build/features/mcp-servers), [skills and plugins](https://docs.grok.com/build/features/skills-plugins-marketplaces). Also reads Claude Code's skills, plugins and MCP servers |
-| Cursor CLI | [MCP](https://docs.grok.com/build/agents-window/mcp), [skills](https://docs.grok.com/build/agents-window/skills). Cursor's documentation now redirects to Grok Build. `cursor-agent` is the earlier CLI |
-| Antigravity CLI | [Skills](https://antigravity.google/docs/skills), [MCP](https://www.antigravity.google/docs/cli/mcp), [move from Gemini CLI](https://www.antigravity.google/docs/cli/gcli-migration) |
-| Gemini CLI | [Replaced by Antigravity CLI](https://geminicli.com/docs/tools/mcp-server/) on 2026-06-18, so it gets no adapter. It reads skills from `~/.agents/skills/` |
+| OpenCode | [Skills](https://opencode.ai/docs/skills/), [MCP servers](https://opencode.ai/docs/mcp-servers/), [configuration](https://opencode.ai/docs/config/). The npm package `opencode-ai` is version 1, `@opencode/cli` is version 2 |
+| Grok Build | [MCP servers](https://docs.grok.com/build/features/mcp-servers), [skills and plugins](https://docs.grok.com/build/features/skills-plugins-marketplaces) |
+| Cursor CLI | [What each surface reads](https://docs.grok.com/build/agents-window/customize-cursor#what-each-surface-reads-from-your-home-folder) calls `cursor-agent` the legacy CLI and says that it reads `~/.agents/skills/` |
+| Antigravity CLI | [Skills](https://antigravity.google/docs/skills), [MCP](https://www.antigravity.google/docs/cli/mcp), [move from Gemini CLI](https://www.antigravity.google/docs/cli/gcli-migration), which it replaces |
 
 `scripts/install-skill.sh` still appends the `using-kleya` skill to `~/.codex/AGENTS.md`, although Codex now reads `~/.agents/skills/`. Correcting that is separate work.
 
@@ -795,7 +867,7 @@ Read on 2026-12-26. The implementer should read them again, because these produc
 1. Create `.specs/nodes/specs/06-library.md` from its block, with the links adjusted, and add it to `.specs/nodes/README.md` and to the specification map of `AGENTS.md`.
 2. Apply the other blocks to the pages named in [Affected spec pages](#affected-spec-pages), and set the date of each to the merge date.
 3. Fold [Type changes](#type-changes) into the three schemas, without the `$comment` entries that say "New" or "Adds", and check every `$ref`.
-4. Record in the support table and the Decisions of `06-library.md` what the check with real harnesses found. Move the Open questions that are still open there.
+4. Record in the support tables and the Decisions of `06-library.md` what the check with real harnesses found. Move the Open questions that are still open there.
 5. Set this document to `Merged` with the date, move it to `.specs/changes/merged/` and correct its links.
 6. Move its entry in `.specs/README.md` from Proposed to Merged.
 
@@ -805,23 +877,21 @@ Read on 2026-12-26. The implementer should read them again, because these produc
 
 **Assumptions**
 
-- The harnesses behave as their documentation says. No adapter has been tried with an installed harness yet; PR 7 does that.
-- Grok Build lets its own `config.toml` win over a server of the same name in Claude Code's plugin directory. Its documentation says so for `~/.claude.json`, and does not mention plugins. Otherwise a Node with both harnesses would start each server twice in Grok Build.
-- Cursor CLI, Grok Build and Claude Code have no working directory setting for an MCP server. None is documented, so the wrapper is used.
+- Grok Build, Claude Code and OpenCode expand a reference in a header only once. A value that itself looks like a reference was not tried.
 - `kleya`, `kleyad` and `kleya-noded` have the same revision, so new requests need no negotiation.
 
 **Decisions**
 
 - *Order in a launch.* **The Library comes after the machine settings and before the job.** Conflicts with the settings are found, and a job can start a harness that uses the Library.
 - *One Library for each Node.* **No list and no includes.** Merging several sets needs rules for precedence. A shared directory or repository covers the known case.
-- *Two kinds of sources.* **Local directories and Git.** Skills and plugins are published in Git repositories. Programs from npm, PyPI or a container registry are pinned in the server's arguments.
+- *Credentials are a separate step.* **No option on `launch` or `attach`.** The consent would have to come before a launch and the grant up to 25 minutes after it, or an unattended launch would wait for an answer. One command does it for new and for existing Nodes.
 - *Credentials over `kleya/core/1`.* **Not over `kleya/node/1`.** The former has the post-quantum key exchange and already carries the credentials of a Space.
 - *Reuse exit codes.* **No new code.** `1` already means that a change is in force and a step is left.
 
 **Open questions**
 
+- Should a Library fetch skills and plugins from Git by itself? *Recommendation:* not in this change. A submodule or a copy gives the same result, and a fetch needs a lock file, a cache, update commands and a hardened `git`. Add it if operators maintain many foreign sources.
+- Should a Library in a mounted Space be allowed? *Recommendation:* keep the refusal. If it is needed, allow it only with a digest that the operator gives on the command line.
 - Should a long-lived API key be accepted for an MCP server? Many vendors issue only keys without an expiry, and the session contract refuses these. *Recommendation:* keep the rule for this change. Use dedicated items with an expiry and rotate them, and decide on an exception for the whole session contract if operators cannot work with it.
-- Should Cursor CLI keep its adapter, now that Grok Build succeeds it? *Recommendation:* yes, because it is one small module, and remove it when `cursor-agent` is withdrawn.
-- Should credentials be allowed for Antigravity CLI? Its documentation names no placeholder for the environment. *Recommendation:* refuse until PR 7 shows a form that works without a secret on disk.
-- Should a lock be signed, so that a Node or a second operator can check who approved it? *Recommendation:* not now. Only the paired controller can attach a Library, and a shared one is protected by the review and signatures of its Git repository.
+- Should HTTP servers with a credential work in Antigravity CLI? It reads only literal headers, so the secret would have to be in a file. *Recommendation:* no. Leave such servers out with `harnesses`.
 - Should hooks of plugins be installed? *Recommendation:* not until most supported harnesses run the events of the Agent Plugins format.
