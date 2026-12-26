@@ -203,7 +203,7 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `KLEYA_SPACE` | `space sign-commit --space` | Unset | Space handle for Git/Jujutsu commit signing shim (also exported by `kleya space exec`) |
 | `KLEYA_WORKSPACE` | `space sign-commit --ws` | Unset | Workspace handle read by `kleya space sign-commit` |
 | `KLEYA_SPACE_WS` | — | Set by `kleya-spaced` | Leased workspace handle exported into `kleya space exec` child environments |
-| `KLEYA_RUNTIME_DIR` | — | Auto-resolved | Override `kleyad` Unix socket runtime directory |
+| `KLEYA_RUNTIME_DIR` | — | Auto-resolved | Override `kleyad` Unix socket runtime directory, also for the daemons that `kleya` starts. `kleya-noded` sets it for the programs that it starts. With `/run/kleya`, `kleya` also looks for the local stores of Spaces where the daemons of a Node keep them (`/var/lib/kleya/spaces`) |
 | `KLEYA_BINDINGS_DIR` | — | `~/.config/kleya/bindings` | Override local `HostBinding` trust store directory |
 | `KLEYA_SPACES_DIR` | — | `~/.config/kleya/spaces` | Override per-Space config and key envelope directory |
 | `KLEYA_PEER_DIRECT_ADDRS` | — | Unset | Comma-separated `host:port` direct address hints passed to `kleyad` when dialing peers (useful on LAN/loopback) |

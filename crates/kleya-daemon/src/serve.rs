@@ -8,7 +8,7 @@ use crate::{
     LOCAL_REVISION,
 };
 use kleya_core::{AlpnName, Error, Result};
-use kleya_ipc::{resolve_runtime_dir, spaces_state_dir, HostBindingState};
+use kleya_ipc::{is_system_runtime_dir, resolve_runtime_dir, spaces_state_dir, HostBindingState};
 use kleya_net::{
     identity::{load_host_binding, HostIdentity},
     parse_endpoint_id, records,
@@ -115,6 +115,23 @@ fn resolve_bin_dir(override_dir: Option<PathBuf>, state_dir: &Path, system_node:
     })
 }
 
+/// Refuse the runtime directory of a Node to any `kleyad` but its service.
+///
+/// A `kleya` from before `KLEYA_RUNTIME_DIR` was set on Nodes starts a `kleyad` there if the
+/// service does not answer. That one would replace the sockets of the service, and cut the Node
+/// off from its controller.
+fn check_run_dir(run_dir: &Path, system_node: bool) -> Result<()> {
+    if is_system_runtime_dir(run_dir) && !system_node {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "{} belongs to the kleyad that systemd runs with --system-node",
+                run_dir.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Serve, and meanwhile start the daemons of the Spaces that have a local store on this Node.
 async fn serve_with_kept_spaces(
     serving: impl Future<Output = Result<()>>,
@@ -134,6 +151,7 @@ async fn serve_with_kept_spaces(
 pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result<()> {
     let state_dir = resolve_state_dir(opts.state_dir.as_deref(), opts.system_node)?;
     let run_dir = resolve_runtime_dir(opts.run_dir.as_deref(), opts.system_node)?;
+    check_run_dir(&run_dir, opts.system_node)?;
     let bin_dir = resolve_bin_dir(opts.bin_dir, &state_dir, opts.system_node);
 
     let seat = Seat::current().ok().map(Arc::new);
@@ -316,4 +334,17 @@ fn spawn_workstation_idle_watcher(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_service_of_a_node_uses_its_runtime_directory() {
+        let system = Path::new("/run/kleya");
+        assert!(check_run_dir(system, true).is_ok());
+        assert!(check_run_dir(system, false).is_err());
+        assert!(check_run_dir(Path::new("/tmp/run"), false).is_ok());
+    }
 }

@@ -372,7 +372,9 @@ async fn discard_starts_the_daemon_for_a_store_of_an_earlier_run() {
     assert!(stdout.contains("deleted its local store"), "{stdout}");
     assert_eq!(host.asked(), [(false, false, true)]);
     let args = fs::read_to_string(&started).unwrap();
-    assert_eq!(args, "serve --space demo\n");
+    // Without the directory, it would listen where nobody asks it.
+    let run = host.run.display();
+    assert_eq!(args, format!("serve --space demo --run-dir {run}\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

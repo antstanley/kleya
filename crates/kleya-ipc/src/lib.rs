@@ -21,8 +21,9 @@ pub mod trust;
 pub use frame::{read_frame, read_frame_after, write_frame, BusClient, FrameReader, FRAME_MAX};
 pub use paths::{
     capability_socket_path, ensure_capability_socket_dir, ensure_private_dir, has_local_store,
-    resolve_runtime_dir, socket_path_fits, spaces_state_dir, spaces_with_local_store,
-    CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME, SUN_PATH_MAX,
+    is_system_runtime_dir, resolve_runtime_dir, socket_path_fits, spaces_state_dir,
+    spaces_state_dir_beside, spaces_with_local_store, CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME,
+    KLEYAD_STREAMS_SOCKET_NAME, SUN_PATH_MAX, SYSTEM_RUNTIME_DIR,
 };
 pub use protocol::{
     validate_host_id, validate_instance_id, validate_revision, validate_scope, BusClientKind,
