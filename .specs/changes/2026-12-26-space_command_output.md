@@ -22,6 +22,7 @@ A Space will remember the AWS profile that reaches its bucket. The programs of K
 | [`spaces/specs/03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | Which credentials reach the bucket |
 | [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | `profile`, output of `attach`, `mount` and `ws list`, request `list-workspaces` |
 | [`02-cli-surface.md`](../02-cli-surface.md) | Meaning of `--profile` for Space commands |
+| [`03-configuration.md`](../03-configuration.md) | `kleya space init` reads one field of `[providers.aws]` |
 | [`architecture-principles.md`](../architecture-principles.md) | Default log filters |
 | [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
 
@@ -33,9 +34,9 @@ User documentation: [`docs/spaces.md`](../../docs/spaces.md), [`docs/cli-referen
 
 Links in the quoted text resolve from this file and are adjusted at the merge.
 
-### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → Credentials for the bucket (Add)
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → S3 prefix layout (Add)
 
-A new section after the description of the `ObjectStore`:
+A new section before this one:
 
 > ## Credentials for the bucket
 >
@@ -45,9 +46,9 @@ A new section after the description of the `ObjectStore`:
 > 2. The AWS profile that was selected: `--profile` or `KLEYA_PROFILE` of the command, or else `SpaceConfig.profile`. Only this profile is used. If it gives no credentials, the command fails and names the profile. Variables such as `AWS_PROFILE` and `AWS_ACCESS_KEY_ID` do not count.
 > 3. The default chain of the AWS SDK: environment, `AWS_PROFILE` or the default profile, web identity, container, instance role.
 >
-> A profile is a name in the files of one machine. `kleya` therefore removes it from the `SpaceConfig` that it sends to a Node, and a Node refuses a `SpaceConfig` that has one. The region is that of the `SpaceConfig`, whatever the profile says.
+> A profile is a name in the files of one machine. `kleya` therefore removes it from the `SpaceConfig` that it sends to a Node, and `kleya-spaced serve --system-node`, as every Node runs it, refuses a `SpaceConfig` that has one. A profile can name a program to run (`credential_process`), so the choice stays with the user of the machine. The region is that of the `SpaceConfig`, whatever the profile says.
 
-### `.specs/spaces/specs/06-ipc-and-daemon.md` → Commands (Add)
+### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
 
 After the paragraph on `kleya space init`:
 
@@ -70,7 +71,7 @@ After the paragraph on `kleya space init`:
 > | Host | `this-host`, the first 8 characters of the identifier of another host, or `-` if nobody holds it |
 > | State | On this host the state that `status` shows. Otherwise `held`, `lapsed` if the grant of the holder has expired or was revoked, or `free` |
 > | Mode | `strict` or `optimistic` |
-> | Branch | The branch that is checked out, `(detached)`, or `-` if there is no checkout. For another host it is that of its last flush |
+> | Branch | The branch that is checked out, `(detached)`, or `-` if there is no checkout. For another host it is that of its last flush. The name comes from that host and is escaped like all text from others |
 > | Commit | The first 8 characters of its commit, or `-` |
 > | Updated | When the lease was last stored |
 >
@@ -80,7 +81,21 @@ After the paragraph on `kleya space init`:
 > old	-	free	strict	main	9e84bcda	2026-12-24T09:12:30Z
 > ```
 >
-> The daemon answers from what it has read of the leases and contributions, which is at most one poll old, and reads nothing for this. The branch of a contribution that was not read yet is `-`. The answer has at most `WORKSPACE_PAGE_BYTES_MAX` (32 KiB) of entries, and the next request names the last one. `--json` emits `JsonList` of `WorkspaceEntry`, with the whole `endpoint_id` and `commit`.
+> The daemon answers from what it has read of the leases and contributions, which is at most one poll old, and reads nothing for this. The branch of a contribution that was not read yet is `-`. The answer has at most `WORKSPACE_PAGE_BYTES_MAX` (32 KiB) of entries, and the next request names the last one. `--json` emits `JsonList` of `WorkspaceEntry`, with the whole `holder` and `commit`. If the Space is not attached here, the command fails as it does now, and `kleya space mount` is the way to see the list.
+
+### `.specs/02-cli-surface.md` → Global flags (Modify)
+
+Current text:
+
+> Optional pass-through provider profile context forwarded to the active compute plugin (never hardcoded to AWS in `kleya-core`)
+
+Becomes:
+
+> Optional pass-through provider profile context forwarded to the active compute plugin (never hardcoded to AWS in `kleya-core`). For `kleya space` it is the AWS profile that reaches the bucket
+
+### `.specs/03-configuration.md` → Provider and credential consumers (Add)
+
+> `kleya space init` reads the string `profile` of `[providers.aws]` as the default for the [profile of the new Space](../spaces/specs/06-ipc-and-daemon.md). It is the only field of a provider table that `kleya` itself uses. A value of another type is `ConfigInvalid` (2). `kleya-core` still knows nothing about the table.
 
 ### `.specs/02-cli-surface.md` → `kleya node` and `kleya space` (Add)
 
@@ -98,7 +113,7 @@ Current text:
 Becomes:
 
 > A valid `RUST_LOG` filter wins. Otherwise the filter uses `kleya=info,warn`,
-> with debug for one verbosity flag and trace for two or more. Every other program of Kleya logs the crates of this workspace that it uses at `info` and everything else at `warn`. `kleya-spaced worker`, whose stderr is that of the command, logs at `warn` only. An event of a dependency can name accounts, URLs and key identifiers, so none is shown without `RUST_LOG`, `-v` or a warning.
+> with debug for one verbosity flag and trace for two or more. Every other program of Kleya logs the crates of this workspace that it uses at `info` and everything else at `warn`. `kleya-spaced worker`, whose stderr is that of the command, logs at `warn` only. An event of a dependency can name accounts, URLs and key identifiers, so one below a warning is shown only with `RUST_LOG`, or with `-v` if it comes from `kleya` itself.
 
 ---
 
@@ -155,7 +170,7 @@ Becomes:
           "enum": ["clean", "pending", "flushing", "failing", "paused", "fenced", "suspended", "held", "lapsed", "free"]
         },
         "mode": { "$ref": "#/$defs/LeaseMode" },
-        "branch": { "type": "string", "minLength": 1, "description": "Absent if HEAD is detached or there is no checkout." },
+        "branch": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Absent if HEAD is detached, there is no checkout, or the name is longer than 1,024 bytes." },
         "commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$", "description": "Absent without a checkout." },
         "updated_at": { "type": "integer", "minimum": 0 }
       }
@@ -180,14 +195,14 @@ Tests:
 - `kleya space` against a fake S3 endpoint with a credentials file of two profiles: each source of the profile, their order, `AWS_ACCESS_KEY_ID` in the environment beside a selected profile, a profile that does not exist, and a config for a Node without the field.
 - stderr of `space init` with SSO and static profiles has no line below `warn`. A test feeds one `info` event of a foreign crate to each program's filter.
 - `space attach` with and without a mount, and with a daemon that does not answer `Status`.
-- `ws list` with two hosts: held here, held there, released, expired grant, detached `HEAD`, no checkout, and more than one page.
+- `ws list` with two hosts: held here, held there, released, expired grant, detached `HEAD`, no checkout, a branch name with a tab and one of 1,024 and 1,025 bytes, answers of `WORKSPACE_PAGE_BYTES_MAX` and one entry more, and a Space that is not attached.
 
 ---
 
 ## Merge plan
 
 - **Order:** none.
-- **Existing Spaces:** the new property is optional. A `kleya-spaced` of an older build refuses it, but such a pair is refused by its revision already.
+- **Existing Spaces** have no stored profile, so their commands go on with the default chain until `profile` is added to `~/.config/kleya/spaces/<name>.json`. [`docs/spaces.md`](../../docs/spaces.md) says so. The new property is optional. A `kleya-spaced` of an older build refuses it, but such a pair is refused by its revision already.
 
 ---
 
@@ -200,6 +215,7 @@ Tests:
 **Decisions**
 
 - *A stored profile and `AWS_PROFILE`.* **The stored one wins.** It was chosen for this bucket, while the variable is often set for something else. For compute, `AWS_PROFILE` stays ahead of the config file, because there the file is only a default.
+- *Where the default comes from.* **`kleya space init` copies `[providers.aws] profile` once.** Reading it for each command would let a change made for compute move a Space to another account without a word. An existing Space therefore has to be edited by hand.
 - *Environment credentials.* **Ignored once a profile is selected.** Otherwise a leftover `AWS_ACCESS_KEY_ID` decides which account is used, and nothing shows that.
 - *Which workspaces to list.* **All.** The command answers who works where, and a filter for this host is a matter of `grep this-host`.
 - *A lease and a host's name.* **Endpoint, as in `members` and `quarantine list`.** Handles of Nodes are known only on the machine that paired them.
