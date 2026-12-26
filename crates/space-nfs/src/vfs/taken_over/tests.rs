@@ -3,7 +3,10 @@ use crate::{
     crash::{steps_taken, CRASH_AT_VAR},
     flights::{ColdReadPolicy, OfflineChunkHydrator},
     limits::TAKEN_MEMORY_BYTES_MAX,
-    storage::{EditLedger, EncryptedLocalStore},
+    storage::{
+        disk::power::{Dice, Recording},
+        EditLedger, EncryptedLocalStore,
+    },
     vfs::Staged,
 };
 use space_core::{
@@ -961,4 +964,67 @@ fn a_crash_leaves_no_file_that_only_seems_to_be_stored() {
             });
         }
     });
+}
+
+/// Record what happens to the files of a store that are on the disk by now.
+fn record(dir: &Path) -> Recording {
+    let extents = std::fs::read_dir(dir.join("upper")).unwrap();
+    let mut files: Vec<_> = extents.map(|file| file.unwrap().path()).collect();
+    files.push(dir.join("meta.redb"));
+    Recording::start(dir, &files)
+}
+
+/// A disk that loses power keeps any part of what was not synced. The store is then as one of the
+/// transactions has left it, with notes that fit the content, and the pass can be repeated.
+#[test]
+fn a_power_failure_after_any_transaction_leaves_whole_transactions() {
+    let (dir, vfs) = placed();
+    drop(vfs);
+    // A new database has another name until it is complete.
+    let vfs = open(dir.path());
+    vfs.store.sync().unwrap();
+    let recording = record(dir.path());
+    let mut states = vec![whole(&vfs)];
+    let mut moments = vec![recording.moment()];
+    let mut promises = vec![(recording.moment(), 0)];
+    for number in 0..STEPS {
+        assert!(step(&vfs, number));
+        moments.push(recording.moment());
+        states.push(whole(&vfs));
+        if number % 3 == 2 {
+            vfs.store.sync().unwrap();
+            promises.push((recording.moment(), number + 1));
+        }
+    }
+    let end = recording.moment();
+    // Whether something was undone by each thread, which has its own dice.
+    let has_lost = &|seed: u64| {
+        let mut dice = Dice::new(seed);
+        let random = (0..10).map(|_| dice.below(end + 1)).collect::<Vec<_>>();
+        let mut has_lost = false;
+        for moment in moments.iter().copied().chain(random) {
+            let after = tempfile::tempdir().unwrap();
+            recording.fail_at(moment, &mut dice, after.path());
+            let vfs = open(after.path());
+            let found = whole(&vfs);
+            let done = states.iter().position(|state| *state == found);
+            let done = done.unwrap_or_else(|| panic!("{moment} left something else"));
+            let promised = promises.iter().rev().find(|(at, _)| *at <= moment);
+            assert!(done >= promised.unwrap().1, "{done} at {moment}");
+            let begun = moments.iter().rposition(|at| *at <= moment).unwrap();
+            has_lost |= done < begun;
+            for number in done..STEPS {
+                step(&vfs, number);
+            }
+            assert_eq!(whole(&vfs), states[STEPS], "{moment}");
+        }
+        has_lost
+    };
+    let lost = std::thread::scope(|scope| {
+        let threads = (0..8).map(|seed| scope.spawn(move || has_lost(seed)));
+        let threads = threads.collect::<Vec<_>>();
+        let lost = threads.into_iter().map(|thread| thread.join().unwrap());
+        lost.filter(|has_lost| *has_lost).count()
+    });
+    assert!(lost > 0, "no failure has undone anything");
 }

@@ -60,10 +60,13 @@ examine_globs = [
     "crates/space-nfs/src/readahead.rs",
     "crates/space-nfs/src/siblings.rs",
     "crates/space-nfs/src/storage/edits.rs",
+    "crates/space-nfs/src/storage/on_disk.rs",
     "crates/space-nfs/src/vfs/artifacts.rs",
     "crates/space-nfs/src/vfs/contributed.rs",
     "crates/space-nfs/src/vfs/names.rs",
     "crates/space-nfs/src/vfs/replaced.rs",
+    "crates/space-nfs/src/vfs/taken_over.rs",
+    "crates/space-nfs/src/vfs/taken_over/*.rs",
     "crates/space-nfs/src/volume.rs",
 ]
 
