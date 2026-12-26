@@ -136,9 +136,9 @@ impl<'a> Proof<'a> {
         let mut others = self.others.iter();
         let others_wait = others.any(|other| {
             let gone = other.gone(refs_are_stored);
-            other.into_files(&gone).is_none()
+            other.exchanges(&gone).is_none()
         });
-        let into_files = self.into_files(&gone);
+        let into_files = self.exchanges(&gone);
         let (false, false, Some(into_files)) = (self.waits(), others_wait, into_files) else {
             let deferred = self.turned_into_files().cloned().collect();
             return Removals {
@@ -162,7 +162,7 @@ impl<'a> Proof<'a> {
 
     /// The directories to exchange. `None` if one of them is not proven: it is a new file that
     /// waits then, and may be what another name has lost.
-    fn into_files(&self, gone: &BTreeSet<&str>) -> Option<Vec<IntoFile>> {
+    fn exchanges(&self, gone: &BTreeSet<&str>) -> Option<Vec<IntoFile>> {
         let before = paths_of(&self.first.turned);
         let exchange = |change: &Change| {
             let below: Vec<&str> = names_below(self.noted, &change.path).collect();

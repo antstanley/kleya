@@ -60,6 +60,8 @@ pub struct Disk {
     pub in_place: BTreeSet<String>,
     /// Whether programs do nothing but rotate files.
     pub only_rotates: bool,
+    /// Whether nothing works but Git.
+    pub only_git: bool,
     next: u64,
     waiting: VecDeque<Op>,
 }
@@ -295,7 +297,7 @@ impl Disk {
                 self.plan_rotation(random);
                 // Both at once, or the name would be missing for the time between them.
                 self.settle();
-            } else if random.one_in(3) {
+            } else if self.only_git || random.one_in(3) {
                 self.plan_git(random);
             } else {
                 self.plan_edit(random);

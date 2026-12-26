@@ -97,9 +97,8 @@ fn purpose(random: &mut Random) -> PassPurpose {
     }
 }
 
-fn run_history(seed: u64, pace: Pace, looked: &Looked) {
-    let mut random = Random(seed);
-    let (mut disk, mut store) = (Disk::new(), Store::default());
+fn run_history(seed: u64, mut disk: Disk, pace: Pace, looked: &Looked) {
+    let (mut random, mut store) = (Random(seed), Store::default());
     for _ in 0..12 {
         for _ in 0..random.below(12) {
             disk.step(&mut random);
@@ -133,7 +132,7 @@ fn run_history(seed: u64, pace: Pace, looked: &Looked) {
 /// named.
 fn found_for_each_named(pace: Pace) -> u32 {
     let looked = Looked::default();
-    for_seeds(1_500, |seed| run_history(seed, pace, &looked));
+    for_seeds(1_500, |seed| run_history(seed, Disk::new(), pace, &looked));
     let (found, named) = (looked.found.get(), looked.named.get());
     assert!(found > 1_000 && named > 0, "{found} found, {named} named");
     found / named
@@ -149,6 +148,16 @@ fn no_history_loses_a_file_or_an_object() {
 fn no_history_of_a_busy_disk_loses_a_file_or_an_object() {
     let found = found_for_each_named(Pace::Busy);
     assert!(found >= 1, "{found}");
+}
+
+/// Refs move and objects go while a pass reads them, far more often than beside other programs.
+#[test]
+fn no_history_of_git_alone_loses_an_object() {
+    for_seeds(1_500, |seed| {
+        let mut disk = Disk::new();
+        disk.only_git = true;
+        run_history(seed, disk, Pace::Calm, &Looked::default());
+    });
 }
 
 /// The same history with a crash at every step in turn, and a next daemon that finishes.

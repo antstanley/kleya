@@ -189,7 +189,10 @@ pub fn compare(
 fn gone(rules: TreeRules<'_>, noted: &NotedFiles, found: &Listing) -> Vec<String> {
     let is_compared = |path: &str| matches!(rules.part(path), Part::File | Part::Object);
     // The state of Git goes before the submodules of its worktrees, and leaves their directories.
-    let submodules = noted.keys().filter(|path| rules.part(path) == Part::File);
+    let has_state = matches!(rules, TreeRules::Repository);
+    let submodules = noted
+        .keys()
+        .filter(|path| has_state && rules.part(path) == Part::File);
     let holders: BTreeSet<&str> = submodules
         .flat_map(|path| ancestors(path))
         .filter(|dir| rules.part(dir) == Part::GitState)
@@ -223,7 +226,8 @@ fn is_no_lock(rules: TreeRules<'_>, path: &str, found: &Found) -> bool {
 /// there yet.
 fn waits_for_git(rules: TreeRules<'_>, noted: &NotedFiles, path: &str) -> bool {
     let is_noted = |dir: &str| noted.get(dir).is_some_and(|n| n.state.kind.is_dir());
-    ancestors(path).any(|dir| rules.part(dir) == Part::GitState && !is_noted(dir))
+    let is_missing = |dir: &str| rules.part(dir) == Part::GitState && !is_noted(dir);
+    matches!(rules, TreeRules::Repository) && ancestors(path).any(is_missing)
 }
 
 impl Comparison {
@@ -254,14 +258,14 @@ impl Comparison {
 fn check_whole(rules: TreeRules<'_>, found: &Listing) -> Result<()> {
     let (dirs, files) = rules.needed();
     let is_hidden = |path: &str| matches!(found.get(path), Some(Found::Hidden { .. }));
-    let has_root = matches!(rules, TreeRules::Workspace(_)) || is_dir(found, ".git");
+    let is_there = matches!(rules, TreeRules::Workspace(_)) || is_dir(found, ".git");
     let has_dirs = dirs
         .iter()
         .all(|path| is_dir(found, path) || is_hidden(path));
     let has_files = files
         .iter()
         .all(|path| found.contains_key(*path) && !is_dir(found, path));
-    if has_root && has_dirs && has_files {
+    if is_there && has_dirs && has_files {
         return Ok(());
     }
     Err(SpaceError::Validation {
@@ -313,9 +317,9 @@ pub fn git_state_change(
     }
     let is_state = |path: &str| rules.part(path) == Part::GitState;
     let mut result = GitStateChange::default();
-    let (removed, held) = removed_state(noted, found);
+    let (removed, blocked) = removed_state(noted, found);
     for (path, found) in found.iter().filter(|(path, _)| is_state(path)) {
-        if held.contains(path.as_str()) {
+        if blocked.contains(path.as_str()) {
             result.problems.push(CopyProblem {
                 path: path.clone(),
                 reason: CopyProblemReason::Changing,
