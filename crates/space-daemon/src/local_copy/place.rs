@@ -5,7 +5,7 @@
 //! nothing, and after a crash the tree is written again.
 
 use super::{
-    disk::{at, set_mode, set_time, Disk, OWN_DIR},
+    disk::{at, set_mode, set_time, Disk, Seen, OWN_DIR},
     end::delete_all,
     listing::other_worktree,
     pass::Stop,
@@ -67,6 +67,22 @@ impl TreePlan {
         let sizes = files.iter().filter(|file| file.inode.ftype == FType3::Reg);
         let bytes = sizes.fold(0_u64, |sum, file| sum.saturating_add(file.inode.size));
         Ok(Self { tree, files, bytes })
+    }
+
+    /// List the worktree of a further workspace, for a repository that is on the disk already.
+    /// `None` if the store has none.
+    pub fn of_worktree(vfs: &SpaceVfs, workspace: &WorkspaceName) -> Result<Option<Self>> {
+        let tree = DiskTree::Repository;
+        let worktree = worktree_path(workspace);
+        let mut files = vfs.files_for_disk(&tree)?;
+        files.retain(|file| {
+            let rest = file.path.strip_prefix(&worktree);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        let sizes = files.iter().filter(|file| file.inode.ftype == FType3::Reg);
+        let bytes = sizes.fold(0_u64, |sum, file| sum.saturating_add(file.inode.size));
+        let plan = Self { tree, files, bytes };
+        Ok((!plan.files.is_empty()).then_some(plan))
     }
 
     /// Number of names.
@@ -136,6 +152,11 @@ pub struct Placing<'a> {
     pub clock: &'a Clock,
 }
 
+/// Path of the worktree of a workspace in the repository.
+pub(super) fn worktree_path(workspace: &WorkspaceName) -> String {
+    format!(".git/worktrees/{workspace}")
+}
+
 /// Where the tree is while it is written.
 fn new_place(tree: &DiskTree) -> String {
     format!("{OWN_DIR}/new/{}", tree.path())
@@ -175,8 +196,7 @@ impl Placing<'_> {
     /// Fail if anything is at the path of the tree, or is left of one that has ended.
     fn check_free(&self, tree: &DiskTree) -> Result<()> {
         for place in [tree.path(), super::end::ended_place(tree)] {
-            let there = self.disk.state(&place);
-            if there.map_err(|err| at("look at", &place, &err))?.is_some() {
+            if self.look_at(&place)?.is_some() {
                 return Err(SpaceError::Validation {
                     reason: format!("the local copy already has '{place}'"),
                 });
@@ -189,21 +209,69 @@ impl Placing<'_> {
         delete_all(self.disk, &format!("{OWN_DIR}/new"))
     }
 
-    fn write(&self, plan: &TreePlan) -> Result<()> {
+    /// Write the worktree of a further workspace, in the repository that programs use. Its files
+    /// are there at once, like a tree. If the daemon ends before they are noted, the next pass
+    /// finds them with the content that the store has.
+    pub fn place_worktree(&self, plan: &TreePlan, workspace: &WorkspaceName) -> Result<()> {
+        assert_eq!(plan.tree, DiskTree::Repository);
+        let worktree = worktree_path(workspace);
+        let to = format!("{}/{worktree}", plan.tree.path());
+        if self.look_at(&to)?.is_some() {
+            return Err(SpaceError::Validation {
+                reason: format!("the local copy already has '{to}'"),
+            });
+        }
         self.clear_new()?;
         let place = new_place(&plan.tree);
-        for (end, _) in place.match_indices('/').skip(1) {
-            let dir = &place[..end];
+        // The directories above it are there only to keep the paths as they are.
+        self.create_dirs(&format!("{place}/{worktree}"))?;
+        let written = self.write_files(plan, &place).and_then(|notes| {
+            let from = format!("{place}/{worktree}");
+            let worktrees = format!("{}/.git/worktrees", plan.tree.path());
+            let there = self.disk.ensure_dir(&worktrees);
+            let moved = there.and_then(|()| self.disk.rename(&from, &to));
+            moved.map_err(|err| at("show", &to, &err))?;
+            crash_point();
+            self.vfs.note_written(&plan.tree, &notes)
+        });
+        let cleared = self.clear_new();
+        written.and(cleared)
+    }
+
+    fn look_at(&self, path: &str) -> Result<Option<Seen>> {
+        let seen = self.disk.state(path);
+        seen.map_err(|err| at("look at", path, &err))
+    }
+
+    /// Create the directories that lead to `path`, which is in `.kleya/`.
+    fn create_dirs(&self, path: &str) -> Result<()> {
+        for (end, _) in path.match_indices('/').skip(1) {
+            let dir = &path[..end];
             let made = self.disk.ensure_dir(dir);
             made.map_err(|err| at("create", dir, &err))?;
         }
-        self.disk
-            .create_dir(&place)
-            .map_err(|err| at("create", &place, &err))?;
+        Ok(())
+    }
+
+    fn write(&self, plan: &TreePlan) -> Result<()> {
+        self.clear_new()?;
+        let place = new_place(&plan.tree);
+        self.create_dirs(&place)?;
+        let made = self.disk.create_dir(&place);
+        made.map_err(|err| at("create", &place, &err))?;
+        let notes = self.write_files(plan, &place)?;
+        self.vfs.note_written(&plan.tree, &notes)
+    }
+
+    /// Write all files of `plan` below `place`. Returns what to note of them.
+    fn write_files(&self, plan: &TreePlan, place: &str) -> Result<Vec<WrittenFile>> {
         let mut ahead = Ahead::new(plan);
         for (number, file) in plan.files.iter().enumerate() {
             self.stop.check((self.clock)())?;
-            ahead.fetch(self.vfs, number);
+            {
+                let _tasks = self.tasks.enter();
+                ahead.fetch(self.vfs, number);
+            }
             self.write_one(&format!("{place}/{}", file.path), file)?;
             self.progress.files.fetch_add(1, Ordering::Relaxed);
         }
@@ -219,7 +287,7 @@ impl Placing<'_> {
             finish().map_err(|err| at("finish", &path, &err))?;
         }
         crash_point();
-        self.note(plan, &place)
+        self.notes(plan, place)
     }
 
     fn write_one(&self, path: &str, file: &StoredFile) -> Result<()> {
@@ -266,12 +334,11 @@ impl Placing<'_> {
 
     /// Note every file as it is on the disk. The kernel has written all of them back after that,
     /// and the clock has moved on, so they are settled: only the daemon has written to them.
-    fn note(&self, plan: &TreePlan, place: &str) -> Result<()> {
+    fn notes(&self, plan: &TreePlan, place: &str) -> Result<Vec<WrittenFile>> {
         let mut written = Vec::with_capacity(plan.files.len());
         for file in &plan.files {
             let path = format!("{place}/{}", file.path);
-            let seen = self.disk.state(&path);
-            let seen = seen.map_err(|err| at("look at", &path, &err))?;
+            let seen = self.look_at(&path)?;
             let seen = seen.filter(|seen| seen.state.kind == kind_of(file));
             let seen = seen.ok_or_else(|| SpaceError::Conflict {
                 reason: format!("'{path}' was changed while the local copy was written"),
@@ -291,7 +358,7 @@ impl Placing<'_> {
         for file in &mut written {
             file.noted.is_settled = is_settled;
         }
-        self.vfs.note_written(&plan.tree, &written)
+        Ok(written)
     }
 
     /// Bring the finished tree to its path.

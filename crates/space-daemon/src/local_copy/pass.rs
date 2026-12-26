@@ -6,6 +6,9 @@
 
 mod git;
 mod removal;
+mod settling;
+
+pub use settling::settle;
 
 use super::{
     disk::Disk,

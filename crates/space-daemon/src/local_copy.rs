@@ -12,4 +12,5 @@ pub mod listing;
 pub mod pass;
 pub mod place;
 pub mod reading;
+pub mod record;
 pub mod settle;

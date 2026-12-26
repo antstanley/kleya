@@ -5,7 +5,7 @@ use super::{
         at, entries, is_forbidden, is_replaced, set_mode, state_at, state_of, Disk, Seen, OWN_DIR,
     },
     pass::rules,
-    place::with_open_dir,
+    place::{with_open_dir, worktree_path},
 };
 use nix::{
     errno::Errno,
@@ -317,7 +317,7 @@ pub fn end_worktree(
     repository: &str,
     workspace: &WorkspaceName,
 ) -> Result<Vec<CopyProblem>> {
-    let worktree = format!(".git/worktrees/{workspace}");
+    let worktree = worktree_path(workspace);
     let place = format!("{repository}/{worktree}");
     let dir = match disk.dir(&place) {
         Ok(dir) => dir,

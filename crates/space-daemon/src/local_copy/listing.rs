@@ -158,10 +158,13 @@ impl Walk<'_> {
                 }
             })?;
             next = None;
-            while let (None, Some(dir)) = (&next, waiting.pop()) {
+            while next.is_none() {
+                let Some(dir) = waiting.pop() else { break };
                 next = self.enter(dir, into)?;
             }
         }
+        // One that was forgotten would count as empty.
+        assert!(waiting.is_empty());
         Ok(())
     }
 
