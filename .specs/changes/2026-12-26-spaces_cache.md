@@ -1,6 +1,6 @@
 # Change: Shared dependency and build cache for Spaces
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Target:** spaces, with additions to cli and bootstrap
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Target:** spaces, with additions to cli and bootstrap
 
 A Space will carry a build cache beside its files. Hosts store the package downloads and compiled results that Cargo, `sccache`, npm, pnpm, uv and pip keep in directories of their own. A new Node gets these directories back before its first build and makes `target/`, `node_modules/` and `.venv/` from them. The directories lie outside the NFS mount and outside the four consistency slices, so losing the cache costs time and never work. A host uses only what was stored by hosts that it has to trust anyway. A Node that is limited to workspaces therefore warms the cache for its own workspaces only, unless the owner launches it with `--cache-write`.
 
@@ -1087,12 +1087,12 @@ Checked on 2026-12-26:
 - *The environment travels through `kleya space exec`.* **Programs of a Space on a Node are started by the `kleya` that every Node already has.** The alternatives were variables in `NodeRequest::Run`, which would need a protocol change, and a file that `kleya-noded` reads, which would tie Nodes to Spaces.
 - *Not a pull-through registry proxy.* **Stores are kept as the tools write them.** A proxy would let lockfiles protect against a hostile writer, but needs the protocol, the URLs and the logins of each registry, and gives nothing for compiled results.
 - *Limited Nodes do not feed all others by default.* **A Node for a new workspace starts with what cache writers have stored, and with nothing if there is none.** This gives up part of what was asked for: the owner has to run a warming Node. Any other default would let each agent Node run code on every other one.
+- *No default for cache writing.* **The owner names each Node that fills the cache for all with `--cache-write`.** A field in `BuildCacheConfig` would save the flag for a team that trusts all its Nodes. The flag is one word, and the consequence is visible where a Node is launched.
 
 **Open questions**
 
 - *Where should installed packages be?* With a warm store, `node_modules/` and `.venv/` are still copied file by file into the mount. pnpm and uv can both keep the files beside the store and only link to them: pnpm with `virtualStoreType: global`, which it calls experimental, and uv with the preview feature `centralized-project-envs`. npm and pip have nothing like it. A variable would impose either on every project. **Recommended:** set neither by default, and describe both in `docs/spaces.md`. Row 2 of the measurements decides whether that is enough.
 - *Should `sccache` fetch single results instead of a whole directory?* That needs a server on the host that `sccache` can authenticate, or a change in `sccache`, such as a storage backend on a Unix socket. **Recommended:** no, unless row 3 of the measurements shows that restoring the directory takes more than a quarter of the build.
 - *Should the build of incremental crates be shared?* `SCCACHE_ALLOW_INCREMENTAL=cache` stores a result after every edit, and a hit can make the next rebuild slower. **Recommended:** yes, because the workspace's own crates are most of a rebuild on a new Node. Row 4 decides.
-- *Should the owner be able to make cache writing the default for a Space?* A field in `BuildCacheConfig` would save the flag, and the warming Node, for a team that trusts all its Nodes. **Recommended:** no. The flag is one word, and the consequence should be visible where a Node is launched.
 - *Should `build-cache/` be collected without the owner?* Only `kleya space gc` deletes anything, so a Space whose owner never runs it grows without end. **Recommended:** keep it so for this change. `kleya space cache status` shows the size beside the limit.
 - *Should a build with native CPU flags be detected?* Results for another processor fail with an illegal instruction. **Recommended:** document it, and do not add the processor to the platform name, which would split the cache of otherwise equal Nodes.
