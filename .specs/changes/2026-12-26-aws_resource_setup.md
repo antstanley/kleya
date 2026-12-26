@@ -388,7 +388,7 @@ Pull request S1 brings this section, which names the table for binaries of your 
 >
 > Repeat all steps but the second for another commit. A running Node gets a new `kleyad` and `kleya-noded` with [`kleya node update`](cli-reference.md#kleya-node-update), without a bucket. That does not replace `kleya` and `kleya-spaced` on the Node, so changes to these need a new one. Remove the table when you go back to a release.
 
-[`docs/e2e-aws.md`](../../docs/e2e-aws.md) already refers to this section.
+The pull request that adds this section also links to it from [`docs/e2e-aws.md`](../../docs/e2e-aws.md).
 
 ---
 

@@ -234,7 +234,7 @@ Becomes:
         "host": { "type": "string", "description": "The handle, or this-host." },
         "host_id": { "type": "string", "description": "Absent for this host." },
         "is_this_host": { "type": "boolean" },
-        "state": { "enum": ["ok", "problem", "unknown"], "description": "unknown if anything is unknown." },
+        "state": { "enum": ["ok", "problem", "unknown"], "description": "problem if there is at least one, or else unknown if anything is unknown." },
         "problems": {
           "type": "array",
           "items": {
@@ -383,7 +383,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 - **Control socket.** The section and the types `NodeControlRequest` and `NodeControlReply` come from [Start an agent on a Node in one step](2026-12-26-node_agents.md) or [Library](2026-12-26-node_library.md). If pull request 3 is first, it brings the section with `health` alone.
 - **Exit code `77` and the limit of a session** come from [Keep a lack of memory inside one session](2026-12-26-node_session_limits.md). Nothing here depends on them.
 - **`NODES_ASKED_AT_ONCE` and `NODES_ASKED_SECONDS`** are also used by `kleya task list` of [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md), which needs pull request 1 from here.
-- **[Say what a launch waits for](2026-12-26-launch_progress.md)** gives the reasons for `not-ready`, `NODE_WAIT_HINT_SECONDS` and the answer `no-answer`. It also names paired Nodes that `kleya list` does not show; that stays.
+- **[Say what a launch waits for](2026-12-26-launch_progress.md)** gives the reasons for `not-ready`, `NODE_WAIT_HINT_SECONDS` and the answer `no-answer`. It also names paired Nodes that `kleya list` does not show; that stays. Pull requests 2 and 3 come after it, and pull request 1 changes functions next to its own.
 - **[Give Space commands a profile, a quiet log and complete answers](2026-12-26-space_command_output.md)** shows workspaces and branches of one Space on all hosts. This change shows all Spaces of each host.
 - **[Choose where the local store of a Space lies](2026-12-26-local_store_location.md)** adds the place of the store to `Status`. `store_volume.path` is that place.
 

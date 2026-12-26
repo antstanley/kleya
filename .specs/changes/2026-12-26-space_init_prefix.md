@@ -2,9 +2,9 @@
 
 **Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** `.specs/spaces/`, `.specs/07-error-model.md`
 
-`kleya space init` looks at the prefix in the bucket before it writes anything, on this host or there. It refuses a prefix that holds a Space or parts of one, and one that it cannot look at. It reports success only when the manifest is stored. If an `init` ends in between, the same command finishes it with the same root key. A Space without a manifest cannot be mounted.
+`kleya space init` looks at the prefix in the bucket before it writes anything, on this host or there. It refuses a prefix that holds a Space or parts of one, and one that it cannot look at. It reports success only when the manifest is stored. If an `init` ends in between, the same command finishes it with the same root key. A Space whose `init` stored nothing in the bucket cannot be mounted. One that holds work but has lost its manifest still can, and says so.
 
-This change builds on the change "`kleya space init` never replaces a Space" (`merged/2026-12-26-space_init_keeps_keys.md` on the branch `fix/space-init-keeps-key`), which is implemented there and settles what `init` does with the files on the host. The "Current text" below is that of this branch where it differs from `main`.
+This change builds on [`kleya space init` never replaces a Space](merged/2026-12-26-space_init_keeps_keys.md), which is merged and settles what `init` does with the files on the host.
 
 ---
 
@@ -22,10 +22,10 @@ This change builds on the change "`kleya space init` never replaces a Space" (`m
 
 | Page | Change |
 |---|---|
-| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | What `init` checks, in which order it writes, how it is finished; `mount` without a manifest; the worker request `init-check` |
+| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | What `init` checks, in which order it writes, how it is finished; an attach without a manifest; the worker request `init-check` |
 | [`spaces/specs/03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | What makes a prefix empty |
 | [`07-error-model.md`](../07-error-model.md) | Exit codes of `init` |
-| [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json) | `WorkerRequest`, `WorkerResponse` |
+| [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json) | `WorkerRequest`, `WorkerResponse`, the `status` answer of `SpaceIpcResponse` |
 
 User documentation: [`docs/spaces.md`](../../docs/spaces.md) (what `init` does), [`docs/cli-reference.md`](../../docs/cli-reference.md) (`space init`), [`docs/configuration.md`](../../docs/configuration.md) (when `init` accepts an existing file), [`docs/troubleshooting.md`](../../docs/troubleshooting.md) and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md).
 
@@ -61,7 +61,7 @@ Becomes:
 
 > **`init` creates and never replaces.** `kleya space init <name>` returns `ConfigInvalid` (2) if the host has `<name>.json`, `<name>.key` or `<name>.access`, or on macOS a keychain item of the service `dev.kleya.space.<name>`. The one exception is an `init` that did not finish, which is described below.
 
-The rest of that paragraph stays. The paragraph after it, which begins with "`init` then creates the configuration, the key and the manifest", and the table with the column "`init` ended" are replaced by:
+The rest of that paragraph stays, and its advice applies wherever `init` does not finish the Space. The paragraph after it, which begins with "`init` then creates the configuration, the key and the manifest", and the table with the column "`init` ended" are replaced by:
 
 > `init` goes through these steps in this order:
 >
@@ -90,6 +90,7 @@ The rest of that paragraph stays. The paragraph after it, which begins with "`in
 > | Empty | Stores the manifest and exits `0`. stderr says `finishing space '<name>' with the root key that is on this host` |
 > | A manifest that this root key signed | Exits `2`: `space '<name>' is complete. To use it, run: kleya space mount <name>` |
 > | No manifest and no `access.signed`, but records that open with this key | Stores the manifest, as for an empty prefix. Such a prefix is left if `manifest.sealed` was lost |
+> | No manifest, but an `access.signed` that this root key signed | Exits `2`: `space '<name>' has changed its keys since it was made, so init cannot store a manifest for it. It can be used without one, with default settings: kleya space mount <name>` |
 > | Anything else | Exits `2`, with the message for a prefix taken by another host |
 > | Cannot be looked at | Exits `74`, with nothing changed |
 >
@@ -101,7 +102,12 @@ The rest of that paragraph stays. The paragraph after it, which begins with "`in
 
 At the end of the same section:
 
-> **No mount without a manifest.** `kleya-spaced` refuses to attach a Space whose prefix has no `manifest.sealed`, before it writes there. `kleya space mount`, `kleya space attach` and every other command that attaches exit `2`: `the Space 'work' has no manifest in 's3://my-bucket/work/'. If it already holds work, check "bucket" and "prefix" in 'work.json'. If its init did not finish, run: kleya space init work --bucket my-bucket`. A daemon that already has the Space attached goes on and accepts a new grant, because the edits that it holds still have to be stored.
+> **Attaching without a manifest.** If the prefix has no `manifest.sealed`, `kleya-spaced` looks, before it writes there, whether the prefix is [empty](../spaces/specs/03-sparse-storage-and-s3.md#s3-prefix-layout).
+>
+> - **It is empty, and this host has nothing of the Space**, neither an attached or suspended Space nor a local store. `kleya-spaced` refuses. `kleya space mount`, `kleya space attach` and every other command that attaches exit `2`: `there is nothing of the Space 'work' in 's3://my-bucket/work/'. If it already holds work, check "bucket" and "prefix" in 'work.json'. If its init did not finish, run: kleya space init work --bucket my-bucket`.
+> - **In every other case**, also if the prefix cannot be listed, the Space is attached with the default settings: workspaces for `git`, and no ignore patterns or copy windows of the Space. An owner is never kept from work that is there, and edits that a host still holds are stored. `status` then has `manifest_missing`. `kleya space mount` says on stderr, and `kleya space status` in a line of its own: `the Space 'work' has no manifest, so its settings are the default ones. To store one, run on the host with its root key: kleya space init work --bucket my-bucket`.
+>
+> A manifest that is there but cannot be read or does not verify fails the attach, as before.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → Daemon lifecycle and unmounted worker mode (Modify)
 
@@ -135,7 +141,7 @@ Current text:
 
 Becomes:
 
-> `kleya space init` returns the same code, with nothing changed, if this host already has a Space of that name that is complete or cannot be finished, if the prefix in the bucket is in use, or if there is no `kleya-spaced` that can be used. If another host takes the prefix while `init` runs, it returns the same code and keeps the new configuration and root key. It returns `Io` (74) if it cannot tell what is in the prefix, or whether the manifest was stored. Attaching a Space that has no manifest returns `ConfigInvalid` (2).
+> `kleya space init` returns the same code, with nothing changed, if this host already has a Space of that name that is complete or cannot be finished, if the prefix in the bucket is in use, or if there is no `kleya-spaced` that can be used. If another host takes the prefix while `init` runs, it returns the same code and keeps the new configuration and root key. It returns `Io` (74) if it cannot tell what is in the prefix, or whether the manifest was stored. Attaching a Space of which nothing is in the bucket or on the host returns `ConfigInvalid` (2).
 
 ---
 
@@ -167,7 +173,7 @@ One more item in `WorkerResponse.oneOf`:
   "required": ["kind", "state", "found"],
   "properties": {
     "kind": { "const": "init-state" },
-    "state": { "enum": ["empty", "complete", "unfinished", "occupied"] },
+    "state": { "enum": ["empty", "complete", "unfinished", "keys-changed", "occupied"] },
     "found": {
       "enum": [
         null, "manifest.sealed", "access.signed", "access-held/", "roots/", "peers/", "leases/",
@@ -175,6 +181,15 @@ One more item in `WorkerResponse.oneOf`:
       ]
     }
   }
+}
+```
+
+The `status` answer in `SpaceIpcResponse.oneOf` gets an optional property. An older `kleya` on the same host refuses an unknown one, so it is left out while there is a manifest:
+
+```json
+{
+  "type": "boolean",
+  "description": "manifest_missing: true if the Space was attached without manifest.sealed and so has the default settings. Absent otherwise."
 }
 ```
 
@@ -190,21 +205,21 @@ The description of `access-changed` says "Reply to any request except init-check
 - **Listing.** `ObjectStore::list` in `crates/space-core/src/ports.rs` reads every page. The check needs `list_first(prefix, max)`, one request with `max-keys`. For `manifest.sealed` and `access.signed` the key returned has to be equal to the name, not only to begin with it. The first key in the order of the store is then the object itself, if it exists.
 - **`crates/space-daemon/src/worker.rs`:** `run_init_check`, and in `run_init` the read after a failed `put_sealed`. `crates/space-daemon/src/records.rs::read_manifest` already verifies the root signature.
 - **`crates/kleya-cli/src/space/init.rs`:** `find_trusted_spaced` and the check move before `create_in`. `kept_and_way_on` and the branch without `kleya-spaced` go. The options with a default value become optional in `SpaceInitArgs`, so that `init` can tell a given one from one that was left out.
-- **`crates/space-daemon/src/service/attach.rs`:** `load_settings` takes defaults if there is no manifest, and it runs after `announce_grant`, which writes under `peers/`. `open_access` therefore first asks whether `manifest.sealed` exists. It does not have to open it there.
+- **`crates/space-daemon/src/service/attach.rs`:** `load_settings` takes defaults if there is no manifest, and it runs after `announce_grant`, which writes under `peers/`. `open_access` therefore asks before `announce_grant` whether `manifest.sealed` exists, and only if it does not, whether the prefix is empty. It does not have to open the manifest there. The check of `init` is a function of `kleya-spaced` that both use. The state in memory and the local store on the disk say whether the host has something of the Space.
 - **Platforms.** The host needs no service, so macOS, a container and a Node with systemd behave the same. On macOS, `init` finishes with the keychain item whose service is that of the name and whose account is the `space_id` in the file.
 
 ### What others can do
 
 | Who | Can | Cannot |
 |---|---|---|
-| Somebody who may write to the bucket | Block an `init` with one object, or a mount by deleting the manifest. They can already delete the Space's data | Make `init` accept a manifest that the root key did not sign, or put text of their own into a message |
+| Somebody who may write to the bucket | Block an `init` with one object, or make a Space lose its settings by deleting the manifest. They can already delete the Space's data | Make `init` accept a manifest that the root key did not sign, or put text of their own into a message |
 | A slow or silent store | Hold `init` for `INIT_WORKER_SECONDS` in each of two requests | Make it report success |
 
 ### Pull requests
 
 1. **Look before writing.** `init-check`, the refusal of a prefix in use, exit `74` for one that cannot be listed, and exit `2` without `kleya-spaced`. Useful alone: no second Space gets into a prefix, and no refused `init` leaves files.
-2. **Finish with the same key.** The read after an upload that was not confirmed, and the repeat. Until then the way on is that of `fix/space-init-keeps-key`.
-3. **No mount without a manifest.** After 2, because its message names the command that finishes the Space.
+2. **Finish with the same key.** The read after an upload that was not confirmed, and the repeat. Until then the way on is that of the canonical page: move both files away and repeat.
+3. **Attach without a manifest.** The refusal for an empty prefix, and `manifest_missing`. After 2, because both messages name the command that finishes the Space.
 
 Each changes the documentation of its part.
 
@@ -216,7 +231,8 @@ Each changes the documentation of its part.
 - **Lost answer:** a store that saves the manifest and then fails gives exit `0`. One that also refuses the read gives `74`, and the repeat says that the Space is complete.
 - **Repeat:** after a failed upload the same command exits `0`, and the key file has the same bytes. `--vcs jj` on the repeat is in the manifest. A different `--region` or `--prefix` exits `2` and names the option. `<name>.access` on the host, or `access.signed` in the prefix, exits `2`.
 - **Boundaries:** `INIT_RECORDS_READ_MAX` − 1, exactly, and + 1 records, with one of another key at the last place that is read. A worker that answers just before and just after `INIT_WORKER_SECONDS`, with paused time.
-- **Mount:** without a manifest it exits `2`, and nothing is under `peers/`. A daemon that has the Space attached accepts a new grant after the manifest is gone.
+- **Attach:** with an empty prefix it exits `2`, and nothing is under `peers/`. Without a manifest, but with one object under each name of the layout in turn, it succeeds, shows `manifest_missing`, and the work is there. So does an empty prefix with a local store that holds edits, with a suspended Space, and a store that refuses the list. After `init` has stored a manifest and the Space is attached again, `manifest_missing` is gone. A manifest of another key fails the attach.
+- **Changed keys:** `access.signed` of this root key and no manifest gives the message of its own, and of another key that for a prefix in use.
 - **Ctrl-C** during the check leaves no file; during the upload it exits `130`, and the repeat finishes.
 - **Permissions:** with the policy that [`kleya node provider setup aws`](2026-12-26-aws_resource_setup.md) creates for a prefix, the check gives the right answer for an empty prefix and for one in use. This needs a real S3 and runs by hand, once, before pull request 1 is merged.
 
@@ -224,11 +240,10 @@ Each changes the documentation of its part.
 
 ## Merge plan
 
-1. Merge `fix/space-init-keeps-key` first. The introduction then links to its change spec.
-2. Apply the text above to the canonical pages with the pull request that implements it. In [`docs/troubleshooting.md`](../../docs/troubleshooting.md), the entry "An earlier `init` did not finish" under "`this host already has a Space`" becomes "repeat the command", and a section for a prefix in use is added.
-3. In [`docs/spaces.md`](../../docs/spaces.md), step 3 of "What `init` does" no longer says "if installed".
-4. [Space command output](2026-12-26-space_command_output.md) adds `profile` to the configuration. Whichever is merged second applies the rule for a repeat to it: an option that is given must agree with the file.
-5. Move this document to `merged/` and its line in [`.specs/README.md`](../README.md).
+1. Apply the text above to the canonical pages with the pull request that implements it. In [`docs/troubleshooting.md`](../../docs/troubleshooting.md), the entry "An earlier `init` did not finish" under "`this host already has a Space`" becomes "repeat the command", and a section for a prefix in use is added.
+2. In [`docs/spaces.md`](../../docs/spaces.md), step 3 of "What `init` does" no longer says that `init` exits `0` without `kleya-spaced`.
+3. [Space command output](2026-12-26-space_command_output.md) adds `profile` to the configuration. Whichever is merged second applies the rule for a repeat to it: an option that is given must agree with the file.
+4. Move this document to `merged/` and its line in [`.specs/README.md`](../README.md).
 
 ---
 
@@ -236,7 +251,7 @@ Each changes the documentation of its part.
 
 **Assumptions**
 
-- The store honors `If-None-Match: *`. Leases already depend on it.
+- The store honors `If-None-Match: *`, and a list and a read show what was stored before. Leases already depend on both. [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) answers a second upload with `412`, or with `409` if the object is deleted at the same time; step 4 handles both alike. [Tigris](https://www.tigrisdata.com/docs/concepts/consistency/) gives this for a bucket in one region or multi-region, but not between regions for a Global or a dual-region bucket. Two hosts in different regions could then both make a Space there. No check of `init` can prevent that, and [`docs/spaces.md`](../../docs/spaces.md) already says which kind of bucket to use.
 - `s3:ListBucket` with a condition on `s3:prefix` for `<prefix>/*` allows a list for `<prefix>/manifest.sealed`. The documentation of S3 describes the condition as a comparison with the `prefix` parameter of the request.
 - Nobody makes a Space under a layout name of another one, such as the prefix `peers` in a bucket whose root is a Space. `init` does not look above its own prefix.
 
@@ -247,8 +262,9 @@ Each changes the documentation of its part.
 - *Offer to take over a prefix in use?* **No.** `init` cannot know what is lost. Emptying a prefix is up to the owner of the bucket.
 - *Make a new key on a repeat?* **No.** The first manifest may have been stored although its answer was lost, and then only the first key opens it.
 - *Edit the file after a lost race, not start over?* **Yes.** The key was never used, so it serves for the other prefix, and no file has to be moved.
-- *Mount a Space that has work but no manifest?* **Not until `init` has stored one.** Until then its `--vcs`, its ignore patterns and its copy windows are unknown.
+- *Mount a Space that has work but no manifest?* **Yes, with default settings and a message.** A refusal would lock an owner out of work over lost settings, and a Node, or a host without the root key, could not repair it.
+- *Mount one of which nothing is in the bucket?* **No.** Nothing can be lost by a refusal, and a mistake in `bucket` or `prefix` is noticed before a second Space grows there.
 
 **Open questions**
 
-- Should the refusal of a mount without a manifest give way with an option, for a host that is offline from the owner's key? **Recommendation:** no. A Node cannot repair this, and the owner needs one command.
+- Should `init` also store a manifest for a Space that has changed its keys? That would need the current key generation and the keys that go with it. **Recommendation:** no, until somebody loses a manifest in this way. The Space works without one.

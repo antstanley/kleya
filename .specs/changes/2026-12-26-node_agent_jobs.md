@@ -1,6 +1,6 @@
 # Change: Let agents on a Node go on without the caller
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, cli, with additions to core, spaces, bootstrap and the error model
+**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, cli, with additions to core, bootstrap and the error model
 
 `kleya node exec` and `kleya node harness` will accept `--detach`. The program then runs as a *task*: it reads its input from a file that is sent at the start, `kleya` prints the ID of the task and returns, and the program goes on if the operator's machine sleeps. `kleya task list`, `log`, `wait`, `stop`, `resume` and `remove` will show the tasks of all Nodes, follow their output, give the exit status that `exec` would have given, and give an agent a new prompt. All of it works for every program except `resume` and the short form of the report, which know Claude Code and Codex. A task outlives a restart or update of `kleya-noded`, but not the Node. `kleya node revoke` ends the tasks of a Node that it can reach.
 
@@ -90,7 +90,7 @@ A new page with the usual header, this text, and a closing block made of the ass
 > 9e07b5aa
 > ```
 >
-> **Start.** `--detach` takes everything that the command takes in the foreground, except `--pty` and `--ignore-readiness`, which are refused with it (`2`). The program gets the same directory, [environment](../nodes/specs/03-process-io-and-terminals.md) and memory limit. `kleya` reads stdin to its end, at most `TASK_INPUT_BYTES_MAX`, and sends it. If stdin is a terminal, the program gets an empty input. stdout has only the ID, once the program runs. If it cannot be started, or the Node is not ready, the command fails as in the foreground. A command that does not fit the record (`TASK_NOTE_BYTES_MAX`) is refused (`2`), and the message says to put a long prompt on stdin. Arguments of a program can be read by every user of the Node while it runs, and by the programs of its own user in `kleya task list` for as long as the task is kept. A prompt with anything confidential therefore belongs on stdin.
+> **Start.** `--detach` takes everything that the command takes in the foreground, except `--pty` and `--ignore-readiness`, which are refused with it (`2`). The program gets the same directory, [environment](../nodes/specs/03-process-io-and-terminals.md) and memory limit, also the usual one if none is given. `kleya` reads stdin to its end, at most `TASK_INPUT_BYTES_MAX`, and sends it. If stdin is a terminal, the program gets an empty input. stdout has only the ID, once the program runs. If it cannot be started, or the Node is not ready, the command fails as in the foreground. A command that does not fit the record (`TASK_NOTE_BYTES_MAX`) is refused (`2`), and the message says to put a long prompt on stdin. Arguments of a program can be read by every user of the Node while it runs, and they stay in the record of the task until that is deleted. A prompt with anything confidential therefore belongs on stdin.
 >
 > The ID is the first 8 hexadecimal digits of the operation ID, which `kleya` chooses. If the connection ends before the answer, the command exits `74` with `task 3fa91c02 may run on 'dev': kleya task list dev`. A start is never repeated by itself.
 >
@@ -129,7 +129,7 @@ A new page with the usual header, this text, and a closing block made of the ass
 > | `kleya node revoke`, and the Node does not get the notice (`76`), or is hostile | Goes on with the secrets that it has | stderr says that tasks may go on. Only the issuer of a secret can end it, and only the provider the Node |
 > | The disk is full | Goes on. New output is dropped | `log` and `wait` say on stderr how much is missing |
 >
-> An agent that must leave something behind for the last case writes its report into the workspace and commits.
+> An agent that must leave something behind when its Node goes writes its report into the workspace and commits.
 >
 > ## Workspace and credentials
 >
@@ -167,14 +167,14 @@ A new page with the usual header, this text, and a closing block made of the ass
 > ├── kleya-noded.service          sessions
 > └── kleya-taskd@3fa91c02.service
 >     ├── daemon                   the supervisor
->     └── session-<op-ID>          the program, memory.max only with a limit
+>     └── session-<op-ID>          the program, memory.max=80% of kleya.slice, or its own limit
 > ```
 >
 > `kleya-noded` starts it with `systemctl restart`, for which the [restart rule](../05-bootstrap-rendering.md#restart-rule) gives the right already. A program of the same user could always do the same, and gains nothing by it: an ID without a waiting start ends at once. The unit is separate because everything in the group of `kleya-noded` ends when that service restarts. If `kleya-noded` runs under systemd and the unit is not installed, `--detach` is refused (`2`) with the command from the documentation. Without systemd, on macOS and in containers, `kleya-noded` starts the supervisor itself, in a session (`setsid`) of its own.
 >
 > **Start.** `kleya-noded` creates `tasks/<ID>/` in its state directory and refuses an ID that exists. The supervisor listens on a socket below the [runtime directory](../core/specs/03-capability-bus-ipc.md#socket-layout-and-peer-security), whose path is short enough on every platform. `kleya-noded` checks that it is the same user, and sends arguments, environment, input and memory limit through it. Secrets are therefore in no file, argument or unit property. The supervisor writes the input to a file, opens it as stdin of the program and removes its name before the program starts. A start that takes longer than `TASK_START_SECONDS` is undone and has failed. The same socket later takes the request to stop.
 >
-> **Record.** `tasks/<ID>/` has mode `0700` and its files `0600`: the record, the output and, at the end, the result, written with a rename. The supervisor holds a lock on the record while it lives. No lock and no result means `lost`. The record has a format number.
+> **Record.** `tasks/<ID>/` has mode `0700` and its files `0600`: the record, the output and, at the end, the result, written with a rename. The supervisor holds a lock on the record while it lives. The file for the result gets its full size before the program starts, so that a full disk cannot turn an ended task into a lost one. No lock and no result means `lost`. The record has a format number.
 >
 > **Output.** For each of stdout and stderr, the first `TASK_LOG_HEAD_BYTES` are kept, with the session ID, and at least the last `TASK_LOG_SEGMENT_BYTES`, with the report. What was between them is dropped, and `log` and `wait` say on stderr how much. The output can contain secrets that the program printed. Every program of the same user on the Node can read it, also another task, as it can read the input and the environment of the program itself. Tasks that must not see each other need Nodes of their own. Kleya copies it nowhere.
 >
@@ -245,7 +245,7 @@ Current text:
 
 Becomes:
 
-> `CoreFrame::Revoke` stores `state = "revoked"` in `binding.json`, closes every other session with that controller, including other `kleya/core/1` sessions, and tells every capability with the policy `paired-controller-only` (`ControllerRevoked`). `kleya-noded` then ends all [tasks](../nodes/specs/07-tasks.md) like `kleya task stop`, deletes no output, and starts no other. The reply does not wait for that.
+> `CoreFrame::Revoke` stores `state = "revoked"` in `binding.json`, closes every other session with that controller, including other `kleya/core/1` sessions, and tells every capability with the policy `paired-controller-only` (`ControllerRevoked`). `kleya-noded` then ends all [tasks](../nodes/specs/07-tasks.md) like `kleya task stop`, also one that is just starting, and deletes no output. Another one can only be started after a new pairing. The reply does not wait for that.
 
 ### `.specs/core/specs/03-capability-bus-ipc.md` → Control framing and stream-claim protocol (Add)
 
@@ -519,7 +519,7 @@ In [`core/specs/canonical-types.schema.json`](../core/specs/canonical-types.sche
 - With real loopback daemons: a task outlives the end of `kleya`, a kill of `kleyad`, and a kill and an update of `kleya-noded`; `wait` across a restart gives output and status once; statuses 0, 1, 137 and 143; a program that is not found starts no task; two starts with one ID start one program.
 - A supervisor that is killed gives `lost` and `78`, and so does `SIGTERM` to it. After `stop`, no process of the task is left, also none that has left its process group where there are control groups.
 - Secrets and input appear in no file, argument or unit property while the program runs. Files have mode `0600`.
-- A full disk, on a small file system of the test: the program goes on, and `dropped` is right.
+- A full disk, on a small file system of the test: the program goes on, `dropped` is right, and `wait` has the status.
 - A Node that never answers, sends no end of a stream, sends too many tasks or bytes, or puts control characters in a note. Ctrl-C ends each command within a second.
 - `list` with one Node that answers and one that does not: both outputs, exit `74`, and valid `--json`.
 - Recorded output of both harnesses: one and several results, a failure, no report, a line that is cut, a changed format; the program of `resume` for each option in the table. A Node that names another Space in the note gets no secret that the command line does not name.
