@@ -57,7 +57,7 @@ The last row holds because each program starts with an `oom_score_adj` of at lea
 
 - Process-group termination manages cooperative tools and harnesses; deliberate daemonization remains outside this lifecycle guarantee.
 - The kernel chooses by memory use and `oom_score_adj`. Kleya has no say beyond the latter.
-- A program can lower its `oom_score_adj` to that of `kleya-noded`, change the limit of its own session and move itself to the group of another one. It then still counts for the 85 %. All programs of a Node run as the same user, who is one trust boundary, so the groups protect against accidents and not against malice.
+- A program can lower its `oom_score_adj` to that of `kleya-noded`, change the limit of its own session and move itself to the group of another one. It then still counts for the 85 %, unless it uses `sudo`, which a launched Node allows for everything. All programs of a Node run as the same user, who is one trust boundary, so the groups protect against accidents and not against malice.
 
 **Decisions**
 
