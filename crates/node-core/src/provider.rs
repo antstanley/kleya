@@ -1,6 +1,10 @@
 //! Out-of-process compute provider plugin (`node-provider/v1`) stdio JSON-RPC types.
 
-use crate::{config_invalid, is_lower_hex_64, is_valid_node_name, is_valid_slug, FRAME_MAX};
+use crate::{
+    config_invalid, is_lower_hex_64, is_valid_node_name, is_valid_slug,
+    setup::{validate_step_id, SetupPlan, SetupSpec, SetupStepOutcome},
+    FRAME_MAX,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{model::market::MarketKind, remote::Enrollment, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -270,7 +274,7 @@ impl ReleaseArtifact {
 }
 
 /// Validate the release binaries of one request, of which each may be named once.
-fn validate_release_artifacts(all: &[ReleaseArtifact]) -> Result<()> {
+pub(crate) fn validate_release_artifacts(all: &[ReleaseArtifact]) -> Result<()> {
     if all.len() > RELEASE_ARTIFACTS_MAX {
         return Err(config_invalid("release_artifacts has more than 16 items"));
     }
@@ -491,6 +495,26 @@ pub enum NodeProviderRequest {
         /// Provider configuration object.
         provider_config: serde_json::Value,
     },
+    /// Read what exists in the account, and plan a setup or teardown. Changes nothing.
+    SetupPlan {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// What to plan.
+        spec: SetupSpec,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// Carry out one step of the plan that this process returned last.
+    SetupStep {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// ID of the step.
+        step: String,
+    },
     /// Abort an in-flight `wait-running` or API poll before EOF teardown.
     Cancel {
         /// Monotonic request ID (`>= 1`).
@@ -514,6 +538,8 @@ impl NodeProviderRequest {
             | Self::FindByNonce { id, .. }
             | Self::Terminate { id, .. }
             | Self::EnrollmentSeal { id, .. }
+            | Self::SetupPlan { id, .. }
+            | Self::SetupStep { id, .. }
             | Self::Cancel { id, .. } => *id,
         }
     }
@@ -531,6 +557,8 @@ impl NodeProviderRequest {
             | Self::FindByNonce { protocol, .. }
             | Self::Terminate { protocol, .. }
             | Self::EnrollmentSeal { protocol, .. }
+            | Self::SetupPlan { protocol, .. }
+            | Self::SetupStep { protocol, .. }
             | Self::Cancel { protocol, .. } => protocol,
         }
     }
@@ -576,6 +604,15 @@ impl NodeProviderRequest {
                 require_object(provider_config)
             }
             Self::Launch { spec, .. } => spec.validate(),
+            Self::SetupPlan {
+                spec,
+                provider_config,
+                ..
+            } => {
+                spec.validate()?;
+                require_object(provider_config)
+            }
+            Self::SetupStep { step, .. } => validate_step_id(step),
             Self::WaitRunning {
                 timeout_seconds,
                 provider_config,
@@ -657,6 +694,8 @@ pub enum ProviderErrorCode {
     Quota,
     /// Operation cancelled by caller or signal.
     Cancelled,
+    /// A setup step no longer matches the plan that was shown. It changed nothing.
+    Conflict,
 }
 
 /// Line-delimited UTF-8 JSON-RPC response from `kleya-node-<provider>` to `kleya` CLI.
@@ -715,6 +754,20 @@ pub enum NodeProviderResponse {
         /// Base64-encoded ciphertext envelope.
         envelope_b64: String,
     },
+    /// Reply to `setup-plan`.
+    SetupPlan {
+        /// Matching request ID.
+        id: u64,
+        /// The plan.
+        plan: SetupPlan,
+    },
+    /// Reply to `setup-step`.
+    SetupStep {
+        /// Matching request ID.
+        id: u64,
+        /// What became of the step.
+        outcome: SetupStepOutcome,
+    },
     /// Structured error response.
     Error {
         /// Matching request ID (or `0` when the request ID could not be parsed).
@@ -738,6 +791,8 @@ impl NodeProviderResponse {
             | Self::Node { id, .. }
             | Self::Nodes { id, .. }
             | Self::Sealed { id, .. }
+            | Self::SetupPlan { id, .. }
+            | Self::SetupStep { id, .. }
             | Self::Error { id, .. } => *id,
         }
     }
@@ -792,6 +847,8 @@ impl NodeProviderResponse {
                 }
                 Ok(())
             }
+            Self::SetupPlan { plan, .. } => plan.validate(),
+            Self::SetupStep { outcome, .. } => outcome.validate_reply(),
             Self::Error { message, .. } => {
                 if message.is_empty() {
                     return Err(config_invalid("error message must be nonempty"));

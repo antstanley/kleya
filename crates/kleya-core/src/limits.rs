@@ -126,6 +126,14 @@ pub const REVOKE_SPACE_CHECK_TIMEOUT_SECONDS: u64 = 60;
 pub const REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS: u64 = 60;
 /// CLI: end of a revoked Node's access to one Space, from the first read to the last notice.
 pub const REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS: u64 = 300;
+/// Steps of one plan of `kleya node provider setup`.
+pub const SETUP_STEPS_MAX: usize = 64;
+/// CLI: pause before a setup step that is not finished is asked for again.
+pub const SETUP_STEP_POLL_SECONDS: u64 = 5;
+/// CLI: wait for one setup step in all.
+pub const SETUP_STEP_WAIT_SECONDS_MAX: u64 = 1_800;
+/// Spaces that the role of the Nodes of one region can reach.
+pub const SPACE_GRANTS_MAX: usize = 16;
 /// Longest reason in a `NodeFrame` or `CoreFrame`, in characters.
 pub const REMOTE_REASON_CHARS_MAX: usize = 200;
 
@@ -176,6 +184,9 @@ const _: () = assert!(FAILED_DIALS_PERIOD_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS
 const _: () = assert!(BUS_WRITE_TIMEOUT_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS > 0);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
+const _: () = assert!(SETUP_STEP_POLL_SECONDS > 0);
+const _: () = assert!(SETUP_STEP_WAIT_SECONDS_MAX % SETUP_STEP_POLL_SECONDS == 0);
+const _: () = assert!(SPACE_GRANTS_MAX < SETUP_STEPS_MAX);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
 
 #[cfg(test)]
