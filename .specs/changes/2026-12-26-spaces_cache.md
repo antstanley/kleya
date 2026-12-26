@@ -315,7 +315,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > Compile-time assertions also verify `BUILD_CACHE_PARTS_MAX * BUILD_CACHE_PART_FILES == BUILD_CACHE_FILES_MAX`, `BUILD_CACHE_QUIET_SECONDS < BUILD_CACHE_CAPTURE_INTERVAL_SECONDS`, `BUILD_CACHE_RENEW_SECONDS < BUILD_CACHE_RETENTION_SECONDS`, `GC_RETENTION_SECONDS < BUILD_CACHE_RETENTION_SECONDS`, and `BUILD_CACHE_PACKLETS_MAX * PACKLET_TARGET_BYTES >= BUILD_CACHE_GIB_MAX * 2^30`.
 
-### `01-domain-model.md` → Signed records (Modify)
+### `01-domain-model.md` → Identifiers and named limits (Modify)
 
 Current text:
 
@@ -371,7 +371,7 @@ Becomes:
 
 > - The [build cache](07-build-cache.md) does not change what Slice 4 is. `target/`, `node_modules/` and `.venv/` are still made on each host and never uploaded. The cache lies outside the mount and has compiled results, with which `target/` is made faster.
 
-### `03-sparse-storage-and-s3.md` → Remote S3 payload encryption (Modify)
+### `03-sparse-storage-and-s3.md` → Chunking, Packlets and at-rest encryption (Modify)
 
 In **Control records**, current text:
 
