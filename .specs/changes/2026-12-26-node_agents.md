@@ -908,7 +908,7 @@ A Node that was sent a packet directly with `kleya space creds sync --node` uses
 
 Each is independent unless it says otherwise.
 
-1. **Find the daemon.** `Settings::resolve` in `crates/node-daemon/src/process.rs` gets the runtime directory of the session context. `space/status.rs` calls `spaces_state_dir(false)`; it takes the Node's directory if the runtime directory is `/run/kleya`.
+1. **Find the daemon.** `Settings::resolve` in `crates/node-daemon/src/process.rs` gets the runtime directory of the session context. `space/status.rs` calls `spaces_state_dir(false)`; it takes the Node's directory if the runtime directory is `/run/kleya`, and so does the worker of `kleya-spaced` for the lease marks. With that directory, `kleya` neither starts nor stops `kleyad`, which belongs to systemd: a second one would replace the sockets of the first and cut off the Node. It waits up to 10 seconds for a restart, and `kleya daemon stop` is refused (`2`). `kleyad serve` refuses this directory without `--system-node`, because a Node can have a newer `kleyad` and `kleya-noded` than `kleya`. A `kleya-spaced` that `kleya` starts gets `--run-dir`, and there also `--system-node`.
 2. **Sign commits.** The rewrite of a first argument `-Y` in `main.rs`, the three options, the variable, and `sign_program` in `exec-env`. `--sign-program` of `kleya-spaced`, `DEFAULT_SIGN_PROGRAM` and `KLEYA_WORKSPACE` are removed.
 3. **Author.** `space init` and `handle_exec_env`.
 4. **Enter the workspace.** After 1. `AttachOptions::to_enter` and the resolution in `finish_attach` of `service/attach.rs`; the start directory, `--no-watch` and login shell in `space/exec.rs`, for which `exec-env` returns the mountpoint; and the two callers in `node.rs`, `run_node_shell` and `run_node_exec`.

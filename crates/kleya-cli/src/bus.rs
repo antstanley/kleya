@@ -4,10 +4,11 @@
 
 use kleya_core::{AlpnName, Blake3Digest, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result};
 use kleya_ipc::{
-    claim_stream, connect_verified, resolve_runtime_dir, verify_trusted_bin_dir,
-    verify_trusted_executable, write_frame, BusClientKind, BusErrorCode, BusHello, BusRequest,
-    BusResponse, CapabilityDescriptor, CoreFrame, FrameReader, HostBinding, RemoteCoreOptions,
-    StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+    claim_stream, connect_verified, is_system_runtime_dir, resolve_runtime_dir,
+    verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
+    BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, FrameReader, HostBinding,
+    RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
+    KLEYAD_STREAMS_SOCKET_NAME,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde::de::DeserializeOwned;
@@ -29,6 +30,8 @@ pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
 /// Maximum time to wait for an auto-started local `kleyad` to accept connections.
 const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTOSTART_POLL: Duration = Duration::from_millis(50);
+/// Maximum time to wait for systemd to start the `kleyad` of a Node again (`RestartSec` is 5 s).
+const SERVICE_RESTART_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const INBOUND_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const INBOUND_UNI_STREAM_ID_MIN: u64 = 1_000_000;
@@ -143,6 +146,9 @@ pub enum DaemonHalt {
     Stopped,
     Absent,
     Busy,
+    /// It is a service of this Node and was not asked to stop: systemd would not start it again,
+    /// and nobody could reach the Node.
+    Service,
 }
 
 /// Resolve the trusted binary directory for `kleyad`, capability daemons, and plugins.
@@ -232,9 +238,15 @@ impl KleyadBus {
     }
 
     /// Connect to `kleyad`, auto-starting a trusted `kleyad` binary from `bin_dir` if absent.
+    ///
+    /// On a Node only systemd starts it. Another one would replace its sockets, with an identity
+    /// that the controller does not know.
     pub async fn connect_or_start(cfg: &ParsedConfig, paths: &RuntimePaths) -> Result<Self> {
         if let Some(bus) = Self::connect_existing(paths).await? {
             return Ok(bus);
+        }
+        if is_system_runtime_dir(&paths.runtime_dir) {
+            return Self::wait_for_service(paths).await;
         }
         let bin_dir = resolve_bin_dir(cfg)?;
         let kleyad = find_trusted_kleyad(&bin_dir)?;
@@ -258,6 +270,22 @@ impl KleyadBus {
              to see the reason, run: kleyad serve",
             paths.kleyad_sock.display(),
             AUTOSTART_TIMEOUT.as_secs()
+        ))))
+    }
+
+    /// Wait for the `kleyad` of this Node, which may be restarting.
+    async fn wait_for_service(paths: &RuntimePaths) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + SERVICE_RESTART_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(AUTOSTART_POLL).await;
+            if let Some(bus) = Self::connect_existing(paths).await? {
+                return Ok(bus);
+            }
+        }
+        Err(Error::Io(io::Error::other(format!(
+            "the kleyad of this Node does not answer at {}; to see the reason, run: \
+             systemctl status kleyad",
+            paths.kleyad_sock.display()
         ))))
     }
 
@@ -574,11 +602,15 @@ pub(crate) async fn ask_space(
 /// Stop the running local `kleyad` daemon cleanly.
 ///
 /// When `only_if_idle` is `true` (used by `kleya update`), refuses to stop `kleyad` if any
-/// capability daemons are currently registered and returns [`DaemonHalt::Busy`].
+/// capability daemons are currently registered and returns [`DaemonHalt::Busy`]. Never stops the
+/// `kleyad` of a Node.
 pub async fn stop_local_kleyad(paths: &RuntimePaths, only_if_idle: bool) -> Result<DaemonHalt> {
     let Some(mut bus) = KleyadBus::connect_existing(paths).await? else {
         return Ok(DaemonHalt::Absent);
     };
+    if is_system_runtime_dir(&paths.runtime_dir) {
+        return Ok(DaemonHalt::Service);
+    }
     if only_if_idle && !bus.list_capabilities().await?.is_empty() {
         return Ok(DaemonHalt::Busy);
     }
@@ -730,5 +762,56 @@ mod tests {
         assert_eq!(client.list_capabilities().await?, Vec::new());
         server.await.unwrap()?;
         Ok(())
+    }
+
+    /// Paths of the services of a Node, with sockets in `dir`, and a `kleyad` that leaves a mark.
+    fn node_with_a_kleyad(dir: &Path) -> (RuntimePaths, ParsedConfig, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (bin_dir, started) = (dir.join("bin"), dir.join("started"));
+        kleya_ipc::ensure_private_dir(&bin_dir).unwrap();
+        let kleyad = bin_dir.join("kleyad");
+        let script = format!("#!/bin/sh\n: >'{}'\n", started.display());
+        std::fs::write(&kleyad, script).unwrap();
+        std::fs::set_permissions(&kleyad, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = RuntimePaths {
+            runtime_dir: PathBuf::from("/run/kleya"),
+            kleyad_sock: dir.join("run").join(KLEYAD_SOCKET_NAME),
+            streams_sock: dir.join("run").join(KLEYAD_STREAMS_SOCKET_NAME),
+        };
+        let mut cfg = kleya_core::Config::default().parse().unwrap();
+        cfg.bin_dir = Some(bin_dir);
+        (paths, cfg, started)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kleyad_of_its_own_never_takes_the_place_of_the_service_on_a_node() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let (paths, cfg, started) = node_with_a_kleyad(tmp.path());
+        let refused = KleyadBus::connect_or_start(&cfg, &paths).await.err();
+        assert!(!started.exists(), "kleya started a kleyad in /run/kleya");
+        let said = refused.unwrap().to_string();
+        assert!(said.contains("systemctl status kleyad"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn the_service_on_a_node_is_used_once_it_is_back_and_is_never_stopped() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let (paths, cfg, started) = node_with_a_kleyad(tmp.path());
+        let absent = stop_local_kleyad(&paths, false).await.unwrap();
+        assert_eq!(absent, DaemonHalt::Absent);
+
+        let restart = async {
+            tokio::time::sleep(AUTOSTART_POLL * 3).await;
+            PrivateUnixListener::bind(paths.kleyad_sock.clone()).unwrap()
+        };
+        let (bus, _listener) = tokio::join!(KleyadBus::connect_or_start(&cfg, &paths), restart);
+        // The peer is this process, which a signal would end.
+        let own_pid = i32::try_from(std::process::id()).unwrap();
+        assert_eq!(bus.unwrap().peer_pid().unwrap(), Some(own_pid));
+        for only_if_idle in [false, true] {
+            let halt = tokio::time::timeout(STOP_TIMEOUT, stop_local_kleyad(&paths, only_if_idle));
+            assert_eq!(halt.await.unwrap().unwrap(), DaemonHalt::Service);
+        }
+        assert!(!started.exists());
     }
 }

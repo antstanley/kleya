@@ -131,6 +131,8 @@ pub struct SessionContext {
     pub kleyad_sock: PathBuf,
     /// Path to `kleyad-streams.sock` for claiming bridged streams.
     pub streams_sock: PathBuf,
+    /// Runtime directory of this daemon and the `kleyad` it is registered with.
+    pub run_dir: PathBuf,
     /// Development user's home directory.
     pub home_dir: PathBuf,
     /// Private state directory for `machine.json` and `machine.lock`.
@@ -428,12 +430,22 @@ async fn with_machine_store<T: Send + 'static>(
     .map_err(channel_error)?
 }
 
+/// How a program starts that belongs to no job.
+async fn machine_settings(ctx: &SessionContext) -> Result<Settings> {
+    let run_dir = ctx.run_dir.clone();
+    with_machine_store(ctx, move |s| {
+        Settings::resolve(s.home, &run_dir, &s.recover()?, None)
+    })
+    .await
+}
+
 async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) -> Result<NodeFrame> {
     validate_argv(argv)?;
     ctx.mark_begun(op_id)?;
-    let (adapter, settings) = with_machine_store(ctx, |s| {
+    let run_dir = ctx.run_dir.clone();
+    let (adapter, settings) = with_machine_store(ctx, move |s| {
         let machine = s.recover()?;
-        let settings = Settings::resolve(s.home, &machine, None)?;
+        let settings = Settings::resolve(s.home, &run_dir, &machine, None)?;
         let adapter = machine
             .terminal
             .ok_or_else(|| invalid("no remote terminal configured"))?;
@@ -542,8 +554,7 @@ fn resolve_login_shell() -> String {
 }
 
 async fn locate_copy_path(ctx: &SessionContext, path: &str) -> Result<PathBuf> {
-    let settings =
-        with_machine_store(ctx, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
+    let settings = machine_settings(ctx).await?;
     copy::resolve_path(&ctx.home_dir, &settings.cwd, path)
 }
 
@@ -559,8 +570,7 @@ async fn execute_program(
     op_id: &str,
 ) -> Result<NodeFrame> {
     validate_argv(&argv)?;
-    let mut settings =
-        with_machine_store(ctx, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
+    let mut settings = machine_settings(ctx).await?;
     let status = if let Some(size) = pty {
         if let Some(term) = term {
             settings.env.insert("TERM".into(), term);
@@ -604,9 +614,10 @@ async fn execute_job(
     streams: &mut SessionStreams,
     input: JobInput,
 ) -> Result<NodeFrame> {
+    let run_dir = ctx.run_dir.clone();
     let (settings, steps, _temp) = with_machine_store(ctx, move |s| {
         let job = input.validate()?;
-        let settings = Settings::resolve(s.home, &s.recover()?, Some(&job))?;
+        let settings = Settings::resolve(s.home, &run_dir, &s.recover()?, Some(&job))?;
         let script = input
             .script
             .as_deref()
