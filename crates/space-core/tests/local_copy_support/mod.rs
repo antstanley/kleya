@@ -24,6 +24,16 @@ pub struct Killed;
 
 type Step<T> = Result<T, Killed>;
 
+/// How much programs do while a pass goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    Rest,
+    /// Far less than the daemon.
+    Calm,
+    /// As much as the daemon.
+    Busy,
+}
+
 /// What survives a crash.
 #[derive(Default, Clone)]
 pub struct Store {
@@ -79,8 +89,8 @@ pub struct Pass<'a> {
     pub store: &'a mut Store,
     pub random: &'a mut Random,
     pub purpose: PassPurpose,
-    /// Whether programs work meanwhile.
-    pub is_busy: bool,
+    /// What programs do meanwhile.
+    pub pace: Pace,
     /// Steps until the daemon is killed.
     pub steps_left: usize,
     ignore: SpaceIgnore,
@@ -99,7 +109,7 @@ impl<'a> Pass<'a> {
     pub fn new(
         (disk, store, random): (&'a mut Disk, &'a mut Store, &'a mut Random),
         purpose: PassPurpose,
-        is_busy: bool,
+        pace: Pace,
         steps_left: usize,
     ) -> Self {
         disk.watch();
@@ -108,7 +118,7 @@ impl<'a> Pass<'a> {
             store,
             random,
             purpose,
-            is_busy,
+            pace,
             steps_left,
             ignore: SpaceIgnore::with_defaults(),
             git: Default::default(),
@@ -154,10 +164,13 @@ impl<'a> Pass<'a> {
     /// Between any two things that the daemon does, programs go on, or it is killed.
     fn tick(&mut self) -> Step<()> {
         self.steps_left = self.steps_left.checked_sub(1).ok_or(Killed)?;
-        if self.is_busy {
-            for _ in 0..self.random.below(3) {
-                self.disk.step(self.random);
-            }
+        let steps = match self.pace {
+            Pace::Rest => 0,
+            Pace::Calm => usize::from(self.random.one_in(20)),
+            Pace::Busy => self.random.below(3),
+        };
+        for _ in 0..steps {
+            self.disk.step(self.random);
         }
         Ok(())
     }

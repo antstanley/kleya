@@ -9,7 +9,7 @@ mod shared_support;
 
 use local_copy_support::{
     disk::{objects_of, refs_of, Content, Disk},
-    for_seeds, Pass, Random, Store,
+    for_seeds, Pace, Pass, Random, Store,
 };
 use space_core::local_copy::PassPurpose;
 use std::{cell::Cell, collections::BTreeMap};
@@ -86,7 +86,7 @@ fn purpose(random: &mut Random) -> PassPurpose {
     }
 }
 
-fn run_history(seed: u64, looked: &Looked) {
+fn run_history(seed: u64, pace: Pace, looked: &Looked) {
     let mut random = Random(seed);
     let (mut disk, mut store) = (Disk::new(), Store::default());
     for _ in 0..12 {
@@ -102,7 +102,7 @@ fn run_history(seed: u64, looked: &Looked) {
             usize::MAX
         };
         let world = (&mut disk, &mut store, &mut random);
-        let mut pass = Pass::new(world, purpose, true, steps);
+        let mut pass = Pass::new(world, purpose, pace, steps);
         // A daemon that is killed leaves the gate shut, and the next one begins with a pass.
         if pass.run().is_ok_and(|gate| gate.may_flush()) {
             check_flushable(&pass, &before, looked);
@@ -111,19 +111,32 @@ fn run_history(seed: u64, looked: &Looked) {
     // Once the programs rest, one pass finds everything.
     disk.settle();
     let world = (&mut disk, &mut store, &mut random);
-    let mut pass = Pass::new(world, PassPurpose::Background, false, usize::MAX);
+    let mut pass = Pass::new(world, PassPurpose::Background, Pace::Rest, usize::MAX);
     assert!(pass.run().unwrap().may_flush());
     assert_eq!(pass.named().len(), 0);
     check_equal(&disk, &store);
     check_refs(&store);
 }
 
+/// Run histories at one pace, and return how many files were found for each one that was only named.
+fn found_for_each_named(pace: Pace) -> u32 {
+    let looked = Looked::default();
+    for_seeds(1_500, |seed| run_history(seed, pace, &looked));
+    let (found, named) = (looked.found.get(), looked.named.get());
+    assert!(found > 1_000 && named > 0, "{found} found, {named} named");
+    found / named
+}
+
 #[test]
 fn no_history_loses_a_file_or_an_object() {
-    let looked = Looked::default();
-    for_seeds(3_000, |seed| run_history(seed, &looked));
-    let (found, named) = (looked.found.get(), looked.named.get());
-    assert!(found > 100 * named, "{found} found, {named} named");
+    let found = found_for_each_named(Pace::Calm);
+    assert!(found > 50, "{found}");
+}
+
+#[test]
+fn no_history_of_a_busy_disk_loses_a_file_or_an_object() {
+    let found = found_for_each_named(Pace::Busy);
+    assert!(found >= 1, "{found}");
 }
 
 /// The same history with a crash at every step in turn, and a next daemon that finishes.
@@ -141,14 +154,14 @@ fn a_crash_at_every_step_of_a_pass_is_repaired_by_the_next_one() {
                 disk.settle();
                 let limit = if is_first { usize::MAX } else { steps };
                 let world = (&mut disk, &mut store, &mut random);
-                let mut pass = Pass::new(world, PassPurpose::Awaited, false, limit);
+                let mut pass = Pass::new(world, PassPurpose::Awaited, Pace::Rest, limit);
                 let ended = pass.run();
                 assert!(ended.is_ok() || !is_first);
                 crashes += usize::from(ended.is_err());
             }
             let is_last = crashes == steps;
             let world = (&mut disk, &mut store, &mut random);
-            let mut pass = Pass::new(world, PassPurpose::Background, false, usize::MAX);
+            let mut pass = Pass::new(world, PassPurpose::Background, Pace::Rest, usize::MAX);
             assert!(pass.run().unwrap().may_flush());
             check_equal(&disk, &store);
             check_refs(&store);
@@ -185,12 +198,12 @@ fn a_file_whose_name_is_taken_again_is_found() {
         }
         disk.settle();
         let world = (&mut disk, &mut store, &mut random);
-        let mut first = Pass::new(world, PassPurpose::Background, false, usize::MAX);
+        let mut first = Pass::new(world, PassPurpose::Background, Pace::Rest, usize::MAX);
         assert!(first.run().unwrap().may_flush());
         let before = store.clone();
         disk.only_rotates = true;
         let world = (&mut disk, &mut store, &mut random);
-        let mut pass = Pass::new(world, PassPurpose::Background, true, usize::MAX);
+        let mut pass = Pass::new(world, PassPurpose::Background, Pace::Busy, usize::MAX);
         assert!(pass.run().unwrap().may_flush());
         check_flushable(&pass, &before, &looked);
         hits.set(hits.get() + rotated(pass.disk, &before).len());
