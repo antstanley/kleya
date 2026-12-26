@@ -15,6 +15,8 @@ mod crashes;
 mod ending;
 #[path = "local_copy/git.rs"]
 mod git;
+#[path = "local_copy/large.rs"]
+mod large;
 #[path = "local_copy/placing.rs"]
 mod placing;
 #[path = "local_copy/volumes.rs"]

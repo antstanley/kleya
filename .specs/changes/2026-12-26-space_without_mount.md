@@ -435,7 +435,8 @@ Becomes:
 > | `COPY_PROBE_TIMEOUT_SECONDS` | `5` | Trial whether the host can mount |
 > | `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
 > | `COPY_FILES_MAX` | `1_000_000` | Names that are copied in for one attach, Git objects included |
-> | `COPY_FETCHES_MAX` | `64` | Chunks fetched at the same time while copying in |
+> | `COPY_FETCHES_MAX` | `64` | Chunks that are asked for ahead while copying in |
+> | `COPY_CLOCK_WAIT_MS` | `1_000` | Longest wait, at a write-back, for the clock of the file system to pass the times of the files |
 > | `COPY_PASS_GAP_MIN_SECONDS` | `2` | Shortest time between two passes |
 > | `COPY_PASS_GAP_FACTOR` | `10` | That time as a multiple of the last pass, and between two readings of one file |
 > | `COPY_PASS_GAP_MAX_SECONDS` | `30` | Longest time between two passes |
