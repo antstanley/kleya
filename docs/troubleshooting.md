@@ -330,6 +330,11 @@ Two hosts have changed a branch, and `jj git export` does not write it until you
 - **`cannot tell whether ... is empty` (exit `74`):** the bucket does not exist, cannot be reached, is in another region than `--region` says, or you may not list it. The message has the answer of the store, such as `NoSuchBucket` or `AccessDenied`. On AWS, `init` needs `s3:ListBucket` for the prefix, `s3:PutObject` and `s3:GetObject`. Repeat the command when it is corrected.
 - **`this kleya-spaced is older than kleya` (exit `2`):** run `kleya cap update spaces`.
 
+## `there is nothing of the Space`, or `the Space has no manifest`
+
+- **`there is nothing of the Space ... in ...` (exit `2`):** `kleya space mount` or `kleya space attach` found neither a Space in the prefix nor anything of it on the host, and has stored nothing. If the Space holds work, `bucket`, `prefix`, `region` or `endpoint_url` in `~/.config/kleya/spaces/<name>.json` names another place than before: correct it. If you have only just made the Space, its `init` did not finish: run the `kleya space init` that the message ends with. Do not run it for a Space that you have used, because it would make an empty one in the wrong place.
+- **`the Space ... has no manifest, so its settings are the default ones`:** the Space works, and nothing of your work is missing. Only `manifest.sealed` is not in the bucket, which has the `--vcs` of the Space and its ignore patterns. On the machine with the root key, run the `kleya space init` that the message names, with the `--vcs` that you want. Then run `kleya space mount` or `kleya space attach` again on each host. If the message names no command, the Space has changed its keys and stays without a manifest.
+
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
 ### `record '<key>' refused` because of its time

@@ -1548,6 +1548,10 @@
               "type": "string",
               "minLength": 1,
               "description": "Says that not all that programs have written before the end of a grant could be stored. Kept until the daemon ends."
+            },
+            "manifest_missing": {
+              "type": "boolean",
+              "description": "true if the Space was attached without manifest.sealed and so has the default settings. Absent otherwise."
             }
           }
         },

@@ -438,6 +438,19 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     let document: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(document["data"]["mountpoint"], hostile());
 
+    assert_eq!(document["data"]["manifest_missing"], false);
+
+    // A Node has no configuration that would name the bucket.
+    let mut without_manifest = value(&status);
+    without_manifest["manifest_missing"] = true.into();
+    let (_, out, _) = host.ask_space(without_manifest.clone(), &args[..3]).await;
+    let line = "the Space 'demo' has no manifest, so its settings are the default ones. To store \
+                one, run on the host with its root key: kleya space init demo --bucket <BUCKET>";
+    assert_eq!(out.lines().nth(1), Some(line), "{out}");
+    let (_, out, _) = host.ask_space(without_manifest, &args).await;
+    let document: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(document["data"]["manifest_missing"], true);
+
     let hydration = serde_json::json!({
         "site": "home",
         "sources": [

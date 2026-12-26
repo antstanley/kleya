@@ -98,6 +98,7 @@ mod retained;
 mod shared_work;
 mod system_mount;
 mod teardown;
+mod without_manifest;
 
 use mounts::FakeMounts;
 use nfs_client::RpcClient;
