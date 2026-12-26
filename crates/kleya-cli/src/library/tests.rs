@@ -219,7 +219,8 @@ fn what_is_missing_is_named() {
     assert!(refused(root.path()).contains("no 'library.toml'"));
     assert!(refused(&root.path().join("none")).contains("there is no Library"));
     write(root.path(), "file", "");
-    assert!(load(&root.path().join("file").display().to_string()).is_err());
+    let file = load(&root.path().join("file").display().to_string()).unwrap_err();
+    assert!(code_for(&file) == 2 && file.to_string().contains("not a directory"));
 }
 
 #[test]
