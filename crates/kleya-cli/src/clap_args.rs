@@ -530,6 +530,7 @@ pub struct SetupArgs {
 
 /// Options of `kleya node provider teardown`.
 #[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Each is a flag of its own.
 pub struct TeardownArgs {
     /// Provider plugin name (e.g. aws)
     pub provider: String,
