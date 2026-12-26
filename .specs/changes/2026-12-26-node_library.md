@@ -19,6 +19,7 @@ Skills and plugins now have vendor-neutral formats that most harnesses read, and
 | Canonical page | Nature of change |
 |---|---|
 | Adds `.specs/nodes/specs/06-library.md` | The whole feature: manifest, harness support, lock, attach, status, credentials and limits |
+| [`01-domain-model.md`](../01-domain-model.md) | Add `LibraryName` |
 | [`nodes/README.md`](../nodes/README.md) | List the new page |
 | [`nodes/specs/00-overview.md`](../nodes/specs/00-overview.md) | Add a goal and a non-goal |
 | [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Add three requests, stream role `9` and the control requests of `kleya-noded` |
@@ -168,11 +169,11 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > ## Attach
 >
-> A Node has at most one Library. Attaching another replaces it. `library-attach` carries the index and, if the Node does not have this digest, the files on a `LIBRARY` stream. `kleya-noded` does the following under the lock that also protects the machine settings:
+> A Node has at most one Library. Attaching another replaces it. `library-attach` carries the index and, if the Node does not have this digest, the files on a `LIBRARY` stream. `kleya-noded` does the following. From step 3 on, it holds the lock that also protects the machine settings, so an upload does not hold up other work.
 >
-> 1. Finish or roll back an interrupted change.
-> 2. Check the declared sizes, every digest and every limit, and run the same validation as the controller.
-> 3. Store the files in `<state_dir>/library/<digest>/` (`0700`; files `0600`, or `0700` if executable), written to a temporary directory and renamed.
+> 1. Check the index and every limit, and run the same validation as the controller.
+> 2. Write the files to a temporary directory (`0700`; files `0600`, or `0700` if executable), and check the size and digest of each.
+> 3. Finish or roll back an interrupted change, and rename the directory to `<state_dir>/library/<digest>/`.
 > 4. Render every adapter, and compare the result with the ownership record and the files on disk. Stop here with a report for `--dry-run`, for a conflict, or if nothing differs.
 > 5. Write the intended state to `pending-library.json`, then the files and entries, each by an atomic rename, then `library.json`. Remove the journal and the contents of the previous digest.
 > 6. Look up the command of each stdio server.
@@ -297,6 +298,10 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > **Open questions**
 >
 > - (None at this stage.)
+
+### `.specs/01-domain-model.md` → Identifiers and names (Add)
+
+> | `LibraryName` | `^[a-z][a-z0-9-]{0,31}$`, not `kleya-library` | 32 | [model/primitives.rs](../../crates/kleya-core/src/model/primitives.rs) |
 
 ### `.specs/nodes/README.md` → page table (Add)
 
