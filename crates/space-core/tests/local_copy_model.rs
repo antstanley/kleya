@@ -118,7 +118,8 @@ fn run_history(seed: u64, pace: Pace, looked: &Looked) {
     check_refs(&store);
 }
 
-/// Run histories at one pace, and return how many files were found for each one that was only named.
+/// Run histories at one pace, and return how many files were found for each one that was only
+/// named.
 fn found_for_each_named(pace: Pace) -> u32 {
     let looked = Looked::default();
     for_seeds(1_500, |seed| run_history(seed, pace, &looked));

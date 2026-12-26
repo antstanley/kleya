@@ -61,7 +61,8 @@ struct Proven {
     deferred: Vec<String>,
 }
 
-/// What two listings prove about `known`, if the files `unstored` of the second could not be stored.
+/// What two listings prove about `known`, if the files `unstored` of the second could not be
+/// stored.
 fn prove(known: Files<'_>, first: Files<'_>, second: Files<'_>, unstored: &[&str]) -> Proven {
     let (known, ignore) = (noted(known), SpaceIgnore::with_defaults());
     let rules = TreeRules::Workspace(&ignore);

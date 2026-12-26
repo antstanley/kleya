@@ -67,8 +67,8 @@ pub struct Removals {
 }
 
 impl<'a> Proof<'a> {
-    /// Find the changed files of the second listing that may take their names. Call it first, before
-    /// any of them is stored.
+    /// Find the changed files of the second listing that may take their names. Call it first,
+    /// before any of them is stored.
     ///
     /// A new file must not take the name of one that the first listing still had and the second has
     /// not. That one may have been renamed during the second listing, which can miss it then, and
