@@ -675,6 +675,26 @@ fn content_that_changes_in_the_store_meanwhile_is_not_called_the_same() {
     assert_eq!(content(&vfs, &now), b"two");
 }
 
+/// The inode stays the same one then, and only the time of its content tells.
+#[tokio::test]
+async fn content_that_is_written_in_place_meanwhile_is_not_called_the_same() {
+    let (_dir, vfs) = placed();
+    let large = vec![4; LARGE];
+    for old in [b"one".as_slice(), &large] {
+        put(&vfs, "a", old, 1);
+        let again = file(&vfs, &main(), "a", old, 2);
+        assert!(matches!(&again.is, OnDiskAs::File(content) if content.is_unchanged()));
+        let ino = inode(&vfs, "ws/main/a").unwrap().ino;
+        vfs.write(ino, 0, b"two").await.unwrap();
+        let refused = store(&vfs, main(), [again]);
+        assert!(matches!(refused, Err(SpaceError::Conflict { .. })));
+        let now = inode(&vfs, "ws/main/a").unwrap();
+        assert_eq!((now.ino, now.size), (ino, old.len() as u64));
+        assert!(content(&vfs, &now).starts_with(b"two"));
+        assert_eq!(now.on_disk.unwrap().noted.state.mtime.seconds, 1);
+    }
+}
+
 /// Two names of one file of the size `size`, as a mount leaves them.
 fn linked(vfs: &SpaceVfs, data: &[u8]) -> StoredInode {
     let change = |change: &mut SharedChange<'_>| {
