@@ -187,13 +187,7 @@ struct NodeUpdate {
 
 impl NodeUpdate {
     async fn run(&mut self, files: UpdateFiles<'_>, bin_dir: &Path) -> Result<()> {
-        let local = self.bus.host_info().await?.revision;
-        if local != LOCAL_REVISION {
-            return Err(failed(format!(
-                "the local kleyad runs revision {local}, but this kleya is {LOCAL_REVISION}; \
-                 run: kleya daemon stop"
-            )));
-        }
+        self.bus.require_own_revision().await?;
         let kind = self.binding.node_kind;
         let before = self.announced_revision().await?;
         let kleyad = if before == LOCAL_REVISION {

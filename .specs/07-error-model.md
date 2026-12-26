@@ -22,11 +22,11 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 3 | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Requested Node or resource absent |
 | 4 | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | 6 | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `Running` within the wait budget |
-| 8 | `CloudInitFailed` | Node readiness check failed or exceeded its 900-second budget |
+| 8 | `CloudInitFailed` | The Node is not ready, its bootstrap has failed, or it did not become ready within 900 seconds. The text has the Node's reason |
 | 9 | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks required Kleya management ownership |
 | 10 | `UserAborted` | Confirmation or interactive consent declined, or not given in time |
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
-| 74 | `Io` | Local I/O, IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed |
+| 74 | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed |
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; the supervised child was stopped. After a takeover, unflushed edits are quarantined; at the `strict` limit they stay in the local store |
 | 76 | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge the notice. What became of its access to Spaces does not change this code |
 | 130 | `Cancelled`, `NodeWaitCancelled` | A cancellable wait observed SIGINT |

@@ -76,7 +76,7 @@ pub fn said(answer: &SpaceIpcResponse) -> BusResponse {
 pub fn reply(frame: CoreFrame) -> BusResponse {
     BusResponse::RemoteCoreReply {
         frame,
-        node_revision: "rev".into(),
+        node_revision: LOCAL_REVISION.into(),
         binding: None,
     }
 }
@@ -415,7 +415,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
             endpoint_id: CoreEndpoint::new("a".repeat(64)).unwrap(),
             pqc_digest: hex("4"),
             fingerprint: hex("5"),
-            revision: "rev".into(),
+            revision: LOCAL_REVISION.into(),
             relay_url: None,
             direct_addrs: Vec::new(),
         },

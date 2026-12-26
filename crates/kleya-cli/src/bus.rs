@@ -429,6 +429,19 @@ impl KleyadBus {
         }
     }
 
+    /// Refuse a local `kleyad` of another build, which would refuse the Nodes of this one.
+    pub(crate) async fn require_own_revision(&mut self) -> Result<LocalHostInfo> {
+        let info = self.host_info().await?;
+        if info.revision == LOCAL_REVISION {
+            return Ok(info);
+        }
+        Err(Error::Io(io::Error::other(format!(
+            "the local kleyad runs revision {}, but this kleya is {LOCAL_REVISION}; \
+             run: kleya daemon stop",
+            info.revision
+        ))))
+    }
+
     /// Query capabilities currently registered with `kleyad`.
     pub async fn list_capabilities(&mut self) -> Result<Vec<CapabilityDescriptor>> {
         match self.request(&BusRequest::ListCapabilities).await? {
@@ -752,6 +765,8 @@ fn map_bus_error(code: BusErrorCode, reason: &str) -> Error {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use kleya_ipc::read_frame;
+    use kleya_ipc::PrivateUnixListener;
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_answer_gets_one_hint() {
@@ -774,8 +789,6 @@ mod tests {
             assert_eq!(shown, expected, "{delay} s, {hints}");
         }
     }
-    use kleya_ipc::read_frame;
-    use kleya_ipc::PrivateUnixListener;
 
     #[tokio::test]
     async fn bus_client_connects_and_queries_mock_kleyad() -> Result<()> {

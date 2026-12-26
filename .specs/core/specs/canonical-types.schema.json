@@ -400,7 +400,7 @@
           "required": ["kind", "code", "reason"],
           "properties": {
             "kind": { "const": "error" },
-            "code": { "enum": ["invalid", "busy", "unauthorized", "not-found", "stale", "io"] },
+            "code": { "enum": ["invalid", "busy", "unauthorized", "not-found", "stale", "revision-mismatch", "no-answer", "io"] },
             "reason": { "type": "string", "minLength": 1 }
           }
         }

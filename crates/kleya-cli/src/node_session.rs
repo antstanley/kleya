@@ -276,8 +276,30 @@ async fn ask_readiness(
     }
 }
 
-/// Open a session and ask whether the Node is ready.
+/// Whether the other end closed the session, as a Node does that refuses a revision. An answer
+/// that comes late or is not understood is no refusal.
+fn is_hang_up(error: &Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(error, Error::Io(e)
+        if matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof))
+}
+
+/// Open a session and ask whether the Node is ready. An interrupt ends that at once: `kleyad`
+/// closes the session of a client that has left.
 async fn open_node_session(
+    bus: KleyadBus,
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    cancel: &CancellationToken,
+) -> Result<Opened> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::UserAborted),
+        opened = negotiate_session(bus, cfg, binding, cancel) => opened,
+    }
+}
+
+async fn negotiate_session(
     mut bus: KleyadBus,
     cfg: &ParsedConfig,
     binding: &HostBinding,
@@ -329,7 +351,7 @@ async fn open_node_session(
         Err(e) => {
             let _ = bus.close_session(&session.session_id).await;
             // This end admitted the other revision, and the Node may not have.
-            Err(mismatch.filter(|_| matches!(e, Error::Io(_))).unwrap_or(e))
+            Err(mismatch.filter(|_| is_hang_up(&e)).unwrap_or(e))
         }
     }
 }

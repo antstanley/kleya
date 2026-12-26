@@ -699,7 +699,7 @@ async fn a_launched_node_is_enrolled_although_nobody_reads_that_it_runs() {
         let mut stream = next.await.unwrap();
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         asked.push(read_frame::<_, BusRequest>(&mut stream).await.unwrap());
-        let info = super::own_host_info("rev1");
+        let info = super::own_host_info(kleya_cli::bus::LOCAL_REVISION);
         write_frame(&mut stream, &info).await.unwrap();
     }
     child.kill().unwrap();

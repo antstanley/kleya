@@ -149,7 +149,8 @@
     "NodeFrame": {
       "oneOf": [
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "check" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind", "ready"], "properties": { "kind": { "const": "ready" }, "ready": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "ready"], "properties": { "kind": { "const": "ready" }, "ready": { "const": true } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "ready", "reason", "is_final"], "properties": { "kind": { "const": "ready" }, "ready": { "const": false }, "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" }, "is_final": { "type": "boolean", "description": "Whether the result cannot change without an operator." } } },
         {
           "type": "object",
           "additionalProperties": false,
@@ -157,7 +158,8 @@
           "properties": {
             "kind": { "const": "start" },
             "id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
-            "request": { "$ref": "#/$defs/NodeRequest" }
+            "request": { "$ref": "#/$defs/NodeRequest" },
+            "ignore_readiness": { "type": "boolean", "default": false, "description": "Run a program or shell although the Node is not ready." }
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "step"], "properties": { "kind": { "const": "step" }, "step": { "type": "integer", "minimum": 0, "maximum": 65535 } } },

@@ -107,7 +107,7 @@ Two new sections after this one:
 > waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
 > ```
 >
-> A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
+> A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
 >
 > stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings or a job, whose failure does not make the Node less ready:
 >
@@ -136,6 +136,8 @@ A third one after "Progress of a launch":
 > ## A Node of another version
 >
 > A launch pairs with `Park` and `allow_revision_mismatch`, because `kleya node update` needs a paired Node. If `kleyad` or `kleya-noded` on the Node has another revision than `kleya`, the launch ends at once with `RevisionMismatch` (74), which names both and `kleya node update`. The Node keeps running. `KLEYA_ALLOW_REVISION_MISMATCH=1` lets the launch go on.
+>
+> A local `kleyad` of another revision than `kleya` refuses every Node of this release, so a launch that waits fails with `Io` (74) and names `kleya daemon stop` before it launches anything, unless that variable is set.
 
 ### `.specs/06-launch-and-connect.md` → Handle resolution (`connect`, `node`, `terminate`) (Add)
 

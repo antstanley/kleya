@@ -226,7 +226,7 @@ Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optio
 ### `kleya node exec`
 
 ```text
-kleya node exec <HANDLE> [--pty] [--ignore-readiness] -- <ARGV>...
+kleya node exec <HANDLE> [--ignore-readiness] -- <ARGV>...
 ```
 
 Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code. `--ignore-readiness` runs it also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).

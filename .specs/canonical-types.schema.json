@@ -651,6 +651,22 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "RevisionMismatch"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "plugin",
             "code",
             "message"

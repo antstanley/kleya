@@ -68,7 +68,7 @@ With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs
 kleya-noded on i-0123456789abcdef0 runs revision 6f5e4d3c2b1a and this kleya is 0a1b2c3d4e5f; run: kleya node update i-0123456789abcdef0
 ```
 
-`kleya launch` pairs with such a Node and then ends with this error instead of waiting for it. The Node keeps running. Older releases of `kleya` say `io: unexpected end of file` instead. After updating or rebuilding `kleya`, push the matching binaries:
+`kleya launch` pairs with such a Node and then ends with this error instead of waiting for it. If the local `kleyad` still runs another revision, for example because it was busy during `kleya update`, the launch asks for `kleya daemon stop` before it starts a Node. The Node keeps running. Older releases of `kleya` say `io: unexpected end of file` instead. After updating or rebuilding `kleya`, push the matching binaries:
 
 ```bash
 kleya node update <HANDLE>

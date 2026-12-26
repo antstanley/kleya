@@ -15,7 +15,7 @@ use crate::{
     envelope::{print_json_list, ProviderPluginStatus},
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     missing_nodes, node_revoke,
-    node_session::{open_session_to_run, open_verified_node_session},
+    node_session::{mismatch_allowed, open_session_to_run, open_verified_node_session},
     node_update::{self, UpdateFiles},
     output,
     plugin::{
@@ -311,7 +311,14 @@ pub async fn run_launch(
         }
     } else {
         let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-        bus.host_info().await?.endpoint_id
+        let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
+        let info = if waits && !mismatch_allowed() {
+            // Another one would refuse every session with the Node that this launch waits for.
+            bus.require_own_revision().await?
+        } else {
+            bus.host_info().await?
+        };
+        info.endpoint_id
     };
 
     let mut enabled_capabilities: Vec<String> = cfg

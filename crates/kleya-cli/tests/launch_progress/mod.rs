@@ -40,8 +40,12 @@ fn hex(digit: &str) -> String {
 struct Script {
     /// Attempts to pair that fail, with their reasons.
     unreachable: VecDeque<&'static str>,
+    /// Revisions of the `kleyad` of this host, and of the two daemons on the Node.
+    local: &'static str,
     kleyad: &'static str,
     noded: &'static str,
+    /// Whether each request started by `kleya` ignores that the Node is not ready.
+    started: Vec<bool>,
     /// Answers to `Check`. The last one is repeated.
     readiness: VecDeque<NodeFrame>,
 }
@@ -50,8 +54,10 @@ impl Script {
     fn new(readiness: impl IntoIterator<Item = NodeFrame>) -> Self {
         Self {
             unreachable: VecDeque::new(),
+            local: LOCAL_REVISION,
             kleyad: LOCAL_REVISION,
             noded: LOCAL_REVISION,
+            started: Vec::new(),
             readiness: readiness.into_iter().collect(),
         }
     }
@@ -59,7 +65,7 @@ impl Script {
     fn answer(&mut self, request: BusRequest) -> BusResponse {
         let digest = |digit| Blake3Digest::new(hex(digit)).unwrap();
         match request {
-            BusRequest::HostInfo => own_host_info(LOCAL_REVISION),
+            BusRequest::HostInfo => own_host_info(self.local),
             BusRequest::RemoteCoreRequest {
                 mut binding, frame, ..
             } => {
@@ -88,10 +94,14 @@ impl Script {
                 channel_binding: digest("6"),
                 verified_peer_pqc: Some(digest("2")),
             },
-            BusRequest::OpenStream { session_id, .. } => BusResponse::StreamReady {
+            BusRequest::OpenStream {
+                session_id,
+                direction,
+                ..
+            } => BusResponse::StreamReady {
                 session_id,
                 stream_id: 0,
-                direction: StreamDirection::Bi,
+                direction,
                 role: None,
                 claim_token: StreamClaimToken::from_bytes(&TOKEN),
             },
@@ -135,6 +145,13 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
         assert_eq!(fs::read_to_string(stdout).unwrap(), "");
     }
     write_frame(&mut stream, &answer).await.unwrap();
+    // The operation itself is not under test.
+    if let Ok(NodeFrame::Start {
+        ignore_readiness, ..
+    }) = read_frame(&mut stream).await
+    {
+        script.lock().unwrap().started.push(ignore_readiness);
+    }
 }
 
 async fn answer_client(
@@ -148,13 +165,20 @@ async fn answer_client(
     while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
         let answer = script.lock().unwrap().answer(request);
         write_frame(&mut stream, &answer).await.unwrap();
-        if matches!(answer, BusResponse::StreamReady { .. }) {
-            let claimed = streams.accept().await;
-            let (script, stdout) = (Arc::clone(&script), stdout.clone());
-            // `kleya` can close the session before it closes the stream. If this fails, the
-            // launch loses the answer, and says so.
-            checks.spawn(async move { answer_check(claimed, &script, &stdout).await });
+        let BusResponse::StreamReady { direction, .. } = answer else {
+            continue;
+        };
+        let mut claimed = streams.accept().await;
+        if direction == StreamDirection::Uni {
+            // Accept what follows a `Start`, and drop it.
+            let _ = claimed.read_exact(&mut [0; 32]).await;
+            let _ = claimed.write_all(&[0]).await;
+            continue;
         }
+        let (script, stdout) = (Arc::clone(&script), stdout.clone());
+        // `kleya` can close the session before it closes the stream. If this fails, the
+        // launch loses the answer, and says so.
+        checks.spawn(async move { answer_check(claimed, &script, &stdout).await });
     }
     while let Some(ended) = checks.join_next().await {
         ended.unwrap();
@@ -166,11 +190,18 @@ struct Launched {
     code: Option<i32>,
     stdout: String,
     stderr: String,
-    state: HostBindingState,
+    /// `None` if no Node was launched.
+    state: Option<HostBindingState>,
+    /// [`Script::started`].
+    started: Vec<bool>,
 }
 
 /// Run `kleya launch <flags>`, which gets the Node `new` of `script`.
 async fn launch(script: Script, flags: &[&str]) -> Launched {
+    launch_with(script, flags, &[]).await
+}
+
+async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> Launched {
     let host = Host::new();
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
@@ -196,6 +227,7 @@ async fn launch(script: Script, flags: &[&str]) -> Launched {
     let stdout = host.tmp.path().join("stdout");
     let args = [&["--provider", "mock", "launch"], flags].concat();
     let mut command = host.command(&args);
+    command.envs(env.iter().copied());
     command.stdout(fs::File::create(&stdout).unwrap());
     command.stderr(Stdio::piped());
     let child = tokio::process::Command::from(command).spawn().unwrap();
@@ -216,14 +248,16 @@ async fn launch(script: Script, flags: &[&str]) -> Launched {
         () = kleyad => unreachable!(),
     };
     let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
-    let binding = store.resolve("new").unwrap().unwrap();
+    let binding = store.resolve("new").unwrap();
+    let started = script.lock().unwrap().started.clone();
     let stderr = String::from_utf8(done.stderr).unwrap();
     assert_safe(&stderr);
     Launched {
         code: done.status.code(),
         stdout: fs::read_to_string(&stdout).unwrap(),
         stderr,
-        state: binding.state,
+        state: binding.map(|binding| binding.state),
+        started,
     }
 }
 
@@ -269,7 +303,7 @@ async fn a_launch_says_what_it_waits_for_and_ready_only_when_the_node_is() {
         "waiting: cloud-init is running: stage '\\u202efinal'",
     ];
     assert_eq!(stages(&run.stderr), expected);
-    assert_eq!(run.state, HostBindingState::Paired);
+    assert_eq!(run.state, Some(HostBindingState::Paired));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -282,7 +316,7 @@ async fn a_failed_bootstrap_ends_a_launch_at_once_with_what_can_be_done() {
     .await;
     assert_eq!(run.code, Some(8), "{}", run.stderr);
     assert_eq!(run.stdout, "");
-    assert_eq!(run.state, HostBindingState::Paired);
+    assert_eq!(run.state, Some(HostBindingState::Paired));
     let lines = stages(&run.stderr);
     assert_eq!(lines[..3], [LAUNCHED, RUNNING, PAIRED]);
     let error = format!("the Node is not ready: {reason}");
@@ -312,7 +346,7 @@ async fn a_launch_that_does_not_wait_says_only_that_the_node_runs() {
         assert_eq!(run.code, Some(0), "{}", run.stderr);
         assert_eq!(run.stdout, stdout);
         assert_eq!(run.stderr.lines().count(), 1 + hints, "{}", run.stderr);
-        assert_eq!(run.state, HostBindingState::Pending);
+        assert_eq!(run.state, Some(HostBindingState::Pending));
     }
 }
 
@@ -327,7 +361,7 @@ async fn a_launch_ends_at_once_if_its_node_has_another_version() {
         }
         let run = launch(script, &[]).await;
         assert_eq!((run.code, run.stdout.as_str()), (Some(74), ""));
-        assert_eq!(run.state, HostBindingState::Paired);
+        assert_eq!(run.state, Some(HostBindingState::Paired));
         let named = format!("{daemon} on new-1 runs revision {OTHER}");
         for part in [&named, LOCAL_REVISION, "kleya node update new-1"] {
             assert!(run.stderr.contains(part), "{}", run.stderr);
@@ -348,6 +382,140 @@ async fn a_ready_node_is_reported_although_its_setup_fails() {
     assert_eq!(run.code, Some(74), "{}", run.stderr);
     assert_eq!(run.stdout, READY);
     assert_eq!(stages(&run.stderr)[3], "applying machine settings");
+}
+
+const ALLOWED: [(&str, &str); 1] = [("KLEYA_ALLOW_REVISION_MISMATCH", "1")];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_goes_on_with_another_version_that_the_operator_allows() {
+    // Up to v0.1.0-rc.8, a Node gives no reason. That is no refusal of the revision.
+    let older = NodeFrame::Ready {
+        ready: false,
+        reason: None,
+        is_final: None,
+    };
+    let mut script = Script::new([older, NodeFrame::ready()]);
+    (script.kleyad, script.noded) = (OTHER, OTHER);
+    let run = launch_with(script, &[], &ALLOWED).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, format!("{READY}{CONNECT}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_node_is_launched_that_the_local_kleyad_would_refuse() {
+    let script = || {
+        let mut script = Script::new([NodeFrame::ready()]);
+        script.local = OTHER;
+        script
+    };
+    let run = launch(script(), &[]).await;
+    assert_eq!((run.code, run.stdout.as_str()), (Some(74), ""));
+    assert_eq!(run.state, None, "{}", run.stderr);
+    for part in [OTHER, LOCAL_REVISION, "kleya daemon stop"] {
+        assert!(run.stderr.contains(part), "{}", run.stderr);
+    }
+    // A launch that opens no session does not need it.
+    let run = launch(script(), &["--no-wait-bootstrap"]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_never_ignores_that_its_node_is_not_ready() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(&file, r#"{"version":1,"env":{"A":"b"}}"#).unwrap();
+    let flags = ["--machine", file.path().to_str().unwrap()];
+    let changed = NodeFrame::not_ready("use --ignore-readiness".into(), false);
+    let run = launch(Script::new([NodeFrame::ready(), changed]), &flags).await;
+    assert_eq!(run.code, Some(8), "{}", run.stderr);
+    assert_eq!((run.stdout.as_str(), run.started.len()), (READY, 0));
+    let run = launch(Script::new([NodeFrame::ready()]), &flags).await;
+    assert_eq!(run.started, [false]);
+}
+
+/// Run `kleya node exec new <flags> -- true` on a Node that is paired and not ready.
+async fn exec_unready(flags: &[&str]) -> (Option<i32>, String, Vec<bool>) {
+    let host = Host::new();
+    let bind = |name| PrivateUnixListener::bind(host.run_dir.join(name)).unwrap();
+    let listener = bind(KLEYAD_SOCKET_NAME);
+    let streams = Arc::new(bind(KLEYAD_STREAMS_SOCKET_NAME));
+    rename_paired(&host);
+    let reason = "SSH is not off: port 22 accepts connections".to_owned();
+    let script = Script::new([NodeFrame::not_ready(reason, true)]);
+    let script = Arc::new(Mutex::new(script));
+    let args = [&["node", "exec", "new"], flags, &["--", "true"]].concat();
+    let mut command = host.command(&args);
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let stdout = host.tmp.path().join("stdout");
+    fs::write(&stdout, "").unwrap();
+    let mut child = tokio::process::Command::from(command).spawn().unwrap();
+    let served = tokio::spawn(answer_client(
+        listener.accept().await,
+        streams,
+        Arc::clone(&script),
+        stdout,
+    ));
+    let ended = async {
+        while script.lock().unwrap().started.is_empty() {
+            tokio::select! {
+                _ = child.wait() => return,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        // It would wait for the output of a program that this Node does not run.
+        child.start_kill().unwrap();
+    };
+    tokio::time::timeout(SOON, ended).await.unwrap();
+    let done = child.wait_with_output().await.unwrap();
+    served.await.unwrap();
+    let started = script.lock().unwrap().started.clone();
+    let stderr = String::from_utf8(done.stderr).unwrap();
+    (done.status.code(), stderr, started)
+}
+
+/// Pair the Node `new`, whose requests [`Script`] answers.
+fn rename_paired(host: &Host) {
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
+    let mut binding = store.resolve(UPDATED_NODE).unwrap().unwrap();
+    binding.host_id = "new-1".into();
+    binding.nonce = Blake3Digest::new(hex("9")).unwrap();
+    binding.node_pqc = Some(Blake3Digest::new(hex("2")).unwrap());
+    store.save(&binding, Some("new")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_runs_on_an_unready_node_only_if_the_owner_ignores_that() {
+    let reason = "the Node is not ready: SSH is not off: port 22 accepts connections";
+    let (code, stderr, started) = exec_unready(&[]).await;
+    assert_eq!((code, started.len()), (Some(8), 0), "{stderr}");
+    assert!(stderr.contains(reason), "{stderr}");
+    let (_, stderr, started) = exec_unready(&["--ignore-readiness"]).await;
+    assert_eq!(started, [true], "{stderr}");
+    assert_eq!(stderr.lines().next(), Some(reason));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_a_command_whose_session_does_not_open() {
+    let host = Host::new();
+    rename_paired(&host);
+    let listener = PrivateUnixListener::bind(host.run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
+    let mut command = host.command(&["node", "exec", "new", "--", "true"]);
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let child = tokio::process::Command::from(command).spawn().unwrap();
+    let mut stream = listener.accept().await;
+    let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+    let mut script = Script::new([]);
+    let parked = script.answer(read_frame(&mut stream).await.unwrap());
+    write_frame(&mut stream, &parked).await.unwrap();
+    let dialed: BusRequest = read_frame(&mut stream).await.unwrap();
+    assert!(matches!(dialed, BusRequest::DialPeer { .. }));
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    let limit = Duration::from_secs(20);
+    let done = tokio::time::timeout(limit, child.wait_with_output()).await;
+    let done = done
+        .expect("the interrupt did not end the command")
+        .unwrap();
+    assert_eq!(done.status.code(), Some(10), "{done:?}");
 }
 
 /// Run `kleya list` with paired Nodes `lost-1` to `lost-<lost>`, `here-1`, which the provider
