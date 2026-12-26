@@ -154,7 +154,8 @@ mod tests {
             let record = replaced(FIRST_BOOT_DONE, what, from, to);
             assert!(!parse_done(record.as_bytes()), "{what}");
         }
-        for record in ["", "status: done\n", "[]", r#"{ "v1": null }"#] {
+        let (cut, _) = FIRST_BOOT_DONE.split_at(FIRST_BOOT_DONE.len() - 1);
+        for record in ["", cut, "status: done\n", "[]", r#"{ "v1": null }"#] {
             assert!(!parse_done(record.as_bytes()), "{record:?}");
         }
     }
@@ -164,6 +165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
         assert!(!done(&path), "a missing record");
+        assert!(!done(dir.path()), "a record that cannot be read");
 
         let limit = usize::try_from(CLOUD_INIT_STATUS_BYTES_MAX).unwrap();
         for (length, expected) in [(limit - 1, true), (limit, true), (limit + 1, false)] {

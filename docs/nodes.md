@@ -218,6 +218,8 @@ To run `kleya-noded` with a custom readiness probe on a non-EC2 host, pass `--co
 }
 ```
 
+With `cloud-init`, start `kleya-noded` only after the last stage of `cloud-init`: put `After=cloud-final.service` in its systemd unit, or in the unit of `kleyad` with `After=kleyad.service` in that of `kleya-noded`. Otherwise the Node can report that it is ready while a reboot is still in progress, because the record of the earlier boot can still be there. Nodes that `kleya launch` creates have this order.
+
 ## Persistent machine settings (`RemoteMachine`)
 
 Apply a full atomic replacement of persistent machine settings with `kleya node configure HANDLE machine.json` (or `kleya launch --machine machine.json`). Document limit: **1 MiB** (`FILE_MAX`).
