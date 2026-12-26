@@ -822,7 +822,7 @@ async fn install_core_replaces_kleyad_and_the_next_process_confirms_it() -> Resu
     let again = ctrl
         .ask(Some(&node), &lab.binding, CoreFrame::Park, admit_mismatch())
         .await;
-    assert_eq!(again.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(again.unwrap_err().0, BusErrorCode::NoAnswer);
     let state = lab.node_binding_path();
     let dialed = node.dial_controller(lab.ctrl_id.iroh_id(), &ctrl.addrs, &state);
     let error = dialed.await.unwrap_err().to_string();
