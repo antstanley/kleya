@@ -760,6 +760,11 @@ fn only_what_the_store_still_has_is_noted_as_written() {
         let batch = [all[1].clone(), wrong];
         assert!(is_invalid(vfs.note_written(&main(), &batch)));
     }
+    // The same file, of the same size, with content from before a write.
+    let mut older = all[0].clone();
+    older.content_ns -= 1;
+    let refused = vfs.note_written(&main(), &[all[1].clone(), older]);
+    assert!(matches!(refused, Err(SpaceError::Conflict { .. })));
     assert!(vfs.noted_files(&main()).unwrap().is_empty());
     vfs.note_written(&main(), &all).unwrap();
     assert_eq!(vfs.noted_files(&main()).unwrap().len(), 3);
