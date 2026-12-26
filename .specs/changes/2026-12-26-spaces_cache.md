@@ -162,7 +162,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > **Restore.** The first `exec-env` after an attach starts the restore of every enabled cache that has no complete directory, so a host on which nobody builds downloads nothing.
 >
-> 1. Read `cleared.sealed`, and then the records that this host accepts: the `BUILD_CACHE_RECORDS_MAX` newest under `records/all/` and, on a limited host or a reader, as many under `records/limited/`. Ignored are those that are older than `BUILD_CACHE_RETENTION_SECONDS` by the store's time, that name another clear than the current one, or that cannot be opened or verified.
+> 1. Read `cleared.sealed`, and then the records that this host accepts: the `BUILD_CACHE_RECORDS_MAX` newest under `records/all/` and, on a limited host or a reader, as many under `records/limited/`. Ignored are those that are older than `BUILD_CACHE_RETENTION_SECONDS` by the store's time, that name another clear than the current one, that cannot be opened or verified, or that have a state with a `captured_at` after their own `updated_at`.
 > 2. Take the states of the cache for this platform, by `captured_at`, the newest first. A union takes the first `BUILD_CACHE_RESTORE_STATES_MAX` of them. Of several files at one path the first one counts, and the restore stops adding at the size limit of the cache. Any other cache takes the first state alone.
 > 3. Fetch the listing parts and the packlets, `BUILD_CACHE_FETCHES_MAX` at a time, and write the files into a temporary directory beside the final one.
 > 4. If a file is missing or damaged, a union goes on without it. Any other cache starts again with the next state, up to `BUILD_CACHE_RESTORE_STATES_MAX` in all.
@@ -175,8 +175,8 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > **Capture.** A host with a writer grant stores the state of its directories in its record. Once `BUILD_CACHE_CAPTURE_INTERVAL_SECONDS` have passed since the last look, it looks at each directory again:
 >
 > 1. Read `cleared.sealed`, and [follow it](#clearing) if it is new.
-> 2. List the kept files. If only modification times differ from the last state, there is nothing to store. A file that has changed is read and hashed, and one with the same inode, size and modification time as before is not.
-> 3. In a union, leave out files that have changed within `BUILD_CACHE_QUIET_SECONDS`. They follow with the next capture. Any other cache is captured only if none of its files has, and is listed again afterwards. If anything differs then, the capture is dropped. So a database and its write-ahead log always fit together.
+> 2. List the kept files. If only modification times differ from the last state, or no file is kept at all, there is nothing to store. A file that has changed is read and hashed, and one with the same inode, size and modification time as before is not.
+> 3. In a union, a file that has changed within `BUILD_CACHE_QUIET_SECONDS` is taken from the last state if that has it, and is otherwise left out until the next capture. `sccache` touches an entry whenever it uses it. Any other cache is captured only if none of its files has, and is listed again afterwards. If anything differs then, the capture is dropped. So a database and its write-ahead log always fit together.
 > 4. Upload the chunks that no usable packlet has, then the listing parts that have changed, and last the record. Before each packlet the capture waits for a flush that is under way, for at most `BUILD_CACHE_YIELD_SECONDS`.
 >
 > A capture that takes longer than `FLUSH_COMMIT_SECONDS_MAX` is given up. Without a change, a record is stored again once it is `BUILD_CACHE_RENEW_SECONDS` old, so that a host that is attached for months does not drop out. A host that could not read an existing state, because the bucket did not answer, stores nothing for that cache until a restore has succeeded, so that a nearly empty state does not become the newest.
@@ -274,7 +274,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > | Event | Result |
 > |---|---|
-> | Bucket not reachable | Directories that are there go on working. A restore fails after `BUILD_CACHE_RESTORE_STALL_SECONDS` without a byte, the cache is `failing`, and programs start without it. The next `exec` tries again. Captures wait |
+> | Bucket not reachable | Directories that are there go on working. A restore fails after `BUILD_CACHE_RESTORE_STALL_SECONDS` without a byte, the cache is `failing`, and programs start without it. The first `exec` after another `BUILD_CACHE_CAPTURE_INTERVAL_SECONDS` tries again, so that not each one waits. Captures wait |
 > | Cache deleted or damaged in the bucket | A union has fewer files, and any other cache takes the next state or starts empty. The next captures of attached hosts store what they have again |
 > | The daemon ends or the grant ends | Programs go on with the directories that they have. Those of `compiled` are gone, and `sccache` compiles |
 > | A spot instance is taken away | What was not captured is lost, at most the last `BUILD_CACHE_CAPTURE_INTERVAL_SECONDS` and the time of one capture |
@@ -337,7 +337,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `BUILD_CACHE_FETCHES_MAX` | `16` | Objects that a restore reads at the same time |
 > | `BUILD_CACHE_RESTORE_STATES_MAX` | `8` | States that a restore puts together, or tries one after the other |
 > | `BUILD_CACHE_RESTORE_STALL_SECONDS` | `30` | Time without a byte after which a restore fails |
-> | `BUILD_CACHE_CAPTURE_INTERVAL_SECONDS` | `300` | Time between two looks at the directories and at `cleared.sealed` |
+> | `BUILD_CACHE_CAPTURE_INTERVAL_SECONDS` | `300` | Time between two looks at the directories and at `cleared.sealed`, and from a failed restore to the next one |
 > | `BUILD_CACHE_QUIET_SECONDS` | `30` | Age from which a changed file is captured |
 > | `BUILD_CACHE_YIELD_SECONDS` | `60` | Longest time for which a packlet of a capture waits for a flush |
 > | `BUILD_CACHE_EXEC_WAIT_SECONDS` | `300` | Longest wait of `kleya space exec` for a restore |
@@ -388,7 +388,7 @@ Becomes:
 > - **`BuildCacheListing`** — one part of the files of a state.
 > - **`BuildCacheClear`** — root-signed end of everything that was stored in the cache before.
 > - **`BuildCacheOrigin`** — `origin.json` beside the directories of a host: the trust under which they were filled, the last clear that was followed, and an `id` for each complete directory.
-> - **`BuildCacheStatus`** — what a host has of one cache: state (`ready`, `restoring`, `off`, `failing`), sizes, last capture and last error. A cache for which no restore has begun is `restoring` with `0` bytes.
+> - **`BuildCacheStatus`** — what a host has of one cache: state, sizes, last capture and last error. The state is `idle` until a program has asked for the cache, then `restoring`, `ready` or `failing`, and `off` if it is disabled or this host cannot use it.
 
 ### `01-domain-model.md` → Required query patterns (Add)
 
@@ -488,7 +488,7 @@ Becomes:
 
 > | Operation during outage | Behavior while cut off from S3 and peers | Behavior on recovery |
 > |---|---|---|
-> | Builds with the [build cache](07-build-cache.md) | Programs use the directories that are there. A restore fails after `BUILD_CACHE_RESTORE_STALL_SECONDS`, and programs start without that cache | The next `kleya space exec` restores what is missing, and captures go on |
+> | Builds with the [build cache](07-build-cache.md) | Programs use the directories that are there. A restore fails after `BUILD_CACHE_RESTORE_STALL_SECONDS`, and programs start without that cache | A later `kleya space exec` restores what is missing, and captures go on |
 
 ### `06-ipc-and-daemon.md` → `kleya space` command mapping (Modify)
 
@@ -653,7 +653,7 @@ Becomes:
 > - Verify who may use an entry of the build cache of Spaces, with explicit grants: every combination of cache writer, limited writer of the same, of another and of several workspaces, and reader. A record of a revoked member gives nothing, also if it was stored before the revocation, and neither does one that is expired, foreign, stored again later, in the wrong of the two places, or from before a clear.
 > - Verify that directories keep their trust: a limited host that becomes a cache writer or gets another workspace starts with empty ones, one that gets a further workspace keeps them, and a missing or damaged `origin.json` empties them.
 > - Verify restores against hostile listings: `..`, absolute paths, a path through a link, links out of the directory, a path twice, `config.toml` for `cargo`, paths that the definition does not keep, too many files, more bytes than the limit, and a size that its chunks do not have. A tampered record, listing part or chunk never reaches a tool, and a tool sees a complete directory or none.
-> - Verify captures: a file that changes while it is read is not stored; a database that is written all the time is never stored in half; a failed read of the bucket never leads to a newer, emptier state; an unchanged record is renewed; of two hosts that store at the same time, a union gives the files of both.
+> - Verify captures: a file that changes while it is read is not stored; an entry that was only touched stays in the state; a database that is written all the time is never stored in half; a failed read of the bucket never leads to a newer, emptier state; an unchanged record is renewed; of two hosts that store at the same time, a union gives the files of both.
 > - Verify limits at one below, at, and one above each `BUILD_CACHE_*` bound, among them 257 records in each place, a ninth state, and the largest configuration in one `attach-grant` and one `exec-env` frame.
 > - Verify `exec`: it waits for a restore and no longer than the bound, Ctrl-C ends the wait, variables of the caller win, an `exec` inside another one replaces those of the outer one, a program that ends by a signal gives `128 + signal`, and with `--no-watch` a program survives a paused workspace.
 > - Verify real tools with a directory that was restored under another path: pnpm, npm, uv and Cargo install without a network, pip downloads no package again, and `sccache` gives hits for a small crate with an empty `target/` in another workspace. A build succeeds with the directory of `sccache` missing, damaged and not writable, and without a server.
@@ -705,7 +705,7 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
           "maxProperties": 16,
           "propertyNames": { "pattern": "^[A-Za-z0-9._-]{1,64}$" },
           "additionalProperties": { "type": "string", "pattern": "^~/.+", "maxLength": 256 },
-          "description": "Names in the directory that link to files of the user. Never captured."
+          "description": "Names in the directory that link to files of the user. Never captured. config.toml is left out if the mountpoint is below the home directory."
         },
         "max_gib": { "type": "integer", "minimum": 1, "maximum": 256, "default": 10 }
       }
@@ -860,7 +860,7 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
       "properties": {
         "name": { "$ref": "#/$defs/BuildCacheName" },
         "platform": { "$ref": "#/$defs/PlatformName" },
-        "state": { "enum": ["ready", "restoring", "off", "failing"] },
+        "state": { "enum": ["idle", "restoring", "ready", "failing", "off"] },
         "files": { "type": "integer", "minimum": 0 },
         "bytes": { "type": "integer", "minimum": 0 },
         "limit_bytes": { "type": "integer", "minimum": 1 },
