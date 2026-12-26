@@ -5,6 +5,8 @@ use crate::{
     nfs_client::kernel::can_mount,
 };
 use space_core::model::AuthorIdentity;
+use std::process::Stdio;
+use tokio::process::Command;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn git_signs_and_verifies_commits_with_the_running_kleya() {
@@ -41,4 +43,25 @@ async fn git_signs_and_verifies_commits_with_the_running_kleya() {
         "{verified:?}"
     );
     host.end().await;
+}
+
+/// Git runs `kleya` in another directory than whoever has set `KLEYA_CONFIG`.
+#[tokio::test]
+async fn git_calls_do_not_need_the_configuration() {
+    let home = tempfile::tempdir().unwrap();
+    for (operation, told) in [("sign", "KLEYA_SPACE"), ("check-novalidate", "signature")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kleya"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("KLEYA_CONFIG", "not-here.toml")
+            .current_dir(home.path())
+            .args(["-Y", operation, "-n", "git"])
+            .stdin(Stdio::null());
+        let output = command.output().await.unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(stderr.contains(told), "{stderr}");
+    }
 }
