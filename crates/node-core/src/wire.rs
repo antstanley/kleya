@@ -74,7 +74,7 @@ impl StreamRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum NodeReadinessProbe {
-    /// Verify `cloud-init status` succeeded and no OpenSSH units/listeners exist.
+    /// Verify that `cloud-init` ended without errors and no OpenSSH units/listeners exist.
     CloudInit,
     /// Report ready immediately once `kleya-noded` has initialized.
     Immediate,

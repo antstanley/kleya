@@ -1,12 +1,20 @@
 //! Pluggable Node readiness probes (`cloud-init`, `immediate`, `command`).
 
 use node_core::NodeReadinessProbe;
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{fs, io::Read, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
 /// Maximum execution time for a custom `command` readiness probe (5 seconds).
 pub const COMMAND_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Status record of `cloud-init` for the current boot.
+///
+/// `cloud-init status` reads the same record below `/run/cloud-init`. Amazon Linux 2023 closes that
+/// directory to other users than root until the first reboot, so the command fails for this daemon.
+const CLOUD_INIT_STATUS_FILE: &str = "/var/lib/cloud/data/status.json";
+/// Largest `cloud-init` status record that is read (64 KiB).
+const CLOUD_INIT_STATUS_BYTES_MAX: u64 = 64 * 1024;
+const CLOUD_INIT_FINAL_STAGE: &str = "modules-final";
 const CHECK_SSH_SCRIPT: &str = "/usr/local/libexec/kleya-check-ssh";
 const SSH_UNITS: [&str; 6] = [
     "ssh.service",
@@ -26,15 +34,49 @@ pub async fn evaluate(probe: &NodeReadinessProbe) -> bool {
     }
 }
 
-/// Return `true` only when `cloud-init status` stdout reports `status: done`.
+/// Return `true` only when a `cloud-init` status record shows that its last stage has ended, no
+/// stage is running and none reported an error.
 #[must_use]
-pub fn parse_cloud_init_done(stdout: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(stdout) else {
+pub fn parse_cloud_init_done(record: &[u8]) -> bool {
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(record) else {
         return false;
     };
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix("status:"))
-        .is_some_and(|val| val.trim() == "done")
+    let Some(status) = document.get("v1").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    // `stage` names the running stage. A record without it is not one that we know.
+    if !status.get("stage").is_some_and(serde_json::Value::is_null) {
+        return false;
+    }
+    let stages = || status.values().filter_map(serde_json::Value::as_object);
+    let failed = stages().any(|stage| {
+        !stage
+            .get("errors")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+    });
+    let is_time = |stage: &serde_json::Map<String, serde_json::Value>, key: &str| {
+        stage.get(key).is_some_and(serde_json::Value::is_number)
+    };
+    let unfinished = stages().any(|stage| is_time(stage, "start") && !is_time(stage, "finished"));
+    let ended = status
+        .get(CLOUD_INIT_FINAL_STAGE)
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|stage| is_time(stage, "finished"));
+    ended && !failed && !unfinished
+}
+
+/// Read a `cloud-init` status record, and return `false` if it is missing, too large or not done.
+fn cloud_init_done(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut record = Vec::new();
+    let read = file
+        .take(CLOUD_INIT_STATUS_BYTES_MAX + 1)
+        .read_to_end(&mut record);
+    read.is_ok_and(|bytes| bytes as u64 <= CLOUD_INIT_STATUS_BYTES_MAX)
+        && parse_cloud_init_done(&record)
 }
 
 /// Return `true` if a `/proc/net/tcp` or `/proc/net/tcp6` table shows a `LISTEN` (`0A`)
@@ -59,26 +101,7 @@ pub fn has_tcp_port_22_listener(proc_net_tcp: &str) -> bool {
 }
 
 async fn check_cloud_init_and_ssh() -> bool {
-    let cloud_out = tokio::time::timeout(
-        COMMAND_PROBE_TIMEOUT,
-        Command::new("cloud-init")
-            .arg("status")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-
-    let Ok(Ok(output)) = cloud_out else {
-        return false;
-    };
-    if !output.status.success() || !parse_cloud_init_done(&output.stdout) {
-        return false;
-    }
-
-    check_ssh_disabled().await
+    cloud_init_done(Path::new(CLOUD_INIT_STATUS_FILE)) && check_ssh_disabled().await
 }
 
 async fn check_ssh_disabled() -> bool {
@@ -152,6 +175,15 @@ mod tests {
     use super::*;
     use node_core::RemoteArgv;
 
+    /// Record of a first boot of Amazon Linux 2023 with cloud-init 22.2.2.
+    const FIRST_BOOT_DONE: &str = r#"{ "v1": { "datasource": "DataSourceEc2",
+        "init": { "errors": [], "finished": 1798293652.821751, "start": 1798293652.1804314 },
+        "init-local": { "errors": [], "finished": null, "start": null },
+        "modules-config": { "errors": [], "finished": 1798293653.113392, "start": 1798293653.04 },
+        "modules-final": { "errors": [], "finished": 1798293771.697241, "start": 1798293653.28 },
+        "modules-init": { "errors": [], "finished": null, "start": null },
+        "stage": null } }"#;
+
     #[tokio::test]
     async fn immediate_and_command_probes_work() {
         assert!(evaluate(&NodeReadinessProbe::Immediate).await);
@@ -173,12 +205,51 @@ mod tests {
     }
 
     #[test]
-    fn cloud_init_and_proc_net_tcp_parsers_fail_closed() {
-        assert!(parse_cloud_init_done(b"status: done\n"));
-        assert!(!parse_cloud_init_done(b"status: running\n"));
-        assert!(!parse_cloud_init_done(b"status: error\n"));
-        assert!(!parse_cloud_init_done(b""));
+    fn cloud_init_record_is_done_only_after_a_clean_last_stage() {
+        assert!(parse_cloud_init_done(FIRST_BOOT_DONE.as_bytes()));
 
+        for (what, from, to) in [
+            (
+                "a running stage",
+                r#""stage": null"#,
+                r#""stage": "modules-final""#,
+            ),
+            ("no stage field", r#""stage": null"#, r#""other": null"#),
+            ("an unfinished last stage", "1798293771.697241", "null"),
+            ("an unfinished earlier stage", "1798293652.821751", "null"),
+            (
+                "an error",
+                r#""errors": [], "finished": 1798293771"#,
+                r#""errors": ["x"], "finished": 1798293771"#,
+            ),
+            ("no last stage", "modules-final", "modules-other"),
+            ("another version", r#""v1""#, r#""v2""#),
+        ] {
+            let record = FIRST_BOOT_DONE.replacen(from, to, 1);
+            assert_ne!(record, FIRST_BOOT_DONE, "{what}: nothing was replaced");
+            assert!(!parse_cloud_init_done(record.as_bytes()), "{what}");
+        }
+        assert!(!parse_cloud_init_done(b""));
+        assert!(!parse_cloud_init_done(b"status: done\n"));
+    }
+
+    #[test]
+    fn cloud_init_record_is_read_up_to_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        assert!(!cloud_init_done(&path), "a missing record");
+
+        let limit = usize::try_from(CLOUD_INIT_STATUS_BYTES_MAX).unwrap();
+        for (length, done) in [(limit - 1, true), (limit, true), (limit + 1, false)] {
+            let mut record = FIRST_BOOT_DONE.as_bytes().to_vec();
+            record.resize(length, b' ');
+            fs::write(&path, &record).unwrap();
+            assert_eq!(cloud_init_done(&path), done, "{length} bytes");
+        }
+    }
+
+    #[test]
+    fn proc_net_tcp_parser_finds_listeners_on_port_22() {
         let no_ssh = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:0801 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345\n";

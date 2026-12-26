@@ -164,7 +164,7 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 
 `kleya launch` executes post-bootstrap steps in deterministic order (waiting up to 15 minutes for enrollment and `kleya-noded` readiness unless `--no-wait-bootstrap` is set):
 
-1. Enroll and verify `kleya-noded` readiness (`cloud-init status` = `done` and SSH masked/closed).
+1. Enroll and verify `kleya-noded` readiness (`cloud-init` ended without errors, and SSH masked/closed).
 2. Attach a Space if `--space <SPACE>` is given (default workspace `main`, which is then the only one that the Node [may change](spaces.md#what-a-node-may-change), default `--lease-mode strict`, 24-hour grant TTL).
 3. Apply persistent machine config if `--machine <FILE>` is given.
 4. Run a job snapshot if `--remote-job <FILE>` is given.

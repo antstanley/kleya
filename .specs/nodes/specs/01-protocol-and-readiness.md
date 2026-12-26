@@ -29,7 +29,7 @@ Both ends validate every `NodeFrame` they receive and end the session if one is 
 
 - **Pipelined readiness and stream-arrival start:** The controller sends `Check` followed immediately by `Start { id, request }` (where `request` is a `NodeRequest`) and waits for `Ready(true)` before opening any data stream. `kleya-noded` answers `Check` first and closes the session without starting work if not ready. An operation is recorded as begun in the 4,096-entry in-memory op-ID replay ring only when its first controller stream arrives (`MACHINE`, `JOB`, `INPUT`, or `STORE`); `Fetch` changes nothing on the Node and is never recorded as begun, while `Terminal` carries no controller stream and begins on read. A duplicate begun op-ID closes the session.
 - **Pluggable `NodeReadinessProbe`:** `NodeDaemonConfig.readiness` selects how `Check` evaluates readiness for the host's `NodeKind`:
-  - `cloud-init`: verifies `cloud-init status` completed successfully and confirms no OpenSSH listener or unmasked SSH activation unit exists (default on `aws-ec2` Nodes).
+  - `cloud-init`: verifies in `/var/lib/cloud/data/status.json` that the last stage of `cloud-init` has ended, no stage is running and none reported an error (the `cloud-init status` command fails for users other than root on the first boot of Amazon Linux 2023) and confirms no OpenSSH listener or unmasked SSH activation unit exists (default on `aws-ec2` Nodes).
   - `immediate`: reports `Ready(true)` immediately once `kleya-noded` is initialized (default on `bare-metal`, `macos`, and `container` Nodes).
   - `command`: executes a configured literal argv probe with a 5-second timeout and maps exit code 0 to `Ready(true)`.
 
