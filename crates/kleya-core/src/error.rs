@@ -60,8 +60,8 @@ pub enum Error {
     #[error("bootstrap template render failed: {reason}")]
     BootstrapRender { reason: String },
 
-    /// Node readiness / bootstrap failed or timed out.
-    #[error("bootstrap readiness failed: {status}")]
+    /// The Node is not ready, or did not become so in time. The status says why.
+    #[error("{status}")]
     CloudInitFailed { status: String },
 
     /// User declined a confirmation or consent prompt without `--yes`.

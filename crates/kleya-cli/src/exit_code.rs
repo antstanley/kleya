@@ -44,12 +44,12 @@ mod tests {
 
     #[test]
     fn cloud_init_maps_to_8() {
-        assert_eq!(
-            code_for(&Error::CloudInitFailed {
-                status: "exit status 1".into(),
-            }),
-            8
-        );
+        let status = "the Node is not ready: cloud-init is between two stages".to_owned();
+        let e = Error::CloudInitFailed {
+            status: status.clone(),
+        };
+        assert_eq!(code_for(&e), 8);
+        assert_eq!(e.to_string(), status);
     }
 
     #[test]

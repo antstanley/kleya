@@ -123,6 +123,9 @@ pub const REMOTE_REASON_CHARS_MAX: usize = 200;
 /// Node: `kleya-noded` that refuses the revision of a controller waits so long for its end of the
 /// session, so that the controller learns the other revision.
 pub const NODE_REVISION_REFUSAL_SECONDS: u64 = 3;
+/// CLI: wait for a Node to say whether it is ready. Its slowest probe asks systemd for six units,
+/// with 5 s for each.
+pub const NODE_READY_REPLY_SECONDS_MAX: u64 = 45;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -169,6 +172,7 @@ const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS > 0);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
 const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
+const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS);
 
 #[cfg(test)]
 mod tests {

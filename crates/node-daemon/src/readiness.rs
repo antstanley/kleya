@@ -1,122 +1,101 @@
 //! Pluggable Node readiness probes (`cloud-init`, `immediate`, `command`).
 
 mod cloud_init;
+mod ssh;
 
 use node_core::NodeReadinessProbe;
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{io, os::unix::process::ExitStatusExt as _, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
 /// Maximum execution time for a custom `command` readiness probe (5 seconds).
 pub const COMMAND_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-const CHECK_SSH_SCRIPT: &str = "/usr/local/libexec/kleya-check-ssh";
-const SSH_UNITS: [&str; 6] = [
-    "ssh.service",
-    "ssh.socket",
-    "sshd.service",
-    "sshd.socket",
-    "sshd@kleya-check.service",
-    "ssh@kleya-check.service",
-];
+/// Added to the number of a signal that ended a program, as shells do.
+const SIGNAL_STATUS_BASE: i32 = 128;
 
-/// Evaluate a [`NodeReadinessProbe`] and return whether the Node is ready.
-pub async fn evaluate(probe: &NodeReadinessProbe) -> bool {
+/// Why a Node is not ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotReady {
+    /// The first check that failed. It can quote a file of any content.
+    pub reason: String,
+    /// Whether the result cannot change without an operator.
+    pub is_final: bool,
+}
+
+impl NotReady {
+    /// A finding that can end by itself.
+    fn yet(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            is_final: false,
+        }
+    }
+
+    /// A finding that stays.
+    fn for_good(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            is_final: true,
+        }
+    }
+}
+
+/// Evaluate a [`NodeReadinessProbe`].
+///
+/// # Errors
+///
+/// Returns the finding of the first check that failed if the Node is not ready.
+pub async fn evaluate(probe: &NodeReadinessProbe) -> Result<(), NotReady> {
     match probe {
-        NodeReadinessProbe::Immediate => true,
-        NodeReadinessProbe::CloudInit => check_cloud_init_and_ssh().await,
+        NodeReadinessProbe::Immediate => Ok(()),
+        NodeReadinessProbe::CloudInit => {
+            cloud_init::check(Path::new(cloud_init::STATUS_FILE))?;
+            ssh::SshCheck::default().run().await
+        }
         NodeReadinessProbe::Command { argv } => check_command(argv.as_slice()).await,
     }
 }
 
-/// Return `true` if a `/proc/net/tcp` or `/proc/net/tcp6` table shows a `LISTEN` (`0A`)
-/// socket bound to TCP port 22 (`:0016`).
-#[must_use]
-pub fn has_tcp_port_22_listener(proc_net_tcp: &str) -> bool {
-    proc_net_tcp.lines().skip(1).any(|line| {
-        let mut cols = line.split_whitespace();
-        let _slot = cols.next();
-        let Some(local_addr) = cols.next() else {
-            return false;
-        };
-        let _rem_addr = cols.next();
-        let Some(state) = cols.next() else {
-            return false;
-        };
-        state.eq_ignore_ascii_case("0A")
-            && local_addr
-                .rsplit_once(':')
-                .is_some_and(|(_, port)| port.eq_ignore_ascii_case("0016"))
-    })
+/// How a program ended that has [`COMMAND_PROBE_TIMEOUT`].
+enum Ended {
+    With(i32),
+    TooLate,
+    NotStarted(io::Error),
 }
 
-async fn check_cloud_init_and_ssh() -> bool {
-    cloud_init::done(Path::new(cloud_init::STATUS_FILE)) && check_ssh_disabled().await
-}
-
-async fn check_ssh_disabled() -> bool {
-    if Path::new(CHECK_SSH_SCRIPT).exists() {
-        return tokio::time::timeout(
-            COMMAND_PROBE_TIMEOUT,
-            Command::new(CHECK_SSH_SCRIPT)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await
-        .is_ok_and(|res| res.is_ok_and(|s| s.success()));
-    }
-
-    for unit in SSH_UNITS {
-        let res = tokio::time::timeout(
-            COMMAND_PROBE_TIMEOUT,
-            Command::new("systemctl")
-                .args(["show", "-p", "LoadState", "--value", unit])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        let Ok(Ok(out)) = res else {
-            return false;
-        };
-        let state = std::str::from_utf8(&out.stdout).unwrap_or("").trim();
-        if !out.status.success() || !matches!(state, "masked" | "not-found") {
-            return false;
+/// Run a program without input or output, and kill it at the limit.
+async fn ended_in_time(command: &mut Command) -> Ended {
+    let run = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(COMMAND_PROBE_TIMEOUT, run).await {
+        Ok(Ok(status)) => {
+            let signal = || SIGNAL_STATUS_BASE + status.signal().unwrap_or_default();
+            Ended::With(status.code().unwrap_or_else(signal))
         }
+        Ok(Err(error)) => Ended::NotStarted(error),
+        Err(_) => Ended::TooLate,
     }
-
-    let mut inspected_any = false;
-    for table_path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(contents) = fs::read_to_string(table_path) {
-            inspected_any = true;
-            if has_tcp_port_22_listener(&contents) {
-                return false;
-            }
-        }
-    }
-    inspected_any
 }
 
-async fn check_command(argv: &[String]) -> bool {
+async fn check_command(argv: &[String]) -> Result<(), NotReady> {
     let Some((program, rest)) = argv.split_first() else {
-        return false;
+        let why = "the readiness command cannot be started: it is empty";
+        return Err(NotReady::yet(why));
     };
-    tokio::time::timeout(
-        COMMAND_PROBE_TIMEOUT,
-        Command::new(program)
-            .args(rest)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await
-    .is_ok_and(|res| res.is_ok_and(|s| s.success()))
+    let reason = match ended_in_time(Command::new(program).args(rest)).await {
+        Ended::With(0) => return Ok(()),
+        Ended::With(status) => format!("the readiness command ended with status {status}"),
+        Ended::TooLate => format!(
+            "the readiness command did not end within {} s",
+            COMMAND_PROBE_TIMEOUT.as_secs()
+        ),
+        Ended::NotStarted(why) => format!("the readiness command cannot be started: {why}"),
+    };
+    Err(NotReady::yet(reason))
 }
 
 #[cfg(test)]
@@ -124,42 +103,35 @@ mod tests {
     use super::*;
     use node_core::RemoteArgv;
 
-    #[tokio::test]
-    async fn immediate_and_command_probes_work() {
-        assert!(evaluate(&NodeReadinessProbe::Immediate).await);
-
-        let ok_probe = NodeReadinessProbe::Command {
-            argv: RemoteArgv::new(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]).unwrap(),
-        };
-        assert!(evaluate(&ok_probe).await);
-
-        let fail_probe = NodeReadinessProbe::Command {
-            argv: RemoteArgv::new(vec!["/bin/sh".into(), "-c".into(), "exit 1".into()]).unwrap(),
-        };
-        assert!(!evaluate(&fail_probe).await);
-
-        let missing_probe = NodeReadinessProbe::Command {
-            argv: RemoteArgv::new(vec!["/nonexistent/kleya-probe-bin".into()]).unwrap(),
-        };
-        assert!(!evaluate(&missing_probe).await);
+    async fn command(argv: &[&str]) -> Result<(), NotReady> {
+        let argv = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        let argv = RemoteArgv::new(argv).unwrap();
+        evaluate(&NodeReadinessProbe::Command { argv }).await
     }
 
-    #[test]
-    fn proc_net_tcp_parser_finds_listeners_on_port_22() {
-        let no_ssh = "\
-  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:0801 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345\n";
-        assert!(!has_tcp_port_22_listener(no_ssh));
+    #[tokio::test]
+    async fn immediate_and_command_probes_work() {
+        assert_eq!(evaluate(&NodeReadinessProbe::Immediate).await, Ok(()));
+        assert_eq!(command(&["/bin/sh", "-c", "exit 0"]).await, Ok(()));
+        for (script, expected) in [
+            ("exit 3", "the readiness command ended with status 3"),
+            ("kill -9 $$", "the readiness command ended with status 137"),
+        ] {
+            let refused = command(&["/bin/sh", "-c", script]).await;
+            assert_eq!(refused, Err(NotReady::yet(expected)));
+        }
+        let missing = command(&["/nonexistent/kleya-probe-bin"])
+            .await
+            .unwrap_err();
+        let expected = "the readiness command cannot be started: No such file or directory";
+        assert!(missing.reason.starts_with(expected), "{}", missing.reason);
+        assert!(!missing.is_final);
+    }
 
-        let with_ssh_listen = "\
-  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22222\n";
-        assert!(has_tcp_port_22_listener(with_ssh_listen));
-
-        // Established outbound to port 22 (`st == 01`) is not a local port-22 listener (`0A`).
-        let established = "\
-  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:0016 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 33333\n";
-        assert!(!has_tcp_port_22_listener(established));
+    #[tokio::test]
+    async fn a_command_that_does_not_end_is_no_reason_to_give_up() {
+        let refused = command(&["/bin/sleep", "60"]).await;
+        let expected = "the readiness command did not end within 5 s";
+        assert_eq!(refused, Err(NotReady::yet(expected)));
     }
 }

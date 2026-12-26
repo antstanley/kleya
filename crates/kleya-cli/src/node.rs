@@ -14,7 +14,9 @@ use crate::{
     },
     envelope::{print_json_list, ProviderPluginStatus},
     node_revoke,
-    node_session::{mismatch_allowed, open_verified_node_session, revision_mismatch},
+    node_session::{
+        mismatch_allowed, open_session_to_run, open_verified_node_session, revision_mismatch,
+    },
     node_update::{self, UpdateFiles},
     output,
     plugin::{
@@ -468,7 +470,7 @@ async fn finish_launch_bootstrap(
         }
     }
     if args.connect {
-        return run_node_shell(cfg, &binding, cancel).await;
+        return run_node_shell(cfg, &binding, false, cancel).await;
     }
     output::line(format_args!("connect with: kleya connect {handle}"))?;
     Ok(0)
@@ -581,7 +583,7 @@ pub async fn run_connect(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let binding = resolve_binding_for_handle(&args.handle, cli, cfg, cancel).await?;
-    run_node_shell(cfg, &binding, cancel).await
+    run_node_shell(cfg, &binding, args.ignore_readiness, cancel).await
 }
 
 /// Dispatch `kleya node <subcommand>`.
@@ -623,10 +625,18 @@ pub async fn run_node(
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref(), cancel).await
         }
-        NodeCommand::Exec { handle, argv } => {
+        NodeCommand::Exec {
+            handle,
+            ignore_readiness,
+            argv,
+        } => {
             let argv = RemoteArgv::new(argv)?;
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            run_node_exec(cfg, &binding, argv, false, cancel).await
+            let mode = RunMode {
+                ignore_readiness,
+                ..RunMode::default()
+            };
+            run_node_exec(cfg, &binding, argv, mode, cancel).await
         }
         NodeCommand::Harness {
             handle,
@@ -645,7 +655,11 @@ pub async fn run_node(
                 let node = (handle.as_str(), &binding);
                 space::enter_on_node(cfg, space_name, node, &options, cancel).await?;
             }
-            run_node_exec(cfg, &binding, argv, pty, cancel).await
+            let mode = RunMode {
+                pty,
+                ..RunMode::default()
+            };
+            run_node_exec(cfg, &binding, argv, mode, cancel).await
         }
         NodeCommand::Terminal {
             handle,
@@ -905,6 +919,7 @@ async fn run_node_configure(
         request: NodeRequest::Configure {
             document: Payload::from_bytes(machine_bytes)?,
         },
+        ignore_readiness: false,
     };
     write_frame(&mut ctrl, &start).await?;
     let (_, _, mut stream) = bus
@@ -946,6 +961,7 @@ async fn run_node_apply(
             document: Payload::from_bytes(job_bytes)?,
             script: script_payload,
         },
+        ignore_readiness: false,
     };
     write_frame(&mut ctrl, &start).await?;
 
@@ -1018,40 +1034,57 @@ async fn run_node_apply(
 async fn run_node_shell(
     cfg: &ParsedConfig,
     binding: &HostBinding,
+    ignore_readiness: bool,
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let size = terminal_dimensions()?;
     let term = std::env::var("TERM").ok();
+    let session = open_session_to_run(cfg, binding, ignore_readiness, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = session;
+    // Until here an interrupt ends the command, and lines for the operator begin at the left.
     let _raw = RawTerminal::enter()?;
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
     let op_id = random_digest()?;
     write_frame(
         &mut ctrl,
         &NodeFrame::Start {
             id: op_id.as_str().to_owned(),
             request: NodeRequest::Shell { size, term },
+            ignore_readiness,
         },
     )
     .await?;
     pump_interactive_session(&mut bus, &session_id, &mut ctrl, true, false, cancel).await
 }
 
+/// How a program runs on a Node.
+#[derive(Debug, Clone, Copy, Default)]
+struct RunMode {
+    /// On a terminal, with one stream for its output.
+    pty: bool,
+    /// Although the Node is not ready.
+    ignore_readiness: bool,
+}
+
 async fn run_node_exec(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     argv: RemoteArgv,
-    pty: bool,
+    mode: RunMode,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let (size, term, _raw) = if pty {
-        let s = terminal_dimensions()?;
-        let t = std::env::var("TERM").ok();
-        (Some(s), t, Some(RawTerminal::enter()?))
+    let RunMode {
+        pty,
+        ignore_readiness,
+    } = mode;
+    let (size, term) = if pty {
+        (Some(terminal_dimensions()?), std::env::var("TERM").ok())
     } else {
-        (None, None, None)
+        (None, None)
     };
     let zstd = !pty && std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let session = open_session_to_run(cfg, binding, ignore_readiness, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = session;
+    let _raw = pty.then(RawTerminal::enter).transpose()?;
     let op_id = random_digest()?;
     write_frame(
         &mut ctrl,
@@ -1063,6 +1096,7 @@ async fn run_node_exec(
                 term,
                 zstd,
             },
+            ignore_readiness,
         },
     )
     .await?;
@@ -1178,6 +1212,7 @@ async fn run_remote_terminal(
         &NodeFrame::Start {
             id: op_id.as_str().to_owned(),
             request: NodeRequest::Terminal { argv },
+            ignore_readiness: false,
         },
     )
     .await?;
@@ -1434,6 +1469,7 @@ async fn download_file(
                 resume: resume_sum,
                 zstd,
             },
+            ignore_readiness: false,
         },
     )
     .await?;
@@ -1591,6 +1627,7 @@ async fn upload_file(
                 force,
                 zstd,
             },
+            ignore_readiness: false,
         },
     )
     .await?;

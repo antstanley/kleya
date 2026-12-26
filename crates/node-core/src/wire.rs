@@ -385,6 +385,12 @@ pub enum NodeFrame {
     Ready {
         /// `true` when the Node is ready to serve operations.
         ready: bool,
+        /// Why the Node is not ready. Absent when it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Whether the result cannot change without an operator. Absent when the Node is ready.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_final: Option<bool>,
     },
     /// Controller starts one operation identified by a unique 64-hex op-ID.
     Start {
@@ -392,6 +398,9 @@ pub enum NodeFrame {
         id: String,
         /// Operation payload.
         request: NodeRequest,
+        /// Run a program or shell although the Node is not ready.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_readiness: bool,
     },
     /// Node announces the 1-based step index of a running `RemoteJob`.
     Step {
@@ -445,7 +454,38 @@ pub enum NodeFrame {
     },
 }
 
+/// Check a reason that one end of a session gives the other.
+fn validate_reason(reason: &str) -> Result<()> {
+    let chars = reason.chars().count();
+    if chars == 0 || chars > REMOTE_REASON_CHARS_MAX || reason.chars().any(char::is_control) {
+        return Err(config_invalid(
+            "error reason must be nonempty, at most 200 chars and control-free",
+        ));
+    }
+    Ok(())
+}
+
 impl NodeFrame {
+    /// Answer of a Node that is ready.
+    #[must_use]
+    pub const fn ready() -> Self {
+        Self::Ready {
+            ready: true,
+            reason: None,
+            is_final: None,
+        }
+    }
+
+    /// Answer of a Node that is not ready. `is_final` says that waiting is useless.
+    #[must_use]
+    pub const fn not_ready(reason: String, is_final: bool) -> Self {
+        Self::Ready {
+            ready: false,
+            reason: Some(reason),
+            is_final: Some(is_final),
+        }
+    }
+
     /// Name of the variant, which is also the `kind` of its JSON form.
     ///
     /// For messages about a frame that must not repeat what the other side put in it.
@@ -477,13 +517,23 @@ impl NodeFrame {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Check
-            | Self::Ready { .. }
             | Self::Step { .. }
             | Self::StepDone
             | Self::Finished { .. }
             | Self::Cancel
             | Self::Drained => Ok(()),
-            Self::Start { id, request } => {
+            Self::Ready {
+                ready,
+                reason,
+                is_final,
+            } => match (ready, reason, is_final) {
+                (true, None, None) => Ok(()),
+                (false, Some(reason), Some(_)) => validate_reason(reason),
+                _ => Err(config_invalid(
+                    "ready must have a reason and is_final exactly when it is false",
+                )),
+            },
+            Self::Start { id, request, .. } => {
                 if !is_lower_hex_64(id) {
                     return Err(config_invalid("start id must be 64 lowercase hex chars"));
                 }
@@ -497,18 +547,7 @@ impl NodeFrame {
                 }
                 Ok(())
             }
-            Self::Invalid { reason } | Self::Failed { reason } => {
-                let chars = reason.chars().count();
-                if chars == 0
-                    || chars > REMOTE_REASON_CHARS_MAX
-                    || reason.chars().any(char::is_control)
-                {
-                    return Err(config_invalid(
-                        "error reason must be nonempty, at most 200 chars and control-free",
-                    ));
-                }
-                Ok(())
-            }
+            Self::Invalid { reason } | Self::Failed { reason } => validate_reason(reason),
             Self::Resize { size } => size.validate(),
             Self::File { mode, .. } => {
                 if *mode > 0o777 {
@@ -607,7 +646,8 @@ mod tests {
         let digest = "a".repeat(64);
         let frames = vec![
             NodeFrame::Check,
-            NodeFrame::Ready { ready: true },
+            NodeFrame::ready(),
+            NodeFrame::not_ready("cloud-init is between two stages".into(), false),
             NodeFrame::Start {
                 id: digest.clone(),
                 request: NodeRequest::Run {
@@ -616,12 +656,14 @@ mod tests {
                     term: Some("xterm-256color".into()),
                     zstd: false,
                 },
+                ignore_readiness: false,
             },
             NodeFrame::Start {
                 id: digest.clone(),
                 request: NodeRequest::Configure {
                     document: Payload::from_bytes(br#"{"version":1}"#).unwrap(),
                 },
+                ignore_readiness: false,
             },
             NodeFrame::Start {
                 id: digest.clone(),
@@ -632,6 +674,7 @@ mod tests {
                     force: true,
                     zstd: true,
                 },
+                ignore_readiness: false,
             },
             NodeFrame::Step { step: 1 },
             NodeFrame::StepDone,
@@ -685,6 +728,8 @@ mod tests {
             reason: reason.clone(),
         };
         let valid = failed.validate().is_ok();
+        let not_ready = NodeFrame::not_ready(reason.clone(), true);
+        assert_eq!(not_ready.validate().is_ok(), valid);
         assert_eq!(NodeFrame::Invalid { reason }.validate().is_ok(), valid);
         valid
     }
@@ -711,6 +756,44 @@ mod tests {
         }
         // Not a control character. It is escaped where it is printed.
         assert!(is_valid_reason("a\u{202e}b\u{2028}c"));
+    }
+
+    #[test]
+    fn only_a_node_that_is_not_ready_gives_a_reason() {
+        for (fields, valid) in [
+            (r#""ready":true"#, true),
+            (r#""ready":false,"reason":"x","is_final":false"#, true),
+            (r#""ready":false,"reason":"x","is_final":true"#, true),
+            (r#""ready":false"#, false),
+            (r#""ready":false,"reason":"x""#, false),
+            (r#""ready":false,"is_final":true"#, false),
+            (r#""ready":true,"reason":"x""#, false),
+            (r#""ready":true,"is_final":false"#, false),
+        ] {
+            let json = format!(r#"{{"kind":"ready",{fields}}}"#);
+            let frame = NodeFrame::from_json_bytes(json.as_bytes());
+            assert_eq!(frame.is_ok(), valid, "{json}");
+            if let Ok(frame) = frame {
+                assert_eq!(frame.to_json_bytes().unwrap(), json.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_is_ignored_only_on_request() {
+        let start = |ignore_readiness| NodeFrame::Start {
+            id: "a".repeat(64),
+            request: NodeRequest::Terminal {
+                argv: RemoteArgv::new(vec!["x".into()]).unwrap(),
+            },
+            ignore_readiness,
+        };
+        for ignored in [false, true] {
+            let json = start(ignored).to_json_bytes().unwrap();
+            assert_eq!(NodeFrame::from_json_bytes(&json).unwrap(), start(ignored));
+            let text = String::from_utf8(json).unwrap();
+            assert_eq!(text.contains("ignore_readiness"), ignored, "{text}");
+        }
     }
 
     #[test]

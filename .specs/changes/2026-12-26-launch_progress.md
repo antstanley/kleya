@@ -67,10 +67,11 @@ A new subsection after the list of probes:
 > | `cloud-init` | A stage runs or is still to come | `cloud-init is running: stage '<stage>'`, or `cloud-init is between two stages` | No |
 > | `cloud-init` | Every stage has ended, and one has errors | `cloud-init failed in stage '<stage>': <first error>` | Yes |
 > | `cloud-init` | SSH is possible | `SSH is not off: port 22 accepts connections`, `SSH is not off: unit '<unit>' is not masked` or `SSH is not off: kleya-check-ssh failed` | No |
+> | `cloud-init` | `systemctl` or the table of open ports gives no answer | `SSH cannot be checked: <why>` | No |
 > | `command` | The program ended | `the readiness command ended with status <n>` | No |
 > | `command` | It did not end within 5 seconds, or cannot be started | `the readiness command did not end within 5 s` or `the readiness command cannot be started: <why>` | No |
 >
-> A record can hold an error of any length and content, so `<why>`, `<stage>` and `<first error>` are cleaned and cut like every reason. `is_final` is only ever a hint for waiting: a Node that sets it wrongly delays nothing and gains nothing, because `kleya` ends its own wait and changes nothing on the Node.
+> A record can hold an error of any length and content, so `<why>`, `<stage>` and `<first error>` are cleaned and cut like every reason. `is_final` is only ever a hint for waiting: a Node that sets it wrongly delays nothing and gains nothing, because `kleya` ends its own wait and changes nothing on the Node. `kleya` waits for the answer to `Check` for at most `NODE_READY_REPLY_SECONDS_MAX` (45).
 >
 > `kleya-noded` also logs the reason at `info` whenever it differs from the last one.
 
@@ -235,7 +236,7 @@ The variant `start` gets one optional field:
 { "ignore_readiness": { "type": "boolean", "default": false } }
 ```
 
-In Rust, `NodeFrame::Ready { ready, reason: Option<String>, is_final: bool }`, and `NodeFrame::validate` refuses a `reason` with `ready: true` and a missing one with `ready: false`.
+In Rust, `NodeFrame::Ready { ready, reason: Option<String>, is_final: Option<bool> }`, and `NodeFrame::validate` refuses a `reason` or `is_final` with `ready: true` and a missing one with `ready: false`.
 
 In `core/specs/canonical-types.schema.json`, `code` of the bus error gets the values `no-answer` and `revision-mismatch`.
 

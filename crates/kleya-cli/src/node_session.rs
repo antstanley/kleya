@@ -5,15 +5,18 @@ use crate::{
     bus::{direct_addrs_from_env, resolve_runtime_paths, KleyadBus, LOCAL_REVISION},
     cap::map_core_error,
     node::read_frame_cancellable,
+    output,
     plugin::build_provider_config,
 };
-use kleya_core::{remote::Enrollment, AlpnName, Error, ParsedConfig, Result};
+use kleya_core::{
+    limits::NODE_READY_REPLY_SECONDS_MAX, remote::Enrollment, AlpnName, Error, ParsedConfig, Result,
+};
 use kleya_ipc::{
     protocol::REVISION_BYTES_MAX, write_frame, CoreFrame, HostBinding, HostBindingState,
     RemoteCoreOptions, StreamDirection,
 };
 use node_core::NodeFrame;
-use std::{io, time::Duration};
+use std::{fmt, io, time::Duration};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::UnixStream,
@@ -21,6 +24,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const REVISION_TIMEOUT: Duration = Duration::from_secs(15);
+const READY_REPLY_LIMIT: Duration = Duration::from_secs(NODE_READY_REPLY_SECONDS_MAX);
 
 fn failed(reason: impl Into<String>) -> Error {
     Error::Io(io::Error::other(reason.into()))
@@ -150,12 +154,131 @@ async fn ensure_paired_for_node_session(
     Ok(current)
 }
 
-/// Open a session with a Node that is ready, and return its control stream.
+/// An open session: the bus that owns it, its ID and its control stream.
+pub(crate) type NodeSession = (KleyadBus, String, UnixStream);
+
+/// Why a Node refuses to work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotReady {
+    pub(crate) reason: String,
+    /// Whether waiting is useless.
+    pub(crate) is_final: bool,
+}
+
+impl fmt::Display for NotReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the Node is not ready: {}", self.reason)
+    }
+}
+
+/// Why there is no session with a ready Node.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    NotReady(NotReady),
+    Failed(Error),
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::NotReady(refusal) => Self::CloudInitFailed {
+                status: refusal.to_string(),
+            },
+            Refusal::Failed(error) => error,
+        }
+    }
+}
+
+/// A session with a Node that has said whether it is ready.
+struct Opened {
+    session: NodeSession,
+    refusal: Option<NotReady>,
+}
+
+/// Open a session with a Node that is ready.
+pub(crate) async fn open_ready_session(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    cancel: &CancellationToken,
+) -> std::result::Result<NodeSession, Refusal> {
+    let opened = open_node_session(cfg, binding, cancel).await?;
+    let (mut bus, id, ctrl) = opened.session;
+    if let Some(refusal) = opened.refusal {
+        let _ = bus.close_session(&id).await;
+        return Err(Refusal::NotReady(refusal));
+    }
+    Ok((bus, id, ctrl))
+}
+
+/// Open a session for a command that needs a ready Node.
 pub(crate) async fn open_verified_node_session(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     cancel: &CancellationToken,
-) -> Result<(KleyadBus, String, UnixStream)> {
+) -> Result<NodeSession> {
+    let opened = open_ready_session(cfg, binding, cancel).await;
+    opened.map_err(Error::from)
+}
+
+/// Open a session for a program or shell that may examine a Node which is not ready.
+pub(crate) async fn open_session_to_run(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    ignore_readiness: bool,
+    cancel: &CancellationToken,
+) -> Result<NodeSession> {
+    if !ignore_readiness {
+        return open_verified_node_session(cfg, binding, cancel).await;
+    }
+    let opened = open_node_session(cfg, binding, cancel).await?;
+    if let Some(refusal) = opened.refusal {
+        output::hint(refusal);
+    }
+    Ok(opened.session)
+}
+
+/// Ask whether the Node is ready, and return why not.
+async fn ask_readiness(
+    ctrl: &mut UnixStream,
+    cancel: &CancellationToken,
+) -> Result<Option<NotReady>> {
+    write_frame(ctrl, &NodeFrame::Check).await?;
+    let answer = read_frame_cancellable(ctrl, cancel);
+    let answer = tokio::time::timeout(READY_REPLY_LIMIT, answer)
+        .await
+        .map_err(|_| {
+            failed(format!(
+                "kleya-noded did not say within {NODE_READY_REPLY_SECONDS_MAX} s whether the Node \
+                 is ready"
+            ))
+        })?;
+    match answer? {
+        NodeFrame::Ready { ready: true, .. } => Ok(None),
+        NodeFrame::Ready {
+            reason, is_final, ..
+        } => Ok(Some(NotReady {
+            reason: reason.unwrap_or_default(),
+            is_final: is_final.unwrap_or_default(),
+        })),
+        other => Err(failed(format!(
+            "unexpected readiness frame from kleya-noded: {}",
+            other.kind()
+        ))),
+    }
+}
+
+/// Open a session and ask whether the Node is ready.
+async fn open_node_session(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    cancel: &CancellationToken,
+) -> Result<Opened> {
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus, cancel).await?;
@@ -196,22 +319,11 @@ pub(crate) async fn open_verified_node_session(
             return Err(e);
         }
     };
-    write_frame(&mut ctrl, &NodeFrame::Check).await?;
-    match read_frame_cancellable(&mut ctrl, cancel).await {
-        Ok(NodeFrame::Ready { ready: true }) => Ok((bus, session.session_id, ctrl)),
-        Ok(NodeFrame::Ready { ready: false }) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(Error::CloudInitFailed {
-                status: "node readiness probe reported not ready".into(),
-            })
-        }
-        Ok(other) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(Error::Io(io::Error::other(format!(
-                "unexpected readiness frame from kleya-noded: {}",
-                other.kind()
-            ))))
-        }
+    match ask_readiness(&mut ctrl, cancel).await {
+        Ok(refusal) => Ok(Opened {
+            session: (bus, session.session_id, ctrl),
+            refusal,
+        }),
         Err(e) => {
             let _ = bus.close_session(&session.session_id).await;
             // This end admitted the other revision, and the Node may not have.
@@ -301,5 +413,46 @@ mod tests {
             let outcome = announced(&header(revision), true).await;
             assert!(matches!(outcome, Err(Error::Io(_))), "{revision:?}");
         }
+    }
+
+    /// What `kleya` makes of the answer `json` to its question.
+    async fn answered(json: &str) -> Result<Option<NotReady>> {
+        let (mut ctrl, mut node) = UnixStream::pair().unwrap();
+        let length = u32::try_from(json.len()).unwrap().to_be_bytes();
+        node.write_all(&length).await.unwrap();
+        node.write_all(json.as_bytes()).await.unwrap();
+        ask_readiness(&mut ctrl, &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_not_ready_is_an_error_with_its_reason() {
+        let ready = answered(r#"{"kind":"ready","ready":true}"#).await;
+        assert_eq!(ready.unwrap(), None);
+        for is_final in [false, true] {
+            let json = format!(
+                r#"{{"kind":"ready","ready":false,"reason":"port 22","is_final":{is_final}}}"#
+            );
+            let refusal = answered(&json).await.unwrap().unwrap();
+            assert_eq!(refusal.is_final, is_final);
+            let error = Error::from(Refusal::NotReady(refusal));
+            assert_eq!(code_for(&error), 8);
+            assert_eq!(error.to_string(), "the Node is not ready: port 22");
+        }
+        for json in [
+            r#"{"kind":"ready","ready":false}"#,
+            r#"{"kind":"ready","ready":true,"reason":"x"}"#,
+            r#"{"kind":"finished","status":0}"#,
+        ] {
+            assert_eq!(code_for(&answered(json).await.unwrap_err()), 74, "{json}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_cannot_keep_the_question_open() {
+        let (mut ctrl, _node) = UnixStream::pair().unwrap();
+        let started = tokio::time::Instant::now();
+        let asked = ask_readiness(&mut ctrl, &CancellationToken::new()).await;
+        assert_eq!(code_for(&asked.unwrap_err()), 74);
+        assert_eq!(started.elapsed(), READY_REPLY_LIMIT);
     }
 }
