@@ -52,6 +52,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Start an agent on a Node in one step](changes/2026-12-26-node_agents.md)
 - [Choose where the local store of a Space lies, and move it](changes/2026-12-26-local_store_location.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
+- [`kleya space init` never makes a second Space in a prefix](changes/2026-12-26-space_init_prefix.md)
 
 ### Merged
 
