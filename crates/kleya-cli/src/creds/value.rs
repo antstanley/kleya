@@ -431,7 +431,7 @@ mod tests {
                 (outcome, slave)
             })
         };
-        while tcgetattr(&pty.slave).unwrap() == before {
+        while tcgetattr(&pty.slave).unwrap() == before && !reader.is_finished() {
             thread::sleep(Duration::from_millis(5));
         }
         for part in parts {
