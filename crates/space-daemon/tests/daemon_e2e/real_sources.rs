@@ -138,6 +138,7 @@ impl World {
         ];
         let auth = SpaceAuthority::new("alpha", 0x61);
         let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+        auth.init(store.as_ref());
         let daemons = [0, 1].map(|n: usize| {
             let options = DaemonOptions {
                 follows_contributions: false,

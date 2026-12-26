@@ -188,6 +188,7 @@ async fn cost_of_opening_a_stream() {
     ];
     let auth = SpaceAuthority::new("alpha", 0x61);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let [serving, reading] = [0, 1].map(|n: usize| {
         let state_dir = dirs[n].path().join("state");
         spawn_daemon("alpha", &hosts[n].run_dir, &state_dir, Arc::clone(&store))

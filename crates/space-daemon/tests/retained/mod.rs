@@ -136,6 +136,7 @@ async fn assert_only_the_store_is_reported(t: &Timed, daemon: &RunningDaemon) {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        manifest_missing: false,
     };
     assert_eq!(send(daemon, &STATUS).await, expected);
 }

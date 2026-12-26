@@ -123,7 +123,7 @@ pub async fn run_space(
                 space_cfg.space_name,
                 mp.display()
             ))?;
-            status::warn_of_ended_mounts(&space_cfg.space_name).await;
+            status::warn_after_mount(&space_cfg.space_name).await;
             Ok(0)
         }
         SpaceCommand::Unmount {

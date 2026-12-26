@@ -107,6 +107,10 @@ impl Machine {
         let clock = Arc::new(FakeClock::new(clock_of(root)));
         let bucket = Bucket::open(&root.join("bucket"), Arc::clone(&clock) as Arc<dyn Clock>);
         let (bucket, mounts) = (Arc::new(bucket), Arc::new(FakeMounts::default()));
+        let auth = authority();
+        if bucket.get(s3_keys::manifest()).await.unwrap().is_none() {
+            auth.init(bucket.as_ref());
+        }
         let daemon = spawn_daemon_with_mounts(
             "alpha",
             (&kleyad.run_dir, &home.join("state")),
@@ -115,7 +119,7 @@ impl Machine {
             Arc::clone(&mounts) as _,
         );
         Self {
-            auth: authority(),
+            auth,
             clock,
             bucket,
             mounts,

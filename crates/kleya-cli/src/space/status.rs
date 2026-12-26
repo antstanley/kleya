@@ -1,7 +1,8 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
 use super::{
-    grants::describe_access, map_space_ipc_error, send_local_space_ipc, unmount::hint_each, utc,
+    grants::describe_access, load_space_config, map_space_ipc_error, send_local_space_ipc,
+    unmount::hint_each, utc,
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
@@ -13,9 +14,9 @@ use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, HydrationStatus, LocalStoreRecord, SharedPublicationStatus, SpaceGrant,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability,
-        WorkspaceName,
+        DurabilityStatus, HydrationStatus, KeyId, LocalStoreRecord, SharedPublicationStatus,
+        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
+        WorkspaceDurability, WorkspaceName,
     },
 };
 use std::io;
@@ -71,6 +72,7 @@ fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Resu
             "grant": null,
             "stuck_mount": null,
             "lost_writes": null,
+            "manifest_missing": null,
         }))?;
     } else {
         output::line(format_args!(
@@ -118,6 +120,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         grant,
         stuck_mount,
         lost_writes,
+        manifest_missing,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -147,6 +150,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
             "grant": grant.as_deref().map(grant_json),
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
+            "manifest_missing": manifest_missing,
         }))?;
         return Ok(0);
     }
@@ -164,6 +168,9 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         mountpoint.as_deref().unwrap_or("-"),
         leased_workspaces.len()
     ))?;
+    if manifest_missing {
+        output::line(without_manifest(space, grant.as_deref()))?;
+    }
     if let Some(grant) = grant {
         output::line(grant_line(&grant))?;
     }
@@ -261,10 +268,28 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
     )
 }
 
-/// Say what the daemon has noted about earlier mounts, to somebody who has mounted the Space.
+/// What to tell the user of a Space that was attached without a manifest.
+fn without_manifest(space: &SpaceName, grant: Option<&SpaceGrant>) -> String {
+    let missing =
+        format!("the Space '{space}' has no manifest, so its settings are the default ones");
+    // `init` can only seal one with the first keys.
+    if grant.is_some_and(|grant| grant.key_id != KeyId::FIRST) {
+        return missing;
+    }
+    // A Node has no configuration of the Space.
+    let config = load_space_config(space.as_str()).ok();
+    let bucket = config.map_or_else(|| "<BUCKET>".into(), |config| config.bucket);
+    format!(
+        "{missing}. To store one, run on the host with its root key: kleya space init {space} \
+         --bucket {bucket}"
+    )
+}
+
+/// Say what the daemon has noted about the Space and its earlier mounts, to somebody who has
+/// mounted it.
 ///
 /// That the daemon does not answer is no reason to fail, because the Space is mounted.
-pub(super) async fn warn_of_ended_mounts(space: &SpaceName) {
+pub(super) async fn warn_after_mount(space: &SpaceName) {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
@@ -272,9 +297,14 @@ pub(super) async fn warn_of_ended_mounts(space: &SpaceName) {
     if let Ok(SpaceIpcResponse::Status {
         stuck_mount,
         lost_writes,
+        manifest_missing,
+        grant,
         ..
     }) = answer
     {
+        if manifest_missing {
+            output::hint(without_manifest(space, grant.as_deref()));
+        }
         hint_each([stuck_mount, lost_writes]);
     }
 }

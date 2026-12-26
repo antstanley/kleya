@@ -376,6 +376,10 @@ pub enum SpaceIpcResponse {
         /// What programs have written before the end of a grant, and could not be stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lost_writes: Option<String>,
+        /// Whether the Space was attached without `manifest.sealed`, and so has the default
+        /// settings. Absent if not, because an older `kleya` does not know it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        manifest_missing: bool,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {

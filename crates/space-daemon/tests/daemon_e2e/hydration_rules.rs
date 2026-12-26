@@ -80,6 +80,7 @@ async fn a_source_that_a_rule_excludes_by_its_site_is_not_asked_and_the_read_is_
         }],
     });
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let (home, office) = (Host::start(&store).await, Host::start(&store).await);
     attach_at(&home, &auth, "home").await;
     attach_at(&office, &auth, "office").await;

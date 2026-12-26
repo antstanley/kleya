@@ -70,20 +70,13 @@ pub(super) async fn look(
     }
 }
 
-/// The prefix as messages name it.
-pub(super) fn place(config: &SpaceConfig) -> String {
-    let (bucket, prefix) = (&config.bucket, config.prefix.trim_matches('/'));
-    let slash = if prefix.is_empty() { "" } else { "/" };
-    format!("s3://{bucket}/{prefix}{slash}")
-}
-
 fn in_use(args: &SpaceInitArgs, config: &SpaceConfig, found: LayoutName) -> Error {
     let other = command::other_prefix(&config.prefix, &config.space_name, &config.space_id);
     Error::ConfigInvalid {
         reason: format!(
             "'{}' is in use: it has '{found}'. Nothing was changed. For a new Space, use another \
              prefix: {}",
-            place(config),
+            config.location(),
             command::with_prefix(args, Some(&other))
         ),
     }
@@ -94,7 +87,7 @@ fn unknown(config: &SpaceConfig, is_repeat: bool, reason: &str) -> Error {
         "" => format!("the bucket '{}'", config.bucket),
         prefix => format!("the prefix '{prefix}/*'"),
     };
-    let place = place(config);
+    let place = config.location();
     let (question, rights) = if is_repeat {
         let question = format!("cannot tell what is in '{place}'");
         (question, "s3:ListBucket and s3:GetObject")
@@ -115,7 +108,7 @@ pub(super) fn taken(args: &SpaceInitArgs, dir: &Path, config: &SpaceConfig) -> E
         reason: format!(
             "another host has made a Space in '{}'. The root key in {} stays and opens nothing \
              there. Set \"prefix\" in '{}' to '{other}', then run: {}",
-            place(config),
+            config.location(),
             key_place(dir, config),
             config_path(dir, name).display(),
             command::with_prefix(args, None)
@@ -128,7 +121,7 @@ pub(super) fn unconfirmed(args: &SpaceInitArgs, config: &SpaceConfig, reason: &s
     format!(
         "the manifest is not known to be in '{}': {reason}. The configuration and the root key \
          stay. To finish, run: {}",
-        place(config),
+        config.location(),
         command::with_prefix(args, args.prefix.as_deref())
     )
 }

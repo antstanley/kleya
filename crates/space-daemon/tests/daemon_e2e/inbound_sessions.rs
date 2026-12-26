@@ -43,6 +43,7 @@ impl Pair {
         let authority = SpaceAuthority::new("alpha", SEED);
         let clock = Arc::new(FakeClock::new(SystemClock.now_unix()));
         let store = InMemoryObjectStore::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        authority.init(&store);
         let store = Arc::new(store);
         let daemon = spawn_daemon_with_clock(
             "alpha",

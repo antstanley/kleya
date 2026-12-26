@@ -358,6 +358,7 @@ mod tests {
             grant: None,
             stuck_mount: None,
             lost_writes: None,
+            manifest_missing: false,
         };
         let edited = || {
             Some(status(

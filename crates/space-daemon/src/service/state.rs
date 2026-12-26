@@ -105,6 +105,8 @@ pub(super) struct AttachedSpace {
     pub(super) source: Arc<AccessSource>,
     pub(super) default_vcs: VcsMode,
     pub(super) ignore: SpaceIgnore,
+    /// Whether there was no manifest at the last attach, so that the settings are the defaults.
+    pub(super) manifest_missing: bool,
     /// Copy windows of the manifest that was verified at the last attach.
     pub(super) store_copies: Vec<StoreCopyWindow>,
     pub(super) marks: Arc<LeaseMarksFile>,
