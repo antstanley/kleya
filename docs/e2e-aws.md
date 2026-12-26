@@ -81,6 +81,7 @@ Every instance launched by `kleya-node-aws` is tagged `kleya:managed=true` and `
    kleya node exec e2e-smoke -- uname -a
    kleya terminate e2e-smoke --yes
    ```
+   `kleya launch --wait-bootstrap` must return `0` on the first boot, without a reboot of the Node. Check this on Amazon Linux 2023 before each release: no automated test covers the file modes of a real first boot.
 
 ## Manual `kleyad` update and rollback
 

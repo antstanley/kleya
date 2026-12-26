@@ -124,7 +124,7 @@ If a security group named `kleya-service` already exists in the VPC with any inb
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
 - **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** Usually spot capacity exhaustion. Retry once, choose a different instance type, or pass `--market on-demand`.
-- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init status` = `done` and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init` ended without errors and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
 
 ### LAN / loopback peer dialing
 

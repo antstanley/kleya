@@ -17,6 +17,7 @@ examine_globs = [
     "crates/kleya-core/src/commands/connect.rs",
     "crates/kleya-core/src/bootstrap/encode.rs",
     "crates/node-core/src/library/**/*.rs",
+    "crates/node-daemon/src/readiness/cloud_init.rs",
     "crates/space-core/src/access/*.rs",
     "crates/space-core/src/artifacts.rs",
     "crates/space-core/src/claims.rs",
