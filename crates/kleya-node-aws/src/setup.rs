@@ -60,7 +60,7 @@ impl Place {
     #[must_use]
     pub fn profile_option(&self) -> String {
         let option = |profile: &String| format!(" --profile {}", shell_word(profile));
-        self.profile.as_ref().map(option).unwrap_or_default()
+        self.profile.as_ref().map_or_default(option)
     }
 
     /// Account and region, as `kleya` shows them.
