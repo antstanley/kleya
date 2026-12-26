@@ -133,7 +133,10 @@ impl AwsBackend {
     async fn build_ec2(cfg: &AwsProviderConfig) -> Result<AwsEc2Provider> {
         let sdk = Self::sdk(cfg).await;
         let setup = match identity::resolve(&sdk, cfg.account_id.as_deref()).await {
-            Ok(identity) => Some(Setup::new(&sdk, Place::of(&identity, &cfg.region))),
+            Ok(identity) => {
+                let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
+                Some(Setup::new(&sdk, place))
+            }
             Err(err) if cfg.account_id.is_some() => return Err(err),
             Err(_) => None,
         };

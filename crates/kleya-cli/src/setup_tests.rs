@@ -205,6 +205,4 @@ fn the_command_is_repeated_as_a_shell_reads_it() {
         --backend ec2 --account 111122223333 --yes --json";
     let expected: Vec<_> = expected.split_whitespace().filter(|w| *w != r"\").collect();
     assert_eq!(command, expected.join(" "));
-    assert_eq!(quoted(""), "''");
-    assert_eq!(quoted("$(x)"), "'$(x)'");
 }

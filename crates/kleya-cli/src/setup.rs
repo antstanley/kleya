@@ -10,7 +10,7 @@ use crate::{
 };
 use kleya_core::{
     limits::{SETUP_STEP_POLL_SECONDS, SETUP_STEP_WAIT_SECONDS_MAX},
-    util::wait_or_cancel,
+    util::{shell_word, wait_or_cancel},
     Error, ParsedConfig, PluginName, Result,
 };
 use node_core::{
@@ -354,7 +354,7 @@ fn repeated(args: &SetupArgs, cli: &Cli) -> String {
     let mut words = vec!["kleya".to_owned()];
     let mut add = |flag: &str, value: Option<&String>| {
         if let Some(value) = value {
-            words.extend([flag.to_owned(), quoted(value)]);
+            words.extend([flag.to_owned(), shell_word(value)]);
         }
     };
     add("--config", cli.config.as_ref());
@@ -371,15 +371,6 @@ fn repeated(args: &SetupArgs, cli: &Cli) -> String {
         }
     }
     words.join(" ")
-}
-
-/// `value` as one word of a POSIX shell.
-fn quoted(value: &str) -> String {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./:@%+=,".contains(&b);
-    if !value.is_empty() && value.bytes().all(plain) {
-        return value.to_owned();
-    }
-    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]

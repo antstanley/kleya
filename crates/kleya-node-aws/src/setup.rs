@@ -15,9 +15,10 @@ use crate::{
     AwsPluginError, Result,
 };
 use aws_config::SdkConfig;
+use kleya_core::util::shell_word;
 use kms::Depth;
 use node_core::{SetupAction, SetupDirection, SetupPlan, SetupSpec};
-use plan::{check_owner, compare, KeyReading, KeyState, Now, Planned, Readings};
+use plan::{check_owner, compare, KeyReading, KeyState, NotOwn, Now, Planned, Readings};
 use tokio_util::sync::CancellationToken;
 
 /// The backend that this version can set up.
@@ -32,22 +33,34 @@ pub struct Place {
     pub partition: String,
     /// Region of the Nodes.
     pub region: String,
+    /// Name of the profile of the operator, for the commands that messages name.
+    pub profile: Option<String>,
 }
 
 impl Place {
-    /// The place of `region` in the account of `identity`.
+    /// The place of `region` in the account of `identity`, reached with the credentials of
+    /// `profile`.
     ///
     /// # Panics
     ///
     /// Panics if `region` is empty, which no checked configuration has.
     #[must_use]
-    pub fn of(identity: &Identity, region: &str) -> Self {
+    pub fn of(identity: &Identity, region: &str, profile: Option<&str>) -> Self {
         assert_ne!(region, "", "a Node has a region");
         Self {
             account: identity.account.clone(),
             partition: identity.partition.clone(),
             region: region.to_owned(),
+            profile: profile.map(ToOwned::to_owned),
         }
+    }
+
+    /// The option of `aws` and of `kleya` for the profile, with a space before it. Without it a
+    /// command would work in the account of the default profile.
+    #[must_use]
+    pub fn profile_option(&self) -> String {
+        let option = |profile: &String| format!(" --profile {}", shell_word(profile));
+        self.profile.as_ref().map(option).unwrap_or_default()
     }
 
     /// Account and region, as `kleya` shows them.
@@ -171,7 +184,10 @@ pub async fn prepare(
     check_spec(spec, cfg)?;
     let pin = spec.account.as_deref().or(cfg.account_id.as_deref());
     let identity = identity::resolve(sdk, pin).await?;
-    let setup = Setup::new(sdk, Place::of(&identity, &cfg.region));
+    let setup = Setup::new(
+        sdk,
+        Place::of(&identity, &cfg.region, cfg.profile.as_deref()),
+    );
     let planned = plan::plan(&setup.place, &setup.read().await?);
     let steps = planned.iter().map(|step| plan::shown(step, &setup.place));
     let shown = SetupPlan {
@@ -224,9 +240,19 @@ impl Setup {
         let not_ready = |what: &str, why: &str| {
             AwsPluginError::ConfigInvalid(format!(
                 "secret enrollment needs {what} in {}, but {why}. Run: kleya node provider setup \
-                 aws --region {region}. Or launch with --enrollment fingerprint",
-                place.scope()
+                 aws --region {region}{}. Or launch with --enrollment fingerprint",
+                place.scope(),
+                place.profile_option()
             ))
+        };
+        let not_own = |what: &str, why: &NotOwn| match why {
+            // A setup by this version could do nothing about it.
+            NotOwn::Newer => AwsPluginError::ConfigInvalid(format!(
+                "secret enrollment needs {what} in {}, but {why}. Or launch with --enrollment \
+                 fingerprint",
+                place.scope()
+            )),
+            _ => not_ready(what, &why.to_string()),
         };
         let missing = "it does not exist";
         let name = place.node_role();
@@ -234,16 +260,16 @@ impl Setup {
         let KeyReading::Aliased(key) = key else {
             return Err(not_ready(&what, missing));
         };
-        check_owner(&key.tags, region).map_err(|why| not_ready(&what, &why))?;
+        check_owner(&key.tags, region).map_err(|why| not_own(&what, &why))?;
         if !key.seals || key.state != KeyState::Enabled {
             return Err(not_ready(&what, "it is not an enabled symmetric key"));
         }
         let what = format!("the IAM role {name}");
         let role = role.ok_or_else(|| not_ready(&what, missing))?;
-        check_owner(&role.tags, region).map_err(|why| not_ready(&what, &why))?;
+        check_owner(&role.tags, region).map_err(|why| not_own(&what, &why))?;
         let what = format!("the IAM instance profile {name}");
         let profile = profile.ok_or_else(|| not_ready(&what, missing))?;
-        check_owner(&profile.tags, region).map_err(|why| not_ready(&what, &why))?;
+        check_owner(&profile.tags, region).map_err(|why| not_own(&what, &why))?;
         if profile.roles != [name] {
             return Err(not_ready(
                 &what,
@@ -310,7 +336,17 @@ impl Prepared {
         // Set once another operator is known to work on the same resource.
         let mut raced = false;
         loop {
-            let readings = self.setup.read().await?;
+            let readings = match self.setup.read().await {
+                Ok(readings) => readings,
+                // A new key is not known everywhere yet.
+                Err(AwsPluginError::Timeout(why)) => {
+                    if patience.again().await? {
+                        continue;
+                    }
+                    return Err(late(&why));
+                }
+                Err(err) => return Err(err),
+            };
             let fresh = plan::plan(&self.setup.place, &readings);
             let why = match compare(step, &fresh) {
                 Now::Done => return Ok(()),

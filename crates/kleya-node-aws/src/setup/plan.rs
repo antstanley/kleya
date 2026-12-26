@@ -203,12 +203,36 @@ pub fn enroll_policy(key_arn: &str) -> Value {
     })
 }
 
+/// Why the tags of a resource do not make it kleya's for a region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotOwn {
+    /// It has the tags of a later version of the setup.
+    Newer,
+    /// It is kleya's for this other region.
+    Region(String),
+    Untagged,
+}
+
+impl std::fmt::Display for NotOwn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Newer => {
+                f.write_str("a newer kleya made it: update this one with `kleya update`")
+            }
+            Self::Region(other) => {
+                write!(f, "its tags say that it is for the region {other}")
+            }
+            Self::Untagged => f.write_str("it does not have kleya's tags"),
+        }
+    }
+}
+
 /// Whether the tags make a resource kleya's for `region`, and if not, why.
 ///
 /// # Errors
 ///
 /// Says what is wrong with them.
-pub fn check_owner(tags: &Tags, region: &str) -> Result<(), String> {
+pub fn check_owner(tags: &Tags, region: &str) -> Result<(), NotOwn> {
     let wanted = ownership_tags(region);
     let version = tags
         .get("kleya:setup")
@@ -216,24 +240,26 @@ pub fn check_owner(tags: &Tags, region: &str) -> Result<(), String> {
         .and_then(|number| number.parse::<u32>().ok());
     let managed = tags.get(wanted[0].0) == Some(&wanted[0].1);
     if managed && version.is_some_and(|version| version > SETUP_VERSION) {
-        return Err("a newer kleya made it: update this one with `kleya update`".into());
+        return Err(NotOwn::Newer);
     }
     let has = |(key, value): &(&str, String)| tags.get(*key) == Some(value);
     if wanted.iter().all(has) {
         return Ok(());
     }
     match tags.get("kleya:region") {
-        Some(other) if managed && other != region => {
-            Err(format!("its tags say that it is for the region {other}"))
-        }
-        _ => Err("it does not have kleya's tags".into()),
+        Some(other) if managed && other != region => Err(NotOwn::Region(other.clone())),
+        _ => Err(NotOwn::Untagged),
     }
 }
 
-/// The verdict on a resource that is not kleya's, with the command that hands it over.
-fn foreign(why: &str, command: &str) -> Verdict {
+/// The verdict on a resource that is not kleya's, with the command that hands it over. What a
+/// newer kleya made is not handed to this one.
+fn foreign(subject: &str, why: &NotOwn, command: &str) -> Verdict {
+    if *why == NotOwn::Newer {
+        return Verdict::conflict(format!("{subject}{why}"));
+    }
     Verdict::conflict(format!(
-        "{why}. If kleya may change it from now on, run: {command}"
+        "{subject}{why}. If kleya may change it from now on, run: {command}"
     ))
 }
 
@@ -262,16 +288,17 @@ fn judge_key(place: &Place, reading: &KeyReading) -> Verdict {
         KeyReading::Aliased(key) => (key, true),
         KeyReading::Unaliased(key) => (key, false),
     };
-    let (region, id) = (&place.region, &key.id);
+    let (region, id, profile) = (&place.region, &key.id, place.profile_option());
     if let Err(why) = check_owner(&key.tags, region) {
         let tags = cli_tags(region, "TagKey", "TagValue");
-        let command = format!("aws kms tag-resource --region {region} --key-id {id} --tags {tags}");
-        return foreign(&format!("it names the key {id}, and {why}"), &command);
+        let command =
+            format!("aws kms tag-resource{profile} --region {region} --key-id {id} --tags {tags}");
+        return foreign(&format!("it names the key {id}, and "), &why, &command);
     }
     if !key.seals {
         return Verdict::conflict(format!(
             "the key {id} is not a symmetric encryption key made by KMS, and cannot be changed \
-             into one. Remove the alias with: aws kms delete-alias --region {region} \
+             into one. Remove the alias with: aws kms delete-alias{profile} --region {region} \
              --alias-name {KEY_ALIAS}"
         ));
     }
@@ -309,11 +336,12 @@ fn judge_role(place: &Place, role: Option<&Role>) -> Verdict {
     };
     if let Err(why) = check_owner(&role.tags, &place.region) {
         let command = format!(
-            "aws iam tag-role --role-name {} --tags {}",
+            "aws iam tag-role{} --role-name {} --tags {}",
+            place.profile_option(),
             place.node_role(),
             cli_tags(&place.region, "Key", "Value")
         );
-        return foreign(&why, &command);
+        return foreign("", &why, &command);
     }
     let mut changes = Vec::new();
     if role.trust != trust_policy(place) {
@@ -350,17 +378,17 @@ fn new_policy() -> Verdict {
 }
 
 fn judge_profile(place: &Place, profile: Option<&Profile>) -> Verdict {
-    let name = place.node_role();
+    let (name, option) = (place.node_role(), place.profile_option());
     let Some(profile) = profile else {
         let detail = format!("gives the role {name} to an instance");
         return Verdict::new(SetupAction::Create, detail);
     };
     if let Err(why) = check_owner(&profile.tags, &place.region) {
         let command = format!(
-            "aws iam tag-instance-profile --instance-profile-name {name} --tags {}",
+            "aws iam tag-instance-profile{option} --instance-profile-name {name} --tags {}",
             cli_tags(&place.region, "Key", "Value")
         );
-        return foreign(&why, &command);
+        return foreign("", &why, &command);
     }
     let mut changes = Vec::new();
     match profile.roles.as_slice() {
@@ -369,7 +397,7 @@ fn judge_profile(place: &Place, profile: Option<&Profile>) -> Verdict {
         [other, ..] => {
             return Verdict::conflict(format!(
                 "it holds another role, {other}. Remove it with: aws iam \
-                 remove-role-from-instance-profile --instance-profile-name {name} \
+                 remove-role-from-instance-profile{option} --instance-profile-name {name} \
                  --role-name {other}"
             ));
         }
@@ -421,6 +449,12 @@ fn verdict_on(plan: &[Planned], component: Component) -> Option<&Verdict> {
     found.map(|(_, verdict)| verdict)
 }
 
+/// Whether the key that is there now is the one that was shown. A new one can be any.
+fn same_key(shown: &Verdict, now: &Verdict) -> bool {
+    let rest = shown.detail.strip_prefix(&now.detail);
+    shown.action == SetupAction::Create || rest.is_some_and(|rest| rest.starts_with(':'))
+}
+
 /// Compare the step that was shown with a plan from a fresh reading.
 #[must_use]
 pub fn compare((component, shown): &Planned, fresh: &[Planned]) -> Now {
@@ -442,6 +476,10 @@ pub fn compare((component, shown): &Planned, fresh: &[Planned]) -> Now {
         SetupAction::Conflict => Now::Conflict(now.detail.clone()),
         // An unfinished resource below it could still change what is right for this one.
         _ if waits.is_some() => Now::Wait(waits.unwrap_or_default()),
+        // Another key has the alias by now, and the policy may name the one that was shown.
+        SetupAction::Keep if *component == Component::EnrollmentKey && !same_key(shown, now) => {
+            Now::Changed(format!("the alias is on {}", now.detail))
+        }
         SetupAction::Keep => Now::Done,
         // What a new resource will be does not depend on what was read.
         SetupAction::Create if shown.action == SetupAction::Create => Now::Act,

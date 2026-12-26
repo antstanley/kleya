@@ -2,7 +2,7 @@ use crate::{
     fake::{FakeAws, REGION},
     world::{is_write, key_arn, own_tags, Fault, World, ACCOUNT},
 };
-use kleya_node_aws::{config::AwsProviderConfig, setup, AwsPluginError};
+use kleya_node_aws::{config::AwsProviderConfig, enrollment::preflight, setup, AwsPluginError};
 use node_core::{
     ProviderErrorCode, SetupAction, SetupDirection, SetupPlan, SetupSpec, SpaceAccess,
 };
@@ -406,5 +406,102 @@ async fn what_cannot_be_read_stops_the_plan() {
         fake.with(|world| world.faults.insert(action, [Some(denied)].into()));
         let err = fake.prepare(REGION).await.unwrap_err();
         assert_eq!(err.code(), ProviderErrorCode::Provider, "{action}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_calls_of_iam_at_the_same_moment_are_no_failure() {
+    // IAM refuses both or one of two calls that make the same thing at once.
+    for action in ["CreateRole", "CreateInstanceProfile"] {
+        let fake = FakeAws::default();
+        let busy = [Some(Fault::Refused("ConcurrentModification")); 2];
+        fake.with(|world| world.faults.insert(action, busy.into()));
+        fake.setup(REGION).await.unwrap();
+        check_complete(&fake, REGION);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_key_may_take_a_minute_to_show_its_tags_and_rotation() {
+    for (action, misses, shows) in [
+        ("ListResourceTags", 1, true),
+        ("ListResourceTags", 30, true),
+        ("ListResourceTags", 31, false),
+        ("GetKeyRotationStatus", 30, true),
+    ] {
+        let fake = FakeAws::default();
+        let (prepared, _) = fake.prepare(REGION).await.unwrap();
+        let cancel = CancellationToken::new();
+        prepared.step("enrollment-key", &cancel).await.unwrap();
+        let unseen = vec![Some(Fault::Refused("NotFoundException")); misses];
+        fake.with(|world| world.faults.insert(action, unseen.into()));
+        let done = prepared.step("node-role", &cancel).await;
+        assert_eq!(done.is_ok(), shows, "{action} {misses}: {done:?}");
+        if let Err(err) = done {
+            assert_eq!(err.code(), ProviderErrorCode::Timeout, "{err}");
+        }
+        fake.with(|world| assert_eq!(world.keys.len(), 1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_alias_on_another_key_does_not_finish_the_step_for_this_one() {
+    // The policy names key-1, so the plan keeps it. With key-2 no Node could open its secret.
+    let fake = complete().await;
+    fake.with(|world| world.aliases.clear());
+    let (prepared, plan) = fake.prepare(REGION).await.unwrap();
+    assert_eq!(plan.steps[0].action, SetupAction::Update);
+    assert_eq!(plan.steps[2].action, SetupAction::Keep);
+    fake.with(|world| {
+        let other = world.add_key(REGION, own_tags(REGION));
+        world.key(&other).rotates = true;
+        world.aliases.insert(REGION.into(), other);
+    });
+    let cancel = CancellationToken::new();
+    let err = prepared.step("enrollment-key", &cancel).await.unwrap_err();
+    assert_eq!(err.code(), ProviderErrorCode::Conflict, "{err}");
+    // The next plan shows what is left.
+    fake.with(|world| world.key("key-1").state = "PendingDeletion");
+    let plan = fake.setup(REGION).await.unwrap();
+    assert_eq!(plan.steps[2].action, SetupAction::Update);
+    check_complete(&fake, REGION);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_commands_of_a_conflict_name_the_profile() {
+    let fake = complete().await;
+    fake.with(|world| {
+        world.key("key-1").tags.clear();
+        world.roles.get_mut(NODE).unwrap().tags.clear();
+        world.profiles.get_mut(NODE).unwrap().tags.clear();
+    });
+    for (profile, option) in [
+        (Some("lab"), " --profile lab"),
+        (Some("my lab"), " --profile 'my lab'"),
+        (None, ""),
+    ] {
+        let cfg = AwsProviderConfig {
+            region: REGION.into(),
+            profile: profile.map(ToOwned::to_owned),
+            ..AwsProviderConfig::default()
+        };
+        let spec = SetupSpec::setup(None, Vec::new());
+        let planned = setup::prepare(&fake.sdk(REGION), &spec, &cfg).await;
+        let (_, plan) = planned.unwrap();
+        for (step, command) in [
+            (0, "aws kms tag-resource"),
+            (1, "aws iam tag-role"),
+            (3, "aws iam tag-instance-profile"),
+        ] {
+            let detail = &plan.steps[step].detail;
+            assert!(
+                detail.contains(&format!("{command}{option} --")),
+                "{detail}"
+            );
+        }
+        let err = preflight(&fake.sdk(REGION), &cfg).await.unwrap_err();
+        let command = format!("kleya node provider setup aws --region {REGION}{option}. ");
+        let text = err.sanitized_message();
+        assert!(text.contains(&command), "{text}");
     }
 }

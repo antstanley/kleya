@@ -9,7 +9,7 @@ fn place_in(partition: &str, region: &str) -> Place {
         partition: partition.into(),
         arn: format!("arn:{partition}:iam::111122223333:user/operator"),
     };
-    Place::of(&identity, region)
+    Place::of(&identity, region, None)
 }
 
 fn place() -> Place {
@@ -130,7 +130,7 @@ fn each_tag_is_needed_for_ownership() {
     let with = |tag: &str, value: &str| {
         let mut tags = own_tags();
         tags.insert(tag.into(), value.into());
-        check_owner(&tags, region)
+        check_owner(&tags, region).map_err(|why| why.to_string())
     };
     assert_eq!(with("kleya:setup", "v1"), Ok(()));
     assert!(with("kleya:setup", "v2").unwrap_err().contains("newer"));
@@ -141,11 +141,11 @@ fn each_tag_is_needed_for_ownership() {
     let mut foreign = own_tags();
     foreign.remove("kleya:managed");
     foreign.insert("kleya:setup".into(), "v2".into());
-    assert!(!check_owner(&foreign, region).unwrap_err().contains("newer"));
+    assert_eq!(check_owner(&foreign, region), Err(NotOwn::Untagged));
     // The region is the reason only on what kleya made, and only if it is another one.
     let untagged = "it does not have kleya's tags";
     foreign.insert("kleya:region".into(), "us-east-1".into());
-    assert_eq!(check_owner(&foreign, region).unwrap_err(), untagged);
+    assert_eq!(check_owner(&foreign, region), Err(NotOwn::Untagged));
     assert_eq!(with("kleya:setup", "v0").unwrap_err(), untagged);
 }
 
@@ -411,4 +411,28 @@ fn a_new_key_is_made_whatever_the_note_on_it_says_now() {
     let fresh = plan(&place, &readings);
     assert_ne!(fresh[0].1, shown[0].1);
     assert_eq!(compare(&shown[0], &fresh), Now::Act);
+}
+
+#[test]
+fn what_a_newer_kleya_made_is_not_offered_for_a_takeover() {
+    // The command would put the older version on it, and the newer kleya would not know it.
+    let mut newer = own_tags();
+    newer.insert("kleya:setup".into(), "v2".into());
+    let mut readings = complete();
+    readings.key = KeyReading::Aliased(Key {
+        tags: newer.clone(),
+        ..key()
+    });
+    readings.role.as_mut().unwrap().tags = newer.clone();
+    readings.profile.as_mut().unwrap().tags = newer;
+    for component in [
+        Component::EnrollmentKey,
+        Component::NodeRole,
+        Component::NodeProfile,
+    ] {
+        let conflict = SetupAction::Conflict;
+        expect(&readings, component, conflict, "kleya update");
+        let detail = verdict_of(&readings, component).detail;
+        assert!(!detail.contains("aws "), "{detail}");
+    }
 }

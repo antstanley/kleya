@@ -11,6 +11,8 @@ use serde_json::Value;
 /// What IAM answers about a role or instance profile that does not exist, or not yet everywhere.
 const UNSEEN: &str = "NoSuchEntity";
 const EXISTS: &str = "EntityAlreadyExists";
+/// What it answers if two calls would make the same thing at the same moment.
+const AT_ONCE: &str = "ConcurrentModification";
 
 fn tags_of(tags: &[Tag]) -> Tags {
     let pairs = tags.iter();
@@ -120,7 +122,7 @@ pub async fn create_role(iam: &Client, place: &Place) -> Result<Acted> {
         .await;
     match made {
         Ok(_) => Ok(Acted::Done),
-        Err(err) if has_code(&err, EXISTS) => Ok(Acted::LookAgain),
+        Err(err) if has_code(&err, EXISTS) || has_code(&err, AT_ONCE) => Ok(Acted::LookAgain),
         Err(err) => Err(AwsPluginError::sdk(err)),
     }
 }
@@ -166,7 +168,9 @@ pub async fn create_profile(iam: &Client, place: &Place, patience: Patience<'_>)
         .await;
     match made {
         Ok(_) => {}
-        Err(err) if has_code(&err, EXISTS) => return Ok(Acted::LookAgain),
+        Err(err) if has_code(&err, EXISTS) || has_code(&err, AT_ONCE) => {
+            return Ok(Acted::LookAgain);
+        }
         Err(err) => return Err(AwsPluginError::sdk(err)),
     }
     add_role(iam, place, patience).await.map_err(|err| {

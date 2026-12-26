@@ -91,7 +91,7 @@ pub fn build_seal_encryption_context(
 /// [`AwsPluginError::Sdk`] if one cannot be read.
 pub async fn preflight(sdk: &SdkConfig, cfg: &AwsProviderConfig) -> Result<(String, String)> {
     let identity = identity::resolve(sdk, cfg.account_id.as_deref()).await?;
-    let place = Place::of(&identity, &cfg.region);
+    let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
     let scope = place.scope();
     let key = match (&cfg.enrollment_key_arn, &cfg.instance_profile_arn) {
         (Some(key), Some(profile)) => {

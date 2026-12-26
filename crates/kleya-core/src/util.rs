@@ -18,9 +18,32 @@ pub async fn wait_or_cancel(interval: Duration, cancel: Option<&CancellationToke
     }
 }
 
+/// `value` as one word of a POSIX shell, for a command that somebody is told to run.
+#[must_use]
+pub fn shell_word(value: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./:@%+=,".contains(&b);
+    if !value.is_empty() && value.bytes().all(plain) {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_word_is_quoted_only_if_it_has_to_be() {
+        for (value, word) in [
+            ("eu-west-1", "eu-west-1"),
+            ("", "''"),
+            ("my lab", "'my lab'"),
+            ("$(x)", "'$(x)'"),
+            ("a'b", r"'a'\''b'"),
+        ] {
+            assert_eq!(shell_word(value), word);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn elapsed_returns_false_when_no_cancel() {

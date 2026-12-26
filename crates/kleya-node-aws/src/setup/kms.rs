@@ -19,11 +19,8 @@ use aws_sdk_kms::{
 };
 
 /// What KMS answers for some seconds about a key that has just been made or changed.
-const UNSEEN: [&str; 3] = [
-    "NotFoundException",
-    "KMSInvalidStateException",
-    "DisabledException",
-];
+const UNSEEN: [&str; 3] = [NOT_FOUND, "KMSInvalidStateException", "DisabledException"];
+const NOT_FOUND: &str = "NotFoundException";
 
 type TagsError = SdkError<ListResourceTagsError>;
 
@@ -81,6 +78,13 @@ async fn read_tags(kms: &Client, id: &str) -> Result<Tags, Box<TagsError>> {
     Ok(tags)
 }
 
+/// KMS has just named the key `id`, and does not know it at another place yet.
+fn unseen(id: &str) -> AwsPluginError {
+    AwsPluginError::Timeout(format!(
+        "KMS does not show all of the key {id} yet: try again in a minute"
+    ))
+}
+
 fn tags_unread(id: &str, err: Box<TagsError>) -> AwsPluginError {
     AwsPluginError::sdk(*err).leaving(format!("cannot read the tags of the KMS key {id}"))
 }
@@ -89,7 +93,7 @@ fn tags_unread(id: &str, err: Box<TagsError>) -> AwsPluginError {
 async fn describe(kms: &Client, id: &str) -> Result<Option<Dated>> {
     let out = match kms.describe_key().key_id(id).send().await {
         Ok(out) => out,
-        Err(err) if has_code(&err, "NotFoundException") => return Ok(None),
+        Err(err) if has_code(&err, NOT_FOUND) => return Ok(None),
         Err(err) => {
             return Err(AwsPluginError::sdk(err).leaving(format!("cannot read the KMS key {id}")));
         }
@@ -103,6 +107,9 @@ async fn describe(kms: &Client, id: &str) -> Result<Option<Dated>> {
 async fn read_rotation(kms: &Client, id: &str) -> Result<bool> {
     let out = kms.get_key_rotation_status().key_id(id).send().await;
     let out = out.map_err(|err| {
+        if has_code(&err, NOT_FOUND) {
+            return unseen(id);
+        }
         AwsPluginError::sdk(err).leaving(format!("cannot read the rotation of the KMS key {id}"))
     })?;
     Ok(out.key_rotation_enabled())
@@ -112,7 +119,12 @@ async fn read_rotation(kms: &Client, id: &str) -> Result<bool> {
 pub async fn read(kms: &Client, place: &Place, depth: Depth) -> Result<KeyReading> {
     if let Some((_, mut key)) = describe(kms, KEY_ALIAS).await? {
         let tags = read_tags(kms, &key.id).await;
-        key.tags = tags.map_err(|err| tags_unread(&key.id, err))?;
+        key.tags = tags.map_err(|err| {
+            if has_code(err.as_ref(), NOT_FOUND) {
+                return unseen(&key.id);
+            }
+            tags_unread(&key.id, err)
+        })?;
         if depth == Depth::Setup {
             complete(kms, place, &mut key).await?;
         }
@@ -156,7 +168,7 @@ async fn search(kms: &Client, place: &Place) -> Result<KeyReading> {
                     continue;
                 }
                 // Deleted since it was listed.
-                Err(err) if has_code(err.as_ref(), "NotFoundException") => continue,
+                Err(err) if has_code(err.as_ref(), NOT_FOUND) => continue,
                 Err(err) => return Err(tags_unread(id, err)),
             };
             if check_owner(&tags, &place.region).is_err() {
@@ -287,7 +299,8 @@ async fn settle(kms: &Client, place: &Place, own: &str, patience: Patience<'_>) 
 
 fn give_up_command(place: &Place, id: &str) -> String {
     format!(
-        "aws kms schedule-key-deletion --region {} --key-id {id}",
+        "aws kms schedule-key-deletion{} --region {} --key-id {id}",
+        place.profile_option(),
         place.region
     )
 }
