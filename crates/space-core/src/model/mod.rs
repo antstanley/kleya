@@ -35,7 +35,10 @@ pub use identifiers::{
     AuthorIdentity, Blake3Digest, ClaimName, CommitVcs, EndpointToken, GrantRole, IrohEndpointId,
     KeyId, KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
 };
-pub use ipc::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
+pub use ipc::{
+    validate_store_dir, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, StorePlaceState,
+    StoreVolume,
+};
 pub use lease_mark::LeaseMark;
 pub use quarantine::{
     short_reason, QuarantineContent, QuarantineId, QuarantineInfo, QuarantineName, QuarantinePage,

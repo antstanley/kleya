@@ -10,9 +10,10 @@ use kleya_core::{
     limits::{SPACE_START_SECONDS_MAX, UNIT_COMMAND_SECONDS_MAX, UNIT_STATE_SECONDS_MAX},
     CapabilityName, Result,
 };
-use kleya_ipc::{has_local_store, spaces_with_local_store, validate_instance_id};
+use kleya_ipc::{has_local_store, spaces_with_state, validate_instance_id};
 use kleya_net::router::BusRouter;
 use std::{path::PathBuf, time::Duration};
+use tokio::task::JoinSet;
 
 const START_LIMIT: Duration = Duration::from_secs(SPACE_START_SECONDS_MAX);
 
@@ -34,9 +35,15 @@ impl CapabilitySupervisor {
     }
 
     /// Whether this host may have edits of `space` that are stored nowhere else.
-    pub(crate) fn has_store_of(&self, space: &str) -> bool {
-        let dir = self.spaces_dir.as_deref();
-        dir.is_some_and(|dir| has_local_store(dir, space))
+    ///
+    /// The volume of a store may not answer for a while, so another thread looks.
+    pub(crate) async fn has_store_of(&self, space: &str) -> bool {
+        let Some(dir) = self.spaces_dir.clone() else {
+            return false;
+        };
+        let space = space.to_owned();
+        let looked = tokio::task::spawn_blocking(move || has_local_store(&dir, &space));
+        looked.await.unwrap_or(true)
     }
 
     /// Start the daemon of `space` unless it is registered, and wait until it is.
@@ -71,19 +78,25 @@ impl CapabilitySupervisor {
     }
 
     /// Start the daemon of every Space that has left a local store here. Called once, when
-    /// `kleyad` starts.
+    /// `kleyad` starts. A volume that does not answer holds up only its own Space.
     pub(crate) async fn start_spaces_with_a_store(&self) {
         let Some(dir) = &self.spaces_dir else {
             return;
         };
-        let (kept, spaces) = match (spaces_with_local_store(dir), CapabilityName::new("spaces")) {
-            (Ok(kept), Ok(spaces)) => (kept, spaces),
+        let (known, spaces) = match (spaces_with_state(dir), CapabilityName::new("spaces")) {
+            (Ok(known), Ok(spaces)) => (known, spaces),
             (Err(err), _) | (_, Err(err)) => {
                 tracing::warn!(dir = %dir.display(), error = %err, "cannot look for local stores");
                 return;
             }
         };
-        for space in kept {
+        let mut looks = JoinSet::new();
+        for space in known {
+            let dir = dir.clone();
+            looks.spawn_blocking(move || has_local_store(&dir, &space).then_some(space));
+        }
+        while let Some(looked) = looks.join_next().await {
+            let Ok(Some(space)) = looked else { continue };
             match self.run_unit_of(&spaces, &space).await {
                 Ok(()) => tracing::info!(space, "the daemon of a Space with a local store runs"),
                 Err(err) => {
@@ -210,10 +223,21 @@ mod tests {
             fs::write(store.join("store.json"), "{}").unwrap();
         }
         fs::create_dir_all(tmp.path().join("unmounted")).unwrap();
+        // Its disk is not connected, so it may have a store.
+        fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        let id = "0".repeat(64);
+        let place = format!(r#"{{"path":"/no-such-disk/elsewhere","place_id":"{id}"}}"#);
+        let record = format!(r#"{{"version":1,"current":{place}}}"#);
+        fs::write(tmp.path().join("elsewhere/store-location.json"), record).unwrap();
         units.running.lock().unwrap().insert("runs".into());
         supervisor.start_spaces_with_a_store().await;
         // That one cannot be started does not keep the others from it.
-        assert_eq!(*units.started.lock().unwrap(), ["absent", "docs", "work"]);
-        assert!(supervisor.has_store_of("work") && !supervisor.has_store_of("unmounted"));
+        let mut started = units.started.lock().unwrap().clone();
+        started.sort();
+        assert_eq!(started, ["absent", "docs", "elsewhere", "work"]);
+        for kept in ["work", "elsewhere"] {
+            assert!(supervisor.has_store_of(kept).await, "{kept}");
+        }
+        assert!(!supervisor.has_store_of("unmounted").await);
     }
 }

@@ -69,25 +69,23 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 ///
 /// `kleya-spaced`, its one-shot worker and `kleya` share it: the worker reads the lease marks
 /// there, and `kleya` finds a local store without a running daemon.
-#[must_use]
-pub fn spaces_state_dir(system_node: bool) -> PathBuf {
+///
+/// It does not follow `XDG_STATE_HOME`, because every program of the owner has to find the same
+/// record of where a store is.
+pub fn spaces_state_dir(system_node: bool) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    state_dir_for(system_node, home)
+}
+
+fn state_dir_for(system_node: bool, home: Option<PathBuf>) -> Result<PathBuf> {
     if system_node {
-        return PathBuf::from("/var/lib/kleya/spaces");
+        return Ok(PathBuf::from("/var/lib/kleya/spaces"));
     }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("kleya").join("spaces");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("kleya")
-                .join("spaces");
-        }
-    }
-    PathBuf::from("/tmp/kleya-spaces")
+    let home = home.filter(|home| home.is_absolute());
+    let home = home.ok_or_else(|| Error::ConfigInvalid {
+        reason: "HOME must be set to an absolute path to find the state of Spaces".into(),
+    })?;
+    Ok(home.join(".config/kleya/spaces"))
 }
 
 /// Whether `runtime_dir` is that of the daemons on a Node, which systemd starts and restarts.
@@ -97,25 +95,13 @@ pub fn is_system_runtime_dir(runtime_dir: &Path) -> bool {
 }
 
 /// Where the daemons that use `runtime_dir` have the state of Spaces.
-#[must_use]
-pub fn spaces_state_dir_beside(runtime_dir: &Path) -> PathBuf {
+pub fn spaces_state_dir_beside(runtime_dir: &Path) -> Result<PathBuf> {
     spaces_state_dir(is_system_runtime_dir(runtime_dir))
 }
 
-/// Where a Space with a local store has the record of it, below its directory for Space state.
-const LOCAL_STORE_RECORD: &str = "store/store.json";
-
-/// Whether the host keeps a local store of `space`, which may have edits that exist nowhere else.
-/// `true` also if that cannot be found out.
-#[must_use]
-pub fn has_local_store(state_dir: &Path, space: &str) -> bool {
-    let record = state_dir.join(space).join(LOCAL_STORE_RECORD);
-    let looked = fs::symlink_metadata(record);
-    !looked.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// Names of the Spaces of which the host keeps a local store, in order.
-pub fn spaces_with_local_store(state_dir: &Path) -> Result<Vec<String>> {
+/// Names of the Spaces that have a directory for their state below `state_dir`, in order. Which
+/// of them has a local store, [`crate::has_local_store`] says.
+pub fn spaces_with_state(state_dir: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(state_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries?,
@@ -126,8 +112,7 @@ pub fn spaces_with_local_store(state_dir: &Path) -> Result<Vec<String>> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let is_space = entry.file_type()?.is_dir() && validate_instance_id(&name).is_ok();
-        if is_space && has_local_store(state_dir, &name) {
+        if entry.file_type()?.is_dir() && validate_instance_id(&name).is_ok() {
             spaces.push(name);
         }
     }
@@ -228,13 +213,19 @@ pub fn ensure_capability_socket_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::has_local_store;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
     fn only_spaces_with_a_record_have_a_store() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("spaces");
-        assert_eq!(spaces_with_local_store(&state).unwrap(), [""; 0]);
+        let spaces_with_local_store = || {
+            let mut spaces = spaces_with_state(&state).unwrap();
+            spaces.retain(|space| has_local_store(&state, space));
+            spaces
+        };
+        assert_eq!(spaces_with_local_store(), [""; 0]);
         // Of these, one is attached to nothing, one was deleted halfway, and one is no Space.
         for (dir, has_record) in [
             ("work/store", true),
@@ -249,7 +240,7 @@ mod tests {
             }
         }
         fs::write(state.join("file"), "").unwrap();
-        assert_eq!(spaces_with_local_store(&state).unwrap(), ["docs", "work"]);
+        assert_eq!(spaces_with_local_store(), ["docs", "work"]);
         assert!(has_local_store(&state, "work"));
         for none in ["idle", "gone", "other"] {
             assert!(!has_local_store(&state, none), "{none}");
@@ -262,12 +253,26 @@ mod tests {
     fn state_of_spaces_is_where_the_daemons_of_the_runtime_directory_keep_it() {
         let node = PathBuf::from("/var/lib/kleya/spaces");
         for system in ["/run/kleya", "/run/kleya/"] {
-            assert_eq!(spaces_state_dir_beside(Path::new(system)), node);
+            assert_eq!(spaces_state_dir_beside(Path::new(system)).unwrap(), node);
         }
         for other in ["", "/run/kleya-other", "/run", "/tmp/kleya-1000"] {
-            let state = spaces_state_dir_beside(Path::new(other));
-            assert_eq!(state, spaces_state_dir(false), "{other}");
+            let state = spaces_state_dir_beside(Path::new(other)).unwrap();
+            assert_eq!(state, spaces_state_dir(false).unwrap(), "{other}");
             assert_ne!(state, node, "{other}");
+        }
+    }
+
+    #[test]
+    fn without_a_home_there_is_no_state_directory() {
+        let of = |system, home: Option<&str>| state_dir_for(system, home.map(PathBuf::from));
+        let found = of(false, Some("/home/a")).unwrap();
+        assert_eq!(found, PathBuf::from("/home/a/.config/kleya/spaces"));
+        for home in [None, Some(""), Some("relative")] {
+            assert!(matches!(of(false, home), Err(Error::ConfigInvalid { .. })));
+            assert_eq!(
+                of(true, home).unwrap(),
+                PathBuf::from("/var/lib/kleya/spaces")
+            );
         }
     }
 

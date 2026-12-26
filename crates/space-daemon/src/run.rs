@@ -3,6 +3,7 @@
 use crate::{
     ipc::{bind_control_listener, ensure_control_socket_path, spawn_ipc_server},
     limits::{EARLY_WRITE_BACK_PAUSE, GRANT_EXPIRY_POLL_INTERVAL},
+    local_store::LOCK_FILE,
     service::{DaemonOptions, SpaceDaemon},
 };
 use kleya_ipc::ensure_private_dir;
@@ -101,7 +102,17 @@ impl RunningDaemon {
 fn acquire_space_lock(space_state_dir: &Path, space: &str) -> Result<Flock<File>> {
     ensure_private_dir(space_state_dir)
         .map_err(|e| SpaceError::Io(std::io::Error::other(e.to_string())))?;
-    let lock_path = space_state_dir.join("lock");
+    lock_in(space_state_dir).map_err(|err| match err {
+        SpaceError::Conflict { reason } => SpaceError::Conflict {
+            reason: format!("kleya-spaced is already running for space '{space}' ({reason})"),
+        },
+        other => other,
+    })
+}
+
+/// Take the lock file in `dir`, or fail with `Conflict` if another process has it.
+pub(crate) fn lock_in(dir: &Path) -> Result<Flock<File>> {
+    let lock_path = dir.join(LOCK_FILE);
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
         if meta.is_symlink() || !meta.is_file() {
             return Err(SpaceError::Validation {
@@ -121,7 +132,7 @@ fn acquire_space_lock(space_state_dir: &Path, space: &str) -> Result<Flock<File>
         .open(&lock_path)?;
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))?;
     Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| SpaceError::Conflict {
-        reason: format!("kleya-spaced is already running for space '{space}' ({errno})"),
+        reason: errno.to_string(),
     })
 }
 
@@ -195,6 +206,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let follows_contributions = options.follows_contributions;
     let daemon = SpaceDaemon::new(options, control_socket.clone())?;
     daemon.remove_scratch();
+    daemon.tidy_place();
     let registration_task = daemon.mesh().spawn_registration(shutdown.clone());
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
     let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());

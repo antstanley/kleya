@@ -92,8 +92,8 @@ fn check_owner(owner_uid: u32, daemon_uid: u32) -> Result<()> {
     }
     Err(SpaceError::Validation {
         reason: format!(
-            "files in the state directory belong to uid {owner_uid} and not to uid {daemon_uid}, \
-             which runs kleya-spaced; move the directory to another file system"
+            "files of the local store belong to uid {owner_uid} and not to uid {daemon_uid}, \
+             which runs kleya-spaced; its place has to be on another file system"
         ),
     })
 }
@@ -105,6 +105,7 @@ impl SpaceDaemon {
     ) -> Result<SpaceIpcResponse> {
         let (mountpoint, workspace) = (request.mountpoint.clone(), request.workspace.clone());
         let lease_mode = request.lease_mode;
+        self.settle_for_attach(mountpoint.as_deref()).await?;
         let access = self.open_access(request).await?;
         // Another grant could let programs edit what this one is about to leave out.
         let _alone = self.attaching.lock().await;
@@ -298,7 +299,11 @@ impl SpaceDaemon {
         let held = match &state.space {
             SpaceState::Attached(attached) => attached.config.space_id,
             SpaceState::Suspended(suspended) => suspended.config.space_id,
-            SpaceState::Detached => return self.store_dir.check_space(&config.space_id),
+            SpaceState::Detached => {
+                drop(state);
+                let space_id = config.space_id;
+                return self.beside(move |dir| dir.check_space(&space_id)).await;
+            }
         };
         if held == config.space_id {
             Ok(())
@@ -485,7 +490,7 @@ impl SpaceDaemon {
     /// Open the local store that an earlier run has left, or attach with an empty one.
     async fn attach_store(
         &self,
-        access: Access,
+        mut access: Access,
         mountpoint: Option<&Path>,
     ) -> Result<AttachedSpace> {
         let cache_max_bytes = self.options.cache_max_bytes_override.unwrap_or_else(|| {
@@ -493,6 +498,10 @@ impl SpaceDaemon {
         });
         let keys = &access.subkeys.domain_keys;
         let space_id = access.config.space_id;
+        // The place, and with it the marks, may have been settled again since they were read.
+        let _placing = self.placing.lock().await;
+        let (state_dir, space) = (&self.options.state_dir, &self.options.space);
+        access.settings.marks = LeaseMarksFile::open(state_dir, space, space_id, keys)?;
         let opened = self.store_dir.open(space_id, keys, cache_max_bytes)?;
         let local = opened.local;
         let owner = check_owner(local.store().owner_uid(), nix::unistd::geteuid().as_raw());
@@ -643,6 +652,7 @@ impl SpaceDaemon {
         attached.use_scope()?;
         let os_mounts = &self.options.os_mounts;
         let mountpoint = &os_mounts.prepare(&self.options.space, mountpoint).await?;
+        self.check_mountpoint(mountpoint)?;
         let endpoint = os_mounts.endpoint(&self.options.run_dir, &self.options.space)?;
         let server = NfsServer::bind(endpoint, Arc::clone(&attached.vfs)).await?;
         let path = mountpoint.display().to_string();
@@ -933,7 +943,7 @@ async fn withdraw_presence(access: &Access) {
     }
 }
 
-fn daemon_is_stopping() -> SpaceError {
+pub(super) fn daemon_is_stopping() -> SpaceError {
     SpaceError::Io(io::Error::other(
         "kleya-spaced is stopping; repeat the command",
     ))

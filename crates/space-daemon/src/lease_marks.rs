@@ -326,8 +326,54 @@ fn damaged(path: &Path, reason: &str) -> SpaceError {
     }
 }
 
+/// The Space whose marks are in the file at `path`, if there is one. It needs no key.
+pub(crate) fn space_of_marks(path: &Path) -> Result<Option<SpaceId>> {
+    Ok(read_document(path)?.map(|document| document.space_id))
+}
+
+/// Add the marks in the file at `other` to those at `own`: the newer one for each lease and root.
+/// The names of workspaces are hashed the same way on every host, so this needs no key.
+pub(crate) fn merge_marks(own: &Path, other: &Path) -> Result<()> {
+    let Some(theirs) = read_document(other)? else {
+        return Ok(());
+    };
+    let Some(mut document) = read_document(own)? else {
+        return write_marks(own, &theirs);
+    };
+    if document.space_id != theirs.space_id {
+        return Err(damaged(other, "belongs to another Space"));
+    }
+    for (mac, mark) in theirs.marks {
+        let old = document.marks.get(&mac);
+        if old.is_none_or(|old| mark.is_newer_than(old)) {
+            document.marks.insert(mac, mark);
+        }
+    }
+    for root in theirs.roots.named() {
+        document.roots.raise(root.slice, root.mark);
+    }
+    if document.marks.len() > LEASE_MARKS_MAX {
+        return Err(damaged(own, "would have too many entries"));
+    }
+    write_marks(own, &document)
+}
+
 /// Read and check the file. A missing file means that this host has no history.
 fn read_marks(path: &Path, space_id: SpaceId) -> Result<Marks> {
+    let Some(document) = read_document(path)? else {
+        return Ok(Marks::default());
+    };
+    if document.space_id != space_id {
+        return Err(damaged(path, "belongs to another Space"));
+    }
+    Ok(Marks {
+        leases: document.marks,
+        roots: document.roots,
+    })
+}
+
+/// The same for the marks of any Space.
+fn read_document(path: &Path) -> Result<Option<MarksDocument>> {
     // Without `O_NONBLOCK`, opening a named pipe would wait for a writer.
     let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
     let file = match OpenOptions::new()
@@ -336,7 +382,7 @@ fn read_marks(path: &Path, space_id: SpaceId) -> Result<Marks> {
         .open(path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Marks::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(damaged(path, &format!("cannot be opened: {e}"))),
     };
     if !file.metadata()?.is_file() {
@@ -354,9 +400,6 @@ fn read_marks(path: &Path, space_id: SpaceId) -> Result<Marks> {
     if document.version != 1 {
         return Err(damaged(path, "has an unsupported version"));
     }
-    if document.space_id != space_id {
-        return Err(damaged(path, "belongs to another Space"));
-    }
     if document.marks.len() > LEASE_MARKS_MAX {
         return Err(damaged(path, "has too many entries"));
     }
@@ -369,10 +412,7 @@ fn read_marks(path: &Path, space_id: SpaceId) -> Result<Marks> {
     if document.roots.validate().is_err() {
         return Err(damaged(path, "is damaged: invalid entry"));
     }
-    Ok(Marks {
-        leases: document.marks,
-        roots: document.roots,
-    })
+    Ok(Some(document))
 }
 
 fn write_marks(path: &Path, document: &MarksDocument) -> Result<()> {

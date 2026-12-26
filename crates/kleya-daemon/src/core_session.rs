@@ -168,8 +168,10 @@ async fn dispatch_node_core_frame(frame: CoreFrame, services: NodeServices<'_>) 
             },
             _,
         ) => {
-            let kept = supervisor
-                .is_some_and(|sup| capability.as_str() == "spaces" && sup.has_store_of(&instance));
+            let kept = match supervisor.filter(|_| capability.as_str() == "spaces") {
+                Some(sup) => sup.has_store_of(&instance).await,
+                None => false,
+            };
             handle_capability_control(router, (&capability, &instance), &payload_b64, kept).await
         }
         (

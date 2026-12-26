@@ -16,13 +16,14 @@ pub mod frame;
 pub mod paths;
 pub mod protocol;
 pub mod socket;
+pub mod store_place;
 pub mod trust;
 
 pub use frame::{read_frame, read_frame_after, write_frame, BusClient, FrameReader, FRAME_MAX};
 pub use paths::{
-    capability_socket_path, ensure_capability_socket_dir, ensure_private_dir, has_local_store,
+    capability_socket_path, ensure_capability_socket_dir, ensure_private_dir,
     is_system_runtime_dir, resolve_runtime_dir, socket_path_fits, spaces_state_dir,
-    spaces_state_dir_beside, spaces_with_local_store, CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME,
+    spaces_state_dir_beside, spaces_with_state, CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME,
     KLEYAD_STREAMS_SOCKET_NAME, SUN_PATH_MAX, SYSTEM_RUNTIME_DIR,
 };
 pub use protocol::{
@@ -35,4 +36,5 @@ pub use protocol::{
 pub use socket::{
     claim_stream, close_inherited_fds, connect_verified, verify_peer_uid, PrivateUnixListener,
 };
+pub use store_place::{has_local_store, store_place, StoreLocation, StorePlace};
 pub use trust::{verify_trusted_bin_dir, verify_trusted_executable};

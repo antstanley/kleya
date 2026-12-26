@@ -4401,6 +4401,7 @@ dependencies = [
  "kleya-ipc",
  "kleya-net",
  "nix 0.31.4",
+ "rustix",
  "serde",
  "serde_json",
  "sha1-checked",

@@ -15,7 +15,7 @@ use crate::{
         COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT,
         LAST_WRITE_BACK_PATIENCE, PEER_ADDRS_MAX, SIGNING_STORE_TIMEOUT,
     },
-    local_store::StoreDir,
+    local_store::{StoreDir, Wish},
     mesh::{Mesh, PeerClient},
     os_mount::OsMounts,
     peers::PeerConnector,
@@ -157,6 +157,7 @@ mod flusher;
 mod heartbeat;
 mod names;
 mod narrow;
+mod place;
 mod publish;
 mod quarantine;
 mod release;
@@ -361,6 +362,11 @@ pub struct SpaceDaemon {
     names: Arc<NameCalls>,
     /// Where the local store is or will be.
     store_dir: StoreDir,
+    /// Held while the record of its place is read or changed on another thread. Comes after
+    /// `state`, and nothing else is locked after it.
+    placing: Mutex<()>,
+    /// Set while the daemon deletes what an interrupted change of the place has left.
+    is_tidying: AtomicBool,
     /// Flushes under way. Their turns come before `state`.
     flushes: Flushes,
     /// Held for a whole teardown, which locks `state` only at times.
@@ -414,6 +420,8 @@ impl SpaceDaemon {
             claims,
             leases,
             store_dir,
+            placing: Mutex::new(()),
+            is_tidying: AtomicBool::new(false),
             options,
             member_signer,
             kem,
@@ -488,7 +496,7 @@ impl SpaceDaemon {
     #[must_use]
     pub fn retained_store(&self) -> Option<PathBuf> {
         let dir = &self.store_dir;
-        dir.has_store().then(|| dir.path().to_path_buf())
+        dir.has_store().then(|| dir.path())
     }
 
     /// Whether decrypted Space domain subkeys are currently resident in memory.
@@ -615,6 +623,9 @@ impl SpaceDaemon {
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
+            SpaceIpcRequest::UseStoreDir { dir, .. } => {
+                self.handle_use_store_dir(dir.map(PathBuf::from)).await
+            }
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
                 state: self.leases.lease_state(&workspace),
             }),
@@ -848,7 +859,10 @@ impl SpaceDaemon {
                 let is_mounted = space.is_ending() && space.nfs.is_some();
                 (&space.config, is_mounted, &space.mountpoint, &space.leases)
             }
-            SpaceState::Detached => return self.retained_status(),
+            SpaceState::Detached => {
+                drop(state);
+                return self.retained_status().await;
+            }
         };
         let mut durability = match &state.space {
             SpaceState::Attached(space) => {
@@ -895,13 +909,14 @@ impl SpaceDaemon {
             grant,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            store_dir: Some(self.shown_place()),
         })
     }
 
     /// Report the store that an earlier run has left, for which this daemon has no key.
-    fn retained_status(&self) -> Result<SpaceIpcResponse> {
+    async fn retained_status(&self) -> Result<SpaceIpcResponse> {
         let space = &self.options.space;
-        let record = self.store_dir.record()?;
+        let record = self.beside(StoreDir::record).await?;
         let record = record.ok_or_else(|| not_attached(space))?;
         Ok(SpaceIpcResponse::Status {
             space_name: space.clone(),
@@ -916,6 +931,7 @@ impl SpaceDaemon {
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            store_dir: Some(self.shown_place()),
         })
     }
 

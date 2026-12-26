@@ -297,6 +297,8 @@ fn a_locked_store_tells_whether_it_may_hold_unflushed_edits() {
     assert_eq!(local.store().get_cached_chunk(&chunk).unwrap(), None);
 }
 
+mod places;
+
 const CHILD_VAR: &str = "KLEYA_TEST_STORE_CHILD";
 
 /// Runs in a process of its own. Does nothing in an ordinary test run.
@@ -310,6 +312,7 @@ fn crash_child() {
     match what {
         "create" => use_store(&open(&dir).local),
         "delete" => dir.delete().unwrap(),
+        "settle" => places::settle_child(&dir),
         "seal" => {
             let local = open(&dir).local;
             local.begin_use().unwrap();

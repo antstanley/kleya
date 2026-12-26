@@ -44,6 +44,13 @@ pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 /// Time that an interrupted copy of an artifact has to remove its file, in seconds.
 pub const ARTIFACT_INTERRUPT_SECONDS_MAX: u64 = 20;
+/// Longest path of a chosen place for a local store, with the name of the Space, in bytes.
+pub const STORE_PATH_BYTES_MAX: usize = 1_024;
+/// Largest `store-location.json` or `place.json` a host will read, in bytes (32 KiB).
+pub const STORE_LOCATION_BYTES_MAX: usize = 32_768;
+/// Limit on looking at a chosen place, whose volume may not answer, in seconds.
+pub const STORE_PLACE_CHECK_TIMEOUT_SECONDS: u64 = 5;
+
 const _: () = assert!(ARTIFACT_UNSTORED_BYTES_MAX >= STREAM_COPY_BUF_BYTES as u64);
 pub const ENROLL_HELPER_TIMEOUT_SECONDS: u64 = 30;
 pub const ENROLL_HELPER_OUTPUT_BYTES_MAX: usize = 65_536;

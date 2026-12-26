@@ -1,13 +1,14 @@
 //! Free space of the volume that holds the local store.
 
-use nix::sys::statvfs::statvfs;
+use nix::sys::statvfs::fstatvfs;
 use space_core::{
     limits::{DISK_RESERVE_BYTES_MAX, DISK_RESERVE_PERCENT},
     SpaceError,
 };
 use std::{
+    fs::File,
     io::{self, ErrorKind},
-    path::PathBuf,
+    path::Path,
 };
 
 /// Size and free space of a volume.
@@ -38,10 +39,12 @@ impl VolumeSpace {
 /// Measures a volume.
 pub(crate) type Measure = Box<dyn Fn() -> io::Result<VolumeSpace> + Send + Sync>;
 
-/// Measure the volume that holds `dir`.
-pub(crate) fn measure_volume_of(dir: PathBuf) -> Measure {
-    Box::new(move || {
-        let stat = statvfs(&dir)?;
+/// Measure the volume that holds `dir`, which stays open. If the volume is gone, this fails and
+/// does not measure the one below its mountpoint.
+pub(crate) fn measure_volume_of(dir: &Path) -> io::Result<Measure> {
+    let dir = File::open(dir)?;
+    Ok(Box::new(move || {
+        let stat = fstatvfs(&dir)?;
         // The kernel counts in fragments. The types of the counts differ between systems.
         #[allow(clippy::useless_conversion)]
         let bytes = |fragments| u64::from(fragments).saturating_mul(stat.fragment_size());
@@ -54,7 +57,7 @@ pub(crate) fn measure_volume_of(dir: PathBuf) -> Measure {
             free_files: u64::from(stat.files_free()),
             available_files: u64::from(stat.files_available()),
         })
-    })
+    }))
 }
 
 fn is_full(kind: ErrorKind) -> bool {
@@ -101,12 +104,12 @@ mod tests {
     #[test]
     fn a_volume_is_measured_in_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let space = measure_volume_of(dir.path().to_path_buf())().unwrap();
+        let space = measure_volume_of(dir.path()).unwrap()().unwrap();
         assert!(space.total_bytes > 1024 * 1024, "{space:?}");
         assert!(space.available_bytes <= space.total_bytes, "{space:?}");
         assert!(space.free_bytes <= space.total_bytes, "{space:?}");
-        let gone = measure_volume_of(dir.path().join("gone"))();
-        assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
+        let gone = measure_volume_of(&dir.path().join("gone")).err();
+        assert_eq!(gone.map(|err| err.kind()), Some(ErrorKind::NotFound));
     }
 
     #[test]

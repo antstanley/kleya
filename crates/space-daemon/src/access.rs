@@ -32,6 +32,9 @@ use tracing::{info, warn};
 /// File name inside `<state_dir>/<space>/`.
 pub const ACCESS_FILE: &str = "access.signed";
 
+/// Record that was found at a place of an earlier version and differs from [`ACCESS_FILE`].
+pub(crate) const ACCESS_OTHER_FILE: &str = "access.other";
+
 const POLL_INTERVAL: Duration = Duration::from_secs(ACCESS_POLL_SECONDS);
 const DAMAGED_COPY_ADVICE: &str =
     "delete it only if it is certain that no newer record than the stored one existed, and then \
@@ -243,6 +246,50 @@ impl AccessFollower {
     /// A record that this process follows already stays, unless the file has a newer one.
     pub async fn load(&self, source: &AccessSource) -> Result<()> {
         let mut reading = self.reading.lock().await;
+        self.load_saved(&mut reading, source)?;
+        self.judge_other(&mut reading, source).await
+    }
+
+    /// Judge the record that an earlier version has kept elsewhere, as if it had been read from
+    /// the store, and delete it.
+    async fn judge_other(&self, reading: &mut Reading, source: &AccessSource) -> Result<()> {
+        let path = self.path.with_file_name(ACCESS_OTHER_FILE);
+        let (id, root) = (&source.space_id, &source.root_public_key);
+        let stored = match read_saved_access(&path, id, root, "it is not used") {
+            Ok(None) => return Ok(()),
+            Ok(Some(record)) => StoredAccess::Record {
+                etag: String::new(),
+                record,
+            },
+            Err(err) => {
+                warn!(error = %err, "deleting an access record that cannot be used");
+                return Ok(std::fs::remove_file(&path)?);
+            }
+        };
+        let followed = self.followed();
+        let copy = followed.as_ref().and_then(|f| f.state.record());
+        let accepted = AccessState::accept(copy, &stored, None, &source.keys);
+        match (&accepted.step, accepted.state.record(), &stored) {
+            (AccessStep::Save, Some(record), _) => {
+                replace_file(&self.path, &record.encode()?)?;
+                reading.settled = false;
+                self.followed.send_replace(Some(Arc::new(Followed {
+                    state: accepted.state,
+                    etag: None,
+                    in_conflict: false,
+                })));
+            }
+            // The owner's machines decide between the two, so neither may be lost.
+            (AccessStep::HoldAside, _, StoredAccess::Record { record, .. }) => {
+                warn!(key_id = %record.key_id(), "two access records are in conflict");
+                in_time(hold_aside(source.store.as_ref(), record)).await?;
+            }
+            _ => {}
+        }
+        Ok(std::fs::remove_file(&path)?)
+    }
+
+    fn load_saved(&self, reading: &mut Reading, source: &AccessSource) -> Result<()> {
         let (id, root) = (&source.space_id, &source.root_public_key);
         let saved = read_saved_access(&self.path, id, root, DAMAGED_COPY_ADVICE)?;
         let followed = self.followed();

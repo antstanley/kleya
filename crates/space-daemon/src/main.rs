@@ -37,7 +37,7 @@ enum Command {
         /// Override the `kleyad` runtime directory containing `kleyad.sock`.
         #[arg(long)]
         run_dir: Option<PathBuf>,
-        /// Override the persistent/ephemeral local Space state directory.
+        /// Override the local Space state directory. For tests.
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Use system-wide paths (`/run/kleya` and `/var/lib/kleya/spaces`).
@@ -140,7 +140,14 @@ fn main() -> ExitCode {
             } => {
                 let run_dir = resolve_runtime_dir(run_dir.as_deref(), system_node)
                     .map_err(|e| SpaceError::Io(std::io::Error::other(e.to_string())))?;
-                let state_dir = state_dir.unwrap_or_else(|| spaces_state_dir(system_node));
+                let state_dir = match state_dir {
+                    Some(dir) => dir,
+                    None => {
+                        spaces_state_dir(system_node).map_err(|err| SpaceError::Validation {
+                            reason: err.to_string(),
+                        })?
+                    }
+                };
                 let sockets = KleyadSockets::in_run_dir(&run_dir);
                 serve(DaemonOptions {
                     space: SpaceName::new(space)?,

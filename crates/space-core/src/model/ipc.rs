@@ -19,6 +19,7 @@ use crate::{
         records::{HybridSigningPublicKey, SealedCredentials, SpaceConfig, SpaceGrant},
     },
 };
+use kleya_core::limits::STORE_PATH_BYTES_MAX;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -74,6 +75,14 @@ pub enum SpaceIpcRequest {
     Status {
         /// Protocol version (`1`).
         ipc_version: u32,
+    },
+    /// Compare the setting for the local store with the record of where it is, and use the place
+    /// that it names if no store has to be moved for that. Answered with `store-place`.
+    UseStoreDir {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// `store_dir` of the configuration for this Space. `None` means the default place.
+        dir: Option<String>,
     },
     /// Flush dirty snapshots, release leases (unless `offline`), and stop the daemon. Answered
     /// with `unmounted`.
@@ -230,6 +239,7 @@ impl SpaceIpcRequest {
             Self::EnrollInfo { ipc_version }
             | Self::AttachGrant { ipc_version, .. }
             | Self::Status { ipc_version }
+            | Self::UseStoreDir { ipc_version, .. }
             | Self::Unmount { ipc_version, .. }
             | Self::WsAttach { ipc_version, .. }
             | Self::WsLease { ipc_version, .. }
@@ -290,6 +300,7 @@ impl SpaceIpcRequest {
                     reason: "payload_b64 must not be empty".into(),
                 });
             }
+            Self::UseStoreDir { dir: Some(dir), .. } => validate_store_dir(dir)?,
             Self::ExecEnv { sign_program, .. } => validate_sign_program(sign_program)?,
             Self::VerifyCommit { rev, .. } if rev.is_empty() => {
                 return Err(SpaceError::Validation {
@@ -300,6 +311,44 @@ impl SpaceIpcRequest {
         }
         Ok(())
     }
+}
+
+/// Check the `store_dir` that a request names.
+pub fn validate_store_dir(dir: &str) -> Result<()> {
+    let is_plain = dir.starts_with('/') && !dir.chars().any(|c| c.is_ascii_control());
+    if !is_plain || dir.len() > STORE_PATH_BYTES_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "store_dir must be an absolute path of at most {STORE_PATH_BYTES_MAX} bytes \
+                 without control characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The volume on which a place for a local store lies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreVolume {
+    /// Where it is mounted.
+    pub mountpoint: String,
+    /// Type of its file system, for example `apfs`.
+    pub file_system: String,
+    /// Free bytes that the owner of the store may use.
+    pub available_bytes: u64,
+    /// Whether every user of the host counts as the owner of every file on it.
+    pub ignores_owners: bool,
+}
+
+/// Whether the setting and the record agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorePlaceState {
+    /// They do, and the place can be used.
+    Ready,
+    /// A store has to be moved first. Nothing was changed.
+    Differs,
 }
 
 fn validate_sign_program(path: &str) -> Result<()> {
@@ -361,6 +410,27 @@ pub enum SpaceIpcResponse {
         /// What programs have written before the end of a grant, and could not be stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lost_writes: Option<String>,
+        /// The place of the local store. A daemon of an earlier version does not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store_dir: Option<String>,
+    },
+    /// Answer to [`SpaceIpcRequest::UseStoreDir`]. Places are paths of `<dir>/<space>`.
+    StorePlace {
+        /// Whether the setting and the record agree.
+        state: StorePlaceState,
+        /// The place that counts now.
+        store_dir: String,
+        /// The place that the setting names.
+        configured_store_dir: String,
+        /// Whether there is a store. If not, the next attach makes one.
+        has_store: bool,
+        /// Whether this host had a record or a store before the request.
+        was_recorded: bool,
+        /// Whether this request took over what an earlier version has left.
+        taken_over: bool,
+        /// The volume of `store_dir`. Absent if the state is `differs`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<StoreVolume>,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {
@@ -488,6 +558,15 @@ impl SpaceIpcResponse {
                 durability: Some(durability),
                 ..
             } => durability.validate()?,
+            Self::StorePlace {
+                store_dir,
+                configured_store_dir,
+                ..
+            } if store_dir.is_empty() || configured_store_dir.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "a place of a local store must not be empty".into(),
+                });
+            }
             Self::Error { reason, .. } if reason.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "error reason must not be empty".into(),
@@ -502,6 +581,29 @@ impl SpaceIpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_dir_is_an_absolute_path_of_bounded_length() {
+        let request = |dir: Option<String>| SpaceIpcRequest::UseStoreDir {
+            ipc_version: IPC_VERSION_V1,
+            dir,
+        };
+        assert!(request(None).validate().is_ok());
+        for (bytes, accepted) in [
+            (STORE_PATH_BYTES_MAX - 1, true),
+            (STORE_PATH_BYTES_MAX, true),
+            (STORE_PATH_BYTES_MAX + 1, false),
+        ] {
+            let path = format!("/{}", "k".repeat(bytes - 1));
+            assert_eq!(request(Some(path)).validate().is_ok(), accepted, "{bytes}");
+        }
+        for refused in ["", "stores", "~/stores", "/a\nb", "/a\0"] {
+            assert!(
+                request(Some(refused.into())).validate().is_err(),
+                "{refused:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_signing_program_is_an_absolute_path_of_bounded_length() {

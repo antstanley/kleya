@@ -4,6 +4,7 @@
 //! Reads one [`WorkerRequest`] JSON document from stdin and writes one [`WorkerResponse`]
 //! JSON document to stdout so the `kleya` CLI never links `aws-sdk-s3` or `redb`.
 
+use crate::local_store::place_err;
 use crate::{
     gc::run_gc,
     records::{
@@ -73,12 +74,10 @@ pub async fn run_stdio_worker() -> Result<()> {
             return Err(err);
         }
     };
-    let res = execute_worker(
-        req,
-        None,
-        &state_dir_for(std::env::var_os("KLEYA_RUNTIME_DIR")),
-    )
-    .await;
+    let res = match state_dir_for(std::env::var_os("KLEYA_RUNTIME_DIR")) {
+        Ok(state_dir) => execute_worker(req, None, &state_dir).await,
+        Err(err) => Err(err),
+    };
     match res {
         Ok(resp) => {
             write_worker_response(&resp).await?;
@@ -92,8 +91,8 @@ pub async fn run_stdio_worker() -> Result<()> {
 }
 
 /// Where the daemon of the Space keeps its lease marks. `kleya` hands on its `KLEYA_RUNTIME_DIR`.
-fn state_dir_for(runtime_dir: Option<OsString>) -> PathBuf {
-    spaces_state_dir_beside(Path::new(&runtime_dir.unwrap_or_default()))
+fn state_dir_for(runtime_dir: Option<OsString>) -> Result<PathBuf> {
+    spaces_state_dir_beside(Path::new(&runtime_dir.unwrap_or_default())).map_err(place_err)
 }
 
 async fn write_worker_response(resp: &WorkerResponse) -> Result<()> {
@@ -378,10 +377,13 @@ mod tests {
 
     #[test]
     fn lease_marks_are_those_of_the_daemons_that_kleya_uses() {
-        let node = state_dir_for(Some("/run/kleya".into()));
+        let node = state_dir_for(Some("/run/kleya".into())).unwrap();
         assert_eq!(node, Path::new("/var/lib/kleya/spaces"));
         for other in [None, Some("".into()), Some("/tmp/run".into())] {
-            assert_eq!(state_dir_for(other), spaces_state_dir(false));
+            assert_eq!(
+                state_dir_for(other).unwrap(),
+                spaces_state_dir(false).unwrap()
+            );
         }
     }
 }

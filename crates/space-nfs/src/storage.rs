@@ -64,6 +64,8 @@ const EXTENTS_TABLE: TableDefinition<(u64, u64), u64> = TableDefinition::new("ex
 
 /// File of the database. It exists only once the database has a root inode.
 const DATABASE_FILE: &str = "meta.redb";
+/// Read at once when two databases are compared, in bytes (1 MiB).
+const COMPARE_BYTES: usize = 1_048_576;
 /// Directory with a file for each extent.
 const EXTENTS_DIR: &str = "upper";
 /// Database that is still being created.
@@ -447,6 +449,35 @@ fn verify_root(db: &Database, k_local: &[u8; AEAD_KEY_BYTES]) -> Result<()> {
     }
 }
 
+/// Create one directory. The one above it has to be there: if the volume of a store is gone,
+/// nothing may be made at its mountpoint.
+fn make_dir(dir: &Path) -> std::io::Result<()> {
+    match fs::create_dir(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let mut left = a.metadata()?.len();
+    if left != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut of_a, mut of_b) = (vec![0; COMPARE_BYTES], vec![0; COMPARE_BYTES]);
+    while left > 0 {
+        let part = usize::try_from(left).map_or(COMPARE_BYTES, |left| left.min(COMPARE_BYTES));
+        a.read_exact(&mut of_a[..part])?;
+        b.read_exact(&mut of_b[..part])?;
+        if of_a[..part] != of_b[..part] {
+            return Ok(false);
+        }
+        left -= part as u64;
+    }
+    Ok(true)
+}
+
 impl EncryptedLocalStore {
     /// Whether `state_dir` has a store whose creation was completed.
     pub fn exists(state_dir: &Path) -> Result<bool> {
@@ -475,6 +506,16 @@ impl EncryptedLocalStore {
         }
     }
 
+    /// Whether the stores in two directories have the same database, byte for byte. One without a
+    /// database is like no other.
+    pub fn has_same_database(a: &Path, b: &Path) -> Result<bool> {
+        let (a, b) = (a.join(DATABASE_FILE), b.join(DATABASE_FILE));
+        if !a.is_file() || !b.is_file() {
+            return Ok(false);
+        }
+        Ok(same_content(&a, &b)?)
+    }
+
     /// The database gets its name only with its root inode, so that a crash before that leaves
     /// no store.
     fn create(
@@ -483,7 +524,7 @@ impl EncryptedLocalStore {
         cache_max_bytes: u64,
         reserve: Reserve,
     ) -> Result<Self> {
-        fs::create_dir_all(state_dir)?;
+        make_dir(state_dir)?;
         restrict(state_dir, 0o700)?;
         let unfinished = state_dir.join(DATABASE_FILE_NEW);
         match fs::remove_file(&unfinished) {
@@ -538,12 +579,12 @@ impl EncryptedLocalStore {
         let upper_dir = state_dir.join(EXTENTS_DIR);
         let cache_dir = state_dir.join("cache");
         for dir in [&upper_dir, &cache_dir] {
-            fs::create_dir_all(dir)?;
+            make_dir(dir)?;
             restrict(dir, 0o700)?;
         }
         let (owner_uid, group_id) = owner_of(state_dir)?;
         let k_local = Arc::new(RwLock::new(LocalKey::new(k_local)));
-        let measure = measure_volume_of(state_dir.to_path_buf());
+        let measure = measure_volume_of(state_dir)?;
         let cache_key = Arc::clone(&k_local);
         let cache = ChunkCache::open(cache_dir, cache_key, cache_max_bytes, measure, reserve)?;
         let (db, extents_in_use) = (Arc::new(db), Arc::new(RwLock::new(())));
