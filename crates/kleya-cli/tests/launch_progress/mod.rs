@@ -67,7 +67,9 @@ impl Script {
         match request {
             BusRequest::HostInfo => own_host_info(self.local),
             BusRequest::RemoteCoreRequest {
-                mut binding, frame, ..
+                mut binding,
+                frame,
+                options,
             } => {
                 assert_eq!(
                     (binding.host_id.as_str(), frame),
@@ -79,6 +81,9 @@ impl Script {
                         reason: reason.into(),
                     };
                 }
+                // Without this, `kleyad` refuses to pair with a Node of another revision.
+                let pairs = binding.state == HostBindingState::Pending;
+                assert_eq!(options.allow_revision_mismatch, pairs);
                 binding.node_endpoint = Some(IrohEndpointId::new(hex("b")).unwrap());
                 (binding.node_pqc, binding.pairing_key) = (Some(digest("2")), Some(digest("3")));
                 binding.state = HostBindingState::Paired;
