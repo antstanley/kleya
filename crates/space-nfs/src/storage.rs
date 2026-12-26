@@ -5,12 +5,14 @@ mod decoded;
 pub(crate) mod disk;
 mod edits;
 mod listings;
+mod on_disk;
 mod pins;
 mod stable;
 mod tx;
 mod view;
 
 pub use edits::{EditLedger, EditMark, EditState};
+pub use on_disk::{DiskTree, OnDisk};
 pub use pins::ExtentPin;
 pub use stable::{Change, SyncStats};
 pub use tx::StoreTx;
@@ -143,6 +145,9 @@ pub struct StoredInode {
     /// Set for a file that is stored elsewhere, and says whether this host has to store it as
     /// well.
     pub contributed: Option<Contributed>,
+    /// The file on the disk that has this content, if the Space is, or was, a local copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_disk: Option<OnDisk>,
 }
 
 /// Its type is what `serde` passes.
@@ -221,6 +226,7 @@ impl StoredInode {
             content_ns: 0,
             artifact_published: false,
             contributed: None,
+            on_disk: None,
         }
     }
 
@@ -941,6 +947,12 @@ impl EncryptedLocalStore {
     /// next one that a read brings may show that this is over.
     pub(crate) fn is_cache_failing(&self) -> bool {
         self.cache.is_failing()
+    }
+
+    /// See [`ChunkCache::has_no_room_for_sync`].
+    #[cfg(test)]
+    pub(crate) fn has_no_room_for_sync(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.cache.has_no_room_for_sync()
     }
 
     #[cfg(test)]
