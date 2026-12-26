@@ -1,0 +1,521 @@
+//! From names to a packet, with programs and a store in temporary directories.
+
+use super::*;
+use crate::creds::{store_tests, SecretStore, SecretValue};
+use kleya_core::{
+    limits::{PRESETS_MAX, SECRET_BYTES_MAX},
+    model::primitives::SecretName,
+    secrets::PresetUse,
+    sources::{Provider, SessionSource, SessionSources},
+};
+use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
+
+const MOCK_AUTH: &str = r#"
+if [ "$1" = describe ]; then
+  echo '{"identity":"alice","verified":true}'
+else
+  echo '{"identity":"alice","verified":true,"expires":4102444800,"values":{"GH_TOKEN":"synthetic-secret"}}'
+fi"#;
+const MARKER: &str = "marker-value-0815";
+const HOUR: u64 = 3_600;
+
+/// Somebody at a terminal who has decided before.
+struct Person {
+    can_ask: bool,
+    /// Answers to the first questions. All others are yes.
+    answers: Vec<bool>,
+    asked: Vec<String>,
+}
+
+impl Person {
+    fn who_answers(answers: &[bool]) -> Self {
+        Self {
+            can_ask: true,
+            answers: answers.to_vec(),
+            asked: Vec::new(),
+        }
+    }
+}
+
+impl Consent for Person {
+    fn can_ask(&self) -> bool {
+        self.can_ask
+    }
+
+    async fn ask(&mut self, facts: &[String], question: &str) -> Result<bool> {
+        assert!(self.can_ask);
+        let answer = self.answers.get(self.asked.len()).copied();
+        self.asked.push(
+            format!("{}\n{question}", facts.join("\n"))
+                .trim()
+                .to_owned(),
+        );
+        Ok(answer.unwrap_or(true))
+    }
+}
+
+/// A machine of an operator, with plugins, bindings and stored secrets.
+struct Machine {
+    tmp: tempfile::TempDir,
+    store: SecretStore,
+    configured: SessionSources,
+    provider: Option<PathBuf>,
+    ttl_hours: Option<u64>,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            store: SecretStore::at(tmp.path().join("creds"), None),
+            tmp,
+            configured: SessionSources::new(),
+            provider: None,
+            ttl_hours: None,
+        }
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.tmp.path().join("bin")
+    }
+
+    fn plugin(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.bin().join(format!("kleya-auth-{name}"));
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn put(&self, name: &str, variable: &str, value: &str) {
+        let value = SecretValue::new(value.as_bytes()).unwrap();
+        let (name, variable) = (store_tests::name(name), store_tests::variable(variable));
+        self.store.store(&name, variable, value, 1).unwrap();
+    }
+
+    async fn authorize(&self, uses: &str, person: &mut Person) -> Result<Authorized> {
+        let uses: Result<Vec<PresetUse>> = uses.split_whitespace().map(str::parse).collect();
+        let uses = uses?;
+        let bin = self.bin();
+        let sources = Sources {
+            provider: self.provider.clone(),
+            bin_dir: Some(&bin),
+            configured: &self.configured,
+            store: &self.store,
+        };
+        let terms = Terms {
+            receiver: Receiver::Node {
+                handle: "dev",
+                host_id: "box-1",
+            },
+            space: "work",
+            ttl_hours: self.ttl_hours,
+        };
+        Plan::resolve(&uses, &sources)?
+            .authorize(&terms, person)
+            .await
+    }
+
+    /// With somebody who agrees to everything.
+    async fn granted(&self, uses: &str) -> Result<Authorized> {
+        self.authorize(uses, &mut Person::who_answers(&[])).await
+    }
+
+    async fn refusal(&self, uses: &str) -> Error {
+        match self.granted(uses).await {
+            Ok(_) => panic!("{uses} was not refused"),
+            Err(error) => error,
+        }
+    }
+}
+
+fn grant(expires: u64, values: &str) -> String {
+    format!(
+        "if [ \"$1\" = describe ]; then echo '{{\"identity\":\"alice\",\"verified\":true}}'; else \
+         echo '{{\"identity\":\"alice\",\"verified\":true,\"expires\":{expires},\
+         \"values\":{{{values}}}}}'; fi"
+    )
+}
+
+#[tokio::test]
+async fn a_plugin_in_the_bin_dir_supplies_a_preset() {
+    let machine = Machine::new();
+    machine.plugin("github", MOCK_AUTH);
+    let mut person = Person::who_answers(&[]);
+    let got = machine.authorize("github", &mut person).await.unwrap();
+    assert_eq!(got.packet.values["GH_TOKEN"], "synthetic-secret");
+    assert!(got.bytes.len() <= SESSION_PACKET_MAX && got.stored.is_empty());
+    let asked = person.asked.concat();
+    assert!(asked.contains("alice") && !asked.contains("synthetic-secret"));
+    assert!(asked.contains("space:work on node 'dev' (box-1)?"));
+}
+
+#[tokio::test]
+async fn declined_consent_and_bad_grants_send_nothing() {
+    let mut machine = Machine::new();
+    let provider = machine.plugin("other", MOCK_AUTH);
+    machine.provider = Some(provider);
+    let mut person = Person::who_answers(&[false]);
+    let declined = machine.authorize("github", &mut person).await;
+    assert!(matches!(declined, Err(Error::UserAborted)));
+    let identity = r#"alice","verified":true,"expires"#;
+    for body in [
+        MOCK_AUTH.replace(identity, r#"bob","verified":true,"expires"#),
+        MOCK_AUTH.replace(identity, r#"alice","verified":false,"expires"#),
+        MOCK_AUTH.replace(r#""verified":true}"#, r#""verified":false}"#),
+        MOCK_AUTH.replace("4102444800", "1"),
+        MOCK_AUTH.replace("GH_TOKEN", "UNEXPECTED"),
+    ] {
+        assert_ne!(body, MOCK_AUTH);
+        machine.plugin("other", &body);
+        let refusal = machine.refusal("github").await;
+        assert!(matches!(refusal, Error::ConfigInvalid { .. }), "{refusal}");
+        assert!(!refusal.to_string().contains("synthetic"));
+    }
+}
+
+#[tokio::test]
+async fn a_reply_outside_the_protocol_is_an_io_error_that_does_not_quote_it() {
+    let machine = Machine::new();
+    for broken in [
+        "echo not-json-synthetic-secret",
+        "printf '\\377'",
+        r#"echo '{"identity":"alice","verified":true,"expires":1,"note":"synthetic-secret"}'"#,
+        "head -c 131073 /dev/zero | tr '\\0' x",
+    ] {
+        for phase in ["describe", "issue"] {
+            let body = format!("if [ \"$1\" = {phase} ]; then {broken}; exit; fi\n{MOCK_AUTH}");
+            machine.plugin("github", &body);
+            let refusal = machine.refusal("github").await;
+            assert!(matches!(refusal, Error::Io(_)), "{body}: {refusal}");
+            let text = refusal.to_string();
+            let quotes = text.contains("synthetic") || text.contains("note");
+            assert!(!quotes, "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_question_that_cannot_be_printed_ends_the_authorization() {
+    struct Deaf;
+    impl Consent for Deaf {
+        fn can_ask(&self) -> bool {
+            true
+        }
+        async fn ask(&mut self, _: &[String], _: &str) -> Result<bool> {
+            Err(io("closed"))
+        }
+    }
+    let machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let uses = ["npm".parse().unwrap()];
+    let configured = SessionSources::new();
+    let sources = Sources {
+        provider: None,
+        bin_dir: None,
+        configured: &configured,
+        store: &machine.store,
+    };
+    let terms = Terms {
+        receiver: Receiver::ThisMachine,
+        space: "work",
+        ttl_hours: None,
+    };
+    let plan = Plan::resolve(&uses, &sources).unwrap();
+    let outcome = plan.authorize(&terms, &mut Deaf).await;
+    assert!(matches!(outcome, Err(Error::Io(_))));
+}
+
+#[tokio::test]
+async fn all_stored_secrets_are_in_one_question() {
+    let machine = Machine::new();
+    machine.put("agent", "CLAUDE_CODE_OAUTH_TOKEN", "first");
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let mut person = Person::who_answers(&[]);
+    let before = now_unix().unwrap();
+    let uses = "agent npm=NODE_AUTH_TOKEN npm";
+    let got = machine.authorize(uses, &mut person).await.unwrap();
+    let values: Vec<_> = got.packet.values.iter().collect();
+    assert_eq!(values.len(), 3);
+    assert_eq!(got.packet.values["CLAUDE_CODE_OAUTH_TOKEN"], "first");
+    assert_eq!(got.packet.values["NODE_AUTH_TOKEN"], MARKER);
+    assert_eq!(got.packet.values["NPM_TOKEN"], MARKER);
+    let ends = before + 24 * HOUR..=now_unix().unwrap() + 24 * HOUR;
+    assert!(ends.contains(&got.packet.expires));
+    let [asked] = &person.asked[..] else {
+        panic!("{:?}", person.asked);
+    };
+    let lines: Vec<&str> = asked.lines().collect();
+    let print = got.stored[1].fingerprint.as_str();
+    assert_eq!(lines.len(), 5);
+    assert!(lines[0].starts_with("Programs on the Node can read and keep these secrets"));
+    assert_eq!(
+        lines[2],
+        format!("  npm    NODE_AUTH_TOKEN          {print}")
+    );
+    assert!(lines[4].starts_with("Send them to node 'dev' (box-1) for programs in space 'work'"));
+    assert!(lines[4].ends_with(" UTC?"));
+    assert!(!asked.contains("marker") && !asked.contains("first"));
+}
+
+#[tokio::test]
+async fn one_no_sends_nothing_and_reads_no_value() {
+    let machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let issued = machine.tmp.path().join("issued");
+    let marks = format!(
+        "[ \"$1\" = describe ] || touch {}\n{MOCK_AUTH}",
+        issued.display()
+    );
+    machine.plugin("github", &marks);
+    for answers in [&[false][..], &[true, false]] {
+        let mut person = Person::who_answers(answers);
+        let outcome = machine.authorize("github npm", &mut person).await;
+        assert!(matches!(outcome, Err(Error::UserAborted)));
+        assert!(!issued.exists(), "nothing is issued before every yes");
+        assert_eq!(person.asked.len(), answers.len());
+    }
+}
+
+#[tokio::test]
+async fn without_a_person_nothing_is_asked_or_sent() {
+    let machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let mut nobody = Person::who_answers(&[]);
+    nobody.can_ask = false;
+    let outcome = machine.authorize("npm", &mut nobody).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    assert_eq!(nobody.asked.len(), 0);
+}
+
+#[tokio::test]
+async fn only_the_first_source_counts() {
+    let mut machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let used = |person: &Person| person.asked.concat();
+    let mut person = Person::who_answers(&[]);
+    machine.authorize("npm", &mut person).await.unwrap();
+    assert!(used(&person).contains("can read and keep"));
+    // A binding comes before the stored secret, also if it does not work.
+    let binding = SessionSource {
+        provider: Provider::MacosKeychain,
+        selector: "npm".into(),
+        identity: "of-the-binding".into(),
+    };
+    machine.configured.insert("npm".into(), binding);
+    let refusal = machine.refusal("npm").await.to_string();
+    assert!(refusal.contains("npm via macos-keychain"), "{refusal}");
+    // A plugin comes before both.
+    machine.plugin("npm", &grant(4_102_444_800, "\"NPM_TOKEN\":\"of-plugin\""));
+    let got = machine.granted("npm").await;
+    assert_eq!(got.unwrap().packet.values["NPM_TOKEN"], "of-plugin");
+    // KLEYA_SESSION_PROVIDER comes before all.
+    let provider = machine.plugin("x", &grant(4_102_444_800, "\"NPM_TOKEN\":\"of-provider\""));
+    machine.provider = Some(provider);
+    let got = machine.granted("npm").await;
+    assert_eq!(got.unwrap().packet.values["NPM_TOKEN"], "of-provider");
+}
+
+#[tokio::test]
+async fn a_plugin_for_another_name_gives_one_secret() {
+    let machine = Machine::new();
+    for (values, is_taken) in [
+        ("\"DOCS_TOKEN\":\"x\"", true),
+        ("\"DATABASE_URL\":\"x\"", true),
+        ("\"DOCS_TOKEN\":\"x\",\"DOCS_KEY\":\"y\"", false),
+        ("", false),
+        ("\"PATH\":\"x\"", false),
+        ("\"GIT_AUTHOR_NAME\":\"x\"", false),
+        ("\"DOCS_TOKEN\":\"\"", false),
+    ] {
+        machine.plugin("docs", &grant(4_102_444_800, values));
+        let got = machine.granted("docs").await;
+        assert_eq!(got.is_ok(), is_taken, "{values}");
+    }
+    machine.plugin("docs", &grant(4_102_444_800, "\"DOCS_TOKEN\":\"x\""));
+    let mut person = Person::who_answers(&[]);
+    let got = machine.authorize("docs=OTHER_KEY", &mut person).await;
+    assert_eq!(got.unwrap().packet.values["OTHER_KEY"], "x");
+    assert!(person.asked[0].contains("docs alice as OTHER_KEY via external"));
+}
+
+#[tokio::test]
+async fn a_missing_secret_names_the_command_that_stores_it() {
+    let machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    for (uses, help) in [
+        ("npm docs", "kleya creds store docs --variable DOCS_TOKEN"),
+        (
+            "npm agent",
+            "claude setup-token, and store it with: kleya creds store agent",
+        ),
+    ] {
+        let text = machine.refusal(uses).await.to_string();
+        assert!(text.ends_with(help), "{text}");
+        assert!(text.contains("is not stored on this machine. Nothing was sent."));
+    }
+    let text = machine.refusal("npm aws").await.to_string();
+    assert!(text.contains("credentials.aws"), "{text}");
+}
+
+#[tokio::test]
+async fn a_variable_has_one_value_and_an_agent_one_login() {
+    let machine = Machine::new();
+    machine.put("agent", "CLAUDE_CODE_OAUTH_TOKEN", "a");
+    machine.put("codex", "CODEX_API_KEY", "b");
+    machine.put("npm", "NPM_TOKEN", "c");
+    machine.put("other", "NPM_TOKEN", "d");
+    machine.plugin("github", MOCK_AUTH);
+    for (uses, words) in [
+        ("npm npm", "both set NPM_TOKEN"),
+        ("npm other", "npm and other both set NPM_TOKEN"),
+        ("npm=GH_TOKEN github", "both set GH_TOKEN"),
+        ("agent codex", "both the login of an agent"),
+        ("agent npm=OPENAI_API_KEY", "both the login of an agent"),
+        (
+            "agent agent=ANTHROPIC_API_KEY",
+            "both the login of an agent",
+        ),
+    ] {
+        let mut person = Person::who_answers(&[]);
+        let Err(refusal) = machine.authorize(uses, &mut person).await else {
+            panic!("{uses}");
+        };
+        assert!(refusal.to_string().contains(words), "{refusal}");
+        assert!(person.asked.is_empty(), "refused before anybody is asked");
+    }
+    // Which login a plugin supplies is only known after it has.
+    machine.plugin("agent", &grant(4_102_444_800, "\"OPENAI_API_KEY\":\"x\""));
+    let refusal = machine.refusal("agent codex").await.to_string();
+    assert!(refusal.contains("both the login of an agent"), "{refusal}");
+    let both = machine.granted("npm other=OTHER_TOKEN").await;
+    assert_eq!(both.unwrap().packet.values.len(), 2);
+}
+
+#[tokio::test]
+async fn a_command_names_1_to_16_secrets() {
+    let machine = Machine::new();
+    let uses = |count: usize| {
+        let names: Vec<String> = (0..count).map(|at| format!("s{at}=S{at}_TOKEN")).collect();
+        names.join(" ")
+    };
+    for at in 0..=PRESETS_MAX {
+        machine.put(&format!("s{at}"), "NPM_TOKEN", "x");
+    }
+    for (count, is_allowed) in [
+        (0, false),
+        (1, true),
+        (PRESETS_MAX - 1, true),
+        (PRESETS_MAX, true),
+        (PRESETS_MAX + 1, false),
+    ] {
+        let mut person = Person::who_answers(&[]);
+        let got = machine.authorize(&uses(count), &mut person).await;
+        assert_eq!(got.is_ok(), is_allowed, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn a_packet_that_is_too_large_is_refused_as_a_whole() {
+    let machine = Machine::new();
+    let long = "x".repeat(SECRET_BYTES_MAX);
+    let names: Vec<String> = (0..6).map(|at| format!("s{at}=S{at}_TOKEN")).collect();
+    for at in 0..6 {
+        machine.put(&format!("s{at}"), "NPM_TOKEN", &long);
+    }
+    let few = machine.granted(&names[..5].join(" ")).await;
+    assert!(few.is_ok());
+    let text = machine.refusal(&names.join(" ")).await.to_string();
+    assert!(text.contains("48 KiB") && !text.contains("xxx"), "{text}");
+}
+
+#[tokio::test]
+async fn ttl_hours_sets_the_end_for_a_stored_secret_and_only_shortens_others() {
+    let mut machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", "x");
+    let now = now_unix().unwrap();
+    machine.plugin("docs", &grant(now + 2 * HOUR, "\"DOCS_TOKEN\":\"x\""));
+    for (uses, ttl_hours, hours) in [
+        ("npm", None, 24),
+        ("npm", Some(168), 168),
+        ("npm", Some(1), 1),
+        ("docs", None, 2),
+        ("docs", Some(168), 2),
+        ("docs", Some(1), 1),
+        ("docs npm", Some(168), 2),
+    ] {
+        machine.ttl_hours = ttl_hours;
+        let got = machine.granted(uses).await;
+        let ends = got.unwrap().packet.expires;
+        let expected = now + hours * HOUR;
+        assert!(
+            (expected..expected + 60).contains(&ends),
+            "{uses} {ttl_hours:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_secret_that_changes_while_the_question_waits_is_not_sent() {
+    struct Changes<'a>(&'a Machine, RefCell<u8>);
+    impl Consent for Changes<'_> {
+        fn can_ask(&self) -> bool {
+            true
+        }
+        async fn ask(&mut self, _: &[String], _: &str) -> Result<bool> {
+            *self.1.borrow_mut() += 1;
+            self.0.put("npm", "NPM_TOKEN", "other");
+            Ok(true)
+        }
+    }
+    let machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let uses = ["npm".parse().unwrap()];
+    let sources = Sources {
+        provider: None,
+        bin_dir: None,
+        configured: &machine.configured,
+        store: &machine.store,
+    };
+    let terms = Terms {
+        receiver: Receiver::ThisMachine,
+        space: "work",
+        ttl_hours: None,
+    };
+    let plan = Plan::resolve(&uses, &sources).unwrap();
+    let mut person = Changes(&machine, RefCell::new(0));
+    let Err(refusal) = plan.authorize(&terms, &mut person).await else {
+        panic!("sent");
+    };
+    assert!(refusal.to_string().contains("just been stored again"));
+    assert_eq!(*person.1.borrow(), 1);
+}
+
+#[test]
+fn debug_output_of_a_packet_has_no_value() {
+    let packet = SessionPacket {
+        generation: 1,
+        expires: 2,
+        values: BTreeMap::from([("NPM_TOKEN".to_owned(), MARKER.to_owned())]),
+    };
+    let shown = format!("{packet:?}");
+    assert!(
+        shown.contains("NPM_TOKEN") && !shown.contains("marker"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_name_that_is_no_preset_has_the_variable_of_a_secret() {
+    assert!(variables_of("npm").is_none());
+    for preset in kleya_core::secrets::SESSION_PRESETS {
+        let variables = variables_of(preset).unwrap();
+        for variable in variables {
+            let is_valid = kleya_core::secrets::is_credential_variable(variable);
+            assert!(is_valid, "{variable} would be refused by kleya-spaced");
+        }
+        assert!(SecretName::new(*preset).is_ok());
+    }
+}

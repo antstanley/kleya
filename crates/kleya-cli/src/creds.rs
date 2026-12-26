@@ -1,0 +1,346 @@
+//! `kleya creds`: secrets that the operator keeps on this machine for programs on Nodes, and the
+//! list of the Nodes that got one.
+
+mod deliveries;
+mod files;
+mod keychain;
+mod status;
+mod store;
+mod value;
+
+pub use deliveries::{Deliveries, SecretDelivery};
+pub use keychain::Keychain;
+pub use store::{SecretInfo, SecretStore};
+pub use value::{Salt, SecretFingerprint, SecretValue};
+
+#[cfg(test)]
+pub(crate) use store::tests as store_tests;
+
+use crate::{
+    bus::{resolve_bin_dir, resolve_runtime_paths},
+    clap_args::CredsCommand,
+    output, plugin, session,
+    space::{configured_spaces, load_space_config},
+};
+use files::invalid;
+use kleya_core::{
+    model::primitives::SecretName,
+    secrets::{is_preset, SecretVariable, AGENT_PRESET, AGENT_VARIABLE_DEFAULT},
+    Error, ParsedConfig, Result,
+};
+use kleya_ipc::{forbid_core_dumps, is_system_runtime_dir, KLEYAD_SOCKET_NAME, SYSTEM_RUNTIME_DIR};
+use std::{io, path::Path};
+use time::OffsetDateTime;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio_util::sync::CancellationToken;
+
+/// Run `kleya creds`.
+pub async fn run(
+    action: CredsCommand,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    match action {
+        CredsCommand::Store { name, variable } => {
+            run_store(&name, variable.as_deref(), cfg, cancel).await
+        }
+        CredsCommand::Remove { name } => run_remove(&name),
+        CredsCommand::Status { name, json } => status::run(name.as_deref(), json, cfg),
+    }
+}
+
+/// The command that stores `name` again.
+fn store_command(name: &SecretName, variable: &SecretVariable) -> String {
+    if name.as_str() == AGENT_PRESET && variable.as_str() == AGENT_VARIABLE_DEFAULT {
+        return format!("kleya creds store {name}");
+    }
+    format!("kleya creds store {name} --variable {variable}")
+}
+
+/// A command that would store `name`, with a variable made of it.
+fn store_example(name: &SecretName) -> String {
+    if name.as_str() == AGENT_PRESET {
+        return format!("kleya creds store {name}");
+    }
+    let variable = name.as_str().to_ascii_uppercase().replace('-', "_");
+    format!("kleya creds store {name} --variable {variable}_TOKEN")
+}
+
+/// Whether `kleya creds store` takes `name`: `agent`, and every name that is not a preset.
+#[must_use]
+pub fn can_be_stored(name: &SecretName) -> bool {
+    name.as_str() == AGENT_PRESET || !is_preset(name.as_str())
+}
+
+/// The error for a secret that is needed and not stored.
+#[must_use]
+pub fn missing(name: &SecretName) -> Error {
+    let first = if name.as_str() == AGENT_PRESET {
+        "Get a token with: claude setup-token, and store it with"
+    } else {
+        "Store it with"
+    };
+    invalid(format!(
+        "{name} is not stored on this machine. Nothing was sent. {first}: {}",
+        store_example(name)
+    ))
+}
+
+/// Add deliveries to the list, before anything is sent.
+pub fn record(store: &SecretStore, entries: &[SecretDelivery], now: u64) -> Result<()> {
+    deliveries::record(store.root(), entries, now)
+}
+
+/// Refuse to store a secret on the disk of a Node, which can go to somebody else.
+fn refuse_on_node() -> Result<()> {
+    let is_chosen = std::env::var_os("KLEYA_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty());
+    let daemon = Path::new(SYSTEM_RUNTIME_DIR).join(KLEYAD_SOCKET_NAME);
+    let is_node = is_system_runtime_dir(&resolve_runtime_paths()?.runtime_dir)
+        || (!is_chosen && daemon.exists());
+    if is_node {
+        return Err(invalid(
+            "this machine is a Node, and a secret would stay on its disk; store it on your own \
+             machine, and send it from there with: kleya space creds sync SPACE --preset NAME \
+             --node HANDLE",
+        ));
+    }
+    Ok(())
+}
+
+/// The variable for `name`: what the operator says, or that of `claude setup-token`.
+fn variable_for(name: &SecretName, asked: Option<&str>) -> Result<SecretVariable> {
+    match asked {
+        Some(raw) => SecretVariable::new(raw),
+        None if name.as_str() == AGENT_PRESET => SecretVariable::new(AGENT_VARIABLE_DEFAULT),
+        None => Err(invalid(format!(
+            "say in which environment variable programs get {name}, for example: {}",
+            store_example(name)
+        ))),
+    }
+}
+
+async fn run_store(
+    name: &str,
+    variable: Option<&str>,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    forbid_core_dumps()?;
+    let name = SecretName::new(name)?;
+    if !can_be_stored(&name) {
+        return Err(invalid(format!(
+            "{name} has sources of its own and cannot be stored; give a permanent token for it \
+             another name, for example: kleya creds store my-{name} --variable VARIABLE"
+        )));
+    }
+    let variable = variable_for(&name, variable)?;
+    kleya_core::secrets::check_variable_of(&name, &variable)?;
+    refuse_on_node()?;
+    let store = SecretStore::open_default()?;
+    let value = enter_value(&name, cancel).await?;
+    let info = store.store(&name, variable, value, session::now_unix()?)?;
+    output::line(format_args!(
+        "stored {name} as {} ({})",
+        info.variable, info.fingerprint
+    ))?;
+    hint_at_other_sources(&name, cfg);
+    Ok(0)
+}
+
+/// Ask for a value, or read it from stdin. An end of the session of the terminal counts as an
+/// interrupt, so that the modes of the terminal are always restored.
+async fn enter_value(name: &SecretName, cancel: &CancellationToken) -> Result<SecretValue> {
+    let is_asked = io::IsTerminal::is_terminal(&io::stdin());
+    if is_asked {
+        output::prompt(format_args!("value of {name}, which is not shown: "))?;
+    }
+    let stop = cancel.child_token();
+    let _stops_reader = stop.clone().drop_guard();
+    let mut terminated = signal(SignalKind::terminate())?;
+    let mut hung_up = signal(SignalKind::hangup())?;
+    let reader = stop.clone();
+    let mut reading = tokio::task::spawn_blocking(move || value::read_value(&reader));
+    let read = loop {
+        tokio::select! {
+            read = &mut reading => break read,
+            _ = terminated.recv() => stop.cancel(),
+            _ = hung_up.recv() => stop.cancel(),
+        }
+    };
+    if is_asked {
+        output::hint("");
+    }
+    read.map_err(|error| Error::Io(io::Error::other(error)))?
+}
+
+fn run_remove(name: &str) -> Result<i32> {
+    let name = SecretName::new(name)?;
+    SecretStore::open_default()?.remove(&name)?;
+    output::line(format_args!("{name} is not stored on this machine"))?;
+    output::hint(
+        "Nodes that got it can still use it: kleya creds status names them, and only its issuer \
+         can end it",
+    );
+    Ok(0)
+}
+
+/// Say on stderr if something else is used in place of the stored secret.
+fn hint_at_other_sources(name: &SecretName, cfg: &ParsedConfig) {
+    if std::env::var_os("KLEYA_SESSION_PROVIDER").is_some() {
+        output::hint(format_args!(
+            "KLEYA_SESSION_PROVIDER is used for {name} in place of the stored secret"
+        ));
+        return;
+    }
+    let plugin =
+        resolve_bin_dir(cfg).and_then(|dir| plugin::discover_auth_plugin(&dir, name.as_str()));
+    match plugin {
+        Ok(None) => {}
+        Ok(Some(path)) => {
+            output::hint(format_args!(
+                "the plugin '{}' is used for {name} in place of the stored secret",
+                path.display()
+            ));
+            return;
+        }
+        Err(error) => output::hint(format_args!(
+            "cannot see whether a plugin is used for {name}: {error}"
+        )),
+    }
+    if cfg.credentials.contains_key(name.as_str()) {
+        output::hint(format_args!(
+            "credentials.{name} of the configuration is used in place of the stored secret"
+        ));
+        return;
+    }
+    for space in configured_spaces().unwrap_or_default() {
+        let config = load_space_config(space.as_str());
+        if config.is_ok_and(|config| config.credential_sources.contains_key(name.as_str())) {
+            output::hint(format_args!(
+                "in space '{space}', its own source of {name} is used in place of the stored \
+                 secret"
+            ));
+        }
+    }
+}
+
+/// Say which stored secrets the machine with one of `host_ids` got. Nothing if it got none.
+pub(crate) fn warn_of_deliveries(node: &str, host_ids: &[String]) {
+    let read = files::default_root().and_then(|root| deliveries::read(&root));
+    let list = read.unwrap_or_else(|error| Deliveries {
+        entries: Vec::new(),
+        problems: vec![error.to_string()],
+    });
+    for line in warning(node, host_ids, &list) {
+        output::hint(line);
+    }
+}
+
+fn warning(node: &str, host_ids: &[String], list: &Deliveries) -> Vec<String> {
+    let got = list
+        .entries
+        .iter()
+        .filter(|it| host_ids.contains(&it.host_id));
+    let mut got: Vec<String> = got
+        .map(|it| format!("{} ({}, {})", it.name, it.variable, it.fingerprint))
+        .collect();
+    got.sort();
+    let mut lines = Vec::new();
+    if !got.is_empty() {
+        lines.push(format!(
+            "node '{node}' got stored secrets and can use each until its issuer ends it: {}. If \
+             the Node is not trusted any more, end them there",
+            got.join(", ")
+        ));
+    }
+    if !list.problems.is_empty() {
+        lines.extend(list.problems.iter().cloned());
+        lines.push(format!(
+            "the list of deliveries is not complete, so node '{node}' can have got other stored \
+             secrets too"
+        ));
+    }
+    lines
+}
+
+/// A time as in `2026-12-26 19:12 UTC`, without its seconds.
+pub(crate) fn utc_minutes(unix: u64) -> String {
+    let time = i64::try_from(unix)
+        .ok()
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+    time.map_or_else(
+        || unix.to_string(),
+        |t| {
+            let (year, month, day) = (t.year(), u8::from(t.month()), t.day());
+            let (hour, minute) = (t.hour(), t.minute());
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{store_tests::name, *};
+
+    #[test]
+    fn an_example_can_be_used_as_it_is() {
+        for (raw, command) in [
+            ("agent", "kleya creds store agent"),
+            ("npm", "kleya creds store npm --variable NPM_TOKEN"),
+            (
+                "mcp-docs",
+                "kleya creds store mcp-docs --variable MCP_DOCS_TOKEN",
+            ),
+        ] {
+            let example = store_example(&name(raw));
+            assert_eq!(example, command);
+            let variable = example.split(' ').nth(5);
+            assert!(variable_for(&name(raw), variable).is_ok(), "{raw}");
+            assert!(missing(&name(raw)).to_string().ends_with(command));
+        }
+        let refusal = variable_for(&name("npm"), None).unwrap_err().to_string();
+        assert!(refusal.ends_with("kleya creds store npm --variable NPM_TOKEN"));
+    }
+
+    #[test]
+    fn presets_other_than_agent_are_not_stored() {
+        for preset in ["aws", "azure", "cloudflare", "gcp", "git", "github"] {
+            assert!(!can_be_stored(&name(preset)), "{preset}");
+        }
+        for other in ["agent", "npm", "codex", "mcp-docs"] {
+            assert!(can_be_stored(&name(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_time_has_no_seconds() {
+        assert_eq!(utc_minutes(1_798_312_379), "2026-12-26 19:12 UTC");
+        assert_eq!(utc_minutes(u64::MAX), u64::MAX.to_string());
+    }
+
+    #[test]
+    fn a_node_that_got_nothing_is_not_warned_of() {
+        let entry = SecretDelivery {
+            time: 1,
+            node: "dev".into(),
+            host_id: "box".into(),
+            name: name("npm"),
+            variable: store_tests::variable("NPM_TOKEN"),
+            fingerprint: SecretFingerprint::try_from("0".repeat(16)).unwrap(),
+            approved: false,
+            copy_until: None,
+        };
+        let mut list = Deliveries {
+            entries: vec![entry],
+            problems: Vec::new(),
+        };
+        let of = |host: &str, list: &Deliveries| warning("dev", &[host.to_owned()], list);
+        assert_eq!(of("other", &list).len(), 0);
+        let lines = of("box", &list);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("npm (NPM_TOKEN, 0000000000000000)"));
+        list.problems.push("line 3".into());
+        assert_eq!(of("box", &list).len(), 3);
+        assert!(of("other", &list)[1].contains("not complete"));
+    }
+}

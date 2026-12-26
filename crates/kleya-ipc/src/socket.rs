@@ -46,6 +46,18 @@ pub fn close_inherited_fds() {
     }
 }
 
+/// Keep the memory of this process, and of those that it starts, out of core dumps.
+///
+/// Call before a secret is read. A crash would otherwise write it to the disk.
+pub fn forbid_core_dumps() -> Result<()> {
+    use rustix::process::{setrlimit, Resource, Rlimit};
+    let none = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    setrlimit(Resource::Core, none).map_err(|errno| Error::Io(errno.into()))
+}
+
 /// Verify that the connected Unix socket peer has the same effective UID as this process.
 pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32> {
     let cred = stream.peer_cred()?;

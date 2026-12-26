@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 
 const ALIASES_FILE: &str = "aliases.json";
 const LOCK_FILE: &str = "lock";
+/// Begin of the name of a file that is not in its place yet.
+pub(crate) const TEMPORARY_PREFIX: &str = ".kleya-tmp-";
 
 /// Refuse a binding that this host has revoked.
 pub(crate) fn refuse_revoked(binding: &HostBinding) -> Result<()> {
@@ -318,7 +320,7 @@ pub(crate) fn read_private_secret_file(
 
 pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = tempfile::Builder::new()
-        .prefix(".kleya-tmp-")
+        .prefix(TEMPORARY_PREFIX)
         .tempfile_in(dir)?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
     tmp.write_all(bytes)?;

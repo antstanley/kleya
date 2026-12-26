@@ -1,7 +1,7 @@
 //! `kleya` unified CLI entry point.
 
 use clap::Parser as _;
-use std::process::ExitCode;
+use std::{ffi::OsString, process::ExitCode};
 use tokio_util::sync::CancellationToken;
 
 use kleya_cli::{clap_args, dispatch, exit_code, logging, output, space};
@@ -10,9 +10,10 @@ use kleya_core::display_text;
 fn main() -> ExitCode {
     display_text::escape_panics(logging::log_writer);
     let arguments = space::with_shim_command(std::env::args_os().collect());
+    let can_hold_secret = can_hold_secret(&arguments);
     let cli = match clap_args::Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
-        Err(answer) => return show_usage(&answer),
+        Err(answer) => return show_usage(&answer, can_hold_secret),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -32,9 +33,25 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether somebody could have typed a secret into this command line, where it does not belong.
+fn can_hold_secret(arguments: &[OsString]) -> bool {
+    arguments.iter().any(|argument| {
+        let argument = argument.as_encoded_bytes();
+        argument == b"creds"
+            || [&b"--preset"[..], b"--var"]
+                .iter()
+                .any(|it| argument.starts_with(it))
+    })
+}
+
 /// Print help, a version or a usage error, and return clap's status for it.
-fn show_usage(answer: &clap::Error) -> ExitCode {
-    let status = match output::usage(answer) {
+fn show_usage(answer: &clap::Error, can_hold_secret: bool) -> ExitCode {
+    let shown = if can_hold_secret && answer.use_stderr() {
+        output::usage_without_input(answer)
+    } else {
+        output::usage(answer)
+    };
+    let status = match shown {
         Ok(()) => answer.exit_code(),
         Err(e) => {
             output::hint(&e);

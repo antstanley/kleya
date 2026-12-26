@@ -1,0 +1,443 @@
+//! From the names on the command line to one packet: find each source, ask, get the values.
+
+use super::{
+    allowed, fingerprint, invalid, io, now_unix,
+    providers::{Choice, Git},
+    variables_of, verify_identity, Consent, Error, Result, SessionPacket, SESSION_PACKET_MAX,
+};
+use crate::{
+    creds::{self, utc_minutes, SecretInfo, SecretStore},
+    output, plugin,
+};
+use kleya_core::{
+    limits::{PRESETS_MAX, SECRET_COPY_HOURS},
+    model::primitives::SecretName,
+    secrets::{PresetUse, SecretVariable, AGENT_VARIABLES},
+    sources::SessionSources,
+};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+const HOUR_SECONDS: u64 = 60 * 60;
+/// How long the identity of a loaded SSH key counts after consent.
+const GIT_GRANT_SECONDS: u64 = 15 * 60;
+
+/// Where the credentials of a name can come from.
+pub struct Sources<'a> {
+    /// Program that supplies every name, from `KLEYA_SESSION_PROVIDER`.
+    pub provider: Option<PathBuf>,
+    /// Directory of the plugins `kleya-auth-<name>`.
+    pub bin_dir: Option<&'a Path>,
+    /// Bindings of the configuration and of the Space.
+    pub configured: &'a SessionSources,
+    pub store: &'a SecretStore,
+}
+
+enum Source<'a> {
+    /// Kept on this machine, and without an expiry that Kleya knows.
+    Stored(SecretInfo),
+    /// A session of another program, which ends by itself.
+    Session(Choice<'a>),
+}
+
+struct Planned<'a> {
+    name: &'a SecretName,
+    /// For this one use, in place of the variable that the source names.
+    variable: Option<&'a SecretVariable>,
+    source: Source<'a>,
+}
+
+impl Planned<'_> {
+    /// Variables that this entry is sure to set, as far as that is known before the grant.
+    fn known_variables(&self) -> Vec<&str> {
+        if let Some(variable) = self.variable {
+            return vec![variable.as_str()];
+        }
+        match (&self.source, self.name.as_str()) {
+            (Source::Stored(info), _) => vec![info.variable.as_str()],
+            (_, "agent") => Vec::new(),
+            (_, preset) => variables_of(preset).unwrap_or_default().to_vec(),
+        }
+    }
+}
+
+/// Who gets the packet.
+#[derive(Debug, Clone, Copy)]
+pub enum Receiver<'a> {
+    ThisMachine,
+    Node { handle: &'a str, host_id: &'a str },
+}
+
+impl fmt::Display for Receiver<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ThisMachine => f.write_str("this machine"),
+            Self::Node { handle, host_id } => write!(f, "node '{handle}' ({host_id})"),
+        }
+    }
+}
+
+/// What the operator is asked to agree to.
+#[derive(Debug, Clone, Copy)]
+pub struct Terms<'a> {
+    pub receiver: Receiver<'a>,
+    pub space: &'a str,
+    /// Longest life of the copy in the daemon. `None` leaves it to the source.
+    pub ttl_hours: Option<u64>,
+}
+
+/// A packet that may be sent.
+pub struct Authorized {
+    pub packet: SessionPacket,
+    pub bytes: Zeroizing<Vec<u8>>,
+    /// Stored secrets in the packet, each with the variable that it has there.
+    pub stored: Vec<SecretInfo>,
+}
+
+/// A session that the operator has agreed to.
+struct Agreed<'p, 'a> {
+    planned: &'p Planned<'a>,
+    choice: &'p Choice<'a>,
+    identity: String,
+    author: BTreeMap<String, String>,
+    asked_at: u64,
+}
+
+/// Each name with its source. Nothing has been asked, and no value has been read.
+pub struct Plan<'a> {
+    entries: Vec<Planned<'a>>,
+    store: &'a SecretStore,
+}
+
+impl<'a> Plan<'a> {
+    /// Find the source of each of `uses`: `KLEYA_SESSION_PROVIDER`, the plugin, the binding, the
+    /// stored secret. Only the first that exists counts.
+    pub fn resolve(uses: &'a [PresetUse], sources: &Sources<'a>) -> Result<Self> {
+        if uses.is_empty() {
+            return Err(invalid("at least one credential preset is required"));
+        }
+        if uses.len() > PRESETS_MAX {
+            return Err(invalid(&format!(
+                "a command names at most {PRESETS_MAX} secrets"
+            )));
+        }
+        let entries: Result<Vec<_>> = uses.iter().map(|it| find_source(it, sources)).collect();
+        let entries = entries?;
+        let mut taken = Taken::default();
+        for entry in &entries {
+            for variable in entry.known_variables() {
+                taken.add(entry.name, variable)?;
+            }
+        }
+        assert_eq!(entries.len(), uses.len());
+        Ok(Self {
+            entries,
+            store: sources.store,
+        })
+    }
+
+    /// The stored secrets among the entries, with the variable that each gets.
+    #[must_use]
+    pub fn stored(&self) -> Vec<SecretInfo> {
+        let infos = self.entries.iter().filter_map(|entry| match &entry.source {
+            Source::Stored(info) => Some((entry, info)),
+            Source::Session(_) => None,
+        });
+        infos
+            .map(|(entry, info)| SecretInfo {
+                variable: entry.variable.unwrap_or(&info.variable).clone(),
+                ..info.clone()
+            })
+            .collect()
+    }
+
+    /// Ask for everything, and only then get the values. Either all of them or none.
+    pub async fn authorize(
+        &self,
+        terms: &Terms<'_>,
+        consent: &mut impl Consent,
+    ) -> Result<Authorized> {
+        let stored = self.stored();
+        if !consent.can_ask() {
+            self.explain_silence(terms, &stored);
+            return Err(Error::UserAborted);
+        }
+        let mut agreed = Vec::new();
+        for planned in &self.entries {
+            if let Source::Session(choice) = &planned.source {
+                agreed.push(ask_for_session(planned, choice, terms, consent).await?);
+            }
+        }
+        let hours = match terms.ttl_hours {
+            None if !stored.is_empty() => Some(SECRET_COPY_HOURS),
+            hours => hours,
+        };
+        let until = match hours {
+            Some(hours) => now_unix()?.saturating_add(hours * HOUR_SECONDS),
+            None => u64::MAX,
+        };
+        if !stored.is_empty() {
+            ask_for_stored(&stored, terms, until, consent).await?;
+        }
+        let packet = self.issue(agreed, until, consent.can_ask())?;
+        let bytes = encode(&packet)?;
+        Ok(Authorized {
+            packet,
+            bytes,
+            stored,
+        })
+    }
+
+    /// Say why nothing is sent although nobody has said no.
+    fn explain_silence(&self, terms: &Terms<'_>, stored: &[SecretInfo]) {
+        let names = self.entries.iter().map(|entry| {
+            let print = stored.iter().find(|info| info.name == *entry.name);
+            print.map_or_else(
+                || entry.name.to_string(),
+                |info| format!("{} ({})", entry.name, info.fingerprint),
+            )
+        });
+        let names: Vec<_> = names.collect();
+        output::hint(format_args!(
+            "nothing was sent to {}: {}. Somebody has to agree to that, and nobody can be asked, \
+             because stdin or stderr is not a terminal. The operator can repeat the command at a \
+             terminal",
+            terms.receiver,
+            names.join(", ")
+        ));
+    }
+
+    fn issue(
+        &self,
+        agreed: Vec<Agreed<'_, '_>>,
+        until: u64,
+        may_ask: bool,
+    ) -> Result<SessionPacket> {
+        let mut packet = SessionPacket {
+            generation: now_unix()?,
+            expires: until,
+            values: BTreeMap::new(),
+        };
+        let mut taken = Taken::default();
+        for session in agreed {
+            session.issue(&mut packet, &mut taken)?;
+        }
+        for planned in &self.entries {
+            let Source::Stored(info) = &planned.source else {
+                continue;
+            };
+            let value = self.store.value(info, may_ask)?;
+            let variable = planned.variable.unwrap_or(&info.variable).as_str();
+            taken.add(planned.name, variable)?;
+            let value = value.expose().to_owned();
+            packet.values.insert(variable.to_owned(), value);
+        }
+        if packet.expires <= now_unix()? {
+            return Err(invalid("session expired during authorization"));
+        }
+        assert!(!packet.values.is_empty() && packet.expires < u64::MAX);
+        Ok(packet)
+    }
+}
+
+/// The source of one name.
+fn find_source<'a>(entry: &'a PresetUse, sources: &Sources<'a>) -> Result<Planned<'a>> {
+    let name = &entry.name;
+    let program = match (&sources.provider, sources.bin_dir) {
+        (Some(provider), _) => Some(provider.clone()),
+        (None, Some(dir)) => plugin::discover_auth_plugin(dir, name.as_str())?,
+        (None, None) => None,
+    };
+    let binding = sources.configured.get(name.as_str());
+    let source = if program.is_none() && binding.is_none() && creds::can_be_stored(name) {
+        let info = sources.store.info(name)?;
+        Source::Stored(info.ok_or_else(|| creds::missing(name))?)
+    } else {
+        Source::Session(Choice::resolve(name.as_str(), program, binding)?)
+    };
+    Ok(Planned {
+        name,
+        variable: entry.variable.as_ref(),
+        source,
+    })
+}
+
+/// Which name has set which variable.
+#[derive(Default)]
+struct Taken(BTreeMap<String, String>);
+
+impl Taken {
+    /// Refuse a second value for a variable, and a second login of an agent.
+    fn add(&mut self, name: &SecretName, variable: &str) -> Result<()> {
+        if let Some(other) = self.0.get(variable) {
+            return Err(invalid(&format!(
+                "{other} and {name} both set {variable}; nothing was sent. Name one of them, or \
+                 give one another variable with NAME=VARIABLE"
+            )));
+        }
+        let is_login = |variable: &str| AGENT_VARIABLES.contains(&variable);
+        let login = self.0.iter().find(|(known, _)| is_login(known.as_str()));
+        if let (true, Some((known, other))) = (is_login(variable), login) {
+            return Err(invalid(&format!(
+                "{other} ({known}) and {name} ({variable}) are both the login of an agent, and a \
+                 program gets only one; nothing was sent. Name one of them"
+            )));
+        }
+        self.0.insert(variable.to_owned(), name.to_string());
+        Ok(())
+    }
+}
+
+async fn ask_for_session<'p, 'a>(
+    planned: &'p Planned<'a>,
+    choice: &'p Choice<'a>,
+    terms: &Terms<'_>,
+    consent: &mut impl Consent,
+) -> Result<Agreed<'p, 'a>> {
+    let (public, author) = choice.describe().map_err(|e| choice.diagnostic(e))?;
+    let name = planned.name.as_str();
+    if !public.verified || !verify_identity(name, &public.identity) {
+        return Err(choice.diagnostic(invalid("unverified session identity")));
+    }
+    let label = if name == "aws" {
+        "AWS account/role"
+    } else {
+        name
+    };
+    let renamed = planned.variable.map(|it| format!(" as {it}"));
+    let question = format!(
+        "Authorize {label} {}{} via {} for space:{} on {}?",
+        public.identity,
+        renamed.unwrap_or_default(),
+        choice.name(),
+        terms.space,
+        terms.receiver
+    );
+    if !consent.ask(&[], &question).await? {
+        return Err(Error::UserAborted);
+    }
+    let asked_at = now_unix()?;
+    Ok(Agreed {
+        planned,
+        choice,
+        identity: public.identity,
+        author: ask_for_author(author, consent).await?,
+        asked_at,
+    })
+}
+
+/// Ask for each field of the author. A grant without any would be empty.
+async fn ask_for_author(
+    author: Git,
+    consent: &mut impl Consent,
+) -> Result<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    if author.0.is_empty() {
+        return Ok(fields);
+    }
+    for (key, value) in author.0 {
+        if consent
+            .ask(&[], &format!("Send {key} = {value:?}?"))
+            .await?
+        {
+            fields.insert(key, value);
+        }
+    }
+    if fields.is_empty() {
+        return Err(Error::UserAborted);
+    }
+    Ok(fields)
+}
+
+/// One question for all stored secrets.
+async fn ask_for_stored(
+    stored: &[SecretInfo],
+    terms: &Terms<'_>,
+    until: u64,
+    consent: &mut impl Consent,
+) -> Result<()> {
+    let place = match terms.receiver {
+        Receiver::ThisMachine => "this machine",
+        Receiver::Node { .. } => "the Node",
+    };
+    let mut facts = vec![format!(
+        "Programs on {place} can read and keep these secrets, and each works until its issuer \
+         ends it:"
+    )];
+    let widest = |of: fn(&SecretInfo) -> usize| stored.iter().map(of).max().unwrap_or(0);
+    let name_width = widest(|it| it.name.as_str().len());
+    let variable_width = widest(|it| it.variable.as_str().len());
+    facts.extend(stored.iter().map(|it| {
+        let (name, variable) = (it.name.as_str(), it.variable.as_str());
+        format!(
+            "  {name:name_width$}  {variable:variable_width$}  {}",
+            it.fingerprint
+        )
+    }));
+    let question = format!(
+        "Send them to {} for programs in space '{}', until {}?",
+        terms.receiver,
+        terms.space,
+        utc_minutes(until)
+    );
+    if consent.ask(&facts, &question).await? {
+        Ok(())
+    } else {
+        Err(Error::UserAborted)
+    }
+}
+
+impl Agreed<'_, '_> {
+    /// Get the values of this session and put them into `packet`.
+    fn issue(self, packet: &mut SessionPacket, taken: &mut Taken) -> Result<()> {
+        let (name, choice) = (self.planned.name, self.choice);
+        let is_own_git = name.as_str() == "git" && !choice.is_external();
+        if name.as_str() == "git"
+            && fingerprint().map_err(|e| choice.diagnostic(e))? != self.identity
+        {
+            return Err(choice.diagnostic(invalid("SSH agent identity changed")));
+        }
+        let grant = choice
+            .issue(&self.identity, self.author)
+            .map_err(|e| choice.diagnostic(e))?;
+        if !grant.verified
+            || grant.identity != self.identity
+            || !allowed(name.as_str(), &grant)
+            || grant.expires <= now_unix()?
+        {
+            return Err(choice.diagnostic(invalid(
+                "session authorization invalid, expired or identity changed",
+            )));
+        }
+        if is_own_git {
+            packet.expires = packet.expires.min(self.asked_at + GIT_GRANT_SECONDS);
+        }
+        packet.expires = packet.expires.min(grant.expires);
+        assert!(self.planned.variable.is_none() || grant.values.len() == 1);
+        for (variable, value) in &grant.values {
+            let variable = self
+                .planned
+                .variable
+                .map_or(variable.as_str(), |it| it.as_str());
+            taken.add(name, variable)?;
+            packet.values.insert(variable.to_owned(), value.clone());
+        }
+        Ok(())
+    }
+}
+
+fn encode(packet: &SessionPacket) -> Result<Zeroizing<Vec<u8>>> {
+    // With all its room at the start, because growing leaves copies behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(SESSION_PACKET_MAX));
+    serde_json::to_writer(&mut *bytes, packet).map_err(|_| io("cannot encode session packet"))?;
+    if bytes.len() > SESSION_PACKET_MAX {
+        return Err(invalid(
+            "session packet exceeds 48 KiB limit; nothing was sent. Name fewer secrets",
+        ));
+    }
+    Ok(bytes)
+}

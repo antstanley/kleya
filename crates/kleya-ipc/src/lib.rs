@@ -33,6 +33,7 @@ pub use protocol::{
     ENROLL_PROVIDER_PROTOCOL_V1,
 };
 pub use socket::{
-    claim_stream, close_inherited_fds, connect_verified, verify_peer_uid, PrivateUnixListener,
+    claim_stream, close_inherited_fds, connect_verified, forbid_core_dumps, verify_peer_uid,
+    PrivateUnixListener,
 };
 pub use trust::{verify_trusted_bin_dir, verify_trusted_executable};

@@ -1,8 +1,7 @@
 //! What a program in a workspace is started with: its directory, its login, or a shell.
 
 use super::{grants::DEFAULT_WORKSPACE, load_space_config};
-use crate::session::AGENT_VARIABLES;
-use kleya_core::{Error, Result};
+use kleya_core::{secrets::AGENT_VARIABLES, Error, Result};
 use nix::unistd::{geteuid, User};
 use node_core::RemoteArgv;
 use space_core::model::{SpaceName, WorkspaceName};
@@ -121,7 +120,10 @@ mod tests {
         assert_eq!(other_logins(&env(&["GH_TOKEN"])).count(), 0);
         let with_token = env(&["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"]);
         let removed: Vec<_> = other_logins(&with_token).collect();
-        assert_eq!(removed, ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]);
+        assert_eq!(
+            removed,
+            ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY"]
+        );
     }
 
     #[test]

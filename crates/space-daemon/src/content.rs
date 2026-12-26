@@ -230,6 +230,12 @@ impl ContentStore {
         creds.values.clone()
     }
 
+    /// Wipe the packet in memory once its time is over.
+    pub fn wipe_expired_creds(&self, now_unix: u64) {
+        let mut guard = self.creds.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.take_if(|creds| now_unix >= creds.expires);
+    }
+
     /// Whether an unrevoked credential packet is currently resident in memory.
     #[must_use]
     pub fn has_active_creds(&self) -> bool {

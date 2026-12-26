@@ -8,12 +8,16 @@
 # Run: cargo install cargo-mutants && cargo mutants
 
 examine_globs = [
+    "crates/kleya-cli/src/creds/deliveries.rs",
+    "crates/kleya-cli/src/creds/files.rs",
+    "crates/kleya-cli/src/creds/value.rs",
     "crates/kleya-cli/src/library/files.rs",
     "crates/kleya-cli/src/library/mounts.rs",
     "crates/kleya-cli/src/space/grants.rs",
     "crates/kleya-core/src/model/**/*.rs",
     "crates/kleya-core/src/parsed_config.rs",
     "crates/kleya-core/src/config.rs",
+    "crates/kleya-core/src/secrets.rs",
     "crates/kleya-core/src/commands/connect.rs",
     "crates/kleya-core/src/bootstrap/encode.rs",
     "crates/node-core/src/library/**/*.rs",

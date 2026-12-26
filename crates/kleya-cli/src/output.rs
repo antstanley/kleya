@@ -87,6 +87,25 @@ pub fn usage(error: &clap::Error) -> Result<()> {
     }
 }
 
+/// Print a usage error without anything that was typed, because that can be a secret.
+pub fn usage_without_input(error: &clap::Error) -> Result<()> {
+    use clap::error::{ContextKind, ContextValue};
+    let reason = error
+        .kind()
+        .as_str()
+        .unwrap_or("the command line is not valid");
+    let usage = match error.get(ContextKind::Usage) {
+        Some(ContextValue::StyledStr(usage)) => format!("\n{usage}\n"),
+        _ => String::new(),
+    };
+    let text = format!(
+        "error: {reason}\n\nWhat was typed is not repeated, because it can be a secret. If it was \
+         one, it is now in the\nhistory of the shell.\n{usage}\nFor more information, try \
+         '--help'.\n"
+    );
+    write_document(&mut io::stderr().lock(), &text)
+}
+
 /// The stdout of a process that runs elsewhere. Its bytes are passed through unchanged.
 #[must_use]
 pub fn process_stdout() -> tokio::io::Stdout {
