@@ -171,7 +171,7 @@ A new section after "Reference AWS provider":
 > | A resource without the tags, or with those of another region | `conflict`. The message gives the AWS CLI command that adds the tags and so hands the resource over |
 > | A resource with a higher version in `kleya:setup` | `conflict`: a newer kleya made it, and this one must be updated |
 > | A key with the tags that is disabled or scheduled for deletion | `update`: cancel the deletion, which leaves the key disabled, and enable it |
-> | No alias, but a key with the tags | `update`: use the oldest such key and create the alias |
+> | No alias, but a key with the tags | `update`: use the oldest such key that is enabled, or else the oldest of all, and create the alias |
 > | The alias on a key without the tags | `conflict` |
 > | An instance profile with another role in it | `conflict` |
 > | A bucket name that belongs to another account | `conflict` |
@@ -234,7 +234,7 @@ A new section after "Reference AWS provider":
 >
 > - **Order.** A resource is created after everything that it refers to, and deleted before it. IAM needs the role removed from the instance profile and its inline policies deleted first.
 > - **Check again.** Before a step changes something, the plugin reads the resource again. If it is already as the step would leave it, the step answers `done`. If another action would now be needed, it answers `conflict` and changes nothing.
-> - **Two operators at once.** `EntityAlreadyExists`, `AlreadyExistsException`, `BucketAlreadyOwnedByYou` and `OperationAborted` lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step schedules the deletion of its own key and takes the one behind the alias.
+> - **Two operators at once.** `EntityAlreadyExists`, `AlreadyExistsException`, `BucketAlreadyOwnedByYou` and `OperationAborted` lead to a new reading and never to an error by themselves. If the alias turns out to exist after this process has created a key, the step reads where it points. If that is another key with the tags, the step schedules the deletion of its own key and takes that one. If it is its own key, because the other operator found it first, the step is done.
 > - **IAM takes time.** A new role or profile can be unknown to other services for some seconds. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60). `launch` does the same for `Invalid IAM Instance Profile`. A step that waits longer fails and can be repeated.
 > - **The first error counts.** A failure to clean up is reported beside it and does not replace it.
 > - **The key.** `--delete-enrollment-key` schedules deletion after `KMS_DELETION_WINDOW_DAYS` (30) and then deletes the alias. It does so for every key with the three tags. Until then, `setup` can cancel it. A kept key costs about one US dollar a month, and teardown says so.

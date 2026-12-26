@@ -187,7 +187,7 @@ A new section after "Reference AWS provider":
 >   | Image | `kleya-node-<size>-<arch>` | One for each size in `microvm.sizes`, with kleya's tags |
 >
 > - **Who builds the image.** Lambda does, in the operator's account, from a zip with a `Dockerfile` and the [install script](../../05-bootstrap-rendering.md#containers). The container base is `public.ecr.aws/lambda/microvms:al2023-minimal`, whose OpenSSL is safe to snapshot. A build takes minutes, and setup waits for it with `pending` answers. Size, architecture and capabilities are fixed in the image.
-> - **Which version.** The archive has the object key `images/<digest>.zip`. `<digest>` is the `BLAKE3` of its content, the size, the architecture, the hooks and the roles. AWS keeps the location of the archive in each image version, so a version shows what it was built from and no tag can disagree with it. A launch computes the digest and takes the newest version with that key that is `SUCCESSFUL` and `ACTIVE`. Without one it answers `config-invalid` and names the setup command, for example after `kleya update`. Operators with two versions of kleya can share an account in this way.
+> - **Which version.** The archive has the object key `images/<digest>.zip`. `<digest>` is the `BLAKE3` of the archive, which has fixed times and a fixed order of entries so that every host makes the same one, the size, the architecture, the hooks and the roles. AWS keeps the location of the archive in each image version, so a version shows what it was built from and no tag can disagree with it. A launch computes the digest and takes the newest version with that key that is `SUCCESSFUL` and `ACTIVE`. Without one it answers `config-invalid` and names the setup command, for example after `kleya update`. Operators with two versions of kleya can share an account in this way.
 > - **Building.** Setup builds a version if none has the digest, or if the Lambda base image version of the newest one is no longer `AVAILABLE`. A build of the same digest that already runs is waited for. A failed one is a failed step, with the reason from AWS and the name of the build log, and the next setup builds again. Setup keeps the newest `MICROVM_IMAGE_VERSIONS_KEPT` (3) versions and deletes older ones from which no VM runs, and each archive that no version uses any more.
 > - **Nothing unique in the snapshot.** Every VM of an image starts with the same memory and disk. While the image is built, only `kleya-enroll-aws identify` runs. No key, nonce or random value is made before `/run`, `/etc/machine-id` is emptied at the end of the installation, and every daemon starts after `/run`. Nothing asks AWS for credentials during the build: they would be those of the build role, and a request in flight can keep them beyond the snapshot.
 > - **Run.** `RunMicrovm` with the ARN of the image, the version chosen above, the execution role, `launch_nonce` as `clientToken`, `HTTP_INGRESS`, `INTERNET_EGRESS`, runtime logging off, and the public configuration as `runHookPayload`. If AWS cannot assume the role, the call still succeeds and the VM is `TERMINATED` at once. `wait-running` then fails with the reason that `GetMicrovm` gives. A new launch has a new nonce.
@@ -794,7 +794,7 @@ The provider error codes gain `capacity` and `quota`. `HostBinding` keeps its sh
 
 Compile-time assertions tie `SUPERVISE_STOP_SECONDS_MAX` to the stop timeout, `MICROVM_TOKEN_MINUTES` to `ATTEST_SECONDS_MAX`, and `FARGATE_SCRIPT_BYTES_MAX` to 65,536.
 
-**Plugin structure.** `AwsBackend` in `rpc.rs` resolves the backend and delegates to a `ComputeBackend` trait with one implementation each in `ec2.rs`, `fargate.rs` and `microvm.rs`. EC2 moves behind the trait without a change of behaviour in the first PR.
+**Plugin structure.** `AwsBackend` in `rpc.rs` resolves the backend and delegates to a `ComputeBackend` trait with one implementation each in `ec2.rs`, `fargate.rs` and `microvm.rs`. EC2 moves behind the trait in B2, without a change of behaviour.
 
 **SDKs.** New in `kleya-node-aws`: `aws-sdk-ecs`, `aws-sdk-cloudwatchlogs`, `aws-sdk-lambdamicrovms` and `reqwest`, the last with the TLS settings of `kleya-cli`. `aws-sdk-lambdamicrovms` 1.28 needs `aws-runtime` 1.12, and `Cargo.lock` has 1.11, so the lock file moves up. `kleya-enroll-aws` gets a small HTTP/1.1 listener and client for plain `http://`, without the SDK. Each new crate passes `cargo deny`.
 
@@ -805,7 +805,7 @@ Compile-time assertions tie `SUPERVISE_STOP_SECONDS_MAX` to the stop timeout, `M
 - `endpoint` may come with or without `https://`. Accept both, and only the host suffix given under [attested fingerprints](#proposed-changes).
 - Until a program listens, the endpoint answers 502, which `attest` takes as "not yet". A 403 is an error. The headers are `X-aws-proxy-auth` and `X-aws-proxy-port`.
 - The `/run` hook does not wait for `kleyad`. It must answer within 60 seconds, and AWS opens the endpoint only after it has.
-- `ProviderNodeId` allows 128 characters and the API 256. A longer ID fails the launch after `TerminateMicrovm`, with an error that says so.
+- `ProviderNodeId` allows 128 characters and the API 256, and AWS does not document the form `microvm-` and a UUID that it uses. If `RunMicrovm` returns another form, the launch calls `TerminateMicrovm` and fails with an error that says so.
 
 **Log lines on Fargate.** The driver is non-blocking by default, so a line can be lost, and the Node repeats it. `attest` reads from the head of the stream, takes the first line that parses and matches, and stops.
 
@@ -860,7 +860,7 @@ B7 has to supply:
 ## Merge plan
 
 1. Apply each block under Proposed changes to its canonical page, and set the date of each page. The setup change must be merged first, or in the same step, because "AWS resources" comes from it.
-2. Fold the `$defs` into the `nodes` schema. Put `NodeKind` and `SuperviseConfig` into the `core` schema, and 71 and 72 into `ExitCode`. Replace the inline node kinds in `NodeProviderInfo`.
+2. Fold the `$defs` into the `nodes` schema. Put `NodeKind` and the three `Supervise` definitions into the `core` schema, and 71 and 72 into `ExitCode`. Replace the inline node kinds in `NodeProviderInfo`.
 3. No page is created under `.specs/`.
 4. Set the status of this document to `Merged` with the date, move it to `.specs/changes/merged/`, and add one `../` to its links.
 5. In [`.specs/README.md`](../README.md), move its entry from Proposed to Merged.
