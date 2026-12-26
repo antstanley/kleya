@@ -3,9 +3,13 @@
 use super::{
     grants::describe_access, map_space_ipc_error, send_local_space_ipc, unmount::hint_each, utc,
 };
-use crate::{bus::is_invalid_reply, envelope::print_json_data, output};
+use crate::{
+    bus::{is_invalid_reply, resolve_runtime_paths},
+    envelope::print_json_data,
+    output,
+};
 use kleya_core::{Error, Result};
-use kleya_ipc::spaces_state_dir;
+use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
@@ -18,7 +22,8 @@ use std::io;
 
 /// What `store.json` says of a local store on this host. `None` means that there is no store.
 pub(super) fn retained_store(space: &SpaceName) -> Result<Option<LocalStoreRecord>> {
-    let store = LocalStoreRecord::store_dir(&spaces_state_dir(false), space);
+    let state_dir = spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir);
+    let store = LocalStoreRecord::store_dir(&state_dir, space);
     LocalStoreRecord::read(&store).map_err(super::map_space_err)
 }
 

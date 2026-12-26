@@ -43,7 +43,7 @@ Prints `running endpoint=<64-HEX> revision=<REV> capabilities=<N>` if local `kle
 
 ### `kleya daemon stop`
 
-Sends `SIGTERM` to local `kleyad` and waits up to 5 seconds for shutdown.
+Sends `SIGTERM` to local `kleyad` and waits up to 5 seconds for shutdown. On a Node, where the daemons use `/run/kleya`, it stops nothing and exits `2`: `kleyad` is a systemd service there, and the Node could no longer be reached. `sudo systemctl restart kleyad` restarts it.
 
 ### `kleya daemon fingerprint`
 
@@ -790,7 +790,7 @@ kleyad [-v|--verbose] [--json-logs] fingerprint [--state-dir <DIR>] [--system-no
 kleyad revision
 ```
 
-- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
+- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
 - `fingerprint`: Prints the durable 64-hex composite BLAKE3 host fingerprint without creating missing keys.
 - `revision`: Prints the build revision string.
 

@@ -1,5 +1,7 @@
 //! Pluggable Node readiness probes (`cloud-init`, `immediate`, `command`).
 
+mod cloud_init;
+
 use node_core::NodeReadinessProbe;
 use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
@@ -26,17 +28,6 @@ pub async fn evaluate(probe: &NodeReadinessProbe) -> bool {
     }
 }
 
-/// Return `true` only when `cloud-init status` stdout reports `status: done`.
-#[must_use]
-pub fn parse_cloud_init_done(stdout: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(stdout) else {
-        return false;
-    };
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix("status:"))
-        .is_some_and(|val| val.trim() == "done")
-}
-
 /// Return `true` if a `/proc/net/tcp` or `/proc/net/tcp6` table shows a `LISTEN` (`0A`)
 /// socket bound to TCP port 22 (`:0016`).
 #[must_use]
@@ -59,26 +50,7 @@ pub fn has_tcp_port_22_listener(proc_net_tcp: &str) -> bool {
 }
 
 async fn check_cloud_init_and_ssh() -> bool {
-    let cloud_out = tokio::time::timeout(
-        COMMAND_PROBE_TIMEOUT,
-        Command::new("cloud-init")
-            .arg("status")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-
-    let Ok(Ok(output)) = cloud_out else {
-        return false;
-    };
-    if !output.status.success() || !parse_cloud_init_done(&output.stdout) {
-        return false;
-    }
-
-    check_ssh_disabled().await
+    cloud_init::done(Path::new(cloud_init::STATUS_FILE)) && check_ssh_disabled().await
 }
 
 async fn check_ssh_disabled() -> bool {
@@ -173,12 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_init_and_proc_net_tcp_parsers_fail_closed() {
-        assert!(parse_cloud_init_done(b"status: done\n"));
-        assert!(!parse_cloud_init_done(b"status: running\n"));
-        assert!(!parse_cloud_init_done(b"status: error\n"));
-        assert!(!parse_cloud_init_done(b""));
-
+    fn proc_net_tcp_parser_finds_listeners_on_port_22() {
         let no_ssh = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:0801 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345\n";
