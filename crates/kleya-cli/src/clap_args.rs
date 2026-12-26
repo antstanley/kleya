@@ -489,6 +489,29 @@ pub enum ProviderCommand {
         /// Optional provider plugin name (updates all if omitted)
         provider: Option<String>,
     },
+    /// Create what Nodes need in your cloud account, after showing the plan and asking
+    Setup(SetupArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct SetupArgs {
+    /// Provider plugin name (e.g. aws)
+    pub provider: String,
+    /// Set up this compute backend instead of the provider's default (repeat for several)
+    #[arg(long = "backend", value_name = "NAME")]
+    pub backends: Vec<String>,
+    /// Refuse to work in any other cloud account than this one
+    #[arg(long, value_name = "ID")]
+    pub account: Option<String>,
+    /// Print the plan and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Apply the plan without asking. Needs --account, or account_id in the configuration
+    #[arg(long)]
+    pub yes: bool,
+    /// Print a versioned JSON envelope with the plan and the outcome of each step
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]

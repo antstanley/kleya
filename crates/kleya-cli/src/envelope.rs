@@ -5,6 +5,7 @@ use kleya_core::{
     remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, JsonData,
     JsonList, PluginName, Result,
 };
+use node_core::{SetupDirection, SetupPlan, SetupStepOutcome};
 use serde::{Deserialize, Serialize};
 use space_core::model::SpaceName;
 
@@ -107,6 +108,36 @@ pub enum SpaceRevocationOutcome {
     NotRevoked,
     /// The Node was a live member, and whether the change is or will be in force is not known.
     Unknown,
+}
+
+/// How `kleya node provider setup` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SetupResult {
+    /// The plan was made, and nobody asked for more or could be asked.
+    Planned,
+    /// Everything in the plan is in place.
+    Done,
+    /// The plan has a conflict, and nothing was changed.
+    Conflict,
+    /// The operator said no, and nothing was changed.
+    Declined,
+    /// A step failed. Those before it stay.
+    Failed,
+    /// The operator interrupted the command.
+    Cancelled,
+}
+
+/// Result of `kleya node provider setup --json`, printed whenever a plan could be made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupReport {
+    pub direction: SetupDirection,
+    pub dry_run: bool,
+    pub result: SetupResult,
+    pub plan: SetupPlan,
+    /// One for each step of the plan that changes something.
+    pub outcomes: Vec<SetupStepOutcome>,
 }
 
 /// Print a versioned `{ "version": "1", "items": [...] }` JSON envelope to stdout.

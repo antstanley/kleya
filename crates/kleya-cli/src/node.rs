@@ -84,9 +84,10 @@ pub fn manual_enroll_nonce(controller: &IrohEndpointId, host_id: &str) -> Blake3
     Blake3Digest::from_bytes(hasher.finalize().as_bytes())
 }
 
-/// Dispatch `kleya node provider [list | enable | disable | update]`.
+/// Dispatch `kleya node provider [list | enable | disable | update | setup]`.
 pub async fn run_provider(
     action: ProviderCommand,
+    cli: &Cli,
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
@@ -129,6 +130,7 @@ pub async fn run_provider(
             }
             shown.map(|()| 0)
         }
+        ProviderCommand::Setup(args) => crate::setup::run(&args, cli, cfg, cancel).await,
     }
 }
 
@@ -588,7 +590,7 @@ pub async fn run_node(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     match action {
-        NodeCommand::Provider { action } => run_provider(action, cfg, cancel).await,
+        NodeCommand::Provider { action } => run_provider(action, cli, cfg, cancel).await,
         NodeCommand::Enroll {
             handle,
             fingerprint,

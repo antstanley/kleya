@@ -359,7 +359,7 @@ pub enum SetupStepState {
     Done,
     /// The provider still works on it, or the command was interrupted before it said so.
     Pending,
-    /// It was not carried out.
+    /// It was not carried out, or not to its end.
     Failed,
     /// It was never asked for.
     NotStarted,

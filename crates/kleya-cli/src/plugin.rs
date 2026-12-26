@@ -10,7 +10,8 @@ use kleya_core::{
 use kleya_ipc::{verify_trusted_bin_dir, verify_trusted_executable};
 use node_core::{
     decode_rpc_line, encode_rpc_line, NodeLaunchSpec, NodeProviderInfo, NodeProviderRequest,
-    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, NODE_PROVIDER_PROTOCOL,
+    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, SetupPlan, SetupSpec,
+    SetupStepOutcome, NODE_PROVIDER_PROTOCOL,
 };
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::{
@@ -169,11 +170,15 @@ impl NodeProviderClient {
     }
 
     /// What a plugin says about a request that it could not read, and the likely cause.
-    fn unread_request(&self, message: &str) -> String {
+    fn unread_request(&self, req: &NodeProviderRequest, message: &str) -> String {
         let provider = &self.provider;
+        let optional = match req {
+            NodeProviderRequest::SetupPlan { .. } => " It may also have no setup at all.",
+            _ => "",
+        };
         format!(
             "kleya-node-{provider} could not read the request, so it is probably of another \
-             version than this kleya. Run: kleya node provider update {provider}. If you built \
+             version than this kleya.{optional} Run: kleya node provider update {provider}. If you built \
              kleya yourself, build the plugin from the same commit. The plugin says: {message}"
         )
     }
@@ -229,7 +234,7 @@ impl NodeProviderClient {
         }
         if let NodeProviderResponse::Error { id, code, message } = resp {
             let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
-                self.unread_request(&message)
+                self.unread_request(req, &message)
             } else {
                 message
             };
@@ -482,6 +487,51 @@ impl NodeProviderClient {
         })
     }
 
+    /// Ask for the plan of a setup. The plugin keeps it for [`Self::setup_step`].
+    pub async fn setup_plan(
+        &mut self,
+        spec: SetupSpec,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<SetupPlan> {
+        let req = NodeProviderRequest::SetupPlan {
+            id: self.alloc_id(),
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            spec,
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::SetupPlan { plan, .. } => Ok(plan),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to setup-plan",
+            ))),
+        }
+    }
+
+    /// Carry out one step of the plan that was returned last.
+    pub async fn setup_step(
+        &mut self,
+        step: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SetupStepOutcome> {
+        let req = NodeProviderRequest::SetupStep {
+            id: self.alloc_id(),
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            step: step.to_owned(),
+        };
+        let done = match self.call(&req, cancel).await {
+            Ok(NodeProviderResponse::SetupStep { outcome, .. }) if outcome.id == step => {
+                Ok(outcome)
+            }
+            Ok(_) => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to setup-step",
+            ))),
+            Err(e) => Err(e),
+        };
+        let outcome = format!("the step '{step}' may have been carried out all the same");
+        done.map_err(|e| unsettled(e, &outcome))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn enrollment_seal(
         &mut self,
@@ -556,7 +606,9 @@ async fn read_bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<String
 
 fn map_provider_error(plugin: &str, code: ProviderErrorCode, message: String) -> Error {
     match code {
-        ProviderErrorCode::ConfigInvalid => Error::ConfigInvalid { reason: message },
+        ProviderErrorCode::ConfigInvalid | ProviderErrorCode::Conflict => {
+            Error::ConfigInvalid { reason: message }
+        }
         ProviderErrorCode::NotFound => Error::InstanceNotFound {
             name: message,
             region: plugin.to_owned(),
