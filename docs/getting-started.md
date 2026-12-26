@@ -193,13 +193,14 @@ Retrieve the Node's 64-hex composite BLAKE3 fingerprint out-of-band (for example
 kleya node enroll dev --fingerprint <64-HEX>
 ```
 
-For zero-touch **automatic secret enrollment** (`--enrollment secret`, the default), configure a dedicated KMS key + single-role IAM instance profile, export `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and run:
+For zero-touch **automatic secret enrollment** (`--enrollment secret`, the default), let `kleya` make a KMS key and an IAM role in your account first. It shows a plan and asks:
 
 ```bash
+kleya node provider setup aws
 kleya launch --name dev --wait-bootstrap
 ```
 
-See the [Nodes Guide](nodes.md#aws-ec2-provisioning-kleya-node-aws) for exact IAM/KMS policies.
+See [AWS Setup](aws-setup.md) for what it makes and which permissions it needs.
 
 ### Option B: Enroll a bare-metal Linux, macOS, or container Node
 

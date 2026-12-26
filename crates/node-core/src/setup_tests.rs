@@ -86,11 +86,13 @@ fn a_spec_is_bounded_and_names_everything_once() {
         assert_eq!(accepts(|s| s.backends = names(count)), expected, "{count}");
     }
     let access = |count: usize| {
-        let named = |bucket| SpaceAccess {
+        let in_bucket = |bucket| SpaceAccess {
             bucket,
             prefix: "p".into(),
         };
-        (0..count).map(|n| named(format!("bucket{n}"))).collect()
+        (0..count)
+            .map(|n| in_bucket(format!("bucket{n}")))
+            .collect()
     };
     for (count, expected) in [
         (SPACE_GRANTS_MAX - 1, true),

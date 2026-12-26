@@ -18,56 +18,18 @@ AWS_REGION=eu-west-1 \
 
 ## Live AWS IAM permissions
 
-To run manual live checks with `kleya` + `kleya-node-aws`, the operator principal needs:
+[AWS Setup](aws-setup.md#permissions) has one policy for setting up and one for launching. Use exactly these in the checks below, with a principal for each, so that a right that is missing there shows.
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "Ec2Read",
-      "Effect": "Allow",
-      "Action": [
-        "ec2:DescribeImages",
-        "ec2:DescribeInstances",
-        "ec2:DescribeSecurityGroups",
-        "ec2:DescribeVpcs",
-        "ec2:DescribeSubnets",
-        "ec2:DescribeSpotInstanceRequests"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "Ec2Mutate",
-      "Effect": "Allow",
-      "Action": [
-        "ec2:RunInstances",
-        "ec2:TerminateInstances",
-        "ec2:CreateTags",
-        "ec2:CreateSecurityGroup",
-        "ec2:CancelSpotInstanceRequests"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "SsmAmiAlias",
-      "Effect": "Allow",
-      "Action": "ssm:GetParameter",
-      "Resource": "arn:aws:ssm:*::parameter/aws/service/ami-amazon-linux-latest/*"
-    }
-  ]
-}
-```
+## Setup and secret enrollment
 
-For `--enrollment secret` (the default), also grant `sts:GetCallerIdentity`, `iam:GetInstanceProfile` + `iam:PassRole` on the single-role enrollment instance profile, and `kms:DescribeKey` + `kms:Encrypt` on the dedicated enrollment KMS key (see [Nodes Guide — AWS EC2 provisioning](nodes.md#aws-ec2-provisioning-kleya-node-aws)).
+In a sandbox account and a region without a setup:
 
-### Optional tag-scoped guardrails
-
-In shared sandboxes, restrict mutations to Kleya-tagged resources:
-- `aws:RequestTag/kleya:managed = "true"` on `ec2:RunInstances` and `ec2:CreateTags`.
-- `aws:ResourceTag/kleya:managed = "true"` on `ec2:TerminateInstances` and `ec2:CancelSpotInstanceRequests`.
-
-Every instance launched by `kleya-node-aws`, with its volumes, network interface and spot request, and every security group that it makes, is tagged `kleya:managed=true` and `kleya:transport=iroh`.
+1. `kleya --region <region> node provider setup aws --dry-run` prints four `create` lines and exits `0`.
+2. `kleya --region <region> node provider setup aws`, answered with `n`, exits `10`. Then answered with `y`, it prints `4 changes made`.
+3. The same command again prints `everything was in place, nothing was changed`, without a question.
+4. Launch at once, so that the new instance profile is not known everywhere yet: `kleya --region <region> launch --name e2e-setup --wait-bootstrap` exits `0`.
+5. `kleya --region <region> terminate e2e-setup --yes`, then [remove everything](aws-setup.md#remove-everything).
+6. Set up once more. The first line of the plan is an `update` that cancels the deletion of the same key: it is found by its tags. Remove everything again.
 
 ## Manual live smoke procedure
 
@@ -139,4 +101,4 @@ aws ec2 describe-instances \
   --output table
 ```
 
-Terminate stale test instances with `kleya terminate <name>` (or `aws ec2 terminate-instances`). Leave the zero-ingress `kleya-service` security group in place — `kleya-node-aws` reuses it idempotently across runs.
+Terminate stale test instances with `kleya terminate <name>` (or `aws ec2 terminate-instances`). Leave the zero-ingress `kleya-service` security group in place — `kleya-node-aws` reuses it idempotently across runs. A setup is [removed by hand](aws-setup.md#remove-everything).

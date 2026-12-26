@@ -9,8 +9,10 @@ use kleya_node_aws::{
     client::load_sdk_config,
     config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
     ec2::{AwsEc2Provider, LaunchOutcome},
+    enrollment, identity,
+    setup::{self, Place, Setup},
 };
-use node_core::{NodeLaunchSpec, ProviderNodeState};
+use node_core::{NodeLaunchSpec, ProviderNodeState, SetupAction, SetupSpec};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -174,4 +176,68 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
                 ProviderNodeState::Stopping | ProviderNodeState::Terminated
             )
     );
+}
+
+/// Not every version of the emulator has each KMS and IAM call that a setup makes.
+#[tokio::test]
+#[ignore = "requires KLEYA_TEST_FLOCI=1 and a running floci endpoint"]
+async fn floci_setup_twice_and_launch_with_a_secret() {
+    let Some(endpoint) = floci_endpoint() else {
+        return;
+    };
+    let region = "eu-west-1";
+    let sdk = load_sdk_config(region, Some(&endpoint), None).await;
+    let binaries = ArchArtifacts {
+        kleya_enroll_aws: Some(pin("kleya-enroll-aws")),
+        ..pins()
+    };
+    let cfg = AwsProviderConfig {
+        region: region.into(),
+        ami_id: Some("ami-00000000000000001".into()),
+        instance_type: "t3.micro".into(),
+        market: MarketKind::OnDemand,
+        artifacts: ReleaseArtifacts {
+            arm64: Some(binaries.clone()),
+            x86_64: Some(binaries),
+        },
+        ..AwsProviderConfig::default()
+    };
+    let wanted = SetupSpec::setup(None, Vec::new());
+    let cancel = CancellationToken::new();
+    let (prepared, plan) = setup::prepare(&sdk, &wanted, &cfg).await.expect("plan");
+    for step in plan.changes() {
+        prepared.step(&step.id, &cancel).await.expect(&step.id);
+    }
+    let (_, again) = setup::prepare(&sdk, &wanted, &cfg).await.expect("plan");
+    let kept = again.steps.iter().all(|s| s.action == SetupAction::Keep);
+    assert!(kept, "{:?}", again.steps);
+
+    let (scope, key) = enrollment::preflight(&sdk, &cfg).await.expect("preflight");
+    let identity = identity::resolve(&sdk, None).await.expect("identity");
+    let provider = AwsEc2Provider {
+        ec2: aws_sdk_ec2::Client::new(&sdk),
+        ssm: aws_sdk_ssm::Client::new(&sdk),
+        region: region.into(),
+        scope,
+        setup: Some(Setup::new(&sdk, Place::of(&identity, region))),
+    };
+    let spec = NodeLaunchSpec {
+        name: "floci-setup-test".into(),
+        launch_nonce: "3".repeat(64),
+        controller: "2".repeat(64),
+        enrollment: Enrollment::Secret,
+        delivery_key: Some(key),
+        instance_type: None,
+        market: None,
+        disk_gib: None,
+        enabled_capabilities: vec!["nodes".into()],
+        release_artifacts: Vec::new(),
+        dry_run: false,
+        provider_config: json!({}),
+    };
+    let launched = provider.launch(&spec, &cfg, &cancel).await.expect("launch");
+    let LaunchOutcome::Created(node) = launched else {
+        panic!("expected live node creation");
+    };
+    provider.terminate(&node.node_id).await.expect("terminate");
 }

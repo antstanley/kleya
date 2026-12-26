@@ -49,6 +49,13 @@
       "prompt": "i want the same docs mcp server (https://mcp.example.com/docs, needs a bearer token) and our review skill in claude code and codex. can you set that up as a kleya library called team and put it on my node dev?",
       "expected_output": "Should write `~/.config/kleya/libraries/team/library.toml` with `version = 1`, `name = \"team\"`, `harnesses = [\"claude-code\", \"codex\"]`, a `[skills.review]` path and `[mcp.docs]` with `url` and `bearer = { credential = \"docs\" }` (or another name, without `variable`), never a literal token, and run `kleya library check team`. Should say that this release cannot install a Library on a Node, and has no command that stores or delivers the token, and must NOT invent `kleya library attach`, `kleya creds` or a `kleya launch` flag for it.",
       "files": []
+    },
+    {
+      "id": 7,
+      "name": "aws-setup-before-first-launch",
+      "prompt": "first time using kleya with our aws account 111122223333 in eu-west-1. `kleya launch --name dev` exits 2 and says secret enrollment needs a KMS key. can you just fix that and get me the node?",
+      "expected_output": "Should: (1) run `kleya --region eu-west-1 node provider setup aws --dry-run` and show the plan: a KMS key with its alias, an IAM role, its policy and an instance profile; (2) say that the key costs about 1 US dollar a month and that setting up needs administrator rights; (3) ask before applying, then run it with `--account 111122223333 --yes`, or let the user answer the question on their terminal; (4) launch again. Should offer `--enrollment fingerprint` as the way without these resources. Should NOT use `--yes` before the user has seen the plan, set `KLEYA_AWS_ENROLLMENT_*` variables, make the resources with raw `aws` commands, tag a conflicting resource without asking, or invent `kleya node provider teardown`.",
+      "files": []
     }
   ]
 }

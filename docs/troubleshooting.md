@@ -113,15 +113,29 @@ An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that
 
 ## AWS EC2 & KMS enrollment errors
 
-### Missing `KLEYA_AWS_ENROLLMENT_KEY_ARN` or `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` (exit `2`)
+### `secret enrollment needs …` (exit `2`)
 
-`kleya launch` defaults to `--enrollment secret`, which requires both environment variables. Either:
-- Export `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` matching the selected AWS account and region, **or**
-- Use zero-setup manual enrollment: `kleya launch --enrollment fingerprint` followed by `kleya node enroll <HANDLE> --fingerprint <64-HEX>`.
+`kleya launch` defaults to `--enrollment secret`, which needs a KMS key and an instance profile in the account and region. Nothing was started. Either:
+- Run the `kleya node provider setup aws` command from the message. It shows [a plan](aws-setup.md) and asks, **or**
+- Launch with `--enrollment fingerprint`, and pair with `kleya node enroll <HANDLE> --fingerprint <64-HEX>`.
+
+The variables `KLEYA_AWS_ENROLLMENT_*` of earlier versions have no effect any more. To go on using those resources, set `enrollment_key_arn` and `instance_profile_arn` in [`[providers.aws]`](configuration.md).
+
+### `the plan has 1 conflict` in a setup (exit `2`)
+
+A resource with a name that Kleya uses does not have Kleya's tags, or holds something else. Nothing was changed. The `conflict` line says what is wrong and which command resolves it. Hand a resource over to Kleya only if nothing else uses it.
+
+### A setup step failed (exit `70`, `74` or `2`)
+
+What was made before stays, and the message names it. For `AccessDenied`, compare your rights with [those for a setup](aws-setup.md#to-set-up). Then run the command from the message, which does the rest.
+
+### `the AWS credentials belong to account …` (exit `2`)
+
+The command is pinned to another account by `--account` or `account_id`. Choose the right `--profile`.
 
 ### KMS / IAM preflight failures (exit `2` or `70`)
 
-`kleya-node-aws` validates all prerequisites before launching:
+With `enrollment_key_arn` and `instance_profile_arn` in the configuration, `kleya-node-aws` checks both before a launch:
 - **Account or region mismatch:** The KMS key ARN must match `arn:<partition>:kms:<region>:<account>:key/<id>` for the active STS caller account and target region.
 - **Key spec / usage:** The KMS key must be enabled, `SYMMETRIC_DEFAULT`, and `ENCRYPT_DECRYPT`.
 - **Instance profile:** Must match `arn:<partition>:iam::<account>:instance-profile/...` and attach **exactly one** IAM role.

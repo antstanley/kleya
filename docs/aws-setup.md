@@ -1,0 +1,263 @@
+# AWS Setup
+
+`kleya launch` pairs a new EC2 Node by itself if your AWS account has a KMS key and an IAM role for that. One command makes them:
+
+```bash
+kleya node provider enable aws        # once on each workstation
+kleya --region eu-west-1 --profile admin node provider setup aws
+```
+
+It shows a plan and asks before it changes anything. Run it once for each account and region. Everybody who launches there uses the same resources.
+
+## What it makes
+
+| Resource | Name | Purpose |
+|---|---|---|
+| KMS key with yearly rotation | `alias/kleya-enroll` | Seals the secret that pairs a new Node |
+| IAM role, for EC2 alone | `kleya-node-<region>` | The role of every Node |
+| Policy on that role | `kleya-enroll` | Lets a Node open only what was sealed for itself |
+| Instance profile | `kleya-node-<region>` | Gives the role to an instance |
+
+The key costs about 1 US dollar a month, also while no Node runs. Each of its first two yearly rotations adds another dollar a month. IAM is free.
+
+Each resource has the tags `kleya:managed=true`, `kleya:setup=v1` and `kleya:region=<region>`. The security group `kleya-service` is made by the first launch in a VPC.
+
+## Look first
+
+`--dry-run` prints the plan and changes nothing:
+
+```text
+$ kleya --region eu-west-1 node provider setup aws --dry-run
+setup of provider 'aws' in 111122223333/eu-west-1, as arn:aws:iam::111122223333:user/admin
+  create  kms-key               alias/kleya-enroll                 a symmetric key with yearly rotation, …
+  create  iam-role              kleya-node-eu-west-1               the role of every Node, for EC2 alone
+  create  iam-role-policy       kleya-node-eu-west-1/kleya-enroll  allows kms:Decrypt with the enrollment key, …
+  create  iam-instance-profile  kleya-node-eu-west-1               gives the role kleya-node-eu-west-1 to an instance
+```
+
+| Action | Meaning |
+|---|---|
+| `create` | It does not exist |
+| `update` | Kleya made it, and it has changed since. The line says what will change |
+| `keep` | Nothing to do |
+| `conflict` | Something of that name is not Kleya's. Nothing at all is changed, and the command exits `2` |
+
+A `conflict` line has the command that hands the resource over to Kleya. Run that only if nothing else uses the resource.
+
+## Pin the account
+
+Put the account into your configuration, and every `kleya` command for AWS refuses to work in another one:
+
+```toml
+default_provider = "aws"
+
+[providers.aws]
+region = "eu-west-1"
+account_id = "111122223333"
+```
+
+`--account 111122223333` does the same for one setup.
+
+## In a script
+
+```bash
+kleya --region eu-west-1 node provider setup aws --account 111122223333 --yes --json
+```
+
+`--yes` needs the account, from the option or the configuration. `--json` prints the plan and the outcome of each step, also after a failure. See the [CLI reference](cli-reference.md#kleya-node-provider-setup).
+
+## If it stops part way
+
+What was made stays, and the message names it. Run the same command again: it plans from what exists and does the rest. Two people may run it at the same time.
+
+## Permissions
+
+Whoever sets up can write IAM policies and pass roles, and so can do anything in the account. Let an administrator do it. Launching needs much less.
+
+Replace `ACCOUNT` and `REGION` in both policies.
+
+### To set up
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["sts:GetCallerIdentity", "kms:CreateKey", "kms:TagResource", "kms:ListKeys"],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "kms:DescribeKey",
+        "kms:ListResourceTags",
+        "kms:GetKeyRotationStatus",
+        "kms:EnableKeyRotation",
+        "kms:CreateAlias"
+      ],
+      "Resource": [
+        "arn:aws:kms:REGION:ACCOUNT:key/*",
+        "arn:aws:kms:REGION:ACCOUNT:alias/kleya-enroll"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["kms:EnableKey", "kms:CancelKeyDeletion", "kms:ScheduleKeyDeletion"],
+      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/kleya:managed": "true" } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRole",
+        "iam:GetRolePolicy",
+        "iam:CreateRole",
+        "iam:TagRole",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:GetInstanceProfile",
+        "iam:CreateInstanceProfile",
+        "iam:TagInstanceProfile",
+        "iam:AddRoleToInstanceProfile"
+      ],
+      "Resource": [
+        "arn:aws:iam::ACCOUNT:role/kleya-*",
+        "arn:aws:iam::ACCOUNT:instance-profile/kleya-*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT:role/kleya-*",
+      "Condition": { "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" } }
+    }
+  ]
+}
+```
+
+### To launch, list and terminate
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "sts:GetCallerIdentity",
+        "ec2:DescribeImages",
+        "ec2:DescribeInstances",
+        "ec2:DescribeVpcs",
+        "ec2:DescribeSubnets",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeSpotInstanceRequests",
+        "ec2:RunInstances",
+        "ec2:CreateSecurityGroup"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+        "arn:aws:ec2:REGION:ACCOUNT:volume/*",
+        "arn:aws:ec2:REGION:ACCOUNT:network-interface/*",
+        "arn:aws:ec2:REGION:ACCOUNT:spot-instances-request/*",
+        "arn:aws:ec2:REGION:ACCOUNT:security-group/*"
+      ],
+      "Condition": {
+        "StringEquals": { "ec2:CreateAction": ["RunInstances", "CreateSecurityGroup"] }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ec2:TerminateInstances", "ec2:CancelSpotInstanceRequests"],
+      "Resource": "*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/kleya:managed": "true" } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:REGION::parameter/aws/service/ami-amazon-linux-latest/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iam:GetRole", "iam:GetInstanceProfile"],
+      "Resource": [
+        "arn:aws:iam::ACCOUNT:role/kleya-node-REGION",
+        "arn:aws:iam::ACCOUNT:instance-profile/kleya-node-REGION"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT:role/kleya-node-REGION",
+      "Condition": { "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["kms:DescribeKey", "kms:ListResourceTags", "kms:Encrypt"],
+      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/kleya:managed": "true" } }
+    }
+  ]
+}
+```
+
+The first spot instance in an account also needs `iam:CreateServiceLinkedRole` for `spot.amazonaws.com`.
+
+In the China and GovCloud partitions, replace `arn:aws:` with `arn:aws-cn:` or `arn:aws-us-gov:`.
+
+## Without setup
+
+- **No KMS and IAM at all:** launch with [`--enrollment fingerprint`](nodes.md#1-manual-enrollment---enrollment-fingerprint), and confirm the fingerprint of each Node by hand.
+- **An administrator makes the resources by other means:** name both in `[providers.aws]`. The key must be an enabled symmetric `ENCRYPT_DECRYPT` key in the account and region of the Nodes, and the profile must hold exactly one role, with the [policy below](#policy-of-the-role).
+
+```toml
+[providers.aws]
+enrollment_key_arn = "arn:aws:kms:eu-west-1:111122223333:key/<key-id>"
+instance_profile_arn = "arn:aws:iam::111122223333:instance-profile/<name>"
+```
+
+### Policy of the role
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "kms:Decrypt",
+      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/KEY-ID",
+      "Condition": {
+        "Null": { "ec2:SourceInstanceArn": "false" },
+        "StringEquals": {
+          "kms:EncryptionContext:instance": "${ec2:SourceInstanceArn}",
+          "kms:EncryptionContext:purpose": "kleya/enroll/1"
+        }
+      }
+    }
+  ]
+}
+```
+
+If the Nodes download [binaries of your own](nodes.md#binaries-on-first-boot) from a private S3 bucket, the role also needs `s3:GetObject` on those objects.
+
+## Remove everything
+
+There is no command for this yet. Terminate all Nodes of the region first. Check with `aws kms list-resource-tags` that the key is Kleya's. A key that is deleted can be brought back for 30 days: a setup in that time cancels the deletion.
+
+```bash
+region=eu-west-1
+name=kleya-node-$region
+key=$(aws kms describe-key --region $region --key-id alias/kleya-enroll \
+  --query KeyMetadata.KeyId --output text)
+aws iam remove-role-from-instance-profile --instance-profile-name $name --role-name $name
+aws iam delete-instance-profile --instance-profile-name $name
+aws iam delete-role-policy --role-name $name --policy-name kleya-enroll
+aws iam delete-role --role-name $name
+aws kms schedule-key-deletion --region $region --key-id "$key" --pending-window-in-days 30
+aws kms delete-alias --region $region --alias-name alias/kleya-enroll
+```

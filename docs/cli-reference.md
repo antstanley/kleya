@@ -196,6 +196,27 @@ kleya node provider update [<PROVIDER>]
 - `disable` prints removal instructions without modifying cloud resources.
 - `update` brings `kleya-node-aws` to the version of `kleya`. Naming a third-party provider exits `2`. Without `<PROVIDER>`, third-party plugins are skipped with a note on stderr.
 
+### `kleya node provider setup`
+
+Make what Nodes need in your cloud account, after showing the plan and asking. See [AWS Setup](aws-setup.md).
+
+```bash
+kleya node provider setup <PROVIDER> [--backend <NAME>]... [--account <ID>] [--dry-run] [--yes] [--json]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--backend <NAME>` | The provider's default (`ec2` for `aws`) | Compute backend to set up. Repeat it for several |
+| `--account <ID>` | `account_id` in `[providers.<name>]` | Refuse to work in any other account |
+| `--dry-run` | Off | Print the plan on stdout and change nothing |
+| `--yes` | Off | Apply the plan without asking. Needs `--account` or `account_id` |
+| `--json` | Off | Emit `JsonData<SetupReport>` (`direction`, `dry_run`, `result`, `plan`, `outcomes`) |
+
+- `--region` and `--profile` choose where and as whom.
+- The plan and the progress go to stderr. If a step fails, the ones before it stay, and running the command again does the rest.
+- `result` is `planned`, `done`, `conflict`, `declined`, `failed` or `cancelled`. `outcomes` has one entry for each step that changes something: `done`, `failed`, `not-started`, or `pending` if its end is not known. After an error without a plan, stdout is empty.
+- Exits: `0` everything is in place, `2` a conflict, another account, or nobody to ask, `10` declined, `70` the provider refused a step, `6` a step took too long, `130` interrupted.
+
 ### `kleya node configure`
 
 ```text

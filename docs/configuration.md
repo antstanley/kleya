@@ -61,6 +61,7 @@ agent = { provider = "macos-keychain", selector = "dev-assistant", identity = "a
 # Validated strictly by `kleya-node-aws` (unknown fields are rejected).
 region = "eu-west-1"                  # default: "eu-west-1"
 # profile = "sandbox"                 # optional AWS CLI profile; default: SDK default chain
+# account_id = "111122223333"         # optional; every command refuses another account
 # endpoint_url = "http://localhost:4566" # optional custom endpoint (e.g. Floci emulator)
 instance_type = "m8g.xlarge"          # default: "m8g.xlarge"
 disk_gib = 100                        # root disk in GiB, 8-16384; default: 100
@@ -69,6 +70,10 @@ spot_type = "one-time"                # "one-time" (default) or "persistent"; no
 ami_alias = "amazon-linux-2023-arm64" # "amazon-linux-2023-arm64" (default) or "amazon-linux-2023-x86_64"
 # ami_id = "ami-0123456789abcdef0"    # optional explicit AMI ID overriding ami_alias
 # subnet_id = "subnet-0123456789abcd" # optional subnet overriding default VPC lookup
+# Only for a KMS key and instance profile that `kleya node provider setup aws` did not make.
+# Set both or neither.
+# enrollment_key_arn = "arn:aws:kms:eu-west-1:111122223333:key/<key-id>"
+# instance_profile_arn = "arn:aws:iam::111122223333:instance-profile/<name>"
 install_ghostty_terminfo = true       # default: true
 install_dev_tools = false             # install AL2023 "Development Tools" group; default: false
 node_major = 24                       # Node.js major version (>= 18); default: 24
@@ -208,8 +213,6 @@ New rules take effect on a host the next time you mount or attach the Space ther
 
 | Variable | Required? | Effect |
 |---|---|---|
-| `KLEYA_AWS_ENROLLMENT_KEY_ARN` | Yes for `--enrollment secret` | Dedicated symmetric `ENCRYPT_DECRYPT` KMS key ARN in the target account and region |
-| `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` | Yes for `--enrollment secret` | Single-role IAM instance profile ARN attached to launched EC2 instances |
 | `KLEYA_AWS_ENDPOINT_URL` | Optional | Fallback custom AWS endpoint URL when `providers.aws.endpoint_url` is unset |
 | `AWS_*` | Standard SDK | Honored by `kleya-node-aws` and `kleya-spaced` (`space-s3`), e.g. `AWS_PROFILE`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
 

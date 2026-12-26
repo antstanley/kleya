@@ -27,6 +27,7 @@ Enable missing components explicitly (never invent flags):
 ```bash
 kleya cap enable spaces             # install/verify local kleya-spaced
 kleya node provider enable aws      # install/verify local kleya-node-aws
+kleya node provider setup aws --dry-run   # show what an AWS account and region still need
 ```
 
 ## Reading output
@@ -58,7 +59,8 @@ kleya launch --name worker \
   --connect
 ```
 
-- Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
+- Default enrollment is `--enrollment secret`. It needs a KMS key, an IAM role and an instance profile, which `kleya node provider setup aws` makes once for each account and region. If a launch exits `2` and names that command, show the user the plan with `--dry-run`. Use `--enrollment fingerprint` if they do not want these resources.
+- **Never run `kleya node provider setup` with `--yes` unless the user has seen the plan and agreed to it in this turn.** It changes IAM and makes a KMS key that costs about 1 US dollar a month. `--yes` also needs `--account <ID>` or `account_id` in `[providers.aws]`. After a `conflict` (exit `2`), report the line and do not run the tagging command in it by yourself: it hands a resource of somebody else to Kleya. There is no `teardown` command yet.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
   kleya node enroll studio --endpoint <64-HEX> --fingerprint <64-HEX> --node-kind macos
