@@ -185,10 +185,10 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 `kleya launch` executes post-bootstrap steps in deterministic order (waiting up to 15 minutes for enrollment and `kleya-noded` readiness unless `--no-wait-bootstrap` is set):
 
 1. Enroll and verify `kleya-noded` readiness (`cloud-init` ended without errors, and SSH masked/closed).
-2. Attach a Space if `--space <SPACE>` is given (default workspace `main`, which is then the only one that the Node [may change](spaces.md#what-a-node-may-change), default `--lease-mode strict`, 24-hour grant TTL).
+2. Attach a Space and mount it at `~/space/<SPACE>` if `--space <SPACE>` is given (default workspace `main`, which is then the only one that the Node [may change](spaces.md#what-a-node-may-change), default `--lease-mode strict`, 24-hour grant TTL).
 3. Apply persistent machine config if `--machine <FILE>` is given.
 4. Run a job snapshot if `--remote-job <FILE>` is given.
-5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY).
+5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 4 runs in its own directory.
 
 ```bash
 kleya launch --name worker \
@@ -332,7 +332,7 @@ kleya node harness dev -- codex exec -
 # Coding harness in PTY mode (merged output, raw terminal, SIGWINCH resize)
 kleya node harness dev --pty -- claude
 
-# Attach a Space automatically before starting the harness
+# Attach and mount a Space, and start the harness in its workspace
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 
 # Interactive login shell over PTY

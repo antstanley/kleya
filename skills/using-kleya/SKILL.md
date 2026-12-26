@@ -74,7 +74,7 @@ kleya node exec dev -- git status --short
 # Run a coding harness over pipes or a PTY (PTY requires a local terminal)
 kleya node harness dev -- codex exec -
 kleya node harness dev --pty -- claude
-kleya node harness dev --pty --space work --ws agent-1 -- claude
+kleya node harness dev --pty --space work --ws agent-1 -- claude   # runs in ws/agent-1 on the Node
 
 # Start a persistent detached session via a configured RemoteMachine TerminalAdapter (e.g. Rex)
 kleya node terminal dev -- claude
@@ -120,6 +120,8 @@ Commits made in a Space reach the other hosts by themselves, usually within a mi
 
 ```bash
 # Initialize and mount an encrypted S3/R2/Tigris/MinIO Space locally (default ~/space/<name>)
+# The last line names the author of commits, from --author-name/--author-email or the user's Git settings. If it says
+# `no author`, ask the user for a name and email and set `author_template` in ~/.config/kleya/spaces/work.json
 kleya space init work --bucket my-kleya-spaces --region eu-west-1
 kleya space mount work --ws main
 kleya space status work --json
@@ -130,8 +132,9 @@ kleya space ws list work --json
 kleya space ws flush work agent-1     # wait until every edit so far is in the bucket
 kleya space ws release work agent-1
 
-# Attach and mount a Space on a paired remote Node (mints a bounded SpaceGrant + ML-KEM-768 subkeys)
-kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
+# Attach a Space on a paired remote Node and mount it at ~/space/work there. --mountpoint names another place,
+# --no-mount mounts nothing. A Space that is mounted stays where it is
+kleya space attach work --node dev --ws agent-1 --grant-ttl-hours 24
 # A Node can change only the workspaces named with --ws (repeat it for more). --shared-write lets it change the
 # whole Space, with the branches, artifacts and shared/ of all hosts: use it only if the user asks for it.
 # Every attach replaces the last grant, so repeat all options
@@ -151,6 +154,7 @@ kleya space artifact get work ci/report.tar.zst ./report.tar.zst
 
 # Sync memory-only session credentials (interactive consent on stderr; requires TTY)
 kleya space creds sync work --preset github --preset agent --node dev
+# Runs in ws/main of the mount, with the synced credentials. Without `-- <cmd>` it opens a login shell
 kleya space exec work --ws main -- gh pr status
 kleya space creds revoke work --node dev
 
@@ -201,6 +205,7 @@ kleya space rotate-keys work
 - If a command says that access records are in conflict, show the message to the user before you run `rotate-keys`: a host may have had access that it should not have.
 - If a command names hosts that cannot get the new keys, show them to the user. Never add `--allow-undelivered` unless the user has seen which hosts get no keys.
 - If a command reports `unknown-key` again after two minutes, an access record may be lost. You may run `kleya space recover work --lost-record --dry-run`, which at most puts back a record that a host or this machine still has. Show its output to the user, above all the `undecided` lines. Never choose `--keep` or `--revoked` for a host yourself, and never run the command without `--dry-run` yourself: it removes every host from the Space, and only the user knows whom they had revoked.
+- `kleya space init` exits `2` if this host already has a Space of that name. Use `kleya space mount <name>`, or another name for a new Space. Never move or delete `<name>.json` or `<name>.key` in `~/.config/kleya/spaces/` to get past this without asking the user: without the key nobody can open the Space as its owner.
 - Never delete `~/.config/kleya/spaces/<name>.access`. If a message says that it cannot be used, show it to the user.
 - Exit `1` from `kleya space revoke` or `kleya space rotate-keys` means that the change is in force and a step named on stderr is left. Repeat the command, which is safe. Exit `1` from `recover --lost-record --dry-run` means that something is lost or cannot be opened, and nothing was changed.
 - `kleya node revoke --spaces --json` lists each Space under `spaces` with an `outcome`. Report every one that is not `revoked`, with its reason; a `not-listed` Node can still hold a grant. With exit `74` stdout is empty and stderr says the same. Do not run the `kleya space revoke` commands that it prints without asking.
@@ -277,7 +282,7 @@ Read `data.entries[].action` from `kleya update --check --json`: `replace` and `
 
 Update the workstation first, then each paired Node with `kleya node update`, before any other command to that Node. The files come from `bin_dir` and must be built for the Node, so a macOS workstation needs both flags for a Linux Node. The command waits up to four minutes for the Node to return and ends open sessions on it. If it exits `74`, read the reason: a refused binary changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe.
 
-If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
+If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, unless it was given `--no-watch`. `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
 
 If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache and files that are already in the bucket have made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
 

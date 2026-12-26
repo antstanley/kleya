@@ -117,7 +117,14 @@ async fn expire_grant(t: &mut Timed, daemon: &RunningDaemon) {
 /// Attach again, with `workspace` named in the request.
 async fn attach_with(t: &Timed, daemon: &RunningDaemon, name: Option<&str>) -> SpaceIpcResponse {
     let mut request = t.attach_request(&t.enroll(daemon).await);
-    if let SpaceIpcRequest::AttachGrant { workspace, .. } = &mut request {
+    if let SpaceIpcRequest::AttachGrant {
+        workspace,
+        headless,
+        ..
+    } = &mut request
+    {
+        // Without a mountpoint, it is mounted where it was.
+        *headless = false;
         *workspace = name.map(|name| WorkspaceName::new(name).unwrap());
     }
     send(daemon, &request).await
@@ -543,7 +550,7 @@ async fn a_workspace_outside_the_new_grant_is_stored_and_read_only() {
     t.write(&daemon, "edit.txt", b"1").await;
     // The kernel would write this back only after the workspace has become read-only.
     node.mounts.leave_dirty("agent-1", "dirty.txt", b"2");
-    let narrow = build_custom_attach_request(
+    let mut narrow = build_custom_attach_request(
         &t.auth,
         &t.enroll(&daemon).await,
         GrantRole::Writer,
@@ -551,6 +558,9 @@ async fn a_workspace_outside_the_new_grant_is_stored_and_read_only() {
         t.grant.0,
         t.grant.1,
     );
+    if let SpaceIpcRequest::AttachGrant { headless, .. } = &mut narrow {
+        *headless = false;
+    }
     assert_eq!(send(&daemon, &narrow).await, SpaceIpcResponse::Ok);
     assert_eq!(status(&daemon).await, (true, vec!["agent-1".into()]));
     let ipc_version = IPC_VERSION_V1;

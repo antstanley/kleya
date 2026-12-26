@@ -4,7 +4,7 @@
 //! `kleya-cli` links zero `aws-sdk-s3`, zero `redb`, and zero `space-nfs` crates.
 
 use crate::{
-    bindings::{read_bounded_file, read_private_secret_file, write_private_atomic, BindingStore},
+    bindings::{read_bounded_file, read_private_secret_file, BindingStore},
     bus::{
         ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
         KleyadBus,
@@ -12,7 +12,7 @@ use crate::{
     cap::map_core_error,
     clap_args::{
         KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceCredsCommand, SpaceDaemonCommand,
-        SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
+        SpaceScratchCommand, SpaceWsCommand,
     },
     envelope::{print_json_data, print_json_list},
     output, session,
@@ -32,15 +32,14 @@ use space_core::{
     access::AccessState,
     crypto::{
         random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_grant_at,
-        sign_space_manifest, AttachSubkeys, DecodedKeyEnvelope, HybridSigningKeyPair,
-        SpaceDomainKeys,
+        DecodedKeyEnvelope, HybridSigningKeyPair,
     },
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        AuthorIdentity, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope, KeyId,
-        KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope, KeyStoreKind, LeaseMode,
+        SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceName, WorkspaceName,
     },
 };
 use std::{
@@ -60,8 +59,11 @@ use zeroize::Zeroizing;
 
 mod access;
 mod artifact;
+mod author;
+pub(crate) mod enter;
 mod exec;
 mod grants;
+mod init;
 mod lost_record;
 mod node_access;
 mod owner;
@@ -100,103 +102,7 @@ pub async fn run_space(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     match action {
-        SpaceCommand::Init {
-            name,
-            bucket,
-            prefix,
-            endpoint_url,
-            region,
-            key_store,
-            key_selector,
-            vcs,
-            cache_max_gib,
-            no_commit_signing,
-            author_name,
-            author_email,
-        } => {
-            let space_name = parse_space_name(&name)?;
-            let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
-            let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
-            let envelope = signer.to_key_envelope(&master_key);
-            let space_id = signer.space_id();
-            let author_template = match (author_name, author_email) {
-                (Some(n), Some(e)) => {
-                    let a = AuthorIdentity {
-                        author_name: n,
-                        author_email: e,
-                    };
-                    a.validate().map_err(map_space_err)?;
-                    Some(a)
-                }
-                (None, None) => None,
-                _ => {
-                    return Err(Error::ConfigInvalid {
-                        reason: "--author-name and --author-email must be provided together".into(),
-                    });
-                }
-            };
-            let space_cfg = SpaceConfig {
-                space_name: space_name.clone(),
-                space_id,
-                bucket,
-                prefix,
-                endpoint_url,
-                region,
-                key_store: map_key_store_arg(key_store),
-                key_selector,
-                cache_max_gib,
-                commit_signing: !no_commit_signing,
-                credential_sources: cfg.credentials.clone(),
-                author_template,
-                hydration: None,
-            };
-            space_cfg.validate().map_err(map_space_err)?;
-            save_space_config(&space_cfg)?;
-            save_key_envelope(&space_cfg, &envelope)?;
-
-            if let Ok(spaced) = find_trusted_spaced(cfg) {
-                let vcs_mode = match vcs {
-                    VcsModeArg::Git => VcsMode::Git,
-                    VcsModeArg::Jj => VcsMode::Jj,
-                    VcsModeArg::Both => VcsMode::Both,
-                };
-                let domain_keys = SpaceDomainKeys::derive_from_master(&master_key, KeyId::FIRST);
-                let manifest = sign_space_manifest(
-                    &signer,
-                    &domain_keys,
-                    space_name.clone(),
-                    vcs_mode,
-                    now_unix()?,
-                    Vec::new(),
-                )
-                .map_err(map_space_err)?;
-                let subkeys = AttachSubkeys {
-                    domain_keys,
-                    root_public_key: signer.public_key().clone(),
-                    s3_credentials: None,
-                };
-                let req = WorkerRequest::Init {
-                    config: Box::new(space_cfg),
-                    manifest: Box::new(manifest),
-                    subkeys: Box::new(subkeys),
-                };
-                match invoke_spaced_worker(&spaced, &req, Some(cancel)).await? {
-                    WorkerResponse::Ok => {}
-                    WorkerResponse::Error { code, reason } => {
-                        return Err(map_space_ipc_error(code, space_name.as_str(), None, reason));
-                    }
-                    _ => {
-                        return Err(Error::Io(io::Error::other(
-                            "unexpected worker response to init",
-                        )));
-                    }
-                }
-            }
-            output::line(format_args!(
-                "initialized space '{space_name}' (space_id={space_id})"
-            ))?;
-            Ok(0)
-        }
+        SpaceCommand::Init(args) => init::run_init(args, cfg, cancel).await,
         SpaceCommand::Mount {
             name,
             mountpoint,
@@ -245,12 +151,14 @@ pub async fn run_space(
             ws,
             shared_write,
             mountpoint,
+            no_mount,
             lease_mode,
             grant_ttl_hours,
             site,
         } => {
             let options = |scope| AttachOptions {
                 mountpoint,
+                headless: no_mount,
                 scope,
                 lease_mode: Some(map_lease_mode(lease_mode)),
                 grant_ttl_hours,
@@ -266,7 +174,12 @@ pub async fn run_space(
             run_verify_commit(cfg, &name, &rev, json, cancel).await
         }
         SpaceCommand::SignCommit(args) => sign_commit::run(&args).await,
-        SpaceCommand::Exec { name, ws, argv } => exec::run_space_exec(&name, &ws, &argv).await,
+        SpaceCommand::Exec {
+            name,
+            ws,
+            no_watch,
+            argv,
+        } => exec::run_space_exec(&name, &ws, &argv, !no_watch).await,
         SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
         SpaceCommand::Recover {
             name,
@@ -677,7 +590,10 @@ enum AttachHost<'a> {
 
 /// What the operator wants to be attached there.
 pub(crate) struct AttachOptions {
+    /// `None` leaves the choice to the daemon.
     pub(crate) mountpoint: Option<String>,
+    /// Attach without a mount.
+    pub(crate) headless: bool,
     /// What the grant allows, and the workspace to attach.
     pub(crate) scope: Scope,
     /// `None` leaves a held workspace in its mode, and attaches another as `strict`.
@@ -692,6 +608,7 @@ impl AttachOptions {
     pub(crate) const fn to_enter(scope: Scope, site: Option<SiteLabel>) -> Self {
         Self {
             mountpoint: None,
+            headless: false,
             scope,
             lease_mode: None,
             grant_ttl_hours: GRANT_TTL_HOURS,
@@ -722,6 +639,7 @@ async fn mount_local_space(
     let mountpoint = std::path::absolute(mountpoint)?;
     let options = AttachOptions {
         mountpoint: Some(mountpoint.display().to_string()),
+        headless: false,
         scope: Scope::of_owner(workspace),
         lease_mode: Some(lease_mode),
         grant_ttl_hours: GRANT_TTL_HOURS,
@@ -977,6 +895,7 @@ fn build_attach_grant_request(
         mlkem768_ciphertext_b64: wrapped.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
         mountpoint: options.mountpoint.clone(),
+        headless: options.headless,
         workspace: options.scope.attached().cloned(),
         lease_mode: options.lease_mode,
     };
@@ -1433,56 +1352,6 @@ fn load_space_config_in(dir: &Path, name: &str) -> Result<SpaceConfig> {
     Ok(cfg)
 }
 
-/// Persist a validated [`SpaceConfig`] atomically with `0600` permissions.
-pub fn save_space_config(cfg: &SpaceConfig) -> Result<()> {
-    let dir = spaces_config_dir()?;
-    save_space_config_in(&dir, cfg)
-}
-
-fn save_space_config_in(dir: &Path, cfg: &SpaceConfig) -> Result<()> {
-    ensure_private_dir(dir)?;
-    cfg.validate().map_err(map_space_err)?;
-    let dest = dir.join(format!("{}.json", cfg.space_name));
-    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
-    write_private_atomic(dir, &dest, &bytes)
-}
-
-fn save_key_envelope(cfg: &SpaceConfig, env: &KeyEnvelope) -> Result<()> {
-    let dir = spaces_config_dir()?;
-    save_key_envelope_in(&dir, cfg, env)
-}
-
-fn save_key_envelope_in(dir: &Path, cfg: &SpaceConfig, env: &KeyEnvelope) -> Result<()> {
-    let bytes =
-        Zeroizing::new(serde_json::to_vec(env).map_err(|e| Error::Io(io::Error::other(e)))?);
-    match cfg.key_store {
-        KeyStoreKind::File => {
-            ensure_private_dir(dir)?;
-            let dest = dir.join(format!("{}.key", cfg.space_name));
-            write_private_atomic(dir, &dest, &bytes)
-        }
-        #[cfg(target_os = "macos")]
-        KeyStoreKind::MacosKeychain => {
-            let service = format!("dev.kleya.space.{}", cfg.space_name);
-            let account = cfg.space_id.to_hex();
-            security_framework::passwords::set_generic_password(&service, &account, &bytes)
-                .map_err(|e| {
-                    Error::Io(io::Error::other(format!("macOS keychain store failed: {e}")))
-                })
-        }
-        #[cfg(not(target_os = "macos"))]
-        KeyStoreKind::MacosKeychain => Err(Error::ConfigInvalid {
-            reason: "macos-keychain key store is only supported on macOS".into(),
-        }),
-        KeyStoreKind::WindowsCredentialManager | KeyStoreKind::Op => Err(Error::ConfigInvalid {
-            reason: format!(
-                "key store '{:?}' requires importing the KeyEnvelope into that store manually or using --key-store file",
-                cfg.key_store
-            ),
-        }),
-    }
-}
-
 fn unlock_key_envelope_in(dir: &Path, cfg: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
     let raw: Zeroizing<Vec<u8>> = match cfg.key_store {
         KeyStoreKind::File => {
@@ -1491,7 +1360,7 @@ fn unlock_key_envelope_in(dir: &Path, cfg: &SpaceConfig) -> Result<DecodedKeyEnv
         }
         #[cfg(target_os = "macos")]
         KeyStoreKind::MacosKeychain => {
-            let service = format!("dev.kleya.space.{}", cfg.space_name);
+            let service = init::keychain_service(&cfg.space_name);
             let account = cfg.space_id.to_hex();
             let data = security_framework::passwords::get_generic_password(&service, &account)
                 .map_err(|e| {
@@ -1810,7 +1679,8 @@ mod tests {
     }
     use kleya_core::sources::SessionSources;
     use space_core::access::AccessHeads;
-    use space_core::crypto::{open_attach_subkeys, MlKem768KeyPair};
+    use space_core::crypto::{open_attach_subkeys, MlKem768KeyPair, SpaceDomainKeys};
+    use space_core::model::KeyId;
 
     #[test]
     fn attach_grant_roundtrips_mlkem768_wrap_and_signature() -> Result<()> {
@@ -1819,7 +1689,6 @@ mod tests {
 
         let root = HybridSigningKeyPair::generate().unwrap();
         let master = [0x42u8; 32];
-        let env = root.to_key_envelope(&master);
         let space_cfg = SpaceConfig {
             space_name: SpaceName::new("demo").unwrap(),
             space_id: root.space_id(),
@@ -1835,8 +1704,8 @@ mod tests {
             author_template: None,
             hydration: None,
         };
-        save_space_config_in(&spaces_dir, &space_cfg)?;
-        save_key_envelope_in(&spaces_dir, &space_cfg, &env)?;
+        ensure_private_dir(&spaces_dir)?;
+        init::create_in(&spaces_dir, &space_cfg, &root.to_key_envelope(&master))?;
         assert_eq!(load_space_config_in(&spaces_dir, "demo")?, space_cfg);
 
         // Simulate remote kleya-spaced EnrollInfo.
@@ -1853,6 +1722,7 @@ mod tests {
         let current = owner.current_of(&AccessHeads::join(None, None, &[], &first))?;
         let options = AttachOptions {
             mountpoint: Some("/home/dev/space/demo".into()),
+            headless: false,
             scope: Scope::to_enter(None, false)?,
             lease_mode: Some(LeaseMode::Strict),
             grant_ttl_hours: 12,

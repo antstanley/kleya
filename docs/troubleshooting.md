@@ -241,9 +241,13 @@ fuser -vm ~/space/work    # Linux
 
 The last `kleya space attach` did not name it. Repeat the command with a `--ws` for each workspace that the Node is to change. Nothing is lost: the Node has stored the edits or [kept them](spaces.md#what-a-node-may-change).
 
+### `the directory ... is not empty, and a mount would hide what is in it`
+
+Something has written to the directory while the Space was not mounted there, for example an agent that went on after its grant had expired. Look at the files, move what you need elsewhere, and repeat the command.
+
 ### A Space is no longer mounted
 
-Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint`. For a Space on a Node, run `kleya space attach <NAME> --node <HANDLE>` with a `--ws` for each workspace that the Node had, or with `--shared-write` if it had that. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
+Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint`. For a Space on a Node, which is mounted at the same place again, run `kleya space attach <NAME> --node <HANDLE>` with a `--ws` for each workspace that the Node had, or with `--shared-write` if it had that. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
 
 A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
 
@@ -304,6 +308,17 @@ If `restore` exits `74`, its message says what is missing: the restored files ar
 ### `Ref was in a conflicted state from the last import`
 
 Two hosts have changed a branch, and `jj git export` does not write it until you have imported. Nothing is lost. Run `jj git import`, set the bookmark again and export. See [Merging a branch that has diverged](spaces.md#merging-a-branch-that-has-diverged).
+
+## `this host already has a Space` (exit `2`)
+
+`kleya space init` found a configuration (`<name>.json`), a root key (`<name>.key`), an access record (`<name>.access`) or, on macOS, a keychain item of the service `dev.kleya.space.<name>`. It names what it found and has changed nothing. A symbolic link counts too, even if it leads nowhere.
+
+- **You want to use that Space:** run `kleya space mount <name>`.
+- **You want other settings:** edit `~/.config/kleya/spaces/<name>.json`.
+- **You want a new Space:** choose another name.
+- **An earlier `init` did not finish**, for example because the bucket could not be reached or `kleya-spaced` was not installed: correct that, move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` refuses the prefix in that case, so put both files back. A key in the macOS keychain cannot be moved like this: choose another name.
+- **`<name>.json` is missing or cannot be used:** put a good copy of it back to use the Space.
+- **The root key is not where `<name>.json` says:** put your copy of the key back. A symbolic link does not count as a key. If an earlier `init` was interrupted before it stored a key, there is none to lose: move `<name>.json` to another directory and repeat `init`.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
@@ -458,7 +473,7 @@ The Space was created by an earlier release, whose records this release cannot r
 
 1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
 2. Update `kleya` and `kleya-spaced`.
-3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. The old name would replace the old Space's root key, and a prefix that already has a manifest is refused.
+3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. `init` refuses the old name while this machine has the old Space's files, and a prefix that already has a manifest.
 4. Mount the new Space and copy your work in.
 
 ## Exit code `76` (`RevokeNotAcknowledged`)

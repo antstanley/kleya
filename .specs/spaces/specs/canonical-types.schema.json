@@ -1365,7 +1365,8 @@
             "grant": { "$ref": "#/$defs/SpaceGrant" },
             "mlkem768_ciphertext_b64": { "type": "string", "minLength": 1452, "maxLength": 1452 },
             "sealed_subkeys_b64": { "type": "string", "minLength": 1 },
-            "mountpoint": { "type": ["string", "null"], "minLength": 1 },
+            "mountpoint": { "type": ["string", "null"], "minLength": 1, "description": "Without it and without headless, the Space is mounted where it was before on this host, or else at ~/space/<name> of the user who runs the daemon." },
+            "headless": { "type": "boolean", "default": false, "description": "Attach without a mount. True together with a mountpoint is invalid." },
             "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
             "lease_mode": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/LeaseMode" }] }
           }
@@ -1612,7 +1613,7 @@
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "state"], "properties": { "kind": { "const": "ws-lease" }, "state": { "$ref": "#/$defs/WorkspaceLeaseState" } } },
-        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } }, "mountpoint": { "type": "string", "pattern": "^/", "maxLength": 4096, "description": "Absent if the Space is not mounted." } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
       ]
     },

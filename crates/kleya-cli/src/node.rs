@@ -529,7 +529,15 @@ async fn set_up_node(
         }
     }
     if args.connect {
-        return run_node_shell(cfg, binding, false, cancel).await;
+        let Some(space) = args.space.as_deref() else {
+            return run_node_shell(cfg, binding, false, cancel).await;
+        };
+        let shell = space::enter::remote_argv(space, args.ws.as_deref(), &[])?;
+        let mode = RunMode {
+            pty: true,
+            ignore_readiness: false,
+        };
+        return run_node_exec(cfg, binding, shell, mode, cancel).await;
     }
     Ok(0)
 }
@@ -618,7 +626,10 @@ pub async fn run_node(
             site,
             argv,
         } => {
-            let argv = RemoteArgv::new(argv)?;
+            let argv = match space_opt.as_deref() {
+                Some(space) => space::enter::remote_argv(space, ws.as_deref(), &argv)?,
+                None => RemoteArgv::new(argv)?,
+            };
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             if let Some(space_name) = space_opt.as_deref() {
                 let scope = Scope::to_enter(ws.as_deref(), shared_write)?;
