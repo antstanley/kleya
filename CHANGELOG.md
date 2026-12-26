@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-**You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
+**You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. `kleya space store move <name>` moves a store that exists, with every edit in it, to the place that the configuration names. It deletes the old store only after it has compared the copy. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
 
 **Breaking change.** `XDG_STATE_HOME` no longer moves the local store of a Space. `store_dir` under `[spaces]` in `config.toml` does. If you have set the variable for `kleya`, also in a shell function or alias:
 
@@ -14,7 +14,7 @@
    store_dir = "/Volumes/usb/state/kleya/spaces"
    ```
 
-3. Run `kleya space mount <name>`. It goes on with the store where it is, and `kleya` no longer needs the variable.
+3. Run `kleya space mount <name>`. It goes on with the store where it is, and `kleya` no longer needs the variable. To move the store elsewhere, change the line and run `kleya space store move <name>`.
 
 If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again.
 

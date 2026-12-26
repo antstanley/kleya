@@ -50,10 +50,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Bring a repository into a Space and check out workspaces](changes/2026-12-26-space_repository.md)
 - [Give Space commands a profile, a quiet log and complete answers](changes/2026-12-26-space_command_output.md)
 - [Start an agent on a Node in one step](changes/2026-12-26-node_agents.md)
-- [Choose where the local store of a Space lies, and move it](changes/2026-12-26-local_store_location.md)
 
 ### Merged
 
+- [Choose where the local store of a Space lies, and move it](changes/merged/2026-12-26-local_store_location.md)
 - [Durable Spaces edits](changes/merged/2026-12-23-spaces_durability.md)
 - [Parallel, adaptive and configurable Spaces hydration](changes/merged/2026-12-23-spaces_hydration.md)
 - [Publish shared Spaces data between hosts](changes/merged/2026-12-23-spaces_shared_publication.md)

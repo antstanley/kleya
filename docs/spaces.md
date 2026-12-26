@@ -803,13 +803,29 @@ store_dir = "~/kleya-stores"
 
 Create the directory yourself, and mount the Space. Kleya creates only the directory of the Space in it, so that a mistyped path or a disk that is not connected makes no store on the wrong disk. The disk must have APFS on macOS, and ext4 or XFS on Linux. FAT, exFAT, network file systems and `tmpfs` are refused, because the store relies on what they lack. The rest of what Kleya keeps for a Space, such as its lock and its keys, stays in `~/.config/kleya/spaces/`.
 
-**Changing the line does not move a store.** Kleya remembers where the store is. If the configuration names another place, or no longer names one, `kleya space mount` exits `2`, names both places and changes nothing. That is also so for a mounted Space whose grant you want to renew. `kleya space status` shows the place as `store_dir=`, and `configured_store_dir=` beside it if the two differ. Without a store, for example after a clean `kleya space unmount`, the next mount makes one at the place that the line names.
+**To move a store that exists,** change the line, unmount the Space and run `kleya space store move`. It takes no path, because the line names the place. To go back to the default place, remove the line and do the same.
+
+```bash
+kleya space unmount work --offline
+kleya space store move work
+kleya space mount work
+```
+
+Edits that are not in the bucket move with the store, also stashes and quarantines, so `--offline` loses nothing. Kleya copies the store, reads the copy back from the disk and compares it, and deletes the old store only then. The new disk needs room for the whole store without its chunk cache, which is fetched again. If the command is interrupted or the computer crashes, one whole store is left and counts. Repeat the command to finish. If the Space is still mounted, the command exits `2` and shows the three commands with the options of your mount.
+
+**Changing the line alone does not move a store.** Kleya remembers where the store is. If the configuration names another place, or no longer names one, `kleya space mount` exits `2`, names both places and changes nothing. That is also so for a mounted Space whose grant you want to renew. `kleya space status` shows the place as `store_dir=`, and `configured_store_dir=` beside it if the two differ. Without a store, for example after a clean `kleya space unmount`, the next mount makes one at the place that the line names.
 
 **Connect the disk before you mount.** If it is not there, every command says so and nothing is created elsewhere. If it has another path now, change `store_dir` to that path. If it is lost, `kleya space unmount work --discard` gives the store up, with every edit that was only there. If you unplug the disk while the Space is mounted, programs get `Input/output error`. Connect it, run `kleya space unmount work --offline`, and mount again.
 
 **Who can read the disk.** File contents, names and attributes are encrypted. The name and ID of the Space, and the number, sizes and times of the encrypted files, are not. macOS lets every user of the Mac change the files on an external disk unless you turn ownership on, and `mount` tells you when that is so. The others still cannot read what is encrypted, but they can delete it, with edits that are nowhere else. `sudo diskutil enableOwnership /Volumes/usb` changes that.
 
-**On a Node**, the line belongs in `~/.config/kleya/config.toml` of the Node, not of your own machine.
+**On a Node**, the line belongs in `~/.config/kleya/config.toml` of the Node, not of your own machine, and counts only after a command there. For an instance volume at `/mnt/fast`, for example:
+
+1. In `kleya connect`, create a directory such as `/mnt/fast/kleya` that belongs to the user of the daemons, and name it as `store_dir` in that file.
+2. If the Space is attached, run `kleya space unmount <name> --offline` there. Then run `kleya space store move <name>`, also if the Space was never attached on this Node.
+3. Attach the Space from your machine, again if it was attached before.
+
+What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket. The Space then says that its store is not there, and `kleya space unmount <name> --discard` on the Node gives it up.
 
 ### When the grant expires
 

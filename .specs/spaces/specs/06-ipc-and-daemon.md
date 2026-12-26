@@ -25,6 +25,7 @@ kleya space ws list <name> [--json]
 kleya space attach <name> --node <handle> (--ws <ws>... | --shared-write [--ws <ws>])
                    [--mountpoint <path>] [--lease-mode strict|optimistic]
                    [--grant-ttl-hours <hours>] [--site <label>]
+kleya space store move <name> [--json]
 kleya space scratch <path|clean> <name>
 kleya space artifact publish <name> <file> [--key <relpath>]
 kleya space artifact list <name> [--json]
@@ -71,7 +72,7 @@ to move it there:      kleya space store move work
 to leave it there:     set spaces.work.store_dir to '/Users/me/.config/kleya/spaces'
 ```
 
-The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is mounted, the message says until when its grant lasts, and gives the commands to [unmount it first](../../changes/2026-12-26-local_store_location.md). `unmount` compares nothing, so a Space can always be unmounted.
+The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is mounted, the message says until when its grant lasts, and gives the commands to [unmount it first](05-loopback-nfs-and-recovery.md#moving-the-local-store). `unmount` compares nothing, so a Space can always be unmounted.
 
 **A new store.** If there was no store before the attach, `mount` says on stderr where it was made once the Space is mounted, with the volume, so that a mistyped path or a disk that is not connected is noticed. It asks nothing. The second line is printed only if no place was recorded for the Space on this host before:
 
@@ -92,7 +93,41 @@ It names `spaces.<name>.store_dir` instead if `spaces.store_dir` is set to somet
 
 `gc` and `recover` need the lease marks and start no daemon that takes them over. So they also exit `2` while there is a `lease-marks.json` at the place that the setting names, with or without the variable, and name `kleya space store move work` as the command to run first. That takes the place over without a mount.
 
+**`store move`** moves the local store of the Space on this host to the place that the configuration names, with every edit in it ([Moving the local store](05-loopback-nfs-and-recovery.md#moving-the-local-store)). It takes no path. The Space must not be mounted. `kleya` starts the daemon if none runs, and leaves it running for the next mount. The command asks nothing, because nothing can be lost: the old store is deleted only once the new one is complete, compared and in use.
+
+```text
+$ kleya space unmount work --offline
+$ kleya space store move work
+copying 12.4 GiB from '/Users/me/.config/kleya/spaces/work' to '/Volumes/usb/kleya/work' (volume '/Volumes/usb', apfs, 1.6 TiB free)
+this volume ignores owners: other users of this computer can delete or replace the files there, but not read their content; `sudo diskutil enableOwnership '/Volumes/usb'` changes that
+copied 3.1 of 12.4 GiB
+comparing the copy
+the local store of space 'work' is at '/Volumes/usb/kleya/work'
+$ kleya space mount work
+```
+
+The last line of the move goes to stdout and everything else to stderr, with a line of progress every `STORE_MOVE_PROGRESS_SECONDS`, also while it compares (`compared 3.1 of 12.4 GiB`), checks (`looking at both places`) and deletes (`deleting what does not count any more`). A move that is over within the first answer prints only the last line and any remark on the volume. If the store is where the configuration says, only the last line is printed. Without a store the command records the place and prints `space 'work' has no local store on this host; the next mount makes it at '/Volumes/usb/kleya/work'`. `--json` emits `JsonData` with `space_name`, `store_dir`, `copied_bytes` (`0` if nothing was copied) and `leftover`, which is the path of an old store that could not be deleted, or `null`.
+
+| Outcome | Exit |
+|---|---|
+| The store is at the new place, or was there already. An old store that could not be deleted is a warning | `0` |
+| The Space is mounted or suspended and the setting names another place, the present place is missing, there are two stores, or the new place fails a check. Nothing has changed | `2` |
+| A workstation has neither a configuration nor a state directory for the Space | `3` |
+| Copying or comparing failed, there is too little room, or another move is under way. The old store counts | `74` |
+| The record was replaced but could not be synced. Both stores are kept, and the message names both. Repeating the command settles it | `74` |
+| Interrupted. The old store counts and the copy is deleted. If the new one counted already, the command finishes with `0` | `130` |
+
+Repeating the command after any of these is safe. After an interruption the copy begins again.
+
 `kleya space status` shows the place as `store_dir=`, and `--json` as `store_dir`. If the configuration names another one, it also shows `configured_store_dir=`, and stderr has the command that moves the store. `--json` always has `configured_store_dir`. If the place is missing, the command fails with the [message](05-loopback-nfs-and-recovery.md#place-of-the-local-store) that says so, with or without a running daemon.
+
+**On a Node** nothing creates a `config.toml`. `RemoteMachine` cannot write one, because it refuses files in `.config/kleya/`, and the setting of the controller is not sent, because it names a disk of another machine. To use an instance volume, for example:
+
+1. In `kleya connect` or `kleya node exec`, create a directory on the volume that belongs to the user of the daemons, and write `store_dir` into `~/.config/kleya/config.toml` of that user.
+2. Run `kleya space store move <name>` there, also if the Space was never attached on that Node. That records the place in `/var/lib/kleya/spaces/<name>/store-location.json`, where the units and `kleyad` find it. If the Space is attached, run `kleya space unmount <name> --offline` first.
+3. Attach the Space from the controller, again if it was attached before, because an unmount takes the grant away.
+
+`kleya space attach --node` and `kleya launch --space` go by the record of the Node. If its configuration was changed and nothing was moved, they go on with the store that counts, and only `kleya space status` on the Node shows the difference. What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket. The place is then missing, and `kleya space unmount <name> --discard` on the Node gives it up.
 
 **`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
 
@@ -488,7 +523,10 @@ released workspace 'agent-1'
 - *Deliver keys through the store.* **Do not require the operator to reach each host.** Agents are often offline or behind a `kleyad` that the operator's machine cannot reach at that moment.
 - *Exit `1` for a change with steps left.* **Do not reuse `76` or `74`.** `76` belongs to `kleya node revoke`, and `74` would suggest that the member still has access.
 - *Revoking with the Node.* **`kleya node revoke` offers to do the same for each Space in which the Node is a live member, and `kleya terminate` does not.** It asks because this interrupts the member's work and may ask for the root key, and `--spaces` agrees in advance. `kleya terminate` ends the machine that holds the grant, after its Spaces have unmounted there. If the machine may have been copied, revoke the Node first or run `kleya space revoke`, which accepts any endpoint ID later too.
+- *A command for the move, without a path.* **`store move` goes to the place that the configuration names.** A path on the command line would be a second place to say the same, and the next mount would stop because the two differ.
 - *Say it, do not ask.* **`mount` prints where a new store is made.** A question before every first mount would hold up scripts and everybody who never moves a store. What it would protect is an old store below `XDG_STATE_HOME`, which stays whole and can be [taken over](05-loopback-nfs-and-recovery.md#a-store-of-an-earlier-version) later.
+- *Unmount by hand.* **`store move` refuses a mounted Space instead of unmounting it.** The mount needs the root key and the options of the user again, and a command that fails between the two would leave a Space unmounted that nobody wanted to unmount.
+- *Leave the daemon running.* **`store move` does not end the daemon that it has started.** Another `kleya space mount` may use it by then, and ending it would unmount that.
 
 **Open questions**
 

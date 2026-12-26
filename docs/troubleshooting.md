@@ -424,7 +424,7 @@ The encrypted local store of the Space on this host is damaged, was made by anot
 [`store_dir`](spaces.md#put-the-local-store-on-another-disk) was added, changed or removed, or this command has read another configuration file. The store exists at another place, and Kleya does not begin a second one. Nothing was mounted or changed. The message has both places and the file.
 
 - To go on with the store where it is, set `store_dir` to the directory that the last line of the message names.
-- To have it elsewhere, set `store_dir` back, mount the Space and unmount it without `--offline`. If everything is in the bucket, that deletes the store. Then change `store_dir` and mount again, which makes a new store there.
+- To move it to the place that the configuration names, run the command that the message shows, `kleya space store move <NAME>`. If the Space is mounted, unmount it first with `kleya space unmount <NAME> --offline`. Every edit [moves with the store](spaces.md#put-the-local-store-on-another-disk).
 
 ### `the local store of space '...' is at '...', which is not there`
 
@@ -444,7 +444,7 @@ If the message says that the directory in `XDG_STATE_HOME` does not exist, conne
 
 ### A Space has two local stores
 
-An earlier version of Kleya made a second store, or somebody has copied one. Both may have edits, so Kleya uses neither until only one is left. Follow the steps in the message. They set one store aside, bring the other into the bucket, and go on with the first. Do not delete either.
+An earlier version of Kleya made a second store, or somebody has copied one. Both may have edits, so Kleya uses neither until only one is left. Follow the steps in the message. They set one store aside, bring the other into the bucket, and go on with the first, some of them with `kleya space store move`. Do not delete either.
 
 ### A directory cannot be used for the local store
 

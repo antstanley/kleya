@@ -1390,6 +1390,23 @@
             }
           }
         },
+        {
+          "type": "object",
+          "description": "Begin, follow or cancel a move of the local store.",
+          "required": ["ipc_version", "kind", "dir"],
+          "additionalProperties": false,
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "move-store" },
+            "dir": {
+              "type": ["string", "null"],
+              "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+              "maxLength": 1024,
+              "description": "store_dir of the configuration for this Space, with ~/ expanded. null without a setting, which means the default place."
+            },
+            "cancel": { "type": "boolean", "default": false }
+          }
+        },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-flush" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "list-artifacts" }, "after": { "$ref": "#/$defs/ArtifactKey", "description": "Key of the last file that the client knows. Without it, the listing begins." } } },
@@ -1713,6 +1730,23 @@
             "was_recorded": { "type": "boolean", "description": "Whether this host had a record or a store before the request." },
             "taken_over": { "type": "boolean", "description": "Whether this request took over what an earlier version has left." },
             "volume": { "$ref": "#/$defs/StoreVolume", "description": "The volume of store_dir. Absent if the state is differs." }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Answer to move-store.",
+          "required": ["kind", "state", "store_dir", "done_bytes", "total_bytes"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "store-move" },
+            "state": {
+              "enum": ["checking", "copying", "comparing", "deleting", "done", "cancelled"]
+            },
+            "store_dir": { "type": "string", "minLength": 1, "description": "The place that counts now." },
+            "done_bytes": { "type": "integer", "minimum": 0 },
+            "total_bytes": { "type": "integer", "minimum": 0 },
+            "volume": { "$ref": "#/$defs/StoreVolume", "description": "The volume of the new place. Absent until it is checked." },
+            "leftover": { "type": "string", "minLength": 1, "description": "Path of an old store that could not be deleted." }
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } } } },

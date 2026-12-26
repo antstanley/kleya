@@ -411,6 +411,24 @@ Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased
 
 `store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
 
+### `kleya space store move`
+
+```text
+kleya space store move <NAME> [--json]
+```
+
+Moves the [local store](spaces.md#put-the-local-store-on-another-disk) of the Space on this host to where `store_dir` in the configuration says, with every edit in it. The Space must not be mounted. The old store is deleted only after the new one was compared with it and is in use. Without a store, the command records the place for the next mount.
+
+The place goes to stdout, and progress to stderr. `--json` prints `space_name`, `store_dir`, `copied_bytes` and `leftover`, which is the path of an old store that could not be deleted, or `null`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | The store is where the configuration says |
+| `2` | The Space is mounted, the place of the store is not there, there are two stores, or the new place is not suitable. Nothing was changed |
+| `3` | This host does not know the Space |
+| `74` | Copying or comparing failed, there is too little room, or another move is under way. The old store counts, unless the message says that both were kept. Repeat the command |
+| `130` | Interrupted. The old store counts, and the copy is deleted |
+
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
 | State | Meaning |
