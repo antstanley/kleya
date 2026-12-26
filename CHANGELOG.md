@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+`kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
+
+**Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there.
+
 ## v0.1.0-rc.8
 
 **`kleya update` now updates every Kleya binary you have installed.** It looked for `kleyad`, `kleya-noded` and `kleya-spaced` under archive names that releases do not use, left them unchanged and reported success. It now finds them, compares each by its own version, and replaces them even if `kleya` itself is current. All new binaries are verified and tried before the first is replaced, `kleya` last. A release that lacks an installed binary is refused with exit status 74, and nothing is replaced. **A `kleya` from an earlier release cannot find these archives, so run `kleya update` a second time after updating from it.**

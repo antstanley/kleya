@@ -178,6 +178,16 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
 - **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
 
+### `this machine cannot mount a Space`
+
+`kleya space mount` exits with status 2 and signs no grant if a mount can never succeed on this Linux machine. The message gives the reason:
+
+- **`the host does not allow CAP_SYS_ADMIN`** or **`Operation not permitted`:** you are in a container or a user namespace. Mount the Space on its host instead.
+- **`the host does not allow new privileges (NoNewPrivs)`:** `kleya-spaced` was started from a sandbox, in which `sudo` does not work. Start it from an ordinary shell.
+- **`Protocol not supported`:** the kernel has no NFSv3 client. Some distributions have it in a separate package of kernel modules.
+
+`kleya-spaced` keeps this answer as long as it runs. Once you have removed the cause, run `kleya space daemon stop <SPACE>` and mount again.
+
 ### Programs or `sync` hang after a Space was unmounted by force
 
 If a program still had files of the Space open, Linux can go on waiting for the mount on its behalf. The program then cannot be killed, and every `sync` on the host hangs. Kleya prevents this if it may. If it could not, `kleya space unmount`, `mount` and `status` say `programs still use files of the mount that was removed from ...` with the command that ends the wait:

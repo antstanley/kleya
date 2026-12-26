@@ -3,10 +3,14 @@
 use async_trait::async_trait;
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
-use space_core::{model::SpaceName, Result, SpaceError};
+use space_core::{
+    model::{MountSupport, SpaceName},
+    Result, SpaceError,
+};
 use space_nfs::{
     force_unmount_space, is_space_left_mounted, is_space_mounted, locate_mountpoint, mount_space,
-    prepare_mountpoint, unmount_space, MountRequest, NfsAddress, NfsEndpoint, OwnMount, StuckMount,
+    prepare_mountpoint, try_mounting, unmount_space, MountRequest, NfsAddress, NfsEndpoint,
+    OwnMount, StuckMount,
 };
 use std::{
     fs::File,
@@ -15,11 +19,20 @@ use std::{
     time::Duration,
 };
 
+/// Directory below the runtime directory in which it is tried whether the host can mount.
+const MOUNT_TRIALS_DIR: &str = "mount-trials";
+
 /// Mount commands and write-back of one host. Tests replace them.
 #[async_trait]
 pub trait OsMounts: Send + Sync {
     /// Where the server of a mount listens. `run_dir` is the private runtime directory.
     fn endpoint(&self, run_dir: &Path, space: &SpaceName) -> Result<NfsEndpoint>;
+
+    /// Find out whether this host can mount a Space. `run_dir` is the private runtime directory.
+    async fn mount_support(&self, run_dir: &Path, space: &SpaceName) -> MountSupport {
+        let _ = (run_dir, space);
+        MountSupport::Yes
+    }
 
     /// Get `mountpoint` ready for a mount of `space`, and return the path to mount and later
     /// unmount.
@@ -86,6 +99,11 @@ impl OsMounts for SystemMounts {
         kleya_ipc::ensure_private_dir(&dir)
             .map_err(|err| SpaceError::Io(io::Error::other(err.to_string())))?;
         Ok(NfsEndpoint::UnixSocket(dir.join(format!("{space}.sock"))))
+    }
+
+    /// Two daemons of one user can ask at once, so each tries at a directory of its own.
+    async fn mount_support(&self, run_dir: &Path, space: &SpaceName) -> MountSupport {
+        try_mounting(space, &run_dir.join(MOUNT_TRIALS_DIR).join(space.as_str())).await
     }
 
     /// The path has no symbolic links, so that a changed link cannot hide a mount.

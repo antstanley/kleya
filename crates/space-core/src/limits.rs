@@ -427,6 +427,10 @@ pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 pub const REFUSED_QUARANTINES_MAX: usize = 16;
 /// Longest reason in an answer about a quarantine, in characters.
 pub const QUARANTINE_REASON_CHARS_MAX: usize = 256;
+/// Longest reason why a host cannot mount a Space, in characters.
+pub const MOUNT_REASON_CHARS_MAX: usize = 1_024;
+/// Limit on the trial whether a host can mount a Space, in seconds.
+pub const COPY_PROBE_TIMEOUT_SECONDS: u64 = 5;
 /// Files that the answer to a restore lists, in bytes of JSON (32 KiB).
 pub const RESTORED_PATHS_BYTES_MAX: usize = 32_768;
 /// Decimal digits of the largest epoch.

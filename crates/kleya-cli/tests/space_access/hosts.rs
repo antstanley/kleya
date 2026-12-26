@@ -12,8 +12,8 @@ use kleya_ipc::{
 use node_core::NodeFrame;
 use serde_json::json;
 use space_core::model::{
-    KeyId, LeaseMode, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-    WorkspaceName,
+    KeyId, LeaseMode, MountSupport, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
+    SpaceIpcResponse, WorkspaceName,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -467,4 +467,51 @@ async fn say_ready(streams: &PrivateUnixListener) {
     assert!(matches!(asked, NodeFrame::Check));
     let ready = NodeFrame::Ready { ready: true };
     write_frame(&mut stream, &ready).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_can_never_mount_gets_no_grant() {
+    let bench = Bench::new().await;
+    let mut alice = bench.member().await;
+    let nothing = || async {};
+    alice.mount_support = Some(MountSupport::impossible("no client\u{1b}[31m\nhere"));
+    let (out, grants) = mount(&bench, &alice, 0, nothing).await;
+    let out = out.exits(2);
+    assert_eq!(grants.len(), 0);
+    assert!(out
+        .stderr
+        .contains("this machine cannot mount a Space: no client"));
+    assert!(!out.stderr.contains('\u{1b}'), "{}", out.stderr);
+    // The daemon keeps its answer, so whoever has repaired the machine has to end it.
+    assert!(out.stderr.contains("kleya space daemon stop alpha"));
+    // What is not known, or not said, is for the mount itself to find out.
+    for support in [
+        None,
+        Some(MountSupport::Yes),
+        Some(MountSupport::failed("late")),
+    ] {
+        alice.mount_support = support;
+        let (out, grants) = mount(&bench, &alice, 0, nothing).await;
+        assert_eq!((out.exits(0).code, grants.len()), (Some(0), 1));
+    }
+    // A reply that breaks the protocol is no answer.
+    alice.mount_support = Some(MountSupport::Impossible {
+        reason: String::new(),
+    });
+    let (out, grants) = mount(&bench, &alice, 0, nothing).await;
+    assert_eq!((out.exits(74).code, grants.len()), (Some(74), 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_cannot_mount_is_attached_as_before() {
+    let bench = Bench::new().await;
+    let mut alice = bench.member().await;
+    alice.mount_support = Some(MountSupport::impossible("no client"));
+    let args = [
+        "space", "attach", "alpha", "--node", "box-1", "--ws", "main",
+    ];
+    let (out, asked) = FakeNode::new(not_attached())
+        .run(&bench, &alice, &args)
+        .await;
+    assert_eq!((out.exits(0).code, asked.grants.len()), (Some(0), 1));
 }
