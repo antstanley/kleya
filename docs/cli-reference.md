@@ -377,6 +377,8 @@ kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|o
 
 Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
 
+The local store is where [`store_dir`](spaces.md#put-the-local-store-on-another-disk) in the configuration says. If a store exists elsewhere, or its disk is not there, the command exits `2` before it asks for a key, and changes nothing. When it makes a new store, it says on stderr where.
+
 | Flag | Default | Description |
 |---|---|---|
 | `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory |
@@ -394,7 +396,7 @@ kleya space unmount <NAME> [--force] [--offline] [--discard [--yes]]
 |---|---|---|
 | `--force` | Off | Unmount even if the mountpoint is busy or a flush fails |
 | `--offline` | Off | Skip the flush and the lease release |
-| `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete |
+| `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete. If the disk with the store is not there, gives the store up instead |
 | `--yes` | Off | Do not ask. Only with `--discard` |
 
 Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
@@ -406,6 +408,8 @@ kleya space status <NAME> [--json]
 ```
 
 Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept.
+
+`store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
 
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
@@ -834,7 +838,7 @@ kleya-spaced worker
 kleya-spaced revision
 ```
 
-- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
+- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`, or where `<state_dir>/<space>/store-location.json` says. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
 - `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 

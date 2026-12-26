@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+**You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
+
+**Breaking change.** `XDG_STATE_HOME` no longer moves the local store of a Space. `store_dir` under `[spaces]` in `config.toml` does. If you have set the variable for `kleya`, also in a shell function or alias:
+
+1. Before the update, run `kleya space unmount <name> --offline` for each Space, with the variable set as usual.
+2. After the update and **before the first mount**, add these lines to `~/.config/kleya/config.toml`, with the value of the variable in place of `/Volumes/usb/state`:
+
+   ```toml
+   [spaces]
+   store_dir = "/Volumes/usb/state/kleya/spaces"
+   ```
+
+3. Run `kleya space mount <name>`. It goes on with the store where it is, and `kleya` no longer needs the variable.
+
+If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again.
+
 ## v0.1.0-rc.8
 
 **`kleya update` now updates every Kleya binary you have installed.** It looked for `kleyad`, `kleya-noded` and `kleya-spaced` under archive names that releases do not use, left them unchanged and reported success. It now finds them, compares each by its own version, and replaces them even if `kleya` itself is current. All new binaries are verified and tried before the first is replaced, `kleya` last. A release that lacks an installed binary is refused with exit status 74, and nothing is replaced. **A `kleya` from an earlier release cannot find these archives, so run `kleya update` a second time after updating from it.**

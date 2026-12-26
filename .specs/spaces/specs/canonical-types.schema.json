@@ -1374,6 +1374,22 @@
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline", "discard"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" }, "discard": { "type": "boolean" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-attach" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "mode": { "$ref": "#/$defs/LeaseMode", "description": "Without it, the mode with which the Space was last mounted or attached on this host." }, "takeover": { "type": "boolean", "default": false } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-lease" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        {
+          "type": "object",
+          "description": "Compare the setting with the record, and use the place that it names if no store has to be moved for that.",
+          "required": ["ipc_version", "kind", "dir"],
+          "additionalProperties": false,
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "use-store-dir" },
+            "dir": {
+              "type": ["string", "null"],
+              "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+              "maxLength": 1024,
+              "description": "store_dir of the configuration for this Space, with ~/ expanded. null without a setting, which means the default place."
+            }
+          }
+        },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-flush" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "list-artifacts" }, "after": { "$ref": "#/$defs/ArtifactKey", "description": "Key of the last file that the client knows. Without it, the listing begins." } } },
@@ -1396,6 +1412,66 @@
           }
         }
       ]
+    },
+    "StorePlace": {
+      "description": "A place for the local store of one Space: the default one, or one that the user has chosen.",
+      "oneOf": [
+        { "const": "default" },
+        {
+          "type": "object",
+          "required": ["path", "place_id"],
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
+              "maxLength": 1024,
+              "description": "Absolute path of <dir>/<space> in UTF-8, without symbolic links. At most 1024 bytes."
+            },
+            "place_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          }
+        }
+      ]
+    },
+    "StoreLocation": {
+      "description": "Plaintext store-location.json in the state directory of a Space.",
+      "type": "object",
+      "required": ["version", "current"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "current": { "$ref": "#/$defs/StorePlace" },
+        "leftover": {
+          "$ref": "#/$defs/StorePlace",
+          "description": "A place where nothing counts and that is to be deleted. Absent if there is none."
+        },
+        "takeover": {
+          "$ref": "#/$defs/StorePlace",
+          "description": "A place of an earlier version that is being taken over. It is never deleted. Absent if there is none."
+        }
+      }
+    },
+    "StorePlaceMarker": {
+      "description": "Plaintext place.json in a chosen place.",
+      "type": "object",
+      "required": ["version", "place_id"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "place_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+      }
+    },
+    "StoreVolume": {
+      "type": "object",
+      "description": "The volume on which a place lies.",
+      "required": ["mountpoint", "file_system", "available_bytes", "ignores_owners"],
+      "additionalProperties": false,
+      "properties": {
+        "mountpoint": { "type": "string", "minLength": 1 },
+        "file_system": { "type": "string", "minLength": 1 },
+        "available_bytes": { "type": "integer", "minimum": 0 },
+        "ignores_owners": { "type": "boolean" }
+      }
     },
     "LocalStoreRecord": {
       "description": "Plaintext store.json of the local store of a Space on one host.",
@@ -1513,6 +1589,11 @@
               "type": "boolean",
               "description": "Whether the Space is not attached and its local store is kept."
             },
+            "store_dir": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The place of the local store, <dir>/<space>. A daemon of an earlier version does not send it."
+            },
             "durability": {
               "$ref": "#/$defs/DurabilityStatus",
               "description": "Absent if the daemon has had no key for the local store since it started."
@@ -1612,6 +1693,28 @@
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "state"], "properties": { "kind": { "const": "ws-lease" }, "state": { "$ref": "#/$defs/WorkspaceLeaseState" } } },
+        {
+          "type": "object",
+          "description": "Answer to use-store-dir. Places are paths of <dir>/<space>.",
+          "required": ["kind", "state", "store_dir", "configured_store_dir", "has_store", "was_recorded", "taken_over"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "store-place" },
+            "state": {
+              "enum": ["ready", "differs"]
+            },
+            "store_dir": { "type": "string", "minLength": 1, "description": "The place that counts now." },
+            "configured_store_dir": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The place that the setting names. The same as store_dir if the state is ready."
+            },
+            "has_store": { "type": "boolean", "description": "Whether there is a store. If not, the next attach makes one." },
+            "was_recorded": { "type": "boolean", "description": "Whether this host had a record or a store before the request." },
+            "taken_over": { "type": "boolean", "description": "Whether this request took over what an earlier version has left." },
+            "volume": { "$ref": "#/$defs/StoreVolume", "description": "The volume of store_dir. Absent if the state is differs." }
+          }
+        },
         { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
       ]

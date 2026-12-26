@@ -107,6 +107,12 @@ kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 
 `<token>` is a random value that works for this one mount.
 
+The first mount on a host creates the [local store](#what-stays-on-a-host) of the Space, and says where. To have it on another disk, [name the disk](#put-the-local-store-on-another-disk) before you mount:
+
+```text
+made a new local store for space 'work' at '/Users/me/.config/kleya/spaces/work' (volume '/', apfs, 212 GiB free)
+```
+
 **Only you can use the mount.** Its files can be read and changed only by the user who runs `kleya-spaced`. Other local users and root get `Permission denied`, whatever the mode of a file says, so `sudo` commands inside the mount fail as well. Every file belongs to you, and setuid and setgid bits are dropped. A file can be at most 16 GiB.
 
 Check mount, peer, and lease state:
@@ -780,6 +786,30 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes whatever is on this host only, so rescue that first. Apart from terminating a Node and [`kleya space quarantine delete`](#getting-edits-back-from-a-quarantine), nothing else deletes edits that are stored nowhere else.
 
 **After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. This was tested with ext4 and XFS on Linux, and not on macOS. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
+
+### Put the local store on another disk
+
+The local store has the chunk cache and every edit that is not in the bucket yet, so it can grow large. It is in `~/.config/kleya/spaces/<name>/` unless you name another directory in `~/.config/kleya/config.toml`:
+
+```toml
+[spaces]
+# For all Spaces. Each gets a directory of its own in it, such as /Volumes/usb/kleya/work.
+store_dir = "/Volumes/usb/kleya"
+
+[spaces.docs]
+# For the Space "docs" alone.
+store_dir = "~/kleya-stores"
+```
+
+Create the directory yourself, and mount the Space. Kleya creates only the directory of the Space in it, so that a mistyped path or a disk that is not connected makes no store on the wrong disk. The disk must have APFS on macOS, and ext4 or XFS on Linux. FAT, exFAT, network file systems and `tmpfs` are refused, because the store relies on what they lack. The rest of what Kleya keeps for a Space, such as its lock and its keys, stays in `~/.config/kleya/spaces/`.
+
+**Changing the line does not move a store.** Kleya remembers where the store is. If the configuration names another place, or no longer names one, `kleya space mount` exits `2`, names both places and changes nothing. That is also so for a mounted Space whose grant you want to renew. `kleya space status` shows the place as `store_dir=`, and `configured_store_dir=` beside it if the two differ. Without a store, for example after a clean `kleya space unmount`, the next mount makes one at the place that the line names.
+
+**Connect the disk before you mount.** If it is not there, every command says so and nothing is created elsewhere. If it has another path now, change `store_dir` to that path. If it is lost, `kleya space unmount work --discard` gives the store up, with every edit that was only there. If you unplug the disk while the Space is mounted, programs get `Input/output error`. Connect it, run `kleya space unmount work --offline`, and mount again.
+
+**Who can read the disk.** File contents, names and attributes are encrypted. The name and ID of the Space, and the number, sizes and times of the encrypted files, are not. macOS lets every user of the Mac change the files on an external disk unless you turn ownership on, and `mount` tells you when that is so. The others still cannot read what is encrypted, but they can delete it, with edits that are nowhere else. `sudo diskutil enableOwnership /Volumes/usb` changes that.
+
+**On a Node**, the line belongs in `~/.config/kleya/config.toml` of the Node, not of your own machine.
 
 ### When the grant expires
 

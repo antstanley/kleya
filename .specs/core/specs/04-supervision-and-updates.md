@@ -1,6 +1,6 @@
 # 04 — Capability Supervision and Atomic Updates
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** core
 
 `kleyad` owns binary verification, atomic replacement, probation rollback for itself, and lifecycle supervision for pluggable capability binaries installed alongside it in `/opt/kleya/bin/` (Linux Nodes) or `~/.local/bin/` / beside `kleya` (workstations).
 
@@ -22,7 +22,7 @@ On Linux Nodes, each component runs as its own unprivileged systemd unit owned b
 
 - **Asking for the state of a unit** (`systemctl show`) needs none and is limited to `UNIT_STATE_SECONDS_MAX` (5).
 - **`EnableCapability`** changes nothing if the unit is enabled and runs, and restarts it if it is enabled and stopped. So enabling `nodes` on a launched Node succeeds, and with it `kleya cap update nodes --node`, which enables after every push. A unit that is not enabled needs `systemctl enable`, which `kleyad` runs with its own rights only. For `spaces` with the instance `default` it asks systemd nothing: a Space's daemon starts from the binary on disk when the Space is mounted, so the capability is enabled once a trusted `kleya-spaced` is in `bin_dir`. Without one the answer is `io`. With the name of a Space as the instance, it starts the daemon of that Space and answers once it has registered on `kleyad.sock`, within `SPACE_START_SECONDS_MAX` (50). It changes nothing for a Space that is registered, and only waits if the unit runs already. The controller sends it before it asks a Space for its `EnrollInfo`. A Space that is itself named `default` cannot be told from the capability, so `kleya space attach --node` and `kleya launch --space` refuse it with exit code `2`.
-- **Spaces with a local store.** When `kleyad serve --system-node` starts, it looks for `/var/lib/kleya/spaces/<space>/store/` and starts the unit of each such Space that does not run. After a restart of the Node, each Space that may have edits can therefore say so. A failure is logged and holds up nothing else.
+- **Spaces with a local store.** When `kleyad serve --system-node` starts, it looks in `/var/lib/kleya/spaces/<space>/` for a local store, or for the record of the chosen [place](../../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store) of one, and starts the unit of each such Space that does not run. A place that is missing counts as a store, because it may have one. After a restart of the Node, each Space that may have edits can therefore say so. A failure is logged and holds up nothing else.
 - **`DisableCapability`** runs `systemctl stop` and `systemctl disable` with its own rights only.
 
 On a launched Node systemd refuses both changes. The answer is then `io`, names the command to run on the host (`sudo systemctl enable --now <unit>` or `sudo systemctl disable --now <unit>`), and nothing has changed. Only the paired controller can send these frames, through `kleya cap enable`, `kleya cap update` and `kleya cap disable` with `--node`. They name the instance `default`. `kleya space attach --node` and `kleya launch --space` send `EnableCapability` with the name of the Space. `DisableCapability` finds no such unit for `spaces`, because each Space has its own, and the answer says so.

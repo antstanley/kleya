@@ -486,6 +486,9 @@ pub enum ProviderCommand {
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
     /// Initialize a new encrypted Space and store its root KeyEnvelope
+    ///
+    /// To keep its local store on another disk, set `store_dir` under `[spaces]` in the
+    /// configuration before the first mount.
     Init {
         /// Local Space handle
         name: String,
@@ -524,6 +527,10 @@ pub enum SpaceCommand {
         author_email: Option<String>,
     },
     /// Mount a Space locally via kleya-spaced and loopback NFSv3
+    ///
+    /// The local store of the Space has its cache and the edits that are not in the bucket yet. It
+    /// is in ~/.config/kleya/spaces/ unless `store_dir` under `[spaces]` in the configuration
+    /// names a directory on another disk.
     Mount {
         /// Space handle
         name: String,

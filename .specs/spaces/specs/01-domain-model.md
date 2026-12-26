@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -191,6 +191,9 @@
 | `STORE_BACKLOG_CHANGES_MAX` | `1_024` | Changes that are not synced from which on every write waits for a sync |
 | `STORE_BACKLOG_EXTENTS_MAX` | `512` | The same for new and replaced extents (32 MiB) |
 | `STORE_SYNC_THREADS` | `16` | Extents that are synced at the same time |
+| `STORE_PATH_BYTES_MAX` | `1_024` | Longest path of a chosen place, with the name of the Space |
+| `STORE_LOCATION_BYTES_MAX` | `32_768` | Largest `store-location.json` or `place.json` a host will read (32 KiB) |
+| `STORE_PLACE_CHECK_TIMEOUT_SECONDS` | `5` | Limit on looking at a chosen place, whose volume may not answer |
 | `CREATE_ATTEMPTS_MAX` | `8` | Attempts of one size-setting `CREATE3`, each of which fails if the name has come to stand for another file while it waited |
 | `NFS_ACCEPT_RETRY_DELAY_MS` | `100` | Pause after a failed accept |
 | `PEER_LOOKUP_TIMEOUT_MS` | `1_000` | Limit on identifying a connecting socket's owner on Linux |
@@ -249,6 +252,9 @@ Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < 
 - **`WorkspaceLease`** — persistent S3 CAS record decrypted from `leases/ws-<ws_mac>.sealed` carrying `space_id`, `workspace`, nullable `holder` (`IrohEndpointId`, `null` when released), nullable `holder_public_key` (`HybridSigningPublicKey`), monotonic `epoch` (`u64 >= 1`), `mode` (`optimistic` or `strict`), `root_snapshot` (`Blake3Digest`), `vcs` (`jj`, `git`, or `both`), `updated_at`, `signer_public_key`, optional `grant`, and `signature`.
 - **`LeaseMarks`** — host-local file `<state_dir>/<space>/lease-marks.json` (`0600`) recording the newest lease this host has accepted for each workspace: `epoch`, `updated_at` and `root_snapshot`, keyed by `<ws_mac>` so that it contains no workspace names. `roots` (`RootMarks`) holds the same for each `SliceRoot`, with `seq` in place of `epoch`.
 - **`LocalStoreRecord`** — plaintext `0600` file `store.json` in a host's [local store](05-loopback-nfs-and-recovery.md#retained-local-store), holding `version` (`1`), `space_id`, the random `local_disk_salt_b64` from which `k_local` is derived, and `flushed`. The salt is not secret; the store cannot be opened without `k_local_root`. `flushed` is true only while the store is closed or locked and every workspace edit, contribution, change that this host may publish as shared, and commit attestation in it is stored in the bucket and none is in quarantine, so that a daemon without keys can tell.
+- **`StoreLocation`** — plaintext `0600` file `<state_dir>/<space>/store-location.json` that says where the [local store](05-loopback-nfs-and-recovery.md#place-of-the-local-store) lies: `version` (`1`), `current`, and optionally `leftover` and `takeover`. Each place is a `StorePlace`, and no two are the same.
+- **`StorePlace`** — `"default"`, or the absolute `path` of `<dir>/<space>` without symbolic links and its `place_id`.
+- **`StorePlaceMarker`** — plaintext `0600` file `place.json` in a chosen place, holding `version` (`1`) and the random `place_id`.
 - **`DurabilityStatus`** — one `WorkspaceDurability` for each workspace that the host holds, or held until it was fenced (flush state, unflushed file and byte counts, time of the last flush by this host and its error), and the set of `UnpublishedArea` (`repo`, `artifacts`, `shared`, `quarantine`) with data that can be read only on this host. A workspace whose only edits are deletions, renames or metadata is `pending` with no unflushed files. `shared` (`SharedPublicationStatus`) says whether changes in `repo/`, `artifacts/` and `shared/` wait to be stored, when that and the last look at other hosts succeeded, the last error, which copies of refs and files are left because two hosts changed the same one, and what stays on this host. `scope` is `shared` on a host that publishes in the shared slices and `contribution` on any other.
 - **`HydrationStatus`** — part of the `status` response: the `site` of this host, one `HydrationSourceStatus` for each connected source (label, strategy, running attempts, hits, misses, failures, hedge wins and, from `HYDRATION_SAMPLES_MIN` recent outcomes on, latency), `policy_blocked_reads`, and a `CacheStatus` with the size, limit, evictions and uncached chunks of the chunk cache. The counters start with the daemon. It is absent from the status of a daemon that has had no grant since it started.
 - **`StoreCopyWindow`** — root-signed statement inside `SpaceManifest` that objects stored between `copied_after` and `copied_before` were copied from another bucket, so their storage time is not their writing time.

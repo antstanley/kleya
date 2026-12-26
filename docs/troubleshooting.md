@@ -419,6 +419,40 @@ The encrypted local store of the Space on this host is damaged, was made by anot
 - To keep the edits for later, for example until you have the matching version or the earlier Space's configuration again, move the directory named in the message away and mount the Space again. They can be read only with the keys of the Space they belong to.
 - If you do not need them, run `kleya space unmount <NAME> --discard` and mount the Space again.
 
+### `the local store of space '...' is not where the configuration says`
+
+[`store_dir`](spaces.md#put-the-local-store-on-another-disk) was added, changed or removed, or this command has read another configuration file. The store exists at another place, and Kleya does not begin a second one. Nothing was mounted or changed. The message has both places and the file.
+
+- To go on with the store where it is, set `store_dir` to the directory that the last line of the message names.
+- To have it elsewhere, set `store_dir` back, mount the Space and unmount it without `--offline`. If everything is in the bucket, that deletes the store. Then change `store_dir` and mount again, which makes a new store there.
+
+### `the local store of space '...' is at '...', which is not there`
+
+The disk with the local store is not connected, not mounted or has another path. The store may have edits that are stored nowhere else, so Kleya creates no new one.
+
+- Connect the disk and repeat the command.
+- If the disk has another path now, set [`store_dir`](spaces.md#put-the-local-store-on-another-disk) to the directory on it that has the directory of the Space.
+- If the disk is lost, `kleya space unmount <NAME> --discard` gives the store up. If `store_dir` still names that disk, change it before you mount again.
+
+If the message says `not there as it was made`, something else is at that path, or its owner or mode was changed. It gives the reason.
+
+### `an earlier version of Kleya has kept data of space '...'`
+
+Earlier versions kept the local store below `XDG_STATE_HOME` if that variable was set. Kleya no longer does. Add the line that the message shows to your configuration and repeat the command. Kleya goes on with that store and copies nothing.
+
+If the message says that the directory in `XDG_STATE_HOME` does not exist, connect its disk. If you never kept a Space there, run the command that the message shows, which goes on without the variable.
+
+### A Space has two local stores
+
+An earlier version of Kleya made a second store, or somebody has copied one. Both may have edits, so Kleya uses neither until only one is left. Follow the steps in the message. They set one store aside, bring the other into the bucket, and go on with the first. Do not delete either.
+
+### A directory cannot be used for the local store
+
+- **It does not exist.** Kleya does not create the directory that `store_dir` names. Check the path and the disk, and create it.
+- **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
+- **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
+- **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
+
 ### `missing field 'key_id'` when attaching a Space
 
 The Space was created by an earlier release, whose records this release cannot read. The message can also name `store_copies`. Replace it with a new Space:
