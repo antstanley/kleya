@@ -20,7 +20,7 @@ Putting `target/` into a shared slice would not help. It holds absolute paths an
 |---|---|
 | Adds `.specs/spaces/specs/07-build-cache.md` | The whole mechanism: trust, storage, restore, capture, limits, collection |
 | [`00-overview.md`](../spaces/specs/00-overview.md) | Add a goal and two non-goals |
-| [`01-domain-model.md`](../spaces/specs/01-domain-model.md) | Add names, limits, entities and a query; extend `SpaceConfig`, `SpaceGrant` and the lists of signed records and worker commands |
+| [`01-domain-model.md`](../spaces/specs/01-domain-model.md) | Add a name, limits, entities and a query; extend `SpaceConfig`, `SpaceGrant` and the lists of signed records and worker commands |
 | [`02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Say how Slice 4 relates to the cache |
 | [`03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | Add the `build-cache/` prefix, its sealed objects, the authority of its two records, and a collection step |
 | [`04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | Add `--cache-write` to what a grant allows, and the cache to what its limit decides |
@@ -40,9 +40,11 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 
 ## Proposed changes
 
-### `07-build-cache.md` → new page (Add)
+### `.specs/spaces/specs/07-build-cache.md` → new page (Add)
 
 > # 07 — Build Cache
+>
+> **Status:** Draft · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Scope:** spaces
 >
 > **Read first:** [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md) and [`04-mesh-and-credentials.md`](04-mesh-and-credentials.md).
 >
@@ -61,7 +63,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > ## What is cached
 >
-> The build cache is the local disk cache of [`sccache`](#sccache), one directory on the host. Its name is `compiled`. Paths, records and the status carry the name, so that another cache can follow without a new format. There is no other one.
+> The build cache is the local disk cache of [`sccache`](#sccache), one directory `compiled` on the host.
 >
 > - **Platform.** Results are used only on hosts with the same platform, `<os>-<version>-<arch>`, for example `linux-amzn2023-aarch64`. It comes from `ID` and `VERSION_ID` of `/etc/os-release` or the major version of macOS, in lowercase and with `-` for every character that `PlatformName` does not have. It stands for the C library and the system libraries, which `sccache` does not put into its keys completely. On a system without `VERSION_ID` the cache is `off`.
 > - **Entries.** Each file is complete by itself: `sccache` compiles what it does not find. So a restore can put the files of several hosts together. An **entry** is a file at `<x>/<y>/<name>` in the directory. Everything else there, such as `preprocessor/` and unfinished files whose names begin with `.sccachetmp`, is neither stored nor restored.
@@ -125,7 +127,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > ## Directory
 >
-> The directory is `$XDG_CACHE_HOME/kleya/spaces/<space_id>/compiled/`, by default below `~/.cache`, with mode `0700`. It belongs to the Space, so nothing from the usual directory of `sccache`, which may hold results of other projects, is ever uploaded. Beside it is `origin.json`, a [`BuildCacheOrigin`](canonical-types.schema.json) with mode `0600`: the trust under which it was filled, the last [clear](#clearing) that this host has followed, and a random `id` for the complete directory. A directory without an `id` there is an unfinished or foreign one, and is deleted before a restore.
+> The directory is `$XDG_CACHE_HOME/kleya/spaces/<space_id>/compiled/`, by default below `~/.cache`, with mode `0700`. It belongs to the Space, so nothing from the usual directory of `sccache`, which may hold results of other projects, is ever uploaded. It is created and deleted by the [rules for host files](09-host-files.md#directory): no link is followed, and a deletion comes after a rename. Beside it is `origin.json`, a [`BuildCacheOrigin`](canonical-types.schema.json) with mode `0600`: the trust under which it was filled, the last [clear](#clearing) that this host has followed, and a random `id` for the complete directory. A directory without an `id` there is an unfinished or foreign one, and is deleted before a restore.
 >
 > **Not encrypted.** `sccache` reads the directory itself, so Kleya does not encrypt it, unlike everything in the local store. It holds results of the workspace's own code. `kleya-spaced` therefore deletes it when the Space is unmounted, when its grant ends, and when the daemon starts, and keeps `origin.json` without the `id`. After a crash or a power failure it stays on the disk until then. Who cannot accept that disables the cache.
 >
@@ -165,7 +167,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE` | The [directory](#directory), and `max_gib` with `G` | Where the entries are, and their limit |
 > | `SCCACHE_SERVER_UDS` | `sc-<id>.sock` in the runtime directory of `kleya` | Its server keeps the settings and the list of files with which it was started. Another workspace, or a directory that was restored anew, gets another server |
 > | `SCCACHE_IGNORE_SERVER_IO_ERROR` | `1` | Without it a build fails if the server cannot be reached |
-> | `SCCACHE_BASEDIRS` | `<mountpoint>/ws/<ws>`, the directory of the [host files](09-host-files.md#directory) and the Cargo home, with `:` between them | Workspaces with other paths share results, also those of build scripts in Cargo's build directory, which is among the host files |
+> | `SCCACHE_BASEDIRS` | `<mountpoint>/ws/<ws>`, the directory of the [host files](09-host-files.md#directory), also if they are switched off, and the Cargo home, with `:` between them | Workspaces with other paths share results, also those of build scripts in Cargo's build directory, which is among the host files |
 > | `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS` | `CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH` | A crate that embeds its own path is not shared between paths |
 > | `SCCACHE_CACHE_PROC_MACROS` | `1` | Procedural macros are cached too. Some, such as `rustversion`, contain the path of the build directory. Compiled anew in another workspace they differ, and every crate above them is a miss |
 > | `SCCACHE_ALLOW_INCREMENTAL` | `1` | `sccache` otherwise refuses a build with `CARGO_INCREMENTAL=1`. Crates that Cargo compiles incrementally are not cached. With `cache` they are, but in the measured project each rebuild after an edit took 15 % longer and added 35 MB |
@@ -209,7 +211,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > └── packlets/<blake3>.spack               # Immutable chunk bundles, in the format of packlets/
 > ```
 >
-> - **One record for each host.** A host replaces only its own [`BuildCacheRecord`](canonical-types.schema.json), so hosts never compete for an object and no write needs a condition. The record has a list of [`BuildCacheState`](canonical-types.schema.json), today the one of `compiled`, with its listing parts and all packlets that these need. It is signed with the record tag `build-cache-record`. A reader ignores a state with a name that it does not know. A record above `BUILD_CACHE_RECORD_BYTES_MAX` is neither written nor read.
+> - **One record for each host.** A host replaces only its own [`BuildCacheRecord`](canonical-types.schema.json), so hosts never compete for an object and no write needs a condition. The record has the [`BuildCacheState`](canonical-types.schema.json) of the host, with its listing parts and all packlets that these need. It is signed with the record tag `build-cache-record`. A record above `BUILD_CACHE_RECORD_BYTES_MAX` is neither written nor read.
 > - **Two places.** A record counts only in the place that its grant calls for. However many limited Nodes there are, they push no cache writer out of the newest records that a host reads.
 > - **Listing.** A [`BuildCacheListing`](canonical-types.schema.json) has the path, size, modification time and content of files. Files of up to `INLINE_FILE_BYTES_MAX` are inside it and larger ones name chunks. A state has the smallest power of two of parts that gives each `BUILD_CACHE_PART_FILES` files on average, and the first bits of the `BLAKE3` hash of its path decide where a file goes. So a new file changes one part, and a part that has not changed is named again. A part is framed, sealed and named by its digest like a `.snap` object. If one is larger than `BUILD_CACHE_PART_BYTES_MAX`, the state is not stored.
 > - **Chunks.** Chunking, sealing and key generations are those of the Space. Packlets of the cache lie under their own prefix. They take no place in `PACKLET_INDEX_ENTRIES_MAX`, and discovery, recovery and collection of the Space's data never read them.
@@ -279,22 +281,20 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > - (None at this stage.)
 
-### `00-overview.md` → Goals (Add)
+### `.specs/spaces/specs/00-overview.md` → Goals (Add)
 
 > 12. Give a new host the compiled results that earlier hosts of the Space have stored, in a [build cache](07-build-cache.md) that can be lost without losing work.
 
-### `00-overview.md` → Non-goals (Add)
+### `.specs/spaces/specs/00-overview.md` → Non-goals (Add)
 
 > - Moving `target/`, `node_modules/` or `.venv/` between hosts. The [build cache](07-build-cache.md) stores compiled results, from which `target/` is made faster.
 > - Caching the downloads of package managers, or acting as a package registry or proxy.
 
-### `01-domain-model.md` → Identifiers and named limits (Add)
+### `.specs/spaces/specs/01-domain-model.md` → Identifiers and named limits (Add)
 
 > | Newtype / Constant | Rule / Value | Purpose |
 > |---|---|---|
-> | `BuildCacheName` | `^[a-z0-9][a-z0-9-]{0,31}$` | Name of a cache, and of its directory. Only `compiled` is used |
 > | `PlatformName` | `^[a-z0-9][a-z0-9._-]{0,63}$` | Operating system, its version and architecture |
-> | `BUILD_CACHE_STATES_MAX` | `16` | States that a reader accepts in one record |
 > | `BUILD_CACHE_GIB_DEFAULT` / `MAX` | `5` / `256` | Size limit of the directory on a host, in GiB |
 > | `BUILD_CACHE_BUCKET_GIB_DEFAULT` / `MAX` | `50` / `16_384` | Size limit of `build-cache/` that `gc` enforces, in GiB |
 > | `BUILD_CACHE_RETENTION_SECONDS` | `2_592_000` | Age from which a record no longer counts (30 days) |
@@ -315,7 +315,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 >
 > Compile-time assertions also verify `BUILD_CACHE_PARTS_MAX * BUILD_CACHE_PART_FILES == BUILD_CACHE_FILES_MAX`, `BUILD_CACHE_QUIET_SECONDS < BUILD_CACHE_CAPTURE_INTERVAL_SECONDS`, `BUILD_CACHE_RENEW_SECONDS < BUILD_CACHE_RETENTION_SECONDS`, `GC_RETENTION_SECONDS < BUILD_CACHE_RETENTION_SECONDS`, and `BUILD_CACHE_PACKLETS_MAX * PACKLET_TARGET_BYTES >= BUILD_CACHE_GIB_MAX * 2^30`.
 
-### `01-domain-model.md` → Identifiers and named limits (Modify)
+### `.specs/spaces/specs/01-domain-model.md` → Identifiers and named limits (Modify)
 
 Current text:
 
@@ -325,7 +325,7 @@ Becomes:
 
 > `QuarantineRecord`, `ClaimRecord`, `BuildCacheRecord`), verifiers require
 
-### `01-domain-model.md` → Entities (Modify)
+### `.specs/spaces/specs/01-domain-model.md` → Entities (Modify)
 
 In the entry **`SpaceConfig`**, current text:
 
@@ -351,27 +351,27 @@ Becomes:
 
 > `members`, `revoke`, `rotate-keys`, and `cache clear`. The `member` of a `WorkerLockAuthority`
 
-### `01-domain-model.md` → Entities (Add)
+### `.specs/spaces/specs/01-domain-model.md` → Entities (Add)
 
 > - **`BuildCacheConfig`** — `enabled` (default `true`), `max_gib` and `bucket_max_gib`.
-> - **`BuildCacheRecord`** — member-signed state of the cache of one host at `build-cache/records/<all|limited>/<endpoint_mac>.sealed`. It holds `updated_at`, `cleared_at`, `author_endpoint`, `signer_public_key`, `signature`, a `grant`, which is always present, and a list of `BuildCacheState`.
-> - **`BuildCacheState`** — what one host had in one cache: name, platform, `captured_at`, number and size of the files, listing parts and packlets.
+> - **`BuildCacheRecord`** — member-signed state of the cache of one host at `build-cache/records/<all|limited>/<endpoint_mac>.sealed`. It holds `updated_at`, `cleared_at`, `author_endpoint`, `signer_public_key`, `signature`, a `grant`, which is always present, and one `BuildCacheState`.
+> - **`BuildCacheState`** — what one host had in its cache: platform, `captured_at`, number and size of the files, listing parts and packlets.
 > - **`BuildCacheListing`** — one part of the files of a state.
 > - **`BuildCacheClear`** — root-signed end of everything that was stored in the cache before.
-> - **`BuildCacheOrigin`** — `origin.json` beside the directory: the trust under which it was filled, the last clear that was followed, and the `id` of the complete directory under its name.
+> - **`BuildCacheOrigin`** — `origin.json` beside the directory: the trust under which it was filled, the last clear that was followed, and the `id` of the directory once it is complete.
 > - **`BuildCacheStatus`** — what a host has of the cache: state, sizes, last capture and last error. The state is `idle` until a program has asked for the cache, then `restoring`, `ready` or `failing`, and `off` if it is disabled or this host cannot use it.
 
-### `01-domain-model.md` → Required query patterns (Add)
+### `.specs/spaces/specs/01-domain-model.md` → Required query patterns (Add)
 
 > | Query | Access path | Where used |
 > |---|---|---|
 > | Find the states of the build cache | S3 `GET build-cache/cleared.sealed`, `LIST build-cache/records/`, and `GET` of the newest records | [Restore](07-build-cache.md#directory) |
 
-### `02-namespace-and-vcs.md` → Local scratch (Slice 4) and `/artifacts` (Slice 1) (Add)
+### `.specs/spaces/specs/02-namespace-and-vcs.md` → Local scratch (Slice 4) and `/artifacts` (Slice 1) (Add)
 
 > - The [build cache](07-build-cache.md) does not change what Slice 4 is. `target/`, `node_modules/` and `.venv/` are still made on each host and never uploaded. The cache lies outside the mount and has compiled results, with which `target/` is made faster.
 
-### `03-sparse-storage-and-s3.md` → Chunking, Packlets and at-rest encryption (Modify)
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → Chunking, Packlets and at-rest encryption (Modify)
 
 In **Control records**, current text:
 
@@ -381,11 +381,15 @@ Becomes:
 
 > `refs/git_lock.sealed`, `quarantine/*.sealed`, `build-cache/cleared.sealed`, `build-cache/records/*/*.sealed`) serialize
 
+At the end of **Local host disk at-rest encryption**, add:
+
+> The directory of the [build cache](07-build-cache.md#directory) is not in the local store and is not encrypted, because `sccache` reads and writes it itself.
+
 At the end of the entry for **`.snap` objects**, add:
 
 > A listing part of the [build cache](07-build-cache.md#storage) (`build-cache/listings/<blake3>.list`) has the same framing around one `BuildCacheListing`, with associated data of its own.
 
-### `03-sparse-storage-and-s3.md` → S3 prefix layout (Modify)
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → S3 prefix layout (Modify)
 
 Current text:
 
@@ -407,7 +411,7 @@ Becomes:
 >     └── packlets/<blake3>.spack               # Immutable encrypted chunk bundles of the cache
 > ```
 
-### `03-sparse-storage-and-s3.md` → Authority of stored records (Add)
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → Authority of stored records (Add)
 
 A row for the table of records:
 
@@ -415,7 +419,7 @@ A row for the table of records:
 > |---|---|---|
 > | `BuildCacheRecord` | `updated_at` | Any writer. Under `records/all/` only with empty `workspaces` or `cache_write`, and under `records/limited/` only without both. In place of rule 5: none if the access record ends the grant, whatever `stored_at` is. [Trust](07-build-cache.md#trust) decides which hosts use it |
 
-### `03-sparse-storage-and-s3.md` → Authority of stored records (Modify)
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → Authority of stored records (Modify)
 
 Current text:
 
@@ -433,11 +437,11 @@ Becomes:
 
 > Two kinds of records are exceptions, because nothing depends on them: a `ClaimRecord` that fails does not count as a claim, and a `BuildCacheRecord` that fails gives no entries. Neither stops anything.
 
-### `03-sparse-storage-and-s3.md` → Garbage collection (Add)
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` → Garbage collection (Add)
 
 > 8. Collect the [build cache](07-build-cache.md#limits-and-collection). This happens only after steps 1 to 7 have succeeded, and its errors do not change their result. The lock is renewed as before. A dry run reports this too.
 
-### `04-mesh-and-credentials.md` → What a grant for a Node allows (Modify)
+### `.specs/spaces/specs/04-mesh-and-credentials.md` → What a grant for a Node allows (Modify)
 
 Current text:
 
@@ -447,21 +451,21 @@ Becomes:
 
 > It decides which records other hosts accept: leases and snapshots of the named workspaces, and claims for them. Its entries in the [build cache](07-build-cache.md#trust) are used only by hosts that are limited to workspaces and have one of the same.
 
-### `04-mesh-and-credentials.md` → What a grant for a Node allows (Add)
+### `.specs/spaces/specs/04-mesh-and-credentials.md` → What a grant for a Node allows (Add)
 
 > **`--cache-write`** signs `cache_write` into a limited grant. Every host of the Space then uses the entries that the Node stores in the [build cache](07-build-cache.md#trust), so what runs on this Node can run code on all of them. Without it, only limited hosts that have one of its workspaces use them. An unlimited writer grant includes the right. A live grant covers a request with `--cache-write` only if it has the right, and a new grant without it is named on stderr like any other loss. A Node that gets or loses the right begins with an empty directory, so it is best given at the launch.
 
-### `05-loopback-nfs-and-recovery.md` → Teardown and grant expiry (Add)
+### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Teardown and grant expiry (Add)
 
 > The [build cache](07-build-cache.md) takes no part in the steps. If the grant is still live, a last capture begins together with the first step and is abandoned when the last one ends, so it adds no time. What is not captured is no reason to retain the local store and is not reported as unflushed. After the last step the directory is deleted. If that fails, it is named in the log and deleted when the daemon starts next.
 
-### `05-loopback-nfs-and-recovery.md` → Partition degradation and recovery matrix (Add)
+### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Partition degradation and recovery matrix (Add)
 
 > | Operation during outage | Behavior while cut off from S3 and peers | Behavior on recovery |
 > |---|---|---|
 > | Builds with the [build cache](07-build-cache.md) | Programs use the directory if it is there. A restore fails after `BUILD_CACHE_RESTORE_STALL_SECONDS`, and programs start without the cache | A later `kleya space exec` restores it, and captures go on |
 
-### `06-ipc-and-daemon.md` → `kleya space` command mapping (Modify)
+### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Modify)
 
 After the line of `kleya space exec`, add:
 
@@ -493,7 +497,7 @@ Becomes:
 
 > `kleya space revoke`, `kleya space rotate-keys`, and `kleya space cache clear` spawn `kleya-spaced worker`
 
-### `06-ipc-and-daemon.md` → Recovery (Modify)
+### `.specs/spaces/specs/06-ipc-and-daemon.md` → Recovery (Modify)
 
 Current text:
 
@@ -503,7 +507,7 @@ Becomes:
 
 > It does not check `refs/claims/`, `refs/git_lock.sealed`, `grants/current.sealed` or `build-cache/`.
 
-### `06-ipc-and-daemon.md` → Replacing a lost access record (Modify)
+### `.specs/spaces/specs/06-ipc-and-daemon.md` → Replacing a lost access record (Modify)
 
 Current text:
 
@@ -513,16 +517,16 @@ Becomes:
 
 > in every kind of object that has one: sealed records, `grants/current.sealed`, `.snap` and `.spack`. Objects under `build-cache/` are left out: a lost generation in which only the cache was written costs nothing.
 
-### `06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
+### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Add)
 
 > **`cache status`** prints one line for the cache on this host, and one for the bucket, which the daemon lists for this answer. If it cannot, that line has `size=unknown`:
 >
 > ```text
-> cache compiled state=<state> platform=<platform> files=<n> size=<bytes> limit=<bytes> last_saved=<time> last_error=<error>
+> cache state=<state> platform=<platform> files=<n> size=<bytes> limit=<bytes> last_saved=<time> last_error=<error>
 > bucket size=<bytes> limit=<bytes>
 > ```
 >
-> `--json` has a list with one [`BuildCacheStatus`](canonical-types.schema.json), without the bucket. `kleya space status` shows one line, `cache state=<state>`, and its `--json` has the object as `build_cache`. A failing cache does not change the exit code of either.
+> `--json` has one [`BuildCacheStatus`](canonical-types.schema.json), without the bucket. `kleya space status` shows one line, `cache state=<state>`, and its `--json` has the object as `build_cache`. A failing cache does not change the exit code of either.
 >
 > **`cache save`** captures the cache of this host now, with the files that have just changed, and returns when the record is stored. If another capture runs, it waits for that one first. The command exits `74` if the state could not be stored, also if no cache is `ready`, and `2` for a reader. It is for a Node that ends right after a build, and for one that warms the cache.
 >
@@ -532,7 +536,7 @@ Becomes:
 >
 > **`revoke`** ends with a line on stderr that names `kleya space cache clear` if the member was a writer or is unknown, because other hosts can have taken over its entries.
 
-### `02-cli-surface.md` → Subcommands (Modify)
+### `.specs/02-cli-surface.md` → Subcommands (Modify)
 
 In the usage of `kleya launch`, current text:
 
@@ -556,7 +560,7 @@ Becomes:
 
 > - `kleya launch` and `kleya node harness` accept `--site LABEL` and `--cache-write` only together with `--space`; without it they exit `2`. `--cache-write` lets the [build cache](spaces/specs/07-build-cache.md#trust) entries of the Node reach every host of the Space.
 
-### `02-cli-surface.md` → Output conventions (Modify)
+### `.specs/02-cli-surface.md` → Output conventions (Modify)
 
 Current text:
 
@@ -568,13 +572,13 @@ Becomes:
 
 Current text:
 
-> `kleya space quarantine list --json`, and `kleya space members --json` emit `CliEnvelope` list items
+> `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads
 
 Becomes:
 
-> `kleya space quarantine list --json`, `kleya space cache status --json`, and `kleya space members --json` emit `CliEnvelope` list items
+> `kleya space cache status --json`, `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads
 
-### `cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Modify)
+### `.specs/cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Modify)
 
 In the row **Spaces (local)**, `exec\|gc` becomes `exec\|cache\|gc`. In the row **Spaces (remote attach)**, current text:
 
@@ -584,7 +588,7 @@ Becomes:
 
 > `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--cache-write]`
 
-### `05-bootstrap-rendering.md` → Template body (Modify)
+### `.specs/05-bootstrap-rendering.md` → Template body (Modify)
 
 Current text:
 
@@ -594,22 +598,22 @@ Becomes:
 
 > installs zsh, GitHub CLI, tmux, Rust, Node, jj, `sccache`, Python, uv, Claude Code, and optionally `xterm-ghostty` terminfo via `tic`. `sccache` has a pinned version, because the [build cache of Spaces](spaces/specs/07-build-cache.md#sccache) depends on its options. If it cannot be installed, the script says so and goes on, because builds work without it.
 
-### `07-error-model.md` → Exit-code mapping (Add)
+### `.specs/07-error-model.md` → Exit-code mapping (Add)
 
 > `kleya space gc` exits `1` when it has finished with the data of the Space and only the collection of the [build cache](spaces/specs/07-build-cache.md#limits-and-collection) failed. `kleya space cache save` and `cache clear` return `Io` (74) when the bucket cannot be reached, no cache is `ready` for `save` or, for `clear`, a later one is stored. A cache that fails in the background changes no exit code.
 
-### `08-testing.md` → Regression coverage (Add)
+### `.specs/08-testing.md` → Regression coverage (Add)
 
 > - Verify who may use an entry of the build cache of Spaces, with explicit grants: every combination of cache writer, limited writer of the same, of another and of several workspaces, and reader. A record of a revoked member gives nothing, also if it was stored before the revocation, and neither does one that is expired, foreign, stored again later, in the wrong of the two places, or from before a clear.
 > - Verify that the directory keeps its trust: a limited host that becomes a cache writer or gets another workspace starts with an empty one, one that gets a further workspace keeps it, and a missing or damaged `origin.json` empties it.
-> - Verify restores against hostile listings: `..`, absolute paths, a path twice, paths that are not those of an entry, too many files, more bytes than the limit, and a size that its chunks do not have. A tampered record, listing part or chunk never reaches `sccache`. A state with an unknown name is ignored.
+> - Verify restores against hostile listings: `..`, absolute paths, a path twice, paths that are not those of an entry, too many files, more bytes than the limit, and a size that its chunks do not have. A tampered record, listing part or chunk never reaches `sccache`.
 > - Verify captures: a file that changes while it is read is not stored; an entry that was only touched stays in the state; a failed read of the bucket never leads to a newer, emptier state; an unchanged record is renewed; of two hosts that store at the same time, a restore gives the files of both.
 > - Verify limits at one below, at, and one above each `BUILD_CACHE_*` bound, among them 257 records in each place and a ninth state, and an `exec-env` answer in which the credentials leave no room for the variables.
 > - Verify `exec`: it waits for a restore and no longer than the bound, Ctrl-C ends the wait, variables of the caller win, an `exec` inside another one replaces those of the outer one and a program that ends by a signal gives `128 + signal`.
 > - Verify the real `sccache` with a directory that was restored under another path: only hits for a small project with an empty build directory in another workspace, among its dependencies one like `rustversion` and a crate that uses it. A build succeeds with the directory missing, damaged and not writable, and without a server.
 > - Verify that the cache takes nothing from the Space: a flush, unmount, recovery and collection have the same result with `build-cache/` missing, damaged or unreachable. After an unmount and after a start following a crash, no directory of the cache is left.
 
-### `spaces/README.md` → page index (Add)
+### `.specs/spaces/README.md` → page index (Add)
 
 > | [`specs/07-build-cache.md`](specs/07-build-cache.md) | Shared compiled results: trust, directory, storage, capture, and collection |
 
@@ -623,7 +627,6 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
-    "BuildCacheName": { "$comment": "New.", "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$" },
     "PlatformName": { "$comment": "New.", "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
     "BuildCacheConfig": {
       "$comment": "New.",
@@ -658,9 +661,8 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
       "$comment": "New.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "platform", "captured_at", "files", "bytes", "parts", "packlets"],
+      "required": ["platform", "captured_at", "files", "bytes", "parts", "packlets"],
       "properties": {
-        "name": { "$ref": "#/$defs/BuildCacheName" },
         "platform": { "$ref": "#/$defs/PlatformName" },
         "captured_at": { "type": "integer", "minimum": 0 },
         "files": { "type": "integer", "minimum": 0, "maximum": 262144 },
@@ -685,14 +687,14 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
       "$comment": "New.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "space_id", "author_endpoint", "updated_at", "cleared_at", "states", "signer_public_key", "grant", "signature"],
+      "required": ["version", "space_id", "author_endpoint", "updated_at", "cleared_at", "state", "signer_public_key", "grant", "signature"],
       "properties": {
         "version": { "const": 1 },
         "space_id": { "$ref": "#/$defs/SpaceId" },
         "author_endpoint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
         "updated_at": { "type": "integer", "minimum": 0 },
         "cleared_at": { "type": "integer", "minimum": 0, "description": "cleared_at of the clear that the host has followed, or 0." },
-        "states": { "type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/BuildCacheState"}, "description": "At most one for each name. A reader ignores names that it does not know." },
+        "state": { "$ref": "#/$defs/BuildCacheState" },
         "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
         "grant": { "$ref": "#/$defs/SpaceGrant" },
         "signature": { "$ref": "#/$defs/HybridSignature" }
@@ -740,7 +742,7 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
       "$comment": "New. File origin.json beside the directory.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "space_id", "workspaces", "cleared_at", "platform", "directories"],
+      "required": ["version", "space_id", "workspaces", "cleared_at", "platform"],
       "properties": {
         "version": { "const": 1 },
         "space_id": { "$ref": "#/$defs/SpaceId" },
@@ -750,12 +752,10 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
         },
         "cleared_at": { "type": "integer", "minimum": 0 },
         "platform": { "$ref": "#/$defs/PlatformName" },
-        "directories": {
-          "type": "object",
-          "maxProperties": 16,
-          "propertyNames": { "$ref": "#/$defs/BuildCacheName" },
-          "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
-          "description": "The id of the complete directory under its name. Empty if there is none."
+        "directory_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "The id of the complete directory. Absent if there is none."
         }
       }
     },
@@ -763,9 +763,8 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
       "$comment": "New. In the cache-status response, and build_cache in the status response.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "platform", "state", "files", "bytes", "limit_bytes"],
+      "required": ["platform", "state", "files", "bytes", "limit_bytes"],
       "properties": {
-        "name": { "$ref": "#/$defs/BuildCacheName" },
         "platform": { "$ref": "#/$defs/PlatformName" },
         "state": { "enum": ["idle", "restoring", "ready", "failing", "off"] },
         "files": { "type": "integer", "minimum": 0 },
@@ -802,7 +801,7 @@ Fragment for [`.specs/spaces/specs/canonical-types.schema.json`](../spaces/specs
       ]
     },
     "SpaceIpcResponse": {
-      "$comment": "Changed: exec-env gains cache, and keeps the mountpoint that Agents on Nodes adds; cache-status is new and answers all three requests. The status response gains the optional build_cache, a BuildCacheStatus.",
+      "$comment": "Changed: exec-env gains cache, and keeps the mountpoint that Agents on Nodes adds and the host_files that Packages outside the mount adds; cache-status is new and answers all three requests. The status response gains the optional build_cache, a BuildCacheStatus.",
       "oneOf": [
         {
           "type": "object",
@@ -933,12 +932,12 @@ This repository turns incremental compilation off, so its own crates are cached 
 
 **Dependency.** [*Agents on Nodes*](2026-12-26-node_agents.md) carries the way into a workspace in its pull request 4: `exec` starts in the workspace, `--no-watch`, the login shell, and `kleya launch --space --connect` and `kleya node harness --space` through `kleya space exec`. PR 4 here needs it, because without it no shell or harness on a Node has the cache. The PRs before that do not. Both change the paragraph **`exec`**, the `exec-env` response and the list of tools in the bootstrap template. What is merged later takes the merged text and adds its own part.
 
-**Built before:** [Packages outside the mount](2026-12-26-packages_outside_the_mount.md), which decides where installed packages and build files are. It takes up to 25 of the 37 seconds that a build in the mount takes with a restored cache. It does not need this change. Both change the paragraph **`exec`**, the `exec-env` response, `SpaceConfig` and `status`.
+**Built before:** [Packages outside the mount](2026-12-26-packages_outside_the_mount.md), which decides where installed packages and build files are. It takes up to 25 of the 37 seconds that a build in the mount takes with a restored cache. It does not need this change. Both change the paragraph **`exec`**, the `exec-env` response, `SpaceConfig`, `status` and the teardown. What is merged later takes the merged text as its "Current text" and adds its own part.
 
 Each PR passes the full test suite and is useful or invisible by itself.
 
 1. **Measurements.** Done: [`scripts/cache-bench.sh`](../../scripts/cache-bench.sh) and [the results](#measurements), from which the limits, the defaults and this document were adjusted.
-2. **Types and trust in `space-core`.** Names, limits, records, listing codec, division into parts, `cache_write`, and two pure functions: one decides from two grants whether an entry may be used, the other from `origin.json` and a grant whether a directory may stay. Schema and unit tests.
+2. **Types and trust in `space-core`.** Limits, records, listing codec, division into parts, `cache_write`, and two pure functions: one decides from two grants whether an entry may be used, the other from `origin.json` and a grant whether a directory may stay. Schema and unit tests.
 3. **Storage in `space-daemon`.** Reading and writing records, listings and packlets under `build-cache/`, with the object-store fake; the collection pass; `cache clear`; the exceptions of `recover`.
 4. **The directory.** Restore and capture, `origin.json`, `exec-env`, `cache status` and `cache save`, and `sccache` in the bootstrap template with its snapshots. It also makes `exit_code` in [`exec.rs`](../../crates/kleya-cli/src/space/exec.rs) return `128 + signal` for a program that a signal has ended. The canonical pages promise that, the code gives `1`, and *Agents on Nodes* does not change it. That fix needs nothing else from here and can go first.
 5. **Owner's controls and documentation.** `--cache-write` on `launch`, `attach` and `harness`, the hint of `revoke`, user documentation and the skill.
@@ -952,7 +951,7 @@ Each PR passes the full test suite and is useful or invisible by itself.
 | [`crates/space-core/src/model/records.rs`](../../crates/space-core/src/model/records.rs) (`SpaceConfig` at 202, `SpaceGrant` at 459) | New fields; `allows_cache_write` beside `allows_shared_write` |
 | [`crates/space-core/src/model/ipc.rs`](../../crates/space-core/src/model/ipc.rs) | New requests, `cache` in `ExecEnv` |
 | [`crates/space-core/src/packlet.rs`](../../crates/space-core/src/packlet.rs), [`crypto/kdf.rs:371`](../../crates/space-core/src/crypto/kdf.rs) | Packlets are reused as they are; new object keys |
-| [`crates/space-daemon/src/service.rs`](../../crates/space-daemon/src/service.rs) (`handle_exec_env` at 1144) | Start of the restore, variables of the cache |
+| [`crates/space-daemon/src/service.rs`](../../crates/space-daemon/src/service.rs) (`handle_exec_env` at 1140) | Start of the restore, variables of the cache |
 | `crates/space-daemon/src/build_cache/` (new) | `records`, `origin`, `restore`, `capture` |
 | [`crates/space-daemon/src/gc.rs`](../../crates/space-daemon/src/gc.rs) (`run_gc` at 96) | The pass after `sweep` |
 | [`crates/kleya-cli/src/space/exec.rs`](../../crates/kleya-cli/src/space/exec.rs) | Waiting, `PATH` lookup, `KLEYA_CACHE_VARIABLES`, exit status after a signal |
@@ -1005,9 +1004,9 @@ Checked on 2026-12-26:
 - *The environment travels through `kleya space exec`.* **Programs of a Space on a Node are started by the `kleya` that every Node already has.** The alternatives were variables in `NodeRequest::Run`, which would need a protocol change, and a file that `kleya-noded` reads, which would tie Nodes to Spaces.
 - *Limited Nodes do not feed all others by default.* **A Node for a new workspace starts with what cache writers have stored, and with nothing if there is none.** This gives up part of what was asked for: the owner has to run a warming Node. Any other default would let each agent Node run code on every other one.
 - *No default for cache writing.* **The owner names each Node that fills the cache for all with `--cache-write`.** A field in `BuildCacheConfig` would save the flag for a team that trusts all its Nodes. The flag is one word, and the consequence is visible where a Node is launched.
-- *No caches of package managers.* **The owner has dropped them, with the definitions for other directories.** With a restored store on the local disk, `cargo fetch`, `npm ci`, `pnpm install`, `uv sync` and `pip install` took between 51 % and 100 % of the time without one, and saved 2.6 s at most. `compiled` saves 114 s of 140. In the mount they saved 1.6 s of 59 s at most. A host far from the registries was not measured and could gain more. `name` stays in the formats so that another cache can follow.
+- *No caches of package managers.* **The owner has dropped those of npm, pnpm, uv, pip and Cargo.** The definitions with which a Space could name directories of its own went with them, which the owner was not asked about. With a restored store on the local disk, `cargo fetch`, `npm ci`, `pnpm install`, `uv sync` and `pip install` took between 51 % and 100 % of the time without one, and saved 2.6 s at most. `compiled` saves 114 s of 140. In the mount they saved 1.6 s of 59 s at most. A host far from the registries was not measured and could gain more. The formats have no place for a second cache, because nothing needs it. One would come with a new `version`.
 - *Incremental crates are not cached.* **`SCCACHE_ALLOW_INCREMENTAL` is `1`, as this document recommended and the orchestrator of the work chose. The owner was not asked.** A project with incremental compilation then gains 43 % on a new Node in place of 78 %. With `cache`, the first build was 20 s faster and each rebuild 1.3 s slower, so it pays only below about 16 rebuilds. Owners of short-lived Nodes can turn incremental compilation off, as this repository does. That caches the own crates of the project too.
-- *Build files lie outside the mount.* **[Packages outside the mount](2026-12-26-packages_outside_the_mount.md) decides that and comes first.** Writing them into the mount takes longer than what the cache leaves to be compiled.
+- *Build files lie outside the mount.* **[Packages outside the mount](2026-12-26-packages_outside_the_mount.md) has that decision, for which the owner was asked, and comes first.** Writing them into the mount takes longer than what the cache leaves to be compiled.
 
 **Open questions**
 

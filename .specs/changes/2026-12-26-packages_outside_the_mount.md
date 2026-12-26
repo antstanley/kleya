@@ -80,9 +80,9 @@ Links in the quoted text resolve from the page that it goes to.
 > ```
 >
 > - `kleya-spaced` creates it for the first `exec-env` that asks for host files, in a workspace that this host mounts and holds. `$XDG_CACHE_HOME` is that of the daemon, and counts only if it is an absolute path.
-- Each part of the path from `kleya/` on is created with mode `0700`, or must be a directory of this user, not a link, and gets that mode. A path inside a mounted Space is refused. If the directory cannot be used, `exec` sets no variables, says why and starts the program all the same.
-- `kleya/workspaces/` is never deleted. A program that goes on after a [deletion](#lifetime-and-disk-space) can make its directories again with an ordinary mode, and other users still cannot enter them.
-- `uv.toml` is written anew, by a rename, for each `exec-env` that asks for host files.
+> - Each part of the path from `kleya/` on is created with mode `0700`, or must be a directory of this user, not a link, and gets that mode. A path inside a mounted Space is refused. If the directory cannot be used, `exec` sets no variables, says why and starts the program all the same.
+> - `kleya/workspaces/` is never deleted. A program that goes on after a [deletion](#lifetime-and-disk-space) can make its directories again with an ordinary mode, and other users still cannot enter them.
+> - `uv.toml` is written anew, by a rename, for each `exec-env` that asks for host files.
 > - The store and what is installed from it are on one file system, so tools make hard links and store each file once.
 > - **One directory for each workspace.** pnpm and uv reuse what an install script has built. With a common directory, what one workspace has built would run in the others without a further step. A new workspace therefore downloads its packages again, which takes seconds.
 > - `exec` exports the path as `KLEYA_HOST_DIR`. A project can put other files there, such as an environment of `python -m venv`.
@@ -105,7 +105,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | uv | `uv.toml`, `[tool.uv]` in `pyproject.toml`; of the user `uv.toml` | `cache-dir` |
 > | Cargo | `.cargo/config.toml`, `.cargo/config`; of the user the same names in `$CARGO_HOME` | `build-dir` or `target-dir` under `[build]`, and any `include` |
 >
-> - `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program.
+> - `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program.
 > - The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `CARGO_HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`.
 > - Only regular files are read, without following a link in the last part of the path and without waiting for a pipe. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a choice for its tool. So do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In these cases stderr has one line with the tool and the reason.
 >
@@ -389,7 +389,7 @@ As new paragraphs:
 
 > **`scratch clean --host-files`** deletes the [host files](09-host-files.md) of all workspaces of the Space on this host, and nothing in the mount. It asks no question, because everything can be made again. Programs that use them fail. Without a running daemon it starts one, which deletes what an earlier one has left, and then ends it. It exits `74` if something could not be deleted.
 >
-> **`status`** shows a line `host-files ws=<ws> pnpm=<bytes> uv=<bytes> cargo=<bytes> path=<path>` for each workspace that has any, with `>` before a size that was not added up in time, and a line `host-files left path=<path>` for what could not be deleted. `--json` has them as `host_files`.
+> **`status`** shows a line `host-files ws=<ws> pnpm=<bytes> uv=<bytes> cargo=<bytes> path=<path>` for each workspace that has any, with `>` before a size that was not added up within `HOST_FILES_COUNT_TIMEOUT_MS`, and a line `host-files left path=<path>` for what could not be deleted. `--json` has them as `host_files`.
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
