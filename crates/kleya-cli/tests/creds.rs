@@ -320,7 +320,8 @@ fn status_shows_the_rest_beside_what_it_cannot_use() {
     let out = home.run(&["creds", "status"], "").exits(2);
     let rows: Vec<&str> = out.stdout.lines().collect();
     assert!(rows[0].starts_with("secret\tdocs\t"));
-    let sent = "sent\t1970-01-01 00:02 UTC\tdev\tbox-2\tdocs\tDOCS_TOKEN\t0123456789abcdef\tasked\tone program";
+    let sent = "sent\t1970-01-01 00:02 UTC\tdev\tbox-2\tdocs\t\
+                DOCS_TOKEN\t0123456789abcdef\tasked\tone program";
     assert_eq!(rows[1], sent);
     assert!(rows[2].starts_with("sent\t1970-01-01 00:01 UTC\tde\\tv\\u001b[2J\tbox-1\t"));
     assert_eq!(rows.len(), 3);

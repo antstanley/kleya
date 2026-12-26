@@ -437,6 +437,7 @@ sudo -n -l /usr/bin/systemctl restart -- kleya-noded.service
 
   This needs the root key of each Space, `kleya-spaced` and access to the bucket. A yes does the same as [`kleya space revoke`](spaces.md#removing-a-member) for each Space. The Node itself is already revoked when the question appears, whatever you answer. In scripts, add `--spaces` to do it without a question. Without a terminal and without the flag, the command only reminds you.
 - **Spaces that are left.** For each Space whose access did not end, the command prints the reason and the `kleya space revoke SPACE --node HANDLE` to run. This includes Spaces that do not list the Node: if it unmounted the Space, it can still hold a grant that has not expired. Their keys are not changed.
+- **Secrets that it got.** The command names the [stored secrets](credentials.md#stored-secrets) that were sent to the Node. It may still have them, so end each at its issuer and store a new one.
 - **What you still have to do.** Revoking does not remove the Node's access to the bucket. Do that with your storage provider. If the Node still cooperates, first unmount its Spaces, so that its edits are stored, and run `kleya space creds revoke SPACE --node HANDLE`, both before `kleya node revoke`. A Space that the Node has unmounted no longer lists it, so also run `kleya space revoke SPACE --node HANDLE` for each of them.
 
 ## Building a custom compute provider plugin (`node-provider/v1`)

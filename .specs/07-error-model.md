@@ -24,7 +24,7 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 6 | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `Running` within the wait budget |
 | 8 | `CloudInitFailed` | Node readiness check failed or exceeded its 900-second budget |
 | 9 | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks required Kleya management ownership |
-| 10 | `UserAborted` | Confirmation or interactive consent declined, or not given in time |
+| 10 | `UserAborted` | Confirmation or interactive consent declined, not given in time, or needed where nobody can be asked |
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
 | 74 | `Io` | Local I/O, IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed |
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; the supervised child was stopped. After a takeover, unflushed edits are quarantined; at the `strict` limit they stay in the local store |

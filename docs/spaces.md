@@ -463,7 +463,7 @@ A Node or person has two things that must both end: the right to take part in th
    ```
    If you no longer trust a Node at all, [`kleya node revoke dev`](nodes.md#revoking-a-node) revokes the Node and then offers to do this for every Space in which it has access.
 3. Remove its bucket credentials or role with your storage provider. Steps 2 and 3 can be done in either order. Do not wait for one before you do the other.
-4. Replace session credentials that it received through `kleya space creds`, at whoever issued them.
+4. Replace the credentials that it received through `kleya space creds`, at whoever issued them. `kleya space revoke --node` names the [stored secrets](credentials.md#stored-secrets) among them, and `kleya creds status` lists them for every Node.
 5. Run [`kleya space recover work`](#checking-and-repairing-stored-records) to see whether anything was damaged.
 6. Run `kleya space members work` on every other machine that has the root key. Each then remembers the revocation. Otherwise it could be shown an older state of the bucket and, without noticing, give the former member access again or accept what the member stores. `kleya space gc` could then delete files that others still need. If you have only one such machine, write down whom you revoke: if its copy is damaged, there may be no other record of it.
 
@@ -580,6 +580,9 @@ kleya space creds sync work --preset github --preset agent
 # Push directly to a paired remote Node
 kleya space creds sync work --preset github --preset aws --node dev
 
+# Secrets that you have stored with `kleya creds store`, one of them under another variable
+kleya space creds sync work --preset agent --preset npm=NODE_AUTH_TOKEN --node dev
+
 # Optionally also persist the root-signed SealedCredentials packet to S3
 kleya space creds sync work --preset github --persist-s3
 
@@ -593,7 +596,7 @@ kleya space creds revoke work --node dev
 
 `creds revoke` ends the session credentials and not the host's access to the Space. For that, see [Removing a member](#removing-a-member).
 
-See the [Credentials Guide](credentials.md) for preset allowlists, provider bindings, and issuer signature setup.
+See the [Credentials Guide](credentials.md) for preset allowlists, [stored secrets](credentials.md#stored-secrets), provider bindings, and issuer signature setup.
 
 ## Offline writes, epoch fencing (exit `75`), and quarantine recovery
 
@@ -621,7 +624,7 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 
 `kleya space exec work --ws agent-1 -- <cmd>` starts `<cmd>` in `ws/agent-1` of the mount. If you are in a directory inside that workspace already, it starts there. Without `-- <cmd>` it opens your login shell. If the Space is not mounted, it starts nothing, exits `2` and says which command mounts it.
 
-The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`, the other two are removed, so that a coding agent never finds two logins.
+The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`, the others are removed, so that a coding agent never finds two logins.
 
 ### Programs in a workspace that was lost
 

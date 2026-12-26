@@ -103,6 +103,24 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
 
+## Stored secrets
+
+### `NAME is not stored on this machine` (exit `2`)
+
+`--preset` found no plugin, binding or stored secret of that name. The message has the command that stores it. Nothing was sent, also none of the other secrets of the command.
+
+### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
+
+`kleya space creds sync` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+
+### A file below `creds/` `is not used` (exit `2`)
+
+The file or directory is a link, belongs to somebody else, can be read by others, or is damaged. For a secret, check who could have read it, and store it again with `kleya creds store`, which replaces the file. For `deliveries.jsonl`, run the `mv` command of the message. `kleya creds status` still reads the file under its new name. It goes on to exit `2` until you have repaired the file, for example with `chmod 600`.
+
+### macOS asks whether `kleya` may use the item `dev.kleya.creds`
+
+The Keychain asks when a `kleya` that did not store the secret reads it, for example after an update. If you have just updated `kleya`, choose **Always Allow**. Without a terminal, `kleya` does not let macOS ask, and exits `10`.
+
 ## `\u001b`, `\n` or similar in output
 
 The value contains a control character or a bidirectional control, and `kleya` shows it instead of sending it to your terminal. Most often a tool put a line feed or a color code into a name or message. `--json` gives the exact value to a program.

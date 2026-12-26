@@ -142,6 +142,164 @@
         "notes": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["item", "note"], "properties": {"item": {"type": "string"}, "note": {"type": "string"}}}}
       }
     },
+    "SecretFingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "StoredSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "variable",
+        "fingerprint",
+        "salt",
+        "stored"
+      ],
+      "properties": {
+        "version": {
+          "const": "1"
+        },
+        "variable": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretVariable"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/SecretFingerprint"
+        },
+        "salt": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "stored": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[!-~]+$",
+          "maxLength": 8192
+        }
+      },
+      "description": "File below creds/secrets/. All times are Unix seconds. value is absent on macOS, where the Keychain has it."
+    },
+    "SecretDelivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "time",
+        "node",
+        "host_id",
+        "name",
+        "variable",
+        "fingerprint",
+        "approved"
+      ],
+      "properties": {
+        "time": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "node": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Name that the command used."
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "name": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretName"
+        },
+        "variable": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretVariable"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/SecretFingerprint"
+        },
+        "approved": {
+          "type": "boolean",
+          "description": "True if an approval covered it, false after a question."
+        },
+        "copy_until": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Until when a daemon on the Node keeps a copy. Absent for one program."
+        }
+      },
+      "description": "One line of deliveries.jsonl: a stored secret that was sent to a Node, or may have been."
+    },
+    "CredsStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "secrets",
+        "complete",
+        "deliveries"
+      ],
+      "properties": {
+        "secrets": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "variable",
+              "fingerprint",
+              "approval"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretName"
+              },
+              "variable": {
+                "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SecretVariable"
+              },
+              "fingerprint": {
+                "$ref": "#/$defs/SecretFingerprint"
+              },
+              "approval": {
+                "description": "Null if no approval is in force.",
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "expires"
+                    ],
+                    "properties": {
+                      "expires": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "False if a file or a line of the list of deliveries could not be read."
+        },
+        "deliveries": {
+          "description": "Newest first. The last delivery for each host ID, name, variable and fingerprint, with the latest copy_until of all.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SecretDelivery"
+          }
+        }
+      },
+      "description": "Data of kleya creds status --json."
+    },
     "CliEnvelope": {
       "description": "Versioned structured JSON output envelope for capability, plugin, and Space CLI commands.",
       "oneOf": [
