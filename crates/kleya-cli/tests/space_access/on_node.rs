@@ -40,6 +40,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod stored;
+
 /// The daemons run already, so `kleyad` has no unit to change.
 struct NoUnits;
 
