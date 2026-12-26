@@ -203,7 +203,7 @@ Five CI workflows run on pushes to `main` and on PRs, each only when a file it d
 
 | Workflow | Jobs | Runs when the change touches |
 |---|---|---|
-| `ci.yml` | `test`, `macos`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/`, `apps/website/`, `config/`, `infra/`, `install.sh`, root pnpm manifests, and the other workflow files |
+| `ci.yml` | `passed`, `test`, `macos`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/`, `apps/website/`, `config/`, `infra/`, `install.sh`, root pnpm manifests, and the other workflow files |
 | `docs-ci.yml` | `docs`, `actions-lock` | `docs/`, `apps/website/`, `config/`, `scripts/check-blogwright-config.mjs`, `.github/workflows/docs-*.yml`, `actions.lock`, or root pnpm manifests |
 | `downloads-ci.yml` | `downloads-infra`, `installer-tests`, `actions-lock` | `infra/downloads/`, `install.sh`, `scripts/check-release-glibc.sh`, `scripts/__tests__/`, `release.yml`, `downloads-ci.yml`, `actions.lock`, or root pnpm manifests |
 | `skill-package.yml` | `skill-package` | `skills/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, `release-skill.yml`, or the workflow itself |
@@ -212,6 +212,8 @@ Five CI workflows run on pushes to `main` and on PRs, each only when a file it d
 Docs publishing runs via [`.github/workflows/docs-staging.yml`](.github/workflows/docs-staging.yml) (`https://staging.kleya.dev` in `kleya-sandbox` on pushes to `main`) and the dedicated production release pipeline [`.github/workflows/docs-release.yml`](.github/workflows/docs-release.yml) (`https://kleya.dev` in `kleya-sandbox` on `docs-v*` tags, published releases, or manual dispatch), backed by `blogwright` + `blogwright-analytics`. See [`infra/README.md`](infra/README.md) for the AWS bootstrap runbook.
 
 `ci.yml` lists what it ignores, so a new kind of file runs the Rust jobs until someone says otherwise. Before adding a path to that list, check that no Rust code, test, build script or `cargo deny` reads it. `tools/windows-session/` is not on it: `kleya-cli` embeds the bridge script and its signature. On a PR the paths are those of the whole PR, not of the last push.
+
+After a merge, `ci.yml` skips each job that passed on the PR if `main` now has exactly the files of the PR's last commit. The `passed` job looks that up. Bring a PR up to date with `main` before you merge it, or everything runs again. macOS 15 and 27 always run on `main`, because a PR does not cover them. To run every job, for example to renew the caches after a change of dependencies, use `gh workflow run ci.yml --ref main`.
 
 `ci.yml` runs:
 
