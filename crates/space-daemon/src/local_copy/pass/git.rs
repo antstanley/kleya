@@ -27,7 +27,7 @@ pub(super) struct GitReading<'c> {
     pub(super) problems: BTreeMap<String, CopyProblemReason>,
 }
 
-impl<'c> Pass<'c> {
+impl Pass<'_> {
     /// Keep the state of Git in memory. Larger files, such as an index, are already in the store,
     /// but without a name.
     pub(super) fn read_git_state(&mut self) -> Result<StepEnd> {

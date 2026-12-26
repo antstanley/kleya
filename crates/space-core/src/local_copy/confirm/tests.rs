@@ -503,9 +503,8 @@ fn an_object_that_could_not_be_opened_keeps_all_objects() {
         assert!(result.lacks_object());
         assert_eq!(result.problems.len(), 1);
     };
-    assert!(removed_after(&known, &repository, unreadable)
-        .remove
-        .is_empty());
+    let removed = removed_after(&known, &repository, unreadable);
+    assert_eq!(removed.remove, [""; 0]);
     let removed = removed_after(&known, &repository, |_| ());
     assert_eq!(removed.remove, [".git/objects/ab"]);
 }

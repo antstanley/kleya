@@ -81,7 +81,7 @@ impl LocalCopyRecord {
             version: RECORD_VERSION,
             space_id,
             path,
-            copy_id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
+            copy_id: format!("{:032x}", u128::from_be_bytes(id)),
             boot_id: boot_id()?,
         };
         record.validate()?;

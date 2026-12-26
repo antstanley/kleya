@@ -28,6 +28,7 @@ const WORKTREES: &str = ".git/worktrees";
 const NAME_END: char = '\0';
 
 /// The part of a listed path that can be shown.
+#[must_use]
 pub fn shown(path: &str) -> &str {
     path.split(NAME_END).next().unwrap_or(path)
 }
@@ -100,11 +101,11 @@ impl Walk<'_> {
     }
 
     /// Add the file at `path` itself, if it is there.
-    fn add_one(&self, path: &str, into: &mut Listing) -> Result<()> {
+    fn add_one(&self, path: &str, listing: &mut Listing) -> Result<()> {
         let full = self.on_disk(path);
         let seen = self.disk.state(&full).map_err(|e| at("list", &full, &e))?;
         if let Some(seen) = seen {
-            into.insert(path.to_owned(), self.found(&seen, 0));
+            listing.insert(path.to_owned(), self.found(&seen, 0));
         }
         Ok(())
     }
@@ -120,27 +121,27 @@ impl Walk<'_> {
     }
 
     /// Add everything below the directory `below`, `""` for the whole tree, but nothing below a
-    /// directory that is not to be `entered`. Loose objects that are `noted` with the inode number
+    /// directory that `goes_into` refuses. Loose objects that are `noted` with the inode number
     /// in the directory are taken from there.
     fn add_below(
         &self,
         below: &str,
-        entered: &dyn Fn(&str) -> bool,
+        goes_into: &dyn Fn(&str) -> bool,
         noted: Option<&NotedFiles>,
-        into: &mut Listing,
+        listing: &mut Listing,
     ) -> Result<()> {
         let full = self.on_disk(below);
         let dir = match self.disk.dir(&full) {
             Ok(dir) => dir,
             // The tree itself has to be there. Whoever calls this for a part has looked at it.
             Err(err) if !below.is_empty() && is_replaced(&err) => {
-                into.remove(below);
+                listing.remove(below);
                 return Ok(());
             }
             Err(err) => match why_closed(&err).filter(|_| !below.is_empty()) {
                 Some(reason) => {
-                    let ino = into.get(below).and_then(ino_of);
-                    into.insert(below.to_owned(), hidden(ino, reason));
+                    let ino = listing.get(below).and_then(ino_of);
+                    listing.insert(below.to_owned(), hidden(ino, reason));
                     return Ok(());
                 }
                 None => return Err(at("list", &full, &err)),
@@ -152,15 +153,15 @@ impl Walk<'_> {
         let mut waiting = Vec::new();
         let mut next = Some((dir, below.to_owned(), depth));
         while let Some((dir, path, depth)) = next {
-            self.add_entries(dir, (&path, depth), noted, into, &mut |dir: Waiting| {
-                if entered(&dir.path) {
+            self.add_entries(dir, (&path, depth), noted, listing, &mut |dir: Waiting| {
+                if goes_into(&dir.path) {
                     waiting.push(dir);
                 }
             })?;
             next = None;
             while next.is_none() {
                 let Some(dir) = waiting.pop() else { break };
-                next = self.enter(dir, into)?;
+                next = self.enter(dir, listing)?;
             }
         }
         // One that was forgotten would count as empty.
@@ -169,7 +170,11 @@ impl Walk<'_> {
     }
 
     /// Open a directory that waits. `None` if it cannot be listed, which the listing then says.
-    fn enter(&self, dir: Waiting, into: &mut Listing) -> Result<Option<(OwnedFd, String, usize)>> {
+    fn enter(
+        &self,
+        dir: Waiting,
+        listing: &mut Listing,
+    ) -> Result<Option<(OwnedFd, String, usize)>> {
         let Waiting {
             parent,
             name,
@@ -181,7 +186,7 @@ impl Walk<'_> {
             Ok(opened) => {
                 // It can be another one than the one that was looked at.
                 let seen = state_of(&opened).map_err(|err| fail(&err))?;
-                into.insert(path.clone(), Found::Seen(seen.state));
+                listing.insert(path.clone(), Found::Seen(seen.state));
                 return Ok(Some((opened, path, depth)));
             }
             Err(err) => err,
@@ -189,18 +194,18 @@ impl Walk<'_> {
         let now = state_at(&*parent, &name).map_err(|err| fail(&err))?;
         let ino = now.map(|seen| seen.state.ino);
         if let Some(reason) = why_closed(&err) {
-            into.insert(path, hidden(ino, reason));
+            listing.insert(path, hidden(ino, reason));
             return Ok(None);
         }
         if !is_replaced(&err) {
             return Err(fail(&err));
         }
         match now {
-            None => drop(into.remove(&path)),
+            None => drop(listing.remove(&path)),
             Some(seen) if seen.state.kind.is_dir() => {
-                into.insert(path, hidden(ino, CopyProblemReason::Changing));
+                listing.insert(path, hidden(ino, CopyProblemReason::Changing));
             }
-            Some(seen) => drop(into.insert(path, self.found(&seen, depth))),
+            Some(seen) => drop(listing.insert(path, self.found(&seen, depth))),
         }
         Ok(None)
     }
@@ -210,7 +215,7 @@ impl Walk<'_> {
         dir: OwnedFd,
         (path, depth): (&str, usize),
         noted: Option<&NotedFiles>,
-        into: &mut Listing,
+        listing: &mut Listing,
         wait: &mut dyn FnMut(Waiting),
     ) -> Result<()> {
         let fail = |err: &io::Error| at("list", &self.on_disk(path), err);
@@ -229,7 +234,7 @@ impl Walk<'_> {
                 .and_then(|noted| noted.get(&child))
                 .filter(|known| known.state.ino == entry.ino())
             {
-                into.insert(child, Found::Seen(known.state));
+                listing.insert(child, Found::Seen(known.state));
                 continue;
             }
             let seen = match state_at(&*parent, name) {
@@ -237,7 +242,7 @@ impl Walk<'_> {
                 Ok(None) => continue,
                 Err(err) if is_forbidden(&err) => {
                     let ino = Some(entry.ino());
-                    into.insert(child, hidden(ino, CopyProblemReason::Unreadable));
+                    listing.insert(child, hidden(ino, CopyProblemReason::Unreadable));
                     continue;
                 }
                 Err(err) => return Err(fail(&err)),
@@ -247,7 +252,7 @@ impl Walk<'_> {
             } else {
                 hidden(Some(seen.state.ino), CopyProblemReason::UnsupportedName)
             };
-            into.insert(child.clone(), found);
+            listing.insert(child.clone(), found);
             if matches!(found, Found::Seen(state) if state.kind == DiskKind::Dir) {
                 wait(Waiting {
                     parent: Rc::clone(&parent),
@@ -275,8 +280,8 @@ impl Walk<'_> {
         noted: Option<&NotedFiles>,
     ) -> Result<Whole> {
         let mut found = Listing::new();
-        let entered = |path: &str| self.is_entered(path) && path != PACKS;
-        self.add_below("", &entered, noted, &mut found)?;
+        let goes_into = |path: &str| self.is_entered(path) && path != PACKS;
+        self.add_below("", &goes_into, noted, &mut found)?;
         if *self.tree == DiskTree::Repository {
             self.add_packs(&mut found)?;
         }
@@ -284,20 +289,20 @@ impl Walk<'_> {
     }
 
     /// List the objects of the repository, and what a listing needs to be one of a repository.
-    pub fn objects(&self, noted: Option<&NotedFiles>) -> Result<Listing> {
+    pub(super) fn objects(&self, noted: Option<&NotedFiles>) -> Result<Listing> {
         assert_eq!(*self.tree, DiskTree::Repository);
         let mut found = Listing::new();
         for path in [".git", ".git/HEAD", ".git/refs", OBJECTS] {
             self.add_one(path, &mut found)?;
         }
-        let entered = |path: &str| self.is_entered(path) && path != PACKS;
-        self.add_below(OBJECTS, &entered, noted, &mut found)?;
+        let goes_into = |path: &str| self.is_entered(path) && path != PACKS;
+        self.add_below(OBJECTS, &goes_into, noted, &mut found)?;
         self.add_packs(&mut found)?;
         Ok(found)
     }
 
-    fn add_packs(&self, into: &mut Listing) -> Result<()> {
-        if !matches!(into.get(PACKS), Some(Found::Seen(state)) if state.kind.is_dir()) {
+    fn add_packs(&self, listing: &mut Listing) -> Result<()> {
+        if !matches!(listing.get(PACKS), Some(Found::Seen(state)) if state.kind.is_dir()) {
             return Ok(());
         }
         let mut before: Option<Listing> = None;
@@ -307,27 +312,27 @@ impl Walk<'_> {
             self.add_one(PACKS, &mut packs)?;
             self.add_below(PACKS, &|path| self.is_entered(path), None, &mut packs)?;
             if before.as_ref() == Some(&packs) {
-                into.append(&mut packs);
+                listing.append(&mut packs);
                 return Ok(());
             }
             before = Some(packs);
         }
-        into.extend(before.unwrap_or_default());
-        let ino = into.get(PACKS).and_then(ino_of);
-        into.insert(PACKS.into(), hidden(ino, CopyProblemReason::Changing));
+        listing.extend(before.unwrap_or_default());
+        let ino = listing.get(PACKS).and_then(ino_of);
+        listing.insert(PACKS.into(), hidden(ino, CopyProblemReason::Changing));
         Ok(())
     }
 
     /// List the state of Git: `HEAD`, refs and worktrees, and loose refs before packed ones.
-    pub fn git_state(&self, held: &BTreeSet<WorkspaceName>) -> Result<Whole> {
+    pub(super) fn git_state(&self, held: &BTreeSet<WorkspaceName>) -> Result<Whole> {
         assert_eq!(*self.tree, DiskTree::Repository);
         let mut found = Listing::new();
-        let entered = |path: &str| self.rules.part(path) == Part::GitState;
+        let goes_into = |path: &str| self.rules.part(path) == Part::GitState;
         for path in [".git", OBJECTS, ".git/HEAD", ".git/refs", WORKTREES] {
             self.add_one(path, &mut found)?;
             let is_dir = matches!(found.get(path), Some(Found::Seen(state)) if state.kind.is_dir());
-            if entered(path) && is_dir {
-                self.add_below(path, &entered, None, &mut found)?;
+            if goes_into(path) && is_dir {
+                self.add_below(path, &goes_into, None, &mut found)?;
             }
         }
         self.add_one(".git/packed-refs", &mut found)?;
@@ -354,6 +359,7 @@ impl Walk<'_> {
 
 /// The name of the worktree that `path` in the repository belongs to, if this copy does not have
 /// its workspace.
+#[must_use]
 pub fn other_worktree<'p>(held: &BTreeSet<WorkspaceName>, path: &'p str) -> Option<&'p str> {
     let path = path.strip_prefix(WORKTREES)?.strip_prefix('/')?;
     let name = path.split('/').next()?;
@@ -365,11 +371,9 @@ pub fn other_worktree<'p>(held: &BTreeSet<WorkspaceName>, path: &'p str) -> Opti
 /// inode number tells it from others that look the same.
 fn child_path(dir: &str, name: &CStr, ino: u64) -> (String, bool) {
     let prefix = if dir.is_empty() { "" } else { "/" };
-    match name.to_str() {
-        Ok(name) => (format!("{dir}{prefix}{name}"), true),
-        Err(_) => {
-            let name = name.to_string_lossy();
-            (format!("{dir}{prefix}{name}{NAME_END}{ino}"), false)
-        }
+    if let Ok(name) = name.to_str() {
+        return (format!("{dir}{prefix}{name}"), true);
     }
+    let name = name.to_string_lossy();
+    (format!("{dir}{prefix}{name}{NAME_END}{ino}"), false)
 }

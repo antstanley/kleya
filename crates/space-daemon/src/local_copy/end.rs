@@ -25,6 +25,7 @@ use std::{ffi::CString, io, os::fd::OwnedFd};
 const OWNER_ALL: u32 = 0o700;
 
 /// Where a tree is while it is deleted, and where files of it stay that are not in the store.
+#[must_use]
 pub fn ended_place(tree: &DiskTree) -> String {
     format!("{OWN_DIR}/ended/{}", tree.path())
 }
@@ -91,7 +92,7 @@ fn names_in(dir: &OwnedFd) -> io::Result<Vec<CString>> {
 impl Deleting<'_> {
     /// Delete what may be deleted below the open directory `dir`.
     fn run(&mut self, dir: OwnedFd, path: &str) -> Result<()> {
-        let first = self.open(dir, c".".to_owned(), path.to_owned(), Fate::KeepDir)?;
+        let first = Self::open(dir, c".".to_owned(), path.to_owned(), Fate::KeepDir)?;
         let mut open = vec![first];
         while let Some(mut current) = open.pop() {
             if let Some(name) = current.names.pop() {
@@ -108,7 +109,7 @@ impl Deleting<'_> {
         Ok(())
     }
 
-    fn open(&self, dir: OwnedFd, name: CString, path: String, fate: Fate) -> Result<Open> {
+    fn open(dir: OwnedFd, name: CString, path: String, fate: Fate) -> Result<Open> {
         let state = state_of(&dir).map_err(|err| fail(&path, &err))?.state;
         let is_closed = state.mode & OWNER_ALL != OWNER_ALL;
         if is_closed {
@@ -158,7 +159,7 @@ impl Deleting<'_> {
         }
         match self.disk.dir_at(&above.dir, name) {
             Ok(dir) => {
-                let opened = self.open(dir, name.clone(), path, fate)?;
+                let opened = Self::open(dir, name.clone(), path, fate)?;
                 Ok(Outcome::Opened(opened))
             }
             Err(err) if is_forbidden(&err) || is_replaced(&err) => {

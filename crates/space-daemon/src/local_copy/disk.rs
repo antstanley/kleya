@@ -102,6 +102,7 @@ pub fn is_replaced(err: &io::Error) -> bool {
 }
 
 /// Whether the error says that this user must not do that.
+#[must_use]
 pub fn is_forbidden(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied
 }
@@ -117,6 +118,7 @@ fn refused(what: &str) -> SpaceError {
 }
 
 /// Add `what` was being done, and to which file, to an error of the system.
+#[must_use]
 pub fn at(what: &str, path: &str, err: &io::Error) -> SpaceError {
     let text = format!("cannot {what} '{path}' in the local copy: {err}");
     io::Error::new(err.kind(), text).into()
@@ -165,11 +167,13 @@ impl Disk {
     }
 
     /// Its root.
+    #[must_use]
     pub fn root(&self) -> BorrowedFd<'_> {
         self.root.as_fd()
     }
 
     /// Whether a file is on the file system of the copy, and on no other that is mounted in it.
+    #[must_use]
     pub const fn is_own(&self, seen: &Seen) -> bool {
         seen.device == self.dirs || seen.device == self.files && !seen.state.kind.is_dir()
     }

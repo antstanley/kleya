@@ -171,6 +171,7 @@ pub(super) const fn rules<'a>(tree: &DiskTree, ignore: &'a SpaceIgnore) -> TreeR
 }
 
 /// The workspaces among the trees of a copy.
+#[must_use]
 pub fn held(trees: &BTreeMap<DiskTree, String>) -> BTreeSet<WorkspaceName> {
     let workspaces = trees.keys().filter_map(|tree| match tree {
         DiskTree::Workspace(workspace) => Some(workspace.clone()),

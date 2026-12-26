@@ -58,16 +58,15 @@ async fn content_comes_in_order_from_wherever_it_is() {
         CHUNK_MAX_BYTES * 3 + 7,
     ];
     let content = |size: usize| {
-        (0..size)
-            .map(|at| (at * 31 % 251) as u8)
-            .collect::<Vec<_>>()
+        let bytes = (0..size).map(|at| u8::try_from(at * 31 % 251).unwrap());
+        bytes.collect::<Vec<_>>()
     };
     let mut source = Elsewhere::default();
     let mut entries = Vec::new();
     for size in sizes {
-        let built = build_file_entry(&size.to_string(), 0o644, 5, &content(size)).unwrap();
+        let built = build_file_entry(size.to_string(), 0o644, 5, &content(size)).unwrap();
         for (digest, chunk) in &built.chunks {
-            source.0.insert(*digest, chunk.to_vec());
+            source.0.insert(*digest, chunk.clone());
         }
         entries.push((size, built));
     }

@@ -27,6 +27,7 @@ use std::{
 pub type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
 
 /// The clock of this process.
+#[must_use]
 pub fn process_clock() -> Clock {
     let begin = Instant::now();
     Arc::new(move || begin.elapsed())
@@ -67,6 +68,7 @@ impl Paces {
     }
 
     /// The time now.
+    #[must_use]
     pub fn now(&self) -> Duration {
         (self.clock)()
     }
@@ -295,6 +297,7 @@ impl<'v> Reader<'_, 'v> {
 }
 
 /// Whether the file at `path` in the tree still has the content with this `digest`.
+#[must_use]
 pub fn has_digest(walk: &Walk<'_>, path: &str, kind: DiskKind, digest: &Blake3Digest) -> bool {
     let place = format!("{}/{path}", walk.place);
     let found = match kind {

@@ -86,16 +86,19 @@ impl TreePlan {
     }
 
     /// Number of names.
+    #[must_use]
     pub fn count(&self) -> u64 {
         self.files.len() as u64
     }
 
     /// Bytes of their content.
+    #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
     }
 
     /// Whether the tree has the file `path`.
+    #[must_use]
     pub fn has(&self, path: &str) -> bool {
         self.files.iter().any(|file| file.path == path)
     }
@@ -166,7 +169,7 @@ fn kind_of(file: &StoredFile) -> DiskKind {
     match file.inode.ftype {
         FType3::Dir => DiskKind::Dir,
         FType3::Lnk => DiskKind::Symlink,
-        _ => DiskKind::File,
+        FType3::Reg => DiskKind::File,
     }
 }
 
@@ -213,7 +216,7 @@ impl Placing<'_> {
     /// are there at once, like a tree. If the daemon ends before they are noted, the next pass
     /// finds them with the content that the store has.
     pub fn place_worktree(&self, plan: &TreePlan, workspace: &WorkspaceName) -> Result<()> {
-        assert_eq!(plan.tree, DiskTree::Repository);
+        debug_assert_eq!(plan.tree, DiskTree::Repository);
         let worktree = worktree_path(workspace);
         let to = format!("{}/{worktree}", plan.tree.path());
         if self.look_at(&to)?.is_some() {

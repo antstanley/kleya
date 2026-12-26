@@ -36,7 +36,7 @@ pub fn settle(context: &PassContext<'_>, paces: &mut Paces) -> Result<(u64, u64)
         let files = waiting.iter().filter(|(of, _)| *of == tree);
         settled += pass.settle_tree(tree, files.map(|(_, file)| file))?;
     }
-    assert!(settled <= waiting.len() as u64);
+    debug_assert!(settled <= waiting.len() as u64);
     Ok((settled, pass.report.edits))
 }
 

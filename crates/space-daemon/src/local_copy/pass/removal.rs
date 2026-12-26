@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 impl<'c> Pass<'c> {
     /// List the trees once more, and store what is new. Unsettled files were read before.
+    // The path of a method would fix the lifetime of the proof, which each call chooses.
+    #[allow(clippy::redundant_closure_for_method_calls)]
     pub(super) fn list_again(&mut self) -> Result<StepEnd> {
         let mut repository = None;
         for (tree, (second, whole)) in self.list(PassPurpose::Background)?.into_iter().enumerate() {
