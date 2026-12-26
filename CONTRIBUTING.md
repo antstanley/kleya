@@ -209,7 +209,7 @@ Five CI workflows run on pushes to `main` and on PRs, each only when a file it d
 | `skill-package.yml` | `skill-package` | `skills/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, `release-skill.yml`, or the workflow itself |
 | `windows-session.yml` | `windows-session` | `tools/windows-session/`, or the workflow itself |
 
-Docs publishing runs via [`.github/workflows/docs-staging.yml`](.github/workflows/docs-staging.yml) (`https://staging.kleya.dev` in `kleya-nonprod` on pushes to `main`) and the dedicated production release pipeline [`.github/workflows/docs-release.yml`](.github/workflows/docs-release.yml) (`https://kleya.dev` in `kleya-prod` on `docs-v*` tags, published releases, or manual dispatch), backed by `blogwright` + `blogwright-analytics`. See [`infra/README.md`](infra/README.md) for the two-account AWS bootstrap runbook.
+Docs publishing runs via [`.github/workflows/docs-staging.yml`](.github/workflows/docs-staging.yml) (`https://staging.kleya.dev` in `kleya-sandbox` on pushes to `main`) and the dedicated production release pipeline [`.github/workflows/docs-release.yml`](.github/workflows/docs-release.yml) (`https://kleya.dev` in `kleya-sandbox` on `docs-v*` tags, published releases, or manual dispatch), backed by `blogwright` + `blogwright-analytics`. See [`infra/README.md`](infra/README.md) for the AWS bootstrap runbook.
 
 `ci.yml` lists what it ignores, so a new kind of file runs the Rust jobs until someone says otherwise. Before adding a path to that list, check that no Rust code, test, build script or `cargo deny` reads it. `tools/windows-session/` is not on it: `kleya-cli` embeds the bridge script and its signature. On a PR the paths are those of the whole PR, not of the last push.
 
@@ -243,17 +243,17 @@ Releases are driven by semver tag pushes (`v*.*.*`) via [`.github/workflows/rele
 
 `[workspace.metadata.dist]` in `Cargo.toml` is kept in lockstep with `release.yml` so `ci.yml`'s `dist manifest` step and the `release_names` test catch package, binary, or target drift against `crates/kleya-cli/src/update/release.rs` before a tag is pushed.
 
-### One-time `kleya-prod` downloads infrastructure setup
+### One-time `kleya-sandbox` downloads infrastructure setup
 
-The `dl.kleya.dev` CloudFront + S3 + OIDC upload role stack lives in [`infra/downloads/`](infra/downloads/README.md). Deploy it once to the `kleya-prod` AWS account in `us-east-1`:
+The `dl.kleya.dev` CloudFront + S3 + OIDC upload role stack lives in [`infra/downloads/`](infra/downloads/README.md). Deploy it once to the `kleya-sandbox` AWS account in `us-east-1`:
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm infra:downloads:check
-pnpm --dir infra/downloads exec cdk bootstrap aws://<ACCOUNT_ID>/us-east-1
-pnpm --dir infra/downloads exec cdk deploy \
-  -c account=<ACCOUNT_ID> \
-  -c hostedZoneId=<ROUTE53-HOSTED-ZONE-ID>
+pnpm --dir infra/downloads exec cdk bootstrap --profile kleya-sandbox aws://827035358615/us-east-1
+pnpm --dir infra/downloads exec cdk deploy --profile kleya-sandbox \
+  -c account=827035358615 \
+  -c hostedZoneId=Z084875113PBUSM4EK8OK
 ```
 
 Then configure the GitHub **`downloads`** environment variables (`AWS_DOWNLOADS_ROLE_ARN` and `AWS_DOWNLOADS_BUCKET`) from the stack outputs as documented in [`infra/downloads/README.md`](infra/downloads/README.md).

@@ -1,8 +1,7 @@
 {
   // Staging docs site (apps/website) published at https://staging.kleya.dev via
   // blogwright 0.7.0 + blogwright-analytics 0.7.0.
-  // Lives in the `kleya-nonprod` AWS account; production lives in `kleya-prod`
-  // (see config/production.jsonc).
+  // Uses the `kleya-sandbox` AWS account, as production does (see config/production.jsonc).
   "region": "us-east-1",
 
   // Stable slug used in derived AWS resource names:
@@ -13,7 +12,7 @@
   "app": "kleya",
 
   // Custom domain. The `staging.kleya.dev` Route 53 hosted zone is provisioned out of
-  // band in `kleya-nonprod`; with `manageDns: true`, `blogwright bootstrap staging`
+  // band in `kleya-sandbox`; with `manageDns: true`, `blogwright bootstrap staging`
   // creates ACM validation CNAMEs and Route 53 A/AAAA alias records automatically.
   "domain": "staging.kleya.dev",
   "manageDns": true,
@@ -21,9 +20,9 @@
   // Local AWS CLI profile for operator commands (`bootstrap`, `status`, `analytics`).
   // Automatically ignored in GitHub Actions when OIDC exports temporary credentials.
   "aws": {
-    "profile": "kleya-nonprod"
-    // Pin once the `kleya-nonprod` AWS account is created so commands refuse any other account:
-    // "accountId": "123456789012"
+    "profile": "kleya-sandbox",
+    // Commands refuse any other account. Staging and production share this one.
+    "accountId": "827035358615"
   },
 
   // The Astro Starlight site lives in apps/website (see config/production.jsonc).

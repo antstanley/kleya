@@ -200,7 +200,7 @@ describe("DownloadsStack", () => {
   });
 
   it("rejects invalid AWS account IDs", () => {
-    for (const bad of ["", "12345", "1234567890123", "12345678901a", "kleya-prod"]) {
+    for (const bad of ["", "12345", "1234567890123", "12345678901a", "kleya-sandbox"]) {
       expect(
         () =>
           new DownloadsStack(new App(), "Bad", {
