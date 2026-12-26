@@ -259,6 +259,7 @@
         "delivery_key": { "type": ["string", "null"], "minLength": 1 },
         "instance_type": { "type": ["string", "null"], "minLength": 1 },
         "market": { "enum": ["spot", "on-demand", null] },
+        "disk_gib": { "type": ["integer", "null"], "minimum": 1, "maximum": 65536 },
         "enabled_capabilities": {
           "type": "array",
           "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" }
@@ -314,7 +315,7 @@
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "node"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "node" }, "node": { "$ref": "#/$defs/ProviderNode" } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "nodes"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "nodes" }, "nodes": { "type": "array", "items": { "$ref": "#/$defs/ProviderNode" } } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "envelope_b64"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "sealed" }, "envelope_b64": { "type": "string", "minLength": 1 } } },
-        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "code", "message"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "error" }, "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled"] }, "message": { "type": "string", "minLength": 1 } } }
+        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "code", "message"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "error" }, "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled", "capacity", "quota"] }, "message": { "type": "string", "minLength": 1 } } }
       ]
     }
   }

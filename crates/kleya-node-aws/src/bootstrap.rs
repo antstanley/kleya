@@ -456,6 +456,7 @@ mod tests {
                 .then(|| "arn:aws:kms:eu-west-1:123456789012:key/1234".into()),
             instance_type: None,
             market: Some(MarketKind::Spot),
+            disk_gib: None,
             enabled_capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
             release_artifacts: Vec::new(),
             dry_run: false,

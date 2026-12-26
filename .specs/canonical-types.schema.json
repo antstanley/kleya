@@ -637,6 +637,46 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "provider",
+            "message"
+          ],
+          "properties": {
+            "kind": {
+              "const": "CapacityUnavailable"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "provider",
+            "message"
+          ],
+          "properties": {
+            "kind": {
+              "const": "QuotaExceeded"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "plugin",
             "code",
             "message"
@@ -708,6 +748,8 @@
         9,
         10,
         70,
+        71,
+        72,
         74,
         75,
         76,

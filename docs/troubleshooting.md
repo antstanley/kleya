@@ -127,9 +127,24 @@ If a security group named `kleya-service` already exists in the VPC with any inb
 
 If the launch exits `74` instead, the release could not be read. Check that `https://api.github.com` can be reached, and try again: GitHub also limits how often one address may ask.
 
+### No capacity (exit `71`) or quota reached (exit `72`)
+
+Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.
+
+- **Exit `71` (`CapacityUnavailable`):** AWS has no room for this request now, or the subnet has no free address. Try again later, choose another `--instance-type`, pass `--market on-demand`, or set `subnet_id` to a subnet in another zone. `kleya` never tries another zone, size or market by itself. After `SpotMaxPriceTooLow` the spot request can stay open and start an instance later: run the command from the message to look for it, and cancel it.
+- **Exit `72` (`QuotaExceeded`):** Your account has reached a limit, and repeating does not help. Terminate Nodes that you do not need, choose a smaller type, or ask for an increase of the quota in the message in Service Quotas for EC2: `L-1216C47A` for on-demand and `L-34B43A08` for spot instances of the standard families (A, C, D, H, I, M, R, T, Z).
+
+### A Node "was not terminated" because of its spot request (exit `2` or `70`)
+
+`kleya terminate` cancels the spot request of a Node before it terminates the instance. AWS would otherwise answer the end of a `persistent` spot Node with a new instance. If the request cannot be read or cancelled, the Node goes on running and costing money:
+
+- **`UnauthorizedOperation`:** Allow `ec2:DescribeSpotInstanceRequests` and `ec2:CancelSpotInstanceRequests`, and repeat the command.
+- **The request lacks the tag `kleya:managed=true`:** An earlier version of Kleya made it, or somebody else did. If it is yours, run the `aws ec2 create-tags` command from the message, and repeat `kleya terminate`.
+- **The request had already started another instance:** The Node is gone, but the instance that the message names still costs money. If you do not need it, run the command from the message. That is an `aws ec2` command if the instance lacks Kleya's tags, because `kleya terminate` refuses it then (exit `9`). Afterwards repeat `kleya terminate` for the Node, which also removes its record on this host.
+
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
-- **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** Usually spot capacity exhaustion. Retry once, choose a different instance type, or pass `--market on-demand`.
+- **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** The instance started but did not reach `running` in time. Look at it with `kleya list`, and terminate it if you do not want to wait. A lack of capacity has its [own exit code](#no-capacity-exit-71-or-quota-reached-exit-72).
 - **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init status` = `done` and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
 
 ### LAN / loopback peer dialing

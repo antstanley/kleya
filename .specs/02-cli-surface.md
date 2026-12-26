@@ -49,9 +49,9 @@ Provider-specific environment variables (such as AWS KMS enrollment ARNs or init
 ```text
 kleya daemon <status | stop | fingerprint>
 kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
-kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--market spot|on-demand]
-             [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap] [--enrollment secret|fingerprint]
-             [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
+kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
+             [--market spot|on-demand] [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap]
+             [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
              [--lease-mode strict|optimistic] [--site LABEL]] [--connect]
 kleya list [--provider NAME] [--json]
 kleya connect HANDLE [--provider NAME]
