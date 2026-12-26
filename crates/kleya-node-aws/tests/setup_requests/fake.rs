@@ -207,6 +207,11 @@ impl Call {
 
     fn response(&self, reply: &Reply) -> HttpResponse {
         let action = &self.action;
+        if let (Ok(Value::String(raw)), false) = (reply, self.json) {
+            // EC2 has no element around its result, and its lists have items.
+            let body = SdkBody::from(format!("<{action}Response>{raw}</{action}Response>"));
+            return HttpResponse::new(StatusCode::try_from(200).unwrap(), body);
+        }
         let status = if reply.is_ok() { 200 } else { 400 };
         let body = match (reply, self.json) {
             (Ok(value), true) => value.to_string(),

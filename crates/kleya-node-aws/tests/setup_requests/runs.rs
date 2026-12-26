@@ -505,3 +505,35 @@ async fn the_commands_of_a_conflict_name_the_profile() {
         assert!(text.contains(&command), "{text}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_spare_key_that_cannot_be_given_up_is_named_with_the_command() {
+    let fake = FakeAws::default();
+    let cfg = AwsProviderConfig {
+        region: REGION.into(),
+        profile: Some("lab".into()),
+        ..AwsProviderConfig::default()
+    };
+    let spec = SetupSpec::setup(None, Vec::new());
+    let planned = setup::prepare(&fake.sdk(REGION), &spec, &cfg).await;
+    let (prepared, _) = planned.unwrap();
+    fake.with(|world| {
+        // Another setup is faster after this one has seen that there is no alias.
+        let other = world.add_key(REGION, own_tags(REGION));
+        world.key(&other).readable = false;
+        let taken = Some(Fault::Refused("AlreadyExistsException"));
+        world.faults.insert("CreateAlias", [taken].into());
+        let denied = Some(Fault::Refused("AccessDeniedException"));
+        world.faults.insert("ScheduleKeyDeletion", [denied].into());
+        // Not there when the step starts, and there once the alias is refused.
+        let unseen = Some(Fault::Refused("NotFoundException"));
+        world.faults.insert("DescribeKey", [unseen].into());
+        world.aliases.insert(REGION.into(), other);
+    });
+    let cancel = CancellationToken::new();
+    let err = prepared.step("enrollment-key", &cancel).await.unwrap_err();
+    let text = err.sanitized_message();
+    let command = "aws kms schedule-key-deletion --profile lab --region eu-west-1 --key-id key-2";
+    assert!(text.contains(command), "{text}");
+    assert!(text.contains("costs money"), "{text}");
+}

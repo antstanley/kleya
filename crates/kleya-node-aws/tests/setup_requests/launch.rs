@@ -1,12 +1,22 @@
 //! What a launch with a secret takes from a setup.
 
 use crate::{
-    fake::REGION,
+    fake::{FakeAws, REGION},
     runs::complete,
     world::{key_arn, own_tags, World, ACCOUNT},
 };
-use kleya_node_aws::{config::AwsProviderConfig, enrollment::preflight};
-use node_core::ProviderErrorCode;
+use kleya_core::remote::Enrollment;
+use kleya_node_aws::{
+    config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
+    ec2::{AwsEc2Provider, LaunchOutcome},
+    enrollment::preflight,
+    identity,
+    setup::{Place, Setup},
+    AwsPluginError,
+};
+use node_core::{NodeLaunchSpec, ProviderErrorCode};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 const NODE: &str = "kleya-node-eu-west-1";
 
@@ -77,4 +87,82 @@ async fn the_configured_resources_come_before_those_of_a_setup() {
     let err = preflight(&fake.sdk(REGION), &pinned).await.unwrap_err();
     assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
     fake.with(|world| assert_eq!(world.calls.len(), 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_newer_kleya_made_needs_an_update_and_no_setup() {
+    let fake = complete().await;
+    fake.with(|w| {
+        let tags = &mut w.roles.get_mut(NODE).unwrap().tags;
+        tags.insert("kleya:setup".into(), "v2".into());
+    });
+    let cfg = AwsProviderConfig::default();
+    let err = preflight(&fake.sdk(REGION), &cfg).await.unwrap_err();
+    assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
+    let text = err.sanitized_message();
+    assert!(text.contains("`kleya update`"), "{text}");
+    assert!(!text.contains("setup aws"), "{text}");
+}
+
+/// A dry run of a launch with a secret, which finds its instance profile by itself.
+async fn dry_run(fake: &FakeAws) -> Result<LaunchOutcome, AwsPluginError> {
+    let pin = |name: &str| ArtifactPin {
+        url: format!("https://releases.kleya.dev/test/{name}"),
+        sha256: "a".repeat(64),
+    };
+    let binaries = ArchArtifacts {
+        kleyad: pin("kleyad"),
+        kleya_noded: pin("kleya-noded"),
+        kleya: pin("kleya"),
+        kleya_enroll_aws: Some(pin("kleya-enroll-aws")),
+        kleya_spaced: None,
+    };
+    let cfg = AwsProviderConfig {
+        ami_id: Some("ami-0123456789abcdef0".into()),
+        subnet_id: Some("subnet-0123456789abcdef0".into()),
+        artifacts: ReleaseArtifacts {
+            arm64: Some(binaries.clone()),
+            x86_64: Some(binaries),
+        },
+        ..AwsProviderConfig::default()
+    };
+    let spec = NodeLaunchSpec {
+        name: "devbox".into(),
+        launch_nonce: "1".repeat(64),
+        controller: "2".repeat(64),
+        enrollment: Enrollment::Secret,
+        delivery_key: Some(key_arn(REGION, "key-1")),
+        instance_type: None,
+        market: None,
+        disk_gib: None,
+        enabled_capabilities: vec!["nodes".into()],
+        release_artifacts: Vec::new(),
+        dry_run: true,
+        provider_config: json!({}),
+    };
+    let sdk = fake.sdk(REGION);
+    let identity = identity::resolve(&sdk, None).await.unwrap();
+    let place = Place::of(&identity, REGION, None);
+    let provider = AwsEc2Provider {
+        ec2: aws_sdk_ec2::Client::new(&sdk),
+        ssm: aws_sdk_ssm::Client::new(&sdk),
+        region: REGION.into(),
+        scope: place.scope(),
+        setup: Some(Setup::new(&sdk, place)),
+    };
+    let cancel = CancellationToken::new();
+    provider.launch(&spec, &cfg, &cancel).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_launch_itself_checks_whose_role_it_gives_to_a_node() {
+    let fake = complete().await;
+    let outcome = dry_run(&fake).await.unwrap();
+    assert!(matches!(outcome, LaunchOutcome::DryRun(_)), "{outcome:?}");
+    // Somebody has put another role in its place since the preflight.
+    fake.with(|w| w.roles.get_mut(NODE).unwrap().tags.clear());
+    let err = dry_run(&fake).await.unwrap_err();
+    assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid, "{err}");
+    assert!(err.to_string().contains("the IAM role"), "{err}");
+    fake.with(|world| assert!(world.unexpected.is_empty(), "{:?}", world.unexpected));
 }

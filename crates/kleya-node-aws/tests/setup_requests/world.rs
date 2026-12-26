@@ -151,6 +151,7 @@ impl World {
         }
         let reply = self.kms(action, region, params);
         let reply = reply.or_else(|| self.iam(action, params));
+        let reply = reply.or_else(|| ec2(action));
         if fault == Some(Fault::Lost) {
             return Err(Fault::Lost);
         }
@@ -300,6 +301,25 @@ impl World {
             _ => return None,
         })
     }
+}
+
+/// The image and the subnet of a launch, which are all that a dry run asks EC2 for.
+fn ec2(action: &str) -> Option<Reply> {
+    let body = match action {
+        "DescribeImages" => {
+            "<imagesSet><item><imageId>ami-0123456789abcdef0</imageId>\
+             <rootDeviceName>/dev/xvda</rootDeviceName><blockDeviceMapping><item>\
+             <deviceName>/dev/xvda</deviceName><ebs><volumeSize>8</volumeSize>\
+             <volumeType>gp3</volumeType></ebs></item></blockDeviceMapping></item></imagesSet>"
+        }
+        "DescribeSubnets" => {
+            "<subnetSet><item><subnetId>subnet-0123456789abcdef0</subnetId>\
+             <vpcId>vpc-0123456789abcdef0</vpcId><availabilityZone>eu-west-1b\
+             </availabilityZone></item></subnetSet>"
+        }
+        _ => return None,
+    };
+    Some(Ok(body.into()))
 }
 
 fn described(key: &Key) -> Value {
