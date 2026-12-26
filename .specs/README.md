@@ -38,7 +38,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- (None at this stage.)
+- [Say what a launch waits for and why a Node is not ready](changes/2026-12-26-launch_progress.md)
 
 ### Merged
 
