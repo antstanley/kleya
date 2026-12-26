@@ -35,7 +35,17 @@ impl Scene {
     }
 
     async fn attach(&self, daemon: &RunningDaemon, asked: Asked<'_>) -> SpaceIpcResponse {
-        let mut request = self.t.attach_request(&self.t.enroll(daemon).await);
+        self.attach_enrolled(daemon, &self.t.enroll(daemon).await, asked)
+            .await
+    }
+
+    async fn attach_enrolled(
+        &self,
+        daemon: &RunningDaemon,
+        enrolled: &SpaceIpcResponse,
+        asked: Asked<'_>,
+    ) -> SpaceIpcResponse {
+        let mut request = self.t.attach_request(enrolled);
         if let SpaceIpcRequest::AttachGrant {
             mountpoint,
             headless,
@@ -149,5 +159,76 @@ async fn a_daemon_without_a_home_directory_has_to_be_told_where() {
     assert_refused(&scene.attach(&daemon, USUAL).await, "without HOME");
     let here = (Some("/mnt/alpha"), false);
     assert_eq!(scene.attach(&daemon, here).await, SpaceIpcResponse::Ok);
+    daemon.shutdown().await.unwrap();
+}
+
+/// Both find the Space unmounted when they begin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_does_not_succeed_if_another_has_mounted_the_space_elsewhere_meanwhile() {
+    let scene = Scene::new(0x26).await;
+    let daemon = scene.start(Some("/home/dev".into()));
+    let enrolled = scene.t.enroll(&daemon).await;
+    let at = |place| scene.attach_enrolled(&daemon, &enrolled, (Some(place), false));
+    let answers = tokio::join!(at("/mnt/one"), at("/mnt/other"));
+    let mounted = mounted_at(&daemon).await.unwrap();
+    let mut attached = 0;
+    for (place, answer) in [("/mnt/one", answers.0), ("/mnt/other", answers.1)] {
+        if mounted == place {
+            assert_eq!(answer, SpaceIpcResponse::Ok);
+            attached += 1;
+        } else {
+            assert_refused(&answer, "already mounted at");
+        }
+    }
+    assert_eq!(attached, 1);
+    daemon.shutdown().await.unwrap();
+}
+
+/// The place is noted before the mount, so that a daemon which ends in between finds it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_where_the_mount_failed_is_forgotten_without_a_mount() {
+    let scene = Scene::new(0x27).await;
+    let home = Some(PathBuf::from("/home/dev"));
+    let daemon = scene.start(home.clone());
+    assert_eq!(scene.attach(&daemon, NOWHERE).await, SpaceIpcResponse::Ok);
+    // The workspace keeps the local store.
+    let held = scene.t.attach_ws(&daemon, false).await;
+    assert_eq!(held, SpaceIpcResponse::Ok);
+    scene.node.mounts.refuse_mount(true);
+    let failed = scene.attach(&daemon, (Some("/mnt/alpha"), false)).await;
+    assert!(
+        matches!(
+            failed,
+            SpaceIpcResponse::Error {
+                code: SpaceIpcErrorCode::Io,
+                ..
+            }
+        ),
+        "{failed:?}"
+    );
+    scene.node.mounts.refuse_mount(false);
+    assert_eq!(scene.attach(&daemon, NOWHERE).await, SpaceIpcResponse::Ok);
+    let unmount = SpaceIpcRequest::Unmount {
+        ipc_version: IPC_VERSION_V1,
+        force: false,
+        offline: true,
+        discard: false,
+    };
+    let left = ipc_request(daemon.control_socket(), &unmount).await;
+    assert!(
+        matches!(
+            left,
+            Ok(SpaceIpcResponse::Unmounted {
+                store_retained: true,
+                ..
+            })
+        ),
+        "{left:?}"
+    );
+    daemon.wait().await.unwrap();
+    let daemon = scene.start(home);
+    assert_eq!(scene.attach(&daemon, USUAL).await, SpaceIpcResponse::Ok);
+    let expected = Some("/home/dev/space/alpha");
+    assert_eq!(mounted_at(&daemon).await.as_deref(), expected);
     daemon.shutdown().await.unwrap();
 }

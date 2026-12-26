@@ -110,10 +110,13 @@ impl SpaceDaemon {
         let access = self.open_access(request).await?;
         // Another grant could let programs edit what this one is about to leave out.
         let _alone = self.attaching.lock().await;
-        let used = match self.store_left_out(&access.grant).await {
-            Ok(()) => Box::pin(self.use_access(access, place, workspace, lease_mode)).await,
-            Err(err) => Err(err),
-        };
+        let used = async {
+            // One that was before this one may have mounted the Space.
+            self.check_place(&place).await?;
+            self.store_left_out(&access.grant).await?;
+            Box::pin(self.use_access(access, place, workspace, lease_mode)).await
+        }
+        .await;
         if used.is_err() {
             self.go_on_with_grant().await;
         }

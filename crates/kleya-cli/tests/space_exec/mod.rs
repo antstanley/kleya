@@ -422,6 +422,25 @@ async fn an_unwatched_program_outlives_its_workspace_but_is_not_started_in_a_los
     daemon.abort();
 }
 
+/// Whoever started `kleya` signals the program, and learns by which signal it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unwatched_program_takes_the_place_of_kleya() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let script = "echo $$; kill -KILL $$";
+    let args = ["exec", "demo", "--ws", "main", "--no-watch", "--"];
+    let mut command = host.space(&[&args[..], &["/bin/sh", "-c", script]].concat());
+    let child = command.spawn().unwrap();
+    let started = child.id().unwrap();
+    let ended = timeout(PATIENCE, child.wait_with_output()).await;
+    let ended = ended.unwrap().unwrap();
+    let stdout = String::from_utf8(ended.stdout).unwrap();
+    assert_eq!(stdout, format!("{started}\n"));
+    let signal = std::os::unix::process::ExitStatusExt::signal(&ended.status);
+    assert_eq!(signal, Some(9), "{:?}", ended.status);
+    daemon.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_login_of_the_space_replaces_those_of_the_caller() {
     let script = "echo \"${ANTHROPIC_API_KEY-none} ${OPENAI_API_KEY-none} $GH_TOKEN\"";

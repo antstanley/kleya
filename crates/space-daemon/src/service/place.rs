@@ -81,10 +81,9 @@ impl AttachedSpace {
     /// Go on without a mount, also after a restart.
     pub(super) fn forget_mountpoint(&mut self) -> Result<()> {
         assert!(self.nfs.is_none());
-        if self.mountpoint.is_some() {
-            self.save_with_mountpoint(None, |_| Ok(()))?;
-            self.mountpoint = None;
-        }
+        // The store can also name a place at which a mount has failed.
+        self.save_with_mountpoint(None, |_| Ok(()))?;
+        self.mountpoint = None;
         Ok(())
     }
 }
