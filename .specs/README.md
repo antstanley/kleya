@@ -38,7 +38,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- (None at this stage.)
+- [Use a Space on a host that cannot mount it](changes/2026-12-26-space_without_mount.md)
 
 ### Merged
 
