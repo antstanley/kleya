@@ -127,6 +127,21 @@
       "then": { "properties": { "reason": { "type": "null" } } },
       "else": { "properties": { "reason": { "type": "string" } } }
     },
+    "LibraryCheck": {
+      "description": "data of kleya library check --json. notes names what is accepted but deserves a look.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "digest", "size", "harnesses", "skills", "servers", "notes"],
+      "properties": {
+        "name": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/LibraryName"},
+        "digest": {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"},
+        "size": {"type": "integer", "minimum": 1, "maximum": 16777216},
+        "harnesses": {"type": "array", "items": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/HarnessId"}},
+        "skills": {"type": "array", "items": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/SkillName"}},
+        "servers": {"type": "object", "propertyNames": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryServerName"}, "additionalProperties": {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryServer"}},
+        "notes": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["item", "note"], "properties": {"item": {"type": "string"}, "note": {"type": "string"}}}}
+      }
+    },
     "CliEnvelope": {
       "description": "Versioned structured JSON output envelope for capability, plugin, and Space CLI commands.",
       "oneOf": [
