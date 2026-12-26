@@ -47,6 +47,7 @@
 | `LEASE_LAST_CHECK_ATTEMPT` | `2 s` | Limit on one attempt of the check that a `strict` workspace gets at its limit (`space-daemon`) |
 | `LEASE_LAST_CHECK_PAUSE` | `500 ms` | Pause between two such attempts (`space-daemon`) |
 | `LEASE_WATCH_INTERVAL` | `1 s` | Interval at which the daemon looks which checks are due (`space-daemon`) |
+| `INIT_WORKER_SECONDS` | `60` | Longest time that `kleya space init` waits for each of its two worker requests |
 | `EXEC_LEASE_POLL_SECONDS` | `2` | Interval at which `kleya space exec` checks its workspace |
 | `EXEC_STOP_GRACE_SECONDS` | `10` | Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace |
 | `CONTRIBUTION_PASS_GAP` | `1 s` | Least time between two such looks, however many peers announce one (`space-daemon`) |

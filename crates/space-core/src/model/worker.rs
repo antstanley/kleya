@@ -824,8 +824,8 @@ pub enum WorkerResponse {
         #[serde(deserialize_with = "Option::deserialize")]
         found: Option<LayoutName>,
     },
-    /// Reply to any request except `init-check` and `init` whose keys are not those of the current records, or
-    /// that was overtaken before it changed anything.
+    /// Reply to any request except `init-check` and `init` whose keys are not those of the
+    /// current records, or that was overtaken before it changed anything.
     AccessChanged {
         /// The records that are left, none in the first generation.
         records: Vec<SpaceAccess>,

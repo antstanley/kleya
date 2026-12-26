@@ -407,7 +407,7 @@ fn dispatch_s3(
         let after = query("continuation-token").unwrap_or_default();
         let listings = *state.listings.read().unwrap();
         if let Listings::Refused(status, code) = listings {
-            return xml_error(status, code, "no\u{1b}[2J");
+            return xml_error(status, code, "words of the store");
         }
         let skipped: usize = after
             .strip_prefix("skip-")
@@ -1089,7 +1089,8 @@ async fn the_first_objects_are_listed_with_one_small_request() {
     }
     let keys = first_keys(&store, "manifest.sealed", 1).await.unwrap();
     assert_eq!(keys, ["manifest.sealed.bak"]);
-    assert!(first_keys(&store, "roots/", 1).await.unwrap().is_empty());
+    let keys = first_keys(&store, "roots/", 1).await.unwrap();
+    assert_eq!(keys, Vec::<String>::new());
     assert_eq!(server.logged_requests().len(), 4 + 4 + 2);
 }
 
@@ -1133,7 +1134,7 @@ async fn a_listing_that_tells_nothing_is_an_error_with_its_reason() {
         let said = first_keys(&store, "leases/", 1).await.unwrap_err();
         assert!(said.contains(reason), "{said}");
         // The message of the store is not repeated.
-        assert!(!said.contains('\u{1b}'), "{said:?}");
+        assert!(!said.contains("words of the store"), "{said}");
     }
     let url = server.endpoint_url.clone();
     server.handle.abort();

@@ -1693,8 +1693,19 @@
       }
     },
     "WorkerRequest": {
-      "description": "One-shot JSON request written to kleya-spaced worker stdin for unmounted init, gc, recover, and verify-commit.",
+      "description": "One-shot JSON request written to kleya-spaced worker stdin for unmounted init-check, init, gc, recover, and verify-commit.",
       "oneOf": [
+        {
+          "type": "object",
+          "description": "Say what is in the prefix. Changes nothing.",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys"],
+          "properties": {
+            "kind": { "const": "init-check" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+          }
+        },
         {
           "type": "object",
           "additionalProperties": false,
@@ -1941,6 +1952,22 @@
       "description": "One-shot JSON response written to kleya-spaced worker stdout.",
       "oneOf": [
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
+        {
+          "type": "object",
+          "description": "Reply to init-check. found is a name of the layout that is in use, or null if state is empty.",
+          "additionalProperties": false,
+          "required": ["kind", "state", "found"],
+          "properties": {
+            "kind": { "const": "init-state" },
+            "state": { "enum": ["empty", "occupied"] },
+            "found": {
+              "enum": [
+                null, "manifest.sealed", "access.signed", "access-held/", "roots/", "peers/", "leases/",
+                "refs/", "grants/", "commits/", "quarantine/", "snapshots/", "packlets/"
+              ]
+            }
+          }
+        },
         {
           "type": "object",
           "additionalProperties": false,
@@ -2295,7 +2322,7 @@
         },
         {
           "type": "object",
-          "description": "Reply to any request except init. Nothing was stored or deleted, except that a known access record may have been put back. records has the records that are left, and none in the first generation. Either they are not those whose keys the request has, or, for access-replace, the stored record is not the one named by if_match, or a live member has no delivery that allow_undelivered does not accept.",
+          "description": "Reply to any request except init-check and init. Nothing was stored or deleted, except that a known access record may have been put back. records has the records that are left, and none in the first generation. Either they are not those whose keys the request has, or, for access-replace, the stored record is not the one named by if_match, or a live member has no delivery that allow_undelivered does not accept.",
           "additionalProperties": false,
           "required": ["kind", "records"],
           "properties": {

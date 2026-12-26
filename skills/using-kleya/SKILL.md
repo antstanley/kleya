@@ -119,6 +119,7 @@ Commits made in a Space reach the other hosts by themselves, usually within a mi
 # Initialize and mount an encrypted S3/R2/Tigris/MinIO Space locally (default ~/space/<name>)
 # The last line names the author of commits, from --author-name/--author-email or the user's Git settings. If it says
 # `no author`, ask the user for a name and email and set `author_template` in ~/.config/kleya/spaces/work.json
+# Needs kleya-spaced on this machine: kleya cap enable spaces
 kleya space init work --bucket my-kleya-spaces --region eu-west-1
 kleya space mount work --ws main
 kleya space status work --json
@@ -203,6 +204,7 @@ kleya space rotate-keys work
 - If a command names hosts that cannot get the new keys, show them to the user. Never add `--allow-undelivered` unless the user has seen which hosts get no keys.
 - If a command reports `unknown-key` again after two minutes, an access record may be lost. You may run `kleya space recover work --lost-record --dry-run`, which at most puts back a record that a host or this machine still has. Show its output to the user, above all the `undecided` lines. Never choose `--keep` or `--revoked` for a host yourself, and never run the command without `--dry-run` yourself: it removes every host from the Space, and only the user knows whom they had revoked.
 - `kleya space init` exits `2` if this host already has a Space of that name. Use `kleya space mount <name>`, or another name for a new Space. Never move or delete `<name>.json` or `<name>.key` in `~/.config/kleya/spaces/` to get past this without asking the user: without the key nobody can open the Space as its owner.
+- `kleya space init` also exits `2` if the prefix in the bucket `is in use`, and `74` if it cannot be listed. Nothing was changed then. Never delete objects in the bucket to get past this: the prefix may hold the only copy of somebody's work. The message ends with a command for another prefix; ask the user before you run it. Exit `0` means that the Space is stored in the bucket.
 - Never delete `~/.config/kleya/spaces/<name>.access`. If a message says that it cannot be used, show it to the user.
 - Exit `1` from `kleya space revoke` or `kleya space rotate-keys` means that the change is in force and a step named on stderr is left. Repeat the command, which is safe. Exit `1` from `recover --lost-record --dry-run` means that something is lost or cannot be opened, and nothing was changed.
 - `kleya node revoke --spaces --json` lists each Space under `spaces` with an `outcome`. Report every one that is not `revoked`, with its reason; a `not-listed` Node can still hold a grant. With exit `74` stdout is empty and stderr says the same. Do not run the `kleya space revoke` commands that it prints without asking.

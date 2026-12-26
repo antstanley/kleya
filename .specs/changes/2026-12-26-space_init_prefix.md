@@ -41,7 +41,7 @@ After the layout of the bucket:
 
 > **Empty prefix.** A prefix is empty if no object has a name of the layout above directly below it: `manifest.sealed`, `access.signed`, or anything under `access-held/`, `roots/`, `peers/`, `leases/`, `refs/`, `grants/`, `commits/`, `quarantine/`, `snapshots/` or `packlets/`. These names are the constant `SPACE_LAYOUT_NAMES`. Other objects do not count, so a prefix can hold a `README`, the empty object with which the S3 console shows a folder, or other Spaces under prefixes of their own. Deleted objects and earlier versions do not count either.
 >
-> `kleya-spaced` asks for each name with one `ListObjectsV2` for `<prefix>/<name>` that returns at most one key. It needs `s3:ListBucket` for this prefix only, and never asks for the bucket as a whole. A name that cannot be listed makes the answer unknown, not empty.
+> `kleya-spaced` asks for each name with one `ListObjectsV2` for `<prefix>/<name>` that returns at most one key, and stops at the first name in use. A page without a key that says that there are more is followed, because a bucket with versions can answer so where many objects were deleted. It needs `s3:ListBucket` for this prefix only, and never asks for the bucket as a whole. A name that cannot be listed makes the answer unknown, not empty.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Modify)
 
@@ -66,7 +66,7 @@ The rest of that paragraph stays, and its advice applies wherever `init` does no
 > `init` goes through these steps in this order:
 >
 > 1. **This host.** The check above, the `--key-store`, and a trusted `kleya-spaced`. Without one, `init` exits `2` and names `kleya cap enable spaces`.
-> 2. **The prefix.** A worker (`init-check`) says whether the prefix is [empty](../spaces/specs/03-sparse-storage-and-s3.md#s3-prefix-layout). If it is not, `init` exits `2`. If the bucket does not exist, cannot be reached or may not be listed, it exits `74`.
+> 2. **The prefix.** A worker (`init-check`) says whether the prefix is [empty](../spaces/specs/03-sparse-storage-and-s3.md#s3-prefix-layout). If it is not, `init` exits `2`. If the bucket does not exist, cannot be reached or may not be listed, it exits `74`. A `kleya-spaced` that is too old to look also ends `init` with `2`, and the message names `kleya cap update spaces`.
 > 3. **The configuration, then the key**, each only if nothing has its name. Of two `init` on one host, one goes on and the other refuses.
 > 4. **The manifest**, with `If-None-Match: *`. If the store does not confirm the upload, whatever the reason, the worker reads `manifest.sealed` once. A manifest that this root key signed counts as stored, because a repeated request of its own is refused like that of another host. A manifest of another key is a refusal (`2`). Without a manifest, or if it cannot be read, `init` exits `74`.
 >
@@ -81,7 +81,7 @@ The rest of that paragraph stays, and its advice applies wherever `init` does no
 > | Taken by another host in step 4 | `2` | `another host has made a Space in 's3://my-bucket/work/'. The root key in '<path>' stays and opens nothing there. Set "prefix" in '<name>.json' to 'work-5c1e09ab', then run: kleya space init work --bucket my-bucket` |
 > | Not known to have the manifest | `74` | `the manifest is not known to be in 's3://my-bucket/work/': <reason>. The configuration and the root key stay. To finish, run: kleya space init work --bucket my-bucket` |
 >
-> A printed command has every option that the user gave, each quoted for a POSIX shell, so that it works as printed. The one that follows a change of `prefix` in the file leaves out `--prefix`. The proposed prefix is the one that is in use, or the name of the Space if there is none, with the first eight digits of the new `space_id`. The name of the object found comes from `SPACE_LAYOUT_NAMES`, not from the bucket.
+> A printed command has every option that the user gave, also the global `--config`, each quoted for a POSIX shell, so that it works as printed. The one that follows a change of `prefix` in the file leaves out `--prefix`. The proposed prefix is the one that is in use, or the name of the Space if there is none, with the first eight digits of the new `space_id`. The name of the object found comes from `SPACE_LAYOUT_NAMES`, not from the bucket.
 >
 > **Finishing an `init`.** If the host has a valid `<name>.json`, its root key and no `<name>.access`, `init` does not refuse at once. It opens the key and looks at the prefix that the file names. It never makes another key.
 >
@@ -202,7 +202,7 @@ The description of `access-changed` says "Reply to any request except init-check
 ## Implementation notes
 
 - **Constants** in `crates/space-core/src/limits.rs`: `INIT_WORKER_SECONDS` (60) and `INIT_RECORDS_READ_MAX` (8). `SPACE_LAYOUT_NAMES` stands beside `s3_keys` in `crates/space-core/src/crypto/kdf.rs`.
-- **Listing.** `ObjectStore::list` in `crates/space-core/src/ports.rs` reads every page. The check needs `list_first(prefix, max)`, one request with `max-keys`. For `manifest.sealed` and `access.signed` the key returned has to be equal to the name, not only to begin with it. The first key in the order of the store is then the object itself, if it exists.
+- **Listing.** `ObjectStore::list` in `crates/space-core/src/ports.rs` reads every page. The check needs `list_first(prefix, max)`, one request with `max-keys`, repeated only for an empty page that is marked as incomplete. For `manifest.sealed` and `access.signed` the key returned has to be equal to the name, not only to begin with it. The first key in the order of the store is then the object itself, if it exists.
 - **`crates/space-daemon/src/worker.rs`:** `run_init_check`, and in `run_init` the read after a failed `put_sealed`. `crates/space-daemon/src/records.rs::read_manifest` already verifies the root signature.
 - **`crates/kleya-cli/src/space/init.rs`:** `find_trusted_spaced` and the check move before `create_in`. `kept_and_way_on` and the branch without `kleya-spaced` go. The options with a default value become optional in `SpaceInitArgs`, so that `init` can tell a given one from one that was left out.
 - **`crates/space-daemon/src/service/attach.rs`:** `load_settings` takes defaults if there is no manifest, and it runs after `announce_grant`, which writes under `peers/`. `open_access` therefore asks before `announce_grant` whether `manifest.sealed` exists, and only if it does not, whether the prefix is empty. It does not have to open the manifest there. The check of `init` is a function of `kleya-spaced` that both use. The state in memory and the local store on the disk say whether the host has something of the Space.

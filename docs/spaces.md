@@ -83,14 +83,15 @@ kleya space init work \
 ```
 
 What `init` does:
-1. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
-2. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
+1. Looks whether the prefix is free, before it writes anything here or there. It refuses a prefix that holds a Space or parts of one (exit `2`) and one that it may not list (exit `74`). Other files, such as a `README`, and Spaces under prefixes of their own do not matter. This needs `kleya-spaced` on this machine (`kleya cap enable spaces`). See [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74).
+2. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
+3. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
    - `file` *(default)*: written directly by `space init` to `~/.config/kleya/spaces/<name>.key` (`0600` in a `0700` directory)
    - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
    - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
    - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
-3. Invokes `kleya-spaced worker` to upload the signed and encrypted `manifest.sealed` to S3. If `kleya-spaced` is not installed or cannot be used, `init` still exits `0`, but nothing is in the bucket. stderr then says why and how to go on.
-4. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
+4. Uploads the signed and encrypted `manifest.sealed` to S3. `init` says `initialized space` and exits `0` only when it is stored.
+5. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
 
 **Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket, whatever its other options are. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. If an earlier `init` did not finish, see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
 

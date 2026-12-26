@@ -1,5 +1,5 @@
-//! One-shot, unmounted `kleya-spaced worker` operations (`init-check`, `init`, `gc`, `recover`, `members`,
-//! `revoke`, `rotate-keys`, `verify-commit`).
+//! One-shot, unmounted `kleya-spaced worker` operations (`init-check`, `init`, `gc`, `recover`,
+//! `members`, `revoke`, `rotate-keys`, `verify-commit`).
 //!
 //! Reads one [`WorkerRequest`] JSON document from stdin and writes one [`WorkerResponse`]
 //! JSON document to stdout so the `kleya` CLI never links `aws-sdk-s3` or `redb`.

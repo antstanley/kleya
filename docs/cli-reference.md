@@ -355,12 +355,16 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
                  [--author-name <NAME> --author-email <EMAIL>]
 ```
 
+Needs `kleya-spaced` on this host (`kleya cap enable spaces`), and exits `2` without it.
+
 Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`, whatever the options are. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+
+Exits `2` and changes nothing if the prefix holds a Space or parts of one, and `74` if it cannot be listed: see [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74). Exit `0` means that the Space is stored in the bucket.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--bucket <BUCKET>` | Required | S3-compatible bucket name |
-| `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket |
+| `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket. Nothing of another Space may be there |
 | `--endpoint-url <URL>` | Unset | Custom S3-compatible endpoint URL (R2, Tigris, MinIO) |
 | `--region <REGION>` | Unset | S3 region name |
 | `--key-store <STORE>` | `file` | Root `KeyEnvelope` backend: `file` or `macos-keychain` (`space init` writes directly); `op` (requires manual `KeyEnvelope` import after `--key-store file`); `windows-credential-manager` (reserved) |
@@ -845,7 +849,7 @@ kleya-spaced revision
 ```
 
 - `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
-- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
+- `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

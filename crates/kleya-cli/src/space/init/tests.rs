@@ -297,10 +297,9 @@ async fn is_waited_for(answer_after: Duration) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn a_worker_has_a_minute_to_answer() {
-    let limit = Duration::from_secs(INIT_WORKER_SECONDS);
-    let step = Duration::from_millis(1);
-    assert!(is_waited_for(limit - step).await);
+    let limit = INIT_WORKER_SECONDS * 1_000;
+    assert!(is_waited_for(Duration::from_millis(limit - 1)).await);
     // At the limit itself the answer is there, and counts.
-    assert!(is_waited_for(limit).await);
-    assert!(!is_waited_for(limit + step).await);
+    assert!(is_waited_for(Duration::from_millis(limit)).await);
+    assert!(!is_waited_for(Duration::from_millis(limit + 1)).await);
 }

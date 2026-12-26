@@ -73,6 +73,10 @@ s3://<bucket>/<prefix>/
 └── packlets/<blake3>.spack                   # Immutable encrypted 4–16 MiB chunk bundles
 ```
 
+**Empty prefix.** A prefix is empty if no object has a name of the layout above directly below it: `manifest.sealed`, `access.signed`, or anything under `access-held/`, `roots/`, `peers/`, `leases/`, `refs/`, `grants/`, `commits/`, `quarantine/`, `snapshots/` or `packlets/`. These names are the constant `SPACE_LAYOUT_NAMES`. Other objects do not count, so a prefix can hold a `README`, the empty object with which the S3 console shows a folder, or other Spaces under prefixes of their own. Deleted objects and earlier versions do not count either.
+
+`kleya-spaced` asks for each name with one `ListObjectsV2` for `<prefix>/<name>` that returns at most one key, and stops at the first name in use. A page without a key that says that there are more is followed, because a bucket with versions can answer so where many objects were deleted. It needs `s3:ListBucket` for this prefix only, and never asks for the bucket as a whole. A name that cannot be listed makes the answer unknown, not empty.
+
 ---
 
 ## Authority of stored records

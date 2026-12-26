@@ -308,9 +308,17 @@ Two hosts have changed a branch, and `jj git export` does not write it until you
 - **You want to use that Space:** run `kleya space mount <name>`.
 - **You want other settings:** edit `~/.config/kleya/spaces/<name>.json`.
 - **You want a new Space:** choose another name.
-- **An earlier `init` did not finish**, for example because the bucket could not be reached or `kleya-spaced` was not installed: correct that, move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` refuses the prefix in that case, so put both files back. A key in the macOS keychain cannot be moved like this: choose another name.
+- **An earlier `init` did not finish**, for example because the connection was lost during the upload: move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` then says that the prefix is in use, so put both files back and mount the Space. A key in the macOS keychain cannot be moved like this: choose another name.
 - **`<name>.json` is missing or cannot be used:** put a good copy of it back to use the Space.
 - **The root key is not where `<name>.json` says:** put your copy of the key back. A symbolic link does not count as a key. If an earlier `init` was interrupted before it stored a key, there is none to lose: move `<name>.json` to another directory and repeat `init`.
+
+## The prefix of a new Space is in use or unknown (exit `2` or `74`)
+
+`kleya space init` looks at the prefix before it writes anything, and has changed nothing here or in the bucket.
+
+- **`is in use` (exit `2`):** the prefix holds a Space or parts of one. The message names what it found, for example `manifest.sealed` or `leases/`. For a new Space, run the command that the message ends with; it uses another prefix. To use the Space that is there, you need its `<name>.json` and its root key from the machine on which it was made. Do not empty the prefix unless you are sure that nobody needs that Space. A Space without `manifest.sealed` can still hold work.
+- **`cannot tell whether ... is empty` (exit `74`):** the bucket does not exist, cannot be reached, is in another region than `--region` says, or you may not list it. The message has the answer of the store, such as `NoSuchBucket` or `AccessDenied`. On AWS, `init` needs `s3:ListBucket` for the prefix, `s3:PutObject` and `s3:GetObject`. Repeat the command when it is corrected.
+- **`this kleya-spaced is older than kleya` (exit `2`):** run `kleya cap update spaces`.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
@@ -465,7 +473,7 @@ The Space was created by an earlier release, whose records this release cannot r
 
 1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
 2. Update `kleya` and `kleya-spaced`.
-3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. `init` refuses the old name while this machine has the old Space's files, and a prefix that already has a manifest.
+3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. `init` refuses the old name while this machine has the old Space's files, and a prefix that already holds a Space.
 4. Mount the new Space and copy your work in.
 
 ## Exit code `76` (`RevokeNotAcknowledged`)

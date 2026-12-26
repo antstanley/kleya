@@ -1,5 +1,5 @@
-//! What every worker request except `init-check` and `init` begins with: the access record, which decides
-//! whether the keys in the request are the current ones, and then the manifest.
+//! What every worker request except `init-check` and `init` begins with: the access record, which
+//! decides whether the keys in the request are the current ones, and then the manifest.
 
 use crate::{
     access::{in_time, judge_stored},

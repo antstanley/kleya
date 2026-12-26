@@ -2,8 +2,9 @@
 //!
 //! It first looks at this host and at the prefix in the bucket, and stops before it writes
 //! anything if either has something of a Space. Then the configuration, the root key and the
-//! manifest are created in this order, each only if nothing has its name. The configuration comes first because it has one name for every key
-//! store, so that it decides which of two `init` goes on.
+//! manifest are created in this order, each only if nothing has its name. The configuration comes
+//! first because it has one name for every key store, so that it decides which of two `init`
+//! goes on.
 
 use super::{
     access::{interrupted, INTERRUPTED},
