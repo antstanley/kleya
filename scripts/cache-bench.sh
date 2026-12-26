@@ -343,6 +343,9 @@ hits() {
     "hits \(.cache_hits.counts | add // 0), misses \(.cache_misses.counts | add // 0)"'
 }
 
+# sccache hashes the files of a crate in the order of their absolute paths, also those that a build
+# script writes to target/. So workspaces have to sort on one side of CARGO_HOME, as they do on a
+# Node: here the "a-" does that, for a mount below /home and BENCH_DIR below /var.
 # Each directory is made at another path than the one that is built later, as on another host.
 seed() {
   local which project name
@@ -353,17 +356,17 @@ seed() {
     project=$BENCH_DIR/project/cargo
     [ "$which" = same ] || project=$BENCH_DIR/project/$which
     (cd "$project" && cargo fetch --locked)
-    rm -rf "$BENCH_DIR/seed-$which" "$BENCH_DIR/cache/$name"
-    cp -R "$project" "$BENCH_DIR/seed-$which"
+    rm -rf "$BENCH_DIR/a-seed-$which" "$BENCH_DIR/cache/$name"
+    cp -R "$project" "$BENCH_DIR/a-seed-$which"
     mkdir -p "$BENCH_DIR/cache/$name"
     (
-      compiled_env "$BENCH_DIR/cache/$name" "$BENCH_DIR/seed-$which"
-      cd "$BENCH_DIR/seed-$which"
+      compiled_env "$BENCH_DIR/cache/$name" "$BENCH_DIR/a-seed-$which"
+      cd "$BENCH_DIR/a-seed-$which"
       record 3 "seed $which$(commit_of "$which"), macros $PROC_MACROS" "$(seconds build)" "$(hits)"
       stop_sccache
     )
-    echo "KiB in target/: $(du -sk "$BENCH_DIR/seed-$which/target" | cut -f 1)"
-    rm -rf "$BENCH_DIR/seed-$which"
+    echo "KiB in target/: $(du -sk "$BENCH_DIR/a-seed-$which/target" | cut -f 1)"
+    rm -rf "$BENCH_DIR/a-seed-$which"
     pack compiled "$BENCH_DIR/cache/$name" "$BENCH_DIR/packed/$name"
   done
 }
@@ -380,8 +383,8 @@ compiled() { # PLACE CASE...
   dir=$BENCH_DIR/cache/compiled-run
   for run in $(seq "$RUNS"); do
     for case in "$@"; do
-      work=$root/work-rust
-      [ "$case" != same-path ] || work=$BENCH_DIR/seed-same
+      work=$root/a-work
+      [ "$case" != same-path ] || work=$BENCH_DIR/a-seed-same
       fresh_project cargo "$work"
       rm -rf "$dir" && mkdir -p "$dir"
       settle
@@ -413,7 +416,7 @@ compiled() { # PLACE CASE...
 # Edits one line of space-core ten times. This repository turns incremental compilation off, so
 # the row turns it on, as most projects have it.
 edits() {
-  local mode work=$BENCH_DIR/work-edits dir=$BENCH_DIR/cache/compiled-edits edit before after
+  local mode work=$BENCH_DIR/a-edits dir=$BENCH_DIR/cache/compiled-edits edit before after
   export CARGO_HOME=$BENCH_DIR/cargo-home CARGO_INCREMENTAL=1
   for mode in none cache 1; do
     fresh_project cargo "$work"
@@ -493,7 +496,7 @@ build_with_captures() { # NICE
 }
 
 capture() {
-  local run work=$BENCH_DIR/work-rust case
+  local run work=$BENCH_DIR/a-work case
   capture_input
   export CARGO_HOME=$BENCH_DIR/cargo-home
   for run in $(seq "$RUNS"); do
