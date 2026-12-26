@@ -16,6 +16,7 @@ pub mod dispatch;
 pub mod envelope;
 pub mod exit_code;
 mod launch_wait;
+pub mod library;
 pub mod logging;
 mod missing_nodes;
 pub mod node;

@@ -24,7 +24,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
   - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
-  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
+  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
 - **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
@@ -718,6 +718,24 @@ kleya space daemon stop <NAME> [--force]
 ```
 
 Inspects the per-Space local `kleya-spaced` process like `kleya space status`, or stops it like `kleya space unmount`.
+
+---
+
+## `kleya library`
+
+A [Library](library.md) is one definition of skills, MCP servers and plugins for coding harnesses.
+
+### `kleya library check`
+
+```text
+kleya library check <LIBRARY> [--json]
+```
+
+Validates a Library and prints its digest, skills, servers with their commands, URLs, header names and credentials, where each harness gets them, and notes about what deserves a look. Contacts no other host and changes nothing. `<LIBRARY>` is a name below `~/.config/kleya/libraries/`, or a path that contains a `/`.
+
+`--json` emits `JsonData`: `name`, `digest`, `size` (bytes), `harnesses`, `skills`, `servers` (each as in `library.toml`, with its `harnesses` written out) and `notes` (`item`, `note`).
+
+An invalid Library exits `2` and names the first rule that it breaks. A file that cannot be read exits `74`.
 
 ---
 

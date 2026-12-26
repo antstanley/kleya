@@ -43,13 +43,21 @@ export const DOC_MAP = Object.freeze({
       "Client-side-encrypted, sparse S3-backed workspaces over loopback NFSv3 (zero FUSE), typical topologies, storage backends & plugins, jj/git workspaces, commit signing, and epoch fencing.",
     order: 2,
   },
+  "library.md": {
+    dest: "guides/library.md",
+    route: "/guides/library/",
+    title: "Library Guide",
+    description:
+      "One definition of skills, MCP servers and plugins for Claude Code, Codex, OpenCode, Grok Build and Antigravity CLI, checked with kleya library check.",
+    order: 3,
+  },
   "capabilities.md": {
     dest: "guides/capabilities.md",
     route: "/guides/capabilities/",
     title: "Capabilities & Plugins",
     description:
       "How Kleya's pluggable Tier 1 daemons and Tier 2 stdio plugins work, plus a complete reference for building new capabilities on kleya-ipc v1.",
-    order: 3,
+    order: 4,
   },
   "networking.md": {
     dest: "guides/networking.md",
@@ -57,7 +65,7 @@ export const DOC_MAP = Object.freeze({
     title: "Networking & Encryption",
     description:
       "Deep dive into iroh 1.7 QUIC transport, NAT traversal, DoS fairness, post-quantum ML-KEM-768 and ML-DSA-65 handshakes, route_key multiplexing, and at-rest encryption.",
-    order: 4,
+    order: 5,
   },
   "credentials.md": {
     dest: "guides/credentials.md",
@@ -65,7 +73,7 @@ export const DOC_MAP = Object.freeze({
     title: "Credentials Guide",
     description:
       "Session presets, built-in providers, detached kleya-session-v2 mldsa65-ed25519 issuer pins, interactive consent, and custom kleya-auth-<name> plugins.",
-    order: 5,
+    order: 6,
   },
   "configuration.md": {
     dest: "reference/configuration.md",
