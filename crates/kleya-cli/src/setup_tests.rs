@@ -23,6 +23,7 @@ impl Script {
 
 impl Steps for Script {
     async fn step(&mut self, id: &str, _: &CancellationToken) -> Result<SetupStepOutcome> {
+        tokio::task::yield_now().await;
         self.asked.push(id.to_owned());
         let (state, detail) = self.answers.pop_front().expect("another request")?;
         Ok(SetupStepOutcome::new(id, state, Some(detail.into())))
