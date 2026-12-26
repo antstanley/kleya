@@ -227,7 +227,9 @@ impl StoreDir {
         valid.map_err(|why| SpaceError::Validation {
             reason: format!("the place of the local store cannot be recorded: {why}"),
         })?;
-        let path = self.default_place().join(STORE_LOCATION_FILE);
+        let own = self.default_place();
+        DirBuilder::new().mode(0o700).recursive(true).create(&own)?;
+        let path = own.join(STORE_LOCATION_FILE);
         replace_file(&path, &encoded(location)?)?;
         crash_point();
         Ok(())

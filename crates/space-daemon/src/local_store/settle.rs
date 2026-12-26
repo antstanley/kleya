@@ -188,12 +188,16 @@ impl StoreDir {
         else {
             return Row::Missing(missing);
         };
-        match Target::find(self.state_dir(), self.space(), Some(dir)) {
-            Target::At {
-                path,
-                found: Found::Marked { place_id, .. },
-            } if place_id == chosen.place_id => Row::HasAnotherPath(ChosenPlace { path, place_id }),
-            _ => Row::Missing(missing),
+        let Target::At { path, .. } = Target::find(self.state_dir(), self.space(), Some(dir))
+        else {
+            return Row::Missing(missing);
+        };
+        // Whatever makes a place unfit, such as its mode, would also do so under another path.
+        let place_id = chosen.place_id.clone();
+        let there = ChosenPlace { path, place_id };
+        match there.look() {
+            Ok(_) => Row::HasAnotherPath(there),
+            Err(_) => Row::Missing(missing),
         }
     }
 

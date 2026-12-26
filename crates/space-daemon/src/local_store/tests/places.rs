@@ -119,7 +119,7 @@ fn leave_earlier(place: &Path, value: &[u8]) {
 
 fn marks_of(id: SpaceId, epoch: u64, name: char) -> String {
     let mark = serde_json::json!({
-        "epoch": epoch, "seq": 1, "current_snapshot": "0".repeat(64),
+        "epoch": epoch, "updated_at": 1, "root_snapshot": "0".repeat(64),
     });
     let mac = name.to_string().repeat(64);
     serde_json::json!({"version": 1, "space_id": id, "marks": {mac: mark}}).to_string()
@@ -199,6 +199,10 @@ fn row_3_a_missing_place_is_never_replaced() {
             change(&lab);
             let parts = ["/usb/alpha", "Nothing was changed", "--discard"];
             for wish in [None, Some("usb"), Some("disk"), Some("none")] {
+                if what == "a symbolic link" && wish == Some("usb") {
+                    // The setting still leads to the directory, so it has another path now.
+                    continue;
+                }
                 lab.assert_refused(|| lab.wish(wish), &parts);
             }
             lab.assert_refused(|| lab.attach(), &parts);

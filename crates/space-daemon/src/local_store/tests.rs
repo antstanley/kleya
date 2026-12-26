@@ -143,7 +143,7 @@ fn a_store_that_cannot_be_used_is_left_as_it_is() {
     let record_path = dir.path().join(LOCAL_STORE_RECORD_FILE);
     let record = fs::read(&record_path).unwrap();
 
-    let before = content(dir.path());
+    let before = content(&dir.path());
     let other = refusal(dir.open(OTHER_ID, &keys(7), CACHE_BYTES));
     assert!(other.contains("another Space"), "{other}");
     assert!(dir.check_space(&OTHER_ID).is_err());
@@ -169,7 +169,7 @@ fn a_store_that_cannot_be_used_is_left_as_it_is() {
         assert_eq!(fs::read_to_string(&record_path).unwrap(), damaged);
     }
     fs::write(&record_path, record).unwrap();
-    assert_eq!(content(dir.path()), before);
+    assert_eq!(content(&dir.path()), before);
 
     // With its own key it is still whole.
     let edit = open(&dir).local.store().get_meta("edit").unwrap();
@@ -193,15 +193,15 @@ fn a_store_without_its_database_is_not_replaced() {
     let state = tempfile::tempdir().unwrap();
     let dir = dir_in(state.path());
     use_store(&open(&dir).local);
-    for path in content(dir.path()).into_keys() {
+    for path in content(&dir.path()).into_keys() {
         if path.extension().is_some_and(|kind| kind == "redb") {
             fs::remove_file(path).unwrap();
         }
     }
-    let before = content(dir.path());
+    let before = content(&dir.path());
     let message = refusal(dir.open(ID, &keys(7), CACHE_BYTES));
     assert!(message.contains("database is missing"), "{message}");
-    assert_eq!(content(dir.path()), before);
+    assert_eq!(content(&dir.path()), before);
     assert!(dir.has_store());
 }
 
@@ -210,14 +210,14 @@ fn a_damaged_database_is_left_as_it_is() {
     let state = tempfile::tempdir().unwrap();
     let dir = dir_in(state.path());
     use_store(&open(&dir).local);
-    let databases = content(dir.path());
+    let databases = content(&dir.path());
     let database = databases.keys().find(|path| path.ends_with("meta.redb"));
     let database = database.unwrap();
     fs::write(database, vec![0x5A; databases[database].len()]).unwrap();
-    let before = content(dir.path());
+    let before = content(&dir.path());
     let message = refusal(dir.open(ID, &keys(7), CACHE_BYTES));
     assert!(message.contains("--discard"), "{message}");
-    assert_eq!(content(dir.path()), before);
+    assert_eq!(content(&dir.path()), before);
     assert!(dir.has_store());
     dir.delete().unwrap();
     assert!(open(&dir).is_new);
@@ -237,11 +237,11 @@ fn a_store_that_cannot_be_deleted_says_so() {
     let allow = |path: &Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
-    allow(dir.path(), 0o500);
+    allow(&dir.path(), 0o500);
     assert!(dir.delete().is_err());
     assert!(dir.has_store() && upper.join("extent").exists());
 
-    allow(dir.path(), 0o700);
+    allow(&dir.path(), 0o700);
     allow(&upper, 0o500);
     assert!(dir.delete().is_err());
     assert!(!dir.has_store() && upper.exists());
