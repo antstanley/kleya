@@ -14,6 +14,9 @@ pub const KLEYAD_SOCKET_NAME: &str = "kleyad.sock";
 /// Raw stream-claim bridge socket name for `kleyad`.
 pub const KLEYAD_STREAMS_SOCKET_NAME: &str = "kleyad-streams.sock";
 
+/// Runtime directory of the daemons on a Node, where systemd starts them with `--system-node`.
+pub const SYSTEM_RUNTIME_DIR: &str = "/run/kleya";
+
 /// Subdirectory holding per-capability control sockets (`caps/<cap>/<instance>.sock`).
 pub const CAP_SOCKETS_SUBDIR: &str = "caps";
 
@@ -87,6 +90,18 @@ pub fn spaces_state_dir(system_node: bool) -> PathBuf {
     PathBuf::from("/tmp/kleya-spaces")
 }
 
+/// Whether `runtime_dir` is that of the daemons on a Node, which systemd starts and restarts.
+#[must_use]
+pub fn is_system_runtime_dir(runtime_dir: &Path) -> bool {
+    runtime_dir == Path::new(SYSTEM_RUNTIME_DIR)
+}
+
+/// Where the daemons that use `runtime_dir` have the state of Spaces.
+#[must_use]
+pub fn spaces_state_dir_beside(runtime_dir: &Path) -> PathBuf {
+    spaces_state_dir(is_system_runtime_dir(runtime_dir))
+}
+
 /// Where a Space with a local store has the record of it, below its directory for Space state.
 const LOCAL_STORE_RECORD: &str = "store/store.json";
 
@@ -141,7 +156,7 @@ pub fn resolve_runtime_dir(override_dir: Option<&Path>, system_node: bool) -> Re
     {
         xdg.join("kleya")
     } else if system_node {
-        PathBuf::from("/run/kleya")
+        PathBuf::from(SYSTEM_RUNTIME_DIR)
     } else {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -241,6 +256,19 @@ mod tests {
         }
         // A record that cannot be read may still belong to edits.
         assert!(has_local_store(&state, "file"));
+    }
+
+    #[test]
+    fn state_of_spaces_is_where_the_daemons_of_the_runtime_directory_keep_it() {
+        let node = PathBuf::from("/var/lib/kleya/spaces");
+        for system in ["/run/kleya", "/run/kleya/"] {
+            assert_eq!(spaces_state_dir_beside(Path::new(system)), node);
+        }
+        for other in ["", "/run/kleya-other", "/run", "/tmp/kleya-1000"] {
+            let state = spaces_state_dir_beside(Path::new(other));
+            assert_eq!(state, spaces_state_dir(false), "{other}");
+            assert_ne!(state, node, "{other}");
+        }
     }
 
     #[test]
