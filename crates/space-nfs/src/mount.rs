@@ -23,7 +23,9 @@ use tokio::{
 };
 
 mod forced;
+mod trial;
 pub use forced::{force_unmount_space, OwnMount, StuckMount};
+pub use trial::try_mounting;
 
 /// Most symbolic links that are followed to find a mountpoint.
 const MOUNTPOINT_LINKS_MAX: usize = 8;
@@ -130,12 +132,17 @@ pub async fn mount_space(address: &NfsAddress, request: MountRequest<'_>) -> Res
     let Err(failure) = run_command(&mut cmd, limit).await else {
         return Ok(());
     };
-    // A command that was stopped may have mounted the server already.
+    remove_late_mount(request).await?;
+    Err(io_error(&format!("NFSv3 mount {failure}")))
+}
+
+/// Remove what a mount command has mounted although it was stopped.
+async fn remove_late_mount(request: MountRequest<'_>) -> Result<()> {
     if is_mounted(request.mountpoint, Some(request.token)).await {
         let limit = Duration::from_millis(OS_COMMAND_KILL_TIMEOUT_MS);
         let _ = run_command(&mut unmount_command(request.mountpoint, true)?, limit).await;
     }
-    Err(io_error(&format!("NFSv3 mount {failure}")))
+    Ok(())
 }
 
 /// Create `mountpoint` if it is missing, and return its path without symbolic links, by which the

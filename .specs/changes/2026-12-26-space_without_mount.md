@@ -82,7 +82,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | A trial ends with `Operation not permitted` or `permission denied` from `mount.nfs`, as in a user namespace | `impossible` |
 > | Anything else: `mount.nfs` or `sudo` missing, a password wanted, no answer in time | `failed`, with the message |
 >
-> A **trial** is the [mount command](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) of the daemon with `retry=0` in the C locale, for a loopback port on which nothing listens, for at most `COPY_PROBE_TIMEOUT_SECONDS`. The first two lines need no trial, so an image without `nfs-utils` gets a copy too. `yes` and `impossible` are kept for the life of the daemon. After `failed`, the next `EnrollInfo` tries again. macOS answers `yes` without a trial.
+> A **trial** is the [mount command](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) of the daemon with `retry=0` in the C locale, for a loopback port on which nothing listens, for at most `COPY_PROBE_TIMEOUT_SECONDS`. The first two lines need no trial, so an image without `nfs-utils` gets a copy too. `yes` and `impossible` are kept for the life of the daemon. After `failed`, the next `EnrollInfo` tries again. macOS answers `yes` without a trial. The keys in the answer are read after the trial, because a grant that ends meanwhile replaces them.
 >
 > | Command | Can mount | Impossible | Failed |
 > |---|---|---|---|
@@ -419,6 +419,7 @@ Becomes:
 > | Newtype / Constant | Rule / Value | Purpose |
 > |---|---|---|
 > | `COPY_PROBE_TIMEOUT_SECONDS` | `5` | Trial whether the host can mount |
+> | `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
 > | `COPY_FILES_MAX` | `1_000_000` | Names that are copied in for one attach, Git objects included |
 > | `COPY_FETCHES_MAX` | `64` | Chunks fetched at the same time while copying in |
 > | `COPY_PASS_GAP_MIN_SECONDS` | `2` | Shortest time between two passes |
@@ -598,7 +599,7 @@ Becomes:
 
 ## Type changes
 
-`spaces/specs/canonical-types.schema.json`. In `SpaceIpcResponse`, `enroll-info` gets the optional `mount_support` (`MountSupport`), and `status` the optional `copy` (`LocalCopyStatus`). In `SpaceIpcRequest`, `attach-grant` gets the optional `copy` (boolean, default `false`). A daemon that does not send `mount_support` is an earlier one: `kleya` attaches as before and refuses `--copy` with `ConfigInvalid`, naming the command that updates it. `kleya` sends `copy` only if it is true. No field is removed.
+`spaces/specs/canonical-types.schema.json`. In `SpaceIpcResponse`, `enroll-info` gets the optional `mount_support` (`MountSupport`), and `status` the optional `copy` (`LocalCopyStatus`). In `SpaceIpcRequest`, `attach-grant` gets the optional `copy` (boolean, default `false`). A daemon that does not send `mount_support` is an earlier one: `kleya` attaches as before and refuses `--copy` with `ConfigInvalid`, naming the command that updates it. `kleya` sends `copy` only if it is true. No field is removed. Both sides refuse fields that they do not know, so an earlier `kleya` cannot attach a Space on a host whose daemon sends `mount_support`, and has to be updated first.
 
 ```json
 {
@@ -794,8 +795,8 @@ No crate and no dependency edge is added. `kleya-cli` learns only the new IPC ty
 
 | Crate | Reused | New |
 |---|---|---|
-| `space-core` | Everything | Pure decisions: `local_copy.rs` compares a listing with noted states, orders a pass, decides what counts as deleted, moves a tree from state to state, and reads the result of the trial. The limits |
-| `space-nfs` | `EncryptedLocalStore`, `SpaceVfs`, extents, edit marks, capture and quarantine. Not used in a copy: `server.rs`, `rpc.rs`, `peer.rs`, `mount.rs` | `vfs/taken_over.rs`: changes read from a disk, in batches, with the checks and marks of the calls for clients. A field `on_disk` in `StoredInode` for the noted state, and the state of each tree |
+| `space-core` | Everything | Pure decisions: `local_copy.rs` compares a listing with noted states, orders a pass, decides what counts as deleted, and moves a tree from state to state. `mount_support.rs` reads the result of the trial. The limits |
+| `space-nfs` | `EncryptedLocalStore`, `SpaceVfs`, extents, edit marks, capture and quarantine. Not used in a copy: `server.rs`, `rpc.rs`, `peer.rs`, `mount.rs` | `vfs/taken_over.rs`: changes read from a disk, in batches, with the checks and marks of the calls for clients. A field `on_disk` in `StoredInode` for the noted state, and the state of each tree. `mount/trial.rs`: the trial |
 | `space-daemon` | Attach, flush, heartbeats, takeover, contributions, publication, teardown | `local_copy/` with `place.rs` (store to disk), `pass.rs` (disk to store) and `refs.rs` |
 
 - **The seam exists.** `OsMounts` in [`os_mount.rs`](../../crates/space-daemon/src/os_mount.rs) has `prepare`, `mount`, `write_back`, `unmount` and `force_unmount`. Contributions, release, fence, pause, narrower grants and teardown all call `write_back` first (`try_write_back` in [`teardown.rs`](../../crates/space-daemon/src/service/teardown.rs)). For a copy that is a pass. `AttachedSpace.nfs` becomes an enum of a mount and a copy, and `mounted_at()` answers for both, because Git commands of the daemon need the path. `UNMOUNT_LIMIT` applies to mounts only.
@@ -806,7 +807,7 @@ No crate and no dependency edge is added. `kleya-cli` learns only the new IPC ty
 
 ### Pull requests
 
-Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5 it is only for tests.
+Each can be tested on an ordinary Linux host without AWS. The store is `space-core::fakes` or MinIO, and the daemons are real ones on loopback. Until C6 a copy needs `--copy`, which is hidden in the help, and until C5 it is only for tests. The message of exit `2` therefore names `--copy` from C6 on, and until then only the reason. It also names `kleya space daemon stop`, because the daemon goes on running with its answer, and a host that has been repaired is tried again only by a new one.
 
 | PR | Content | After | Tests |
 |---|---|---|---|
@@ -854,8 +855,8 @@ They are on branches of their own and are not linked, because the files are not 
 ## Merge plan
 
 1. Create `.specs/spaces/specs/08-local-copy.md` from its block. Index it in [`spaces/README.md`](../spaces/README.md) and in [`AGENTS.md`](../../AGENTS.md).
-2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements.
-3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the three optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`.
+2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements. C1 has put the table and the trial of [When a copy is used](#when-a-copy-is-used) into `06-ipc-and-daemon.md`; move them from there to `08-local-copy.md`.
+3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`. `MountSupport` and `mount_support` are there since C1.
 4. If `aws_compute_backends` is merged first, change its rows and its Decision on Spaces as [above](#other-change-specs).
 5. In this file, set `**Status:**` to `Merged` and add `**Merged:** YYYY-MM-DD`. Move it to `.specs/changes/merged/` and add one `../` to each relative link.
 6. Move its entry in [`.specs/README.md`](../README.md) from Proposed to Merged.

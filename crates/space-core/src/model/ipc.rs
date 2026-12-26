@@ -13,6 +13,7 @@ use crate::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
             SpaceName, WorkspaceName,
         },
+        mount_support::MountSupport,
         quarantine::{
             QuarantineId, QuarantineInfo, QuarantineName, RefusedQuarantine, RestoreReport,
         },
@@ -327,6 +328,9 @@ pub enum SpaceIpcResponse {
         member_public_key: HybridSigningPublicKey,
         /// Base64 of the 1,184-byte `ML-KEM-768` encapsulation key (1,580 chars).
         mlkem768_encaps_key_b64: String,
+        /// Whether the host can mount a Space. An earlier daemon does not say it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mount_support: Option<MountSupport>,
     },
     /// Current mounted Space status summary.
     Status {
@@ -444,9 +448,13 @@ impl SpaceIpcResponse {
             Self::EnrollInfo {
                 mlkem768_encaps_key_b64,
                 member_public_key,
+                mount_support,
                 ..
             } => {
                 let _ = member_public_key.decode_raw()?;
+                if let Some(support) = mount_support {
+                    support.validate()?;
+                }
                 if mlkem768_encaps_key_b64.len() != ML_KEM_768_EK_B64_LEN {
                     return Err(SpaceError::Validation {
                         reason: format!(
