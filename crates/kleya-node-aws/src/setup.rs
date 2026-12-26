@@ -256,7 +256,7 @@ impl Setup {
         })
     }
 
-    /// Do what the step shows, for a reading that calls for it.
+    /// Do what a step needs by the reading, once that was compared with what was shown.
     async fn act(
         &self,
         (component, verdict): &Planned,
@@ -306,6 +306,7 @@ impl Prepared {
 
     async fn carry_out(&self, step: &Planned, cancel: &CancellationToken) -> Result<()> {
         let patience = Patience::of(IAM_PROPAGATION_SECONDS_MAX, cancel);
+        let is_key = step.0 == plan::Component::EnrollmentKey;
         // Set once another operator is known to work on the same resource.
         let mut raced = false;
         loop {
@@ -315,15 +316,19 @@ impl Prepared {
                 Now::Done => return Ok(()),
                 Now::Conflict(why) => return Err(changed(&why)),
                 Now::Changed(why) if !raced => return Err(changed(&why)),
-                Now::Act if !raced => match self.setup.act(step, &readings, patience).await? {
-                    Acted::Done => return Ok(()),
-                    Acted::LookAgain => {
-                        raced = true;
-                        BUSY.to_owned()
-                    }
-                },
                 // The other operator goes on, and a second try could make a second key.
-                Now::Act => BUSY.to_owned(),
+                Now::Act if raced && is_key => BUSY.to_owned(),
+                Now::Act => {
+                    let now = fresh.iter().find(|(component, _)| *component == step.0);
+                    let now = now.unwrap_or(step);
+                    match self.setup.act(now, &readings, patience).await? {
+                        Acted::Done => return Ok(()),
+                        Acted::LookAgain => {
+                            raced = true;
+                            BUSY.to_owned()
+                        }
+                    }
+                }
                 Now::Wait(why) | Now::Changed(why) => why,
             };
             if !patience.again().await? {

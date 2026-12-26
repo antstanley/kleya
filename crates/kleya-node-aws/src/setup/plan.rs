@@ -445,6 +445,12 @@ pub fn compare((component, shown): &Planned, fresh: &[Planned]) -> Now {
         SetupAction::Keep => Now::Done,
         // What a new resource will be does not depend on what was read.
         SetupAction::Create if shown.action == SetupAction::Create => Now::Act,
+        // To make the profile was to add its role as well, and that is all that is left.
+        SetupAction::Update
+            if *component == Component::NodeProfile && shown.action == SetupAction::Create =>
+        {
+            Now::Act
+        }
         _ if now == shown => Now::Act,
         action => Now::Changed(format!(
             "it now needs: {} ({})",

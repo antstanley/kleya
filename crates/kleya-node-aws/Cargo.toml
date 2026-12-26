@@ -41,6 +41,8 @@ tracing-subscriber = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]
+aws-credential-types = "1"
+aws-smithy-async = { version = "1", features = ["rt-tokio"] }
 aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x"] }
 aws-smithy-types = "1"
 form_urlencoded = "1"

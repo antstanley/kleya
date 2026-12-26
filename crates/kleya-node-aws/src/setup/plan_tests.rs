@@ -317,6 +317,19 @@ fn a_step_is_compared_with_what_is_there_now() {
     let mut readings = complete();
     readings.profile = None;
     assert_eq!(now(profile, &readings), Now::Act);
+    // A profile without its role is half of what was shown, and a foreign one is not.
+    let empty_profile = |tags| {
+        let roles = Vec::new();
+        Some(Profile {
+            tags,
+            roles,
+            ..self::profile()
+        })
+    };
+    readings.profile = empty_profile(own_tags());
+    assert_eq!(now(profile, &readings), Now::Act);
+    readings.profile = empty_profile(Tags::new());
+    assert!(matches!(now(profile, &readings), Now::Conflict(_)));
     // Somebody made a key without the alias since then: that is another change.
     readings.key = KeyReading::Unaliased(key());
     assert!(matches!(now(key_step, &readings), Now::Changed(_)));
