@@ -301,6 +301,18 @@ mod tests {
     }
 
     #[test]
+    fn only_reports_of_an_earlier_daemon_are_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["start-abc", "machine.json"] {
+            fs::write(dir.path().join(name), "")?;
+        }
+        drop(Programs::prepare(None, dir.path()));
+        assert!(!dir.path().join("start-abc").exists());
+        assert!(dir.path().join("machine.json").exists());
+        Ok(())
+    }
+
+    #[test]
     fn a_limit_that_cannot_be_kept_starts_nothing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let id = "a".repeat(64);

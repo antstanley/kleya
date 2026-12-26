@@ -58,7 +58,7 @@ impl Groups {
             return Err(NOT_DELEGATED.into());
         }
         let controllers = fs::read_to_string(own.join("cgroup.controllers"));
-        if !controllers.is_ok_and(|names| names.split_whitespace().any(|name| name == "memory")) {
+        if !controllers.is_ok_and(|names| has_memory(&names)) {
             return Err("the control group of kleya-noded cannot limit memory".into());
         }
         take_over(&own)?;
@@ -273,6 +273,11 @@ fn own_group(text: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| NOT_DELEGATED.into())
 }
 
+/// Whether the memory controller is in the text of `cgroup.controllers`.
+fn has_memory(controllers: &str) -> bool {
+    controllers.split_whitespace().any(|name| name == "memory")
+}
+
 /// Memory of the machine in bytes, from the text of `/proc/meminfo`.
 fn machine_memory(text: &str) -> Option<u64> {
     let total = text.lines().find_map(|line| line.strip_prefix("MemTotal:"));
@@ -449,12 +454,49 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_of_this_user_below_one_of_another_is_delegated() -> io::Result<()> {
+        // `/tmp` belongs to root.
+        let given = tempfile::tempdir_in("/tmp")?;
+        let is_root = rustix::process::geteuid().is_root();
+        assert_eq!(is_delegated(given.path()), !is_root);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::print_stderr)] // Says that a test did not run.
+    fn the_mark_of_systemd_says_that_a_group_is_delegated() -> io::Result<()> {
+        let tree = Tree::new("max", "max")?;
+        let flags = rustix::fs::XattrFlags::empty();
+        for (value, delegated) in [(&b"1"[..], true), (b"0", false), (b"11", false)] {
+            let set = rustix::fs::setxattr(tree.service(), DELEGATION_MARKS[0], value, flags);
+            if let Err(error) = set {
+                eprintln!("skipping: the temporary directory has no such marks: {error}");
+                return Ok(());
+            }
+            assert_eq!(is_delegated(&tree.service()), delegated, "{value:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_group_with_the_memory_controller_can_limit_memory() {
+        assert!(has_memory("cpu io memory pids\n") && has_memory("memory\n"));
+        assert!(!has_memory("cpu io pids\n") && !has_memory("memory_x\n") && !has_memory(""));
+    }
+
+    #[test]
     fn a_daemon_that_cannot_divide_its_group_leaves_no_trace() -> io::Result<()> {
         let tree = Tree::new("max", "max")?;
         // The files that the kernel would have made are missing.
         let refused = take_over(&tree.service());
         assert!(refused.is_err_and(|reason| reason.contains("cannot be divided")));
         assert!(!tree.service().join(DAEMON_GROUP).exists());
+        // An earlier daemon can have left its group.
+        fs::create_dir(tree.service().join(DAEMON_GROUP))?;
+        let refused = take_over(&tree.service());
+        assert!(refused.is_err_and(|reason| reason.contains("cannot be divided")));
+        let refused = take_over(&tree.service().join("missing"));
+        assert!(refused.is_err_and(|reason| reason.contains("no control group can be made")));
         Ok(())
     }
 
@@ -464,8 +506,10 @@ mod tests {
         let groups = tree.groups(GIB);
         // There is no `memory.max` to write to, as without the controller.
         assert!(groups.begin(&"a".repeat(64), GIB).is_err());
-        assert!(groups.begin("../outside", GIB).is_err());
-        assert!(groups.begin(&"a".repeat(64), 0).is_err());
+        for (id, limit) in [("../outside", GIB), (&"a".repeat(64), 0)] {
+            let refused = groups.begin(id, limit).map(drop);
+            assert!(refused.is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput));
+        }
         assert_eq!(fs::read_dir(tree.service())?.count(), 1);
         assert!(groups.left().is_empty());
         Ok(())
@@ -545,6 +589,10 @@ mod tests {
         assert_eq!(session.shortage(), node);
         events(&path, 1, 3)?;
         let own = shortage(3, ShortageScope::Session, Some(68));
+        assert_eq!(session.shortage(), own);
+        // A program can write the limit of its own session. Zero is not one to tell.
+        fs::write(path.join(LIMIT_FILE), "0\n")?;
+        let own = shortage(3, ShortageScope::Session, None);
         assert_eq!(session.shortage(), own);
         // The limit was reached, but nothing was lost.
         events(&path, 1, 0)?;

@@ -203,3 +203,16 @@ async fn without_control_groups_a_limit_is_refused_and_nothing_starts() {
     assert_eq!((ended.stdout.as_str(), ended.frame), ("new\n", finished(0)));
     assert!(begun.exists());
 }
+
+/// The disk can be too full for a report.
+#[test]
+fn without_a_report_a_failed_start_is_told_like_in_a_shell() {
+    for (program, status) in [("/no/such/program", 127), ("/", 126)] {
+        let mut command = std::process::Command::new(noded());
+        let ended = command.args(["enter", "--", program]).output().unwrap();
+        assert_eq!(ended.status.code(), Some(status), "{program}");
+        let said = String::from_utf8(ended.stderr).unwrap();
+        assert!(said.starts_with("kleya-noded: the program was not started: "));
+        assert_eq!((said.lines().count(), ended.stdout), (1, vec![]), "{said}");
+    }
+}
