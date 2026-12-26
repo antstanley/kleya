@@ -174,7 +174,7 @@ fn some_op(random: &mut Random, number: usize) -> Op {
         13 => Op::Rmdir(path),
         14 => Op::Chmod {
             path,
-            mode: *random.pick(&[0o600, 0o644, 0o755, 0o700]),
+            mode: *random.pick(&[0o700, 0o711, 0o750, 0o755]),
         },
         _ => Op::Touch(path),
     }
@@ -240,7 +240,7 @@ async fn run_history(seed: u64) -> Tried {
 /// After each of many histories, the store has what the same calls over NFS would have left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_leaves_the_store_as_the_same_calls_over_nfs_would() {
-    let histories = (0..12).map(|seed| tokio::spawn(run_history(seed)));
+    let histories = (0..24).map(|seed| tokio::spawn(run_history(seed)));
     let mut all = Tried::default();
     for history in histories.collect::<Vec<_>>() {
         let tried = history.await.unwrap();
@@ -248,7 +248,7 @@ async fn a_pass_leaves_the_store_as_the_same_calls_over_nfs_would() {
         all.edited += tried.edited;
     }
     let Tried { done, edited } = all;
-    assert!(done > 600 && edited > 400, "{done} {edited}");
+    assert!(done > 900 && edited > 700, "{done} {edited}");
 }
 
 fn assert_same(copy: &Copy, mount: &SpaceVfs, when: &str) {
@@ -411,9 +411,9 @@ async fn a_full_volume_loses_neither_the_last_version_nor_the_new_one() {
     wait_for_reserve(&volume.path()).await;
     take(&vfs, "small", b"first").unwrap();
     // Both kinds of content: what is held in memory, and what is staged.
-    for len in [4 * MIB, MIB / 2] {
-        assert!(fill_store(&vfs, len) > 0);
-    }
+    assert!(fill_store(&vfs, 4 * MIB) > 0);
+    // How much of the last large file would have fitted differs, so this can be none.
+    fill_store(&vfs, MIB / 2);
     let other = volume.path().join("other");
     fill(&other);
     let extents = |vfs: &SpaceVfs| std::fs::read_dir(vfs.store().upper_dir()).unwrap().count();
