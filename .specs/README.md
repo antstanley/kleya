@@ -38,7 +38,8 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- (None at this stage.)
+- [AWS resource setup and teardown](changes/2026-12-26-aws_resource_setup.md)
+- [More AWS compute backends for Nodes](changes/2026-12-26-aws_compute_backends.md)
 
 ### Merged
 

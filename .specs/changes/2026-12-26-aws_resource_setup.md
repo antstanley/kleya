@@ -118,7 +118,7 @@ New text:
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Reference AWS provider (Modify)
 
-In "Provider configuration", current text:
+Current text, in "Provider configuration":
 
 > `ami_alias` (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`), and `install_ghostty_terminfo` (`true`).
 
@@ -126,13 +126,13 @@ New text:
 
 > `ami_alias` (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`), `install_ghostty_terminfo` (`true`), and `account_id`, which pins the account. `enrollment_key_arn` and `instance_profile_arn` name resources that kleya did not make, for accounts in which an administrator creates them. Without them, the plugin uses those of [setup](#aws-resources).
 
-In "Bootstrap & secret enrollment", current text:
+Current text, in "Bootstrap & secret enrollment":
 
-> KMS symmetric key check via `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`)
+> KMS symmetric key check via `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`) and `enrollment-seal` (KMS `Encrypt` bound to `ec2:SourceInstanceArn` encryption context).
 
 New text:
 
-> KMS symmetric key check) of the key and instance profile that the configuration names, or else of those that [setup](#aws-resources) made. If they do not exist or lack kleya's tags, the answer is `config-invalid` with the `kleya node provider setup aws` command to run. The check ends
+> KMS symmetric key check) and `enrollment-seal` (KMS `Encrypt` bound to `ec2:SourceInstanceArn` encryption context). The key and instance profile are those that the configuration names, or else those that [setup](#aws-resources) made. If they do not exist or lack kleya's tags, `enrollment-preflight` answers `config-invalid` with the `kleya node provider setup aws` command to run.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → AWS resources (Add)
 
@@ -177,6 +177,7 @@ A new section after "Reference AWS provider":
 > ### Specified state
 >
 > - **Bucket:** all four public access blocks, `BucketOwnerEnforced`, default encryption `SSE-S3`, a bucket policy that denies requests without TLS, and one lifecycle rule that ends unfinished multipart uploads after `MULTIPART_ABORT_DAYS` (7). No rule expires objects, because [Spaces relies on that](../../spaces/specs/03-sparse-storage-and-s3.md#assumptions-and-open-questions). Versioning stays off.
+> - **Key policy:** the default one, which leaves access to IAM policies of the account.
 > - **Trust policy of the Node role:** `sts:AssumeRole` for `ec2.<dns-suffix>` alone.
 > - **Partition:** ARNs take the partition from the caller's ARN.
 >
