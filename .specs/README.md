@@ -38,7 +38,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- (None at this stage.)
+- [Attach a Library of skills, MCP servers and plugins to Nodes](changes/2026-12-26-node_library.md)
 
 ### Merged
 
