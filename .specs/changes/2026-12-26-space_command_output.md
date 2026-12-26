@@ -172,7 +172,7 @@ Four independent pull requests:
 
 1. **Log filters.** `init_tracing` in `space-daemon` takes the subcommand. A constant per program lists its crates, and a test compares the list with the workspace dependencies of the package, so that a new crate is not forgotten.
 2. **Profile.** `S3StoreConfig` gets `profile`. With one, `from_config` sets a `ProfileFileCredentialsProvider` for that name as the credentials provider, because `ConfigLoader::profile_name` alone leaves environment credentials first in the chain. `run_space` gets the global option, and one function applies it to the loaded `SpaceConfig` before any request is built. `build_attach_grant_request` removes it for `AttachHost::Node`.
-3. **Output of `attach` and `mount`.** Uses `utc()` and `describe_access()`, which exist. If [Start an agent on a Node in one step](2026-12-26-node_agents.md) is merged, an attach mounts by default, and the two do not depend on each other otherwise.
+3. **Output of `attach` and `mount`.** Uses `utc()` and `describe_access()`, which exist. [Start an agent on a Node in one step](2026-12-26-node_agents.md) makes an attach mount by default. The two can be merged in any order.
 4. **`ws list`.** `apply_all` in `service/contribute.rs` reads every lease that this host does not hold. It keeps the fields of each next to its ETag. `HEAD` of another host comes from its contribution, which `worktree_head` reads, and that of this host from `repo/.git/worktrees/<ws>/HEAD`.
 
 Tests:

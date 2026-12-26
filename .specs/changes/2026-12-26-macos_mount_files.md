@@ -8,7 +8,7 @@ Files named `._<name>`, in which macOS keeps extended attributes on an NFS mount
 
 ## Motivation
 
-**Attribute files appear everywhere.** macOS adds the attribute `com.apple.provenance` to files that many programs create. NFSv3 has no attributes, so the kernel writes a second file `._<name>` of 4,096 bytes beside each of them. In the Space that Kleya is developed in, `repo/.git/refs/heads/` has `._main` beside `main`, 23 of 48 files in `repo/.git/objects/` are such files, and `kleya space status` lists `refs/heads/._main` under `local_only` as if something of the user were unpublished. The present design stores them like any other file. In a workspace, in `shared/` and in `artifacts/` they therefore reach the bucket and every other host, where they mean nothing. All of those that were looked at held `com.apple.provenance` and nothing else.
+**Attribute files appear everywhere.** macOS adds the attribute `com.apple.provenance` to files that many programs create. NFSv3 has no attributes, so the kernel writes a second file `._<name>` of 4,096 bytes beside each of them. In the Space that Kleya is developed in, `repo/.git/refs/heads/` has `._main` beside `main`, 23 of 48 files in `repo/.git/objects/` are such files, and `kleya space status` lists `refs/heads/._main` under `local_only` as if something of the user were unpublished. `kleya space ws release` warns about 30 of them, among which a real warning is lost. The present design stores them like any other file. In a workspace, in `shared/` and in `artifacts/` they therefore reach the bucket and every other host, where they mean nothing. All of those that were looked at held `com.apple.provenance` and nothing else.
 
 **A checkout is slow.** `git worktree add` of 703 files took 22 to 25 seconds. This was measured on a Mac with an internal SSD, macOS 27.2 and Git 2.56.1:
 
@@ -106,7 +106,7 @@ Two independent pull requests, and a measurement that decides about a third:
 Tests:
 
 - `route_path` for `._x`, `._`, `..x`, `a/._x/b` and a directory `._x/`, in every slice, with a `.spaceignore` that has `!._*`.
-- `crates/space-daemon/tests/collection/shared.rs` and `shared_work/`: a host with `._main` beside `main`, `._<id>` in `op_heads/heads` and `._f` in `shared/` publishes only the others, and its status is `clean`. These replace the tests that expect the files on the second host.
+- `crates/space-daemon/tests/collection/shared.rs` and `shared_work/`: a host with `._main` beside `main`, `._<id>` in `op_heads/heads` and `._f` in `shared/` publishes only the others, its status is `clean`, and `kleya space ws release` names none of them, but still names a real ref that is not published. These replace the tests that expect the files on the second host.
 - `crates/space-nfs/tests/kernel_mount.rs` on macOS: `xattr -w` and `xattr -p` work on a file, `cp` of a file with attributes exits `0`, and the attributes are gone on a second host while the content is there.
 - The simulated power failures of the store run with a mix of both kinds of files: no other file or name is lost.
 

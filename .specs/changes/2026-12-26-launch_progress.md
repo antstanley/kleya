@@ -2,7 +2,7 @@
 
 **Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, cli
 
-`kleya-noded` will say why it is not ready, and every command that it refuses will show that reason. `kleya launch` will print a line for each stage that it reaches and for what it waits for, will end at once when the bootstrap has failed for good, and will print `ready:` only when the Node is ready. `kleya node exec` and `kleya connect` will get `--ignore-readiness`, so that a Node whose bootstrap failed can be examined without SSH.
+`kleya-noded` will say why it is not ready, and every command that it refuses will show that reason. `kleya launch` will print a line for each stage that it reaches and for what it waits for, will end at once when the bootstrap has failed for good, and will print `ready:` only when the Node is ready. `kleya node exec` and `kleya connect` will get `--ignore-readiness`, so that a Node whose bootstrap failed can be examined without SSH. Commands on a Node that does not answer will say so, and `kleya list` will name paired Nodes that it does not show.
 
 ---
 
@@ -14,6 +14,8 @@ On the first launch of Kleya v0.1.0-rc.8 for its own development, a Node never b
 - **`kleya launch` hides what it knows.** `enroll_and_wait_node_ready` in `crates/kleya-cli/src/node.rs` drops the error of each failed attempt to pair and to open a session. After 15 minutes it prints `timed out waiting for Node bootstrap readiness`.
 - **The one line that it prints is wrong.** `run_launch` writes `ready: id=… name=…` to stdout as soon as the provider reports `running`, before the Node is paired. Nothing follows until the end.
 - **A Node that is not ready cannot be examined.** SSH is off, and `kleya-noded` refuses every program, also one that would print the log of the bootstrap. It took another way into the instance to read it.
+- **A Node that is still starting looks like a fault.** `kleya node exec` shortly after a launch or reboot says nothing for 15 seconds or more and then fails with `timed out waiting for authenticated kleya/core/1 session`.
+- **`kleya list` hides running Nodes.** It asks the provider for one region. After `region` was changed, the Nodes of the old region were missing without a word, although they were paired, reachable and billed.
 - **A failed bootstrap is waited for.** `cloud-init` runs the bootstrap script once for each instance. If it has ended with an error, waiting longer changes nothing.
 
 ---
@@ -23,11 +25,12 @@ On the first launch of Kleya v0.1.0-rc.8 for its own development, a Node never b
 | Canonical page | Nature of change |
 |---|---|
 | [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Reasons in `Ready`; `ignore_readiness` in `Start` |
-| [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Progress lines, end of the wait, meaning of `ready:` |
-| [`02-cli-surface.md`](../02-cli-surface.md) | `--ignore-readiness` |
+| [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Progress lines, end of the wait, meaning of `ready:`, Nodes that do not answer |
+| [`02-cli-surface.md`](../02-cli-surface.md) | `--ignore-readiness`, hint of `kleya list` |
+| [`core/specs/03-capability-bus-ipc.md`](../core/specs/03-capability-bus-ipc.md) | Error code `no-answer` |
 | [`07-error-model.md`](../07-error-model.md) | What `CloudInitFailed` says |
 | [`design-guidelines.md`](../design-guidelines.md) | Progress of a long wait |
-| [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
+| [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) and [`core`](../core/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
 
 User documentation: [`docs/nodes.md`](../../docs/nodes.md), [`docs/troubleshooting.md`](../../docs/troubleshooting.md) (exit `8`), [`docs/cli-reference.md`](../../docs/cli-reference.md) (`launch`, `connect`, `node exec`, exit `8`) and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md) (exit `8`).
 
@@ -117,11 +120,31 @@ A new section after "Launch ↔ connect chaining":
 >
 > Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (8) and `the Node is not ready: <reason>`. `kleya node exec` and `kleya connect` accept `--ignore-readiness`, which runs the program or shell all the same. stderr then begins with `the Node is not ready: <reason>`. Pairing and the check of the build revision are still required.
 
+### `.specs/06-launch-and-connect.md` → Commands on a Node that does not answer (Add)
+
+> ## Commands on a Node that does not answer
+>
+> If `kleyad` has no session with the Node after `NODE_WAIT_HINT_SECONDS` (3), the command prints `waiting for Node 'dev' to answer` on stderr. If the Node does not answer in time, the command fails with `Io` (74) and:
+>
+> ```text
+> Node 'dev' did not answer within 15 s. It may be starting, stopped or without a network. 'kleya list' shows its state
+> ```
+>
+> The command does not wait for longer: only `kleya launch` knows that a Node is about to come up.
+
+### `.specs/02-cli-surface.md` → `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` (Add)
+
+> - `kleya list` compares its answer with the paired `HostBinding` records of the same provider. For those that the answer lacks, stderr gets one line, with at most `LIST_MISSING_NODES_MAX` (10) names and the number of the others: `paired, but not in this answer: dev (123456789012/us-west-1). They are in another region or account, or were ended without kleya`. stdout, `--json` and the exit code do not change.
+
 ### `.specs/02-cli-surface.md` → `kleya node` and `kleya space` (Add)
 
 A bullet:
 
 > - `kleya node exec` and `kleya connect` accept `--ignore-readiness` to examine a Node whose bootstrap has failed or is still running. See [Commands on a Node that is not ready](../06-launch-and-connect.md).
+
+### `.specs/core/specs/03-capability-bus-ipc.md` → Failed remote requests (Add)
+
+> - `no-answer` — no session with the Node was reached in time, so it cannot have acted on the request. `kleya` treats it like `io` and says that the Node did not answer.
 
 ### `.specs/07-error-model.md` → Exit-code mapping (Modify)
 
@@ -186,21 +209,27 @@ The variant `start` gets one optional field:
 
 In Rust, `NodeFrame::Ready { ready, reason: Option<String>, is_final: bool }`, and `NodeFrame::validate` refuses a `reason` with `ready: true` and a missing one with `ready: false`.
 
+In `core/specs/canonical-types.schema.json`, `code` of the bus error gets the value `no-answer`.
+
 ---
 
 ## Implementation notes
 
-Three pull requests, in this order. Each is useful alone.
+Five pull requests. The first three are in this order, and the last two are independent.
 
 1. **Reasons.** `readiness::evaluate` returns `Result<(), NotReady>` with `NotReady { reason, is_final }`. `sanitize_reason` in `session.rs` cleans the text. `open_verified_node_session` puts the reason into `CloudInitFailed.status`. This applies on top of [Recognise the end of the first boot](2026-12-26-first_boot_readiness.md), whose reader of the record gives most of the reasons.
 2. **Progress.** One type `WaitReport` in `kleya-cli` decides when to print. It takes the current time as an argument, so tests need no clock. `enroll_and_wait_node_ready` passes it the error of each attempt instead of dropping it, and gives up on `is_final`. The line `ready:` moves into `finish_launch_bootstrap`, behind the wait.
 3. **`--ignore-readiness`.** The server reads the `Start` that follows a refused `Check`. The replay rules stay the same.
+4. **Unanswered Nodes.** The timeout in `acquire_fresh_controller_session` of `crates/kleya-daemon/src/core_session.rs` gets its own `BusErrorCode`, `no-answer`, from which `kleya` makes the text. The hint is printed by `kleya`, which knows how long its request to `kleyad` has taken.
+5. **`kleya list`.** Reads the records with `BindingStore` and compares `host_id`. [More AWS compute backends for Nodes](2026-12-26-aws_compute_backends.md) changes the columns of the same command and does not touch this.
 
 Tests:
 
 - One unit test for each row of the table of reasons, with recorded `cloud-init` records and a temporary `/proc/net/tcp`. A `reason` of 199, 200 and 201 characters, and one with a line feed in the error of `cloud-init`.
 - `WaitReport`: same reason after 59, 60 and 61 seconds; a changed reason at once; no line for a reason that alternates faster than the poll.
 - `crates/kleya-cli/tests/unified_cli.rs`, with the fake provider and real loopback daemons: stdout has no `ready:` before the Node is ready; a final reason ends the command with `8` long before the budget; `--no-wait-bootstrap` prints `running:`.
+- A paired Node that is not running: the hint after 3 seconds, the text, and `74`. A Node that answers after 5 seconds: the hint, and success.
+- `kleya list` with the fake provider: no record, all listed, one missing, 10 and 11 missing, a revoked and a pending one (neither is named), and `--json` with an unchanged stdout.
 - Loopback session: a not-ready Node refuses `Run`, runs it with `ignore_readiness`, and refuses `Configure`, `Store`, `Fetch`, `Apply` and `Terminal` with it.
 
 ---
@@ -223,6 +252,7 @@ Tests:
 - *Where the diagnosis comes from.* **The probe itself.** A separate `kleya node diagnose` could disagree with the check that refuses the session.
 - *A failed bootstrap ends the wait.* **Yes, for `cloud-init` errors only.** The other findings can end by themselves, for example when `kleya-check-ssh` succeeds on the next try.
 - *A way into an unready Node.* **An explicit flag on two commands.** The controller is already authenticated, and the check protects against using a half-installed Node by accident, not against its owner. A job, a copy or machine settings are not needed to read a log.
+- *Asking all regions in `kleya list`.* **No, only a hint.** A request to each region is slow, needs permission in each, and a Node of another account would still be missing. The local records know which Nodes there are.
 - *Provisional results.* **stdout has `ready:` only for a ready Node.** Scripts read it, and the word was wrong.
 
 **Open questions**

@@ -2,7 +2,7 @@
 
 **Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, spaces, cli, credentials
 
-`kleya creds store agent` will keep the login of a coding agent on the operator's machine, and `kleya node harness --preset agent` will hand it to one program on a Node, in memory only. Nodes will have Codex beside Claude Code, a Space will be mounted on a Node by default, and `kleya` on a Node will find its daemon. Commits in `kleya space exec` will be signed and will have the operator as author.
+`kleya creds store agent` will keep the login of a coding agent on the operator's machine, and `kleya node harness --preset agent` will hand it to one program on a Node, in memory only. Nodes will have Codex beside Claude Code, a Space will be mounted on a Node by default, and `kleya` on a Node will find its daemon. `kleya node harness --space` and `kleya launch --space --connect` will start in the workspace with everything that the Space provides, credentials will reach Nodes that are launched later, and commits there will be signed and have the operator as author.
 
 ---
 
@@ -14,6 +14,8 @@ Running a coding agent on a Node is a main use of Nodes. With v0.1.0-rc.8 none o
 - **A token in the environment is not enough for the interactive program.** Claude Code 2.1.358 with `CLAUDE_CODE_OAUTH_TOKEN` and an empty home directory still asks for a theme and a login method. With `hasCompletedOnboarding` in `.claude.json` it goes on to the question whether the folder is trusted.
 - **Codex is not installed**, although the documentation uses `codex exec` as an example. The failure says `program not found` without a name.
 - **The Space is not there.** `kleya launch --space` and `kleya node harness --space` attach the Space and do not mount it, because the request has no mountpoint. The [orchestration page](../cli/specs/03-provisioning-and-orchestration.md) says that they mount `~/space/<space>`, and `docs/spaces.md` says that nothing is mounted without `--mountpoint`.
+- **The program starts in the wrong place.** Both commands run it in the home directory with the plain environment of `kleya-noded`, without the credentials, the author and the watch over the lease that `kleya space exec` gives. `kleya space exec` itself starts the program in the current directory, not in the workspace.
+- **Synced credentials reach one host only.** `kleya space creds sync --persist-s3` writes `grants/current.sealed`, and no code reads it to use it. A peer that gets `AnnounceCredentials` ignores it (`content.rs` in `crates/space-daemon/src`). So each new Node needs a person at a terminal, and a replacement for a reclaimed spot Node cannot start an agent.
 - **`kleya` on a Node looks for the wrong daemon.** The daemons use `/run/kleya`. A program started by `kleya-noded` has neither `XDG_RUNTIME_DIR` nor `KLEYA_RUNTIME_DIR`, so `kleya` there looks in `~/.config/kleya/run`. `kleya cap list` shows everything as stopped, and `kleya space exec` fails with `io: No such file or directory`.
 - **Commits in `kleya space exec` fail.** Three things are wrong at once. `gpg.ssh.program` is `kleya-space-sign-commit`, which no installation has. Git calls it with `-U`, which `kleya space sign-commit` refuses as an unknown option. And that command wants `KLEYA_WORKSPACE`, while the environment has `KLEYA_SPACE_WS`.
 - **Commits have an invented author**, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`, unless `space init` was given both `--author-name` and `--author-email`. The `git` preset cannot correct this, because `handle_exec_env` writes the invented author over it.
@@ -29,14 +31,17 @@ Running a coding agent on a Node is a main use of Nodes. With v0.1.0-rc.8 none o
 | [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | Control request `run-credentials` |
 | [`05-bootstrap-rendering.md`](../05-bootstrap-rendering.md) | Codex, first start of Claude Code |
 | [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Signing program |
-| [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | Author and environment of `exec` |
-| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Default mountpoint, author at `init` |
+| [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | Author and environment of `exec`, credentials for all hosts |
+| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Default mountpoint, author at `init`, where `exec` starts |
+| [`cli/specs/03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | How a shell or harness enters a workspace |
 | [`02-cli-surface.md`](../02-cli-surface.md) and [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | `kleya creds`, `--preset`, `--no-mount` |
 | [`canonical-types.schema.json`](../canonical-types.schema.json), [`nodes`](../nodes/specs/canonical-types.schema.json) and [`spaces`](../spaces/specs/canonical-types.schema.json) | Fold in [Type changes](#type-changes) |
 
 User documentation: a section "Run a coding agent" in [`docs/getting-started.md`](../../docs/getting-started.md) with exactly the commands of [What the user does](#what-the-user-does); [`docs/credentials.md`](../../docs/credentials.md), [`docs/nodes.md`](../../docs/nodes.md), [`docs/spaces.md`](../../docs/spaces.md), [`docs/cli-reference.md`](../../docs/cli-reference.md), [`docs/configuration.md`](../../docs/configuration.md) (`KLEYA_WORKSPACE` goes), [`docs/troubleshooting.md`](../../docs/troubleshooting.md), and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md) with its `evals/evals.json`.
 
-Two parts belong to other change specs. [Library](2026-12-26-node_library.md) covers skills, MCP servers, plugins and their credentials. [Cache](2026-12-26-spaces_cache.md) makes `kleya node harness --space` and `kleya launch --space --connect` run through `kleya space exec --chdir`, so that the program starts in the workspace with the environment of the Space.
+[Library](2026-12-26-node_library.md) covers skills, MCP servers, plugins and their credentials.
+
+**This change spec carries the way into a workspace.** [Cache](2026-12-26-spaces_cache.md) plans the same in its pull request 2, with an option `--chdir`. It is needed here first and does not depend on the cache. Cache drops that pull request and the option, and keeps only the variables that it adds to `exec-env`.
 
 ---
 
@@ -65,7 +70,7 @@ A new section after "Session provider contract":
 >
 > `describe` returns `<NAME>:<fingerprint>` as the identity. The fingerprint is the first 16 hexadecimal digits of the BLAKE3 digest of the token, so that the operator can tell two tokens apart. The issuer offers no way to ask whose token it is, so `verified` means only that the operator stored it on this machine.
 >
-> **Expiry.** The issuer does not say when such a token ends, and Kleya does not claim to know. `expires` is the time at which Kleya wipes its copy: `AGENT_DELIVERY_SECONDS` (86,400) after `issue`. This is the one exception from the rule that a source must have an authoritative expiry. The consent question therefore says what a Node can do with the token:
+> **Expiry.** The issuer does not say when such a token ends, and Kleya does not claim to know. `expires` is the time at which Kleya wipes its copy: `AGENT_DELIVERY_HOURS` (24) after `issue`, or what `kleya space creds sync --ttl-hours` says, from 1 to `AGENT_DELIVERY_HOURS_MAX` (168). For presets whose source has an expiry, `--ttl-hours` can only shorten it. This is the one exception from the rule that a source must have an authoritative expiry. The consent question therefore says what a Node can do with the token:
 >
 > ```text
 > Send CLAUDE_CODE_OAUTH_TOKEN (3f2a91c04b1d7e55) to node 'dev'? Programs there can read it, and it works until its issuer ends it [y/N]
@@ -76,7 +81,7 @@ A new section after "Session provider contract":
 > `kleya node harness HANDLE --preset PRESET` authorizes the presets like `kleya space creds sync` and delivers the `SessionPacket` to `kleya-noded` for this one program:
 >
 > 1. `kleya` checks that the Node is ready, asks for consent and gets the values.
-> 2. It sends `run-credentials` with a random identifier in `CoreFrame::CapabilityControl` over `kleya/core/1`, whose session is post-quantum authenticated.
+> 2. It sends `run-credentials` with a random identifier in `CoreFrame::CapabilityControl` over `kleya/core/1`, after its post-quantum handshake.
 > 3. The `Run` request names the identifier. `kleya-noded` puts the values into the environment of the program and forgets them.
 >
 > `kleya-noded` never writes the values to a file or log. It wipes a packet that no `Run` has named within `RUN_CREDENTIALS_SECONDS` (60), and holds at most `RUN_CREDENTIALS_MAX` (16). The program and everything that it starts can read the values for as long as they run. Kleya cannot take them back, and `kleya node revoke` does not either.
@@ -113,7 +118,7 @@ A new section after "Pipe and PTY rules":
 
 To the section that [Library](2026-12-26-node_library.md) adds, or as a new section if this is merged first:
 
-> `run-credentials` stores a `SessionPacket` under an identifier for one later `Run`, as described in [Credentials for one program](../11-credentials-and-sso.md). It is accepted only from the paired controller, not from processes on the Node.
+> `run-credentials` stores a `SessionPacket` under an identifier for one later `Run`, as described in [Credentials for one program](../11-credentials-and-sso.md). Processes of the same user on the Node can reach the control socket too. They can only add a packet, not read one.
 
 ### `.specs/05-bootstrap-rendering.md` → Template body (Modify)
 
@@ -147,11 +152,31 @@ Current text:
 
 Becomes:
 
-> injects allowed preset environment variables plus `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `JJ_USER`, and `JJ_EMAIL`, and wires the [signing program](02-namespace-and-vcs.md#unattended-commit-signing-git-and-jj) (`KLEYA_SPACE`, `KLEYA_SPACE_WS`, `GIT_CONFIG_*`) for `git` when `commit_signing` is enabled
+> injects allowed preset environment variables plus `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `JJ_USER`, and `JJ_EMAIL`, and wires the [signing program](../spaces/specs/02-namespace-and-vcs.md#unattended-commit-signing-git-and-jj) (`KLEYA_SPACE`, `KLEYA_SPACE_WS`, `GIT_CONFIG_*`) for `git` when `commit_signing` is enabled
 
 And as a new bullet:
 
 > - **Author.** Each of name and email comes from the `git` preset if that was synced, or else from `SpaceConfig.author_template`, or else is `kleya-space-<ws>` and `<ws>@<space>.kleya.invalid`. In the last case `kleya space exec` says on stderr that commits get an invented author, and how to change that. `JJ_USER` and `JJ_EMAIL` have the values of the author.
+
+### `.specs/spaces/specs/04-mesh-and-credentials.md` → Space-attached credentials and identities (Add)
+
+> - **Hosts that come later.** With `--persist-s3` the packet is for every host of the Space until it expires, also for those that attach later. `kleya-spaced` reads `grants/current.sealed` when it attaches, when a peer announces credentials, and with each poll if its ETag has changed. It uses the packet only if the root signature is valid, it has not expired, its generation is not revoked, and it is newer than the one in memory. An object that is missing changes nothing; `kleya space creds revoke` deletes it and tells the peers. Without `--persist-s3` the packet stays on the host that it was sent to. Every member can read the values, also one whose grant covers a single workspace, so the consent question says `every host of space 'work', also later ones` in place of the Node.
+
+### `.specs/spaces/specs/06-ipc-and-daemon.md` → `exec` (Add)
+
+After the first sentence of the paragraph **`exec`**:
+
+> The program starts in `ws/<ws>` of the mount, or in the current directory if that is inside this workspace. If the Space is not mounted, `exec` starts nothing and exits `2` with the command that mounts it. Without a program it starts the login shell of the user. If the caller's environment has a variable of the `agent` preset, those of the synced packet are left out, so that a program never has two logins.
+
+### `.specs/cli/specs/03-provisioning-and-orchestration.md` → Cross-capability workflows (Modify)
+
+Current text:
+
+> 5. Applies `RemoteMachine`, runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly.
+
+Becomes:
+
+> 5. Applies `RemoteMachine`, runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly. The shell or harness is an ordinary `kleya/node/1` run of `/opt/kleya/bin/kleya space exec <space> --ws <ws> -- <program>` on the Node, so it has the credentials and author of the Space and ends when the workspace is lost. `kleya node harness --space` does the same. Neither `kleya-noded` nor its protocol knows about Spaces. `RemoteJob` runs outside of the workspace, as before.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space init` (Add)
 
@@ -170,11 +195,17 @@ After "Default lease mode":
 > kleya creds remove agent
 > kleya node harness HANDLE [--preset PRESET]... [--pty] [--space SPACE ...] -- ARGV...
 > kleya space attach NAME --node HANDLE [--mountpoint PATH | --no-mount] ...
+> kleya space creds sync NAME --preset PRESET... [--ttl-hours HOURS] [--persist-s3 | --node HANDLE]
+> kleya space exec NAME --ws WS [-- COMMAND...]
 > ```
 >
 > `--preset` needs a terminal for the consent. Without a stored login it exits `2` and prints both commands that make one. A refused consent is `10`, and nothing is started.
 
-`kleya creds` also gets a row in the table of [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md): no provider, no daemon.
+### `.specs/cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Add)
+
+A row after "Self-update":
+
+> | **Stored logins** | `kleya creds store\|remove agent` | No | None |
 
 ---
 
@@ -206,12 +237,13 @@ After "Default lease mode":
 }
 ```
 
-`spaces/specs/canonical-types.schema.json`: `attach-grant` gets `headless`, which excludes `mountpoint`, and `exec-env` gets `sign_program`:
+`spaces/specs/canonical-types.schema.json`: `attach-grant` gets `headless`, which excludes `mountpoint`. The request `exec-env` gets `sign_program`, and its answer `mountpoint`, which is absent without a mount:
 
 ```json
 {
   "headless": { "type": "boolean", "default": false },
-  "sign_program": { "type": "string", "pattern": "^/", "maxLength": 4096 }
+  "sign_program": { "type": "string", "pattern": "^/", "maxLength": 4096 },
+  "mountpoint": { "type": "string", "pattern": "^/", "maxLength": 4096 }
 }
 ```
 
@@ -248,7 +280,13 @@ kleya space creds sync work --preset agent --node dev      # asks once, valid fo
 kleya node harness dev --space work --ws agent-1 -- claude -p "…"
 ```
 
-The last form gets the login only once `node harness --space` runs through `kleya space exec` ([Cache](2026-12-26-spaces_cache.md), its pull request 2).
+For Nodes that replace each other, such as spot instances:
+
+```bash
+kleya space creds sync work --preset agent --persist-s3 --ttl-hours 72
+kleya launch --name dev-2 --space work --ws agent-1        # no question about credentials
+kleya node harness dev-2 --space work --ws agent-1 -- claude -p "…"
+```
 
 ### Pull requests
 
@@ -257,10 +295,11 @@ Each is independent unless it says otherwise.
 1. **Find the daemon.** `Settings::resolve` in `crates/node-daemon/src/process.rs` gets the runtime directory of the session context. `space/status.rs` calls `spaces_state_dir(false)`; it takes the Node's directory if the runtime directory is `/run/kleya`.
 2. **Sign commits.** The rewrite of a first argument `-Y` in `main.rs`, the two options, the variable, and `sign_program` in `exec-env`. `--sign-program` of `kleya-spaced`, `DEFAULT_SIGN_PROGRAM` and `KLEYA_WORKSPACE` are removed.
 3. **Author.** `space init` and `handle_exec_env`.
-4. **Mount by default.** `AttachOptions::to_enter` and the resolution in `finish_attach` of `service/attach.rs`.
+4. **Enter the workspace.** After 1. `AttachOptions::to_enter` and the resolution in `finish_attach` of `service/attach.rs`; the start directory and login shell in `space/exec.rs`, for which `exec-env` returns the mountpoint; and the two callers in `node.rs`, `run_node_shell` and `run_node_exec`.
 5. **Harnesses on Nodes.** The template, its snapshots and the message for a missing program. Codex is installed with `curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh`. The test of the space left in the user data stays green.
 6. **Stored login.** `kleya creds`, the source `operator-token`, and with it `kleya space creds sync --preset agent`.
-7. **`--preset` on `node harness`.** After 6. Uses `NodeControlRequest`, which the Library adds as well; the first of the two to be merged brings it.
+7. **Credentials for later hosts.** Reading `grants/current.sealed` in `space-daemon`, and `--ttl-hours`. The digest in `AnnounceCredentials` tells a peer whether the object that it reads is the announced one.
+8. **`--preset` on `node harness`.** After 6. Uses `NodeControlRequest`, which the Library adds as well; the first of the two to be merged brings it.
 
 ### Tests
 
@@ -268,15 +307,17 @@ Each is independent unless it says otherwise.
 - A program started by a loopback `kleya-noded` runs `kleya cap list` and sees the capabilities as running.
 - Author: each source, a `git` preset with only one of the two fields, and the hint.
 - Attach: default mountpoint, earlier mountpoint, `--no-mount`, and a Space that is already mounted.
+- `exec`: from the home directory, from inside the workspace, from another workspace, without a mount and without a program. `node harness --space` against loopback daemons prints the workspace as its directory and has the synced variables.
+- Persisted credentials with two hosts: one that attaches later gets them; an expired packet, one with a wrong signature, an older one and a revoked one are ignored; after `creds revoke` neither host has them.
 - `creds store`: a token of 0, 1, 8,192 and 8,193 characters, with a space and with a line feed; stdin and terminal; mode of the file; replacing and removing.
-- Credentials of a run: used once; a second `Run` with the same identifier fails; wiped after 60 seconds with a paused clock; 16 and 17 packets; refused from a local process. A marker value is searched in the state directory, the logs and all output.
+- Credentials of a run: used once; a second `Run` with the same identifier fails; wiped after 60 seconds with a paused clock; 16 and 17 packets; no request returns a value. A marker value is searched in the state directory, the logs and all output.
 - `docs/e2e-aws.md` gets the four commands for a new Node as a manual step, with `claude -p` and `codex --version`.
 
 ---
 
 ## Merge plan
 
-- **Order:** 1 to 5 can be merged at once and make agents usable with `kleya space creds sync` and a plugin. 7 needs 6.
+- **Order:** 4 needs 1, and 8 needs 6. The first five make agents usable with `kleya space creds sync` and a plugin.
 - **Existing Spaces:** an author can be added as `author_template` in `~/.config/kleya/spaces/<name>.json`, and reaches a Node with the next attach.
 - **Other change specs:** [Library](2026-12-26-node_library.md) refuses variables of the `agent` preset for MCP servers, so the two never set the same variable. [Repositories in a Space](2026-12-26-space_repository.md) needs pull request 1 to be used on a Node.
 
@@ -297,11 +338,14 @@ Each is independent unless it says otherwise.
 - *A token without a known expiry.* **Allowed for coding agents, with a clear question.** Subscriptions offer nothing shorter that works without a browser on the Node. Kleya limits how long it keeps its own copy and says that this does not end the token.
 - *A signature for the stored login.* **None.** The signature protects against an item that somebody else put into a store. Here the operator pastes the token into `kleya`.
 - *Channel for the values.* **`kleya/core/1`, not the `Run` request.** All secrets that Kleya sends to a Node take this way.
+- *Credentials for later Nodes.* **The packet in the bucket, which exists already.** It is sealed with keys that only members have and signed by the root key. The host that attaches a Node could also send its own copy, but then a Node would depend on that host being up.
+- *Where `exec` starts.* **In the workspace, without an option.** The workspace is what `--ws` names. Whoever is in one of its directories stays there.
+- *`kleya` in an SSH session on a Node.* **Not covered.** SSH is off by default, and `systemd` gives such a session an `XDG_RUNTIME_DIR` of its own. There `KLEYA_RUNTIME_DIR=/run/kleya` is needed, which `docs/troubleshooting.md` says.
 - *Settings for harnesses.* **None.** Claude Code and Codex are installed like the other tools of the template.
 - *Path of the signing program.* **The running `kleya`.** A wrapper script or link would be one more file to install, update and trust on each system.
 
 **Open questions**
 
-- *May a program start with a stored login without a question at the terminal?* An orchestrating agent cannot answer one. **Recommendation:** not in this change. `kleya space creds sync` asks once for 24 hours, which covers unattended starts and keeps the decision with a person.
+- *May a program start with a stored login without a question at the terminal?* An orchestrating agent cannot answer one. **Recommendation:** not in this change. `kleya space creds sync --persist-s3` asks once for up to seven days, which covers unattended starts and replaced Nodes and keeps the decision with a person.
 - *More than one stored login, for Claude Code and Codex side by side?* The `agent` preset allows one variable. **Recommendation:** wait until somebody needs both on one Node. Then split `agent` into one preset for each harness, because sending both to every program gives each more than it needs.
 - *Signatures of `jj` commits.* The canonical pages say that `exec` configures `jj` to sign through `JJ_CONFIG`. No code does, and this change removes the claim from [`04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) only. **Recommendation:** a change of its own that first finds out how to add settings without replacing those of the user, and until then a note in [`02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) that `jj` commits are not signed.
