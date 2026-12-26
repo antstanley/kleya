@@ -83,6 +83,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         instance_type: None,
         market: Some(MarketKind::OnDemand),
         enabled_capabilities: vec!["nodes".into()],
+        release_artifacts: Vec::new(),
         dry_run: false,
         provider_config: json!({}),
     };

@@ -72,30 +72,24 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
 
-### Pinning Linux release artifacts
+### Binaries on first boot
 
-`kleya-node-aws` fetches pinned Linux executables on first boot and verifies each file with `sha256sum`. Configure `[providers.aws.artifacts.arm64]` (and/or `.x86_64`) in `~/.config/kleya/config.toml`:
+On first boot, a Node downloads the Linux binaries of the release that your `kleya` is, and checks each with `sha256sum`. `kleya launch` reads the digests from `SHA256SUMS` of that release, so there is nothing to configure. If the release cannot be read or lacks a binary, the launch exits `74` before anything is created.
+
+If your configuration has a `[providers.aws.artifacts]` table from an earlier version, remove it. It replaces the binaries of the release, and a Node with binaries of another version is refused.
+
+**With a `kleya` that you built yourself**, there is no release with matching binaries, and `kleya launch` exits `2`. Build the Linux binaries from the same commit, upload them, and name them for the architecture of the Node, `arm64` or `x86_64`:
 
 ```toml
-default_provider = "aws"
-
-[providers.aws]
-region = "eu-west-1"
-instance_type = "m8g.xlarge"
-market = "spot"
-ami_alias = "amazon-linux-2023-arm64"
-
 [providers.aws.artifacts.arm64]
-kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
+kleyad = { url = "https://<your-host>/kleyad", sha256 = "<64-hex>" }
+kleya-noded = { url = "https://<your-host>/kleya-noded", sha256 = "<64-hex>" }
+kleya = { url = "https://<your-host>/kleya", sha256 = "<64-hex>" }
 # Required for `--enrollment secret`:
-kleya-enroll-aws = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-enroll-aws-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
+kleya-enroll-aws = { url = "https://<your-host>/kleya-enroll-aws", sha256 = "<64-hex>" }
 # Required when "spaces" is enabled:
-kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-spaced-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
+kleya-spaced = { url = "https://<your-host>/kleya-spaced", sha256 = "<64-hex>" }
 ```
-
-SHA-256 digests for all raw Linux executables (`<bin>-{aarch64,x86_64}-unknown-linux-gnu`) are published in `https://dl.kleya.dev/releases/v0.1.0-rc.8/SHA256SUMS` (signed with `SHA256SUMS.sigstore.bundle`).
 
 - `https://` URLs are allowed in both enrollment modes.
 - `s3://` URLs are allowed only with `--enrollment secret` (using the instance profile's `s3:GetObject` permission).

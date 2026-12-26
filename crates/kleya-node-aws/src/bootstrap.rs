@@ -8,7 +8,7 @@
 //! optional `kleya-spaced@.service`).
 
 use crate::{
-    config::{ArchArtifacts, ArtifactPin, AwsProviderConfig},
+    config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
     AwsPluginError, Result,
 };
 use kleya_core::{
@@ -19,7 +19,9 @@ use kleya_core::{
     limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX, SPACE_STOP_TIMEOUT_SECONDS},
     remote::Enrollment,
 };
-use node_core::{NodeDaemonConfig, NodeKind, NodeLaunchSpec, NodeReadinessProbe};
+use node_core::{
+    ArtifactTarget, NodeDaemonConfig, NodeKind, NodeLaunchSpec, NodeReadinessProbe, ReleaseArtifact,
+};
 use serde::Serialize;
 use std::fmt::Write as _;
 
@@ -33,6 +35,60 @@ struct KleyadPublicConfig<'a> {
     enrollment: Enrollment,
     delivery_key: Option<&'a str>,
     enabled_capabilities: &'a [String],
+}
+
+/// The binaries that the launch request names for one target, or nothing if it names none.
+fn release_pins(all: &[ReleaseArtifact], target: ArtifactTarget) -> Result<Option<ArchArtifacts>> {
+    if all.iter().all(|a| a.target != target) {
+        return Ok(None);
+    }
+    let pin = |binary: &str| {
+        let found = all
+            .iter()
+            .find(|a| a.target == target && a.binary == binary)?;
+        Some(ArtifactPin {
+            url: found.url.clone(),
+            sha256: found.sha256.clone(),
+        })
+    };
+    let required = |binary: &str| {
+        pin(binary).ok_or_else(|| {
+            let target = target.triple();
+            AwsPluginError::ConfigInvalid(format!("release_artifacts has no {binary} for {target}"))
+        })
+    };
+    Ok(Some(ArchArtifacts {
+        kleyad: required("kleyad")?,
+        kleya_noded: required("kleya-noded")?,
+        kleya: required("kleya")?,
+        kleya_enroll_aws: pin("kleya-enroll-aws"),
+        kleya_spaced: pin("kleya-spaced"),
+    }))
+}
+
+/// The binaries of this launch: for each architecture those of the configuration if it names
+/// any, and otherwise those of the release. The two are never mixed for one architecture,
+/// because all binaries of a Node must have one revision.
+fn artifacts_of(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> Result<ReleaseArtifacts> {
+    let of = |configured: &Option<ArchArtifacts>, target| match configured {
+        Some(pins) => Ok(Some(pins.clone())),
+        None => release_pins(&spec.release_artifacts, target),
+    };
+    let artifacts = ReleaseArtifacts {
+        arm64: of(&cfg.artifacts.arm64, ArtifactTarget::Aarch64)?,
+        x86_64: of(&cfg.artifacts.x86_64, ArtifactTarget::X86_64)?,
+    };
+    if artifacts.arm64.is_none() && artifacts.x86_64.is_none() {
+        return Err(AwsPluginError::ConfigInvalid(
+            "the launch names no release binaries, and [providers.aws.artifacts] has none".into(),
+        ));
+    }
+    let secret_mode = spec.enrollment == Enrollment::Secret;
+    let spaces_enabled = spec.enabled_capabilities.iter().any(|c| c == "spaces");
+    for pins in [&artifacts.arm64, &artifacts.x86_64].into_iter().flatten() {
+        validate_arch_pins(pins, secret_mode, spaces_enabled)?;
+    }
+    Ok(artifacts)
 }
 
 fn validate_arch_pins(arch: &ArchArtifacts, secret_mode: bool, spaces_enabled: bool) -> Result<()> {
@@ -230,7 +286,7 @@ fi
 
 fn render_install_section(
     spec: &NodeLaunchSpec,
-    cfg: &AwsProviderConfig,
+    artifacts: &ReleaseArtifacts,
     secret_mode: bool,
     spaces_enabled: bool,
 ) -> Result<String> {
@@ -281,10 +337,10 @@ kleya_fetch() {
 case "$(uname -m)" in
 "#,
     );
-    if let Some(arm) = &cfg.artifacts.arm64 {
+    if let Some(arm) = &artifacts.arm64 {
         append_download_case(&mut out, "aarch64", arm, secret_mode, spaces_enabled);
     }
-    if let Some(x86) = &cfg.artifacts.x86_64 {
+    if let Some(x86) = &artifacts.x86_64 {
         append_download_case(&mut out, "x86_64", x86, secret_mode, spaces_enabled);
     }
     out.push_str(
@@ -320,19 +376,9 @@ case "$(uname -m)" in
 pub fn render_node_bootstrap(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> Result<String> {
     spec.validate()?;
     cfg.validate()?;
-    if cfg.artifacts.arm64.is_none() && cfg.artifacts.x86_64.is_none() {
-        return Err(AwsPluginError::ConfigInvalid(
-            "launch requires pinned arm64 or x86_64 artifacts in provider_config.artifacts".into(),
-        ));
-    }
+    let artifacts = artifacts_of(spec, cfg)?;
     let secret_mode = spec.enrollment == Enrollment::Secret;
     let spaces_enabled = spec.enabled_capabilities.iter().any(|c| c == "spaces");
-    if let Some(arm) = &cfg.artifacts.arm64 {
-        validate_arch_pins(arm, secret_mode, spaces_enabled)?;
-    }
-    if let Some(x86) = &cfg.artifacts.x86_64 {
-        validate_arch_pins(x86, secret_mode, spaces_enabled)?;
-    }
 
     let vars = BootstrapVars {
         install_ghostty_terminfo: cfg.install_ghostty_terminfo,
@@ -345,7 +391,7 @@ pub fn render_node_bootstrap(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> 
         extra_post_lines: &[],
     };
     let devbox = render_devbox(&vars)?;
-    let install = render_install_section(spec, cfg, secret_mode, spaces_enabled)?;
+    let install = render_install_section(spec, &artifacts, secret_mode, spaces_enabled)?;
     let full = format!(
         "{}\n{devbox}\n{install}",
         kleya_bootstrap_assets::SERVICE_GUARD
@@ -372,7 +418,6 @@ pub fn render_encoded_user_data(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ReleaseArtifacts;
     use kleya_core::{limits::USER_DATA_BASE64_BYTES_MAX, model::market::MarketKind};
     use serde_json::json;
 
@@ -412,6 +457,7 @@ mod tests {
             instance_type: None,
             market: Some(MarketKind::Spot),
             enabled_capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+            release_artifacts: Vec::new(),
             dry_run: false,
             provider_config: json!({}),
         }
@@ -451,9 +497,13 @@ mod tests {
         with_ghostty.install_ghostty_terminfo = true;
         assert!(render_encoded_user_data(&spec, &with_ghostty).is_ok());
 
-        let install_only =
-            render_install_section(&spec, &sample_cfg("https", false, false), false, false)
-                .unwrap();
+        let install_only = render_install_section(
+            &spec,
+            &sample_cfg("https", false, false).artifacts,
+            false,
+            false,
+        )
+        .unwrap();
         insta::assert_snapshot!("install_fingerprint_nodes_only", install_only);
     }
 
@@ -487,7 +537,7 @@ mod tests {
         let spare = USER_DATA_BASE64_BYTES_MAX - encoded.len();
         assert!(spare >= 4 * 1024 * 4 / 3, "{spare} base64 bytes to spare");
 
-        let install_only = render_install_section(&spec, &cfg, true, true).unwrap();
+        let install_only = render_install_section(&spec, &cfg.artifacts, true, true).unwrap();
         insta::assert_snapshot!("install_secret_nodes_and_spaces", install_only);
     }
 
@@ -504,6 +554,96 @@ mod tests {
         let s3_cfg = sample_cfg("s3", false, false);
         let fp_spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
         assert!(render_node_bootstrap(&fp_spec, &s3_cfg).is_err());
+    }
+
+    /// A digest that compresses as badly as a real one, and differs for each name.
+    fn digest_of(name: &str) -> String {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let part = |i: u8| {
+            let mut hasher = DefaultHasher::new();
+            (i, name).hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        };
+        (0..4).map(part).collect()
+    }
+
+    /// The binaries of a release for both targets, each with a digest of its own.
+    fn release_artifacts() -> Vec<ReleaseArtifact> {
+        let mut all = Vec::new();
+        for target in ArtifactTarget::ALL {
+            for binary in [
+                "kleyad",
+                "kleya-noded",
+                "kleya",
+                "kleya-spaced",
+                "kleya-enroll-aws",
+            ] {
+                let name = format!("{binary}-{}", target.triple());
+                all.push(ReleaseArtifact {
+                    binary: binary.into(),
+                    target,
+                    url: format!("https://dl.kleya.dev/releases/v0.1.0/{name}"),
+                    sha256: digest_of(&name),
+                });
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn the_binaries_of_the_release_are_used_for_both_architectures() {
+        let mut spec = sample_spec(Enrollment::Secret, &["nodes", "spaces"]);
+        spec.release_artifacts = release_artifacts();
+        let mut cfg = AwsProviderConfig {
+            install_dev_tools: true,
+            ..AwsProviderConfig::default()
+        };
+        assert!(cfg.install_ghostty_terminfo);
+        // The largest script, with real digests, leaves 4 KiB of the limit.
+        let encoded = render_encoded_user_data(&spec, &cfg).unwrap();
+        let spare = USER_DATA_BASE64_BYTES_MAX - encoded.len();
+        assert!(spare >= 4 * 1024 * 4 / 3, "{spare} base64 bytes to spare");
+
+        let artifacts = artifacts_of(&spec, &cfg).unwrap();
+        let install = render_install_section(&spec, &artifacts, true, true).unwrap();
+        insta::assert_snapshot!("install_release_artifacts", install);
+
+        // The configuration replaces the release for one architecture and not for the other.
+        cfg.artifacts = sample_cfg("s3", true, true).artifacts;
+        let script = render_node_bootstrap(&spec, &cfg).unwrap();
+        assert!(script.contains("s3://releases.kleya.dev/v0.1/kleyad-arm64"));
+        assert!(!script.contains("/kleyad-aarch64-unknown-linux-gnu"));
+        assert!(script.contains("/v0.1.0/kleyad-x86_64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn the_binaries_of_a_release_are_complete_and_not_mixed_with_configured_ones() {
+        let refused = |caps: &[&str], release: Vec<ReleaseArtifact>, cfg: &AwsProviderConfig| {
+            let mut spec = sample_spec(Enrollment::Secret, caps);
+            spec.release_artifacts = release;
+            render_node_bootstrap(&spec, cfg).unwrap_err().to_string()
+        };
+        let cfg = AwsProviderConfig::default();
+        let caps = &["nodes", "spaces"];
+        assert!(refused(caps, Vec::new(), &cfg).contains("no release binaries"));
+        for missing in [
+            "kleyad",
+            "kleya-noded",
+            "kleya",
+            "kleya-spaced",
+            "kleya-enroll-aws",
+        ] {
+            let mut release = release_artifacts();
+            release.retain(|a| a.binary != missing || a.target != ArtifactTarget::X86_64);
+            assert!(refused(caps, release, &cfg).contains(missing), "{missing}");
+        }
+        // A configured architecture does not take a missing binary from the release.
+        let no_spaces = sample_cfg("https", true, false);
+        assert!(refused(caps, release_artifacts(), &no_spaces).contains("kleya-spaced"));
+        // A URL is still checked before it is written into the script.
+        let mut release = release_artifacts();
+        release[0].url.push('\'');
+        assert!(refused(caps, release, &cfg).contains("disallowed characters"));
     }
 
     #[test]

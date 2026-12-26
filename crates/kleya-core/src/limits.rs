@@ -3,6 +3,9 @@
 #![allow(clippy::assertions_on_constants)]
 #![allow(missing_docs)]
 
+/// The largest list of digests (`blake3.sum` or `SHA256SUMS`) read from a release, in bytes.
+pub const RELEASE_SUMS_BYTES_MAX: u64 = 65_536;
+
 pub const CONFIG_BYTES_MAX: usize = 256 * 1024;
 pub const USER_DATA_RAW_BYTES_MAX: usize = 16 * 1024;
 pub const USER_DATA_GZIP_BYTES_MAX: usize = 16 * 1024;
@@ -126,6 +129,7 @@ const _: () = assert!(USER_DATA_GZIP_BYTES_MAX <= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(USER_DATA_BASE64_BYTES_MAX >= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(TAG_KEY_BYTES_MAX > 0 && TAG_VALUE_BYTES_MAX > 0);
 const _: () = assert!(HEX_DIGEST_BYTES == 64);
+const _: () = assert!(RELEASE_SUMS_BYTES_MAX == 65_536);
 const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);

@@ -69,7 +69,7 @@ Every instance launched by `kleya-node-aws` is tagged `kleya:managed=true` and `
 
 ## Manual live smoke procedure
 
-1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"` and pinned AL2023 artifacts under `[providers.aws.artifacts.arm64]`.
+1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"`. With a `kleya` that is not a release, also [name binaries of the same commit](nodes.md#binaries-on-first-boot).
 2. Verify dry-run resolution without provisioning:
    ```bash
    kleya --region eu-west-1 launch --name e2e-smoke --enrollment fingerprint --dry-run

@@ -223,18 +223,15 @@ market = "spot"
 spot_type = "one-time"
 ami_alias = "amazon-linux-2023-arm64"
 install_ghostty_terminfo = true
-
-[providers.aws.artifacts.arm64]
-kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 ```
+
+A launched Node downloads the binaries of the same release as `kleya`, and `kleya` finds their digests itself: do not add `[providers.aws.artifacts]` or copy digests. Only a `kleya` built from source needs that table, with Linux binaries of the same commit. Without it, `kleya launch` exits `2` and says "development build". A table left from an earlier version should be removed, because it makes Nodes start with old binaries.
 
 Use `kleya config show` and `kleya config path` to inspect effective settings. Never put secrets in `config.toml`.
 
 ### Picking AWS instance types
 
-AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"` and pin `[providers.aws.artifacts.x86_64]`):
+AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"`):
 - Light editing / cheap: `t4g.medium` or `t4g.large`
 - General-purpose dev: `m7g.xlarge` or `m8g.xlarge` (default)
 - CPU-heavy builds/tests: `c7g.2xlarge`, `c7g.4xlarge`, or `c7g.8xlarge`
@@ -276,7 +273,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | Often spot capacity; retry, change `--instance-type`, or pass `--market on-demand` |
-| `8` | Bootstrap readiness failed / timed out (15m) | Verify pinned artifact URLs/SHA-256 and outbound access on the Node |
+| `8` | Bootstrap readiness failed / timed out (15m) | Check that the Node can reach `https://dl.kleya.dev`, and the URLs and SHA-256 in `[providers.aws.artifacts]` if the config has any |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
 | `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |

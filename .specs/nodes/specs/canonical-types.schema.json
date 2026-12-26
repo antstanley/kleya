@@ -235,10 +235,22 @@
         }
       }
     },
+    "ReleaseArtifact": {
+      "description": "A binary of the release of kleya that a Node downloads on first boot.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["binary", "target", "url", "sha256"],
+      "properties": {
+        "binary": { "type": "string", "pattern": "^kleya[a-z-]{0,31}$" },
+        "target": { "enum": ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] },
+        "url": { "type": "string", "pattern": "^https://", "maxLength": 2048 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
     "NodeLaunchSpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "launch_nonce", "controller", "enrollment", "enabled_capabilities", "dry_run", "provider_config"],
+      "required": ["name", "launch_nonce", "controller", "enrollment", "enabled_capabilities", "release_artifacts", "dry_run", "provider_config"],
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" },
         "launch_nonce": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
@@ -250,6 +262,12 @@
         "enabled_capabilities": {
           "type": "array",
           "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" }
+        },
+        "release_artifacts": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Each binary at most once for a target. Empty for a development build, which needs artifacts in provider_config, and if provider_config has artifacts for both architectures.",
+          "items": { "$ref": "#/$defs/ReleaseArtifact" }
         },
         "dry_run": { "type": "boolean" },
         "provider_config": { "type": "object" }

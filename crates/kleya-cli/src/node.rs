@@ -298,6 +298,9 @@ pub async fn run_launch(
     let name = args.name.clone().unwrap_or_else(generate_node_name);
     let nonce = random_digest()?;
 
+    let release_artifacts =
+        update::first_boot::release_artifacts(&provider, &pcfg, LOCAL_REVISION, cancel).await?;
+
     let paths = resolve_runtime_paths()?;
     let controller = if args.dry_run {
         if let Some(mut bus) = KleyadBus::connect_existing(&paths).await? {
@@ -339,6 +342,7 @@ pub async fn run_launch(
             Market::OnDemand => MarketKind::OnDemand,
         }),
         enabled_capabilities,
+        release_artifacts,
         dry_run: args.dry_run,
         provider_config: pcfg.clone(),
     };

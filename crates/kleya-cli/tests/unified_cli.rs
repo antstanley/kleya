@@ -48,6 +48,9 @@ fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// With binaries for every architecture, a launch does not look for the release of `kleya`.
+const MOCK_ARTIFACTS: &str = "[providers.mock]\nartifacts = { arm64 = {}, x86_64 = {} }\n";
+
 fn setup_env_dir() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let bin_dir = tmp.path().join("bin");
@@ -58,7 +61,7 @@ fn setup_env_dir() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     fs::write(
         &cfg_path,
         format!(
-            "[capabilities]\nenabled = [\"nodes\", \"spaces\"]\nbin_dir = \"{}\"\n",
+            "[capabilities]\nenabled = [\"nodes\", \"spaces\"]\nbin_dir = \"{}\"\n{MOCK_ARTIFACTS}",
             bin_dir.display()
         ),
     )
@@ -632,6 +635,34 @@ done
         "stderr={}",
         String::from_utf8_lossy(&unmanaged.stderr)
     );
+}
+
+#[test]
+fn a_launch_without_binaries_for_the_node_ends_before_the_plugin_starts() {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(&cfg_path, config.replace(MOCK_ARTIFACTS, "")).unwrap();
+    let started = tmp.path().join("started");
+    let script = format!("touch '{}'\n", started.display());
+    write_exec(&bin_dir.join("kleya-node-mock"), &script);
+    let out = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        // Nothing listens there.
+        .env("KLEYA_UPDATE_API_URL", "https://127.0.0.1:1")
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(["--provider", "mock", "launch", "--dry-run"])
+        .output()
+        .unwrap();
+    // A build from changed sources is known to be none of a release. Any other has to ask.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let told = match out.status.code() {
+        Some(2) => "development build",
+        Some(74) => "could not connect",
+        other => panic!("{other:?}: {stderr}"),
+    };
+    assert!(stderr.contains(told), "{stderr}");
+    assert!(!started.exists());
 }
 
 /// The units of a Node whose `kleyad` may change none of them.

@@ -12,7 +12,7 @@
       "id": 1,
       "name": "configure-aws-provider-and-capabilities",
       "prompt": "i want to configure kleya to default to aws in eu-west-1 using m8g.xlarge spot instances, enable both nodes and spaces capabilities by default, and bind my aws-sso profile dev-readonly for account 111122223333/Developer. show me the config.toml i need.",
-      "expected_output": "A valid TOML config at `~/.config/kleya/config.toml` using `default_provider = \"aws\"`, `[capabilities]` with `enabled = [\"nodes\", \"spaces\"]`, `[credentials]` with `aws = { provider = \"aws-sso\", selector = \"dev-readonly\", identity = \"111122223333/Developer\" }`, and `[providers.aws]` with `region = \"eu-west-1\"`, `instance_type = \"m8g.xlarge\"`, `market = \"spot\"` (plus a note about `[providers.aws.artifacts.arm64]` pins). Must NOT use removed `[defaults]`, `[ssh]`, `[keys]`, or `[[templates]]`. Bonus: mention `kleya config show` to verify.",
+      "expected_output": "A valid TOML config at `~/.config/kleya/config.toml` using `default_provider = \"aws\"`, `[capabilities]` with `enabled = [\"nodes\", \"spaces\"]`, `[credentials]` with `aws = { provider = \"aws-sso\", selector = \"dev-readonly\", identity = \"111122223333/Developer\" }`, and `[providers.aws]` with `region = \"eu-west-1\"`, `instance_type = \"m8g.xlarge\"`, `market = \"spot\"`. Must NOT ask the user to copy digests or add `[providers.aws.artifacts]`, which only a kleya built from source needs. Must NOT use removed `[defaults]`, `[ssh]`, `[keys]`, or `[[templates]]`. Bonus: mention `kleya config show` to verify.",
       "files": []
     },
     {

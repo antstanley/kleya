@@ -95,11 +95,11 @@ A new section after "Release binaries":
 >
 > A launched Node downloads its binaries on first boot and checks them with `sha256sum`, before any kleya program runs there. `kleya` finds the digests itself:
 >
-> 1. `kleya` compares the commit of the release `v<its own version>` with its own revision. If there is no such release, or the commit differs, it is a development build.
+> 1. `kleya` compares the commit of the release `v<its own version>` with its own revision. If there is no such release, the commit differs, or `kleya` was built from uncommitted changes, it is a development build. A release that cannot be read is `Io` (74), and `kleya` is not taken for a development build.
 > 2. It downloads `SHA256SUMS` of that release over the same TLS client as [release verification](../../core/specs/04-supervision-and-updates.md#atomic-updates-and-capability-push-kleyacore1), at most `RELEASE_SUMS_BYTES_MAX` (65,536) bytes.
 > 3. It takes the entries `<binary>-<target>` for `kleyad`, `kleya-noded`, `kleya`, `kleya-spaced` and `kleya-enroll-aws` on both Linux targets, and passes them as `release_artifacts` in `launch` and `setup-plan`. Each has the URL `https://dl.kleya.dev/releases/v<version>/<binary>-<target>` and its digest. A missing entry is `Io` (74).
 >
-> `[providers.<name>.artifacts]` replaces the release for an architecture and is meant for development builds. A development build without it fails with `ConfigInvalid` (2), which says so, because a Node with a release binary would announce another revision and be refused.
+> `[providers.<name>.artifacts]` has a table for `arm64` and one for `x86_64`. Each replaces the release for its architecture as a whole, and is meant for development builds. With both, `kleya` does not look for the release and passes no `release_artifacts`. A development build without either fails with `ConfigInvalid` (2), which says so, because a Node with a release binary would announce another revision and be refused. `kleya` checks this before it starts the plugin.
 
 ### `cli/specs/02-capability-lifecycle.md` → Decisions (Add)
 
@@ -375,6 +375,7 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
   "$defs": {
     "ReleaseArtifact": {
       "type": "object",
+      "description": "A binary of the release of kleya that a Node downloads on first boot.",
       "additionalProperties": false,
       "required": ["binary", "target", "url", "sha256"],
       "properties": {
@@ -563,12 +564,14 @@ A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX`
 
 | PR | Content | Needs | Test without AWS |
 |---|---|---|---|
-| S1 | Digests: `release_artifacts`, resolve `SHA256SUMS`, use it in `render_node_bootstrap` | — | Local HTTPS release server, bootstrap snapshots |
+| S1 | Digests: `release_artifacts`, resolve `SHA256SUMS`, use it in `render_node_bootstrap` | — | Local release server, as the tests of `kleya update` have, bootstrap snapshots |
 | S2 | `setup` for EC2: `SetupSpec`, `SetupPlan`, the two methods, `kleya node provider setup`, planner, KMS and IAM, tags on the security group, account pin, lookup in `enrollment-preflight`, end of the variables | — | Fake plugin binary: plan, conflict, decline, pending, failure, SIGINT, JSON. Planner tests, fake backend, Floci |
 | S3 | Bucket and Space access | S2 | Planner tests, fake backend, Floci |
 | S4 | `kleya node provider teardown` | S3 | Fake backend, Floci |
 
 S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits for the backends change, whose Fargate and MicroVM parts add components to the planner after S2. Each PR brings its part of the documentation, the skill and the evals, and applies the blocks above that it implements to the canonical pages.
+
+**Applied.** S1 has applied its parts of the blocks above to the canonical pages: "First-boot digests" and its two decisions, the "Override semantics" of the bootstrap, and `ReleaseArtifact` and `release_artifacts` in the schema. `setup-plan` is not named there yet. The "Current text" of those blocks is therefore out of date.
 
 ### Tests
 
@@ -597,7 +600,7 @@ S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits f
 **Assumptions**
 
 - The operator who runs `setup` may create IAM roles. Where that is not allowed, an administrator runs it, or creates the resources and gives the two ARNs.
-- `SHA256SUMS` of a release lists the raw Linux executables, as the release workflow writes it today.
+- `SHA256SUMS` is an asset of the GitHub release, and the same file as on `dl.kleya.dev`. It lists the raw Linux executables, as the release workflow writes it today.
 - No other program uses the names `kleya-*` in the account.
 - With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
 - `BLAKE3` of an account ID is not secret. The bucket name lets someone who already guesses the account confirm it, which AWS does not treat as a secret either.

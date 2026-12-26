@@ -73,23 +73,14 @@ install_dev_tools = false             # install AL2023 "Development Tools" group
 node_major = 24                       # Node.js major version (>= 18); default: 24
 python_version = "3.12"               # Python version installed in bootstrap; default: "3.12"
 
-# Pinned Linux release binaries fetched by EC2 instances on first boot.
-# URLs must use `https://` (or `s3://` when using `--enrollment secret`).
-# Each `sha256` is a 64-character hex SHA-256 digest from `https://dl.kleya.dev/releases/v0.1.0-rc.8/SHA256SUMS`.
-[providers.aws.artifacts.arm64]
-kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-# Required when launching with `--enrollment secret`:
-kleya-enroll-aws = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-enroll-aws-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-# Required when "spaces" is enabled (via `capabilities.enabled` or `kleya launch --space`):
-kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-spaced-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-
-# Optional x86_64 pins when launching x86_64 AMIs / instance types:
-# [providers.aws.artifacts.x86_64]
-# kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-x86_64-unknown-linux-gnu", sha256 = "<64-hex>" }
-# kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-x86_64-unknown-linux-gnu", sha256 = "<64-hex>" }
-# kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-x86_64-unknown-linux-gnu", sha256 = "<64-hex>" }
+# Only for a `kleya` that you built yourself. A release finds its Linux binaries without this.
+# See https://github.com/antstanley/kleya/blob/main/docs/nodes.md#binaries-on-first-boot
+# [providers.aws.artifacts.arm64]     # or .x86_64
+# kleyad = { url = "https://<your-host>/kleyad", sha256 = "<64-hex>" }
+# kleya-noded = { url = "https://<your-host>/kleya-noded", sha256 = "<64-hex>" }
+# kleya = { url = "https://<your-host>/kleya", sha256 = "<64-hex>" }
+# kleya-enroll-aws = { ... }          # for `--enrollment secret`
+# kleya-spaced = { ... }              # if "spaces" is enabled
 ```
 
 ### Runtime override precedence
@@ -208,7 +199,7 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `KLEYA_PEER_DIRECT_ADDRS` | — | Unset | Comma-separated `host:port` direct address hints passed to `kleyad` when dialing peers (useful on LAN/loopback) |
 | `KLEYA_NO_COMPRESSION` | — | Unset | Set to `1` to disable zstd compression on pipe-mode `node exec` / `harness` and `node copy` |
 | `KLEYA_ALLOW_REVISION_MISMATCH` | — | Unset | Set to `1` to allow `kleya`, `kleyad`, and `kleya-noded` to connect across differing build revisions (for development only). The local `kleyad` reads it when it starts, so run `kleya daemon stop` after changing it. `kleya node update` does not need it |
-| `KLEYA_UPDATE_API_URL` | — | `https://api.github.com` | HTTPS mirror endpoint implementing GitHub's Releases API for `kleya update`, `cap enable/update`, and `node provider enable/update` |
+| `KLEYA_UPDATE_API_URL` | — | `https://api.github.com` | HTTPS mirror endpoint implementing GitHub's Releases API for `kleya update`, `cap enable/update`, `node provider enable/update`, and the digests that `kleya launch` looks up. A Node itself always downloads from `https://dl.kleya.dev` |
 | `KLEYA_SESSION_PROVIDER` | — | Unset | Absolute path to an external session credential provider executable overriding all `[credentials]` bindings and `kleya-auth-*` plugins |
 | `RUST_LOG` | — | `kleya=info,warn` | Standard `tracing-subscriber` filter override (also honored by `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya-node-aws`) |
 

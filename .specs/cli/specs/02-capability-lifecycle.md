@@ -1,6 +1,6 @@
 # 02 — Capability, Plugin Management and Multi-Binary Updates
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** cli
 
 `kleya cap` and `kleya node provider` give users explicit control over which Tier 1 capabilities (`kleya-noded`, `kleya-spaced`) and Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) are installed and enabled on their workstation or on paired Nodes.
 
@@ -32,6 +32,18 @@
 - Every release binary answers the single argument `--version` with `<binary> <version>` and exits 0. `kleya` uses this to learn the version of an installed binary and to check a downloaded one. An installed binary that answers anything else counts as another version.
 - `kleya` runs an installed binary only after the [trust check](#trusted-plugin-discovery-capabilitiesbin_dir). One that fails it ends the command with `Io` (74), and nothing is downloaded or replaced.
 - Any other `kleya-<cap>d`, `kleya-node-<provider>`, `kleya-enroll-<provider>` or `kleya-auth-<name>` is a third-party binary. `kleya` never downloads or replaces one.
+
+---
+
+## First-boot digests
+
+A launched Node downloads its binaries on first boot and checks them with `sha256sum`, before any kleya program runs there. `kleya` finds the digests itself:
+
+1. `kleya` compares the commit of the release `v<its own version>` with its own revision. If there is no such release, the commit differs, or `kleya` was built from uncommitted changes, it is a development build. A release that cannot be read is `Io` (74), and `kleya` is not taken for a development build.
+2. It downloads `SHA256SUMS` of that release over the same TLS client as [release verification](../../core/specs/04-supervision-and-updates.md#atomic-updates-and-capability-push-kleyacore1), at most `RELEASE_SUMS_BYTES_MAX` (65,536) bytes.
+3. It takes the entries `<binary>-<target>` for `kleyad`, `kleya-noded`, `kleya`, `kleya-spaced` and `kleya-enroll-aws` on both Linux targets, and passes them as `release_artifacts` in `launch`. Each has the URL `https://dl.kleya.dev/releases/v<version>/<binary>-<target>` and its digest. A missing entry is `Io` (74).
+
+`[providers.<name>.artifacts]` has a table for `arm64` and one for `x86_64`. Each replaces the release for its architecture as a whole, and is meant for development builds. With both, `kleya` does not look for the release and passes no `release_artifacts`. A development build without either fails with `ConfigInvalid` (2), which says so, because a Node with a release binary would announce another revision and be refused. `kleya` checks this before it starts the plugin.
 
 ---
 
@@ -78,6 +90,8 @@
 
 **Decisions**
 
+- *`kleya` resolves the digests.* **Not the plugin.** `kleya` already has the release client, and every provider gets the digests without one of its own.
+- *Trust in `SHA256SUMS`.* **The same as in `blake3.sum`: TLS to the release host.** The digests are as good as the update path and no better. Checking the Sigstore bundle would improve both and is a separate change.
 - *Trusted `bin_dir` discovery over arbitrary `PATH` lookup.* **Execute Tier 2 plugins only from `capabilities.bin_dir` after UID/permission checks.** Prevents Trojan binaries placed in a project directory or mutable `PATH` entry from intercepting cloud or auth invocations while still letting operators install third-party plugins explicitly.
 - *Explicit enablement by default (`auto_install = false`).* **Require explicit opt-in before downloading additional capability or provider binaries.** Prevents surprising network fetches during ordinary CLI invocations while allowing power users to set `auto_install = true`.
 - *Table instead of renamed packages.* **Map binary to package in one checked table.** `dist` offers no archive name setting, and renaming four crates would touch every manifest and import for the same result. The check against `dist manifest` catches a renamed, added or dropped binary.

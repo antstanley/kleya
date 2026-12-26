@@ -1,6 +1,6 @@
 # 05 — Compute Provider Plugins (`node-provider/v1`) and `kleya-node-aws`
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** nodes
 
 **Read first:** [`../../cli/specs/02-capability-lifecycle.md`](../../cli/specs/02-capability-lifecycle.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -16,7 +16,7 @@ Compute provisioning for Nodes is implemented by out-of-process Tier 2 plugin bi
 |---|---|---|
 | `describe-provider` | Returns `NodeProviderInfo` (`provider`, `protocol`, `version`, `node_kinds`, `enrollment_modes`) | `provider-info` |
 | `enrollment-preflight` | Verifies cloud prerequisites for `--enrollment secret` and returns pinned `delivery_key` + verified `scope` | `preflight` |
-| `launch` | Validates `NodeLaunchSpec` + opaque `provider_config` (from `[providers.<name>]`), submits creation (or returns dry-run plan), returns `ProviderNode` | `launched` |
+| `launch` | Validates `NodeLaunchSpec` + opaque `provider_config` (from `[providers.<name>]`), with the binaries of [the release](../../cli/specs/02-capability-lifecycle.md#first-boot-digests) in `release_artifacts`, submits creation (or returns dry-run plan), returns `ProviderNode` | `launched` |
 | `wait-running` | Polls `ProviderNodeId` until `ProviderNodeState == "running"` within `timeout_seconds` | `node` |
 | `list` | Lists Kleya-managed `ProviderNode` records in the resolved scope | `nodes` |
 | `describe` | Fetches one `ProviderNode` by `ProviderNodeId` | `node` |

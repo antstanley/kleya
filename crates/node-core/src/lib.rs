@@ -17,9 +17,10 @@ pub use document::{
     TerminalAdapter,
 };
 pub use provider::{
-    decode_rpc_line, encode_rpc_line, NodeKind, NodeLaunchSpec, NodeProviderInfo,
+    decode_rpc_line, encode_rpc_line, ArtifactTarget, NodeKind, NodeLaunchSpec, NodeProviderInfo,
     NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
-    ProviderNodeState, NODE_PROVIDER_PROTOCOL,
+    ProviderNodeState, ReleaseArtifact, ARTIFACT_URL_BYTES_MAX, NODE_PROVIDER_PROTOCOL,
+    RELEASE_ARTIFACTS_MAX,
 };
 pub use replay::{OpReplayRing, OP_RING_CAPACITY};
 pub use wire::{

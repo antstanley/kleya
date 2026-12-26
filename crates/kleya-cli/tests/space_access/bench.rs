@@ -532,7 +532,8 @@ fn new_machine(bin: &Path) -> Machine {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let machine = Machine { home };
     let config = format!(
-        "[capabilities]\nenabled = [\"spaces\"]\nbin_dir = \"{}\"\n",
+        "[capabilities]\nenabled = [\"spaces\"]\nbin_dir = \"{}\"\n\
+         [providers.mock]\nartifacts = {{ arm64 = {{}}, x86_64 = {{}} }}\n",
         bin.display()
     );
     fs::write(machine.path("config.toml"), config).unwrap();

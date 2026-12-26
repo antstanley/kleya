@@ -75,9 +75,9 @@ Every release publishes signed archives and manifests under `https://dl.kleya.de
 | `node-daemon-<target>.tar.xz` | `kleya-noded` remote Node daemon (`node-daemon-<target>/kleya-noded`) |
 | `kleya-node-aws-<target>.tar.xz` | `kleya-node-aws` AWS EC2 provider plugin (`kleya-node-aws-<target>/kleya-node-aws`) |
 | `kleya-enroll-aws-<target>.tar.xz` | `kleya-enroll-aws` EC2 KMS enrollment helper (`kleya-enroll-aws-<target>/kleya-enroll-aws`) |
-| `<bin>-{x86_64,aarch64}-unknown-linux-gnu` | Raw Linux executables for EC2 AL2023 `[providers.aws.artifacts.*]` bootstrap pins |
+| `<bin>-{x86_64,aarch64}-unknown-linux-gnu` | Raw Linux executables that EC2 Nodes download on first boot |
 | `blake3.sum` (+ `<file>.blake3`) | Authoritative BLAKE3 digest manifest (used by `install.sh` and `kleya update`) |
-| `SHA256SUMS` | SHA-256 digests for AL2023 EC2 bootstrap pins (`[providers.aws.artifacts.*]`) |
+| `SHA256SUMS` | SHA-256 digests with which EC2 Nodes check these executables |
 | `<file>.sigstore.bundle` | Keyless Sigstore bundle for every archive, raw Linux binary, script, and checksum manifest |
 | `using-kleya.skill`, `install-skill.sh` | Companion coding-agent skill archive and installer |
 
@@ -160,7 +160,7 @@ kleya node provider list
 
 ### Option A: Launch an AWS EC2 Node
 
-Create `~/.config/kleya/config.toml` selecting `aws` as your default compute provider and pinning the Linux release binaries that EC2 instances fetch on first boot:
+Create `~/.config/kleya/config.toml` selecting `aws` as your default compute provider:
 
 ```toml
 default_provider = "aws"
@@ -173,14 +173,9 @@ region = "eu-west-1"
 instance_type = "m8g.xlarge"
 market = "spot"
 ami_alias = "amazon-linux-2023-arm64"
-
-[providers.aws.artifacts.arm64]
-kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
-kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
-kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
 ```
 
-Copy the matching 64-hex SHA-256 digests from `https://dl.kleya.dev/releases/v0.1.0-rc.8/SHA256SUMS` (verify `SHA256SUMS.sigstore.bundle` with `cosign` first).
+A Node downloads the Linux binaries of the same release as your `kleya`, and checks their digests. If you built `kleya` yourself, [name binaries of the same commit](nodes.md#binaries-on-first-boot).
 
 For quick setup without IAM/KMS configuration, use **fingerprint enrollment**:
 
@@ -198,7 +193,7 @@ Retrieve the Node's 64-hex composite BLAKE3 fingerprint out-of-band (for example
 kleya node enroll dev --fingerprint <64-HEX>
 ```
 
-For zero-touch **automatic secret enrollment** (`--enrollment secret`, the default), configure a dedicated KMS key + single-role IAM instance profile, pin `kleya-enroll-aws` in `[providers.aws.artifacts.arm64]`, export `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and run:
+For zero-touch **automatic secret enrollment** (`--enrollment secret`, the default), configure a dedicated KMS key + single-role IAM instance profile, export `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and run:
 
 ```bash
 kleya launch --name dev --wait-bootstrap

@@ -14,6 +14,17 @@ pub const PROVIDER_NODE_ID_MAX: usize = 128;
 /// Maximum `timeout_seconds` accepted by `wait-running` RPCs.
 pub const WAIT_RUNNING_TIMEOUT_MAX_SECONDS: u32 = 3600;
 
+/// Maximum length of the URL of a release binary in bytes.
+pub const ARTIFACT_URL_BYTES_MAX: usize = 2048;
+
+/// Maximum number of release binaries in one request.
+pub const RELEASE_ARTIFACTS_MAX: usize = 16;
+
+/// Maximum length of the name of a release binary in bytes.
+pub const ARTIFACT_BINARY_BYTES_MAX: usize = 36;
+
+const _: () = assert!(ARTIFACT_BINARY_BYTES_MAX == "kleya".len() + 31);
+const _: () = assert!(RELEASE_ARTIFACTS_MAX * ARTIFACT_URL_BYTES_MAX < FRAME_MAX);
 const _: () = assert!(PROVIDER_NODE_ID_MAX == 128);
 const _: () = assert!(WAIT_RUNNING_TIMEOUT_MAX_SECONDS == 3600);
 
@@ -183,6 +194,93 @@ impl NodeProviderInfo {
     }
 }
 
+/// A Linux target that release binaries for Nodes are built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArtifactTarget {
+    /// 64-bit ARM.
+    #[serde(rename = "aarch64-unknown-linux-gnu")]
+    Aarch64,
+    /// 64-bit x86.
+    #[serde(rename = "x86_64-unknown-linux-gnu")]
+    X86_64,
+}
+
+impl ArtifactTarget {
+    /// Every target, in the order in which a request lists them.
+    pub const ALL: [Self; 2] = [Self::Aarch64, Self::X86_64];
+
+    /// The target triple, as it ends the name of a release binary.
+    #[must_use]
+    pub const fn triple(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64-unknown-linux-gnu",
+            Self::X86_64 => "x86_64-unknown-linux-gnu",
+        }
+    }
+}
+
+/// A binary of the release of `kleya` that a Node downloads on first boot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseArtifact {
+    /// Name of the executable (`^kleya[a-z-]{0,31}$`).
+    pub binary: String,
+    /// The target it is built for.
+    pub target: ArtifactTarget,
+    /// Where it is downloaded from (`https://`).
+    pub url: String,
+    /// Its SHA-256 digest, 64 lowercase hex characters.
+    pub sha256: String,
+}
+
+impl ReleaseArtifact {
+    /// Validate the name, the URL and the digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if any of them is malformed.
+    pub fn validate(&self) -> Result<()> {
+        let named = self.binary.len() <= ARTIFACT_BINARY_BYTES_MAX
+            && self
+                .binary
+                .strip_prefix("kleya")
+                .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+        if !named {
+            return Err(config_invalid(
+                "release artifact binary must match ^kleya[a-z-]{0,31}$",
+            ));
+        }
+        if !self.url.starts_with("https://") || self.url.len() > ARTIFACT_URL_BYTES_MAX {
+            return Err(config_invalid(
+                "release artifact url must be https:// and at most 2048 bytes",
+            ));
+        }
+        if !is_lower_hex_64(&self.sha256) {
+            return Err(config_invalid(
+                "release artifact sha256 must be 64 lowercase hex chars",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate the release binaries of one request, of which each may be named once.
+fn validate_release_artifacts(all: &[ReleaseArtifact]) -> Result<()> {
+    if all.len() > RELEASE_ARTIFACTS_MAX {
+        return Err(config_invalid("release_artifacts has more than 16 items"));
+    }
+    for (index, artifact) in all.iter().enumerate() {
+        artifact.validate()?;
+        let same = |a: &ReleaseArtifact| a.binary == artifact.binary && a.target == artifact.target;
+        if all[..index].iter().any(same) {
+            return Err(config_invalid(
+                "release_artifacts names a binary twice for one target",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Public launch inputs passed to a compute provider plugin's `launch` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +304,9 @@ pub struct NodeLaunchSpec {
     pub market: Option<MarketKind>,
     /// Enabled capabilities to install on first boot (e.g. `["nodes", "spaces"]`).
     pub enabled_capabilities: Vec<String>,
+    /// Binaries of the release of `kleya` for each Linux target. Empty for a development
+    /// build, which needs artifacts in `provider_config`.
+    pub release_artifacts: Vec<ReleaseArtifact>,
     /// When `true`, plan and validate without provisioning cloud resources.
     pub dry_run: bool,
     /// Opaque provider-specific configuration object (from `[providers.<name>]`).
@@ -256,6 +357,7 @@ impl NodeLaunchSpec {
                 return Err(config_invalid("invalid capability name in launch spec"));
             }
         }
+        validate_release_artifacts(&self.release_artifacts)?;
         if !self.provider_config.is_object() {
             return Err(config_invalid("provider_config must be a JSON object"));
         }
@@ -756,6 +858,7 @@ mod tests {
                     instance_type: Some("m8g.xlarge".into()),
                     market: Some(MarketKind::Spot),
                     enabled_capabilities: vec!["nodes".into(), "spaces".into()],
+                    release_artifacts: Vec::new(),
                     dry_run: true,
                     provider_config: json!({"region": "eu-west-1"}),
                 },
@@ -814,6 +917,96 @@ mod tests {
             let decoded: NodeProviderRequest = decode_rpc_line(&line).unwrap();
             assert_eq!(decoded, req);
         }
+    }
+
+    fn artifact() -> ReleaseArtifact {
+        ReleaseArtifact {
+            binary: "kleya-noded".into(),
+            target: ArtifactTarget::Aarch64,
+            url: "https://dl.kleya.dev/x".into(),
+            sha256: "0123456789abcdef".repeat(4),
+        }
+    }
+
+    #[test]
+    fn a_release_artifact_has_a_name_a_url_and_a_digest_within_bounds() {
+        let accepts = |change: &dyn Fn(&mut ReleaseArtifact)| {
+            let mut changed = artifact();
+            change(&mut changed);
+            changed.validate().is_ok()
+        };
+        assert!(accepts(&|_| ()));
+        for (length, valid) in [(35, true), (36, true), (37, false)] {
+            let binary = format!("{:d<length$}", "kleya");
+            assert_eq!(
+                accepts(&|a| a.binary.clone_from(&binary)),
+                valid,
+                "{length}"
+            );
+        }
+        for binary in [
+            "", "kley", "noded", "kleya_x", "kleya1", "kleyaX", "kleya x",
+        ] {
+            assert!(!accepts(&|a| a.binary = binary.into()), "{binary}");
+        }
+        for (length, valid) in [(2047, true), (2048, true), (2049, false)] {
+            let url = format!("{:x<length$}", "https://");
+            assert_eq!(accepts(&|a| a.url.clone_from(&url)), valid, "{length}");
+        }
+        for url in ["", "http://host/x", "s3://bucket/x", "HTTPS://host/x"] {
+            assert!(!accepts(&|a| a.url = url.into()), "{url}");
+        }
+        for digest in [
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            assert!(!accepts(&|a| a.sha256.clone_from(&digest)), "{digest}");
+        }
+    }
+
+    #[test]
+    fn a_launch_names_at_most_sixteen_release_artifacts_and_each_once() {
+        let numbered = |count: usize| -> Vec<_> {
+            let named = |n| ReleaseArtifact {
+                binary: format!("kleya{}", "x".repeat(n)),
+                ..artifact()
+            };
+            (0..count).map(named).collect()
+        };
+        for (count, valid) in [(0, true), (15, true), (16, true), (17, false)] {
+            let checked = validate_release_artifacts(&numbered(count));
+            assert_eq!(checked.is_ok(), valid, "{count}");
+        }
+        let mut twice = vec![artifact(), artifact()];
+        assert!(validate_release_artifacts(&twice).is_err());
+        twice[1].target = ArtifactTarget::X86_64;
+        assert!(validate_release_artifacts(&twice).is_ok());
+        twice[1].sha256.clear();
+        assert!(validate_release_artifacts(&twice).is_err());
+    }
+
+    #[test]
+    fn a_release_artifact_is_named_after_its_target_on_the_wire() {
+        for target in ArtifactTarget::ALL {
+            assert_eq!(serde_json::to_value(target).unwrap(), target.triple());
+        }
+        let mut sent = serde_json::to_value(artifact()).unwrap();
+        assert!(serde_json::from_value::<ReleaseArtifact>(sent.clone()).is_ok());
+        sent["target"] = "aarch64-apple-darwin".into();
+        assert!(serde_json::from_value::<ReleaseArtifact>(sent).is_err());
+        // A plugin of another version is told so, and does not start a Node without binaries.
+        let spec = json!({
+            "name": "n", "launch_nonce": "a".repeat(64), "controller": "a".repeat(64),
+            "enrollment": "fingerprint", "enabled_capabilities": [], "dry_run": true,
+            "provider_config": {},
+        });
+        let refused = serde_json::from_value::<NodeLaunchSpec>(spec).unwrap_err();
+        assert!(
+            refused.to_string().contains("release_artifacts"),
+            "{refused}"
+        );
     }
 
     #[test]

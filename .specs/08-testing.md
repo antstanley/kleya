@@ -1,6 +1,6 @@
 # 08 — Testing
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 [Workspace CI](../.github/workflows/ci.yml) runs `cargo llvm-cov nextest` across all workspace crates. Default suites use local fixtures and loopback daemons; the [manual AWS procedure](../docs/e2e-aws.md) is separate from automated CI.
 
@@ -37,6 +37,7 @@ The separate `floci` job in [ci.yml](../.github/workflows/ci.yml) starts Floci a
 - Exercise revocation against a Node that is offline, replies with an error, or never replies. In each case the controller's record is `revoked`, no session of any kind stays open, the Node is refused again after `kleyad` restarts, and a handshake that overlaps the revocation is not admitted.
 - Release client tests inspect the loopback TLS `ClientHello` to confirm TLS 1.3-only `supported_versions` and an `X25519MLKEM768` key share, and verify `blake3.sum` digest checks with zero SHA-256 fallback.
 - Compare the [release binary table](cli/specs/02-capability-lifecycle.md#release-binaries) with `dist manifest`, and run `kleya update` against a loopback release that uses the package archive names: every installed binary is replaced, and a release that lacks one is refused with every file unchanged.
+- Resolve [first-boot digests](cli/specs/02-capability-lifecycle.md#first-boot-digests) against a loopback release: every binary for both targets, a missing binary, no release, another commit, uncommitted changes, an unreadable release, and a list of digests one byte below, at and above its limit. Snapshot the bootstrap script with them.
 - Exercise `kleya-noded` end-to-end over a real loopback `kleyad` capability bus (`kleyad.sock` + `kleyad-streams.sock`), verifying `paired-controller-only` enforcement, 4,096-entry op-ID replay rejection, stream-arrival start semantics, zstd pipe flushing, PTY resize/cleanup, a `Resize` that arrives in two parts around the end of its process, and resumable BLAKE3 file copy. Interrupt the read of a frame at each of its bytes, and check that the next read returns the whole frame.
 - Exercise `node-provider/v1` stdio JSON-RPC dispatch against a deterministic fake plugin binary (covering `DescribeProvider`, `Launch`, `WaitRunning`, `List`, `Describe`, `Terminate`, `FindByNonce`, `EnrollmentPreflight`, `EnrollmentSeal`, SIGINT `Cancel`, oversized-frame rejection, and untrusted-permission plugin refusal) plus Floci integration tests inside `kleya-node-aws` (verifying encrypted root EBS mappings and zero-ingress security group).
 - Exercise `enroll-provider/v1` (`kleya-enroll-aws`) with mock IMDSv2/KMS fixtures confirming zero cloud SDKs in `kleyad` and rejection of mismatched instance IDs or KMS key IDs.
