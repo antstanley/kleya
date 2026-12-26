@@ -16,7 +16,7 @@ mod steady;
 mod tree;
 
 pub use compare::{compare, git_state_change, Change, Comparison, GitStateChange, PassPurpose};
-pub use confirm::{confirm_dirs, confirm_removals, ConfirmedDirs, IntoFile, Removals};
+pub use confirm::{ConfirmedDirs, IntoFile, Proof, Removals};
 pub use disk::{DiskKind, DiskState, DiskTime, Found, Listing, Noted, NotedFiles};
 pub use pace::{is_settling_due, may_read_again, pass_gap};
 pub use pass::{FlushGate, PassOrder, PassStep, StepEnd};

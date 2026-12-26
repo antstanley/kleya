@@ -18,6 +18,8 @@ pub enum PassStep {
     StoreGitState,
     /// List the trees once more, and store what is new in that listing.
     ListAgain,
+    /// Read the state of Git a last time, and compare it with what was stored.
+    CheckGitState,
     /// Remove the names that both listings lack.
     Remove,
 }
@@ -27,7 +29,7 @@ pub enum PassStep {
 pub enum StepEnd {
     /// It has done its work.
     Done,
-    /// In the first three steps: something has changed meanwhile, or was gone when it was read.
+    /// In a step that reads the state of Git or its objects: something has changed meanwhile, or was gone when it was read.
     Unsteady,
     /// The trees have to be listed again: [`super::Comparison::needs_second_listing`], or a file
     /// was gone when it was to be read.
@@ -43,6 +45,7 @@ pub struct PassOrder {
     lists_again: bool,
     git_is_steady: bool,
     git_is_stored: bool,
+    may_remove_objects: bool,
 }
 
 impl PassOrder {
@@ -56,6 +59,7 @@ impl PassOrder {
             lists_again: matches!(purpose, PassPurpose::Awaited),
             git_is_steady: false,
             git_is_stored: false,
+            may_remove_objects: false,
         }
     }
 
@@ -70,6 +74,14 @@ impl PassOrder {
     #[must_use]
     pub const fn git_is_stored(&self) -> bool {
         self.git_is_stored
+    }
+
+    /// Whether objects that are gone may leave the store: the state of Git in it is still that on
+    /// the disk after both listings. If a branch was deleted in between, the store still has it,
+    /// and the disk may already lack its objects.
+    #[must_use]
+    pub const fn may_remove_objects(&self) -> bool {
+        self.may_remove_objects
     }
 
     /// Go on after the current step has ended.
@@ -101,10 +113,16 @@ impl PassOrder {
                 self.git_is_stored = true;
                 self.second_listing()
             }
+            (PassStep::ListAgain, _) if self.git_is_stored => Some(PassStep::CheckGitState),
             (PassStep::ListAgain, _) => Some(PassStep::Remove),
+            (PassStep::CheckGitState, end) => {
+                self.may_remove_objects = end != StepEnd::Unsteady;
+                Some(PassStep::Remove)
+            }
             (PassStep::Remove, _) => None,
         };
         assert!(!self.git_is_stored || self.git_is_steady);
+        assert!(!self.may_remove_objects || self.git_is_stored);
     }
 
     const fn second_listing(&self) -> Option<PassStep> {
@@ -153,7 +171,8 @@ impl FlushGate {
 mod tests {
     use super::*;
     use PassStep::{
-        ListAgain, ReadGitState, ReadGitStateAgain, Remove, StoreFiles, StoreGitState, StoreObjects,
+        CheckGitState, ListAgain, ReadGitState, ReadGitStateAgain, Remove, StoreFiles,
+        StoreGitState, StoreObjects,
     };
 
     /// The steps of a pass in which `end` says how each one ends.
@@ -170,6 +189,7 @@ mod tests {
         (steps, pass)
     }
 
+    const LAST: [PassStep; 5] = [StoreFiles, StoreGitState, ListAgain, CheckGitState, Remove];
     const READ: [PassStep; 3] = [ReadGitState, StoreObjects, ReadGitStateAgain];
 
     #[test]
@@ -177,7 +197,7 @@ mod tests {
         let (quiet, pass) = steps(PassPurpose::Background, |_| StepEnd::Done);
         assert_eq!(quiet, [&READ[..], &[StoreFiles, StoreGitState]].concat());
         assert!(pass.git_is_stored());
-        let all = [&READ[..], &[StoreFiles, StoreGitState, ListAgain, Remove]].concat();
+        let all = [&READ[..], &LAST[..]].concat();
         let (awaited, _) = steps(PassPurpose::Awaited, |_| StepEnd::Done);
         assert_eq!(awaited, all);
         let (gone, _) = steps(PassPurpose::Background, |step| match step {
@@ -206,21 +226,24 @@ mod tests {
                 assert_eq!(readings, limit);
                 // Files are stored all the same.
                 assert_eq!(steps.iter().filter(|step| **step == StoreFiles).count(), 1);
-                assert_eq!(steps[steps.len() - 2..], [ListAgain, Remove]);
+                assert_eq!(steps.last(), Some(&Remove));
+                assert!(steps.contains(&ListAgain));
+                assert_eq!(pass.may_remove_objects(), is_stored);
             }
         }
     }
 
     #[test]
     fn a_later_step_does_not_begin_again() {
-        let (steps, _) = steps(PassPurpose::Awaited, |step| {
+        let (steps, pass) = steps(PassPurpose::Awaited, |step| {
             if READ.contains(&step) {
                 StepEnd::Done
             } else {
                 StepEnd::Unsteady
             }
         });
-        assert_eq!(steps.len(), 7);
+        assert_eq!(steps, [&READ[..], &LAST[..]].concat());
+        assert!(!pass.may_remove_objects());
         let mut ended = PassOrder::new(PassPurpose::Background);
         while ended.step().is_some() {
             ended.advance(StepEnd::Done);

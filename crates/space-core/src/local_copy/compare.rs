@@ -37,18 +37,18 @@ pub struct Comparison {
     /// Files without a visible change that have to be read once more, because someone waits and
     /// they are not settled.
     pub unsettled: Vec<Change>,
-    /// Directories that are something else now, and the reverse. See [`super::confirm_dirs`] and
-    /// [`super::confirm_removals`].
+    /// Directories that are something else now, and the reverse. See [`super::Proof`].
     pub turned: Vec<Change>,
     /// What is below a name in `turned`, which the store cannot take before that name has turned.
     pub below_turned: Vec<Change>,
-    /// Noted names that the disk lacks. One listing proves nothing: see
-    /// [`super::confirm_removals`].
+    /// Noted names that the disk lacks. One listing proves nothing: see [`super::Proof`].
     pub gone: Vec<String>,
     /// Files that are not stored, and why.
     pub problems: Vec<CopyProblem>,
     /// Inode numbers of files that exist and cannot be stored.
     pub(super) unstorable: BTreeSet<u64>,
+    /// Inode numbers of everything in the listing.
+    seen: BTreeSet<u64>,
     /// Whether a noted file has lost its name to another one, and is not seen elsewhere.
     is_file_missing: bool,
 }
@@ -59,6 +59,14 @@ impl Comparison {
     #[must_use]
     pub fn needs_second_listing(&self) -> bool {
         self.is_file_missing || !self.gone.is_empty() || !self.turned.is_empty()
+    }
+
+    /// Whether the listing has a file with this inode number, under any name. One that kept
+    /// changing after the first listing, and that the second does not have, was perhaps renamed. It
+    /// belongs to [`super::Proof::unstored`].
+    #[must_use]
+    pub fn has_seen(&self, ino: u64) -> bool {
+        self.seen.contains(&ino)
     }
 }
 
@@ -145,7 +153,12 @@ pub fn compare(
         .filter(|path| is_absent(found, path))
         .cloned()
         .collect();
-    result.is_file_missing = is_file_missing(noted, found, &result.changed);
+    result.seen = inodes(found);
+    let mut names = result.changed.iter();
+    result.is_file_missing = names.any(|change| {
+        let noted = noted.get(&change.path);
+        noted.is_some_and(|noted| !result.seen.contains(&noted.state.ino))
+    });
     Ok(result)
 }
 
@@ -190,23 +203,13 @@ fn has_to_be_reread(noted: &Noted, purpose: PassPurpose) -> bool {
     purpose == PassPurpose::Awaited && is_file && !noted.is_settled
 }
 
-/// Whether one of the files that `changed` replaces under its name is nowhere in the listing.
-fn is_file_missing(noted: &NotedFiles, found: &Listing, changed: &[Change]) -> bool {
-    let mut replaced: BTreeSet<u64> = changed
-        .iter()
-        .filter_map(|change| Some((noted.get(&change.path)?.state.ino, change.state.ino)))
-        .filter(|(was, is)| was != is)
-        .map(|(was, _)| was)
-        .collect();
-    if replaced.is_empty() {
-        return false;
-    }
-    for found in found.values() {
-        if let Found::Seen(DiskState { ino, .. }) | Found::Hidden { ino: Some(ino), .. } = found {
-            replaced.remove(ino);
-        }
-    }
-    !replaced.is_empty()
+/// Inode numbers of everything in a listing.
+fn inodes(found: &Listing) -> BTreeSet<u64> {
+    let ino = |found: &Found| match found {
+        Found::Seen(state) => Some(state.ino),
+        Found::Hidden { ino, .. } => *ino,
+    };
+    found.values().filter_map(ino).collect()
 }
 
 /// How the state of Git in the store becomes that on the disk. All of it goes into one transaction,
