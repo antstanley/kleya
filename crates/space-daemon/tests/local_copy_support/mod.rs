@@ -37,12 +37,32 @@ pub fn workspace(name: &str) -> DiskTree {
     DiskTree::Workspace(WorkspaceName::new(name).unwrap())
 }
 
+/// Deletes itself, also with directories in it that nobody may write to, as those of a copy.
+pub struct DiskDir(tempfile::TempDir);
+
+impl DiskDir {
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for DiskDir {
+    fn drop(&mut self) {
+        let chmod = Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(self.path())
+            .status();
+        // A test may have failed already, so nothing here may panic.
+        drop(chmod);
+    }
+}
+
 /// A directory on a disk, because `/tmp` can be in memory, where no copy is made.
 /// `KLEYA_COPY_TEST_DIR` names one on another file system.
-pub fn disk_dir() -> tempfile::TempDir {
+pub fn disk_dir() -> DiskDir {
     let other = std::env::var_os("KLEYA_COPY_TEST_DIR").map(PathBuf::from);
     let dir = other.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
-    tempfile::tempdir_in(dir).unwrap()
+    DiskDir(tempfile::tempdir_in(dir).unwrap())
 }
 
 pub struct Copy {
@@ -316,9 +336,13 @@ impl Copy {
             let (mut stored, mut on_disk) = (self.stored(tree), self.on_disk(tree));
             stored.retain(|path, _| !is_link(path));
             on_disk.retain(|path, _| !is_link(path));
-            let names =
-                |files: &BTreeMap<String, Stored>| files.keys().cloned().collect::<Vec<_>>();
-            assert_eq!(names(&stored), names(&on_disk), "{}", tree.path());
+            let only_in = |one: &BTreeMap<String, Stored>, other: &BTreeMap<String, Stored>| {
+                let paths = one.keys().filter(|path| !other.contains_key(*path));
+                paths.cloned().collect::<Vec<_>>()
+            };
+            let only = (only_in(&stored, &on_disk), only_in(&on_disk, &stored));
+            let what = "only in the store, and only on the disk";
+            assert_eq!(only, (vec![], vec![]), "{}: {what}", tree.path());
             for (path, file) in &on_disk {
                 assert!(stored[path] == *file, "{}/{path}", tree.path());
             }

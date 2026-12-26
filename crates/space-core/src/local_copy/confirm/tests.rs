@@ -477,15 +477,54 @@ fn a_file_moved_to_where_the_daemon_writes_keeps_its_former_name() {
 }
 
 #[test]
+fn a_file_of_the_daemon_with_the_number_of_a_deleted_one_keeps_nothing() {
+    let repository = EMPTY_REPOSITORY;
+    let known = [&repository[..], &[(".git/a", 'f', 5)]].concat();
+    let found = [&repository[..], &[(".git/kleya-space/a", 'f', 5)]].concat();
+    let changes: [fn(&mut DiskState); 3] = [
+        |now| now.size += 1,
+        |now| now.mtime.nanos += 1,
+        |now| now.kind = DiskKind::Symlink,
+    ];
+    for change in changes {
+        let removed = removed_after(&known, &found, |result| {
+            change(result.elsewhere.get_mut(&5).unwrap());
+        });
+        assert_eq!(removed.remove, [".git/a"]);
+    }
+    // An empty directory of the daemon, with the number of a deleted one.
+    let known = [&repository[..], &[(".git/a", 'd', 5)]].concat();
+    let found_dir = [&repository[..], &[(".git/kleya-space", 'd', 5)]].concat();
+    assert_eq!(removed_after(&known, &found_dir, |_| ()).remove, [".git/a"]);
+    // A rename changes nothing of this, and the mode and the change time say nothing.
+    let known = [&repository[..], &[(".git/a", 'f', 5)]].concat();
+    let removed = removed_after(&known, &found, |result| {
+        let now = result.elsewhere.get_mut(&5).unwrap();
+        now.ctime.nanos += 1;
+        now.mode ^= 0o100;
+    });
+    assert_eq!(removed.remove, [""; 0]);
+}
+
+#[test]
 fn a_file_left_out_of_a_listing_keeps_its_former_name() {
     let repository = EMPTY_REPOSITORY;
     let known = [&repository[..], &[(".git/a", 'f', 5), (".git/b", 'f', 6)]].concat();
     let left_out = |result: &mut Comparison| {
-        result.keep_elsewhere([5, 7]);
+        result.keep_elsewhere([Found::Seen(state('f', 5)), Found::Seen(state('f', 7))]);
         assert!(result.has_seen(5) && !result.lacks_object());
     };
     let removed = removed_after(&known, &repository, left_out);
     assert_eq!(removed.remove, [".git/b"]);
+    let hidden = |result: &mut Comparison| {
+        let reason = CopyProblemReason::Unreadable;
+        result.keep_elsewhere([Found::Hidden {
+            ino: Some(6),
+            reason,
+        }]);
+    };
+    let removed = removed_after(&known, &repository, hidden);
+    assert_eq!(removed.remove, [".git/a"]);
     let removed = removed_after(&known, &repository, |_| ());
     assert_eq!(removed.remove, [".git/b", ".git/a"]);
 }

@@ -60,9 +60,9 @@ struct Waiting {
 pub struct Whole {
     /// What passes look at.
     pub found: Listing,
-    /// Inode numbers in worktrees of workspaces that this copy does not have, by the name of the
-    /// worktree. The store takes nothing there.
-    pub elsewhere: BTreeMap<String, Vec<u64>>,
+    /// Files in worktrees of workspaces that this copy does not have, by the name of the worktree.
+    /// The store takes nothing there.
+    pub elsewhere: BTreeMap<String, Vec<Found>>,
 }
 
 const fn hidden(ino: Option<u64>, reason: CopyProblemReason) -> Found {
@@ -347,8 +347,8 @@ impl Walk<'_> {
         }
         for (path, file) in found {
             if let Some(name) = other_worktree(held, &path) {
-                let inos = whole.elsewhere.entry(name.to_owned()).or_default();
-                inos.extend(ino_of(&file));
+                let files = whole.elsewhere.entry(name.to_owned()).or_default();
+                files.push(file);
             } else {
                 whole.found.insert(path, file);
             }

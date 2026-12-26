@@ -5,11 +5,19 @@ use space_core::local_copy::TreeState;
 use space_daemon::local_copy::end::delete_all;
 use space_nfs::DiskTree;
 use std::{
-    fs,
+    ffi::OsStr,
+    fs::{self, File},
     os::unix::{
+        ffi::OsStrExt,
         fs::{symlink, PermissionsExt},
+        io::AsRawFd,
         net::UnixListener,
     },
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
 };
 
 #[test]
@@ -19,8 +27,6 @@ fn only_files_that_the_store_has_are_deleted() {
     copy.write("ws/dev/kept/stored", "stored");
     copy.write("ws/dev/gone/stored", "stored");
     copy.settled_pass();
-    let same_size = "changed".len();
-    assert_eq!(same_size, "changed".len());
     copy.write("ws/dev/kept/new", "new");
     copy.write("ws/dev/changed", "x");
     copy.write("ws/dev/kept/.jj/x", "x");
@@ -114,4 +120,69 @@ fn everything_of_a_copy_can_be_given_up_and_nothing_else() {
     .unwrap();
     assert!(!copy.at("ws").exists() && outside.join("x").exists());
     copy.trees.clear();
+}
+
+#[test]
+fn a_name_that_is_not_utf_8_stays() {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    let name = OsStr::from_bytes(b"\xff");
+    fs::write(copy.at("ws/dev").join(name), "x").unwrap();
+    assert_eq!(copy.end(&dev()), [".kleya/ended/ws/dev/\u{fffd}"]);
+    let left = copy.at(".kleya/ended/ws/dev").join(name);
+    assert_eq!(fs::read(left).unwrap(), b"x");
+}
+
+/// A program can have the directory open, so that hiding it does not stop the program.
+#[test]
+fn an_end_beside_a_program_that_goes_on_writing_deletes_nothing_that_is_not_stored() {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    for i in 0..300 {
+        copy.write(&format!("ws/dev/d{}/old{i}", i % 10), "old");
+    }
+    copy.settled_pass();
+    let open = File::open(copy.at("ws/dev")).unwrap();
+    let is_done = Arc::new(AtomicBool::new(false));
+    let program = thread::spawn({
+        let is_done = Arc::clone(&is_done);
+        move || {
+            let root = std::path::PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
+            let mut written = Vec::new();
+            for i in 0.. {
+                if is_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let path = format!("d{}/new{i}", i % 10);
+                // Its directory can be gone already.
+                if fs::write(root.join(&path), i.to_string()).is_ok() {
+                    written.push((path, i.to_string()));
+                }
+                thread::sleep(std::time::Duration::from_micros(500));
+            }
+            written
+        }
+    });
+    while !copy.at("ws/dev/d5/new5").exists() {
+        thread::yield_now();
+    }
+    copy.pass();
+    let kept = copy.end(&dev());
+    is_done.store(true, Ordering::SeqCst);
+    let written = program.join().unwrap();
+    let stored = copy.stored(&dev());
+    let place = copy.at(".kleya/ended/ws/dev");
+    let mut only_on_disk = 0;
+    for (path, text) in &written {
+        let is_stored = stored.get(path) == Some(&Stored::text(text));
+        let is_on_disk = fs::read(place.join(path)).is_ok_and(|data| data == text.as_bytes());
+        assert!(is_stored || is_on_disk, "{path}");
+        only_on_disk += usize::from(!is_stored);
+    }
+    for i in 0..300 {
+        let path = format!("d{}/old{i}", i % 10);
+        assert_eq!(stored[&path], Stored::text("old"));
+    }
+    assert!(only_on_disk > 0, "it wrote nothing after the last pass");
+    assert_ne!(kept, [""; 0]);
 }

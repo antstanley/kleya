@@ -1,6 +1,8 @@
 //! From the disk to the store: files of a workspace.
 
-use super::local_copy_support::{dev, disk_dir, problems, set_clock, workspace, Copy, Stored};
+use super::local_copy_support::{
+    dev, disk_dir, problems, set_clock, workspace, Copy, DiskDir, Stored,
+};
 use nix::sys::stat::Mode;
 use space_core::{
     limits::{COPY_UNSTEADY_SECONDS, FILE_BYTES_MAX},
@@ -28,7 +30,7 @@ use std::{
     time::Duration,
 };
 
-fn copy_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Copy) {
+fn copy_with(files: &[(&str, &str)]) -> (DiskDir, Copy) {
     let dir = disk_dir();
     let mut copy = Copy::with_repository(dir.path());
     for (path, text) in files {
@@ -512,4 +514,27 @@ fn a_pass_ends_at_its_deadline_and_no_flush_may_follow() {
             assert!(matches!(err, SpaceError::Io(_)), "{err}");
         }
     }
+}
+
+/// A file system gives the number of a deleted file to the next new one. If that is in `.jj/`, the
+/// deleted file must not stay in the store because of it.
+#[test]
+fn a_deleted_file_goes_although_its_inode_number_is_used_where_nothing_is_stored() {
+    let (_dir, mut copy) = copy_with(&[("a", "1"), ("b", "1")]);
+    fs::create_dir(copy.at("ws/dev/.jj")).unwrap();
+    let ino = |path: &str| fs::metadata(copy.at(path)).unwrap().ino();
+    let was = ino("ws/dev/a");
+    fs::remove_file(copy.at("ws/dev/a")).unwrap();
+    // XFS looks for a free number near the directory, and `.jj/` can be far away.
+    let got_it = (0..1_000).any(|i| {
+        copy.write("ws/dev/new", "op");
+        let path = format!("ws/dev/.jj/op{i}");
+        fs::rename(copy.at("ws/dev/new"), copy.at(&path)).unwrap();
+        ino(&path) == was
+    });
+    println!("the number was used again: {got_it}");
+    fs::rename(copy.at("ws/dev/b"), copy.at("ws/dev/.jj/b")).unwrap();
+    copy.pass();
+    let stored = copy.stored(&dev());
+    assert!(!stored.contains_key("a") && stored.contains_key("b"));
 }

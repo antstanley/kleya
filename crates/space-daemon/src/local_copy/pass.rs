@@ -19,7 +19,7 @@ use git::GitReading;
 use space_core::{
     local_copy::{
         check_tree, compare, Change, Comparison, CopyProblem, CopyProblemReason, CopyProblems,
-        Noted, NotedFiles, PassOrder, PassPurpose, PassStep, Proof, StepEnd, TreeRules,
+        Found, Noted, NotedFiles, PassOrder, PassPurpose, PassStep, Proof, StepEnd, TreeRules,
     },
     model::WorkspaceName,
     slices::SpaceIgnore,
@@ -396,8 +396,12 @@ impl<'c> Pass<'c> {
             // The store takes nothing there, so a file that was moved there keeps its old name.
             self.add_problem(tree, &path, CopyProblemReason::NotStoredHere);
             let tree = &mut self.trees[tree];
-            tree.first.keep_elsewhere([ino]);
-            tree.second.keep_elsewhere([ino]);
+            let there = Found::Hidden {
+                ino: Some(ino),
+                reason: CopyProblemReason::NotStoredHere,
+            };
+            tree.first.keep_elsewhere([there]);
+            tree.second.keep_elsewhere([there]);
         }
         self.report.edits += done.edited.len() as u64;
         if let (None, Some(path)) = (&self.report.first_edit, done.edited.first()) {

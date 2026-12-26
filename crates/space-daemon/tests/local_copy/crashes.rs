@@ -1,7 +1,7 @@
 //! A daemon that is killed at any step of a pass, of copying in, or of the end. The next one finds
 //! a store that has lost nothing, and a disk on which nothing is missing that the store lacks.
 
-use super::local_copy_support::{dev, disk_dir, open_store, Copy, Stored};
+use super::local_copy_support::{dev, disk_dir, git_in, open_store, Copy, Stored};
 use space_core::local_copy::TreeState;
 use space_nfs::{crash::steps_taken, crash::CRASH_AT_VAR, DiskTree};
 use std::{
@@ -9,7 +9,12 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
+    time::Duration,
 };
 
 /// Directory of the copy, for the process that is to be killed.
@@ -218,4 +223,80 @@ fn copying_in_that_is_killed_at_any_step_shows_no_part() {
         drop(copy);
         open_store(dir);
     });
+}
+
+#[test]
+#[ignore = "is started by another test, which kills it"]
+fn killed_passes() {
+    let mut copy = Copy::open(&killed_dir(), &[REPOSITORY, dev()]);
+    loop {
+        copy.background();
+    }
+}
+
+/// `git switch` replaces every file of the workspace, back and forth, beside passes that are killed
+/// at any moment. The repository in the store is always whole, and no file is ever lost.
+#[test]
+fn passes_beside_a_branch_switch_that_are_killed_at_random_lose_nothing() {
+    const FILES: usize = 300;
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    for branch in ["dev", "other"] {
+        if branch == "other" {
+            copy.git("ws/dev", &["switch", "-qc", branch]);
+        }
+        for i in 0..FILES {
+            copy.write(&format!("ws/dev/d{}/f{i}", i % 20), format!("{branch} {i}"));
+        }
+        copy.git("ws/dev", &["add", "."]);
+        copy.git("ws/dev", &["commit", "-qm", branch]);
+    }
+    copy.settled_pass();
+    let worktree = copy.at("ws/dev");
+    drop(copy);
+    let is_done = Arc::new(AtomicBool::new(false));
+    let program = thread::spawn({
+        let is_done = Arc::clone(&is_done);
+        move || {
+            while !is_done.load(Ordering::SeqCst) {
+                for branch in ["dev", "other"] {
+                    let output = git_in(&worktree, &["switch", "-q", branch]);
+                    assert!(output.status.success(), "{output:?}");
+                }
+            }
+        }
+    });
+    let mut wait = 17;
+    for round in 0..8 {
+        let mut passes = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crashes::killed_passes", "--ignored"])
+            .env(DIR_VAR, dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Any sequence that is spread over some passes will do.
+        wait = wait * 31 % 1_009;
+        thread::sleep(Duration::from_millis(100 + wait));
+        assert!(passes.try_wait().unwrap().is_none(), "the passes failed");
+        passes.kill().unwrap();
+        passes.wait().unwrap();
+        let (copy, stored) = stored(dir.path());
+        for i in 0..FILES {
+            // Git deletes a file before it writes the new one, and a pass can see it like this.
+            if let Some(file) = stored.get(&format!("d{}/f{i}", i % 20)) {
+                let is_whole = ["dev", "other"]
+                    .iter()
+                    .any(|branch| *file == Stored::text(&format!("{branch} {i}")))
+                    || *file == Stored::text("");
+                assert!(is_whole, "{round}: f{i} is {file:?}");
+            }
+        }
+        copy.check_stored_repository(&dir.path().join(format!("export{round}")));
+    }
+    is_done.store(true, Ordering::SeqCst);
+    program.join().unwrap();
+    let mut copy = Copy::open(dir.path(), &[REPOSITORY, dev()]);
+    copy.settled_pass();
+    copy.assert_same();
 }

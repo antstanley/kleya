@@ -130,10 +130,12 @@ impl Deleting<'_> {
     /// Delete a file, or open a directory. It is looked at just before that, so that only a write
     /// in this very moment can be lost.
     fn delete_one(&mut self, above: &Open, name: &CString) -> Result<Outcome> {
-        let (path, is_utf8) = match name.to_str() {
-            Ok(name) if above.path.is_empty() => (name.to_owned(), true),
-            Ok(name) => (format!("{}/{name}", above.path), true),
-            Err(_) => (format!("{}/{}", above.path, name.to_string_lossy()), false),
+        let is_utf8 = name.to_str().is_ok();
+        let shown = name.to_string_lossy();
+        let path = if above.path.is_empty() {
+            shown.into_owned()
+        } else {
+            format!("{}/{shown}", above.path)
         };
         let seen = state_at(&above.dir, name).map_err(|err| fail(&path, &err))?;
         let Some(seen) = seen else {

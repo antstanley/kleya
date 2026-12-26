@@ -196,7 +196,7 @@ Links in the quoted text resolve from the page that it goes to.
 > - A submodule whose worktree could not be stored, because the Git state did not keep still.
 > - A new file in the second listing whose name belonged to a file that the first listing still had and the second has not. That one may have been moved during the second listing, and the store has it only under this name.
 >
-> A file that can never be stored, such as one over `FILE_BYTES_MAX`, does not hold up the others. Only its own former name stays in the store, which the inode number tells. The same holds for a file that was moved to where nothing is stored, such as `.jj/`. Git objects are the exception: a new pack has the content of all that `git repack` has deleted for it. If one of them cannot be stored, all objects stay in the store.
+> A file that can never be stored, such as one over `FILE_BYTES_MAX`, does not hold up the others. Only its own former name stays in the store, which the inode number tells. The same holds for a file that was moved to where nothing is stored, such as `.jj/`. There its size and modification time have to be the same too, because the number of a deleted file soon belongs to a new one, and `jj` makes many. Without that the deleted file would stay in the store and come back on the next host. Git objects are the exception: a new pack has the content of all that `git repack` has deleted for it. If one of them cannot be stored, all objects stay in the store.
 >
 > Names that `.spaceignore` covers, and that the store has from a mount or from before the pattern was written, leave it only with the directory that led to them.
 >

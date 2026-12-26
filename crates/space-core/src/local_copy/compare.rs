@@ -8,7 +8,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::FILE_BYTES_MAX,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Who waits for a pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +59,12 @@ pub struct Comparison {
     pub problems: Vec<CopyProblem>,
     /// Inode numbers of files that exist and cannot be stored.
     pub(super) unstorable: BTreeSet<u64>,
-    /// Whether one of them is among the objects of Git. It can be a pack that has replaced others.
+    /// Files in places of which the store takes nothing, by inode number. If one was moved there,
+    /// the store keeps its former name. Programs such as `jj` make many of them, so one that only
+    /// has the number of a file that is gone must not count.
+    pub(super) elsewhere: BTreeMap<u64, DiskState>,
+    /// Whether an unstorable file is among the objects of Git. It can be a pack that has replaced
+    /// others.
     pub(super) lacks_object: bool,
     /// Inode numbers of everything in the listing.
     seen: BTreeSet<u64>,
@@ -94,10 +99,10 @@ impl Comparison {
 
     /// Note files that are left out of the listing because the store takes nothing where they are.
     /// One of them may have been moved there, and then the store keeps its former name.
-    pub fn keep_elsewhere(&mut self, inos: impl IntoIterator<Item = u64>) {
-        for ino in inos {
-            self.unstorable.insert(ino);
-            self.seen.insert(ino);
+    pub fn keep_elsewhere(&mut self, files: impl IntoIterator<Item = Found>) {
+        for found in files {
+            self.add_elsewhere(&found);
+            self.seen.extend(found.ino());
         }
     }
 
@@ -157,8 +162,12 @@ pub fn compare(
     for (path, entry) in found {
         let part = rules.part(path);
         let state = match (part, look(entry)) {
-            // What programs move there is not stored, or perhaps not in this pass.
-            (Part::Daemon, _) | (Part::GitState, Look::Kept(..)) => {
+            (Part::Daemon, _) => {
+                result.add_elsewhere(entry);
+                continue;
+            }
+            // What programs move there is perhaps not stored in this pass.
+            (Part::GitState, Look::Kept(..)) => {
                 result.unstorable.extend(entry.ino());
                 continue;
             }
@@ -175,7 +184,7 @@ pub fn compare(
                 if above.is_none_or(|dir| !matches!(rules.part(dir), Part::Foreign(_))) {
                     result.add_problem(path, reason);
                 }
-                result.unstorable.extend(entry.ino());
+                result.add_elsewhere(entry);
                 continue;
             }
             (_, Look::Kept(reason, ino)) => {
@@ -259,6 +268,13 @@ fn waits_for_git(rules: TreeRules<'_>, noted: &NotedFiles, path: &str) -> bool {
 }
 
 impl Comparison {
+    fn add_elsewhere(&mut self, found: &Found) {
+        match found {
+            Found::Seen(state) => drop(self.elsewhere.insert(state.ino, *state)),
+            Found::Hidden { ino, .. } => self.unstorable.extend(*ino),
+        }
+    }
+
     fn add_unstorable(&mut self, path: &str, reason: CopyProblemReason, ino: Option<u64>) {
         self.add_problem(path, reason);
         self.unstorable.extend(ino);
