@@ -108,6 +108,7 @@ impl Found {
 
 /// The names of one tree, relative to its root, without the root. What could not be listed must be
 /// in it as [`Found::Hidden`]: a name that is missing here counts as missing on the disk.
+/// Names that a pass skips may be left out. That of the repository has the state of Git too.
 pub type Listing = BTreeMap<String, Found>;
 
 /// The directories that lead to `path`, the nearest first.
