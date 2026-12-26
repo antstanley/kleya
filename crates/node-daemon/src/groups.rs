@@ -19,8 +19,13 @@ const DAEMON_GROUP: &str = "daemon";
 const SESSION_PREFIX: &str = "session-";
 const PROCS_FILE: &str = "cgroup.procs";
 const LIMIT_FILE: &str = "memory.max";
+/// Says whether a process runs in a group or below it.
+const STATE_FILE: &str = "cgroup.events";
+const STATE_EMPTY: &str = "populated 0";
 /// Counters of a group without those of the groups below it. Linux has them since 5.2.
 const EVENTS_FILE: &str = "memory.events.local";
+/// The same with those of the groups below it, also of ones that are gone.
+const TREE_EVENTS_FILE: &str = "memory.events";
 /// Marks with which systemd says that it has delegated a group.
 const DELEGATION_MARKS: [&str; 2] = ["user.delegate", "trusted.delegate"];
 
@@ -116,7 +121,9 @@ impl Groups {
 
     /// How often each group above the sessions has reached its limit and found nothing to give up.
     fn shortages_above(&self) -> Vec<u64> {
-        let counts = self.above().map(|group| Events::of(group).shortages);
+        let counts = self
+            .above()
+            .map(|group| Events::of(group, EVENTS_FILE).shortages);
         counts.collect()
     }
 
@@ -124,7 +131,8 @@ impl Groups {
     ///
     /// # Errors
     ///
-    /// Returns the error of the file system. No group is left then.
+    /// Returns the error of the file system, which is `AlreadyExists` if another session has this
+    /// `id`. No group is left by this call then.
     pub fn begin(self: &Arc<Self>, id: &str, limit: u64) -> io::Result<SessionGroup> {
         if !node_core::is_lower_hex_64(id) || limit == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -167,15 +175,19 @@ impl SessionGroup {
     /// The processes of this session that the kernel has ended for lack of memory, if any.
     ///
     /// A group counts a shortage where the limit is that was reached, and an ended process where
-    /// that ran. If the session had none of its own, one above it did, or the machine.
+    /// that ran. If the session had none of its own, one above it did, or the machine. Groups that
+    /// the programs have made below that of the session, and limits that they set there, belong
+    /// to it. Such a limit is not named.
     #[must_use]
     pub fn shortage(&self) -> Option<MemoryShortage> {
-        let events = Events::of(&self.path);
+        let events = Events::of(&self.path, TREE_EVENTS_FILE);
         if events.ended == 0 {
             return None;
         }
         let (scope, limit_bytes) = if events.shortages > 0 {
-            (ShortageScope::Session, limit_of(&self.path))
+            let own = Events::of(&self.path, EVENTS_FILE).shortages > 0;
+            let limit = own.then(|| limit_of(&self.path)).flatten();
+            (ShortageScope::Session, limit)
         } else {
             let now = self.groups.shortages_above();
             let grown = now
@@ -205,7 +217,7 @@ impl Drop for SessionGroup {
     }
 }
 
-/// Counters of one group, without those below it.
+/// Counters of one group, with or without those below it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Events {
     /// How often its own limit was reached and nothing could be given up.
@@ -215,8 +227,13 @@ struct Events {
 }
 
 impl Events {
-    fn of(group: &Path) -> Self {
-        let text = fs::read_to_string(group.join(EVENTS_FILE));
+    /// What `file` of `group` says. The topmost group has no such file, and no limit.
+    fn of(group: &Path, file: &str) -> Self {
+        let text = fs::read_to_string(group.join(file)).inspect_err(|error| {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%error, "losses for lack of memory cannot be read");
+            }
+        });
         text.map_or_default(|text| Self::parse(&text))
     }
 
@@ -255,10 +272,46 @@ pub(crate) fn put(file: &Path, value: &str) -> io::Result<()> {
 
 /// Remove each group in which no program runs any more, and keep the others.
 fn remove_empty(left: &mut Vec<PathBuf>) {
-    left.retain(|group| match fs::remove_dir(group) {
+    left.retain(|group| match remove_group(group) {
         Ok(()) => false,
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     });
+}
+
+/// Remove `group`, with the groups that its programs have made below it once all have ended.
+fn remove_group(group: &Path) -> io::Result<()> {
+    let removed = fs::remove_dir(group);
+    if removed.is_ok() || !is_empty(group) {
+        return removed;
+    }
+    for below in groups_below(group).iter().rev() {
+        fs::remove_dir(below)?;
+    }
+    fs::remove_dir(group)
+}
+
+/// Whether the kernel says that no process runs in `group` or below it.
+fn is_empty(group: &Path) -> bool {
+    let state = fs::read_to_string(group.join(STATE_FILE));
+    state.is_ok_and(|text| text.lines().any(|line| line == STATE_EMPTY))
+}
+
+/// All groups below `group`, each after the one that it is in.
+fn groups_below(group: &Path) -> Vec<PathBuf> {
+    let inside = |group: &Path| {
+        let entries = fs::read_dir(group).into_iter().flatten().flatten();
+        let groups = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+        groups.map(|entry| entry.path()).collect::<Vec<_>>()
+    };
+    let mut found = inside(group);
+    let mut next = 0;
+    while let Some(group) = found.get(next) {
+        let more = inside(group);
+        found.extend(more);
+        next += 1;
+    }
+    debug_assert!(found.iter().all(|below| below.starts_with(group)));
+    found
 }
 
 /// Path of the own group below the mountpoint, from the text of `/proc/self/cgroup`.
@@ -516,6 +569,38 @@ mod tests {
     }
 
     #[test]
+    fn groups_are_listed_after_those_that_they_are_in() -> io::Result<()> {
+        let tree = tempfile::tempdir()?;
+        let path = |name: &str| tree.path().join(name);
+        fs::create_dir_all(path("a/b/c"))?;
+        fs::create_dir(path("d"))?;
+        fs::write(path("a/cgroup.procs"), "")?;
+        std::os::unix::fs::symlink("/", path("link"))?;
+        let found = groups_below(tree.path());
+        assert_eq!(found.len(), 4, "{found:?}");
+        let at = |name: &str| found.iter().position(|group| *group == path(name));
+        assert!(at("a").is_some() && at("a") < at("a/b") && at("a/b") < at("a/b/c"));
+        assert!(at("d").is_some());
+        assert_eq!(groups_below(&path("missing")), Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_kernel_says_that_a_group_is_empty() -> io::Result<()> {
+        let group = tempfile::tempdir()?;
+        assert!(!is_empty(group.path()));
+        for (text, empty) in [
+            ("populated 0\nfrozen 0\n", true),
+            ("populated 1\nfrozen 0\n", false),
+            ("frozen 0\n", false),
+        ] {
+            fs::write(group.path().join(STATE_FILE), text)?;
+            assert_eq!(is_empty(group.path()), empty, "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_group_with_programs_is_removed_later() -> io::Result<()> {
         let tree = Tree::new("max", "max")?;
         let earlier = tree.service().join("session-earlier");
@@ -559,7 +644,8 @@ mod tests {
         let tree = Tree::new("85\n", "max\n")?;
         let events = |group: &Path, shortages: u32, ended: u32| {
             let text = format!("max 9\noom {shortages}\noom_kill {ended}\n");
-            fs::write(group.join(EVENTS_FILE), text)
+            fs::write(group.join(EVENTS_FILE), &text)?;
+            fs::write(group.join(TREE_EVENTS_FILE), text)
         };
         // An earlier session has reached the common limit.
         events(&tree.slice(), 4, 0)?;
@@ -594,6 +680,10 @@ mod tests {
         fs::write(path.join(LIMIT_FILE), "0\n")?;
         let own = shortage(3, ShortageScope::Session, None);
         assert_eq!(session.shortage(), own);
+        // A group that a program made has reached a limit of its own.
+        fs::write(path.join(EVENTS_FILE), "oom 0\noom_kill 0\n")?;
+        let below = shortage(3, ShortageScope::Session, None);
+        assert_eq!(session.shortage(), below);
         // The limit was reached, but nothing was lost.
         events(&path, 1, 0)?;
         assert_eq!(session.shortage(), None);

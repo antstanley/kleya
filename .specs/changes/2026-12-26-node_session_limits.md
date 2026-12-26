@@ -69,7 +69,7 @@ A new section after this one:
 >
 > **Files in memory.** Files in `/tmp` count as memory where that is a `tmpfs`, as on Amazon Linux 2023. Ending a process does not free them, so a session that fills `/tmp` can lose one process after the other. The limit of the session keeps that inside it. The files stay after the session, and then count for all programs together until somebody deletes them.
 >
-> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. `kleya-noded` opens the streams of a program before it refuses one, because `kleya` waits for them before it reads the answer. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
+> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. `kleya-noded` opens the streams of a program before it refuses one, because `kleya` waits for them before it reads the answer. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired. A request whose operation ID belongs to a session that has not ended is refused.
 >
 > **What the caller is told.** `kleya-noded` reads how many processes of the session the kernel has ended when the program has ended, and sends that in `Finished` as `memory`. `kleya` prints one line on stderr:
 >
@@ -79,11 +79,13 @@ A new section after this one:
 > memory ran out: the kernel ended 1 process of this session, because the machine had no memory left. The program ended with status 137
 > ```
 >
-> The line names a loss in this session only. A session that lost nothing gets none, whoever used up the memory. If the command fails with `77`, the line is its error message.
+> The line names a loss in this session only. A session that lost nothing gets none, whoever used up the memory. If the command fails with `77`, the line is its error message. If the output of the program ended within a line, `kleya` ends that first. Processes in groups that the programs made below that of the session count as well. If one of those reached a limit that a program had set there, the line says `which reached its limit` without a size.
 >
 > For `kleya node exec`, `kleya node harness` and `kleya node apply`, a status other than `0` becomes `77`. With `0` the program has coped with the loss, and the command exits `0`. A status of `75` stays, because [a lost workspace](../07-error-model.md#exit-code-mapping) needs another answer. For `Apply` this holds for the job as a whole. `kleya connect` and the shell of `kleya launch --connect` print the line and keep the status of the shell, which is that of the last command in it.
 >
-> **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. A stop or restart of `kleya-noded.service` ends everything that is left.
+> A request that fails without a status, for example because the next step of a job names a program that was never built, returns `Failed` as usual (74), and its reason ends with `(the kernel had ended 1 process of this session for lack of memory)`. If the program ended with `0` but some of its output was lost, the command prints the line and returns `Io` (74). A controller of another revision, which only `KLEYA_ALLOW_REVISION_MISMATCH=1` admits, gets `Finished` without `memory`: an older one would refuse the frame and lose the status too.
+>
+> **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. Groups that the programs made below it go with it, once no program is left in any of them. A stop or restart of `kleya-noded.service` ends everything that is left.
 
 ### `.specs/nodes/specs/03-process-io-and-terminals.md` → Pipe and PTY rules (Add)
 
@@ -205,7 +207,7 @@ Becomes:
       "properties": {
         "ended": { "type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Processes of the session that the kernel ended." },
         "scope": { "enum": ["session", "node", "machine"] },
-        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine, or if it is not known." }
+        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine, or if it is not known or a program set it." }
       },
       "if": { "properties": { "scope": { "const": "machine" } } },
       "then": { "properties": { "limit_bytes": false } }

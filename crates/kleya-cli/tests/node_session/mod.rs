@@ -23,6 +23,8 @@ const SESSION: &str = "session-1";
 
 /// A controller with one paired Node.
 struct Controller {
+    /// What the program prints on each of its streams.
+    printed: &'static str,
     tmp: tempfile::TempDir,
     run_dir: PathBuf,
     cfg_path: PathBuf,
@@ -41,6 +43,7 @@ impl Controller {
         let job = r#"{"version":1,"commands":[["true"]]}"#;
         fs::write(tmp.path().join("job.json"), job).unwrap();
         Self {
+            printed: "",
             tmp,
             run_dir,
             cfg_path,
@@ -64,22 +67,27 @@ impl Controller {
     /// Run `args` on a terminal while the Node ends the session with `last`. Return the exit code,
     /// the terminal, and what the Node was asked to start.
     async fn run(&self, args: &[&str], last: &Value) -> (i32, String, NodeRequest) {
-        let bus = PrivateUnixListener::bind(self.run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
-        let streams = self.run_dir.join(KLEYAD_STREAMS_SOCKET_NAME);
-        let streams = PrivateUnixListener::bind(streams).unwrap();
-        let last = last.clone();
-        let peers = tokio::spawn(async move {
-            let bus = bus.accept().await;
-            Peers { bus, streams }.serve(&last).await
-        });
+        let peers = self.peers(last);
         let terminal = OnTerminal::start_whole(self.command(args));
         let (code, _, screen) = terminal.end().await;
         (code, screen, peers.await.unwrap())
     }
+
+    /// Wait for one command, whose session the Node ends with `last`.
+    fn peers(&self, last: &Value) -> tokio::task::JoinHandle<NodeRequest> {
+        let bus = PrivateUnixListener::bind(self.run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
+        let streams = self.run_dir.join(KLEYAD_STREAMS_SOCKET_NAME);
+        let streams = PrivateUnixListener::bind(streams).unwrap();
+        let (last, printed) = (last.clone(), self.printed);
+        tokio::spawn(async move {
+            let bus = bus.accept().await;
+            Peers { bus, streams }.serve(&last, printed).await
+        })
+    }
 }
 
 impl Peers {
-    async fn serve(mut self, last: &Value) -> NodeRequest {
+    async fn serve(mut self, last: &Value, printed: &str) -> NodeRequest {
         let _hello: BusHello = read_frame(&mut self.bus).await.unwrap();
         let (mut control, mut started, mut inbound) = (None, None, Vec::new());
         loop {
@@ -105,6 +113,7 @@ impl Peers {
                         self.answer(&stream_ready(Some(role.as_u8()))).await;
                         let mut stream = self.claimed().await;
                         stream.write_u8(role.as_u8()).await.unwrap();
+                        stream.write_all(printed.as_bytes()).await.unwrap();
                     }
                     write_frame(control, last).await.unwrap();
                     started = Some(request);
@@ -306,4 +315,58 @@ fn a_size_that_is_not_valid_and_a_limit_for_a_terminal_server_are_refused_before
         assert_eq!(out.status.code(), Some(2), "{args:?}: {shown}");
         assert!(shown.contains(said), "{args:?}: {shown}");
     }
+}
+
+/// What a session says that ended with `status` after a loss.
+fn lost(status: i32) -> (Value, String) {
+    let memory = json!({"ended": 2, "scope": "machine"});
+    let said = format!(
+        "memory ran out: the kernel ended 2 processes of this session, because the machine had \
+         no memory left. The program ended with status {status}"
+    );
+    let last = json!({"kind": "finished", "status": status, "memory": memory});
+    (last, said)
+}
+
+#[tokio::test]
+async fn the_message_is_a_line_of_its_own_after_a_program_that_was_ended_within_one() {
+    let mut controller = Controller::new();
+    for printed in ["Building 3/7", "Building 3/7\n", ""] {
+        controller.printed = printed;
+        for status in [0, 137] {
+            let (last, said) = lost(status);
+            for args in [EXEC, CONNECT] {
+                let (_, screen, _) = controller.run(args, &last).await;
+                let (before, line) = screen.trim_end().rsplit_once('\n').unwrap_or(("", &screen));
+                assert!(line.trim_end().ends_with(&said), "{args:?}: {screen:?}");
+                assert!(!line.contains("Building"), "{args:?}: {screen:?}");
+                // No empty line where none is needed.
+                assert!(!before.ends_with("\n\r"), "{args:?}: {screen:?}");
+                assert_eq!(before.is_empty(), printed.is_empty(), "{screen:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_loss_is_told_also_if_the_output_is_lost() {
+    let mut controller = Controller::new();
+    controller.printed = "built\n";
+    let (last, said) = lost(0);
+    let peers = controller.peers(&last);
+    let mut command = controller.command(EXEC);
+    // Nobody reads the stdout of the program.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    command.stdin(std::process::Stdio::null()).stdout(writer);
+    command.stderr(std::process::Stdio::piped());
+    let child = command.spawn().unwrap();
+    drop(command);
+    let ended = tokio::task::spawn_blocking(|| child.wait_with_output().unwrap());
+    let ended = ended.await.unwrap();
+    peers.await.unwrap();
+    let stderr = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(74), "{stderr}");
+    assert!(stderr.contains("cannot write the output"), "{stderr}");
+    assert!(stderr.lines().any(|line| line == said), "{stderr}");
 }

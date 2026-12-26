@@ -3,7 +3,7 @@
 use crate::{
     channel_error, copy, failure, invalid,
     process::{self, Settings},
-    programs::Programs,
+    programs::{Programs, Session},
     protocol, readiness,
     storage::{JobInput, MachineStore},
     terminal, LOCAL_REVISION,
@@ -41,6 +41,9 @@ const REVISION_OVERRIDE_ENV: &str = "KLEYA_ALLOW_REVISION_MISMATCH";
 pub struct ControlChannel {
     stream: UnixStream,
     frames: FrameReader,
+    /// Whether the controller is of this revision. An older one refuses fields that it does not
+    /// know, and an operator can let it connect nevertheless.
+    same_revision: bool,
 }
 
 impl ControlChannel {
@@ -50,6 +53,7 @@ impl ControlChannel {
         Self {
             stream,
             frames: FrameReader::default(),
+            same_revision: true,
         }
     }
 
@@ -67,7 +71,8 @@ impl ControlChannel {
         .await
         .map_err(|_| failure("node revision handshake timed out"))??;
         let allow_mismatch = std::env::var_os(REVISION_OVERRIDE_ENV).is_some_and(|v| v == "1");
-        if peer != LOCAL_REVISION && !allow_mismatch {
+        self.same_revision = peer == LOCAL_REVISION;
+        if !self.same_revision && !allow_mismatch {
             return Err(failure("node revision mismatch"));
         }
         Ok(())
@@ -75,12 +80,20 @@ impl ControlChannel {
 
     /// Send one validated [`NodeFrame`].
     ///
+    /// A controller of another revision gets the status of a program without its losses, because
+    /// it might otherwise lose both.
+    ///
     /// # Errors
     ///
     /// Returns framing or I/O errors.
     pub async fn send(&mut self, frame: &NodeFrame) -> Result<()> {
         frame.validate()?;
-        write_frame(&mut self.stream, frame).await
+        match frame {
+            NodeFrame::Finished { status, .. } if !self.same_revision => {
+                write_frame(&mut self.stream, &NodeFrame::finished(*status)).await
+            }
+            _ => write_frame(&mut self.stream, frame).await,
+        }
     }
 
     /// Receive and validate the next [`NodeFrame`].
@@ -457,7 +470,8 @@ async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) ->
     .await?;
     let session = ctx.programs.begin(op_id, settings.memory)?;
     let program = session.program(&terminal::command_line(&adapter, argv))?;
-    let reference = terminal::launch(&program, &settings, adapter.result).await?;
+    let launched = terminal::launch(&program, &settings, adapter.result).await;
+    let reference = launched.map_err(|error| session.failed(error))?;
     Ok(NodeFrame::Created { reference })
 }
 
@@ -600,20 +614,20 @@ async fn execute_program(
         .begin(op_id, start.memory.or(settings.memory))?;
     let program = session.program(&start.argv)?;
     let begin = || ctx.mark_begun(op_id);
-    let status = if let Some(size) = start.pty {
+    let ended = if let Some(size) = start.pty {
         if let Some(term) = start.term {
             settings.env.insert("TERM".into(), term);
         }
-        process::run_pty(out, input, control, settings, program, size, begin).await?
+        process::run_pty(out, input, control, settings, program, size, begin).await
     } else {
         let attached = process::PipeStreams {
             stdout: out,
             stderr: err.ok_or_else(protocol)?,
             stdin: Some(input),
         };
-        process::run_pipes(attached, control, &settings, &program, start.zstd, begin).await?
+        process::run_pipes(attached, control, &settings, &program, start.zstd, begin).await
     };
-    Ok(session.finished(status))
+    session.end(ended)
 }
 
 fn stage_script(state: &Path, script: &[u8]) -> Result<tempfile::NamedTempFile> {
@@ -655,6 +669,17 @@ async fn execute_job(
     .await?;
 
     let session = ctx.programs.begin(op_id, memory.or(settings.memory))?;
+    session.end(run_steps(&session, control, streams, &settings, steps).await)
+}
+
+/// Run the steps of a job until one fails, and return the status of the last one.
+async fn run_steps(
+    session: &Session,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    settings: &Settings,
+    steps: Vec<Vec<String>>,
+) -> Result<i32> {
     for (index, argv) in steps.into_iter().enumerate() {
         let step = u16::try_from(index + 1).map_err(channel_error)?;
         validate_argv(&argv)?;
@@ -669,7 +694,7 @@ async fn execute_job(
                 stdin: None,
             },
             control,
-            &settings,
+            settings,
             &program,
             false,
             || Ok(()),
@@ -680,15 +705,42 @@ async fn execute_job(
             return Err(protocol());
         }
         if code != 0 {
-            return Ok(session.finished(code));
+            return Ok(code);
         }
     }
-    Ok(session.finished(0))
+    Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use node_core::{MemoryShortage, ShortageScope};
+
+    #[tokio::test]
+    async fn a_controller_of_another_revision_gets_no_field_that_it_may_not_know() -> Result<()> {
+        let memory = Some(MemoryShortage {
+            ended: 1,
+            scope: ShortageScope::Machine,
+            limit_bytes: None,
+        });
+        let last = NodeFrame::Finished { status: 3, memory };
+        for (revision, sent) in [
+            (LOCAL_REVISION, last.clone()),
+            ("older", NodeFrame::finished(3)),
+        ] {
+            let (node, mut controller) = UnixStream::pair()?;
+            let mut control = ControlChannel::new(node);
+            send_revision(&mut controller, revision).await?;
+            // Refused here, because nobody has allowed another one.
+            let verified = control.verify_revision().await;
+            assert_eq!(verified.is_ok(), revision == LOCAL_REVISION);
+            recv_revision(&mut controller).await?;
+            control.send(&last).await?;
+            let read: NodeFrame = kleya_ipc::read_frame(&mut controller).await?;
+            assert_eq!(read, sent, "{revision}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_reason_for_the_controller_is_always_valid() {

@@ -84,6 +84,24 @@ impl Drop for Host {
     }
 }
 
+/// A request whose input has not been opened yet.
+pub struct Announced {
+    connection: iroh::endpoint::Connection,
+    control: (iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
+}
+
+impl Announced {
+    /// Open the input, and return the first answer.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn answer(mut self) -> NodeFrame {
+        let mut input = self.connection.open_uni().await.unwrap();
+        input.write_u8(StreamRole::Input.as_u8()).await.unwrap();
+        input.finish().unwrap();
+        let answer = tokio::time::timeout(STEP_LIMIT, read_frame(&mut self.control.1)).await;
+        answer.expect("an answer").unwrap()
+    }
+}
+
 impl Host {
     pub async fn start() -> Self {
         // The path of a socket has to be short.
@@ -202,6 +220,29 @@ impl Host {
         let number = self.operations.fetch_add(1, Ordering::Relaxed);
         let id = format!("{number:064x}");
         NodeFrame::Start { id, request }
+    }
+
+    /// Send `argv` without the input that it waits for.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn announce(&self, argv: &[&str]) -> Announced {
+        let (connection, mut tx, rx) = self.session().await;
+        let start = self.start_frame(run_request(argv));
+        write_frame(&mut tx, &start).await.unwrap();
+        // The Node opens these before it waits for the input.
+        for _ in 0..2 {
+            drop(connection.accept_uni().await.unwrap());
+        }
+        Announced {
+            connection,
+            control: (tx, rx),
+        }
+    }
+
+    /// Run `argv` with the operation ID of the last request.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn begin_repeated(&self, argv: &[&str]) -> Running {
+        self.operations.fetch_sub(1, Ordering::Relaxed);
+        self.begin_run(argv).await
     }
 
     pub async fn begin_run(&self, argv: &[&str]) -> Running {

@@ -18,9 +18,21 @@ pub struct SessionEnd {
     pub status: i32,
     /// What the session lost for lack of memory.
     pub memory: Option<MemoryShortage>,
+    /// Whether a message on stderr would continue a line of the program, which can have been
+    /// ended within one.
+    pub within_line: bool,
 }
 
 impl SessionEnd {
+    /// The end of a session whose output, if any, is a number of whole lines.
+    pub const fn new(status: i32, memory: Option<MemoryShortage>) -> Self {
+        Self {
+            status,
+            memory,
+            within_line: false,
+        }
+    }
+
     /// The exit code of a command that ran one program or job.
     ///
     /// # Errors
@@ -32,6 +44,7 @@ impl SessionEnd {
             return Ok(self.status);
         };
         let error = exhausted(memory, self.status);
+        self.end_line();
         if [0, STATUS_WORKSPACE_LOST].contains(&self.status) {
             output::hint(error);
             return Ok(self.status);
@@ -43,9 +56,16 @@ impl SessionEnd {
     #[must_use]
     pub fn of_shell(self) -> i32 {
         if let Some(memory) = &self.memory {
+            self.end_line();
             output::hint(exhausted(memory, self.status));
         }
         self.status
+    }
+
+    fn end_line(self) {
+        if self.within_line {
+            output::hint("");
+        }
     }
 }
 
@@ -97,7 +117,7 @@ mod tests {
             scope,
             limit_bytes,
         });
-        SessionEnd { status, memory }
+        SessionEnd::new(status, memory)
     }
 
     #[test]
@@ -106,8 +126,7 @@ mod tests {
             let lost = end(status, 1, ShortageScope::Session, Some(GIB));
             let of_command = lost.of_command().unwrap_or_else(|e| code_for(&e));
             assert_eq!((of_command, lost.of_shell()), (code, status));
-            let memory = None;
-            let whole = SessionEnd { status, memory };
+            let whole = SessionEnd::new(status, None);
             assert_eq!(whole.of_command().unwrap(), status);
             assert_eq!(whole.of_shell(), status);
         }

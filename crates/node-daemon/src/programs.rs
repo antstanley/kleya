@@ -9,12 +9,11 @@ use crate::{
     groups::{self, Groups, SessionGroup},
 };
 use kleya_core::{limits::SESSION_OOM_SCORE_ADJ, remote::MemorySize, Error, Result};
-use node_core::NodeFrame;
+use node_core::{MemoryShortage, NodeFrame};
 use std::{
     ffi::{OsStr, OsString},
-    fs,
-    io::{self, Read as _},
-    os::unix::process::CommandExt as _,
+    fs, io,
+    os::unix::{fs::FileExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -32,7 +31,7 @@ const STEP_PROGRAM: &str = "program";
 /// Beginning of the name of a report, which a daemon that is killed leaves behind.
 const REPORT_PREFIX: &str = "start-";
 /// A report has the name of a step and an error number.
-const REPORT_BYTES_MAX: u64 = 64;
+const REPORT_BYTES_MAX: usize = 64;
 
 /// How this daemon starts programs.
 #[derive(Debug)]
@@ -81,7 +80,8 @@ impl Programs {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ConfigInvalid`] if there is a `limit` that cannot be kept.
+    /// Returns [`Error::ConfigInvalid`] if there is a `limit` that cannot be kept, and another
+    /// error if a session with this `id` has not ended.
     pub fn begin(&self, id: &str, limit: Option<MemorySize>) -> Result<Session> {
         self.check_limit(limit)?;
         let group = match &self.groups {
@@ -90,6 +90,9 @@ impl Programs {
                 let bytes = limit.map_or_else(|| groups.usual_limit(), MemorySize::bytes);
                 match (groups.begin(id, bytes), limit) {
                     (Ok(group), _) => Some(group),
+                    (Err(error), _) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(failure("another session has the same operation ID"));
+                    }
                     (Err(error), Some(_)) => {
                         let kind = error.kind();
                         return Err(cannot_limit(&format!("a control group failed ({kind})")));
@@ -120,14 +123,44 @@ pub struct Session {
 }
 
 impl Session {
-    /// The last frame of this session, whose program ended with `status`.
+    /// The last frame of this session, whose program ended with a status or not at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns that of `ended`, as [`Self::failed`] tells it.
+    pub fn end(&self, ended: Result<i32>) -> Result<NodeFrame> {
+        let status = ended.map_err(|error| self.failed(error))?;
+        let memory = self.shortage();
+        Ok(NodeFrame::Finished { status, memory })
+    }
+
+    /// `error`, and what the session had lost for lack of memory, which can be the reason: a step
+    /// of a job that lost its compiler leaves no program for the next one.
     #[must_use]
-    pub fn finished(&self, status: i32) -> NodeFrame {
+    pub fn failed(&self, error: Error) -> Error {
+        let Error::Io(cause) = &error else {
+            return error;
+        };
+        let Some(memory) = self.shortage() else {
+            return error;
+        };
+        let cause = match cause.kind() {
+            io::ErrorKind::Other => cause.to_string(),
+            kind => kind.to_string(),
+        };
+        let ended = memory.ended;
+        let processes = if ended == 1 { "process" } else { "processes" };
+        failure(&format!(
+            "{cause} (the kernel had ended {ended} {processes} of this session for lack of memory)"
+        ))
+    }
+
+    fn shortage(&self) -> Option<MemoryShortage> {
         let memory = self.group.as_ref().and_then(SessionGroup::shortage);
         if let Some(memory) = &memory {
             tracing::warn!(?memory, "the kernel ended processes of a session");
         }
-        NodeFrame::Finished { status, memory }
+        memory
     }
 
     /// The command line that starts `argv` in this session.
@@ -198,9 +231,10 @@ impl Program {
         let Some(report) = report else {
             return Ok(status);
         };
-        let mut text = String::new();
-        let mut file = report.reopen()?.take(REPORT_BYTES_MAX);
-        file.read_to_string(&mut text)?;
+        // The open file, because a program can have removed its name.
+        let mut bytes = [0; REPORT_BYTES_MAX];
+        let length = report.as_file().read_at(&mut bytes, 0)?;
+        let text = std::str::from_utf8(&bytes[..length]).map_err(|_| crate::protocol())?;
         let Some((step, number)) = text.split_once(' ') else {
             // The program ran and ended with this status itself.
             return Ok(status);
@@ -332,6 +366,22 @@ mod tests {
             assert!(programs.begin(&id, None)?.group.is_none());
         }
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_operation_is_not_a_limit_that_cannot_be_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = "a".repeat(64);
+        fs::create_dir(dir.path().join(format!("session-{id}")))?;
+        let groups = Groups::new(dir.path().to_owned(), dir.path().to_owned(), 1 << 30);
+        let programs = programs(dir.path(), Ok(Arc::new(groups)));
+        for limit in [None, Some("64MiB".parse()?)] {
+            let refused = programs.begin(&id, limit).map(drop);
+            let same = "another session has the same operation ID";
+            assert!(matches!(&refused, Err(Error::Io(e)) if e.to_string() == same));
+        }
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 }

@@ -24,7 +24,8 @@ pub struct MemoryShortage {
     pub ended: u32,
     /// Whose memory was used up.
     pub scope: ShortageScope,
-    /// The limit that was reached. Absent for [`ShortageScope::Machine`], or if it is not known.
+    /// The limit that was reached. Absent for [`ShortageScope::Machine`], or if it is not known or
+    /// a program set it for a group of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_bytes: Option<u64>,
 }

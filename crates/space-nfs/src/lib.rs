@@ -48,15 +48,16 @@ pub use inode_locks::{ExclusiveInodeLock, InodeLocks, LongWait, SharedInodeLock}
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{
     force_unmount_space, is_space_left_mounted, is_space_mounted, linux_mount_args,
-    locate_mountpoint, macos_mount_args, mount_space, prepare_mountpoint, unmount_space,
-    MountRequest, OwnMount, StuckMount,
+    locate_mountpoint, macos_mount_args, mount_space, prepare_mountpoint, try_mounting,
+    unmount_space, MountRequest, OwnMount, StuckMount,
 };
 pub use names::{CheckedCall, Decided, NameAt, NameCall, NamePaths, NameReply, NameStore};
 pub use server::{NfsServer, NfsServerHandle};
-pub use storage::{EncryptedLocalStore, Room, StoreTx, SyncStats};
+pub use storage::{DiskTree, EncryptedLocalStore, OnDisk, Room, StoreTx, SyncStats};
 pub use tasks::beside_tasks;
 pub use vfs::{
-    Capture, Carrier, EditTimes, FlushedFile, HeldFile, Kept, NewFile, NewObject, Reclaimed,
-    RemoteFile, Returned, SharedChange, SpaceVfs, Staged, UnflushedContent, QUARANTINE_PATH,
+    Capture, Carrier, DiskContent, DiskFile, EditTimes, FlushedFile, HeldFile, Kept, NewFile,
+    NewObject, OnDiskAs, Reclaimed, RemoteFile, Returned, SharedChange, SpaceVfs, Staged, TakeOver,
+    TakenOver, UnflushedContent, WrittenFile, QUARANTINE_PATH,
 };
 pub use volume::{is_out_of_space, VolumeSpace};

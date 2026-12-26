@@ -10,7 +10,7 @@ use space_core::{
     crypto::s3_keys,
     limits::{IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
     model::{
-        DurabilityStatus, GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest,
+        DurabilityStatus, GrantRole, LeaseMode, MountSupport, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease,
         WorkspaceLeaseState, WorkspaceName,
     },
@@ -373,6 +373,31 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
     assert!(t.stored_lease().await.1.holder.is_some());
     let files = ["edit.txt", "late.txt"];
     assert_eq!(stored_files(&t, &files).await, Vec::<String>::new());
+    node.kleyad.stop().await;
+}
+
+/// A trial takes seconds, and an answer with the keys from before it could not be used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_that_ends_during_a_trial_leaves_an_answer_that_can_be_used() {
+    let node = Node::new().await;
+    let unknown = MountSupport::failed("no answer in time");
+    node.mounts.will_support([unknown.clone(), unknown]);
+    let (mut t, daemon) = mounted(0xD7, &node).await;
+    let trials = node.mounts.trials();
+    let trial = node.mounts.trying.lock().await;
+    let request = SpaceIpcRequest::EnrollInfo {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let asked = send(&daemon, &request);
+    let expired = async {
+        wait_until(PATIENCE, || async { node.mounts.trials() > trials }).await;
+        expire_grant(&mut t, &daemon).await;
+        drop(trial);
+    };
+    let (enrolled, ()) = tokio::join!(asked, expired);
+    let answer = send(&daemon, &t.attach_request(&enrolled)).await;
+    assert_eq!(answer, SpaceIpcResponse::Ok);
+    daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
 }
 
