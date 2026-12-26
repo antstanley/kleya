@@ -306,7 +306,7 @@ Links in the quoted text resolve from the page that it goes to.
 > 2. Run a second pass. If it finds an edit, a program is still writing. `unmount` and `ws release` without `--force`, `--offline` or `--discard` then exit `74` like for a busy mountpoint and name the file, and nothing has changed. In all other cases the edit is in the store now, and is flushed if there is a grant.
 > 3. Release the workspaces, or keep the [local store](05-loopback-nfs-and-recovery.md#retained-local-store), as for a mount. If this fails, the copy stays as it is.
 > 4. Note the trees as `ended` and rename them to `.kleya/ended/`, so that no new program finds them. No pass reads them any more.
-> 5. Delete each file whose state is the one that the store has noted, then what passes skip (ignored directories, sockets, and lock and unfinished files of Git), then `shared/`, and `copy.json` last. This includes `ws/.quarantine/`.
+> 5. Delete each file whose state is the one that the store has noted, then what passes skip (ignored directories, sockets, and lock and unfinished files of Git), then `shared/`, and `copy.json` last. This includes `ws/.quarantine/`. When one workspace of several ends, only its tree and `worktrees/<ws>/` go.
 >
 > **A file that differs is not deleted.** If the passes could not take over a file, or a program has changed one since, it stays with its path in `.kleya/ended/`. The command says so and exits `74`, `status` names it, and `copy.json` and the local store stay, with `flushed` false. So `kleya terminate` asks before it ends the Node. A write to an open file after its deletion is lost. The user copies such files out and ends the copy with `unmount --discard`, which deletes everything, also without a grant.
 >
@@ -431,6 +431,16 @@ Becomes:
 >   | `ending` | Files are being deleted |
 >   | `kept` | The copy has ended, and files that are not in the store are left |
 >   | `left` | A daemon has ended without ending the copy. The Space has to be attached again |
+
+### `.specs/spaces/specs/02-namespace-and-vcs.md` → introduction (Modify)
+
+Current text:
+
+> Every host mounts a Space as a single directory tree divided into the four consistency slices
+
+Becomes:
+
+> Every host that can mount shows a Space as a single directory tree divided into the four consistency slices
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Directory layout and slice routing (Add)
 
