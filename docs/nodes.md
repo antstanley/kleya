@@ -288,6 +288,7 @@ kleya connect dev
 ```
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
+- A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.

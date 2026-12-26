@@ -167,6 +167,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
     let ctx = Arc::new(SessionContext {
         kleyad_sock: kleyad_sock.clone(),
         streams_sock: streams_sock.clone(),
+        run_dir,
         home_dir: opts.home_dir.clone(),
         state_dir: opts.state_dir.clone(),
         readiness: opts.readiness.clone(),

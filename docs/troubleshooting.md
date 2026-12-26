@@ -46,6 +46,16 @@ Unix domain socket paths are capped at **103 bytes on macOS** and **107 bytes on
 - To pin a short runtime directory explicitly across `kleya`, `kleyad`, `kleya-noded`, and `kleya-spaced`, export `KLEYA_RUNTIME_DIR=/tmp/kleya-run` (mode `0700`).
 - Note that `$XDG_RUNTIME_DIR` is ignored unless it is an existing, non-symlink, mode `0700` directory owned by your effective UID.
 
+### `kleya` on a Node shows every capability as stopped
+
+The daemons of a Node use `/run/kleya`. Programs started with `kleya node exec`, `node harness`, `node apply` or `kleya connect` get `KLEYA_RUNTIME_DIR` with that path. An SSH session or a program started in another way does not, and `kleya` then looks for daemons of its own, for example in `~/.config/kleya/run`. Set it there by hand:
+
+```bash
+export KLEYA_RUNTIME_DIR=/run/kleya
+```
+
+A Node whose `kleya-noded` is older than this behavior needs the same line, or `kleya node update <HANDLE>`.
+
 ### Revision mismatch between `kleya` and `kleya-noded` (exit `74`)
 
 `kleya` verifies that `kleyad` and `kleya-noded` on the paired Node match its build revision before running Node operations. The error names both revisions. After updating or rebuilding `kleya`, push the matching binaries:

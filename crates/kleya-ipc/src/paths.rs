@@ -14,6 +14,9 @@ pub const KLEYAD_SOCKET_NAME: &str = "kleyad.sock";
 /// Raw stream-claim bridge socket name for `kleyad`.
 pub const KLEYAD_STREAMS_SOCKET_NAME: &str = "kleyad-streams.sock";
 
+/// Runtime directory of the daemons on a Node, where systemd starts them with `--system-node`.
+pub const SYSTEM_RUNTIME_DIR: &str = "/run/kleya";
+
 /// Subdirectory holding per-capability control sockets (`caps/<cap>/<instance>.sock`).
 pub const CAP_SOCKETS_SUBDIR: &str = "caps";
 
@@ -141,7 +144,7 @@ pub fn resolve_runtime_dir(override_dir: Option<&Path>, system_node: bool) -> Re
     {
         xdg.join("kleya")
     } else if system_node {
-        PathBuf::from("/run/kleya")
+        PathBuf::from(SYSTEM_RUNTIME_DIR)
     } else {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
