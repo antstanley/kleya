@@ -59,8 +59,6 @@ cloudflare = { provider = "op", selector = "aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbb
 
 All external helper subprocesses run with a scrubbed environment (`env_clear()` forwarding only explicit tool paths like `HOME`, `PATH`, `SSH_AUTH_SOCK`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR`, `WSL_INTEROP`, and — for `op` only — `OP_SESSION*`), a **128 KiB** stdout cap, and a **30-second** timeout.
 
-A preset `mcp-<name>` (1 to 28 characters of `a-z`, `0-9` and `-`, no `-` first) is for the MCP servers of a [Library](library.md#credentials). `op`, `macos-keychain` and `windows-credential-manager` can serve it, or a plugin `kleya-auth-mcp-<name>`. You can bind it in `[credentials]` now, but no command delivers it yet. `kleya space creds` refuses it, and `kleya space init` does not copy it into the configuration of a Space.
-
 ## Dedicated session items
 
 The four secret-store providers (`macos-keychain`, `windows-credential-manager`, `op`, and `az`) store a UTF-8 JSON `SessionGrant` object (for Windows Credential Manager, UTF-8 or UTF-16LE up to 2,560 bytes):

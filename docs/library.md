@@ -69,13 +69,13 @@ A server is either a program that the harness starts, or a URL (Streamable HTTP)
 [mcp.issues]
 command = "npx"
 args = ["-y", "@example/issues-mcp@2.1.0"]
-env = { LOG_LEVEL = "warn", ISSUES_TOKEN = { credential = "github", variable = "GH_TOKEN" } }
+env = { LOG_LEVEL = "warn", ISSUES_TOKEN = { credential = "github" } }
 cwd = "work"
 
 [mcp.docs]
 url = "https://mcp.example.com/docs"
 headers = { X-Tenant = "public" }
-bearer = { credential = "mcp-docs", variable = "DOCS_TOKEN" }
+bearer = { credential = "docs" }
 harnesses = ["claude-code", "codex", "opencode", "grok"]
 ```
 
@@ -93,7 +93,17 @@ harnesses = ["claude-code", "codex", "opencode", "grok"]
 
 ### Credentials
 
-Never write a secret into a Library. Name a [session preset](credentials.md) and one of its variables instead: `github`, `aws`, `gcp`, `azure`, `cloudflare`, or a preset of your own whose name begins with `mcp-`. A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
+Never write a secret into a Library. Write `{ credential = "NAME" }` instead, where `NAME` is one of these:
+
+| Name | Meaning |
+|---|---|
+| `github`, `gcp`, `cloudflare` | The value of this [session preset](credentials.md) |
+| `aws`, `azure` | One value of this session preset. It needs a `variable`, such as `{ credential = "aws", variable = "AWS_SESSION_TOKEN" }` |
+| Any other name, such as `docs` | A secret that you store on your own machine under this name. Lower-case letters, digits and `-`, a letter first, at most 32 |
+
+`variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. This release has no command that stores a secret or delivers one to a server. `check` accepts the names, and does not look whether a secret exists.
+
+A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
 
 Antigravity CLI reads only literal headers. Leave it out with `harnesses` for a server that needs a credential in a header.
 
@@ -111,7 +121,7 @@ path = "plugins/deploy"
 omit = ["hooks"]
 
 [plugins.deploy.mcp.deployment-api]
-bearer = { credential = "mcp-deploy", variable = "DEPLOY_TOKEN" }
+bearer = { credential = "deploy" }
 harnesses = ["claude-code", "codex", "opencode", "grok"]
 ```
 
