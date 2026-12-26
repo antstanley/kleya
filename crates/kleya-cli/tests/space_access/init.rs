@@ -152,6 +152,17 @@ async fn a_store_that_init_cannot_write_to_leaves_the_name_free() {
         let out = machine.run(&[&AGAIN[..], options].concat()).await.exits(2);
         assert!(out.stderr.contains("--key-store file"), "{out:#?}");
         assert_eq!(files(&machine), BTreeMap::new());
+
+        // It is refused before the first file: here no file can be created.
+        let set = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(machine.path("spaces"), mode).unwrap();
+        };
+        set(0o500);
+        let out = machine.run(&[&AGAIN[..], options].concat()).await;
+        set(0o700);
+        let out = out.exits(2);
+        assert!(out.stderr.contains("--key-store file"), "{out:#?}");
     }
 }
 
