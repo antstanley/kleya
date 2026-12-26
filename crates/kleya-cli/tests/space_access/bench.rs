@@ -19,8 +19,8 @@ use space_core::{
     merkle::empty_workspace_digest,
     model::{
         worker::{WorkerRequest, WorkerResponse},
-        GrantRole, IrohEndpointId, KeyEnvelope, KeyId, LeaseMode, SiteLabel, SpaceConfig,
-        SpaceGrant, SpaceIpcResponse, VcsMode, WorkspaceLease, WorkspaceName,
+        GrantRole, IrohEndpointId, KeyEnvelope, KeyId, LeaseMode, MountSupport, SiteLabel,
+        SpaceConfig, SpaceGrant, SpaceIpcResponse, VcsMode, WorkspaceLease, WorkspaceName,
     },
     ports::{
         Clock as _, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
@@ -494,6 +494,8 @@ pub struct Member {
     kem: MlKem768KeyPair,
     grant: Option<SpaceGrant>,
     workspaces: Vec<WorkspaceName>,
+    /// What it says about its host. An earlier daemon says nothing.
+    pub mount_support: Option<MountSupport>,
 }
 
 impl Member {
@@ -503,6 +505,7 @@ impl Member {
             endpoint_id: self.endpoint,
             member_public_key: self.signer.public_key().clone(),
             mlkem768_encaps_key_b64: self.kem.encapsulation_key_b64(),
+            mount_support: self.mount_support.clone(),
         }
     }
 }
@@ -742,6 +745,7 @@ impl Bench {
             kem: MlKem768KeyPair::generate().unwrap(),
             grant: None,
             workspaces: vec![],
+            mount_support: None,
         };
         self.attach(&mut member).await;
         member

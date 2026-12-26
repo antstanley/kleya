@@ -455,7 +455,7 @@ async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) ->
         Ok((adapter, settings))
     })
     .await?;
-    let session = ctx.programs.begin(op_id);
+    let session = ctx.programs.begin(op_id)?;
     let program = session.program(&terminal::command_line(&adapter, argv))?;
     let reference = terminal::launch(&program, &settings, adapter.result).await?;
     Ok(NodeFrame::Created { reference })
@@ -573,7 +573,7 @@ async fn execute_program(
 ) -> Result<NodeFrame> {
     validate_argv(&argv)?;
     let mut settings = machine_settings(ctx).await?;
-    let session = ctx.programs.begin(op_id);
+    let session = ctx.programs.begin(op_id)?;
     let program = session.program(&argv)?;
     let status = if let Some(size) = pty {
         if let Some(term) = term {
@@ -643,7 +643,7 @@ async fn execute_job(
     })
     .await?;
 
-    let session = ctx.programs.begin(op_id);
+    let session = ctx.programs.begin(op_id)?;
     for (index, argv) in steps.into_iter().enumerate() {
         let step = u16::try_from(index + 1).map_err(channel_error)?;
         validate_argv(&argv)?;
