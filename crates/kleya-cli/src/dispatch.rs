@@ -1,7 +1,7 @@
 //! Unified CLI command dispatcher with zero-provider bypass guarantees.
 
 use clap::CommandFactory as _;
-use kleya_core::{Error, Result};
+use kleya_core::{Config, Error, ParsedConfig, Result};
 use nix::{
     errno::Errno,
     sys::{
@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    clap_args::{Cli, Cmd, ConfigCmd},
+    clap_args::{Cli, Cmd, ConfigCmd, SpaceCommand},
     config_loader, output,
 };
 
@@ -48,7 +48,7 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
         return Ok(0);
     }
 
-    let cfg = config_loader::load(cli.config.as_deref())?;
+    let cfg = config_for(&cli)?;
 
     if let Cmd::Config {
         action: ConfigCmd::Show,
@@ -95,6 +95,20 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
         Cmd::Library { action } => crate::library::run(&action),
         Cmd::Config { .. } | Cmd::Completions(_) => Ok(0),
     }
+}
+
+/// The configuration for `cli`, with the defaults for a command that uses none.
+///
+/// Git runs `sign-commit` in its own directory. A file that cannot be found from there, or that
+/// is being edited, must not keep it from signing a commit or checking a signature.
+fn config_for(cli: &Cli) -> Result<ParsedConfig> {
+    if let Cmd::Space {
+        action: SpaceCommand::SignCommit(_),
+    } = &cli.command
+    {
+        return Config::default().parse();
+    }
+    config_loader::load(cli.config.as_deref())
 }
 
 pub(crate) fn confirm(action: &str) -> Result<bool> {

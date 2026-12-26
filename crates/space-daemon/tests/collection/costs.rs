@@ -283,7 +283,6 @@ impl Bench {
             object_store_override: Some(Arc::clone(&self.link) as Arc<dyn ObjectStore>),
             cache_max_bytes_override: Some(setting("CACHE_MIB", 20 * 1_024) << 20),
             last_write_back_timeout: LAST_WRITE_BACK_TIMEOUT,
-            sign_program: "kleya-spaced".into(),
             os_mounts,
             clock: Arc::clone(&self.lab.clock) as Arc<dyn Clock>,
             flushes_in_background: false,
