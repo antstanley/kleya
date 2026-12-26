@@ -5,7 +5,7 @@
 //! from `SIGTERM` to `SIGKILL` on the child's process group after 5 seconds.
 
 use crate::{channel_error, codec, failure, protocol, session::ControlChannel, storage};
-use kleya_core::Result;
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Result};
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
@@ -33,6 +33,10 @@ const PTY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// `16 * 16 KiB = 256 KiB` bounded channel queue for blocking PTY I/O bridges.
 const QUEUE_SLOTS: usize = 16;
 
+/// Longest name of a program in a reason, in characters. Of a longer one, the end is kept.
+const PROGRAM_NAME_CHARS_MAX: usize = 100;
+
+const _: () = assert!(PROGRAM_NAME_CHARS_MAX * 2 <= REMOTE_REASON_CHARS_MAX);
 const _: () = assert!(GATHER_BYTES == 256 * 1024);
 const _: () = assert!(CHUNK_BYTES * QUEUE_SLOTS == GATHER_BYTES);
 
@@ -235,6 +239,16 @@ fn spawn_piped(
         })
 }
 
+/// `program`, or `…` and its end if it has more than `PROGRAM_NAME_CHARS_MAX` characters.
+fn short_name(program: &str) -> std::borrow::Cow<'_, str> {
+    let chars = program.chars().count();
+    if chars <= PROGRAM_NAME_CHARS_MAX {
+        return program.into();
+    }
+    let end = program.chars().skip(chars - PROGRAM_NAME_CHARS_MAX + 1);
+    std::iter::once('…').chain(end).collect::<String>().into()
+}
+
 /// Why `program` did not start, with its name and, if it has no `/`, the `PATH` it was sought in.
 pub(crate) fn start_failure(program: &str, search_path: &str, cwd: &Path) -> kleya_core::Error {
     use std::os::unix::fs::PermissionsExt as _;
@@ -246,6 +260,7 @@ pub(crate) fn start_failure(program: &str, search_path: &str, cwd: &Path) -> kle
         let dirs = std::env::split_paths(search_path);
         dirs.map(|dir| cwd.join(dir).join(program)).collect()
     };
+    let program = short_name(program);
     let found = candidates.iter().filter_map(|path| path.metadata().ok());
     let mut files = found.filter(std::fs::Metadata::is_file).peekable();
     if files.peek().is_none() {
@@ -584,6 +599,24 @@ mod tests {
             assert!(got.ends_with(expected), "{program}: {got}");
         }
         Ok(())
+    }
+
+    /// The controller gets `REMOTE_REASON_CHARS_MAX` characters, and the cause is behind the name.
+    #[test]
+    fn a_long_program_name_does_not_hide_why_it_did_not_start() {
+        let long = format!("/none/{}/codex", "é".repeat(REMOTE_REASON_CHARS_MAX));
+        let got = reason(&long, "/none", Path::new("/"));
+        let sent: String = got.chars().take(REMOTE_REASON_CHARS_MAX).collect();
+        assert!(sent.ends_with("é/codex' not found"), "{sent}");
+        assert!(sent.contains("program '…é"), "{sent}");
+        for chars in [PROGRAM_NAME_CHARS_MAX - 1, PROGRAM_NAME_CHARS_MAX] {
+            assert_eq!(short_name(&"é".repeat(chars)), "é".repeat(chars));
+        }
+        let cut = short_name(&"é".repeat(PROGRAM_NAME_CHARS_MAX + 1)).into_owned();
+        assert_eq!(
+            cut,
+            "…".to_owned() + &"é".repeat(PROGRAM_NAME_CHARS_MAX - 1)
+        );
     }
 
     #[test]

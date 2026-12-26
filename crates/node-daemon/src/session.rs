@@ -396,8 +396,12 @@ fn sanitize_reason(error: &Error) -> String {
         Error::Io(e) => e.kind().to_string(),
         _ => "internal error".into(),
     };
-    let visible = text.chars().filter(|c| !c.is_control());
-    let cleaned: String = visible.take(REMOTE_REASON_CHARS_MAX).collect();
+    let mut visible = text.chars().filter(|c| !c.is_control());
+    let mut cleaned: String = visible.by_ref().take(REMOTE_REASON_CHARS_MAX).collect();
+    if visible.next().is_some() {
+        cleaned.pop();
+        cleaned.push('…');
+    }
     if cleaned.is_empty() {
         "internal error".into()
     } else {
@@ -674,8 +678,10 @@ mod tests {
     #[test]
     fn a_reason_for_the_controller_is_always_valid() {
         let long = "é\n".repeat(REMOTE_REASON_CHARS_MAX + 1);
+        let exact = "é".repeat(REMOTE_REASON_CHARS_MAX);
         for (reason, sent) in [
-            (long.as_str(), "é".repeat(REMOTE_REASON_CHARS_MAX)),
+            (long.as_str(), "é".repeat(REMOTE_REASON_CHARS_MAX - 1) + "…"),
+            (&exact, exact.clone()),
             ("", "internal error".to_owned()),
             ("\u{1b}\n\u{9b}", "internal error".to_owned()),
             ("disk\u{1b}[2J full", "disk[2J full".to_owned()),
