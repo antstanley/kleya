@@ -1,0 +1,394 @@
+# Change: See the state of all Nodes at once
+
+**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** cli, with additions to nodes, core and spaces
+
+`kleya status` will ask this host and every paired Node at the same time and print what needs attention first: a disk or memory that is nearly full, access to a Space that ends soon, edits that are not stored, a Node that does not answer or runs another build. Below that comes one line for each host and one for each Space on it. The exit code tells a script whether all is well, something needs attention, or a Node could not be asked. A Node that is slow or gone will not hold up the others, which needs a change in `kleyad`: today it serves requests to Nodes one after another.
+
+---
+
+## Motivation
+
+With three Nodes and five agents, these things were found out by chance or too late:
+
+- One Node had used 96 % of its disk, just before builds would have failed.
+- Memory ran out twice.
+- Access to a Space ends at a fixed time, 24 hours after it was given unless another time was chosen. What a program writes after that is not stored. No overview says when that is, neither for a Node nor for the operator's own machine.
+
+`kleya list` cannot say any of this. It asks the provider which instances run, knows nothing of what is inside, and does not see Nodes that were enrolled without a provider. The rest takes shell commands on each Node, one Node after another.
+
+---
+
+## Affected spec pages
+
+| Canonical page | Nature of change |
+|---|---|
+| [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | A row and a new section with the whole command |
+| [`02-cli-surface.md`](../02-cli-surface.md) | The command, its JSON, SIGINT |
+| [`07-error-model.md`](../07-error-model.md) | Exit codes of the command |
+| [`core/specs/02-transport-and-alpn-router.md`](../core/specs/02-transport-and-alpn-router.md) | Requests to different Nodes do not wait for each other |
+| [`nodes/specs/01-protocol-and-readiness.md`](../nodes/specs/01-protocol-and-readiness.md) | What `health` measures |
+| [`spaces/specs/06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Two more facts in `Status` |
+| [`cli`](../cli/specs/canonical-types.schema.json), [`nodes`](../nodes/specs/canonical-types.schema.json) and [`spaces`](../spaces/specs/canonical-types.schema.json) schemas | Fold in [Type changes](#type-changes) |
+
+User documentation: [`docs/nodes.md`](../../docs/nodes.md) (a section "See how all Nodes are"), [`docs/spaces.md`](../../docs/spaces.md) (under "When the grant expires"), [`docs/cli-reference.md`](../../docs/cli-reference.md), [`docs/troubleshooting.md`](../../docs/troubleshooting.md) and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md) (run `kleya status` before starting long work, and on a Node to see its own disk).
+
+---
+
+## Proposed changes
+
+Links in the quoted text resolve from this file and are adjusted at the merge.
+
+### `.specs/cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Add)
+
+> | **Status** | `kleya status [HANDLE...] [--json]` | No | Local `kleyad` if a Node is paired + remote `kleyad`; `kleya-noded` and `kleya-spaced` for their parts |
+
+### `.specs/cli/specs/01-command-tree.md` → Status of all hosts (Add)
+
+A new section before "Node revocation":
+
+> ## Status of all hosts
+>
+> `kleya status [HANDLE...] [--json]` shows how this host and the Nodes that it has paired are now. It needs no provider and no cloud credentials. Without a `HANDLE` it covers this host and every `paired` binding, with one only the Nodes named. A `pending` or `revoked` binding is left out. On a Node, which has paired nobody, it shows that Node itself. It changes nothing.
+>
+> ```text
+> $ kleya status
+> problem	dev	disk of /home/ec2-user: 3.9 GiB of 100.0 GiB free
+> problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
+> unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list' shows its state, and 'kleya node revoke dev-3' forgets one that is gone
+> host	this-host	ok	disk 61%	memory 48%	load 2.1/10	-
+> host	dev	problem	disk 96%	memory 71%	load 14.2/16	3 sessions, 2 tasks
+> host	dev-2	ok	disk 22%	memory 12%	load 0.1/8	idle
+> host	dev-3	unknown	-	-	-	-
+> space	this-host	work	9h 5m left	main clean
+> space	dev	work	1h 40m left	api pending 3 files, web clean
+> $ echo $?
+> 74
+> ```
+>
+> The first word of a line says what it is. All `problem` lines come first, then all `unknown` lines, then the hosts, then the Spaces. If there is nothing to report, the output begins with the hosts. Hosts are in the order of their names, with this host first. Columns are separated by single tabs, and `-` stands for something that is not known or does not apply. The disk column shows the volume with the smallest share free. The fourth column of a `space` line is `ended` for a daemon that has no grant but still holds a local store, and `-` for one that has neither.
+>
+> ### What is a problem
+>
+> | `kind` | Condition |
+> |---|---|
+> | `disk` | Of a volume, less than `STATUS_DISK_FREE_PERCENT_MIN` (10) percent and less than `STATUS_DISK_FREE_BYTES_MIN` (20 GiB) is free |
+> | `memory` | On Linux, less than `STATUS_MEMORY_FREE_PERCENT_MIN` (10) percent is free |
+> | `access-ends` | The grant of a Space ends in less than `STATUS_END_SECONDS` (7,200), or has ended |
+> | `credentials-end` | The credentials synced to a Space end in less than `STATUS_END_SECONDS`, and before its grant. Once they have ended, the daemon has none, which looks like a Space that never had any |
+> | `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine; a retained store may have edits that are not stored; or `lost_writes` is set |
+> | `mount` | A Space has a mountpoint and is not mounted, or `stuck_mount` is set |
+> | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused |
+> | `not-ready` | The Node refuses programs. The text has its [reason](../nodes/specs/01-protocol-and-readiness.md) |
+> | `nodes-stopped` | On a Node, `kleya-noded` is not registered |
+>
+> The text of each names the command that helps, if there is one. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../core/specs/04-supervision-and-updates.md).
+>
+> A fact that a host should have given and did not, such as its disk or the status of one Space, is an `unknown` line of its own. The other facts of that host are shown.
+>
+> ### Asking
+>
+> `kleya` asks up to `STATUS_NODES_AT_ONCE` (16) Nodes at the same time, and gives each `STATUS_NODE_SECONDS` (15) for everything. What has arrived by then counts, and the rest is `unknown`. After `NODE_WAIT_HINT_SECONDS` (3), stderr names the Nodes that it still waits for, once. The output is printed when all have answered or their time is over, so that problems can come first. The requests to one Node are, over `kleya/core/1`:
+>
+> 1. `Park`, admitting another revision. The answer has the revision of `kleyad`. If it is another one, nothing more is asked, because the Node would be refused, and the `problem` line names `kleya node update`.
+> 2. `ListCapabilities`, for the revisions and the Spaces with a running daemon.
+> 3. `health` to `kleya-noded`.
+> 4. `Status` to each Space listed, and to each Space configured on this host. The latter finds a Space whose daemon should run and does not: `kleyad` answers `io` for it and not `not-found`. At most `STATUS_SPACES_MAX` (16) Spaces are asked. A line says how many were left out.
+>
+> This works on a Node that is not ready, starts no program, and does not wait for a session of `kleya/node/1`.
+>
+> **This host** is measured by `kleya` itself with the same code as on a Node. Its Spaces are those with a running daemon. For a configured Space without one, `kleya` reads `store.json`, as `kleya space status` does. `kleyad` is asked if it runs, and started only if there is a Node to ask. If it is of another build than `kleya`, the line says `kleya daemon stop`, after which the next command starts the new one.
+>
+> ### Exit code
+>
+> | Result | Exit |
+> |---|---|
+> | Everything was asked, and there is no problem | `0` |
+> | Everything was asked, and there is at least one problem | `1` |
+> | At least one `unknown`, whatever else was found | `74` |
+> | A `HANDLE` is not paired | As for every command: `3`, `4`, or `2` if it is revoked |
+> | SIGINT. Nothing is printed on stdout | `130` |
+>
+> `--json` emits an `items` envelope with one [`HostStatus`](../cli/specs/canonical-types.schema.json) for each host, also with `1` and `74`. It has the problems, all measured values, every workspace, and times as Unix seconds.
+>
+> ### What a Node can do
+>
+> Everything in the answer is a claim of the Node. A Node can hide a full disk or invent one. So nothing in Kleya acts on the answer, and the output is no proof that a Node is safe or that edits are stored: `kleya terminate` still asks each Space to unmount.
+>
+> - **No command from a claim.** A printed command contains only names that this host has itself. The grant in `Status` is not checked, because that needs the root key. The line about access therefore never repeats the workspaces or the `--shared-write` that the Node says it has: an operator who copies the command would otherwise give a Node what it asks for.
+> - **Bounded.** An answer has at most the size of a frame. One that is too large, not valid or for another Space is `unknown` for that part. Percentages are computed by `kleya`. A text from the Node, such as a reason, is cut after `REMOTE_REASON_CHARS_MAX` (200) characters and [escaped](../design-guidelines.md#text-from-other-hosts). A `space` line names at most `STATUS_WORKSPACES_SHOWN` (8) workspaces and the number of the others.
+> - **Its own lines only.** Names of Nodes are those of this host, so a Node cannot speak for another.
+>
+> **Who may ask.** Only the paired controller of a Node, over `kleya/core/1`, and programs of the same user on the Node. The other hosts of a Space learn nothing from this: disk, memory, load, the number of programs, builds and the names of Nodes are never sent over `kleya/space/1` and never stored in a bucket.
+
+### `.specs/cli/specs/01-command-tree.md` → Decisions (Add)
+
+> - *A command of its own.* **`kleya status`, not an option of `kleya list`.** `list` asks one provider, needs its login, and its rows are instances. The hosts here are those that are paired, some without a provider, and one is the operator's own machine. An option would change the meaning, the columns, the JSON and the exit codes of `list`.
+> - *`74` wins over `1`.* **An incomplete answer is reported as incomplete.** A script that gets `1` knows that it has seen every problem. Both are failures for a script that only tests for `0`, and `--json` has the details in each case.
+> - *This host belongs in it.* **Its disk and its own grant end the work too.** The local store of a Space is on it, and the mount of the owner ends after 24 hours like any other.
+> - *Two conditions for a disk.* **A share and an amount.** 10 % of 2 TB is plenty, and 20 GiB is more than some Nodes have in all.
+> - *Fixed limits.* **No setting.** The exact values are in `--json` for a script with other needs.
+> - *Memory of macOS.* **Shown, and never a problem.** macOS compresses memory and swaps before it ends a program, so a low share says little there.
+> - *Counts of sessions and tasks.* **No names of programs.** `kleya task list` has those of tasks, and an argument can contain a secret.
+
+### `.specs/02-cli-surface.md` → Subcommands (Add)
+
+A line of the command block, after `kleya list`:
+
+> ```text
+> kleya status [HANDLE...] [--json]
+> ```
+
+### `.specs/02-cli-surface.md` → `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` (Add)
+
+> - `kleya status [HANDLE...] [--json]` shows this host and all paired Nodes, with or without a provider: what needs attention, then disk, memory, load, running work, Spaces and when access ends. It exits `0`, `1` for a problem, and `74` if something could not be asked. See [Status of all hosts](../cli/specs/01-command-tree.md).
+
+### `.specs/02-cli-surface.md` → Output conventions (Add)
+
+> - `kleya status --json` emits `HostStatus` items, also when it exits `1` or `74`.
+
+### `.specs/07-error-model.md` → Exit-code mapping (Add)
+
+After the paragraph on updating binaries:
+
+> `kleya status` exits `1` if it could ask everything and something needs attention, and `74` if a Node or a part of its state could not be asked, also when it has found problems elsewhere. Neither is an error of the command: the result is on stdout in both cases.
+
+### `.specs/core/specs/02-transport-and-alpn-router.md` → Inbound dial fairness and connection parking (Modify)
+
+Current text:
+
+> A push does not hold the lock that serializes session setup, so requests to other Nodes proceed while it runs.
+
+Becomes:
+
+> Requests to the same Node wait for each other, except during a push, and requests to different Nodes do not. A Node that does not answer therefore delays nobody else. While it waits for a paired Node, a request greets only held connections whose TLS identity is that Node's `node_endpoint`. An enrollment, which does not know the endpoint yet, leaves out the connections of endpoints that are paired under another binding, so that it does not close one for which another request waits.
+
+### `.specs/nodes/specs/01-protocol-and-readiness.md` → Control socket (Modify)
+
+This section is added by [Start an agent on a Node in one step](2026-12-26-node_agents.md) and [Library](2026-12-26-node_library.md). Current text there:
+
+> `health` returns the revision.
+
+Becomes:
+
+> `health` returns the revision and the state of the Node, as described in [Health](../nodes/specs/01-protocol-and-readiness.md).
+
+### `.specs/nodes/specs/01-protocol-and-readiness.md` → Health (Add)
+
+A new section after "Control socket":
+
+> ## Health
+>
+> `kleya-noded` measures when it is asked, and keeps nothing. It takes at most `HEALTH_MEASURE_SECONDS` (3), and a value that it does not have by then, or cannot read, is absent from the answer.
+>
+> | Value | Linux | macOS |
+> |---|---|---|
+> | Volumes | `statvfs` of the home directory and `/tmp`, each with the number of its device, so that one volume counts once. Free is what an unprivileged user can still write | The same |
+> | Memory | The tightest of these: `MemTotal` and `MemAvailable` of `/proc/meminfo`, and each control group from that of `kleya-noded` upwards that has a `memory.max` | Total and available memory of the system |
+> | Load | The first number of `/proc/loadavg`, and the number of processors | The same from the system |
+> | Readiness | The result of the [probe](../nodes/specs/01-protocol-and-readiness.md), with its reason | The same |
+> | Work | The number of foreground sessions and of running tasks | The same |
+>
+> - **Memory of a control group.** Used is `memory.current` without `active_file`, `inactive_file` and `slab_reclaimable` of `memory.stat`, because the kernel gives these up before it ends a process. What is in a `tmpfs` counts as used. On a launched Node this finds the limit of `kleya.slice`, and in a container that of the container, where `/proc/meminfo` shows the whole machine.
+> - **A volume that hangs.** `statvfs` runs on a thread of its own. If one from an earlier request still waits, no further one is started, and the volumes are absent. No path below the mount of a Space is measured. `kleya-spaced` reports the volume of its local store itself.
+
+### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Modify)
+
+Current text:
+
+> `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one.
+
+Becomes:
+
+> `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one. `Status` also has `credentials_expire_at`, the end of the synced credentials that the daemon holds, and `store_volume`, the size and free space of the volume with the local store. `kleya space status` prints both, and `--json` has them under the same names, or `null`. No value of a credential and no name of a variable is in the answer.
+
+---
+
+## Type changes
+
+[`cli/specs/canonical-types.schema.json`](../cli/specs/canonical-types.schema.json) gets `HostStatus`. An absent field is not known:
+
+```json
+{
+  "$defs": {
+    "HostStatus": {
+      "description": "One item of kleya status --json.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "is_this_host", "state", "problems", "unknown", "spaces"],
+      "properties": {
+        "host": { "type": "string", "description": "The handle, or this-host." },
+        "host_id": { "type": "string", "description": "Absent for this host." },
+        "is_this_host": { "type": "boolean" },
+        "state": { "enum": ["ok", "problem", "unknown"], "description": "unknown if anything is unknown." },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "text"],
+            "properties": {
+              "kind": { "enum": ["disk", "memory", "access-ends", "credentials-end", "edits", "mount", "revision", "not-ready", "nodes-stopped"] },
+              "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
+              "text": { "type": "string" }
+            }
+          }
+        },
+        "unknown": { "type": "array", "items": { "type": "string" }, "description": "What could not be asked, and why." },
+        "kleyad_revision": { "type": "string" },
+        "health": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeHealth" },
+        "noded_revision": { "type": "string" },
+        "spaces": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["space"],
+            "properties": {
+              "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
+              "revision": { "type": "string" },
+              "mounted": { "type": "boolean" },
+              "expires_at": { "type": "integer", "minimum": 0 },
+              "credentials_expire_at": { "type": "integer", "minimum": 0 },
+              "store_volume": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/VolumeSpace" },
+              "durability": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/DurabilityStatus" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The global [`canonical-types.schema.json`](../canonical-types.schema.json) gets `VolumeSpace`, because both daemons send it:
+
+```json
+{
+  "$defs": {
+    "VolumeSpace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "device", "total_bytes", "free_bytes"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/", "maxLength": 1024, "description": "The directory that was measured." },
+        "device": { "type": "integer", "minimum": 0, "description": "Tells whether two paths are on one volume." },
+        "total_bytes": { "type": "integer", "minimum": 1 },
+        "free_bytes": { "type": "integer", "minimum": 0, "description": "At most total_bytes, which the code checks." }
+      }
+    }
+  }
+}
+```
+
+[`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) gets `NodeHealth`. The variant `health` of `NodeControlReply` gets it as the required property `health`:
+
+```json
+{
+  "$defs": {
+    "NodeHealth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volumes"],
+      "properties": {
+        "volumes": { "type": "array", "maxItems": 2, "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/VolumeSpace" } },
+        "memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "limit_bytes", "used_bytes"],
+          "properties": {
+            "scope": { "enum": ["machine", "group"] },
+            "limit_bytes": { "type": "integer", "minimum": 1 },
+            "used_bytes": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "processors": { "type": "integer", "minimum": 1, "maximum": 65536 },
+        "load": { "type": "number", "minimum": 0 },
+        "readiness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ready"],
+          "properties": {
+            "ready": { "type": "boolean" },
+            "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" }
+          }
+        },
+        "sessions": { "type": "integer", "minimum": 0 },
+        "tasks": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}
+```
+
+In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), the variant `status` of `SpaceIpcResponse` gets two optional properties: `credentials_expire_at` (an integer, at least 0) and `store_volume` (a `VolumeSpace`).
+
+---
+
+## Implementation notes
+
+### What was looked at
+
+- **One lock for all Nodes.** `execute_remote_core_frame` in [`core_session.rs`](../../crates/kleya-daemon/src/core_session.rs) takes `ctrl_lock` before it looks for a session and, except for a push, keeps it until the answer is there. Without a session it dials for up to 15 seconds and then waits for up to 15 more. One Node that is switched off therefore holds up every request to every other Node for half a minute, not only those of this command.
+- **Memory, on Amazon Linux 2023 with kernel 6.18.** While other builds ran, `memory.current` of `kleya-noded.service` was 19.3 GB, of which 16.7 GB were `active_file` and `inactive_file`. Leaving out only `inactive_file`, as some tools do, would have reported 15.2 GB as used, on a machine where 27 of 32 GB were available. The files are readable without privileges.
+
+### Pull requests
+
+1. **One lock for each Node.** Useful alone: `kleya node exec dev` no longer waits because `dev-3` is gone. `ctrl_lock` becomes a map from the binding (`provider`, `host_id`) to a lock that is dropped with its last user. `send_notice` in [`revocation.rs`](../../crates/kleya-daemon/src/revocation.rs) takes the same one. `try_greet_held_dials` gets the rule on connections above, so that two requests at once do not close each other's.
+2. **`kleya status`** with everything that exists already: reachable or not, builds, Spaces, end of access, edits, and this host with its disk, memory and load. A Node shows `-` for the rest. The end of access is the main finding, and this part needs nothing new on a Node.
+3. **`health`.** Disk, memory, load, readiness and sessions of Nodes. The measuring code is `node_core::health`, a pure function over file contents and one that reads them. Both `kleya` (from pull request 2) and `kleya-noded` use it. Linux needs no new dependency. `unsafe_code` is forbidden, so macOS needs a crate for memory and load, for example `sysinfo` for that target only.
+4. **`credentials_expire_at` and `store_volume`** in `Status`.
+5. **Tasks**, once [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md) is there.
+
+- The constants are in `limits.rs` of `kleya-core`. Compile-time assertions: `HEALTH_MEASURE_SECONDS` is less than `STATUS_NODE_SECONDS`, both percentages are below 100, and `STATUS_NODES_AT_ONCE` is not more than the 16 sessions that `kleyad` parks.
+- `kleya` drops its connection to `kleyad` when the time of a Node is over. `kleyad` may go on dialling that Node for the rest of its 30 seconds, which after pull request 1 delays only requests to the same Node.
+- The time left is computed from `expires_at` and the clock of this host, which has signed it.
+
+### Tests
+
+- Each condition at its limit, one below and one above: 9, 10 and 11 percent free with less than 20 GiB; 20 GiB less one byte, exactly, and one byte more with less than 10 percent; 7,199, 7,200 and 7,201 seconds left. Percentages are compared as products of whole numbers, also for `u64::MAX` bytes.
+- 16, 17 and 33 Nodes; 16 and 17 Spaces; 8 and 9 workspaces; a reason of 200 and 201 characters.
+- With real loopback `kleyad`s: one Node that does not run, one that accepts and never answers, and one that answers. The command ends within the time of one Node, shows the third one completely, and exits `74`. Two requests at once to two Nodes, both of which dial in and are held, both succeed. An enrollment at the same time as a request to a paired Node leaves its connection alone.
+- Exit codes: none, one problem, one unknown, both; `--json` valid in each case and the same with logging on. A closed stdout.
+- A fake Node with: free above total, `NaN` and negative load, a path with a line feed, the status of another Space, a grant that claims `--shared-write` (no such text is printed), a frame that is too large, `not-found`, and `io` for a Space with a store.
+- `node_core::health` against recorded files: no control group with a limit, `kleya.slice` with one, a container whose `/proc/self/cgroup` is `0::/`, cgroup v1, a `memory.stat` without a line that is expected, a `memory.current` below the sum that is left out. No test fills memory or a disk.
+- A `statvfs` that does not return, through a fake: the answer comes within the limit, and a second request starts no thread.
+- Ctrl-C while a Node does not answer ends the command within a second.
+- `kleya status` on a host without bindings and without `kleyad` starts no `kleyad`.
+
+---
+
+## Merge plan
+
+1. Apply each block to its page, and set the date of that page to that of the merge.
+2. Fold the Type changes into the four schemas.
+3. Set the status here to `Merged`, move this file to `merged/`, adjust its links, and update `.specs/README.md`.
+
+- **Control socket.** The section and the types `NodeControlRequest` and `NodeControlReply` come from [Start an agent on a Node in one step](2026-12-26-node_agents.md) or [Library](2026-12-26-node_library.md). If pull request 3 is first, it brings the section with `health` alone.
+- **[Say what a launch waits for](2026-12-26-launch_progress.md)** gives the reasons for `not-ready`, `NODE_WAIT_HINT_SECONDS` and the answer `no-answer`. It also names paired Nodes that `kleya list` does not show; that stays.
+- **[Give Space commands a profile, a quiet log and complete answers](2026-12-26-space_command_output.md)** shows workspaces and branches of one Space on all hosts. This change shows all Spaces of each host.
+- **[Choose where the local store of a Space lies](2026-12-26-local_store_location.md)** adds the place of the store to `Status`. `store_volume.path` is that place.
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md) has a function in `kleya-noded` that lists the tasks of `task-list`. `health` counts those with the state `running` through it, and `kleya task list` shows them. Without that change, `tasks` is absent.
+- [Keep a lack of memory inside one session](2026-12-26-node_session_limits.md) puts the programs of a Node into `kleya.slice` with a `memory.max`. Without it, the memory of the machine is shown.
+- `Status` of a Space answers without waiting for the bucket. If it does not, that Space is `unknown` once the time is over.
+
+**Decisions**
+
+- *Ask the daemons that know.* **`kleya` puts the answer together, not the Node.** `kleya-spaced` already answers `Status` and `kleyad` its list. One report made by `kleya-noded` would need it to speak to the other two, and nothing could be shown while it is stopped.
+- *The end of access is a matter of two hours.* **Shown always, a problem from then on.** Every grant is short by default, so an earlier limit would make each evening a problem.
+- *A session is a number.* **Not a task and not named.** What should outlive the caller is a task.
+- *No history, graphs, notifications or background check.* **Left out.** `kleya status` in a script or a scheduled job of the operator does what they would do here.
+- *Free inodes.* **Left out.** XFS, which launched Nodes use, creates them as needed.
+- *No count of processes that the kernel has ended.* **Left out.** It would stay a problem until the next reboot. The command that lost a process says so.
+
+**Open questions**
+
+- *Should `kleya launch` and `kleya node harness` warn if access ends soon or the disk is nearly full?* **Recommendation:** not here. With `--detach`, the start already says when access ends.
+- *Should Nodes that were taken back by the provider be recognised, so that `status` does not exit `74` until somebody forgets them?* That needs the provider and its login. **Recommendation:** no. The line names both commands.

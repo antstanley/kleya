@@ -85,6 +85,8 @@ After the paragraph on `artifact list`:
 >
 > **`ws attach NAME WS --branch BRANCH [--from REVISION]`** also makes a checkout. If `BRANCH` exists in the Space, that is checked out. If only one name under `refs/remotes/` has it, it is created from there and follows it. Otherwise it is created at `REVISION`, which defaults to the branch of `repo/.git/HEAD`. A workspace that this host already holds is not attached again. One that already has this branch checked out is left as it is. `--from` without `--branch` is a usage error (`2`), and `--from` is refused if `BRANCH` exists. A `BRANCH` or `REVISION` that begins with `-` is refused, and a name is passed to `git check-ref-format --branch` first. stdout gets `workspace 'agent-1' is on branch 'feat/x' at 8d481df`.
 >
+> **Without `--branch`**, `ws attach` makes no checkout, and says so if the workspace is empty. stderr then gets `workspace 'agent-1' is empty. To check out a branch: kleya space ws attach work agent-1 --branch <branch>`. If the Space has no commit yet, it gets `workspace 'agent-1' is empty, and so is the repository of the Space. To bring one in: kleya space import work <url or path>`. stdout and the exit code stay as they are, also if `kleya` cannot look into the workspace.
+>
 > | Failure | Exit |
 > |---|---|
 > | `SOURCE` or a name is refused, the grant is limited to workspaces (`import`, or the first use of `jj`), the remote has another URL, `BRANCH` exists and `--from` is given, `REVISION` does not exist, several remotes have the branch, the workspace is not empty, or another workspace has the branch checked out | `2` |
@@ -150,6 +152,7 @@ Tests, with real `git` and `jj` and a loopback daemon:
 
 - `import` of a local bare repository into an empty Space, repeated, with another URL, with a password, with a token as user name, with `ext::`, from a path and a `file` URL (no remote is added, and a checkout works), on a host with a limited grant, and into a Space that has branches.
 - `ws attach --branch` for each row of both tables, for each `vcs`. The script `JJ_REPOSITORY` in the tests of `space-daemon` is replaced by the same steps.
+- `ws attach` without `--branch`: the hint for an empty workspace in a Space with a branch, the other one in a new Space, and none for a workspace with one file or with a checkout. stdout and the exit code are the same in all of them.
 - Two hosts: the second one gets the `jj` repository of the first, makes a workspace, and both see each other's bookmarks.
 - The kernel mount tests on Linux and macOS make one checkout with `both`.
 
