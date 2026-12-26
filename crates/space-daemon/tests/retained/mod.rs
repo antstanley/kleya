@@ -1,5 +1,7 @@
 //! What is left on a host after its daemon has ended, and what becomes of it.
 
+mod places;
+
 use super::{refusal, unmounted_clean, Node, Timed};
 use nix::{
     sys::signal::{kill, Signal},

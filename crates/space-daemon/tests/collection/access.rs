@@ -889,3 +889,52 @@ async fn a_workspace_is_resumed_although_the_keys_change_meanwhile() {
     host.flush().await.unwrap();
     host.stop().await;
 }
+
+/// An earlier version has kept a record of its own at the place that was taken over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_of_an_earlier_version_is_judged_like_one_that_is_read() {
+    let lab = Lab::new(0xDE).await;
+    let (host, revoked) = (lab.host().await, lab.host().await);
+    let (mut first, mut second) = (Machine::new(&lab), Machine::new(&lab));
+    let older = first.revoke(&revoked).await;
+    let newer = first.rotate().await;
+    lab.delete(s3_keys::access()).await;
+    let ending = second.publish(None, true).await.unwrap();
+    let Ending::InForce(foreign, _) = ending else {
+        panic!("expected a record in force, got {ending:?}");
+    };
+    let (old, new) = (older.encode().unwrap(), newer.encode().unwrap());
+    let held = s3_keys::access_held(&foreign.key_id());
+    let foreign = foreign.encode().unwrap();
+    for (own, other, in_force, is_held) in [
+        (&old, new.clone(), &new, false),
+        (&new, old.clone(), &new, false),
+        (&new, b"damaged".to_vec(), &new, false),
+        (&new, foreign, &new, true),
+    ] {
+        let dir = crate::short_tmp();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("access.signed"), own).unwrap();
+        std::fs::write(path("access.other"), &other).unwrap();
+        let line = lab.line();
+        let source = source_of(&lab, &line);
+        if is_held {
+            // Neither may be lost, so it waits until the bucket can be reached.
+            line.before_each(|_| async { Act::Fail });
+            let follower = AccessFollower::new(path("access.signed"));
+            assert!(follower.load(&source).await.is_err());
+            assert_eq!(std::fs::read(path("access.other")).unwrap(), other);
+            line.before_each(|_| async { Act::Go });
+        }
+        let follower = AccessFollower::new(path("access.signed"));
+        follower.load(&source).await.unwrap();
+        assert_eq!(&std::fs::read(path("access.signed")).unwrap(), in_force);
+        assert!(!path("access.other").exists());
+        let kept = lab.keys(s3_keys::ACCESS_HELD_PREFIX).await;
+        assert_eq!(kept.contains(&held), is_held, "{kept:?}");
+        // Another attach has nothing left to judge.
+        follower.load(&source).await.unwrap();
+    }
+    host.stop().await;
+    revoked.stop().await;
+}
