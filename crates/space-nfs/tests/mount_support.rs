@@ -16,6 +16,7 @@ mod support;
 use space_core::{
     limits::COPY_PROBE_TIMEOUT_SECONDS,
     model::{MountSupport, SpaceName},
+    mount_support::without_trial,
 };
 use space_nfs::try_mounting;
 use std::{
@@ -64,6 +65,14 @@ fn ask(launcher: &[&str], path: Option<&Path>) -> String {
     said[start..].lines().next().unwrap().to_owned()
 }
 
+/// Whether a trial is made here at all. In a container it often is not, and in CI it must be.
+fn needs_trial() -> bool {
+    let known = without_trial(&fs::read_to_string("/proc/self/status").unwrap());
+    let on_ci = std::env::var_os("CI").is_some();
+    assert!(known.is_none() || !on_ci, "CI cannot mount: {known:?}");
+    known.is_none()
+}
+
 fn impossible(reason: &str) -> String {
     format!("{:?}", MountSupport::impossible(reason))
 }
@@ -93,7 +102,7 @@ fn own_ids() -> [String; 2] {
 
 #[test]
 fn a_host_that_reaches_the_server_can_mount() {
-    if !can_mount() {
+    if !needs_trial() || !can_mount() {
         return;
     }
     assert_eq!(ask(&["/usr/bin/env"], None), "Yes");
@@ -119,6 +128,9 @@ fn without_the_capability_a_mount_is_impossible() {
 
 #[test]
 fn without_new_privileges_only_root_can_mount() {
+    if !needs_trial() {
+        return;
+    }
     let no_new = ["setpriv", "--no-new-privs"];
     let expected = impossible("the host does not allow new privileges (NoNewPrivs)");
     if fs::metadata("/proc/self").unwrap().uid() != 0 {
@@ -137,7 +149,7 @@ fn root_of_a_user_namespace_is_told_that_it_is_impossible() {
     let own = ["unshare", "--user", "--map-root-user", "--mount"];
     let allowed = Command::new(own[0]).args(&own[1..]).arg("true").output();
     let allowed = allowed.is_ok_and(|output| output.status.success());
-    if !can_mount() || !allowed {
+    if !needs_trial() || !can_mount() || !allowed {
         return; // Some distributions let nobody but root create one.
     }
     assert_eq!(ask(&own, None), impossible("Operation not permitted"));
@@ -145,7 +157,7 @@ fn root_of_a_user_namespace_is_told_that_it_is_impossible() {
 
 #[test]
 fn a_missing_program_leaves_the_question_open() {
-    if !can_mount() {
+    if !needs_trial() || !can_mount() {
         return;
     }
     if fs::metadata("/proc/self").unwrap().uid() != 0 {
@@ -169,7 +181,7 @@ fn a_missing_program_leaves_the_question_open() {
 
 #[test]
 fn an_answer_counts_until_the_limit() {
-    if fs::metadata("/proc/self").unwrap().uid() == 0 {
+    if !needs_trial() || fs::metadata("/proc/self").unwrap().uid() == 0 {
         return; // Root does not use `sudo`.
     }
     let refused = "echo 'mount.nfs: Connection refused' >&2; exit 32";
