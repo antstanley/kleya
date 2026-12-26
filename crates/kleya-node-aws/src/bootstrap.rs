@@ -496,12 +496,15 @@ mod tests {
             .nth(1)
             .unwrap();
         let path = std::env::var("PATH").unwrap();
+        // A file and no pipe: the `timeout` of some systems leaves the children of what it kills
+        // behind, and the end of a pipe would wait for them.
+        let log = bin.join("log");
         let mut bash = std::process::Command::new("/bin/bash")
             .env("HOME", home)
             .env("PATH", format!("{}:{path}", bin.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
         let input = format!("set -exo pipefail\n#{steps}\ntouch \"$HOME/finished\"\n");
@@ -510,9 +513,9 @@ mod tests {
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        let output = bash.wait_with_output().unwrap();
-        let log = String::from_utf8(output.stderr).unwrap();
-        let finished = output.status.success() && home.join("finished").exists();
+        let status = bash.wait().unwrap();
+        let log = std::fs::read_to_string(&log).unwrap();
+        let finished = status.success() && home.join("finished").exists();
         (finished, log)
     }
 
