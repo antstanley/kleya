@@ -55,7 +55,10 @@ fn ask(launcher: &[&str], path: Option<&Path>) -> String {
     words.extend(path.map(|path| format!("PATH={}", path.display())));
     words.push(std::env::current_exe().unwrap().display().to_string());
     words.extend(["--exact", "answer", "--nocapture"].map(str::to_owned));
-    let output = Command::new(&words[0]).args(&words[1..]).output().unwrap();
+    // `sudo` drops the variable that names the file for coverage, which then goes to this directory.
+    let mut command = Command::new(&words[0]);
+    let command = command.args(&words[1..]).current_dir(dir.path());
+    let output = command.output().unwrap();
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{words:?}: {said}{errors}");
