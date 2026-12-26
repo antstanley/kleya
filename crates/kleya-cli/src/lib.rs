@@ -18,6 +18,7 @@ pub mod exit_code;
 pub mod logging;
 pub mod node;
 pub mod node_revoke;
+mod node_session;
 pub mod node_update;
 pub mod output;
 pub mod plugin;

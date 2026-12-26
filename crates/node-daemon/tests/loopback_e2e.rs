@@ -29,6 +29,8 @@ use std::{fs, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+mod refusals;
+
 fn op_id(n: u64) -> String {
     format!("{n:064x}")
 }

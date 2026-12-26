@@ -120,6 +120,9 @@ pub const REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS: u64 = 60;
 pub const REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Longest reason in a `NodeFrame` or `CoreFrame`, in characters.
 pub const REMOTE_REASON_CHARS_MAX: usize = 200;
+/// Node: `kleya-noded` that refuses the revision of a controller waits so long for its end of the
+/// session, so that the controller learns the other revision.
+pub const NODE_REVISION_REFUSAL_SECONDS: u64 = 3;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -165,6 +168,7 @@ const _: () = assert!(BUS_WRITE_TIMEOUT_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS > 0);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
+const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
 
 #[cfg(test)]
 mod tests {

@@ -7,10 +7,13 @@ use crate::{
     storage::{JobInput, MachineStore},
     terminal, LOCAL_REVISION,
 };
-use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Error, Result};
+use kleya_core::{
+    limits::{NODE_REVISION_REFUSAL_SECONDS, REMOTE_REASON_CHARS_MAX},
+    Error, Result,
+};
 use kleya_ipc::{
-    claim_stream, write_frame, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
-    FrameReader, StreamDirection,
+    claim_stream, protocol::REVISION_BYTES_MAX, write_frame, BusClient, BusClientKind, BusHello,
+    BusRequest, BusResponse, FrameReader, StreamDirection,
 };
 use node_core::{
     blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
@@ -33,6 +36,7 @@ use tokio::{
 const MAX_STARTS_PER_SESSION: usize = 3;
 const MAX_BUFFERED_UNI_STREAMS: usize = 8;
 const REVISION_TIMEOUT: Duration = Duration::from_secs(15);
+const REVISION_REFUSAL_LIMIT: Duration = Duration::from_secs(NODE_REVISION_REFUSAL_SECONDS);
 const STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const REVISION_OVERRIDE_ENV: &str = "KLEYA_ALLOW_REVISION_MISMATCH";
 
@@ -54,22 +58,41 @@ impl ControlChannel {
 
     /// Exchange and verify the 1-byte length-prefixed ASCII build revision.
     ///
+    /// The Node speaks first: `kleya` sends one byte and then waits for this revision.
+    ///
     /// # Errors
     ///
     /// Returns an error if the remote revision is malformed or mismatches [`LOCAL_REVISION`]
     /// without `KLEYA_ALLOW_REVISION_MISMATCH=1`.
     pub async fn verify_revision(&mut self) -> Result<()> {
+        let allow_mismatch = std::env::var_os(REVISION_OVERRIDE_ENV).is_some_and(|v| v == "1");
+        self.verify_revision_as(LOCAL_REVISION, allow_mismatch)
+            .await
+    }
+
+    async fn verify_revision_as(&mut self, local: &str, allow_mismatch: bool) -> Result<()> {
         let peer = tokio::time::timeout(REVISION_TIMEOUT, async {
-            send_revision(&mut self.stream, LOCAL_REVISION).await?;
+            send_revision(&mut self.stream, local).await?;
             recv_revision(&mut self.stream).await
         })
         .await
         .map_err(|_| failure("node revision handshake timed out"))??;
-        let allow_mismatch = std::env::var_os(REVISION_OVERRIDE_ENV).is_some_and(|v| v == "1");
-        if peer != LOCAL_REVISION && !allow_mismatch {
+        if peer != local && !allow_mismatch {
+            self.await_end(REVISION_REFUSAL_LIMIT).await;
             return Err(failure("node revision mismatch"));
         }
         Ok(())
+    }
+
+    /// Wait until the controller ends the session, for at most `limit`.
+    ///
+    /// Ending it here drops what the controller has not received yet.
+    async fn await_end(&mut self, limit: Duration) {
+        let mut ignored = [0u8; 256];
+        let _ = tokio::time::timeout(limit, async {
+            while matches!(self.stream.read(&mut ignored).await, Ok(1..)) {}
+        })
+        .await;
     }
 
     /// Send one validated [`NodeFrame`].
@@ -114,7 +137,7 @@ async fn send_revision(stream: &mut UnixStream, rev: &str) -> Result<()> {
 
 async fn recv_revision(stream: &mut UnixStream) -> Result<String> {
     let len = usize::from(stream.read_u8().await?);
-    if len == 0 || len > 64 {
+    if len == 0 || len > REVISION_BYTES_MAX {
         return Err(protocol());
     }
     let mut bytes = vec![0u8; len];

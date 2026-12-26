@@ -685,6 +685,9 @@ fn map_bus_error(code: BusErrorCode, reason: &str) -> Error {
         BusErrorCode::Unauthorized => Error::ConfigInvalid {
             reason: format!("unauthorized on kleyad bus: {reason}"),
         },
+        BusErrorCode::RevisionMismatch => Error::RevisionMismatch {
+            reason: reason.to_owned(),
+        },
         BusErrorCode::Busy | BusErrorCode::Stale | BusErrorCode::Io => {
             Error::Io(std::io::Error::other(format!("kleyad bus error: {reason}")))
         }

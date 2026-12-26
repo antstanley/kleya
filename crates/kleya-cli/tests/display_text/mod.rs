@@ -300,6 +300,7 @@ async fn reasons_from_kleyad_and_from_a_node_are_escaped() {
     let list = ["cap", "list", "--node", UPDATED_NODE];
     for (code, status) in [
         (BusErrorCode::Io, 74),
+        (BusErrorCode::RevisionMismatch, 74),
         (BusErrorCode::Stale, 74),
         (BusErrorCode::Invalid, 2),
     ] {

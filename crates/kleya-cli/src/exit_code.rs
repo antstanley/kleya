@@ -17,7 +17,7 @@ pub fn code_for(err: &Error) -> i32 {
         Error::UnmanagedInstance { .. } | Error::UnmanagedNode { .. } => 9,
         Error::UserAborted => 10,
         Error::Adapter { .. } | Error::PluginFailed { .. } => 70,
-        Error::Io(_) => 74,
+        Error::Io(_) | Error::RevisionMismatch { .. } => 74,
         Error::LeaseFenced { .. } => 75,
         Error::RevokeNotAcknowledged { .. } => 76,
         Error::Cancelled { .. } | Error::NodeWaitCancelled { .. } => 130,
@@ -58,6 +58,14 @@ mod tests {
             instance: kleya_core::model::instance::InstanceId::new("i-cafef00d").unwrap(),
         };
         assert_eq!(code_for(&e), 9);
+    }
+
+    #[test]
+    fn revision_mismatch_maps_to_74_and_prints_its_reason() {
+        let reason = "kleya-noded on box-1 runs another revision".to_owned();
+        let e = Error::RevisionMismatch { reason };
+        assert_eq!(code_for(&e), 74);
+        assert_eq!(e.to_string(), "kleya-noded on box-1 runs another revision");
     }
 
     #[test]

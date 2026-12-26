@@ -753,7 +753,7 @@ async fn another_revision_answers_only_the_frames_of_an_update() -> Result<()> {
         )
         .await;
     let (code, reason) = refused.unwrap_err();
-    assert_eq!(code, BusErrorCode::Io);
+    assert_eq!(code, BusErrorCode::RevisionMismatch);
     for part in ["rev-old", "rev-new", "kleya node update box-1"] {
         assert!(reason.contains(part), "{reason}");
     }

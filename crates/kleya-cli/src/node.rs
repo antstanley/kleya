@@ -4,8 +4,8 @@
 use crate::{
     bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
-        direct_addrs_from_env, invalid_reply, is_invalid_reply, read_next_frame_from,
-        resolve_bin_dir, resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
+        invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
+        resolve_runtime_paths, KleyadBus, RemoteAnswer, LOCAL_REVISION,
     },
     cap::map_core_error,
     clap_args::{
@@ -14,6 +14,7 @@ use crate::{
     },
     envelope::{print_json_list, ProviderPluginStatus},
     node_revoke,
+    node_session::{mismatch_allowed, open_verified_node_session, revision_mismatch},
     node_update::{self, UpdateFiles},
     output,
     plugin::{
@@ -32,7 +33,7 @@ use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use kleya_core::{
     model::{instance::InstanceId, market::MarketKind},
     remote::{Enrollment, FILE_MAX, FRAME_MAX},
-    AlpnName, Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
+    Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
     write_frame, CoreFrame, FrameReader, HostBinding, HostBindingState, NodeKind,
@@ -62,7 +63,6 @@ const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
 const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_mins(15);
 const BOOTSTRAP_POLL_MIN: Duration = Duration::from_millis(200);
 const BOOTSTRAP_POLL_MAX: Duration = Duration::from_secs(2);
-const NODE_REVISION_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const COPY_BUF_BYTES: usize = 256 * 1024;
 const PIPE_CHUNK_BYTES: usize = 16 * 1024;
@@ -509,21 +509,31 @@ async fn enroll_and_wait_node_ready(
         let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
         let opts = RemoteCoreOptions {
             provider_config: Some(pcfg.clone()),
+            // `kleya node update` needs a paired Node.
+            allow_revision_mismatch: true,
             ..RemoteCoreOptions::default()
         };
-        let fut = bus.remote_core_with_options(binding.clone(), CoreFrame::ListCapabilities, opts);
+        let fut = bus.try_remote_core(binding.clone(), CoreFrame::Park, opts);
         let attempt = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::UserAborted),
             res = fut => res,
         };
         match attempt {
-            Ok((Some(updated), _)) if updated.state == HostBindingState::Paired => {
+            Ok(Ok(RemoteAnswer {
+                binding: Some(updated),
+                node_revision,
+                ..
+            })) if updated.state == HostBindingState::Paired => {
                 store.save(&updated, alias)?;
                 binding = updated;
+                if node_revision != LOCAL_REVISION && !mismatch_allowed() {
+                    let host_id = &binding.host_id;
+                    let local = LOCAL_REVISION;
+                    return Err(revision_mismatch("kleyad", host_id, &node_revision, local));
+                }
                 break;
             }
-            Err(e @ Error::PluginFailed { .. }) => return Err(e),
             _ => {
                 sleep_cancellable(backoff, cancel).await?;
                 backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
@@ -546,7 +556,7 @@ async fn enroll_and_wait_node_ready(
                 let _ = bus.close_session(&session_id).await;
                 return Ok(binding);
             }
-            Err(Error::UserAborted) => return Err(Error::UserAborted),
+            Err(e @ (Error::UserAborted | Error::RevisionMismatch { .. })) => return Err(e),
             Err(_) => {
                 sleep_cancellable(backoff, cancel).await?;
                 backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
@@ -772,160 +782,6 @@ async fn run_node_enroll(
         handle, paired.host_id
     ))?;
     Ok(0)
-}
-
-async fn ensure_paired_for_node_session(
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    bus: &mut KleyadBus,
-    cancel: &CancellationToken,
-) -> Result<HostBinding> {
-    refuse_revoked(binding)?;
-    let provider_config = if binding.state == HostBindingState::Pending {
-        if binding.enrollment != Enrollment::Secret {
-            return Err(Error::ConfigInvalid {
-                reason: format!(
-                    "node '{}' is pending fingerprint enrollment; run: \
-                     kleya node enroll {} --fingerprint <64-HEX>",
-                    binding.host_id, binding.host_id
-                ),
-            });
-        }
-        Some(build_provider_config(cfg, &binding.provider, None, None))
-    } else {
-        None
-    };
-    let opts = RemoteCoreOptions {
-        provider_config,
-        ..RemoteCoreOptions::default()
-    };
-
-    let (updated, reply) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = bus.remote_core_with_options(binding.clone(), CoreFrame::Park, opts) => res?,
-    };
-    if let CoreFrame::Error { code, reason } = reply {
-        return Err(map_core_error(code, &reason));
-    }
-    let current = if let Some(b) = updated {
-        if &b != binding {
-            if let Ok(store) = BindingStore::open_default() {
-                let _ = store.save(&b, None);
-            }
-        }
-        b
-    } else {
-        binding.clone()
-    };
-    if current.state != HostBindingState::Paired {
-        return Err(Error::ConfigInvalid {
-            reason: format!("node '{}' is not paired yet", current.host_id),
-        });
-    }
-    Ok(current)
-}
-
-async fn exchange_node_revision(ctrl: &mut UnixStream) -> Result<()> {
-    tokio::time::timeout(NODE_REVISION_TIMEOUT, async {
-        let len = u8::try_from(LOCAL_REVISION.len())
-            .map_err(|_| Error::Io(io::Error::other("invalid local revision length")))?;
-        let mut header = Vec::with_capacity(1 + LOCAL_REVISION.len());
-        header.push(len);
-        header.extend_from_slice(LOCAL_REVISION.as_bytes());
-        ctrl.write_all(&header).await?;
-        ctrl.flush().await?;
-
-        let peer_len = usize::from(ctrl.read_u8().await?);
-        if peer_len == 0 || peer_len > 64 {
-            return Err(Error::Io(io::Error::other(
-                "invalid remote kleya-noded revision header",
-            )));
-        }
-        let mut buf = vec![0u8; peer_len];
-        ctrl.read_exact(&mut buf).await?;
-        if !buf.iter().all(u8::is_ascii_graphic) {
-            return Err(Error::Io(io::Error::other(
-                "non-ASCII remote kleya-noded revision header",
-            )));
-        }
-        let peer_rev = String::from_utf8(buf)
-            .map_err(|_| Error::Io(io::Error::other("invalid UTF-8 revision")))?;
-        let allow_mismatch =
-            std::env::var_os("KLEYA_ALLOW_REVISION_MISMATCH").is_some_and(|v| v == "1");
-        if peer_rev != LOCAL_REVISION && !allow_mismatch {
-            return Err(Error::Io(io::Error::other(format!(
-                "kleya-noded revision mismatch (local={LOCAL_REVISION}, remote={peer_rev}); \
-                 run: kleya node update <HANDLE>"
-            ))));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| Error::Io(io::Error::other("kleya-noded revision handshake timed out")))?
-}
-
-async fn open_verified_node_session(
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    cancel: &CancellationToken,
-) -> Result<(KleyadBus, String, UnixStream)> {
-    let paths = resolve_runtime_paths()?;
-    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-    let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus, cancel).await?;
-    let peer = active_binding
-        .node_endpoint
-        .clone()
-        .ok_or_else(|| Error::ConfigInvalid {
-            reason: format!("node '{}' is not paired yet", active_binding.host_id),
-        })?;
-    let session = bus
-        .dial_peer(
-            peer,
-            AlpnName::node_v1(),
-            None,
-            None,
-            direct_addrs_from_env(),
-        )
-        .await?;
-    if let (Some(actual_pqc), Some(expected_pqc)) =
-        (&session.verified_peer_pqc, &active_binding.node_pqc)
-    {
-        if actual_pqc != expected_pqc {
-            let _ = bus.close_session(&session.session_id).await;
-            return Err(Error::ConfigInvalid {
-                reason: "remote Node ML-DSA-65 identity does not match pinned HostBinding".into(),
-            });
-        }
-    }
-    let (_stream_id, _token, mut ctrl) = bus
-        .open_and_claim_stream(&session.session_id, StreamDirection::Bi, None)
-        .await?;
-    if let Err(e) = exchange_node_revision(&mut ctrl).await {
-        let _ = bus.close_session(&session.session_id).await;
-        return Err(e);
-    }
-    write_frame(&mut ctrl, &NodeFrame::Check).await?;
-    match read_frame_cancellable(&mut ctrl, cancel).await {
-        Ok(NodeFrame::Ready { ready: true }) => Ok((bus, session.session_id, ctrl)),
-        Ok(NodeFrame::Ready { ready: false }) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(Error::CloudInitFailed {
-                status: "node readiness probe reported not ready".into(),
-            })
-        }
-        Ok(other) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(Error::Io(io::Error::other(format!(
-                "unexpected readiness frame from kleya-noded: {}",
-                other.kind()
-            ))))
-        }
-        Err(e) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(e)
-        }
-    }
 }
 
 fn zstd_reader<'a, R: AsyncRead + Unpin + Send + 'a>(
@@ -1821,7 +1677,7 @@ async fn read_next_node_frame(
     Ok(frame)
 }
 
-async fn read_frame_cancellable(
+pub(crate) async fn read_frame_cancellable(
     ctrl: &mut UnixStream,
     cancel: &CancellationToken,
 ) -> Result<NodeFrame> {

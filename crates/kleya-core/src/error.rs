@@ -92,6 +92,11 @@ pub enum Error {
     )]
     RevokeNotAcknowledged { node: String, reason: String },
 
+    /// A daemon on a Node has another build revision than this host. The reason names both and the
+    /// command that helps.
+    #[error("{reason}")]
+    RevisionMismatch { reason: String },
+
     /// Out-of-process provider or capability plugin returned a structured failure.
     #[error("plugin {plugin} failed ({code}): {message}")]
     PluginFailed {
