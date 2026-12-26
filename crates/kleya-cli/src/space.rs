@@ -59,6 +59,7 @@ use zeroize::Zeroizing;
 
 mod access;
 mod artifact;
+mod author;
 mod exec;
 mod grants;
 mod init;

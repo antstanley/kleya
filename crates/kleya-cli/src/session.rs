@@ -157,6 +157,13 @@ fn parse<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(|_| invalid("invalid provider response"))
 }
 
+/// Name and email address in the global Git settings of the user. `None` unless both can be read.
+pub(crate) fn git_author() -> Option<(String, String)> {
+    let name = providers::global_git_setting("user.name").ok()?;
+    let email = providers::global_git_setting("user.email").ok()?;
+    Some((name, email))
+}
+
 fn fingerprint() -> Result<String> {
     let keys = tool::text(tool::local("ssh-add", &["-l", "-E", "sha256"]))?;
     keys.split_whitespace()

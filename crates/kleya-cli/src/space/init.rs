@@ -5,7 +5,7 @@
 //! store, so that it decides which of two `init` goes on.
 
 use super::{
-    find_trusted_spaced, invoke_spaced_worker, load_space_config_in, map_key_store_arg,
+    author, find_trusted_spaced, invoke_spaced_worker, load_space_config_in, map_key_store_arg,
     map_space_err, map_space_ipc_error, now_unix, output, owner::unexpected, parse_space_name,
     spaces_config_dir,
 };
@@ -20,7 +20,7 @@ use space_core::{
     },
     model::{
         worker::{WorkerRequest, WorkerResponse},
-        AuthorIdentity, KeyEnvelope, KeyId, KeyStoreKind, SpaceConfig, SpaceName, VcsMode,
+        KeyEnvelope, KeyId, KeyStoreKind, SpaceConfig, SpaceName, VcsMode,
     },
 };
 use std::{
@@ -87,6 +87,8 @@ pub(super) async fn run_init(
     output::line(format_args!(
         "initialized space '{name}' (space_id={space_id})"
     ))?;
+    let path = config_path(&dir, name);
+    output::line(author::of_commits(config.author_template.as_ref(), &path))?;
     Ok(0)
 }
 
@@ -104,18 +106,7 @@ fn new_config(
     signer: &HybridSigningKeyPair,
     cfg: &ParsedConfig,
 ) -> Result<SpaceConfig> {
-    let author_template = match (args.author_name, args.author_email) {
-        (Some(author_name), Some(author_email)) => Some(AuthorIdentity {
-            author_name,
-            author_email,
-        }),
-        (None, None) => None,
-        _ => {
-            return Err(Error::ConfigInvalid {
-                reason: "--author-name and --author-email must be provided together".into(),
-            });
-        }
-    };
+    let author_template = author::template_for_init(args.author_name, args.author_email)?;
     Ok(SpaceConfig {
         space_name,
         space_id: signer.space_id(),

@@ -117,6 +117,8 @@ Commits made in a Space reach the other hosts by themselves, usually within a mi
 
 ```bash
 # Initialize and mount an encrypted S3/R2/Tigris/MinIO Space locally (default ~/space/<name>)
+# The last line names the author of commits, from --author-name/--author-email or the user's Git settings. If it says
+# `no author`, ask the user for a name and email and set `author_template` in ~/.config/kleya/spaces/work.json
 kleya space init work --bucket my-kleya-spaces --region eu-west-1
 kleya space mount work --ws main
 kleya space status work --json
