@@ -779,6 +779,9 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
     assert!(env
         .get("GIT_CONFIG_VALUE_2")
         .is_some_and(|v| v.starts_with("key::ssh-ed25519 ")));
+    // The program is that of whoever asks.
+    let program = env.get("GIT_CONFIG_VALUE_3").map(String::as_str);
+    assert_eq!(program, Some("/opt/kleya/bin/kleya"));
 
     // Revoke credentials: GH_TOKEN disappears, S3 grants/current.sealed deleted, replay rejected.
     assert_eq!(

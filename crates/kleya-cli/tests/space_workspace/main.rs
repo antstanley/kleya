@@ -3,12 +3,7 @@
 //!
 //! `space-nfs/tests/support/kernel.rs` says what the tests need.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-#![allow(
-    missing_docs,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic
-)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod host;
 #[path = "../../../space-nfs/tests/support/mod.rs"]

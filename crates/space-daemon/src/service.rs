@@ -575,16 +575,22 @@ impl SpaceDaemon {
         }
     }
 
-    async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
-        // A refresh reads before it waits for the state, and then suspends the Space itself. Who
-        // asks for the state of a lease is not to wait for the state of the Space, which can be
-        // locked while the store is slow to answer.
+    /// End a grant that is over before `request` is looked at.
+    ///
+    /// A refresh reads before it waits for the state, and then suspends the Space itself. Who asks
+    /// for the state of a lease is not to wait for the state of the Space, which can be locked
+    /// while the store is slow to answer.
+    async fn end_grant_before(&self, request: &SpaceIpcRequest) {
         if !matches!(
-            req,
+            request,
             SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
         ) {
             self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         }
+    }
+
+    async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
+        self.end_grant_before(&req).await;
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
