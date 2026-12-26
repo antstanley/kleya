@@ -2,15 +2,15 @@
 
 **Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, core, cli
 
-`kleya launch --backend ec2|fargate|microvm` will place a Node on an EC2 instance, an ECS Fargate task or an AWS Lambda MicroVM. The same `list`, `connect`, `node`, `cap` and `terminate` commands work on all three. EC2 gains a disk size, clear capacity and quota errors, and complete tags. Fargate and MicroVM Nodes prove their identity through a channel that AWS ties to the task or VM, and run without systemd under a small supervisor in `kleyad`. Spaces work on EC2 only. The account resources come from [AWS resource setup and teardown](2026-12-26-aws_resource_setup.md).
+`kleya launch --backend ec2|fargate|microvm` will place a Node on an EC2 instance, an ECS Fargate task or an AWS Lambda MicroVM. The same `list`, `connect`, `node`, `cap` and `terminate` commands work on all three. EC2 gains a disk size, clear capacity and quota errors, and complete tags. Fargate and MicroVM Nodes prove their identity through a channel that AWS ties to the task or VM, and run without systemd under a small supervisor in `kleyad`. Spaces work on EC2. On the other two they stay refused until the separate change `2026-12-26-space_without_mount` ships, which keeps a workspace as a copy on the local disk. The account resources come from [AWS resource setup and teardown](2026-12-26-aws_resource_setup.md).
 
 ---
 
 ## Motivation
 
-A Node is an EC2 instance today. It takes about two minutes to start, and its root disk has the 8 GB of the AMI, which is too small to build a real repository. EC2 on-demand exists as `--market on-demand`, but a launch that AWS refuses for lack of capacity or quota shows as a general provider error.
+A Node is an EC2 instance today. It takes about two minutes to start, and its root disk has the 8 GB of the AMI, which is too small to build a real repository. EC2 on-demand exists as `--market on-demand`, but a launch that AWS refuses for lack of capacity or quota shows as a general provider error. A persistent spot Node cannot be terminated for good: AWS starts another instance for the open spot request.
 
-Fargate needs no instance type and no AMI, and has a separate quota. MicroVMs start from a snapshot in which the tools are already installed. Neither has an instance metadata service with a signed identity, a supervisor, or a way for an operator to log in and read a fingerprint. This change supplies what each lacks and says where a backend cannot do what EC2 does.
+Fargate needs no instance type and no AMI, and has a separate quota. MicroVMs start from a snapshot in which the tools are already installed. Neither has an instance metadata service with a signed identity, a supervisor, or a way for an operator to log in and read a fingerprint. This change supplies what each lacks and says where a backend cannot do what EC2 does. What it says about the behaviour of Fargate and MicroVMs was measured on 2026-12-26 in two regions, unless the text names a document or an [assumption](#assumptions-and-open-questions).
 
 ---
 
@@ -21,11 +21,13 @@ Fargate needs no instance type and no AMI, and has a separate quota. MicroVMs st
 | Node kind | `aws-ec2` | `aws-fargate` | `aws-microvm` |
 | Size (`--instance-type`) | EC2 type, `m8g.xlarge` | `<n>vcpu-<n>gb`, `4vcpu-16gb` | `0.5gb`, `1gb`, `2gb`, `4gb`, `8gb` |
 | Market | `spot`, `on-demand` | `spot` (`FARGATE_SPOT`), `on-demand` | None |
-| Disk | 8–16,384 GiB, default 100 | 21–200 GiB, default 100 | Fixed by size, 128 GB at `8gb` |
+| Disk | 8–16,384 GiB, default 100 | 21–200 GiB, default 100 | Fixed by size: 125 GB at `8gb`, 32 GB at `2gb` |
 | Longest life | Unlimited | Unlimited on-demand | 8 hours |
-| Spaces | Yes | No: AWS allows no mounts | No, until [verified](#assumptions-and-open-questions) |
+| Spaces | Mounted | None yet; later as a [copy](#spaces-as-local-copies) | None yet; later as a [copy](#spaces-as-local-copies) |
+| `sudo` for the development user | Yes | Yes | No: AWS sets `NoNewPrivs` |
+| Direct UDP paths | Yes | Yes | No, relays only |
 | Enrollment | `secret`, `fingerprint` | `attested` | `attested` |
-| Inbound network | None | None | HTTPS endpoint of AWS, by token |
+| Inbound network | None | None | HTTPS endpoint of AWS, by token, to every port |
 | Stop and start again | No | No | No |
 
 ---
@@ -83,11 +85,11 @@ A new section after "Wire protocol":
 
 > ## Backends
 >
-> A provider offers one or more backends: ways to run a Node that share an account and credentials. `NodeProviderInfo.backends` lists them, with the node kind, enrollment modes and markets of each, and whether it can hold a Space. The first enrollment mode is the default. A provider with one kind of machine lists one backend.
+> A provider offers one or more backends: ways to run a Node that share an account and credentials. `NodeProviderInfo.backends` lists them, with the node kind, enrollment modes and markets of each, and how it holds a Space: `mount`, `copy` or `none`. The first enrollment mode is the default. A provider with one kind of machine lists one backend.
 >
 > `kleya` passes `--backend` as `NodeLaunchSpec.backend`, or null for the plugin to use its configured one. Size, market and disk are passed the same way. The plugin, not `kleya`, knows which values a backend takes, and refuses others with `config-invalid` and the list of valid ones. It never ignores a value.
 >
-> `kleya` refuses `--space` and the `spaces` capability for a backend with `spaces: false` before it launches anything. The capability is dropped without an error if it comes from `capabilities.enabled` and not from the command line, and stderr says so.
+> `kleya` refuses `--space` and the `spaces` capability for a backend with `spaces: none` before it launches anything. The capability is dropped without an error if it comes from `capabilities.enabled` and not from the command line, and stderr says so.
 >
 > `ProviderNode` says what a Node is: `backend`, `node_kind`, `instance_type`, `market`, `started_at`, and `expires_at` if the provider will end it by itself. `kleya list` prints them. `kleya` stores the `node_kind` of the reply in `HostBinding` and never infers it.
 >
@@ -125,7 +127,7 @@ Current text:
 
 New text:
 
-> and tags the instance, its volumes, its network interface, a spot request and the security group with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`. `InstanceInitiatedShutdownBehavior` is `terminate`, so an instance that shuts itself down leaves no volume behind.
+> and tags the instance, its volumes, its network interface, a spot request and the security group with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`. For `on-demand` and `one-time` spot, `InstanceInitiatedShutdownBehavior` is `terminate`, so an instance that shuts itself down leaves no volume behind. For `persistent` spot it stays `stop`, because AWS replaces a terminated instance while the request is open. `terminate` therefore cancels the spot request of a Node first and then terminates the instance.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Identity and lookup (Add)
 
@@ -137,7 +139,9 @@ A new section after "Reference AWS provider":
 > |---|---|
 > | `i-` and hexadecimal digits | `ec2` |
 > | 32 lowercase hexadecimal digits: the task ID | `fargate` |
-> | Any other: the MicroVM ID | `microvm` |
+> | `microvm-` and a UUID | `microvm` |
+>
+> Any other form is refused with `config-invalid`.
 >
 > | State | `ec2` | `fargate` (`lastStatus`) | `microvm` |
 > |---|---|---|---|
@@ -149,24 +153,25 @@ A new section after "Reference AWS provider":
 >
 > `wait-running` ends at once with `provider` and the reason that AWS gives if the state is one from which the Node will not start.
 >
-> **What makes a Node managed.** On EC2 it is the tag. A Fargate task is managed if it runs in the `kleya` cluster of setup and its task definition family begins with `kleya-node-`. ECS deletes the tags of a stopped task, so tags supply only the name, and the container override in `DescribeTasks` supplies it afterwards. A MicroVM cannot carry tags or a name. It is managed if it runs from an image that carries kleya's tags, and nothing but `kleya launch` runs those images. Its name is known only to the host that launched it, from its `HostBinding`; other hosts see the ID.
+> **What makes a Node managed.** On EC2 it is the tag. A Fargate task is managed if it runs in the `kleya` cluster of setup and its task definition family begins with `kleya-node-`. The name is in a tag, and also in the container override that `DescribeTasks` returns, because AWS documents that it deletes the tags of a stopped task. A MicroVM cannot carry tags or a name. It is managed if it runs from an image that carries kleya's tags, and nothing but `kleya launch` runs those images. Its name is known only to the host that launched it, from its `HostBinding`; other hosts see the ID.
 >
-> **`list`** reads EC2 with the tag filter, Fargate with `ListTasks` for `RUNNING` in the cluster and `DescribeTasks`, and MicroVMs with `ListMicrovms` for each tagged image. A backend that was never set up has none. If AWS denies access to a backend, the reply names it in `unread`, `kleya` prints that on stderr, and the rest is listed. Any other failure fails the command, so that a missing Node is never taken for a terminated one.
+> **`list`** reads EC2 with the tag filter, Fargate with `ListTasks` for `RUNNING` in the cluster and `DescribeTasks`, and MicroVMs with `ListMicrovms` for each tagged image. It leaves out MicroVMs that are `TERMINATED`, which AWS still returns for half an hour and more. `describe` shows them, with the reason. A backend that was never set up has none. If AWS denies access to a backend, the reply names it in `unread`, `kleya` prints that on stderr, and the rest is listed. Any other failure fails the command, so that a missing Node is never taken for a terminated one.
 >
-> **`find-by-nonce`** uses the client token on EC2 and `startedBy` on Fargate. A MicroVM cannot be found this way, and the answer is empty. A `RunMicrovm` whose reply is lost is repeated with the same client token. A MicroVM that is lost all the same appears in `list` and ends by itself at its time limit.
+> **`find-by-nonce`** uses the client token on EC2 and `startedBy` on Fargate, where it asks for `RUNNING` and for `STOPPED` tasks. A MicroVM cannot be found this way, and the answer is empty. A `RunMicrovm` whose reply is lost is repeated with the same client token and returns the same VM. That answer always says `PENDING`, also for a VM that has ended, so `GetMicrovm` follows. A MicroVM that is lost all the same appears in `list` and ends by itself at its time limit.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Fargate backend (Add)
 
 > ## Fargate backend
 >
-> - **Resources.** [Setup](#aws-resources) with `--backend fargate` creates the ECS cluster `kleya` with the capacity providers `FARGATE` and `FARGATE_SPOT`, the log group `/kleya/fargate/<region>` with a retention of `FARGATE_LOG_RETENTION_DAYS` (7), and the execution role `kleya-fargate-<region>`, which may only create streams and put events in that group. The task has no task role, and therefore no AWS credentials.
-> - **Task definition.** The launch registers it in the family `kleya-node-<arch>`, with kleya's tags and `kleya:digest`, the `BLAKE3` of its content. If the newest revision has the same digest, it is used again. It has one container `node`, `initProcessEnabled`, a stop timeout of 120 seconds, and the log driver `awslogs` with the stream prefix `kleya`.
-> - **Image.** `public.ecr.aws/amazonlinux/amazonlinux:2023`, unless `fargate.image` names another image based on Amazon Linux 2023. Nobody builds or hosts an image for kleya. The container's command is the [start script](../../05-bootstrap-rendering.md#containers), which installs the development environment of the EC2 bootstrap and the pinned binaries at every start. That takes minutes of billed time. With `fargate.image` the script leaves the development environment to that image and installs only what kleya needs.
+> - **Resources.** [Setup](#aws-resources) with `--backend fargate` creates the ECS cluster `kleya` with the capacity providers `FARGATE` and `FARGATE_SPOT`, the log group `/kleya/fargate/<region>` with a retention of `FARGATE_LOG_RETENTION_DAYS` (7), and the execution role `kleya-fargate-<region>`, which may only create streams and put events in that group. The task has no task role, and therefore no AWS credentials. The launch checks kleya's tags on the cluster, the log group and the role before it uses them.
+> - **Task definition.** The launch registers it in the family `kleya-node-<arch>`, with kleya's tags. If the newest revision is equal in every field that kleya sets, it is used again. The plugin compares the fields themselves and not a digest in a tag, which anyone who may register a revision could copy. It has one container `node`, `initProcessEnabled`, a stop timeout of 120 seconds, and the log driver `awslogs` with the stream prefix `kleya`.
+> - **Image.** `public.ecr.aws/amazonlinux/amazonlinux:2023`, unless `fargate.image` names another image based on Amazon Linux 2023. Nobody builds or hosts an image for kleya. The container's command is the [start script](../../05-bootstrap-rendering.md#containers), which installs the development environment of the EC2 bootstrap and the pinned binaries at every start. That takes about a minute for the packages, and the task is billed for it. With `fargate.image` the script leaves the development environment to that image and installs only what kleya needs.
 > - **Run.** `RunTask` with the size, `ephemeralStorage` and public configuration as overrides, `launch_nonce` as `clientToken` and `startedBy`, a public address in a public subnet, and the zero-ingress `kleya-service` group. Any entry in `failures` is an error although the call succeeded.
 > - **Size.** The vCPU and memory pairs that Fargate documents, from `0.25vcpu-0.5gb` to `32vcpu-244gb`. The default quota of a new account is 6 vCPU for each market, which one default Node of 4 vCPU nearly fills.
+> - **Rights inside.** The container starts as root with the default capabilities of ECS. `sudo` works.
 > - **Spot.** AWS sends `SIGTERM` two minutes before it takes the task. The supervisor stops the daemons, and the Node is gone. There is no fallback to on-demand.
-> - **No Spaces.** Fargate gives a container neither `CAP_SYS_ADMIN` nor a privileged mode, so nothing can be mounted there, neither the loopback NFS server of Spaces nor FUSE. `kleya node copy` and Git remotes move files instead. `kleya launch --backend fargate --space …` exits `2` and names `--backend ec2`.
-> - **Terminate.** `StopTask`. The task stays visible for about an hour as `terminated`.
+> - **Spaces.** The `spaces` field of the backend is `none`. Fargate gives a container neither `CAP_SYS_ADMIN` nor `/dev/fuse`, so nothing can be mounted there. `kleya node copy` and Git remotes move files instead. `kleya launch --backend fargate --space …` exits `2` and names `--backend ec2`.
+> - **Terminate.** `StopTask`. AWS shows the task as `STOPPED` for about an hour. `list` leaves it out.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → MicroVM backend (Add)
 
@@ -176,19 +181,22 @@ A new section after "Reference AWS provider":
 >
 >   | Resource | Name | Content |
 >   |---|---|---|
->   | S3 bucket | `kleya-artifacts-<region>-<hash>` | The build archives. Same settings as the Space bucket. Belongs to kleya alone, so teardown empties and deletes it |
->   | Build role | `kleya-microvm-build-<region>` | Read the archives, write build logs |
->   | Execution role | `kleya-microvm-<region>` | No permission. It exists so that a Node never runs with the build role |
->   | Image | `kleya-node-<size>-<arch>` | One for each size in `microvm.sizes`, with kleya's tags and `kleya:digest` |
+>   | S3 bucket | `kleya-artifacts-<region>-<hash>` | The build archives. Same settings as the Space bucket, but without versions. Belongs to kleya alone, so teardown empties and deletes it |
+>   | Build role | `kleya-microvm-build-<region>` | `s3:GetObject` on the archives, and streams and events in the log groups `/aws/lambda-microvms/kleya-node-*` |
+>   | Execution role | `kleya-microvm-<region>` | No permission. A Node gets valid credentials of this role, with which AWS allows it nothing but `sts:GetCallerIdentity`. Made before the image, so that a launch never meets a role that is too new |
+>   | Image | `kleya-node-<size>-<arch>` | One for each size in `microvm.sizes`, with kleya's tags |
 >
 > - **Who builds the image.** Lambda does, in the operator's account, from a zip with a `Dockerfile` and the [install script](../../05-bootstrap-rendering.md#containers). The container base is `public.ecr.aws/lambda/microvms:al2023-minimal`, whose OpenSSL is safe to snapshot. A build takes minutes, and setup waits for it with `pending` answers. Size, architecture and capabilities are fixed in the image.
-> - **When it is out of date.** `kleya:digest` covers the archive, the size, the architecture and the hooks. It is set only when the build has succeeded. A launch whose digest differs, for example after `kleya update`, is refused with `config-invalid` and names the setup command. Setup then builds a new version. It also does so when the Lambda base image version is no longer `AVAILABLE`. It deletes versions beyond the newest `MICROVM_IMAGE_VERSIONS_KEPT` (3) from which no VM runs.
-> - **Nothing unique in the snapshot.** Every VM of an image starts with the same memory and disk. While the image is built, only `kleya-enroll-aws identify` runs. No key, nonce or random value is made before `/run`, and every daemon starts after it.
-> - **Run.** `RunMicrovm` with the image version that the digest was checked for, the execution role, `launch_nonce` as `clientToken`, `HTTP_INGRESS`, `INTERNET_EGRESS`, runtime logging off, and the public configuration as `runHookPayload`.
+> - **Which version.** The archive has the object key `images/<digest>.zip`. `<digest>` is the `BLAKE3` of its content, the size, the architecture, the hooks and the roles. AWS keeps the location of the archive in each image version, so a version shows what it was built from and no tag can disagree with it. A launch computes the digest and takes the newest version with that key that is `SUCCESSFUL` and `ACTIVE`. Without one it answers `config-invalid` and names the setup command, for example after `kleya update`. Operators with two versions of kleya can share an account in this way.
+> - **Building.** Setup builds a version if none has the digest, or if the Lambda base image version of the newest one is no longer `AVAILABLE`. A build of the same digest that already runs is waited for. A failed one is a failed step, with the reason from AWS and the name of the build log, and the next setup builds again. Setup keeps the newest `MICROVM_IMAGE_VERSIONS_KEPT` (3) versions and deletes older ones from which no VM runs, and each archive that no version uses any more.
+> - **Nothing unique in the snapshot.** Every VM of an image starts with the same memory and disk. While the image is built, only `kleya-enroll-aws identify` runs. No key, nonce or random value is made before `/run`, `/etc/machine-id` is emptied at the end of the installation, and every daemon starts after `/run`. Nothing asks AWS for credentials during the build: they would be those of the build role, and a request in flight can keep them beyond the snapshot.
+> - **Run.** `RunMicrovm` with the ARN of the image, the version chosen above, the execution role, `launch_nonce` as `clientToken`, `HTTP_INGRESS`, `INTERNET_EGRESS`, runtime logging off, and the public configuration as `runHookPayload`. If AWS cannot assume the role, the call still succeeds and the VM is `TERMINATED` at once. `wait-running` then fails with the reason that `GetMicrovm` gives. A new launch has a new nonce.
 > - **Not suspended.** AWS counts only traffic through its endpoint as activity, and a Node has none there. The idle policy therefore sets `maxIdleDurationSeconds` to 28,800, the longest life of a VM, `suspendedDurationSeconds` to 0 and `autoResumeEnabled` to false. kleya never suspends a Node.
+> - **Rights inside.** AWS sets `NoNewPrivs` for every process, so `sudo` cannot work and the development user never becomes root. The supervisor starts as root and gives its rights up for each unit. System packages have to be in the image. The image asks for no additional capabilities.
+> - **Network.** The managed connector lets no UDP out. Connections use the relays of `iroh` over HTTPS.
 > - **Eight hours.** AWS ends the VM after `microvm.max_duration_seconds`, at most and by default 28,800, whatever runs on it. Its disk is lost. `kleya launch` and `kleya list` show when. Nothing extends it.
-> - **Burst.** The size is the baseline. AWS lets the VM use up to four times that and bills what is used above it.
-> - **No Spaces.** The `spaces` field of the backend is false.
+> - **Burst.** The size is the baseline. AWS lets the VM use up to four times that and bills what is used above it. Programs in the VM see the larger numbers.
+> - **Spaces.** The `spaces` field of the backend is `none`. The kernel has no NFSv3 client. `--space` exits `2` as on Fargate.
 > - **Terminate.** `TerminateMicrovm`.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Capacity and quota (Add)
@@ -214,21 +222,26 @@ New text:
 
 Added after "Permissions of the operator":
 
-> The trust policies of the execution and build roles name `ecs-tasks.<dns-suffix>` or `lambda.<dns-suffix>` and require `aws:SourceAccount`. `iam:PassRole` for each role is limited to that service.
+> The trust policies name `ecs-tasks.amazonaws.com` for the Fargate role and `lambda.amazonaws.com` for the two MicroVM roles, and require `aws:SourceAccount`. Those of the MicroVM roles also require that `aws:SourceArn` matches `arn:<partition>:lambda:<region>:<account>:microvm-image:kleya-node-*`. `iam:PassRole` is limited to the one role and service.
+>
+> The policies limit ECS actions to the cluster `kleya` by resource or `ecs:cluster`, task definitions to the family `kleya-node-*`, logs to the groups named above, and MicroVM actions to the images `kleya-node-*`. `ecs:DescribeTaskDefinition`, `lambda:ListMicrovms`, `lambda:ListMicrovmImages`, `lambda:ListManagedMicrovmImages`, `lambda:PassNetworkConnector` and `lambda:CreateMicrovmImage` know no resource and stand alone.
 >
 > | Backend | Further actions to launch, list and terminate | Further actions to set up and tear down |
 > |---|---|---|
-> | `fargate` | `ecs:RunTask`, `ecs:StopTask`, `ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:DescribeClusters`, `ecs:RegisterTaskDefinition`, `ecs:DescribeTaskDefinition`, `ecs:TagResource`, `iam:PassRole`, `logs:GetLogEvents` | `ecs:CreateCluster`, `ecs:PutClusterCapacityProviders`, `ecs:DeleteCluster`, `ecs:ListTaskDefinitions`, `ecs:DeregisterTaskDefinition`, `ecs:DeleteTaskDefinitions`, `logs:CreateLogGroup`, `logs:PutRetentionPolicy`, `logs:TagResource`, `logs:DescribeLogGroups`, `logs:DeleteLogGroup`, `iam:CreateServiceLinkedRole` for ECS |
-> | `microvm` | `lambda:RunMicrovm`, `lambda:GetMicrovm`, `lambda:ListMicrovms`, `lambda:TerminateMicrovm`, `lambda:CreateMicrovmAuthToken`, `lambda:PassNetworkConnector`, `lambda:GetMicrovmImage`, `lambda:ListMicrovmImages`, `lambda:ListTags`, `iam:PassRole` | `lambda:CreateMicrovmImage`, `lambda:UpdateMicrovmImage`, `lambda:DeleteMicrovmImage`, `lambda:ListMicrovmImageVersions`, `lambda:DeleteMicrovmImageVersion`, `lambda:ListManagedMicrovmImageVersions`, `lambda:TagResource`, `s3:PutObject`, `s3:DeleteObject` on the artifact bucket |
+> | `ec2` | `ec2:CancelSpotInstanceRequests` on requests with kleya's tag | — |
+> | `fargate` | The `ec2:Describe*` and security group actions of `ec2`, `ecs:RunTask`, `ecs:StopTask`, `ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:DescribeClusters`, `ecs:RegisterTaskDefinition`, `ecs:DescribeTaskDefinition`, `ecs:TagResource`, `iam:GetRole`, `iam:PassRole`, `logs:DescribeLogGroups`, `logs:ListTagsForResource`, `logs:GetLogEvents` | `ecs:CreateCluster`, `ecs:PutClusterCapacityProviders`, `ecs:DeleteCluster`, `ecs:ListTaskDefinitions`, `ecs:DeregisterTaskDefinition`, `ecs:DeleteTaskDefinitions`, `logs:CreateLogGroup`, `logs:PutRetentionPolicy`, `logs:TagResource`, `logs:DescribeLogGroups`, `logs:DeleteLogGroup`, `iam:CreateServiceLinkedRole` for ECS |
+> | `microvm` | `lambda:RunMicrovm`, `lambda:GetMicrovm`, `lambda:ListMicrovms`, `lambda:TerminateMicrovm`, `lambda:CreateMicrovmAuthToken`, `lambda:PassNetworkConnector`, `lambda:GetMicrovmImage`, `lambda:GetMicrovmImageVersion`, `lambda:ListMicrovmImages`, `lambda:ListMicrovmImageVersions`, `lambda:ListTags`, `iam:GetRole`, `iam:PassRole` | `lambda:CreateMicrovmImage`, `lambda:UpdateMicrovmImage`, `lambda:DeleteMicrovmImage`, `lambda:DeleteMicrovmImageVersion`, `lambda:ListManagedMicrovmImages`, `lambda:ListManagedMicrovmImageVersions`, `lambda:TagResource`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on the artifact bucket, `logs:DescribeLogGroups`, `logs:DeleteLogGroup` for the build logs |
+>
+> Everyone with the launch policy of a backend can start any program under the roles of that backend. For Fargate this includes writing to the log streams of other tasks, because the role can be passed as a task role too. Operators who launch in one account therefore trust each other, as they do with `secret`, where each of them may terminate or replace the others' Nodes.
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Decisions (Add)
 
 > - *Backends inside one provider.* **`--backend` on `aws`, not providers `aws-fargate` and `aws-microvm`.** They share the account, the configuration, the setup and the list. Three plugins would show three lists and triple the release binaries.
 > - *`--instance-type` names the size on every backend.* **No second flag.** The value has the form that the backend uses, and a wrong form is refused with examples.
 > - *No image of our own for Fargate.* **Install at start.** A published image would need a registry account, a build for each release and architecture, and trust in one more channel. A private one needs a builder in the operator's account, which Fargate does not have.
-> - *One MicroVM image for each size.* **Lambda fixes the size when it builds.** The default is the largest size, because it is the only one with 128 GB of disk.
-> - *No VPC connector.* **MicroVMs use the internet egress of AWS.** A connector needs subnets, a role, addresses that cost money while idle and about ten minutes to create. Relays over HTTPS work without one.
-> - *Refuse Spaces where they cannot work.* **No partial Space on Fargate.** A read-only copy or an export without a mount would be another product with the same name.
+> - *One MicroVM image for each size.* **Lambda fixes the size when it builds.** The default is the largest size, because it has the most disk.
+> - *No VPC connector.* **MicroVMs use the internet egress of AWS.** A connector needs subnets, a role, addresses that cost money while idle and about ten minutes to create. Relays over HTTPS work without one. A connector gives UDP behind a symmetric NAT, which rarely leads to a direct path.
+> - *No Spaces without a mount yet.* **`none` until local copies exist.** The field already has the value `copy` for them.
 > - *No prices in the program.* **`kleya` shows what is billed, not what it costs.** `--dry-run` prints size, market, disk and end time. Prices differ by region and change, and a wrong figure is worse than none. `docs/nodes.md` has a dated table and links to the price lists.
 
 ### `nodes/specs/00-overview.md` → Goals (Modify)
@@ -267,14 +280,28 @@ A new section after "One-shot workload enrollment helper":
 >
 > | Backend | Identity (step 2) | Channel (steps 3 and 4) | Why it belongs to this Node |
 > |---|---|---|---|
-> | `aws-fargate` | Task metadata endpoint | First valid line of the log stream `kleya/node/<task-id>` | ECS names the stream. Only the execution role can write to it, and containers cannot get its credentials |
+> | `aws-fargate` | Task metadata endpoint | First valid line of the log stream `kleya/node/<task-id>` | ECS names the stream after the task. Containers cannot choose it and cannot get the credentials of the execution role that writes it |
 > | `aws-microvm` | `microvmId` in the `/run` hook | `GET /kleya/attestation` on port `MICROVM_ATTEST_PORT` (8476), through the HTTPS endpoint of the VM | AWS routes the endpoint, and the token is valid for this VM and this port only |
 >
-> **What this proves, and to whom.** The controller learns that AWS delivered the fingerprint from the task or VM that its own credentials started. It does not trust the network, other Nodes, or other tasks. It does trust AWS, as `secret` does. Someone who can write to the log group as an administrator of the account, or who can replace the task, could name another fingerprint; an administrator could equally change the key policy of `secret`. Nothing in the exchange is secret, so nothing can leak from the task definition, the overrides, the log or the run payload.
+> The plugin accepts an endpoint only if its host ends in `.lambda-microvm.<region>.on.aws`, over TLS with public roots, and follows no redirect. The certificate is the same for all VMs. The host name and the token select this one.
 >
-> **What it does not do.** Unlike `secret`, it needs no key and no role on the Node. The fingerprint is read before any program of the operator runs. A later line in the log, or a later program on port 8476, is never read.
+> **What this proves, and to whom.** The controller learns that AWS delivered the fingerprint from the task or VM that its own credentials started. The handshake after it is bound to that fingerprint: the Node has to prove that it holds both private keys behind it, and its `Hello` has to carry the `host_id` and `nonce` of this launch. An answer from another Node therefore fails, even if it copied a genuine attestation. The controller does not trust the network, other Nodes, or other tasks. It does trust AWS, as `secret` does.
 >
-> **On a MicroVM the endpoint stays open.** AWS has no way to change it while the VM runs. Whoever may call `lambda:CreateMicrovmAuthToken` for it can reach any port on which a program listens, on all addresses. This is the one Node without a closed inbound side. The program behind the hooks and the one on port 8476 end when they are no longer needed. `docs/nodes.md` tells operators to bind servers to `127.0.0.1`.
+> **Who could answer in place of the Node.**
+>
+> | Who | Can it name another fingerprint? |
+> |---|---|
+> | Another Node, also a hostile one | No. A Fargate task has no credentials, a MicroVM has some without permissions, and neither can reach the channel of another |
+> | A package or image that runs before the attestation | Yes, but it has root on the Node by then and could as well take the real keys. The same holds on EC2. The base images, the package sources and `fargate.image` are trusted |
+> | A program that the operator starts later | No. The first valid line counts, the plugin reads once, and no program of the operator runs before pairing |
+> | Someone who may launch in the account | On Fargate yes, because the policy to launch lets them write to the log group through a task of their own. See [permissions](../../nodes/specs/05-compute-provider-plugins.md#permissions-of-the-operator) |
+> | An administrator of the account | Yes, as with `secret`, where they can change the key policy |
+>
+> Nothing in the exchange is secret, so nothing can leak from the task definition, the overrides, the log or the run payload. Unlike `secret`, it needs no key and no rights for the Node.
+>
+> **If it does not succeed.** Lines that do not parse, are too long, or carry another `host_id` or `nonce` are skipped. After `ATTEST_SECONDS_MAX` (900) `attest` answers `timeout`, and `kleya launch` exits with `NodeWaitTimeout` (6). If the Node ends first, it answers `provider` with the reason from AWS, which is exit `70`. A Node that still runs goes on running and costing money, and the message names it. `kleya node enroll HANDLE` tries again while the Node publishes, which is 900 seconds from its start. After that, only `kleya terminate` and a new launch help.
+>
+> **On a MicroVM the endpoint stays open.** AWS has no way to change it while the VM runs. Whoever may call `lambda:CreateMicrovmAuthToken` for the image can reach every port on which a program in the VM listens, **also one that is bound to `127.0.0.1`**. To the program the request seems to come from `127.0.0.1`. A development server, a debugger or a database without a password is therefore open to everyone with that right, and to nobody else. The daemons of kleya listen on Unix sockets and authenticated `iroh` connections only. The program behind the hooks and the one on port 8476 end when they are no longer needed. `docs/nodes.md` and the skill tell operators and agents to use a Unix socket or a password for servers on a MicroVM.
 
 ### `core/specs/01-identity-and-enrollment.md` → One-shot workload enrollment helper (`enroll-provider/v1`) (Modify)
 
@@ -285,10 +312,10 @@ Current text:
 New text:
 
 > Run with the single argument `--version` it prints its name and version and exits without reading stdin. On Fargate and MicroVM Nodes the same binary has two other commands, which use neither the SDK nor credentials:
->   - `kleya-enroll-aws identify --backend fargate|microvm` runs once as root before the daemons. On Fargate it reads `${ECS_CONTAINER_METADATA_URI_V4}/task`. On a MicroVM it listens on `MICROVM_HOOK_PORT` (9000), answers `/ready` with 200, waits for `/run`, writes the files, answers 200 and exits. It accepts one `/run`.
+>   - `kleya-enroll-aws identify --backend fargate|microvm` runs once as root before the daemons. On Fargate it reads `${ECS_CONTAINER_METADATA_URI_V4}/task`. On a MicroVM it listens on `MICROVM_HOOK_PORT` (9000), answers `/ready` with 200, waits for `/run`, takes the MicroVM ID from its body, writes the files and a new `/etc/machine-id`, answers 200 and exits. It accepts one `/run`. A body that is too large, does not parse or lacks a field gets 400 and ends the command with a failure, so the Node never starts. AWS lets no request through the endpoint before `/run` has succeeded.
 >   - `kleya-enroll-aws attest --backend fargate|microvm` runs as the development user once `kleyad` has an identity. On Fargate it prints the line every `ATTEST_REPEAT_SECONDS` (10), because the log driver may drop lines. On a MicroVM it serves it. It exits when `binding.json` is `paired`, or after `ATTEST_SECONDS_MAX` (900).
 
-### `core/specs/01-identity-and-enrollment.md` → Decisions (Modify)
+### `core/specs/01-identity-and-enrollment.md` → Assumptions and open questions (Modify)
 
 Current text:
 
@@ -300,7 +327,7 @@ New text:
 
 A new Decision:
 
-> - *Attest the fingerprint; do not seal a secret.* **Fargate and MicroVMs use a public value on a channel that AWS ties to the workload.** KMS has no condition key for a task or a MicroVM. With one role for all Nodes, any of them could open an envelope meant for another. A policy on `aws:userid` would rest on session names that AWS does not document, and a role for each launch would give everyone who launches the right to create roles.
+> - *Attest the fingerprint; do not seal a secret.* **Fargate and MicroVMs use a public value on a channel that AWS ties to the workload.** KMS has no condition key for a task or a MicroVM. With one role for all Nodes, any of them could open an envelope meant for another. A policy on `aws:userid` worked in a test, but would rest on session names that AWS does not document and cuts short for a MicroVM, and a role for each launch would give everyone who launches the right to create roles.
 
 ### `core/specs/04-supervision-and-updates.md` → Supervision without systemd (Add)
 
@@ -310,17 +337,20 @@ A new section after "Independent unit topology":
 >
 > Containers on Fargate and MicroVMs have no systemd. There `kleyad supervise --config /etc/kleya/supervise.json` runs the units:
 >
-> - It starts as root and runs each unit as the account that the configuration names. The file must belong to root and be writable by nobody else. The units are `kleyad`, `kleya-noded` and, until pairing, `kleya-attest`.
+> - It starts as root from a copy of `kleyad` at `/usr/local/libexec/kleya/kleyad`, which belongs to root. The binaries in `/opt/kleya/bin` belong to the development user, because `kleyad` replaces them, so root must never run one. An update pushed to the Node does not change the copy. A new launch does.
+> - It runs each unit as the account that the configuration names, without supplementary groups and with an empty environment apart from `HOME`, `USER`, `PATH` and what the unit sets. The configuration and its directory must belong to root and be writable by nobody else. Otherwise the supervisor refuses to start. The units are, in the order of their start, `kleyad`, `kleya-noded` and, until pairing, `kleya-attest`. `kleyad-restore` and `kleyad-unconfirmed` run as the account of their unit.
 > - A unit that ends with a failure is started again after `SUPERVISE_RESTART_SECONDS` (5), as `Restart=on-failure` does. Before `kleyad` starts it runs `kleyad-restore`, and after each stop `kleyad-unconfirmed`. Updates, probation and rollback therefore work as on EC2.
-> - It listens on `/run/kleya/supervise.sock`, which only the development user can open. `kleyad serve --system-node --supervisor` restarts units and asks for their state there, instead of through `sudo systemctl`. Only units in the configuration can be named. `EnableCapability` for `nodes` succeeds. `DisableCapability` is refused with `io`.
-> - On `SIGTERM` it stops the units in reverse order, waits up to `SUPERVISE_STOP_SECONDS` (90) for all of them, then ends what is left and exits. AWS sends it when it ends a task.
+> - It listens on `/run/kleya-supervise/supervise.sock`, in a directory of mode `0700` that belongs to the development user. `kleyad serve --system-node --supervisor` restarts units and asks for their state there, instead of through `sudo systemctl`. Each connection carries one `SuperviseRequest` and one `SuperviseReply`, each a line of JSON of at most `SUPERVISE_LINE_BYTES_MAX` (1,024) bytes. A line that is longer, late by `SUPERVISE_IO_SECONDS` (5) or not valid closes the connection. Only units in the configuration can be named, and no request carries a command, a path or an account. A program of the development user can therefore restart daemons, as it can on EC2, and nothing more. `restart` answers when the unit runs again or could not be started.
+> - `EnableCapability` for `nodes` succeeds. `DisableCapability` is refused with `io`.
+> - It writes what each unit prints to `/var/log/kleya/<unit>.log`, with one older file beside it, each of at most `SUPERVISE_LOG_BYTES_MAX` (10 MiB). Only a unit with `output: inherit` writes to the output of the container. That is `kleya-attest` on Fargate, so no log of a daemon reaches CloudWatch.
+> - On `SIGTERM` it stops `kleya-attest`, `kleya-noded` and `kleyad`, one after the other. Each unit has its `stop_seconds`, 10 for these three, and is killed after that. The sum may not exceed `SUPERVISE_STOP_SECONDS_MAX` (110), or the configuration is refused. ECS waits 120 seconds. A MicroVM ends without a signal, and these units need none.
 > - If it is process 1, it runs itself as a child and collects the exit status of orphaned processes.
 >
-> Two things that systemd does are missing. A unit has no memory limit of its own, and processes that a killed `kleya-noded` leaves behind go on until they end or the Node does.
+> Two things that systemd does are missing. A unit has no memory limit of its own, and processes that a killed `kleya-noded` leaves behind go on until they end or the Node does. The files under `/var/log/kleya` are the only log.
 
 ### `core/specs/04-supervision-and-updates.md` → Decisions (Add)
 
-> - *A supervisor in `kleyad`.* **No systemd in the container, and no further binary.** systemd needs cgroup and mount rights that Fargate does not give. A shell loop could not answer requests or keep the rollback rules. `kleyad` is on every Node already, and the code has no cloud SDK.
+> - *A supervisor in `kleyad`.* **No systemd in the container, and no further binary.** systemd needs cgroup and mount rights that Fargate does not give. It does run on a MicroVM, but only with all capabilities, and one way for both backends is less to build and to test. A shell loop could not answer requests or keep the rollback rules. `kleyad` is on every Node already, and the code has no cloud SDK.
 
 ### `cli/specs/03-provisioning-and-orchestration.md` → Cross-capability workflows (Modify)
 
@@ -401,7 +431,7 @@ A new section after "Template body":
 >
 > Fargate and MicroVM Nodes use the same assets without systemd, `cloud-init` or the SSH units. `kleya-node-aws` renders two scripts:
 >
-> - **Install**, as root: the packages, the account `ec2-user` with the `sudo` rights of the EC2 image, the [development environment](#template-body) unless `fargate.image` is set, the pinned binaries including `kleya-enroll-aws`, `kleyad-restore`, `kleyad-unconfirmed`, and `supervise.json`.
+> - **Install**, as root: the packages, after `microdnf swap -y microdnf-dnf dnf` where only `microdnf` exists, the account `ec2-user` with the `sudo` rights of the EC2 image, the [development environment](#template-body) unless `fargate.image` is set, without its lines for SSH, the pinned binaries including `kleya-enroll-aws`, the copy of `kleyad` for the supervisor, `kleyad-restore`, `kleyad-unconfirmed`, and `supervise.json`.
 > - **Start**: `kleya-enroll-aws identify`, then `exec kleyad supervise`.
 >
 > On Fargate the container's command runs both. A failed installation ends the container, so the task stops with that status and never enrolls. On a MicroVM the `Dockerfile` runs the first, and the second is the `ENTRYPOINT`.
@@ -430,7 +460,7 @@ New text:
 
 Added at the end of that paragraph:
 
-> With `attested`, `kleya` then asks the plugin for the fingerprint, within the readiness budget, and enrolls with it. `--no-wait-bootstrap` still waits for that, because only the plugin of this launch can read it. If the wait is interrupted, `kleya node enroll HANDLE` without `--fingerprint` asks again while the Node still publishes it.
+> With `attested`, `kleya` then asks the plugin for the fingerprint, within the readiness budget, and enrolls with it. `--no-wait-bootstrap` still waits for that, because the Node publishes it only for a limited time. If the wait is interrupted, `kleya node enroll HANDLE` without `--fingerprint` asks again while the Node still publishes it. It does so only for a binding that is still pending.
 
 ### `07-error-model.md` → Exit-code mapping (Modify)
 
@@ -450,9 +480,9 @@ New text:
 
 ### `08-testing.md` → Regression coverage (Add)
 
-> - Exercise each AWS backend through `node-provider/v1` against a fake that rejects unexpected calls: launch, a lost reply, `failures` in a successful `RunTask`, every state of the table, capacity and quota errors, `list` with one backend denied, and terminate. Check that a value which a backend does not take is refused.
+> - Exercise each AWS backend through `node-provider/v1` against a fake that rejects unexpected calls: launch, a lost reply, `failures` in a successful `RunTask`, every state of the table, a MicroVM that ends because its role cannot be assumed, a replayed token of a MicroVM that has ended, capacity and quota errors, `list` with one backend denied, and terminate. Check that a value which a backend does not take is refused.
 > - Exercise attested enrollment with real daemons: `identify` and `attest` against a local metadata server and a local hook client, then a handshake over loopback. Refuse an attestation with another `host_id` or `nonce`, a second `/run`, and a Node whose keys do not match the fingerprint.
-> - Exercise `kleyad supervise` in a container without systemd: restart after a crash, an update that is confirmed, one that is rolled back, `SIGTERM`, orphaned processes as process 1, and a configuration that others can write.
+> - Exercise `kleyad supervise` in a container without systemd: restart after a crash, an update that is confirmed, one that is rolled back, `SIGTERM`, orphaned processes as process 1, a configuration that others can write, a request for an unknown unit, a line that is too long, a full log, and stop times that add up to 110 and 111 seconds. Check that no program of the development user can make the supervisor run a file that the user may write as root.
 
 ### `00-overview.md` → Non-goals (Modify)
 
@@ -506,7 +536,7 @@ New text:
           "items": { "$ref": "#/$defs/EnrollmentMode" }
         },
         "markets": { "type": "array", "uniqueItems": true, "items": { "enum": ["spot", "on-demand"] } },
-        "spaces": { "type": "boolean" }
+        "spaces": { "enum": ["mount", "copy", "none"] }
       }
     },
     "NodeProviderInfo": {
@@ -675,8 +705,30 @@ New text:
         "fingerprint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
       }
     },
+    "SuperviseRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "action", "unit"],
+      "properties": {
+        "version": { "const": 1 },
+        "action": { "enum": ["state", "restart"] },
+        "unit": { "type": "string", "pattern": "^kleya[a-z0-9-]{0,31}$" }
+      }
+    },
+    "SuperviseReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "state"],
+      "properties": {
+        "version": { "const": 1 },
+        "state": {
+          "enum": ["running", "waiting", "stopped", "unknown-unit", "failed"],
+          "description": "waiting: started again after a failure. failed: a restart did not succeed."
+        }
+      }
+    },
     "SuperviseConfig": {
-      "description": "/etc/kleya/supervise.json. Moves to the core schema on merge.",
+      "description": "/etc/kleya/supervise.json. On merge, the three Supervise definitions move to the core schema.",
       "type": "object",
       "additionalProperties": false,
       "required": ["version", "units"],
@@ -690,12 +742,14 @@ New text:
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "user", "argv", "restart"],
+            "required": ["name", "user", "argv", "restart", "stop_seconds", "output"],
             "properties": {
               "name": { "type": "string", "pattern": "^kleya[a-z0-9-]{0,31}$" },
               "user": { "type": "string", "pattern": "^[a-z_][a-z0-9_-]{0,31}$" },
               "argv": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "type": "string", "maxLength": 4096 } },
               "restart": { "enum": ["on-failure", "never"] },
+              "stop_seconds": { "type": "integer", "minimum": 1, "maximum": 90 },
+              "output": { "enum": ["log", "inherit"] },
               "pre_start": { "type": ["string", "null"], "pattern": "^/" },
               "post_stop": { "type": ["string", "null"], "pattern": "^/" }
             }
@@ -732,9 +786,13 @@ The provider error codes gain `capacity` and `quota`. `HostBinding` keeps its sh
 | `ATTEST_SECONDS_MAX`, `ATTEST_REPEAT_SECONDS` | 900, 10 | Readiness budget; at most 90 lines |
 | `ATTESTATION_BYTES_MAX` | 1,024 | Bound on what the plugin reads as one attestation |
 | `ATTEST_LOG_EVENTS_MAX` | 10,000 | Bound on the log that the plugin searches |
-| `SUPERVISE_RESTART_SECONDS`, `SUPERVISE_STOP_SECONDS` | 5, 90 | As the units on EC2; below the 120 seconds that ECS waits |
+| `SUPERVISE_RESTART_SECONDS` | 5 | As the units on EC2 |
+| `SUPERVISE_STOP_SECONDS_MAX` | 110 | Three units of 10 seconds and 90 for a Space; below the 120 seconds that ECS waits |
+| `SUPERVISE_LINE_BYTES_MAX`, `SUPERVISE_IO_SECONDS` | 1,024, 5 | One request on the socket |
+| `SUPERVISE_LOG_BYTES_MAX` | 10 MiB | Twice for each unit |
+| `ATTEST_POLL_SECONDS` | 2 | A first log line was readable after 9 seconds |
 
-Compile-time assertions tie `SUPERVISE_STOP_SECONDS` to the stop timeout, `MICROVM_TOKEN_MINUTES` to `ATTEST_SECONDS_MAX`, and `FARGATE_SCRIPT_BYTES_MAX` to 65,536.
+Compile-time assertions tie `SUPERVISE_STOP_SECONDS_MAX` to the stop timeout, `MICROVM_TOKEN_MINUTES` to `ATTEST_SECONDS_MAX`, and `FARGATE_SCRIPT_BYTES_MAX` to 65,536.
 
 **Plugin structure.** `AwsBackend` in `rpc.rs` resolves the backend and delegates to a `ComputeBackend` trait with one implementation each in `ec2.rs`, `fargate.rs` and `microvm.rs`. EC2 moves behind the trait without a change of behaviour in the first PR.
 
@@ -742,14 +800,36 @@ Compile-time assertions tie `SUPERVISE_STOP_SECONDS` to the stop timeout, `MICRO
 
 **MicroVM calls.**
 
-- Repeat `RunMicrovm` for up to 90 seconds with the same token on 429, 500 and 502–504. A new image version can answer that way at first.
-- `endpoint` may come with or without `https://`. Accept both, and no host outside `.on.aws`.
+- Repeat `RunMicrovm` for up to 90 seconds with the same token on 429, 500 and 502–504. A new image version can answer that way at first. `InsufficientCapacityException` also has status 500 and is not repeated, so the plugin looks at the name of the error first.
+- A token works once and for all: after the VM has ended, it still returns that VM. Only a new launch, with a new nonce, starts another.
+- `endpoint` may come with or without `https://`. Accept both, and only the host suffix given under [attested fingerprints](#proposed-changes).
+- Until a program listens, the endpoint answers 502, which `attest` takes as "not yet". A 403 is an error. The headers are `X-aws-proxy-auth` and `X-aws-proxy-port`.
 - The `/run` hook does not wait for `kleyad`. It must answer within 60 seconds, and AWS opens the endpoint only after it has.
 - `ProviderNodeId` allows 128 characters and the API 256. A longer ID fails the launch after `TerminateMicrovm`, with an error that says so.
 
-**Log lines on Fargate.** The driver is non-blocking by default, so a line can be lost. `attest` reads from the head of the stream, takes the first line that parses and matches, and stops.
+**Log lines on Fargate.** The driver is non-blocking by default, so a line can be lost, and the Node repeats it. `attest` reads from the head of the stream, takes the first line that parses and matches, and stops.
 
 **Dry run.** It returns the backend, size, market, disk, image or task definition, and end time. It calls only read actions.
+
+**Dropping rights.** `CommandExt::uid` and `gid` of the standard library are safe functions, and also clear the supplementary groups when root calls them. No `unsafe` is needed.
+
+### Spaces as local copies
+
+The change `2026-12-26-space_without_mount` defines a Space on a host that cannot mount. It is under review on the branch `spec/space-without-mount`. Until it is built, `spaces` is `none` for both backends. B7 then sets it to `copy`. Both backends meet what that change asks for:
+
+| Needed | `fargate` | `microvm` |
+|---|---|---|
+| Local disk, not `tmpfs`, with room for the workspace, its edits and `repo/` | 100 GiB by default. The size counts for the image too | 125 GB at `8gb`. 32 GB at `2gb` is enough for a small repository only |
+| 90 seconds for the last flush after a stop signal | 90 for `kleya-spaced` and 20 for the others, within the 120 of ECS. Spot gives the same two minutes | No signal reaches the container. `kleya terminate` ends the Space first. Edits that no flush has confirmed are lost at the time limit |
+| A known end | None on-demand | 8 hours at most, in `expires_at` |
+| The bucket and `kleyad` can be reached | Yes | Yes, through relays |
+
+B7 has to supply:
+
+- a unit `kleya-spaced` for each Space, which `kleyad` can start and stop through the socket. At the end the order is `kleya-noded`, each `kleya-spaced`, `kleyad`, so that no program writes during the last flush and the connection to the peers outlives it. Several Spaces stop at the same time within the 90 seconds. This extends `SuperviseRequest` by an instance name;
+- access to the bucket: a task role `kleya-fargate-task-<region>` for Fargate, never the execution role, and the Space policies of setup on both that role and `kleya-microvm-<region>`. The [consequences of a shared role](2026-12-26-aws_resource_setup.md#proposed-changes) then hold for these Nodes too;
+- a warning on the Node and in `kleya list` `SPACE_EXPIRY_WARNING_SECONDS` (900) before a MicroVM ends, and grants that end no later than the VM;
+- a live test whether AWS calls the `/terminate` hook at the time limit, and how long it waits. If it does, the supervisor can flush there. The hook port would then stay open to holders of a token, who could stop the Node with it.
 
 ### Pull requests
 
@@ -757,26 +837,23 @@ Compile-time assertions tie `SUPERVISE_STOP_SECONDS` to the stop timeout, `MICRO
 
 | PR | Content | Needs | Test without AWS |
 |---|---|---|---|
-| B1 | Backends in `node-provider/v1`, new fields and error codes, exit codes 71 and 72, `--backend`, `--disk`, `NodeKind`, `ComputeBackend` trait | — | Fake plugin binary, `unified_cli` |
-| B2 | EC2: disk, shutdown behaviour, tags, errors, `spot_type` check | B1 | Request snapshots, Floci |
-| B3 | `kleyad supervise`, its `UnitController` | — | Container without systemd in CI |
-| B4 | `kleya-enroll-aws identify` and `attest` | — | Local metadata server and hook client |
-| B5 | `attested` in `kleya launch` and `kleya node enroll`, method `attest` | B1 | Fake plugin with a real Node `kleyad` on loopback |
-| B6 | Container scripts in `kleya-bootstrap-assets` and `kleya-node-aws` | S2, B3, B4 | Snapshots; run the install script in `amazonlinux:2023` |
-| B7 | Fargate backend and its setup components | S3, B5, B6 | Fake backend, Floci if it has ECS |
-| B8 | MicroVM backend and its setup components | S3, S4, B5, B6 | Fake backend |
-| B9 | Spaces on MicroVMs. Only if the probe below succeeds | B8 | Live |
-| B10 | Documentation, skill and evals | B2, B7, B8 | Links, skill package check |
+| B1 | EC2: `--disk`, shutdown behaviour, tags, spot requests, `spot_type` check, `capacity` and `quota` with exit codes 71 and 72 | — | Fake plugin binary, request snapshots, Floci |
+| B2 | Backends in `node-provider/v1`, `--backend`, `NodeKind`, the fields of `ProviderNode`, `ComputeBackend` trait | B1 | Fake plugin binary, `unified_cli` |
+| B3 | `kleyad supervise`, its `UnitController`, and the container scripts | S1 | Container without systemd in CI, snapshots, the install script in `amazonlinux:2023` |
+| B4 | `attested`: `identify`, `attest`, the method of the plugin, `kleya launch` and `kleya node enroll` | B2 | Local metadata server and hook client; fake plugin with a real Node `kleyad` on loopback |
+| B5 | Fargate backend and its setup components | S2, B3, B4 | Fake backend, Floci if it has ECS |
+| B6 | MicroVM backend and its setup components | S3, B3, B4 | Fake backend |
+| B7 | Spaces as local copies on both | B5, B6, and the change without a mount | Live |
 
-B1, B3 and B4 can start at once, together with S1 and S2. B7 and B8 touch different files. Each PR applies the blocks above that it implements to the canonical pages.
+**Order.** B1 needs nothing else in either change and ships first, together with S1 and S2: larger disks, clear errors and a setup by one command are what EC2 Nodes lack today. Fargate comes before MicroVMs, because it needs no image build. The two changes together have eleven pull requests. Each brings its part of the documentation, the skill and the evals, and applies the blocks above that it implements to the canonical pages. Teardown (S4) removes the components of a backend from the pull request on that adds them.
 
 ### Tests
 
-- **Boundaries:** `limit - 1`, `limit` and `limit + 1` for each disk range, the script, the payload, the attestation and the duration.
+- **Boundaries:** `limit - 1`, `limit` and `limit + 1` for each disk range, the script, the payload, the attestation, the log events that `attest` reads, the duration, the line and the log of the supervisor, its stop times and its number of units. The waits run on a paused clock.
 - **Sizes:** every valid Fargate pair, and one invalid neighbour of each vCPU value.
 - **Snapshots:** both container scripts, the task definition, the `Dockerfile` and the image request. No snapshot may contain a value that differs between launches.
 - **Floci:** EC2 as today, with the disk and tags. Whether it has ECS is unchecked, and Lambda MicroVMs are assumed to be missing.
-- **Live, opt-in,** in `docs/e2e-aws.md`, for each backend: launch, `exec`, `copy`, update `kleya-noded`, `list`, `terminate`, and look for leftovers. For a MicroVM also one hour without traffic, and the end at a short `max_duration_seconds`.
+- **Live, opt-in,** in `docs/e2e-aws.md`, for each backend: launch, `exec`, `copy`, update `kleya-noded`, `list`, `terminate`, and look for leftovers. For a MicroVM also the full 8 hours without traffic through the endpoint, and the end at a short `max_duration_seconds`.
 
 ---
 
@@ -794,19 +871,14 @@ B1, B3 and B4 can start at once, together with S1 and S2. B7 and B8 touch differ
 
 **Assumptions**
 
-AWS does not document the following. A live probe settles each before the PR that depends on it is merged.
+The behaviour of both services was measured with small programs, not with kleya itself. These points remain:
 
 | Assumption | If it is wrong | PR |
 |---|---|---|
-| A Fargate task can send UDP to the internet | The Node uses `iroh` relays over HTTPS. Slower, nothing else changes | B7 |
-| A MicroVM with `INTERNET_EGRESS` cannot send UDP, but reaches relays over HTTPS | If UDP works, direct paths are used without a change. If relays fail too, the backend needs a VPC connector and is not shipped as specified | B8 |
-| The idle policy above is accepted, and no VM is suspended under it | Leave the policy out, if the probe shows that this prevents suspension. Otherwise lower `max_duration_seconds` to the longest idle time without suspension | B8 |
-| Repeating `RunMicrovm` with the same token returns the same VM | A lost reply can leave a second VM, which `list` shows and which ends after 8 hours at most | B8 |
-| A program on port 8476 is reachable through the endpoint once `/run` has answered | Serve the attestation on 8080, the default port | B8 |
-| Hooks arrive on the configured port | Use 9000, which the design does already | B8 |
-| The wall clock is right after a restore | `identify` waits until it is within a minute of the `Date` of an HTTPS reply | B8 |
-| `lambda.amazonaws.com` sends `aws:SourceAccount` when it assumes the roles of MicroVMs | Leave that condition out of these two trust policies | B8 |
-| `dnf`, `sudo` and the development tools install on `al2023-minimal` during a build | Use `amazonlinux:2023` with `openssl-snapsafe-libs` | B6, B8 |
+| `kleyad` pairs through relays from a MicroVM. A relay answered over HTTPS and WebSocket from there | The backend needs a VPC connector and does not ship as specified | B6 |
+| A MicroVM without traffic is not suspended within 8 hours. It was watched for 23 minutes with this policy | Lower `max_duration_seconds` to the longest time without suspension | B6 |
+| Two builds of the same image at once give two versions or an error that names the conflict | Repeat the build after the other has finished | B6 |
+| The wall clock is right when `/run` arrives, as it was in one VM | TLS and grants fail visibly. `identify` would have to wait for the `Date` of an HTTPS reply | B6 |
 
 - `/dev/urandom` gives different values after a restore. AWS documents this, and `kleyad` takes its keys from there.
 - Containers cannot get the credentials of the ECS execution role. AWS documents this.
@@ -815,14 +887,17 @@ AWS does not document the following. A live probe settles each before the PR tha
 **Decisions**
 
 - *Attested enrollment for both new backends.* **No KMS, no task role, no secret in a launch request.** It works with documented behaviour of AWS alone, and the handshake stays as it is.
+- *S3 Files is not used.* **It is a shared folder, not a Space.** Both backends can mount it, in a live test after 1.2 seconds on a MicroVM and with about 5 seconds more start time on Fargate. AWS holds the content in plain form and decides by IAM who reads it, so the end-to-end encryption of a Space is lost. `cargo build` took 43 instead of 15 seconds, and 16 instead of 1.6 after one changed file. A new file that a client had looked up before appeared after 7 to 18 seconds. Hard links fail, and with them `git clone --local`. A mount target takes five minutes to create.
+- *100 GiB of disk by default.* **More than the 8 GiB of the AMI.** Eight are too few to build a real repository. The disk is billed while the Node exists, and `--disk 8` gives the old size.
 - *EC2 keeps `secret`.* **It has a documented condition key and works.** Moving it would gain a simpler setup, and is left as an Open question.
-- *No automatic change of zone.* **EC2 client tokens are zonal.** A second attempt in another zone after an unclear failure could start two instances. The error names the zone, and `subnet_id` chooses another.
+- *No automatic change of zone.* **EC2 client tokens hold for one zone when the request names a subnet.** A second attempt in another zone after an unclear failure could start two instances. The error names the zone, and `subnet_id` chooses another.
 - *`spot` stays the default market.* **Also on Fargate.** One default for both is easier to know than two.
 - *A longer life for MicroVMs is out of scope.* **No hand-over to a second VM at eight hours.** The Node says when it ends.
 
 **Open questions**
 
-- Can Spaces run on a MicroVM? With `additionalOsCapabilities: ["ALL"]` AWS allows mounts, but whether its kernel can mount NFSv3 from `127.0.0.1` is not documented. Recommended: probe it. If it works, B9 sets the capability in the image, adds `kleya-spaced` as a unit for each Space, gives the execution role the Space policies of setup, sets `spaces: true`, and warns `SPACE_EXPIRY_WARNING_SECONDS` before the end. If not, MicroVMs stay without Spaces, and the table above says so.
+- Is S3 Files worth a change of its own, as an optional shared folder? Recommended: not now. It would suit sources and results that several Nodes share and that AWS may read, with build output on the local disk. Local copies of a Space cover the present need and keep the encryption. Write a change if somebody needs a folder that many Nodes write at once.
 - Should EC2 use `attested` too, through `GetConsoleOutput`? It would remove the KMS key, the enrollment policy and the helper's SDK. Recommended: probe how soon the console output appears on Nitro instances, and decide in a change of its own.
 - Should `launch` build a missing MicroVM image by itself? Recommended: no. It would turn a start of seconds into one of minutes without notice, and needs the rights of setup.
-- Should `[providers.aws]` allow MicroVM egress through an existing VPC connector? Recommended: only when someone needs a private network or direct UDP paths.
+- Should `[providers.aws]` allow MicroVM egress through an existing VPC connector? Recommended: only when someone needs a private network. It does not bring direct paths, as measured.
+- Should the Nodes of one account be kept apart from other operators who may launch there? Recommended: not in this change. Operators who do not trust each other use separate accounts.
