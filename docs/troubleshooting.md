@@ -474,6 +474,8 @@ The disk with the local store is not connected, not mounted or has another path.
 - If the disk has another path now, set [`store_dir`](spaces.md#put-the-local-store-on-another-disk) to the directory on it that has the directory of the Space.
 - If the disk is lost, `kleya space unmount <NAME> --discard` gives the store up. If `store_dir` still names that disk, change it before you mount again.
 
+If the message says that the Space `is about to go on with the local store of an earlier version`, a mount was interrupted while Kleya began to use that store. Connect its disk and repeat the command.
+
 If the message says `not there as it was made`, something else is at that path, or its owner or mode was changed. It gives the reason.
 
 ### `an earlier version of Kleya has kept data of space '...'`
@@ -491,6 +493,7 @@ An earlier version of Kleya made a second store, or somebody has copied one. Bot
 - **It does not exist.** Kleya does not create the directory that `store_dir` names. Check the path and the disk, and create it.
 - **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
 - **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
+- **It is in the place of a local store.** The directory belongs to the store of another Space, which would delete yours with its own. Name one beside it.
 - **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
 
 ### `missing field 'key_id'` when attaching a Space

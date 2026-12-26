@@ -221,7 +221,9 @@ Only a program that holds `<state_dir>/<space>/lock` writes the file: into a new
 | 12 | `current` has no store | Names a place that is not there, fails a check, or has a marker | Fails and names it. Nothing is created | The same |
 | 13 | `current` has no store | Names a place that is empty or does not exist, in a `<dir>` that is there | Makes it `current`, and deletes the marker of the old place and its directory | The same |
 
-A setting names a `takeover` also by its recorded path while the disk is away. The request then fails and the entry stays, because finishing it needs only the disk.
+A setting names a `takeover` also by its recorded path while the disk is away. The request then fails and the entry stays, because finishing it needs only the disk. It fails in the same way if something else is at that path by now: the marker of another place, files of somebody else, an empty directory or a symbolic link. Another disk can be mounted there, also one with the place of another host.
+
+If row 2 finds `current` at the path of a recorded `leftover` or `takeover`, two disks have changed places. That entry is dropped from the record with a warning, and nothing is deleted.
 
 While a store is open, because the Space is mounted or suspended, only rows 1, 3, 8 and 10 apply, and `MoveStore` is refused instead of moving. An attach that comes without a setting goes by rows 1, 3, 4 and 5. It finishes a recorded `takeover` before it creates a store, because the old store would be hidden otherwise, and fails if it cannot. Then it uses `current`.
 
@@ -235,7 +237,7 @@ A setting that was removed names the default place, and is a difference like any
 | The marker with the right `place_id`, and no `store.json` | There is no store. The next attach creates one here |
 | Nothing, no marker, another marker, a symbolic link on the path, another owner or mode, or no answer within `STORE_PLACE_CHECK_TIMEOUT_SECONDS` | The place **is missing**. This includes a volume that is not mounted and whose mountpoint is an empty directory |
 
-**A missing place.** The daemon starts all the same, so that it can say what is wrong. As long as it has not opened the store, `use-store-dir`, `Status`, `AttachGrant` and a plain `Unmount` fail with `Validation`, and an `Unmount` with `force` or `offline` ends the daemon. Nothing is created at the place, at its mountpoint, at the default place or at another one that the setting names, and no `leftover` is deleted. Whoever asks whether the host has a store of the Space, such as `kleyad` after a restart, is told that it may have one. The place is looked at again with each request, so connecting the disk is enough.
+**A missing place.** The daemon starts all the same, so that it can say what is wrong. As long as it has not opened the store, `use-store-dir`, `Status`, `AttachGrant` and a plain `Unmount` fail with `Validation`, and an `Unmount` with `force` or `offline` ends the daemon. Nothing is created at the place, at its mountpoint, at the default place or at another one that the setting names, and no `leftover` is deleted. Whoever asks whether the host has a store of the Space, such as `kleyad` after a restart, is told that it may have one. `Status` and `Unmount` also report the store at the default place that counts with the next attach (row 5). The place is looked at again with each request, so connecting the disk is enough.
 
 ```text
 the local store of space 'work' is at '/Volumes/usb/kleya/work', which is not there. It may have edits that are stored nowhere else. Nothing was changed. Connect the disk and repeat the command. If the disk has another path now, set `spaces.store_dir` or `spaces.work.store_dir` to the directory that has 'work' in it. If the store is lost, `kleya space unmount work --discard` gives it up
@@ -245,7 +247,7 @@ If something else is at the path, or not as it was made, the message says "which
 
 The same holds if the setting names a `<dir>` that does not exist and there is no store yet: the mount stops, says which directory is not there, and creates no store anywhere.
 
-`unmount --discard` asks as usual, and the question says that the store at the missing place is given up and not deleted. It then records `"default"`, and the next mount goes by the setting. If the setting still names the disk that is gone, that mount stops (row 12) until the line is changed. A store that an older Kleya has made at the default place counts from then on, and the command says so. If the `leftover` is there and has the whole store that a move was about to delete, that one becomes `current` again instead, and the command says so.
+`unmount --discard` asks as usual, and the question says that the store at the missing place is given up and not deleted. If the disk has come or gone when the answer is given, the command exits `2` and changes nothing, because the answer was to another question. It then records `"default"`, and the next mount goes by the setting. If the setting still names the disk that is gone, that mount stops (row 12) until the line is changed. A store that an older Kleya has made at the default place counts from then on, and the command says so. If the `leftover` is there and has the whole store that a move was about to delete, that one becomes `current` again instead, and the command says so.
 
 **Two stores.** The daemon never chooses between two stores that both exist. It refuses an attach, a move and `unmount --discard` with both paths and changes neither:
 
@@ -266,7 +268,8 @@ A default place that is the `leftover` is no exception from the first row, unles
 | `<dir>` is an existing directory. Symbolic links on its path are resolved once, and the result is recorded. It is valid UTF-8, has no control characters, and with `/<space>` at most `STORE_PATH_BYTES_MAX` long | Kleya creates only `<dir>/<space>/`. If it created `<dir>`, a mistyped volume would become a directory on the system disk |
 | `<dir>/<space>/` does not exist or is empty, except for a [disk under another path](../../changes/2026-12-26-local_store_location.md) and for what an [earlier version](#a-store-of-an-earlier-version) has left | Whatever is there belongs to somebody else, also the place of another host on the same disk |
 | The file system is APFS on macOS, and ext4 or XFS on Linux | The store relies on `fsync`, atomic renames, modes and names that survive a power failure. FAT, exFAT, ext2, network file systems, FUSE, overlays and `tmpfs` lack one of these. The mount of a Space is NFS, so a place inside any mounted Space is refused by the same rule |
-| `<dir>` is not below `<state_dir>` | It would collide with the directories of Spaces |
+| `<dir>` is not below `<state_dir>`, and not in a place that has a marker | It would collide with the directories of Spaces, or be deleted with the store of another one |
+| What an earlier version has left in `store/` without a `store.json` has only names that a store has | The next attach deletes such remains, and a directory of that name can have files of somebody else |
 
 The default place is not checked in this way, and goes on working on every file system on which it works today.
 
@@ -292,7 +295,7 @@ An attach is refused if its mountpoint contains the place of the store or lies i
 Earlier versions kept everything of a Space in `$XDG_STATE_HOME/kleya/spaces/<space>/` if that variable was set. No daemon reads the variable, and it moves nothing. That directory has the layout of a place without a marker, so a `store_dir` that names `$XDG_STATE_HOME/kleya/spaces` by its path makes it the place of the store. `use-store-dir` and a move take over a directory `<dir>/<space>/` that has no marker, belongs to the owner, and has nothing but `store/`, `lock`, `lease-marks.json` and `access.signed` in it, if there is no store at `current`. A `place.json.tmp` there does not count:
 
 1. If `store.json` and the marks of the two directories do not all have the same `SpaceId`, it changes nothing and names both paths.
-2. The daemon takes the `lock` there too, so that no older daemon uses the place, and holds it whenever it runs, for as long as that place counts. If an older daemon holds it, the request fails with `Validation`, asks for that daemon to be stopped, and changes nothing.
+2. The daemon takes the `lock` there too, so that no older daemon uses the place, and holds it whenever it runs, for as long as that place counts. If an older daemon holds it, the request fails with `Validation`, asks for that daemon to be stopped, and changes nothing. The same holds for every later mount and for `unmount --discard`.
 3. It records the place with a new `place_id` as `takeover`, and writes the marker.
 4. It adds the lease marks to its own, the newer one for each lease and root. It copies `access.signed` if it has none. If it has another one, the copy is named `access.other`, and the next attach judges it [like a record that it reads](03-sparse-storage-and-s3.md#access-record-and-key-generations), before it uses its own, and deletes it. If the two are in conflict, that attach first puts it under `access-held/`, where the owner's machines find it. One that cannot be used is deleted with a warning. While one waits, a takeover that brings a third record is refused with `Validation`. All of this is synced.
 5. It deletes `lease-marks.json` and `access.signed` there. The state directory has both by now.

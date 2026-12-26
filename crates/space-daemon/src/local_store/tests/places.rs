@@ -968,3 +968,22 @@ fn an_open_store_is_deleted_only_where_it_was_opened() {
     assert_eq!(read_edit(&lab.dir()).unwrap(), b"later");
     assert!(lab.at("usb/alpha/store/store.json").exists());
 }
+
+#[test]
+fn an_old_chosen_store_stays_while_the_new_one_is_missing() {
+    let lab = Lab::new();
+    lab.choose("disk");
+    leave_edit(&lab.dir(), b"mine");
+    let old = lab.location().current;
+    fs::remove_file(lab.at("state/alpha").join(STORE_LOCATION_FILE)).unwrap();
+    lab.choose("usb");
+    leave_edit(&lab.dir(), b"new");
+    remember_leftover(&lab, old);
+    fs::rename(lab.at("usb"), lab.at("away")).unwrap();
+    let before = lab.listing();
+    lab.dir().tidy().unwrap();
+    assert!(lab.attach().is_err() && lab.wish(Some("usb")).is_err());
+    assert_eq!(lab.listing(), before, "it may be the only one");
+    assert!(!lab.dir().discard().unwrap());
+    assert_eq!(read_edit(&lab.dir()).unwrap(), b"mine");
+}
