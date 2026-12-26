@@ -82,6 +82,9 @@ kleya node terminal dev --local-adapter desktop.json -- claude
 # Open an interactive login shell (requires a local terminal)
 kleya connect dev
 
+# Limit the memory of a session, also for connect, harness and apply (64MiB to 16384GiB)
+kleya node exec dev --memory 8GiB -- cargo build
+
 # Apply persistent machine config or run a snapshotted job
 kleya node configure dev machine.json
 kleya node apply dev job.json
@@ -89,7 +92,7 @@ kleya node apply dev job.json
 
 ### Memory on a Node
 
-On a launched Node, each session may use 68 % of the memory, and all programs together 85 %. At the limit the kernel ends the largest process of the session with `SIGKILL`, usually a compiler or linker, and the others go on. If a program of `kleya node exec`, `harness` or `apply` fails after that, `kleya` exits `77` and stderr says `memory ran out: …` with the limit. Do not repeat the command unchanged: use fewer parallel jobs (for example `cargo build -j 4`) or ask the user about a larger Node. With the same line and exit `0`, the program coped with the loss. If you run on a Node yourself, the sign is a command that ends with `signal: 9` or status `137`. Put large temporary files on the disk with `TMPDIR=/var/tmp`: where `/tmp` is a `tmpfs`, as on Amazon Linux 2023, its files count as memory until they are deleted.
+On a launched Node, each session may use 68 % of the memory, and all programs together 85 %. At the limit the kernel ends the largest process of the session with `SIGKILL`, usually a compiler or linker, and the others go on. If a program of `kleya node exec`, `harness` or `apply` fails after that, `kleya` exits `77` and stderr says `memory ran out: …` with the limit. Do not repeat the command unchanged: use fewer parallel jobs (for example `cargo build -j 4`) or ask the user about a larger Node. With the same line and exit `0`, the program coped with the loss. For several agents on one Node, give each a limit with `--memory` or set `memory` in the machine config, so that all of them stay below the 85 %. `this Node cannot limit memory` (exit `2`) means that nothing was started: leave `--memory` out, or see below. If you run on a Node yourself, the sign is a command that ends with `signal: 9` or status `137`. Put large temporary files on the disk with `TMPDIR=/var/tmp`: where `/tmp` is a `tmpfs`, as on Amazon Linux 2023, its files count as memory until they are deleted.
 
 Hosts set up by hand and Nodes launched before this need two systemd files first, see `docs/nodes.md#memory` in the repository. Installing them restarts `kleya-noded` and ends all sessions, so ask the user.
 

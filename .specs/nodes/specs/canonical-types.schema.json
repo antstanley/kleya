@@ -86,7 +86,8 @@
             "document": { "$ref": "#/$defs/Payload" },
             "script": {
               "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/Payload" }]
-            }
+            },
+            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] }
           }
         },
         {
@@ -98,7 +99,8 @@
             "argv": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteArgv" },
             "pty": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/TerminalSize" }] },
             "term": { "type": ["string", "null"] },
-            "zstd": { "type": "boolean" }
+            "zstd": { "type": "boolean" },
+            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] }
           }
         },
         {
@@ -108,7 +110,8 @@
           "properties": {
             "kind": { "const": "shell" },
             "size": { "$ref": "#/$defs/TerminalSize" },
-            "term": { "type": ["string", "null"] }
+            "term": { "type": ["string", "null"] },
+            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] }
           }
         },
         {

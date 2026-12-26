@@ -8,7 +8,7 @@ use crate::{
     failure,
     groups::{self, Groups, SessionGroup},
 };
-use kleya_core::{limits::SESSION_OOM_SCORE_ADJ, Error, Result};
+use kleya_core::{limits::SESSION_OOM_SCORE_ADJ, remote::MemorySize, Error, Result};
 use node_core::NodeFrame;
 use std::{
     ffi::{OsStr, OsString},
@@ -38,7 +38,8 @@ const REPORT_BYTES_MAX: u64 = 64;
 #[derive(Debug)]
 pub struct Programs {
     helper: Option<PathBuf>,
-    groups: Option<Arc<Groups>>,
+    /// The groups of sessions, or the reason why there are none.
+    groups: std::result::Result<Arc<Groups>, String>,
     reports: PathBuf,
 }
 
@@ -51,33 +52,62 @@ impl Programs {
     pub fn prepare(helper: Option<PathBuf>, state_dir: &Path) -> Self {
         remove_reports(state_dir);
         let groups = match &helper {
-            Some(_) => Groups::prepare(),
-            None => Err("programs are started directly".into()),
+            None if cfg!(target_os = "linux") => Err("programs are started directly".into()),
+            _ => Groups::prepare(),
         };
         let groups = groups
             .inspect(|_| tracing::info!("each session gets a control group of its own"))
             .inspect_err(|reason| tracing::warn!(%reason, "sessions have no memory limit"));
         Self {
             helper,
-            groups: groups.ok(),
+            groups,
             reports: state_dir.to_owned(),
         }
     }
 
-    /// Begin the session `id`, in a control group if there are any.
-    #[must_use]
-    pub fn begin(&self, id: &str) -> Session {
-        let group = self.groups.as_ref().and_then(|groups| {
-            let made = groups.begin(id, groups.usual_limit());
-            // Nobody could repair a Node on which no program starts any more.
-            made.inspect_err(|error| tracing::warn!(%error, "a session has no control group"))
-                .ok()
-        });
-        Session {
+    /// Whether sessions of this host can have `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConfigInvalid`] with the reason if it cannot limit memory.
+    pub fn check_limit(&self, limit: Option<MemorySize>) -> Result<()> {
+        match (&self.groups, limit) {
+            (Err(reason), Some(_)) => Err(cannot_limit(reason)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Begin the session `id`, in a control group if there are any, with `limit` or the usual one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConfigInvalid`] if there is a `limit` that cannot be kept.
+    pub fn begin(&self, id: &str, limit: Option<MemorySize>) -> Result<Session> {
+        self.check_limit(limit)?;
+        let group = match &self.groups {
+            Err(_) => None,
+            Ok(groups) => {
+                let bytes = limit.map_or_else(|| groups.usual_limit(), MemorySize::bytes);
+                match (groups.begin(id, bytes), limit) {
+                    (Ok(group), _) => Some(group),
+                    (Err(error), Some(_)) => {
+                        let kind = error.kind();
+                        return Err(cannot_limit(&format!("a control group failed ({kind})")));
+                    }
+                    // Nobody could repair a Node on which no program starts any more.
+                    (Err(error), None) => {
+                        tracing::warn!(%error, "a session has no control group");
+                        None
+                    }
+                }
+            }
+        };
+        debug_assert!(limit.is_none() || group.is_some());
+        Ok(Session {
             group,
             helper: self.helper.clone(),
             reports: self.reports.clone(),
-        }
+        })
     }
 }
 
@@ -186,6 +216,11 @@ impl Program {
     }
 }
 
+/// A limit is never ignored, so nothing is started without it.
+fn cannot_limit(reason: &str) -> Error {
+    crate::invalid(&format!("this Node cannot limit memory: {reason}"))
+}
+
 /// Say what the controller is told about a program that cannot be started.
 pub(crate) fn start_error(error: io::Error) -> Error {
     match error.kind() {
@@ -250,5 +285,41 @@ fn raise_oom_score() {
     let current = current.and_then(|text| text.trim_end().parse::<i32>().ok());
     if current.is_some_and(|score| score < SESSION_OOM_SCORE_ADJ) {
         let _ = groups::put(file, &SESSION_OOM_SCORE_ADJ.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn programs(state: &Path, groups: std::result::Result<Arc<Groups>, String>) -> Programs {
+        Programs {
+            helper: None,
+            groups,
+            reports: state.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_kept_starts_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = "a".repeat(64);
+        let limit = Some("64MiB".parse()?);
+        let none = programs(dir.path(), Err("no reason".into()));
+        // A directory without the files of the kernel, in which no group can be limited.
+        let broken = Groups::new(dir.path().to_owned(), dir.path().to_owned(), 1 << 30);
+        let broken = programs(dir.path(), Ok(Arc::new(broken)));
+        for (programs, reason) in [(none, "no reason"), (broken, "a control group failed")] {
+            let refused = programs.begin(&id, limit).map(drop);
+            let expected = format!("this Node cannot limit memory: {reason}");
+            let Err(Error::ConfigInvalid { reason }) = refused else {
+                return Err(failure("the limit was not refused"));
+            };
+            assert!(reason.starts_with(&expected), "{reason}");
+            // Without a limit, a program starts all the same.
+            assert!(programs.begin(&id, None)?.group.is_none());
+        }
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
     }
 }

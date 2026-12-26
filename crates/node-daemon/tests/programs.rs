@@ -171,3 +171,35 @@ async fn the_kernel_ends_a_program_before_a_daemon() {
         assert_eq!(of_program, own.max(wanted).max(500), "{wanted}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_control_groups_a_limit_is_refused_and_nothing_starts() {
+    let noded = Noded::start(noded(), 0).await;
+    let host = &noded.host;
+    let reason = "this Node cannot limit memory: ";
+    let is_refused = |frame: &NodeFrame| match frame {
+        NodeFrame::Invalid { reason: said } => said.starts_with(reason),
+        _ => false,
+    };
+    let begun = host.path("home/begun");
+
+    let ended = host.limited("touch begun", "64MiB").await;
+    assert!(is_refused(&ended.frame), "{ended:?}");
+    assert_eq!((ended.stdout, ended.stderr), <(String, String)>::default());
+    let answer = host.apply(&[&["touch", "begun"]], Some("64MiB")).await;
+    assert!(is_refused(&answer), "{answer:?}");
+
+    // Settings with a limit change nothing, not even what else is in them.
+    let settings = r#"{"version":1,"env":{"A":"new"},"memory":"64MiB"}"#;
+    let answer = host.configure(settings).await;
+    assert!(is_refused(&answer), "{answer:?}");
+    let ended = host.sh("test -z \"$A\"").await;
+    assert_eq!(ended.frame, finished(0));
+    assert!(!begun.exists());
+
+    let settings = r#"{"version":1,"env":{"A":"new"},"memory":null}"#;
+    assert_eq!(host.configure(settings).await, finished(0));
+    let ended = host.sh("touch begun; echo $A").await;
+    assert_eq!((ended.stdout.as_str(), ended.frame), ("new\n", finished(0)));
+    assert!(begun.exists());
+}

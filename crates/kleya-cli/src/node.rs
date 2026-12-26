@@ -32,7 +32,7 @@ use async_compression::{
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use kleya_core::{
     model::{instance::InstanceId, market::MarketKind},
-    remote::{Enrollment, FILE_MAX, FRAME_MAX},
+    remote::{Enrollment, MemorySize, FILE_MAX, FRAME_MAX},
     AlpnName, Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
@@ -463,7 +463,15 @@ async fn finish_launch_bootstrap(
         run_node_configure(cfg, &binding, bytes, cancel).await?;
     }
     if let Some((job_bytes, script_bytes)) = job_bundle {
-        let end = run_node_apply(cfg, &binding, job_bytes, script_bytes.as_deref(), cancel).await?;
+        let end = run_node_apply(
+            cfg,
+            &binding,
+            job_bytes,
+            script_bytes.as_deref(),
+            None,
+            cancel,
+        )
+        .await?;
         let status = end.of_command()?;
         if status != 0 {
             return Ok(status);
@@ -471,10 +479,12 @@ async fn finish_launch_bootstrap(
     }
     if args.connect {
         let Some(space) = args.space.as_deref() else {
-            return Ok(run_node_shell(cfg, &binding, cancel).await?.of_shell());
+            return Ok(run_node_shell(cfg, &binding, None, cancel)
+                .await?
+                .of_shell());
         };
         let shell = space::enter::remote_argv(space, args.ws.as_deref(), &[])?;
-        let end = run_node_exec(cfg, &binding, shell, true, cancel).await?;
+        let end = run_node_exec(cfg, &binding, shell, true, None, cancel).await?;
         return Ok(end.of_shell());
     }
     output::line(format_args!("connect with: kleya connect {handle}"))?;
@@ -578,7 +588,8 @@ pub async fn run_connect(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let binding = resolve_binding_for_handle(&args.handle, cli, cfg, cancel).await?;
-    Ok(run_node_shell(cfg, &binding, cancel).await?.of_shell())
+    let end = run_node_shell(cfg, &binding, args.limit.memory, cancel).await?;
+    Ok(end.of_shell())
 }
 
 /// Dispatch `kleya node <subcommand>`.
@@ -615,22 +626,32 @@ pub async fn run_node(
             output::line(format_args!("configured {handle}"))?;
             Ok(0)
         }
-        NodeCommand::Apply { handle, file } => {
+        NodeCommand::Apply {
+            handle,
+            file,
+            limit,
+        } => {
             let (job_bytes, script_bytes) = load_job_bundle(&file)?;
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             let script = script_bytes.as_deref();
-            let end = run_node_apply(cfg, &binding, &job_bytes, script, cancel).await?;
+            let end =
+                run_node_apply(cfg, &binding, &job_bytes, script, limit.memory, cancel).await?;
             end.of_command()
         }
-        NodeCommand::Exec { handle, argv } => {
+        NodeCommand::Exec {
+            handle,
+            limit,
+            argv,
+        } => {
             let argv = RemoteArgv::new(argv)?;
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            let end = run_node_exec(cfg, &binding, argv, false, cancel).await?;
+            let end = run_node_exec(cfg, &binding, argv, false, limit.memory, cancel).await?;
             end.of_command()
         }
         NodeCommand::Harness {
             handle,
             pty,
+            limit,
             space: space_opt,
             ws,
             shared_write,
@@ -648,7 +669,7 @@ pub async fn run_node(
                 let node = (handle.as_str(), &binding);
                 space::enter_on_node(cfg, space_name, node, &options, cancel).await?;
             }
-            let end = run_node_exec(cfg, &binding, argv, pty, cancel).await?;
+            let end = run_node_exec(cfg, &binding, argv, pty, limit.memory, cancel).await?;
             end.of_command()
         }
         NodeCommand::Terminal {
@@ -1093,6 +1114,7 @@ async fn run_node_apply(
     binding: &HostBinding,
     job_bytes: &[u8],
     script_bytes: Option<&[u8]>,
+    memory: Option<MemorySize>,
     cancel: &CancellationToken,
 ) -> Result<SessionEnd> {
     let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
@@ -1103,6 +1125,7 @@ async fn run_node_apply(
         request: NodeRequest::Apply {
             document: Payload::from_bytes(job_bytes)?,
             script: script_payload,
+            memory,
         },
     };
     write_frame(&mut ctrl, &start).await?;
@@ -1176,6 +1199,7 @@ async fn run_node_apply(
 async fn run_node_shell(
     cfg: &ParsedConfig,
     binding: &HostBinding,
+    memory: Option<MemorySize>,
     cancel: &CancellationToken,
 ) -> Result<SessionEnd> {
     let size = terminal_dimensions()?;
@@ -1187,7 +1211,7 @@ async fn run_node_shell(
         &mut ctrl,
         &NodeFrame::Start {
             id: op_id.as_str().to_owned(),
-            request: NodeRequest::Shell { size, term },
+            request: NodeRequest::Shell { size, term, memory },
         },
     )
     .await?;
@@ -1199,6 +1223,7 @@ async fn run_node_exec(
     binding: &HostBinding,
     argv: RemoteArgv,
     pty: bool,
+    memory: Option<MemorySize>,
     cancel: &CancellationToken,
 ) -> Result<SessionEnd> {
     let (size, term, _raw) = if pty {
@@ -1220,6 +1245,7 @@ async fn run_node_exec(
                 pty: size,
                 term,
                 zstd,
+                memory,
             },
         },
     )

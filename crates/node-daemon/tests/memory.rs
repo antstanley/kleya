@@ -230,11 +230,44 @@ async fn a_job_reports_the_loss_of_an_earlier_step() {
     let service = Service::start().await;
     let host = &service.host;
     let grow = [BASH[0], BASH[1], GROW];
-    let failed = host.apply(&[&grow, &["/bin/sh", "-c", "exit 3"]]).await;
+    let failed = host
+        .apply(&[&grow, &["/bin/sh", "-c", "exit 3"]], None)
+        .await;
     assert_eq!(failed, lost_at_usual_limit(3));
-    let coped = host.apply(&[&grow, &["true"]]).await;
+    let coped = host.apply(&[&grow, &["true"]], None).await;
     assert_eq!(coped, lost_at_usual_limit(0));
-    assert_eq!(host.apply(&[&["true"]]).await, finished(0));
+    assert_eq!(host.apply(&[&["true"]], None).await, finished(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_gets_the_limit_that_it_or_the_machine_settings_ask_for() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    let other = host.begin_run(&["cat"]).await;
+    let session = |status, mib| lost_one(status, ShortageScope::Session, mib * MIB);
+    let fail = format!("{GROW}; exit 3");
+    let ended = host.limited(&fail, "64MiB").await;
+    assert_eq!((ended.stdout.trim(), ended.frame), ("137", session(3, 64)));
+    let grow = [BASH[0], BASH[1], GROW];
+    assert_eq!(host.apply(&[&grow], Some("65MiB")).await, session(0, 65));
+
+    // For every session that has no limit of its own.
+    let settings = r#"{"version":1,"memory":"70MiB"}"#;
+    assert_eq!(host.configure(settings).await, finished(0));
+    assert_eq!(host.run(&grow).await.frame, session(0, 70));
+    assert_eq!(host.apply(&[&grow], None).await, session(0, 70));
+    assert_eq!(host.limited(GROW, "80MiB").await.frame, session(0, 80));
+    // Above the common limit, only that counts.
+    let common = lost_one(0, ShortageScope::Node, SLICE_BYTES);
+    assert_eq!(host.limited(GROW, "1GiB").await.frame, common);
+
+    let usual = r#"{"version":1,"memory":null}"#;
+    assert_eq!(host.configure(usual).await, finished(0));
+    assert_eq!(host.run(&grow).await.frame, lost_at_usual_limit(0));
+    assert_eq!(other.ended().await.frame, finished(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -472,11 +472,15 @@ The Node's access to your Spaces is separate, and `76` says nothing about it. Re
 
 The kernel of the Node ended a process of your session because memory ran out, and the program then failed. The line on stderr names the limit:
 
-- **`which reached its limit of …`:** this session used up what [one session may use](nodes.md#memory). Run fewer jobs at once, for example `cargo build -j 4`, or launch a larger Node.
-- **`all programs on the Node together reached …`:** several sessions were large at the same time. Run them one after the other, or on Nodes of their own.
+- **`which reached its limit of …`:** this session used up what [one session may use](nodes.md#memory). Run fewer jobs at once, for example `cargo build -j 4`, launch a larger Node, or give the session more with `--memory`.
+- **`all programs on the Node together reached …`:** several sessions were large at the same time. Run them one after the other, give each a smaller limit with `--memory`, or use Nodes of their own.
 - **`the machine had no memory left`:** something outside of the sessions used it, or the Node has [no limits yet](nodes.md#nodes-that-you-set-up-or-launched-earlier).
 
 If a session loses processes although its programs are small, look for large files in `/tmp`, which are memory on Amazon Linux 2023: `du -sh /tmp`.
+
+### `this Node cannot limit memory`
+
+The Node has no control groups for sessions, so `--memory` and `memory` in the machine settings are refused and nothing was started. If the reason is `kleya-noded has no control group of its own`, [add the units](nodes.md#nodes-that-you-set-up-or-launched-earlier). macOS and most containers cannot limit memory. Leave the setting out there.
 
 ## `kleya node revoke` exits `1`
 

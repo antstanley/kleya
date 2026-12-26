@@ -25,7 +25,7 @@ On Linux with cgroup v2, `kleya-noded` puts each session into a control group of
 kleya.slice                      MemoryMax=85%
 └── kleya-noded.service          Delegate=memory, OOMPolicy=continue
     ├── daemon                   kleya-noded itself
-    ├── session-<op-ID>          one session, memory.max=80% of the above
+    ├── session-<op-ID>          one session, memory.max=80% of the above, or its own limit
     └── session-<op-ID>
 ```
 
@@ -41,11 +41,11 @@ kleya.slice                      MemoryMax=85%
 
 The last row holds because each program starts with an `oom_score_adj` of at least `SESSION_OOM_SCORE_ADJ` (500), and the daemons of Kleya with 0. On Linux it also applies where there are no control groups. The 15 % outside of the slice are for the kernel, `kleyad`, `kleya-spaced` and the system. Edits in a Space depend on the two daemons, and a program that writes to the mount can only go on if `kleya-spaced` has memory.
 
-**Limits.** A session may use `SESSION_MEMORY_PERCENT` (80) percent of the tightest `memory.max` above it, or of the memory of the machine if that is less. On a launched Node that is 68 % of the memory, and at least 17 % stay for the other sessions. `kleya-noded` computes it when the session starts. The page cache counts as memory, but the kernel gives it up before it ends a process.
+**Limits.** Without a setting, a session may use `SESSION_MEMORY_PERCENT` (80) percent of the tightest `memory.max` above it, or of the memory of the machine if that is less. On a launched Node that is 68 % of the memory, and at least 17 % stay for the other sessions. `kleya-noded` computes it when the session starts. `--memory` replaces it for a session, and `memory` in `RemoteMachine` for each session without `--memory`. The size is a whole number with `MiB` or `GiB`, from `SESSION_MEMORY_BYTES_MIN` (64 MiB) to `SESSION_MEMORY_BYTES_MAX` (16 TiB). A limit above the 85 % is accepted, and then only the 85 % count. The page cache counts as memory, but the kernel gives it up before it ends a process.
 
 **Files in memory.** Files in `/tmp` count as memory where that is a `tmpfs`, as on Amazon Linux 2023. Ending a process does not free them, so a session that fills `/tmp` can lose one process after the other. The limit of the session keeps that inside it. The files stay after the session, and then count for all programs together until somebody deletes them.
 
-**Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs without a limit, and `kleya-noded` logs the reason once. If the group of one session cannot be made although others could, that session starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
+**Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs without a limit, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. `kleya-noded` opens the streams of a program before it refuses one, because `kleya` waits for them before it reads the answer. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
 
 **What the caller is told.** When the program has ended, `kleya-noded` reads how many processes of the session the kernel has ended, and sends that in `Finished` as `memory`. `kleya` prints one line on stderr:
 
@@ -76,7 +76,7 @@ For `kleya node exec`, `kleya node harness` and `kleya node apply`, also as part
 - *Keep compression inside `kleya-noded` and `kleya` CLI, not `kleyad`.* **Let `kleyad` bridge raw bytes while capabilities choose framing and zstd compression.** Keeps `kleyad` minimal and avoids double-compressing already-compressed `.spack` or `zstd` streams.
 - *Way to a control group.* **Delegation to `kleya-noded`.** A transient scope of the system manager needs root for each session, and Amazon Linux 2023 has no `polkit` that could give that right alone. The manager of the user needs lingering and a second bus, and starts programs outside of the unit that the operator looks at.
 - *One process, not the session.* **`memory.oom.group` stays 0.** The largest process is mostly a compiler or linker, and the agent that started it can use fewer jobs. Ending the session would lose the work of hours for the fault of one command.
-- *Usual limit of a session.* **80 % of what all programs may use.** Without one, a single build that grows can cost another session its largest process, and a full `/tmp` can end all of them. Two large builds at once can still reach the 85 % together. A limit that rules this out for any number of sessions would be too small for one build.
+- *Usual limit of a session.* **80 % of what all programs may use.** Without one, a single build that grows can cost another session its largest process, and a full `/tmp` can end all of them. Two large builds at once can still reach the 85 % together. A limit that rules this out for any number of sessions would be too small for one build. An operator who runs several agents knows how many, and sets `memory` once. `--memory` with the size of the machine gives one build all of the 85 %.
 - *The common limit is a unit of systemd.* **`kleya.slice`, not a group that `kleya-noded` limits.** It also covers `kleya-noded` itself, can hold further units, and `systemctl set-property kleya.slice MemoryMax=…` changes it while programs run.
 - *`oom_score_adj` of programs, not of the daemons.* **Raise the former.** Raising needs no right, so it also works in containers, on hosts set up by hand and after a mere update.
 - *Sessions end with `kleya-noded`.* **No `KillMode=process`.** systemd 252 cannot start a process in a group that already divides its memory, so a restart with programs left would fail with `219/CGROUP`.

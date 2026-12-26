@@ -1,6 +1,6 @@
 # 02 — Machine Settings, Jobs and Terminal Adapters
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** nodes
 
 `kleya-noded` owns persistent `RemoteMachine` configuration, snapshot `RemoteJob` execution, and external `TerminalAdapter` creation using the canonical schemas in [`../../canonical-types.schema.json`](../../canonical-types.schema.json).
 
@@ -8,7 +8,7 @@
 
 ## Machine settings (`RemoteMachine`)
 
-`RemoteMachine` is a full replacement document (`<= 1 MiB`, strict UTF-8 JSON, no unknown fields, duplicate keys, or NULs). Omitted `cwd` means home, `env` and `files` default to empty, and absent/null `terminal` means none. Managed file keys require a literal `.config/` prefix under the development user's home (excluding Kleya state) and reject absolute paths, traversal, symlinks, and unmanaged collisions. `kleya-noded` verifies `Payload.blake3`, stages privately, checks existing managed file digests against local edits, writes owner-only replacements, removes omitted unchanged managed files, journals transitions for crash rollback before serving work, and activates the revision by content digest across reboots.
+`RemoteMachine` is a full replacement document (`<= 1 MiB`, strict UTF-8 JSON, no unknown fields, duplicate keys, or NULs). Omitted `cwd` means home, `env` and `files` default to empty, absent/null `terminal` means none, and absent/null `memory` means that a session has [the usual limit](03-process-io-and-terminals.md#control-groups-and-memory). `memory` is a size such as `"8GiB"` and applies to sessions that start later. A Node that cannot limit memory refuses the whole document. Managed file keys require a literal `.config/` prefix under the development user's home (excluding Kleya state) and reject absolute paths, traversal, symlinks, and unmanaged collisions. `kleya-noded` verifies `Payload.blake3`, stages privately, checks existing managed file digests against local edits, writes owner-only replacements, removes omitted unchanged managed files, journals transitions for crash rollback before serving work, and activates the revision by content digest across reboots.
 
 ## Job execution (`RemoteJob`)
 

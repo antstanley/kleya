@@ -54,7 +54,7 @@ kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
              [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
              [--lease-mode strict|optimistic] [--site LABEL]] [--connect]
 kleya list [--provider NAME] [--json]
-kleya connect HANDLE [--provider NAME]
+kleya connect HANDLE [--provider NAME] [--memory SIZE]
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
@@ -81,6 +81,7 @@ kleya completions <shell>
 ### `kleya node` and `kleya space`
 
 - `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`.
+- `kleya connect`, `kleya node exec`, `kleya node harness` and `kleya node apply` accept `--memory SIZE`, for example `--memory 8GiB`. It limits [the memory of this session](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) and replaces `memory` of the machine settings. A size that is not valid, or a Node that cannot limit memory, is refused (`2`) and nothing is started. `kleya node terminal` has no such option, because the terminal server can be running already.
 - `kleya launch` and `kleya node harness` accept `--site LABEL` only together with `--space`; without it they exit `2`.
 - `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).

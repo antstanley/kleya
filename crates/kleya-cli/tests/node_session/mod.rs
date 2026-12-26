@@ -239,3 +239,71 @@ async fn a_shortage_that_makes_no_sense_is_a_broken_answer() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_limit_is_sent_with_the_request_and_a_refusal_is_a_usage_error() {
+    let controller = Controller::new();
+    let limited = |args: &[&'static str]| -> Vec<&'static str> {
+        let at = args.iter().position(|arg| *arg == UPDATED_NODE).unwrap();
+        [&args[..at], &["--memory", "8GiB"], &args[at..]].concat()
+    };
+    let sent = |request: NodeRequest| match request {
+        NodeRequest::Run { memory, .. }
+        | NodeRequest::Shell { memory, .. }
+        | NodeRequest::Apply { memory, .. } => memory,
+        other => panic!("unexpected request {other:?}"),
+    };
+    let done = json!({"kind": "finished", "status": 0});
+    let reason = "this Node cannot limit memory: kleya-noded has no control group of its own";
+    let refusal = json!({"kind": "invalid", "reason": reason});
+    for args in [EXEC, HARNESS, APPLY, CONNECT] {
+        let (code, _, request) = controller.run(args, &done).await;
+        assert_eq!((code, sent(request)), (0, None), "{args:?}");
+        let args = limited(args);
+        let (code, _, request) = controller.run(&args, &done).await;
+        let limit = Some("8GiB".parse().unwrap());
+        assert_eq!((code, sent(request)), (0, limit), "{args:?}");
+        let (code, screen, _) = controller.run(&args, &refusal).await;
+        assert_eq!(code, 2, "{args:?}: {screen}");
+        assert!(screen.contains(reason), "{args:?}: {screen}");
+    }
+}
+
+#[test]
+fn a_size_that_is_not_valid_and_a_limit_for_a_terminal_server_are_refused_before_any_contact() {
+    let controller = Controller::new();
+    for (args, said) in [
+        (
+            &["connect", UPDATED_NODE, "--memory", "8GB"][..],
+            "such as 512MiB or 8GiB",
+        ),
+        (
+            &[
+                "node",
+                "apply",
+                UPDATED_NODE,
+                "job.json",
+                "--memory",
+                "63MiB",
+            ],
+            "from 64MiB to 16384GiB",
+        ),
+        (
+            &[
+                "node",
+                "terminal",
+                UPDATED_NODE,
+                "--memory",
+                "8GiB",
+                "--",
+                "make",
+            ],
+            "unexpected argument '--memory'",
+        ),
+    ] {
+        let out = controller.command(args).output().unwrap();
+        let shown = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {shown}");
+        assert!(shown.contains(said), "{args:?}: {shown}");
+    }
+}

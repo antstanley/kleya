@@ -69,7 +69,7 @@ A new section after this one:
 >
 > **Files in memory.** Files in `/tmp` count as memory where that is a `tmpfs`, as on Amazon Linux 2023. Ending a process does not free them, so a session that fills `/tmp` can lose one process after the other. The limit of the session keeps that inside it. The files stay after the session, and then count for all programs together until somebody deletes them.
 >
-> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
+> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. `kleya-noded` opens the streams of a program before it refuses one, because `kleya` waits for them before it reads the answer. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired.
 >
 > **What the caller is told.** `kleya-noded` reads how many processes of the session the kernel has ended when the program has ended, and sends that in `Finished` as `memory`. `kleya` prints one line on stderr:
 >
@@ -178,7 +178,7 @@ Becomes:
 {
   "$defs": {
     "MemorySize": {
-      "description": "From 64MiB to 16TiB. The code checks the range.",
+      "description": "From 64MiB to 16384GiB (16 TiB). The code checks the range.",
       "type": "string",
       "pattern": "^[1-9][0-9]{0,7}(MiB|GiB)$"
     },

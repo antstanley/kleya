@@ -8,14 +8,14 @@ use crate::{
     storage::{JobInput, MachineStore},
     terminal, LOCAL_REVISION,
 };
-use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Error, Result};
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Error, Result};
 use kleya_ipc::{
     claim_stream, write_frame, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
     FrameReader, StreamDirection,
 };
 use node_core::{
     blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
-    StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
+    RemoteMachine, StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -455,7 +455,7 @@ async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) ->
         Ok((adapter, settings))
     })
     .await?;
-    let session = ctx.programs.begin(op_id);
+    let session = ctx.programs.begin(op_id, settings.memory)?;
     let program = session.program(&terminal::command_line(&adapter, argv))?;
     let reference = terminal::launch(&program, &settings, adapter.result).await?;
     Ok(NodeFrame::Created { reference })
@@ -474,10 +474,16 @@ async fn execute(
                 .receive_payload(StreamRole::Machine, &document)
                 .await?;
             ctx.mark_begun(op_id)?;
+            let memory = RemoteMachine::parse(&bytes)?.memory;
+            ctx.programs.check_limit(memory)?;
             with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
             Ok(NodeFrame::finished(0))
         }
-        NodeRequest::Apply { document, script } => {
+        NodeRequest::Apply {
+            document,
+            script,
+            memory,
+        } => {
             let doc_bytes = streams.receive_payload(StreamRole::Job, &document).await?;
             ctx.mark_begun(op_id)?;
             let script_bytes = match script {
@@ -488,29 +494,33 @@ async fn execute(
                 document: doc_bytes,
                 script: script_bytes,
             };
-            execute_job(ctx, control, streams, input, op_id).await
+            execute_job(ctx, control, streams, input, memory, op_id).await
         }
         NodeRequest::Run {
             argv,
             pty,
             term,
             zstd,
+            memory,
         } => {
-            execute_program(
-                ctx,
-                control,
-                streams,
-                argv.into_vec(),
+            let start = ProgramStart {
+                argv: argv.into_vec(),
                 pty,
                 term,
                 zstd,
-                op_id,
-            )
-            .await
+                memory,
+            };
+            execute_program(ctx, control, streams, start, op_id).await
         }
-        NodeRequest::Shell { size, term } => {
-            let argv = vec![resolve_login_shell(), "-l".into()];
-            execute_program(ctx, control, streams, argv, Some(size), term, false, op_id).await
+        NodeRequest::Shell { size, term, memory } => {
+            let start = ProgramStart {
+                argv: vec![resolve_login_shell(), "-l".into()],
+                pty: Some(size),
+                term,
+                zstd: false,
+                memory,
+            };
+            execute_program(ctx, control, streams, start, op_id).await
         }
         NodeRequest::Terminal { argv } => execute_terminal(ctx, argv.as_slice(), op_id).await,
         NodeRequest::Fetch { path, resume, zstd } => {
@@ -560,48 +570,48 @@ async fn locate_copy_path(ctx: &SessionContext, path: &str) -> Result<PathBuf> {
     copy::resolve_path(&ctx.home_dir, &settings.cwd, path)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_program(
-    ctx: &SessionContext,
-    control: &mut ControlChannel,
-    streams: &mut SessionStreams,
+/// A foreground program and how it is attached to the controller.
+struct ProgramStart {
     argv: Vec<String>,
     pty: Option<TerminalSize>,
     term: Option<String>,
     zstd: bool,
+    memory: Option<MemorySize>,
+}
+
+async fn execute_program(
+    ctx: &SessionContext,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    start: ProgramStart,
     op_id: &str,
 ) -> Result<NodeFrame> {
-    validate_argv(&argv)?;
+    validate_argv(&start.argv)?;
     let mut settings = machine_settings(ctx).await?;
-    let session = ctx.programs.begin(op_id);
-    let program = session.program(&argv)?;
-    let status = if let Some(size) = pty {
-        if let Some(term) = term {
+    let out = streams.open_uni(StreamRole::Output).await?;
+    let err = match start.pty {
+        Some(_) => None,
+        None => Some(streams.open_uni(StreamRole::Stderr).await?),
+    };
+    let input = streams.accept_uni(StreamRole::Input).await?;
+    // This can refuse the limit. The controller waits for the streams before it reads an answer.
+    let session = ctx
+        .programs
+        .begin(op_id, start.memory.or(settings.memory))?;
+    let program = session.program(&start.argv)?;
+    let begin = || ctx.mark_begun(op_id);
+    let status = if let Some(size) = start.pty {
+        if let Some(term) = start.term {
             settings.env.insert("TERM".into(), term);
         }
-        let out = streams.open_uni(StreamRole::Output).await?;
-        let input = streams.accept_uni(StreamRole::Input).await?;
-        process::run_pty(out, input, control, settings, program, size, || {
-            ctx.mark_begun(op_id)
-        })
-        .await?
+        process::run_pty(out, input, control, settings, program, size, begin).await?
     } else {
-        let out = streams.open_uni(StreamRole::Output).await?;
-        let err = streams.open_uni(StreamRole::Stderr).await?;
-        let input = streams.accept_uni(StreamRole::Input).await?;
-        process::run_pipes(
-            process::PipeStreams {
-                stdout: out,
-                stderr: err,
-                stdin: Some(input),
-            },
-            control,
-            &settings,
-            &program,
-            zstd,
-            || ctx.mark_begun(op_id),
-        )
-        .await?
+        let attached = process::PipeStreams {
+            stdout: out,
+            stderr: err.ok_or_else(protocol)?,
+            stdin: Some(input),
+        };
+        process::run_pipes(attached, control, &settings, &program, start.zstd, begin).await?
     };
     Ok(session.finished(status))
 }
@@ -617,6 +627,7 @@ async fn execute_job(
     control: &mut ControlChannel,
     streams: &mut SessionStreams,
     input: JobInput,
+    memory: Option<MemorySize>,
     op_id: &str,
 ) -> Result<NodeFrame> {
     let run_dir = ctx.run_dir.clone();
@@ -643,7 +654,7 @@ async fn execute_job(
     })
     .await?;
 
-    let session = ctx.programs.begin(op_id);
+    let session = ctx.programs.begin(op_id, memory.or(settings.memory))?;
     for (index, argv) in steps.into_iter().enumerate() {
         let step = u16::try_from(index + 1).map_err(channel_error)?;
         validate_argv(&argv)?;

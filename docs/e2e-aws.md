@@ -114,10 +114,10 @@ kleya node exec e2e-smoke -- sh -c 'cat /proc/self/cgroup; cat /sys/fs/cgroup/kl
 The first prints `Slice=kleya.slice`, `Delegate=yes`, `OOMPolicy=continue` and `NRestarts=0`, the second a path that ends in `session-` and 64 digits. Keep `kleya connect e2e-smoke` open in one terminal, and use up the memory of a session in another:
 
 ```bash
-kleya node exec e2e-smoke -- bash -c 'tail /dev/zero; echo "the shell goes on after $?"'
+kleya node exec e2e-smoke --memory 256MiB -- bash -c 'tail /dev/zero; echo "the shell goes on after $?"'
 ```
 
-It prints `the shell goes on after 137` and, on stderr, `memory ran out: the kernel ended 1 process of this session, which reached its limit of …`, and exits `0`. With `exit 1` at the end of the script it exits `77`. The shell in the first terminal still answers, and `NRestarts` is still `0`.
+It prints `the shell goes on after 137` and, on stderr, `memory ran out: the kernel ended 1 process of this session, which reached its limit of 256 MiB. The program ended with status 0`, and exits `0`. With `exit 1` at the end of the script it exits `77`. The shell in the first terminal still answers, and `NRestarts` is still `0`. Without `--memory`, the same happens at 68 % of the memory of the instance.
 
 ## Restart rule of a launched Node
 

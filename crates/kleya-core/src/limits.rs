@@ -115,6 +115,10 @@ pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
 pub const NODE_PROGRAMS_MEMORY_PERCENT: u64 = 85;
 /// Node: part of the memory for all programs that one session may use unless it has a limit.
 pub const SESSION_MEMORY_PERCENT: u64 = 80;
+/// Node: smallest limit that a session can get, 64 MiB. A login shell needs a few of them.
+pub const SESSION_MEMORY_BYTES_MIN: u64 = 64 << 20;
+/// Node: largest limit that a session can get, 16 TiB.
+pub const SESSION_MEMORY_BYTES_MAX: u64 = 16 << 40;
 /// Node: smallest `oom_score_adj` with which a program of a session starts. The kernel then ends
 /// it before a daemon of Kleya, which has 0.
 pub const SESSION_OOM_SCORE_ADJ: i32 = 500;
@@ -149,6 +153,7 @@ const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(NODE_PROGRAMS_MEMORY_PERCENT >= 50 && NODE_PROGRAMS_MEMORY_PERCENT <= 95);
 const _: () = assert!(SESSION_MEMORY_PERCENT >= 50 && SESSION_MEMORY_PERCENT <= 95);
+const _: () = assert!(SESSION_MEMORY_BYTES_MIN < SESSION_MEMORY_BYTES_MAX);
 const _: () = assert!(SESSION_OOM_SCORE_ADJ >= 1 && SESSION_OOM_SCORE_ADJ <= 1_000);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
 const _: () = assert!(REVOKE_SPACE_CHECK_TIMEOUT_SECONDS > 0);

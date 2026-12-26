@@ -1018,6 +1018,11 @@
         }
       }
     },
+    "MemorySize": {
+      "description": "From 64MiB to 16384GiB (16 TiB). The code checks the range.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,7}(MiB|GiB)$"
+    },
     "RemoteMachine": {
       "type": "object",
       "additionalProperties": false,
@@ -1043,6 +1048,16 @@
             "type": "string",
             "pattern": "^[^\\u0000]*$"
           }
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/MemorySize"
+            }
+          ]
         },
         "terminal": {
           "anyOf": [

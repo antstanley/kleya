@@ -212,6 +212,16 @@ impl Host {
         self.begin_run(argv).await.ended().await
     }
 
+    /// Run `script` in Bash with a limit of its own.
+    pub async fn limited(&self, script: &str, limit: &str) -> Ended {
+        let mut request = run_request(&["/bin/bash", "-c", script]);
+        let NodeRequest::Run { memory, .. } = &mut request else {
+            unreachable!("it runs a program");
+        };
+        *memory = Some(limit.parse().unwrap());
+        self.begin(request).await.ended().await
+    }
+
     pub async fn sh(&self, script: &str) -> Ended {
         self.run(&["/bin/sh", "-c", script]).await
     }
@@ -230,14 +240,15 @@ impl Host {
         read_frame(&mut rx).await.unwrap()
     }
 
-    /// Run a job with these commands and no script, and return its last frame.
+    /// Run a job with these commands, no script and this limit, and return its last frame.
     #[allow(dead_code)] // Not every test file does.
-    pub async fn apply(&self, commands: &[&[&str]]) -> NodeFrame {
+    pub async fn apply(&self, commands: &[&[&str]], memory: Option<&str>) -> NodeFrame {
         let (connection, mut tx, mut rx) = self.session().await;
         let job = serde_json::json!({"version": 1, "commands": commands}).to_string();
         let start = self.start_frame(NodeRequest::Apply {
             document: Payload::from_bytes(job.as_bytes()).unwrap(),
             script: None,
+            memory: memory.map(|size| size.parse().unwrap()),
         });
         write_frame(&mut tx, &start).await.unwrap();
         let mut stream = connection.open_uni().await.unwrap();
@@ -284,6 +295,7 @@ pub fn run_request(argv: &[&str]) -> NodeRequest {
         pty: None,
         term: None,
         zstd: false,
+        memory: None,
     }
 }
 
@@ -294,6 +306,7 @@ pub fn terminal_request(argv: &[&str], size: TerminalSize) -> NodeRequest {
         pty: Some(size),
         term: None,
         zstd: false,
+        memory: None,
     }
 }
 

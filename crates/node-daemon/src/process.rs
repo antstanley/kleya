@@ -11,7 +11,7 @@ use crate::{
     session::ControlChannel,
     storage,
 };
-use kleya_core::Result;
+use kleya_core::{remote::MemorySize, Result};
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
@@ -58,6 +58,8 @@ pub struct Settings {
     /// Clean environment overlay (`HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR` +
     /// machine/job env).
     pub env: Environment,
+    /// Memory for a session that has no limit of its own.
+    pub memory: Option<MemorySize>,
 }
 
 impl Settings {
@@ -106,7 +108,8 @@ impl Settings {
         if let Some(job) = job {
             env.extend(job.env.clone());
         }
-        Ok(Self { cwd, env })
+        let memory = machine.memory;
+        Ok(Self { cwd, env, memory })
     }
 
     /// Apply clean `current_dir` and `env_clear` + `envs` to a `tokio::process::Command`.

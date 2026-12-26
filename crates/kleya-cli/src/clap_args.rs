@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use kleya_core::{remote::MemorySize, Error};
 use node_core::NODE_DISK_GIB_MAX;
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
@@ -324,10 +325,27 @@ pub struct ListArgs {
     pub json: bool,
 }
 
+/// Limit of one session on a Node.
+#[derive(Args, Debug)]
+pub struct SessionLimit {
+    /// Memory that this session may use, for example 8GiB or 512MiB, in place of the usual part
+    #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
+    pub memory: Option<MemorySize>,
+}
+
+fn parse_memory(text: &str) -> Result<MemorySize, String> {
+    text.parse().map_err(|error| match error {
+        Error::ConfigInvalid { reason } => reason,
+        other => other.to_string(),
+    })
+}
+
 #[derive(Args, Debug)]
 pub struct ConnectArgs {
     /// Managed Node name or provider ID
     pub handle: String,
+    #[command(flatten)]
+    pub limit: SessionLimit,
 }
 
 #[derive(Args, Debug)]
@@ -362,11 +380,15 @@ pub enum NodeCommand {
         handle: String,
         /// Local RemoteJob JSON file
         file: PathBuf,
+        #[command(flatten)]
+        limit: SessionLimit,
     },
     /// Run one program on a Node with separate stdin, stdout, and stderr
     Exec {
         /// Paired Node name or host ID
         handle: String,
+        #[command(flatten)]
+        limit: SessionLimit,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -378,6 +400,8 @@ pub enum NodeCommand {
         /// Allocate a PTY with merged output and terminal resize
         #[arg(long)]
         pty: bool,
+        #[command(flatten)]
+        limit: SessionLimit,
         /// Optional Space name to enter before starting the harness
         #[arg(long)]
         space: Option<String>,

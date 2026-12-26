@@ -67,7 +67,7 @@ impl Groups {
         Ok(Arc::new(groups))
     }
 
-    fn new(own: PathBuf, root: PathBuf, machine_bytes: u64) -> Self {
+    pub(crate) fn new(own: PathBuf, root: PathBuf, machine_bytes: u64) -> Self {
         assert!(own.starts_with(&root), "a group is below the mountpoint");
         Self {
             own,

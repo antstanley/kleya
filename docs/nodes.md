@@ -255,9 +255,12 @@ Apply a full atomic replacement of persistent machine settings with `kleya node 
   "files": {
     ".config/example/settings.toml": "mode = \"fast\"\n"
   },
-  "terminal": null
+  "terminal": null,
+  "memory": "8GiB"
 }
 ```
+
+`memory` limits [the memory of each session](#memory) that starts from then on. Leave it out, or use `null`, for the usual part. A Node that cannot limit memory refuses the document with exit code `2`.
 
 Validation rules enforced strictly by `node-core` (`#[serde(deny_unknown_fields)]`):
 - `version`: must be `1`.
@@ -330,7 +333,13 @@ memory ran out: the kernel ended 1 process of this session, which reached its li
 
 If the program failed, `node exec`, `node harness` and `node apply` exit `77`. If it coped with the loss and ended with `0`, they exit `0`. `connect` always keeps the status of the shell.
 
-- **Several large sessions.** Two sessions that both use much can reach the 85 % together. The kernel then ends the largest process of all of them.
+- **Another limit.** `--memory` sets one for a session, and `memory` in [the machine settings](#persistent-machine-settings-remotemachine) one for each session without `--memory`:
+
+  ```bash
+  kleya node exec dev --memory 8GiB -- cargo build
+  ```
+
+- **Several large sessions.** Two sessions that both use much can reach the 85 % together. The kernel then ends the largest process of all of them. If you run several agents, give each a limit so that all of them together stay below the 85 %.
 - **`/tmp` is memory.** On Amazon Linux 2023, files in `/tmp` count as memory of the session that writes them, and stay after it. Put large ones on the disk, for example with `TMPDIR=/var/tmp`.
 - **Change the 85 %.** `sudo systemctl set-property kleya.slice MemoryMax=90%` on the Node changes it at once, also for programs that run. Sessions that start later get 80 % of the new value.
 
@@ -354,7 +363,7 @@ sudo systemctl daemon-reload
 sudo systemctl restart kleya-noded
 ```
 
-`journalctl -u kleya-noded` then has the line `each session gets a control group of its own`. If it has `sessions have no memory limit`, the line gives the reason. This needs systemd and cgroup v2. macOS and most containers have no control groups that Kleya can use, so there a program can use up all memory.
+`journalctl -u kleya-noded` then has the line `each session gets a control group of its own`. If it has `sessions have no memory limit`, the line gives the reason. This needs systemd and cgroup v2. macOS and most containers have no control groups that Kleya can use, so there a program can use up all memory, and `--memory` is refused with `this Node cannot limit memory: …`.
 
 ## External terminals (`TerminalAdapter`)
 

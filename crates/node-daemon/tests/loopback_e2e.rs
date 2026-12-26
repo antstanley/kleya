@@ -134,6 +134,7 @@ async fn start_on_terminal(
         pty: Some(TerminalSize { rows: 24, cols: 80 }),
         term: None,
         zstd: false,
+        memory: None,
     };
     let start = NodeFrame::Start {
         id: op_id(id),
@@ -345,6 +346,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     pty: None,
                     term: None,
                     zstd: false,
+                    memory: None,
                 },
             },
         )
@@ -372,6 +374,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     pty: None,
                     term: None,
                     zstd: true,
+                    memory: None,
                 },
             },
         )
@@ -421,6 +424,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                 request: NodeRequest::Apply {
                     document: Payload::from_bytes(job_doc).unwrap(),
                     script: Some(Payload::from_bytes(script_bytes).unwrap()),
+                    memory: None,
                 },
             },
         )
@@ -482,6 +486,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     pty: Some(TerminalSize { rows: 24, cols: 80 }),
                     term: Some("xterm-256color".into()),
                     zstd: false,
+                    memory: None,
                 },
             },
         )
