@@ -25,7 +25,8 @@ use space_core::{
     limits::{CACHE_MAX_GIB_DEFAULT, INIT_WORKER_SECONDS},
     model::{
         worker::{WorkerRequest, WorkerResponse},
-        KeyEnvelope, KeyId, KeyStoreKind, SpaceConfig, SpaceName, VcsMode,
+        InitState, KeyEnvelope, KeyId, KeyStoreKind, SpaceConfig, SpaceIpcErrorCode, SpaceName,
+        VcsMode,
     },
 };
 use std::{
@@ -39,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod command;
+mod finish;
 mod prefix;
 
 /// Keychain status: no item matches.
@@ -64,6 +66,9 @@ pub(super) async fn run_init(
 ) -> Result<i32> {
     let name = parse_space_name(&args.name)?;
     let dir = spaces_config_dir()?;
+    if let Some(config) = finish::candidate(&dir, &name)? {
+        return finish::run(&args, cfg, &dir, &config, cancel).await;
+    }
     refuse_existing(&dir, &name)?;
 
     let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
@@ -85,20 +90,43 @@ pub(super) async fn run_init(
     looked?;
     create_in(&dir, &config, &signer.to_key_envelope(&master_key))?;
 
+    to_bucket(&spaced, &args, &dir, &config, root, cancel).await
+}
+
+/// Store the manifest of `config`, whose files are on this host, and say what came of it.
+async fn to_bucket(
+    spaced: &Path,
+    args: &SpaceInitArgs,
+    dir: &Path,
+    config: &SpaceConfig,
+    root: (&HybridSigningKeyPair, &[u8; 32]),
+    cancel: &CancellationToken,
+) -> Result<i32> {
     let vcs = args.vcs.map_or(VcsMode::Both, map_vcs_mode);
-    let stored = store_manifest(&spaced, &config, vcs, root, cancel).await;
-    if stored.is_err() {
-        let kept = kept_and_way_on(&dir, &config);
-        output::hint(format_args!(
-            "the new Space is not known to be in the bucket. {kept}"
-        ));
+    let name = &config.space_name;
+    match store_manifest(spaced, config, vcs, root, cancel).await {
+        Ok(None) => {
+            report(dir, config)?;
+            Ok(0)
+        }
+        Ok(Some(InitState::Occupied)) => Err(prefix::taken(args, dir, config)),
+        Ok(Some(_)) => Err(Error::ConfigInvalid {
+            reason: format!(
+                "another init has just finished space '{name}', with other settings, and those \
+                 stay. To use it, run: kleya space mount {name}"
+            ),
+        }),
+        // A worker that got the signal first ends without an answer.
+        Err(Error::UserAborted | Error::Io(_)) if cancel.is_cancelled() => {
+            output::hint(prefix::unconfirmed(args, config, "interrupted"));
+            Ok(INTERRUPTED)
+        }
+        Err(Error::Io(e)) => {
+            let reason = prefix::unconfirmed(args, config, &e.to_string());
+            Err(Error::Io(io::Error::new(e.kind(), reason)))
+        }
+        Err(other) => Err(other),
     }
-    if matches!(stored, Err(Error::UserAborted)) {
-        return Ok(INTERRUPTED);
-    }
-    stored?;
-    report(&dir, &config)?;
-    Ok(0)
 }
 
 fn report(dir: &Path, config: &SpaceConfig) -> Result<()> {
@@ -278,21 +306,29 @@ fn advice(dir: &Path, name: &SpaceName, existing: &Existing) -> String {
 
 /// Where the root key of `config` should be, if this host can see that it is not there.
 fn missing_key(dir: &Path, config: &SpaceConfig, existing: &Existing) -> Option<String> {
-    let name = &config.space_name;
-    let (is_there, place) = match config.key_store {
+    let is_there = match config.key_store {
         KeyStoreKind::File => {
-            let key = key_path(dir, name);
+            let key = key_path(dir, &config.space_name);
             // Commands that read the key do not follow a link.
-            let is_there = fs::symlink_metadata(&key).is_ok_and(|key| key.is_file());
-            (is_there, format!("'{}'", key.display()))
+            fs::symlink_metadata(&key).is_ok_and(|key| key.is_file())
         }
-        KeyStoreKind::MacosKeychain => {
-            let place = format!("the keychain (service '{}')", keychain_service(name));
-            (existing.keychain.is_some(), place)
-        }
-        KeyStoreKind::Op | KeyStoreKind::WindowsCredentialManager => return None,
+        KeyStoreKind::MacosKeychain => existing.keychain.is_some(),
+        KeyStoreKind::Op | KeyStoreKind::WindowsCredentialManager => true,
     };
-    (!is_there).then_some(place)
+    (!is_there).then(|| key_place(dir, config))
+}
+
+/// Where the root key of `config` is, as a message names it.
+fn key_place(dir: &Path, config: &SpaceConfig) -> String {
+    let name = &config.space_name;
+    match config.key_store {
+        KeyStoreKind::File => format!("'{}'", key_path(dir, name).display()),
+        KeyStoreKind::MacosKeychain => {
+            format!("the keychain (service '{}')", keychain_service(name))
+        }
+        KeyStoreKind::Op => "1Password".into(),
+        KeyStoreKind::WindowsCredentialManager => "the Windows credential manager".into(),
+    }
 }
 
 /// Fail for a key store that [`create_key`] cannot write to.
@@ -409,13 +445,14 @@ fn read_keychain_search(service: &str, found: std::result::Result<usize, i32>) -
     }
 }
 
+/// Send the manifest to the bucket. Returns what is there instead, or `None` if it is stored.
 async fn store_manifest(
     spaced: &Path,
     config: &SpaceConfig,
     vcs: VcsMode,
     root: (&HybridSigningKeyPair, &[u8; 32]),
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Option<InitState>> {
     let subkeys = first_keys(root);
     let name = config.space_name.clone();
     let ignore = Vec::new();
@@ -428,7 +465,12 @@ async fn store_manifest(
         subkeys: Box::new(subkeys),
     };
     match ask(spaced, &request, cancel).await? {
-        WorkerResponse::Ok => Ok(()),
+        WorkerResponse::Ok => Ok(None),
+        WorkerResponse::InitState { state, found } if state.fits(found) => Ok(Some(state)),
+        WorkerResponse::Error {
+            code: SpaceIpcErrorCode::Io,
+            reason,
+        } => Err(Error::Io(io::Error::other(reason))),
         WorkerResponse::Error { code, reason } => {
             let name = config.space_name.as_str();
             Err(map_space_ipc_error(code, name, None, reason))
@@ -456,27 +498,6 @@ async fn in_time<T>(answer: impl Future<Output = Result<T>>) -> Result<T> {
         let late = io::Error::new(io::ErrorKind::TimedOut, reason);
         Err(Error::Io(late))
     })
-}
-
-/// What this host keeps of a Space whose manifest may not be in the bucket, and how to go on.
-///
-/// The key is kept in any case, because the answer to a successful upload can be lost.
-fn kept_and_way_on(dir: &Path, config: &SpaceConfig) -> String {
-    let name = &config.space_name;
-    let (path, key) = (config_path(dir, name), key_path(dir, name));
-    let path = path.display();
-    if config.key_store == KeyStoreKind::File {
-        return format!(
-            "This host keeps its configuration '{path}' and its root key '{}'. To try again with \
-             this name, move both to another directory first; do not delete them",
-            key.display()
-        );
-    }
-    format!(
-        "This host keeps its configuration '{path}' and its root key in the keychain (service \
-         '{}'). To try again, choose another name",
-        keychain_service(name)
-    )
 }
 
 #[cfg(test)]

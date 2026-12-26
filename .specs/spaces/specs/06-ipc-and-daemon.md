@@ -50,35 +50,49 @@ kleya space daemon stop <name> [--force]
 
 `kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`; a command that reads it refuses a file whose `space_name` is not `<name>` with `ConfigInvalid`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker`. It needs `kleya-spaced` in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
 
-**`init` creates and never replaces.** `kleya space init <name>` returns `ConfigInvalid` (2), whatever its other options are, if the host has `<name>.json`, `<name>.key` or `<name>.access`, or on macOS a keychain item of the service `dev.kleya.space.<name>`. It looks before it changes anything on the host or in the bucket. Every directory entry counts, also a symbolic link that leads nowhere, and `init` stops if it cannot look. The message names what is there and what the user may have wanted: `kleya space mount <name>`, a change in `<name>.json`, or another name. It proposes `mount` only if the configuration can be used and the root key is where the configuration says, as far as `init` can see without reading the key. Otherwise it names what is missing or damaged.
+**`init` creates and never replaces.** `kleya space init <name>` returns `ConfigInvalid` (2) if the host has `<name>.json`, `<name>.key` or `<name>.access`, or on macOS a keychain item of the service `dev.kleya.space.<name>`. The one exception is an `init` that did not finish, which is described below. It looks before it changes anything on the host or in the bucket. Every directory entry counts, also a symbolic link that leads nowhere, and `init` stops if it cannot look. The message names what is there and what the user may have wanted: `kleya space mount <name>`, a change in `<name>.json`, or another name. It proposes `mount` only if the configuration can be used and the root key is where the configuration says, as far as `init` can see without reading the key. Otherwise it names what is missing or damaged.
 
 `init` goes through these steps in this order:
 
 1. **This host.** The check above, the `--key-store`, and a trusted `kleya-spaced`. Without one, `init` exits `2` and names `kleya cap enable spaces`.
 2. **The prefix.** A worker (`init-check`) says whether the prefix is [empty](03-sparse-storage-and-s3.md#s3-prefix-layout). If it is not, `init` exits `2`. If the bucket does not exist, cannot be reached or may not be listed, it exits `74`. A `kleya-spaced` that is too old to look also ends `init` with `2`, and the message names `kleya cap update spaces`.
 3. **The configuration, then the key**, each only if nothing has its name. Of two `init` on one host, one goes on and the other refuses.
-4. **The manifest**, with `If-None-Match: *`.
+4. **The manifest**, with `If-None-Match: *`. If the store does not confirm the upload, whatever the reason, the worker reads `manifest.sealed` once. A manifest that this root key signed counts as stored, because a repeated request of its own is refused like that of another host. If it has another `--vcs`, another `init` for the same Space came first, and `init` exits `2` and says so. A manifest of another key is a refusal (`2`). Without a manifest, or if it cannot be read, `init` exits `74`. The upload may take `INIT_UPLOAD_SECONDS`, and the read after it `INIT_READ_BACK_SECONDS`.
 
 Nothing is written before step 3. Each of the two worker requests ends after `INIT_WORKER_SECONDS`, with exit `74`. stdout says `initialized space '<name>'` only after step 4, so exit `0` means that the manifest is stored.
 
-Two hosts can find the same prefix empty. The store then accepts one manifest, and the other host exits `2` in step 4.
+Two hosts can find the same prefix empty. The store then accepts one manifest, and the other host gets the refusal of step 4.
 
 | Prefix | Exit | Message |
 |---|---|---|
 | Holds a Space or parts of one | `2` | `'s3://my-bucket/work/' is in use: it has 'manifest.sealed'. Nothing was changed. For a new Space, use another prefix: kleya space init work --bucket my-bucket --prefix work-5c1e09ab` |
 | Cannot be looked at | `74` | `cannot tell whether 's3://my-bucket/work/' is empty: <reason>. Nothing was changed. This needs s3:ListBucket for the prefix 'work/*'` |
+| Taken by another host in step 4 | `2` | `another host has made a Space in 's3://my-bucket/work/'. The root key in '<path>' stays and opens nothing there. Set "prefix" in '<path>/<name>.json' to 'work-5c1e09ab', then run: kleya space init work --bucket my-bucket` |
+| Not known to have the manifest | `74` | `the manifest is not known to be in 's3://my-bucket/work/': <reason>. The configuration and the root key stay. To finish, run: kleya space init work --bucket my-bucket` |
 
-A printed command has every option that the user gave, also the global `--config`, each quoted for a POSIX shell, so that it works as printed. The proposed prefix is the one that is in use, or the name of the Space if there is none, with the first eight digits of the new `space_id`. The name of the object found comes from `SPACE_LAYOUT_NAMES`, not from the bucket.
+A printed command has every option that the user gave, also the global `--config`, each quoted for a POSIX shell, so that it works as printed. The one that follows a change of `prefix` in the file leaves out `--prefix`. The proposed prefix is the one that is in use, or the name of the Space if there is none, with the first eight digits of the new `space_id`. The name of the object found comes from `SPACE_LAYOUT_NAMES`, not from the bucket.
 
-| `init` ended | On this host | Way on |
-|---|---|---|
-| Before step 3 | Nothing | Correct what the message names and repeat `init` |
-| Before the key was stored | `<name>.json` alone. If storing the key failed, `init` has removed it again. A file that may not have reached the disk counts as not stored and is removed too | No key existed and nothing is in the bucket. Move the file away and repeat `init` |
-| Before the manifest was known to be stored | Configuration and key | Both stay, because the manifest may be in the bucket. Move both to another directory and repeat `init`; stderr says so if `init` could still report. A keychain item is renamed or left, and another name is used. If the prefix is then in use, the manifest had arrived: put both files back and mount the Space |
+**Finishing an `init`.** If the host has a valid `<name>.json`, its root key and no `<name>.access`, `init` does not refuse at once. It opens the key and looks at the prefix that the file names. It never makes another key.
 
-Ctrl-C ends the worker and exits `130`.
+| Prefix | `init` |
+|---|---|
+| Empty | Stores the manifest and exits `0`. stderr says `finishing space '<name>' with the root key that is on this host` |
+| A manifest that this root key signed, or any manifest beside an access record that it signed | Exits `2`: `space '<name>' is complete. To use it, run: kleya space mount <name>` |
+| No manifest and no access record, but records that open with this key | Stores the manifest, as for an empty prefix. Such a prefix is left if `manifest.sealed` was lost |
+| No manifest, but an access record that this root key signed | Exits `2`: `space '<name>' has changed its keys since it was made, so init cannot store a manifest for it. It can be used without one, with default settings: kleya space mount <name>` |
+| No manifest and no access record, and records of which this key opens some and not others | Exits `2`, stores nothing and says how many records there are of each kind. The Space can be mounted without a manifest |
+| Anything else | Exits `2`, with the message for a prefix taken by another host |
+| Cannot be looked at | Exits `74`, with nothing changed: `cannot tell what is in 's3://my-bucket/work/': <reason>`. This also needs `s3:GetObject` |
 
-Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would be refused. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
+An access record is `access.signed` or one under `access-held/`. Both say that the first keys are not the current ones, and a manifest sealed with them would keep every host out. For the records the worker opens up to `INIT_RECORDS_READ_MAX` objects under each of `roots/`, `leases/` and `peers/`. There must be at least one, and all of them must open.
+
+An option that is given must agree with the file, and an option that is left out is taken from it. Otherwise `init` exits `2`, names the option and the file, and changes nothing. A region from `KLEYA_REGION` counts as given. `--vcs` is the exception: only the manifest has it, so it applies as given, and is `both` if it is left out. The messages above repeat it.
+
+A configuration without a key, or a key without a configuration, is refused. If storing the key failed, `init` has removed the configuration again. If `init` was interrupted between the two, no key existed: move the configuration away and repeat `init`. `init` never deletes a key.
+
+Several `init` on one host can finish the same Space at the same time, with the same key. Ctrl-C ends the worker and exits `130`: before step 3 nothing was written, and later the same command finishes the Space.
+
+Without `--author-name` and `--author-email`, `init` takes `user.name` and `user.email` from the global Git settings of the user as `author_template`, if both exist. Files that these include count too. stdout ends with `commits are made as 'Name <email>'`, or with a line that starts with `no author: commits get an invented one` and names the two options, `author_template` and its file. It does not suggest a second `init`, which would not change the author. Git settings that contain `{workspace}`, or that are not a valid author, are not taken: the first would be replaced in commits, although the user has it literally.
 
 **Default lease mode.** `kleya space mount` defaults to `optimistic`: it runs on an operator's own machine, which may sleep or lose its network, and it keeps its workspace writable while offline. `kleya space attach --node` and `kleya launch --space` default to `strict`, because a Node that loses its network is usually about to be replaced. `kleya node harness --space` has no `--lease-mode`: it leaves a workspace that the Node holds in its mode, and attaches any other as `strict`. `kleya space ws attach` without `--lease-mode` uses the mode with which the Space was last mounted or attached on that host, and `strict` if there was none. `--lease-mode` overrides each default, for example `optimistic` for a Node with an unreliable connection. The daemon applies a new mode at once, and the next flush records it in the lease. What the modes mean is in [Lease heartbeats and offline limits](05-loopback-nfs-and-recovery.md#lease-heartbeats-and-offline-limits).
 
@@ -486,6 +500,7 @@ released workspace 'agent-1'
 - *Per-Space daemon isolation.* **Run one `kleya-spaced` process per mounted Space.** Isolates memory-only decrypted subkeys, `SealedCredentials` packets, and loopback NFSv3 ports so unmounting or revoking one Space never disturbs another.
 - *One-shot worker mode for unmounted S3 commands.* **Delegate `init`, `gc`, `recover`, `members`, `revoke`, `rotate-keys`, and unmounted `verify-commit` to `kleya-spaced`.** Keeps `aws-sdk-s3` and `redb` strictly out of the `kleya` CLI binary.
 - *An unknown prefix is not an empty one.* **`init` fails if it cannot list.** S3 answers a read of a missing object with `403` to callers that may not list, so nothing else can tell a prefix in use from an empty one.
+- *The same command finishes an `init`.* **There is no `--resume`.** The files on the host and the prefix say what is missing, and the user who sees a failure repeats the command anyway.
 - *Any part of a Space blocks `init`.* **Not only `manifest.sealed`.** A Space whose manifest was never stored or was lost can still hold work.
 - *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
 - *A request of its own for `exec`.* **`ws-lease` answers from what the heartbeats know.** `status` counts unflushed files, and waits while the state of the daemon is locked, for example for a request to a slow bucket.
@@ -509,7 +524,7 @@ released workspace 'agent-1'
 - *Revoking with the Node.* **`kleya node revoke` offers to do the same for each Space in which the Node is a live member, and `kleya terminate` does not.** It asks because this interrupts the member's work and may ask for the root key, and `--spaces` agrees in advance. `kleya terminate` ends the machine that holds the grant, after its Spaces have unmounted there. If the machine may have been copied, revoke the Node first or run `kleya space revoke`, which accepts any endpoint ID later too.
 - *No option to replace a Space.* **`init` has no `--force`.** Moving the files away has the same effect and keeps the key.
 - *Configuration before key.* **The configuration decides which of two `init` goes on.** It has one name for every key store, while keychain items of two Spaces differ in their account. An interruption between the two also leaves no key about which somebody has to judge whether it is needed.
-- *`init` never deletes a key.* **Once both files are stored, it keeps them, also when the upload fails.** A lost answer looks like a failure, and the manifest is then in the bucket.
+- *`init` never deletes a key.* **Once both files are stored, it keeps them, also when the upload fails.** A lost answer looks like a failure, and the manifest is then in the bucket. The same command finds that out.
 
 **Open questions**
 

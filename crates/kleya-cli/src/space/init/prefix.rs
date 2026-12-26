@@ -2,7 +2,7 @@
 
 use super::{
     super::{map_space_ipc_error, owner::unexpected},
-    ask, command,
+    ask, command, config_path, key_place,
 };
 use crate::clap_args::SpaceInitArgs;
 use kleya_core::{Error, Result};
@@ -27,22 +27,25 @@ pub(super) async fn require_empty(
     subkeys: AttachSubkeys,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    match look(spaced, config, subkeys, cancel).await? {
+    match look(spaced, config, subkeys, false, cancel).await? {
         (InitState::Empty, None) => Ok(()),
         (InitState::Occupied, Some(found)) => Err(in_use(args, config, found)),
         _ => Err(unexpected("init-check")),
     }
 }
 
-async fn look(
+/// Ask what the prefix of `config` is for this Space, whose keys exist already if `is_repeat`.
+pub(super) async fn look(
     spaced: &Path,
     config: &SpaceConfig,
     subkeys: AttachSubkeys,
+    is_repeat: bool,
     cancel: &CancellationToken,
 ) -> Result<(InitState, Option<LayoutName>)> {
     let request = WorkerRequest::InitCheck {
         config: Box::new(config.clone()),
         subkeys: Box::new(subkeys),
+        is_repeat,
     };
     match ask(spaced, &request, cancel).await {
         Ok(WorkerResponse::InitState { state, found }) if state.fits(found) => Ok((state, found)),
@@ -56,13 +59,13 @@ async fn look(
         Ok(WorkerResponse::Error {
             code: SpaceIpcErrorCode::Io,
             reason,
-        }) => Err(unknown(config, &reason)),
+        }) => Err(unknown(config, is_repeat, &reason)),
         Ok(WorkerResponse::Error { code, reason }) => {
             let name = config.space_name.as_str();
             Err(map_space_ipc_error(code, name, None, reason))
         }
         Ok(_) => Err(unexpected("init-check")),
-        Err(Error::Io(e)) => Err(unknown(config, &e.to_string())),
+        Err(Error::Io(e)) => Err(unknown(config, is_repeat, &e.to_string())),
         Err(other) => Err(other),
     }
 }
@@ -86,14 +89,46 @@ fn in_use(args: &SpaceInitArgs, config: &SpaceConfig, found: LayoutName) -> Erro
     }
 }
 
-fn unknown(config: &SpaceConfig, reason: &str) -> Error {
+fn unknown(config: &SpaceConfig, is_repeat: bool, reason: &str) -> Error {
     let needed = match config.prefix.trim_matches('/') {
         "" => format!("the bucket '{}'", config.bucket),
         prefix => format!("the prefix '{prefix}/*'"),
     };
+    let place = place(config);
+    let (question, rights) = if is_repeat {
+        let question = format!("cannot tell what is in '{place}'");
+        (question, "s3:ListBucket and s3:GetObject")
+    } else {
+        let question = format!("cannot tell whether '{place}' is empty");
+        (question, "s3:ListBucket")
+    };
     Error::Io(io::Error::other(format!(
-        "cannot tell whether '{}' is empty: {reason}. Nothing was changed. This needs \
-         s3:ListBucket for {needed}",
-        place(config)
+        "{question}: {reason}. Nothing was changed. This needs {rights} for {needed}"
     )))
+}
+
+/// The refusal of an `init` whose files are on this host, but whose prefix is of others.
+pub(super) fn taken(args: &SpaceInitArgs, dir: &Path, config: &SpaceConfig) -> Error {
+    let name = &config.space_name;
+    let other = command::other_prefix(&config.prefix, name, &config.space_id);
+    Error::ConfigInvalid {
+        reason: format!(
+            "another host has made a Space in '{}'. The root key in {} stays and opens nothing \
+             there. Set \"prefix\" in '{}' to '{other}', then run: {}",
+            place(config),
+            key_place(dir, config),
+            config_path(dir, name).display(),
+            command::with_prefix(args, None)
+        ),
+    }
+}
+
+/// What is left to do after an upload of which nobody knows whether it took effect.
+pub(super) fn unconfirmed(args: &SpaceInitArgs, config: &SpaceConfig, reason: &str) -> String {
+    format!(
+        "the manifest is not known to be in '{}': {reason}. The configuration and the root key \
+         stay. To finish, run: {}",
+        place(config),
+        command::with_prefix(args, args.prefix.as_deref())
+    )
 }

@@ -96,6 +96,10 @@ pub enum WorkerRequest {
         config: Box<SpaceConfig>,
         /// Derived domain subkeys, root verifying key, and optional scoped S3 credentials.
         subkeys: Box<AttachSubkeys>,
+        /// Whether the root key is of an earlier `init`, so that what is there can be of the same
+        /// Space. The worker then reads it. A new key opens nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_repeat: bool,
     },
     /// Publish a root-signed `manifest.sealed` with `If-None-Match: "*"`.
     Init {
@@ -260,7 +264,9 @@ impl WorkerRequest {
     #[must_use]
     pub fn space(&self) -> (&SpaceConfig, &AttachSubkeys) {
         match self {
-            Self::InitCheck { config, subkeys }
+            Self::InitCheck {
+                config, subkeys, ..
+            }
             | Self::Init {
                 config, subkeys, ..
             }
@@ -816,7 +822,8 @@ pub enum WorkerResponse {
         #[serde(deserialize_with = "Option::deserialize")]
         undelivered_total: Option<usize>,
     },
-    /// Reply to `init-check`.
+    /// Reply to `init-check`, and to `init` if the manifest that is stored is not the one that was
+    /// sent: `Occupied` for one of another root key, `Complete` for one with other settings.
     InitState {
         /// What the prefix is for the Space that is to be made there.
         state: InitState,

@@ -1703,7 +1703,12 @@
           "properties": {
             "kind": { "const": "init-check" },
             "config": { "$ref": "#/$defs/SpaceConfig" },
-            "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "is_repeat": {
+              "type": "boolean",
+              "default": false,
+              "description": "Whether the root key is of an earlier init, so that what is there can be of the same Space. The worker then reads it, and can answer complete, unfinished or keys-changed."
+            }
           }
         },
         {
@@ -1954,12 +1959,12 @@
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
         {
           "type": "object",
-          "description": "Reply to init-check. found is a name of the layout that is in use, or null if state is empty.",
+          "description": "Reply to init-check, and to init if the stored manifest is not the one that was sent: occupied if another root key signed it, complete if it has other settings. found is a name of the layout that is in use, or null if state is empty.",
           "additionalProperties": false,
           "required": ["kind", "state", "found"],
           "properties": {
             "kind": { "const": "init-state" },
-            "state": { "enum": ["empty", "occupied"] },
+            "state": { "enum": ["empty", "complete", "unfinished", "keys-changed", "occupied"] },
             "found": {
               "enum": [
                 null, "manifest.sealed", "access.signed", "access-held/", "roots/", "peers/", "leases/",

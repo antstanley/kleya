@@ -126,6 +126,14 @@ pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
 pub const RECLAIM_QUIET_SECONDS: u64 = 600;
 /// Longest time that `kleya space init` waits for each of its two worker requests, in seconds.
 pub const INIT_WORKER_SECONDS: u64 = 60;
+/// Longest time that the worker spends on storing the manifest of a new Space, in seconds.
+pub const INIT_UPLOAD_SECONDS: u64 = 30;
+/// Longest time that it then spends on reading what is there, if the upload was not confirmed,
+/// in seconds.
+pub const INIT_READ_BACK_SECONDS: u64 = 15;
+/// Records under each of `roots/`, `leases/` and `peers/` that the worker opens to find out
+/// whether a prefix without a manifest is of the Space that `init` is to finish.
+pub const INIT_RECORDS_READ_MAX: usize = 8;
 /// Interval at which a holder checks each of its stored leases, and limit on one check, in
 /// seconds.
 pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
@@ -495,6 +503,9 @@ const _: () = assert!(3 * LEASE_HEARTBEAT_SECONDS <= LEASE_STRICT_GRACE_SECONDS)
 // The check of a host that wakes past the limit is not cut short by the next one.
 const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < LEASE_HEARTBEAT_SECONDS);
 const _: () = assert!(2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS);
+// `kleya` still waits when the worker has read back what it did not see stored.
+const _: () = assert!(INIT_UPLOAD_SECONDS + INIT_READ_BACK_SECONDS < INIT_WORKER_SECONDS);
+const _: () = assert!(INIT_UPLOAD_SECONDS <= RECORD_PUT_TIMEOUT_SECONDS);
 const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
 // Two renewals can fail before the lock may be taken by someone else.
 const _: () = assert!(3 * GIT_LOCK_RENEW_SECONDS <= GIT_LOCK_TTL_SECONDS);

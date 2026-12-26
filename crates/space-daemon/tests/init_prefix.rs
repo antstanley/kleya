@@ -114,6 +114,7 @@ impl Scene {
         let request = WorkerRequest::InitCheck {
             config: Box::new(self.config.clone()),
             subkeys: Box::new(self.subkeys.clone()),
+            is_repeat: false,
         };
         let store = Arc::clone(&self.bucket) as Arc<dyn ObjectStore>;
         match execute_worker(request, Some(store), Path::new("/nonexistent")).await? {

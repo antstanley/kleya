@@ -59,7 +59,13 @@ impl<'de> Deserialize<'de> for LayoutName {
 pub enum InitState {
     /// Nothing there has a name of the layout.
     Empty,
-    /// It holds a Space, or parts of one.
+    /// It has a manifest that the same root key signed.
+    Complete,
+    /// It has no manifest, but records that open with the same keys.
+    Unfinished,
+    /// It has no manifest, and the same root key has changed the keys since the first ones.
+    KeysChanged,
+    /// It holds a Space, or parts of one, of which nothing says that it is the same.
     Occupied,
 }
 
@@ -109,6 +115,14 @@ mod tests {
     fn a_name_is_given_unless_the_prefix_is_empty() {
         let name = LayoutName::all().next();
         assert!(InitState::Empty.fits(None) && !InitState::Empty.fits(name));
-        assert!(InitState::Occupied.fits(name) && !InitState::Occupied.fits(None));
+        for (state, spelled) in [
+            (InitState::Complete, "complete"),
+            (InitState::Unfinished, "unfinished"),
+            (InitState::KeysChanged, "keys-changed"),
+            (InitState::Occupied, "occupied"),
+        ] {
+            assert!(state.fits(name) && !state.fits(None), "{state:?}");
+            assert_eq!(serde_json::to_value(state).unwrap(), spelled);
+        }
     }
 }

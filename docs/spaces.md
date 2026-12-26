@@ -90,10 +90,10 @@ What `init` does:
    - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
    - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
    - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
-4. Uploads the signed and encrypted `manifest.sealed` to S3. `init` says `initialized space` and exits `0` only when it is stored.
+4. Uploads the signed and encrypted `manifest.sealed` to S3. `init` says `initialized space` and exits `0` only when it is stored. If that fails, run the same command again: it finishes the Space with the same root key.
 5. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
 
-**Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket, whatever its other options are. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. If an earlier `init` did not finish, see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+**Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket. The one exception is a Space whose `init` did not finish: the same command finishes it with the key that is there. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. See also [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
 
 ### Mount (`kleya space mount`)
 

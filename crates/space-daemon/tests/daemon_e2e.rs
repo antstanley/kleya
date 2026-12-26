@@ -997,7 +997,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
         s3_credentials: None,
     };
 
-    // Init publishes manifest.sealed once and rejects duplicates via If-None-Match: "*".
+    // Init publishes manifest.sealed once via If-None-Match: "*", and a repeat replaces nothing.
     let manifest = sign_space_manifest(
         &auth.root,
         &auth.keys,
@@ -1022,13 +1022,11 @@ async fn worker_init_and_gc_mark_and_sweep() {
         .unwrap(),
         WorkerResponse::Ok
     );
-    assert!(execute_worker(
-        init_req,
-        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-        state.path()
-    )
-    .await
-    .is_err());
+    let stored = store.get(s3_keys::manifest()).await.unwrap();
+    let bucket = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let repeated = execute_worker(init_req, Some(bucket), state.path()).await;
+    assert_eq!(repeated.unwrap(), WorkerResponse::Ok);
+    assert_eq!(store.get(s3_keys::manifest()).await.unwrap(), stored);
 
     // Build 1 live packlet + 1 live snapshot referenced by a lease, plus 1 dead snapshot + 1 dead packlet.
     let live_chunk = b"live chunk data".repeat(500);

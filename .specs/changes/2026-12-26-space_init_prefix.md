@@ -68,7 +68,7 @@ The rest of that paragraph stays, and its advice applies wherever `init` does no
 > 1. **This host.** The check above, the `--key-store`, and a trusted `kleya-spaced`. Without one, `init` exits `2` and names `kleya cap enable spaces`.
 > 2. **The prefix.** A worker (`init-check`) says whether the prefix is [empty](../spaces/specs/03-sparse-storage-and-s3.md#s3-prefix-layout). If it is not, `init` exits `2`. If the bucket does not exist, cannot be reached or may not be listed, it exits `74`. A `kleya-spaced` that is too old to look also ends `init` with `2`, and the message names `kleya cap update spaces`.
 > 3. **The configuration, then the key**, each only if nothing has its name. Of two `init` on one host, one goes on and the other refuses.
-> 4. **The manifest**, with `If-None-Match: *`. If the store does not confirm the upload, whatever the reason, the worker reads `manifest.sealed` once. A manifest that this root key signed counts as stored, because a repeated request of its own is refused like that of another host. A manifest of another key is a refusal (`2`). Without a manifest, or if it cannot be read, `init` exits `74`.
+> 4. **The manifest**, with `If-None-Match: *`. If the store does not confirm the upload, whatever the reason, the worker reads `manifest.sealed` once. A manifest that this root key signed counts as stored, because a repeated request of its own is refused like that of another host. If it has another `--vcs`, another `init` for the same Space came first, and `init` exits `2` and says so. A manifest of another key is a refusal (`2`). Without a manifest, or if it cannot be read, `init` exits `74`. The upload may take `INIT_UPLOAD_SECONDS`, and the read after it `INIT_READ_BACK_SECONDS`.
 >
 > Nothing is written before step 3. Each of the two worker requests ends after `INIT_WORKER_SECONDS`, with exit `74`. stdout says `initialized space '<name>'` only after step 4, so exit `0` means that the manifest is stored.
 >
@@ -88,17 +88,18 @@ The rest of that paragraph stays, and its advice applies wherever `init` does no
 > | Prefix | `init` |
 > |---|---|
 > | Empty | Stores the manifest and exits `0`. stderr says `finishing space '<name>' with the root key that is on this host` |
-> | A manifest that this root key signed | Exits `2`: `space '<name>' is complete. To use it, run: kleya space mount <name>` |
-> | No manifest and no `access.signed`, but records that open with this key | Stores the manifest, as for an empty prefix. Such a prefix is left if `manifest.sealed` was lost |
-> | No manifest, but an `access.signed` that this root key signed | Exits `2`: `space '<name>' has changed its keys since it was made, so init cannot store a manifest for it. It can be used without one, with default settings: kleya space mount <name>` |
+> | A manifest that this root key signed, or any manifest beside an access record that it signed | Exits `2`: `space '<name>' is complete. To use it, run: kleya space mount <name>` |
+> | No manifest and no access record, but records that open with this key | Stores the manifest, as for an empty prefix. Such a prefix is left if `manifest.sealed` was lost |
+> | No manifest, but an access record that this root key signed | Exits `2`: `space '<name>' has changed its keys since it was made, so init cannot store a manifest for it. It can be used without one, with default settings: kleya space mount <name>` |
+> | No manifest and no access record, and records of which this key opens some and not others | Exits `2`, stores nothing and says how many records there are of each kind. The Space can be mounted without a manifest |
 > | Anything else | Exits `2`, with the message for a prefix taken by another host |
-> | Cannot be looked at | Exits `74`, with nothing changed |
+> | Cannot be looked at | Exits `74`, with nothing changed: `cannot tell what is in 's3://my-bucket/work/': <reason>`. This also needs `s3:GetObject` |
 >
-> For the third row the worker opens up to `INIT_RECORDS_READ_MAX` objects under each of `roots/`, `leases/` and `peers/`. There must be at least one, and all of them must open.
+> An access record is `access.signed` or one under `access-held/`. Both say that the first keys are not the current ones, and a manifest sealed with them would keep every host out. For the records the worker opens up to `INIT_RECORDS_READ_MAX` objects under each of `roots/`, `leases/` and `peers/`. There must be at least one, and all of them must open.
 >
-> An option that is given must agree with the file, and an option that is left out is taken from it. Otherwise `init` exits `2`, names the option and the file, and changes nothing. `--vcs` is the exception: only the manifest has it, so it applies as given, and is `git` if it is left out. The messages above repeat it.
+> An option that is given must agree with the file, and an option that is left out is taken from it. Otherwise `init` exits `2`, names the option and the file, and changes nothing. A region from `KLEYA_REGION` counts as given. `--vcs` is the exception: only the manifest has it, so it applies as given, and is `both` if it is left out. The messages above repeat it.
 >
-> A configuration without a key, or a key without a configuration, is refused as before. `init` never deletes a key. Ctrl-C ends the worker and exits `130`: before step 3 nothing was written, and later the same command finishes the Space.
+> A configuration without a key, or a key without a configuration, is refused as before. `init` never deletes a key. Several `init` on one host can finish the same Space at the same time, with the same key. Ctrl-C ends the worker and exits `130`: before step 3 nothing was written, and later the same command finishes the Space.
 
 At the end of the same section:
 
@@ -158,7 +159,12 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
   "properties": {
     "kind": { "const": "init-check" },
     "config": { "$ref": "#/$defs/SpaceConfig" },
-    "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+    "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+    "is_repeat": {
+      "type": "boolean",
+      "default": false,
+      "description": "Whether the root key is of an earlier init, so that what is there can be of the same Space. The worker then reads it, and can answer complete, unfinished or keys-changed."
+    }
   }
 }
 ```
@@ -168,7 +174,7 @@ One more item in `WorkerResponse.oneOf`:
 ```json
 {
   "type": "object",
-  "description": "Reply to init-check, and to init if another root key signed the stored manifest (occupied). found is a name of the layout that is in use, or null if state is empty.",
+  "description": "Reply to init-check, and to init if the stored manifest is not the one that was sent: occupied if another root key signed it, complete if it has other settings. found is a name of the layout that is in use, or null if state is empty.",
   "additionalProperties": false,
   "required": ["kind", "state", "found"],
   "properties": {
@@ -201,7 +207,7 @@ The description of `access-changed` says "Reply to any request except init-check
 
 ## Implementation notes
 
-- **Constants** in `crates/space-core/src/limits.rs`: `INIT_WORKER_SECONDS` (60) and `INIT_RECORDS_READ_MAX` (8). `SPACE_LAYOUT_NAMES` stands beside `s3_keys` in `crates/space-core/src/crypto/kdf.rs`.
+- **Constants** in `crates/space-core/src/limits.rs`: `INIT_WORKER_SECONDS` (60), `INIT_UPLOAD_SECONDS` (30), `INIT_READ_BACK_SECONDS` (15) and `INIT_RECORDS_READ_MAX` (8). `RECORD_PUT_TIMEOUT_SECONDS` alone is as long as the whole wait of `kleya`, so the upload needs a shorter limit. `SPACE_LAYOUT_NAMES` stands beside `s3_keys` in `crates/space-core/src/crypto/kdf.rs`.
 - **Listing.** `ObjectStore::list` in `crates/space-core/src/ports.rs` reads every page. The check needs `list_first(prefix, max)`, one request with `max-keys`, repeated only for an empty page that is marked as incomplete. For `manifest.sealed` and `access.signed` the key returned has to be equal to the name, not only to begin with it. The first key in the order of the store is then the object itself, if it exists.
 - **`crates/space-daemon/src/worker.rs`:** `run_init_check`, and in `run_init` the read after a failed `put_sealed`. `crates/space-daemon/src/records.rs::read_manifest` already verifies the root signature.
 - **`crates/kleya-cli/src/space/init.rs`:** `find_trusted_spaced` and the check move before `create_in`. `kept_and_way_on` and the branch without `kleya-spaced` go. The options with a default value become optional in `SpaceInitArgs`, so that `init` can tell a given one from one that was left out.

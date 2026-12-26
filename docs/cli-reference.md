@@ -357,9 +357,11 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
 
 Needs `kleya-spaced` on this host (`kleya cap enable spaces`), and exits `2` without it.
 
-Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`, whatever the options are. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
 
 Exits `2` and changes nothing if the prefix holds a Space or parts of one, and `74` if it cannot be listed: see [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74). Exit `0` means that the Space is stored in the bucket.
+
+If the upload fails (`74`) or you press Ctrl-C (`130`), the configuration and the root key stay, and the same command finishes the Space with the same key. Options that you give again must agree with `<NAME>.json`, except `--vcs`, which applies as given. See [`init` did not finish](troubleshooting.md#init-did-not-finish-exit-74-or-2).
 
 | Flag | Default | Description |
 |---|---|---|

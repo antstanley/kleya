@@ -308,9 +308,19 @@ Two hosts have changed a branch, and `jj git export` does not write it until you
 - **You want to use that Space:** run `kleya space mount <name>`.
 - **You want other settings:** edit `~/.config/kleya/spaces/<name>.json`.
 - **You want a new Space:** choose another name.
-- **An earlier `init` did not finish**, for example because the connection was lost during the upload: move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` then says that the prefix is in use, so put both files back and mount the Space. A key in the macOS keychain cannot be moved like this: choose another name.
+- **An earlier `init` did not finish**: repeat the command. See [the next section](#init-did-not-finish-exit-74-or-2).
 - **`<name>.json` is missing or cannot be used:** put a good copy of it back to use the Space.
 - **The root key is not where `<name>.json` says:** put your copy of the key back. A symbolic link does not count as a key. If an earlier `init` was interrupted before it stored a key, there is none to lose: move `<name>.json` to another directory and repeat `init`.
+
+## `init` did not finish (exit `74` or `2`)
+
+`kleya space init` has created the configuration and the root key, but the Space is not known to be in the bucket. Both files stay. Do not delete or move them: the upload may have arrived, and then only this key opens the Space.
+
+- **`the manifest is not known to be in ...` (exit `74`), or you pressed Ctrl-C (exit `130`):** correct what the message names and run the command at its end, which is the one that you gave. It finishes the Space with the same key, or says that the Space is `complete`; then mount it. You can leave out options, but one that you give must be what `<name>.json` says. Only `--vcs` is not in that file, so give it again.
+- **`another host has made a Space in ...` (exit `2`):** the prefix has objects that your root key does not open. Your key was not used there. Change `prefix` in `<name>.json` as the message says, then run the command at its end. If you are sure that it is your own Space and that you have used it, do not change the file, and check whether the key and `bucket` are the right ones.
+- **`has changed its keys since it was made` (exit `2`):** this is a Space that you have used, and it has lost `manifest.sealed`. Its work is still there: run `kleya space mount <name>`.
+- **`the root key opens ... and does not open ...` (exit `2`):** the prefix has records of this Space and others. `init` stores nothing there. If it is your Space, mount it; it works without a manifest, with default settings.
+- **`cannot tell what is in ...` (exit `74`):** `init` could not list or read the prefix, and has changed nothing. On AWS this needs `s3:ListBucket` and `s3:GetObject` for the prefix.
 
 ## The prefix of a new Space is in use or unknown (exit `2` or `74`)
 

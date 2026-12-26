@@ -48,6 +48,9 @@
 | `LEASE_LAST_CHECK_PAUSE` | `500 ms` | Pause between two such attempts (`space-daemon`) |
 | `LEASE_WATCH_INTERVAL` | `1 s` | Interval at which the daemon looks which checks are due (`space-daemon`) |
 | `INIT_WORKER_SECONDS` | `60` | Longest time that `kleya space init` waits for each of its two worker requests |
+| `INIT_UPLOAD_SECONDS` | `30` | Longest time that the worker spends on storing the manifest of a new Space |
+| `INIT_READ_BACK_SECONDS` | `15` | Longest time that it then reads what is there, if the upload was not confirmed |
+| `INIT_RECORDS_READ_MAX` | `8` | Records under each of `roots/`, `leases/` and `peers/` that `init` opens to find out whether a prefix without a manifest is of its Space |
 | `EXEC_LEASE_POLL_SECONDS` | `2` | Interval at which `kleya space exec` checks its workspace |
 | `EXEC_STOP_GRACE_SECONDS` | `10` | Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace |
 | `CONTRIBUTION_PASS_GAP` | `1 s` | Least time between two such looks, however many peers announce one (`space-daemon`) |

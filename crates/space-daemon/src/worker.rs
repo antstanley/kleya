@@ -6,9 +6,10 @@
 
 use crate::{
     gc::run_gc,
-    prefix::first_in_use,
+    prefix::{first_in_use, state_for},
     records::{
-        put_sealed, read_commit_object, verify_commit_object, S3CommitRecords, MANIFEST_AAD,
+        open_manifest, put_sealed, read_commit_object, verify_commit_object, S3CommitRecords,
+        MANIFEST_AAD,
     },
     recover::{recover_check, recover_copied},
     repair::{plan_lease_repair, repair_lease, RepairRequest},
@@ -19,7 +20,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
     crypto::{s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair},
-    limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
+    limits::{
+        ED25519_SEED_BYTES, INIT_READ_BACK_SECONDS, INIT_UPLOAD_SECONDS, ML_DSA_65_SEED_BYTES,
+    },
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
         InitState, SpaceConfig, SpaceManifest,
@@ -31,6 +34,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
@@ -126,9 +130,11 @@ pub async fn execute_worker(
     req.validate()?;
     let store = store_override.as_ref();
     match req {
-        WorkerRequest::InitCheck { config, subkeys } => {
-            run_init_check(&config, &subkeys, store).await
-        }
+        WorkerRequest::InitCheck {
+            config,
+            subkeys,
+            is_repeat,
+        } => run_init_check(&config, &subkeys, is_repeat, store).await,
         WorkerRequest::Init {
             config,
             manifest,
@@ -266,12 +272,18 @@ async fn run_opened(
 async fn run_init_check(
     config: &SpaceConfig,
     subkeys: &AttachSubkeys,
+    is_repeat: bool,
     store_override: Option<&Arc<dyn ObjectStore>>,
 ) -> Result<WorkerResponse> {
     check_root_key(config, subkeys)?;
     let store = build_object_store(config, subkeys, store_override).await?;
-    let found = first_in_use(store.as_ref()).await?;
-    let state = found.map_or(InitState::Empty, |_| InitState::Occupied);
+    let (state, found) = if is_repeat {
+        state_for(store.as_ref(), &config.space_id, subkeys).await?
+    } else {
+        let found = first_in_use(store.as_ref()).await?;
+        let state = found.map_or(InitState::Empty, |_| InitState::Occupied);
+        (state, found)
+    };
     assert!(state.fits(found));
     Ok(WorkerResponse::InitState { state, found })
 }
@@ -291,16 +303,61 @@ async fn run_init(
     }
     verify_space_manifest(manifest, &config.space_id, &subkeys.domain_keys)?;
     let store = build_object_store(config, subkeys, store_override).await?;
-    put_sealed(
-        store.as_ref(),
+    let store = store.as_ref();
+    let put = put_sealed(
+        store,
         &subkeys.domain_keys,
         s3_keys::manifest(),
         MANIFEST_AAD,
         manifest,
         PutCondition::IfNoneMatchStar,
-    )
-    .await?;
-    Ok(WorkerResponse::Ok)
+    );
+    let put = tokio::time::timeout(Duration::from_secs(INIT_UPLOAD_SECONDS), put);
+    let failure = match put.await {
+        Ok(Ok(_)) => return Ok(WorkerResponse::Ok),
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => format!("the upload took longer than {INIT_UPLOAD_SECONDS} s"),
+    };
+    let look = after_unconfirmed(store, manifest, subkeys);
+    let look = tokio::time::timeout(Duration::from_secs(INIT_READ_BACK_SECONDS), look);
+    let unknown = match look.await {
+        Ok(Ok(Some(answer))) => return Ok(answer),
+        Ok(Ok(None)) => failure,
+        Ok(Err(err)) => format!("{failure}; reading it back also failed: {err}"),
+        Err(_) => {
+            format!("{failure}; reading it back took longer than {INIT_READ_BACK_SECONDS} s")
+        }
+    };
+    let unknown = std::io::Error::other(unknown);
+    Err(SpaceError::storage("object-store", unknown))
+}
+
+/// What is stored after an upload of `sent` that the store did not confirm: nothing, or a
+/// manifest that decides the answer.
+///
+/// The store can have refused the repetition of a request that had succeeded, so a manifest of
+/// the same root key counts as stored.
+async fn after_unconfirmed(
+    store: &dyn ObjectStore,
+    sent: &SpaceManifest,
+    subkeys: &AttachSubkeys,
+) -> Result<Option<WorkerResponse>> {
+    let Some(object) = store.get(s3_keys::manifest()).await? else {
+        return Ok(None);
+    };
+    let stored = open_manifest(&subkeys.domain_keys, &sent.space_id, &object.bytes);
+    if stored.is_ok_and(|stored| has_same_settings(&stored, sent)) {
+        return Ok(Some(WorkerResponse::Ok));
+    }
+    let (state, found) = state_for(store, &sent.space_id, subkeys).await?;
+    let is_there = matches!(state, InitState::Complete | InitState::Occupied);
+    Ok(is_there.then_some(WorkerResponse::InitState { state, found }))
+}
+
+/// Whether two manifests differ at most in when they were made.
+fn has_same_settings(one: &SpaceManifest, other: &SpaceManifest) -> bool {
+    let settings = |manifest: &SpaceManifest| (manifest.vcs, manifest.default_ignore.clone());
+    settings(one) == settings(other)
 }
 
 async fn run_verify_commit(
