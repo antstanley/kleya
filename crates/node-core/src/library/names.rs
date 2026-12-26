@@ -293,6 +293,7 @@ mod tests {
         assert!(names.is_sorted());
         for id in HarnessId::ALL {
             assert_eq!(serde_json::to_value(id).unwrap(), id.as_str());
+            assert_eq!(id.to_string(), id.as_str());
         }
         assert!(serde_json::from_str::<HarnessId>("\"cursor\"").is_err());
     }
