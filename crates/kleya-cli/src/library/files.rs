@@ -214,3 +214,58 @@ fn read_regular(parent: &OwnedFd, name: &str, shown: &str, max: usize) -> Result
         executable: Mode::from_raw_mode(found.st_mode).contains(Mode::XUSR),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    fn directory() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("skills/a/x")).unwrap();
+        for (path, text) in [("skills/a/one", "1"), ("skills/a/x/two", "22")] {
+            fs::write(root.path().join(path), text).unwrap();
+            let mode = fs::Permissions::from_mode(0o600);
+            fs::set_permissions(root.path().join(path), mode).unwrap();
+        }
+        for path in ["skills", "skills/a", "skills/a/x"] {
+            let mode = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(root.path().join(path), mode).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_reader_counts_all_trees_together() {
+        let root = directory();
+        let dir = LibraryDir::open(root.path()).unwrap();
+        let mut reader = dir.reader();
+        let tree = reader.read_tree("skills/a").unwrap();
+        assert_eq!(tree.keys().collect::<Vec<_>>(), ["one", "x/two"]);
+        assert_eq!(reader.files_left, LIBRARY_FILES_MAX - 2);
+        assert_eq!(reader.bytes_left, LIBRARY_BUNDLE_BYTES_MAX - 3);
+        assert_eq!(reader.entries_left, LIBRARY_ENTRIES_MAX - 3);
+
+        reader.bytes_left = 3;
+        reader.read_tree("skills/a").unwrap();
+        reader.bytes_left = 2;
+        reader.read_tree("skills/a").unwrap_err();
+        reader.bytes_left = 3;
+        reader.files_left = 1;
+        reader.read_tree("skills/a").unwrap_err();
+    }
+
+    #[test]
+    fn only_the_operator_and_root_may_own_a_file() {
+        let root = directory();
+        let mut found = rustix::fs::stat(root.path().join("skills/a/one")).unwrap();
+        let operator = found.st_uid;
+        for owner in [operator, 0] {
+            found.st_uid = owner;
+            check_owner(&found, "one").unwrap();
+        }
+        found.st_uid = operator.wrapping_add(1).max(1);
+        let refused = check_owner(&found, "one").unwrap_err().to_string();
+        assert!(refused.contains("belongs to another user"), "{refused}");
+    }
+}

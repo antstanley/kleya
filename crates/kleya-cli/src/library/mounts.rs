@@ -12,9 +12,12 @@ use std::{
 /// Refuse the directory `library`, whose links are resolved, if it is in a mounted Space or a
 /// Space is mounted in it. The mount table also shows a Space whose daemon does not answer.
 pub(super) fn refuse_mounted_space(library: &Path) -> Result<()> {
+    refuse_mounts_of(&mount_table()?, library)
+}
+
+fn refuse_mounts_of(table: &[u8], library: &Path) -> Result<()> {
     assert!(library.is_absolute(), "links are resolved");
-    let table = mount_table()?;
-    let mount = space_mounts(&table)
+    let mount = space_mounts(table)
         .into_iter()
         .find(|mount| library.starts_with(mount) || mount.starts_with(library));
     match mount {
@@ -133,6 +136,30 @@ mod tests {
         ] {
             assert_eq!(macos_mount(other), None);
         }
+    }
+
+    #[test]
+    fn a_library_in_or_around_a_space_is_refused() {
+        let table: &[u8] = if cfg!(target_os = "linux") {
+            b"1 0 0:1 / / rw - ext4 /dev/a rw\n\
+              2 1 0:2 / /home/a/work rw - nfs 127.0.0.1:/work/1 rw\n"
+        } else {
+            b"/dev/a on / (apfs, local)\n127.0.0.1:/work/1 on /home/a/work (nfs, nodev)\n"
+        };
+        for inside in ["/home/a/work", "/home/a/work/ws/lib", "/home/a", "/"] {
+            let refused = refuse_mounts_of(table, Path::new(inside)).unwrap_err();
+            assert_eq!(crate::exit_code::code_for(&refused), 2);
+            assert!(refused.to_string().contains("mounted at /home/a/work"));
+        }
+        for outside in ["/home/a/works", "/home/a/lib", "/home/b"] {
+            refuse_mounts_of(table, Path::new(outside)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_mount_table_of_this_host_is_read() {
+        let table = String::from_utf8_lossy(&mount_table().unwrap()).into_owned();
+        assert!(table.lines().any(|row| row.contains(" / ")), "{table}");
     }
 
     #[test]
