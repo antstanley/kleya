@@ -1,0 +1,84 @@
+---
+source: crates/node-core/src/library/harness/tests.rs
+expression: text
+---
+[".grok/config.toml"] Toml ["mcp_servers"]
+{
+  "deploy-api": {
+    "args": [
+      "-c",
+      "if printenv KLEYA_MCP_DEPLOY_API__API_TOKEN >/dev/null; then export API_TOKEN=\"$(printenv KLEYA_MCP_DEPLOY_API__API_TOKEN)\"; fi; cd \"$1\" && shift && exec \"$@\"",
+      "sh",
+      "/home/dev/.local/state/kleya/nodes/library/data/deploy/work",
+      "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy/bin/serve",
+      "--root",
+      "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy/x",
+      "--data=/home/dev/.local/state/kleya/nodes/library/data/deploy"
+    ],
+    "command": "/bin/sh",
+    "env": {
+      "CACHE": "/home/dev/.local/state/kleya/nodes/library/data/deploy/cache",
+      "PLUGIN_DATA": "/home/dev/.local/state/kleya/nodes/library/data/deploy",
+      "PLUGIN_ROOT": "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy"
+    }
+  },
+  "deploy-log": {
+    "args": [
+      "-c",
+      "cd \"$1\" && shift && exec \"$@\"",
+      "sh",
+      "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy",
+      "deploy-log"
+    ],
+    "command": "/bin/sh",
+    "env": {
+      "PLUGIN_DATA": "/home/dev/.local/state/kleya/nodes/library/data/deploy",
+      "PLUGIN_ROOT": "/home/dev/.local/state/kleya/nodes/library/<digest>/plugins/deploy"
+    }
+  },
+  "docs": {
+    "headers": {
+      "Authorization": "${KLEYA_MCP_DOCS__AUTHORIZATION:-}",
+      "X-Api-Key": "${KLEYA_MCP_DOCS__X_API_KEY:-}",
+      "X-Tenant": "public"
+    },
+    "url": "https://mcp.example.com/docs"
+  },
+  "issues": {
+    "args": [
+      "-c",
+      "if printenv KLEYA_MCP_ISSUES__ISSUES_TOKEN >/dev/null; then export ISSUES_TOKEN=\"$(printenv KLEYA_MCP_ISSUES__ISSUES_TOKEN)\"; fi; exec \"$@\"",
+      "sh",
+      "npx",
+      "-y",
+      "@example/issues-mcp@2.1.0",
+      "a 'b' \"c\" $(d) `e` $1"
+    ],
+    "command": "/bin/sh",
+    "env": {
+      "LOG_LEVEL": "warn"
+    }
+  },
+  "local": {
+    "headers": {
+      "X-Tenant": "public"
+    },
+    "url": "http://localhost:8080/mcp"
+  },
+  "notes": {
+    "args": [
+      "-c",
+      "cd \"$1\" && shift && exec \"$@\"",
+      "sh",
+      "/home/dev/my notes",
+      "/opt/notes"
+    ],
+    "command": "/bin/sh",
+    "env": {}
+  },
+  "plain": {
+    "args": [],
+    "command": "plain-mcp",
+    "env": {}
+  }
+}
