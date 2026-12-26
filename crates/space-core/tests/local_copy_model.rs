@@ -11,7 +11,7 @@ use local_copy_support::{
     disk::{objects_of, refs_of, Content, Disk},
     for_seeds, Pace, Pass, Random, Store,
 };
-use space_core::local_copy::PassPurpose;
+use space_core::local_copy::{FlushGate, PassPurpose};
 use std::{cell::Cell, collections::BTreeMap};
 
 /// Every ref in the store leads only to objects that are there too.
@@ -104,7 +104,7 @@ fn run_history(seed: u64, pace: Pace, looked: &Looked) {
         let world = (&mut disk, &mut store, &mut random);
         let mut pass = Pass::new(world, purpose, pace, steps);
         // A daemon that is killed leaves the gate shut, and the next one begins with a pass.
-        if pass.run().is_ok_and(|gate| gate.may_flush()) {
+        if pass.run().is_ok_and(FlushGate::may_flush) {
             check_flushable(&pass, &before, looked);
         }
     }

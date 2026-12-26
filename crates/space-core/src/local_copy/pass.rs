@@ -37,6 +37,19 @@ pub enum StepEnd {
     ListAgain,
 }
 
+/// How far a pass has come with the state of Git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GitProgress {
+    /// It has not yet been read twice without a difference.
+    Unsteady,
+    /// Two readings agree.
+    Steady,
+    /// The store has it.
+    Stored,
+    /// It was the same after the second listing.
+    Unchanged,
+}
+
 /// Where a pass is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PassOrder {
@@ -44,9 +57,7 @@ pub struct PassOrder {
     /// Attempts to read the state of Git, with the one that goes on.
     attempts: u32,
     lists_again: bool,
-    git_is_steady: bool,
-    git_is_stored: bool,
-    may_remove_objects: bool,
+    git: GitProgress,
 }
 
 impl PassOrder {
@@ -58,9 +69,7 @@ impl PassOrder {
             step: Some(PassStep::ReadGitState),
             attempts: 1,
             lists_again: matches!(purpose, PassPurpose::Awaited),
-            git_is_steady: false,
-            git_is_stored: false,
-            may_remove_objects: false,
+            git: GitProgress::Unsteady,
         }
     }
 
@@ -73,16 +82,16 @@ impl PassOrder {
     /// Whether this pass has stored the state of Git. If it has ended without that, the store has
     /// the state of an earlier pass.
     #[must_use]
-    pub const fn git_is_stored(&self) -> bool {
-        self.git_is_stored
+    pub fn git_is_stored(&self) -> bool {
+        self.git >= GitProgress::Stored
     }
 
     /// Whether objects that are gone may leave the store: the state of Git in it is still that on
     /// the disk after both listings. If a branch was deleted in between, the store still has it,
     /// and the disk may already lack its objects.
     #[must_use]
-    pub const fn may_remove_objects(&self) -> bool {
-        self.may_remove_objects
+    pub fn may_remove_objects(&self) -> bool {
+        self.git == GitProgress::Unchanged
     }
 
     /// Go on after the current step has ended.
@@ -90,6 +99,7 @@ impl PassOrder {
         let Some(step) = self.step else {
             return;
         };
+        let before = self.git;
         assert!(self.attempts <= COPY_READ_ATTEMPTS_MAX);
         self.step = match (step, end) {
             (
@@ -99,31 +109,32 @@ impl PassOrder {
             (PassStep::ReadGitState, _) => Some(PassStep::StoreObjects),
             (PassStep::StoreObjects, _) => Some(PassStep::ReadGitStateAgain),
             (PassStep::ReadGitStateAgain, _) => {
-                self.git_is_steady = true;
+                self.git = GitProgress::Steady;
                 Some(PassStep::StoreFiles)
             }
             (PassStep::StoreFiles, end) => {
                 self.lists_again |= end == StepEnd::ListAgain;
-                if self.git_is_steady {
+                if self.git == GitProgress::Steady {
                     Some(PassStep::StoreGitState)
                 } else {
                     self.second_listing()
                 }
             }
             (PassStep::StoreGitState, _) => {
-                self.git_is_stored = true;
+                self.git = GitProgress::Stored;
                 self.second_listing()
             }
-            (PassStep::ListAgain, _) if self.git_is_stored => Some(PassStep::CheckGitState),
+            (PassStep::ListAgain, _) if self.git_is_stored() => Some(PassStep::CheckGitState),
             (PassStep::ListAgain, _) => Some(PassStep::Remove),
             (PassStep::CheckGitState, end) => {
-                self.may_remove_objects = end != StepEnd::Unsteady;
+                if end != StepEnd::Unsteady {
+                    self.git = GitProgress::Unchanged;
+                }
                 Some(PassStep::Remove)
             }
             (PassStep::Remove, _) => None,
         };
-        assert!(!self.git_is_stored || self.git_is_steady);
-        assert!(!self.may_remove_objects || self.git_is_stored);
+        assert!(self.git >= before);
     }
 
     const fn second_listing(&self) -> Option<PassStep> {
