@@ -40,6 +40,8 @@ struct Host {
     mountpoint: Option<PathBuf>,
     /// Further variables in the answer to `exec-env`.
     synced: Vec<(String, String)>,
+    /// Why `exec-env` is refused, if it is.
+    refusal: Option<&'static str>,
 }
 
 impl Host {
@@ -55,6 +57,7 @@ impl Host {
             config,
             lease: Arc::new(Mutex::new(SpaceIpcResponse::WsLease { state })),
             modes: Arc::default(),
+            refusal: None,
         }
     }
 
@@ -68,6 +71,7 @@ impl Host {
         let mountpoint = mountpoint.map(|path| path.display().to_string());
         let mut env = BTreeMap::from([("FROM_SPACE".to_owned(), "yes".to_owned())]);
         env.extend(self.synced.clone());
+        let refusal = self.refusal;
         tokio::spawn(async move {
             loop {
                 let mut stream = listener.accept().await;
@@ -75,9 +79,15 @@ impl Host {
                     continue;
                 };
                 let answer = match request {
-                    SpaceIpcRequest::ExecEnv { .. } => SpaceIpcResponse::ExecEnv {
-                        env: env.clone(),
-                        mountpoint: mountpoint.clone(),
+                    SpaceIpcRequest::ExecEnv { .. } => match refusal {
+                        None => SpaceIpcResponse::ExecEnv {
+                            env: env.clone(),
+                            mountpoint: mountpoint.clone(),
+                        },
+                        Some(reason) => SpaceIpcResponse::Error {
+                            code: SpaceIpcErrorCode::Invalid,
+                            reason: reason.to_owned(),
+                        },
                     },
                     SpaceIpcRequest::WsLease { workspace, .. } => {
                         assert_eq!(workspace.as_str(), "main");
@@ -225,6 +235,27 @@ async fn nothing_is_started_in_a_lost_workspace() {
         assert_eq!(output.stdout, Vec::<u8>::new());
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("the command was not started"), "{stderr}");
+        daemon.abort();
+    }
+}
+
+/// `kleya update` leaves the daemon of a mounted Space as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_from_before_an_update_is_named_as_the_cause() {
+    let old = "invalid SpaceIpcRequest JSON: unknown field `sign_program`, expected `ipc_version` \
+               or `workspace`";
+    for (reason, is_old) in [(old, true), ("another reason", false)] {
+        let mut host = Host::new(WorkspaceLeaseState::Held);
+        host.refusal = Some(reason);
+        let daemon = host.serve();
+        let output = host.exec("echo runs").output().await.unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let told =
+            stderr.contains("older than this kleya") && stderr.contains("space unmount demo");
+        assert_eq!(told, is_old, "{stderr}");
+        assert_eq!(stderr.contains(reason), !is_old, "{stderr}");
         daemon.abort();
     }
 }

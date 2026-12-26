@@ -4,7 +4,7 @@ use super::map_space_err;
 use crate::session;
 use kleya_core::{Error, Result};
 use space_core::model::{AuthorIdentity, SpaceName, WorkspaceName};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 /// What `kleya-spaced` replaces with the name of the workspace.
 const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
@@ -38,13 +38,17 @@ fn from_git((name, email): (String, String)) -> Option<AuthorIdentity> {
         .flatten()
 }
 
-/// Line of `space init` about the author of commits.
-pub(super) fn of_commits(author: Option<&AuthorIdentity>) -> String {
+/// Line of `space init` about the author of commits in the Space that `config` is the file of.
+///
+/// It does not suggest another `init`, which would replace the root key of the Space.
+pub(super) fn of_commits(author: Option<&AuthorIdentity>, config: &Path) -> String {
     author.map_or_else(
         || {
-            "no author: commits get an invented one, unless `init` is given --author-name and \
-             --author-email"
-                .to_owned()
+            format!(
+                "no author: commits get an invented one, because there was neither one in the Git \
+                 settings nor --author-name and --author-email; set author_template in {}",
+                config.display()
+            )
         },
         |author| {
             let (name, email) = (&author.author_name, &author.author_email);
@@ -81,7 +85,7 @@ mod tests {
         let from = |name: &str, email: &str| from_git((name.to_owned(), email.to_owned()));
         let author = from("A B", "a@example.com").unwrap();
         assert_eq!(
-            of_commits(Some(&author)),
+            of_commits(Some(&author), Path::new("demo.json")),
             "commits are made as 'A B <a@example.com>'"
         );
         for (name, email) in [

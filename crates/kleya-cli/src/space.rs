@@ -24,8 +24,9 @@ use kleya_core::{
     CapabilityName, Error, ParsedConfig, Result,
 };
 use kleya_ipc::{
-    capability_socket_path, ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable,
-    BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
+    capability_socket_path, ensure_private_dir, is_system_runtime_dir, verify_trusted_bin_dir,
+    verify_trusted_executable, BusErrorCode, CoreErrorCode, CoreFrame, HostBinding,
+    HostBindingState, RemoteCoreOptions,
 };
 use space_core::{
     access::AccessState,
@@ -139,7 +140,8 @@ pub async fn run_space(
             space_cfg.validate().map_err(map_space_err)?;
             save_space_config(&space_cfg)?;
             save_key_envelope(&space_cfg, &envelope)?;
-            let commits = author::of_commits(space_cfg.author_template.as_ref());
+            let config_path = spaces_config_dir()?.join(format!("{space_name}.json"));
+            let commits = author::of_commits(space_cfg.author_template.as_ref(), &config_path);
 
             if let Ok(spaced) = find_trusted_spaced(cfg) {
                 let vcs_mode = match vcs {
@@ -884,11 +886,16 @@ async fn enroll_local_space(
 
 /// The command that starts the daemon of a Space, apart from this process.
 ///
+/// The daemon gets the runtime directory of this process, where its answer is awaited. On a Node
+/// it also has its state where systemd starts it, so that `kleyad` finds a local store there.
+///
 /// `has_arenas` says that the user has set [`MALLOC_ARENAS_VARIABLE`], which then stays.
-fn serve_command(spaced: &Path, name: &str, has_arenas: bool) -> Command {
+fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) -> Command {
     let mut command = Command::new(spaced);
     command
-        .args(["serve", "--space", name])
+        .args(["serve", "--space", name, "--run-dir"])
+        .arg(run_dir)
+        .args(is_system_runtime_dir(run_dir).then_some("--system-node"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -910,7 +917,7 @@ async fn start_local_space(
     let paths = resolve_runtime_paths()?;
     let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
     let has_arenas = std::env::var_os(MALLOC_ARENAS_VARIABLE).is_some();
-    let _child = serve_command(&spaced, name, has_arenas).spawn()?;
+    let _child = serve_command(&spaced, name, &paths.runtime_dir, has_arenas).spawn()?;
     let deadline = std::time::Instant::now() + SPACED_AUTOSTART_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if cancel.is_cancelled() {
@@ -1650,10 +1657,11 @@ mod tests {
     #[test]
     fn the_daemon_gets_few_arenas_unless_the_user_has_chosen() {
         let set = |has_arenas| {
-            let command = serve_command(Path::new("/bin/kleya-spaced"), "work", has_arenas);
+            let (spaced, run_dir) = (Path::new("/bin/kleya-spaced"), Path::new("/tmp/run"));
+            let command = serve_command(spaced, "work", run_dir, has_arenas);
             let command = command.as_std();
             let args: Vec<_> = command.get_args().collect();
-            assert_eq!(args, ["serve", "--space", "work"]);
+            assert_eq!(args, ["serve", "--space", "work", "--run-dir", "/tmp/run"]);
             let envs = command.get_envs();
             let envs = envs.map(|(name, value)| (name.to_owned(), value.unwrap().to_owned()));
             envs.collect::<Vec<_>>()
@@ -1666,6 +1674,22 @@ mod tests {
         };
         assert_eq!(set(false), expected);
         assert_eq!(set(true), vec![]);
+    }
+
+    #[test]
+    fn a_daemon_on_a_node_keeps_its_state_where_its_service_does() {
+        let run_dir = Path::new("/run/kleya");
+        let command = serve_command(Path::new("/bin/kleya-spaced"), "work", run_dir, true);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let expected = [
+            "serve",
+            "--space",
+            "work",
+            "--run-dir",
+            "/run/kleya",
+            "--system-node",
+        ];
+        assert_eq!(args, expected);
     }
 
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {

@@ -56,8 +56,11 @@ impl Git {
 }
 
 /// Read `key` from the global Git settings of the user. `ConfigInvalid` if it is not set.
+///
+/// With `--global`, Git follows `include` and `includeIf` only if it is told to.
 pub(super) fn global_git_setting(key: &str) -> Result<String> {
-    tool::text(tool::local("git", &["config", "--global", "--get", key]))
+    let args = ["config", "--global", "--includes", "--get", key];
+    tool::text(tool::local("git", &args))
 }
 
 enum Backend<'a> {

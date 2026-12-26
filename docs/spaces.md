@@ -90,7 +90,7 @@ What `init` does:
    - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
    - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
 3. Invokes `kleya-spaced worker` (if installed) to sign and upload the encrypted `manifest.sealed` to S3.
-4. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings.
+4. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
 
 ### Mount (`kleya space mount`)
 
@@ -102,7 +102,7 @@ kleya space mount work --ws main
 kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 ```
 
-`kleya space mount` auto-starts `kleya-spaced serve --space work` if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
+`kleya space mount` auto-starts `kleya-spaced serve --space work` with its own runtime directory if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
 - **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
 - **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,lookupcache=positive 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
 
@@ -550,7 +550,7 @@ When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `sp
 2. `author_template` in `~/.config/kleya/spaces/<name>.json`, which `space init` writes. `{workspace}` in it becomes the name of the workspace.
 3. An invented one, `kleya-space-<ws> <<ws>@<space>.kleya.invalid>`. `space exec` then says so on stderr.
 
-To give a Space that you made earlier an author, add `author_template` to that file and mount or attach the Space again:
+To give a Space that you made earlier an author, add `author_template` to that file and mount or attach the Space again. Do not run `space init` for it a second time: that replaces its root key.
 
 ```json
 "author_template": { "author_name": "Alice Example", "author_email": "alice@example.com" }

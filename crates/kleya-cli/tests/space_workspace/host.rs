@@ -183,7 +183,8 @@ impl Host {
         answer.unwrap()
     }
 
-    async fn attach(&self, author: Option<AuthorIdentity>) {
+    /// Attach the Space with `author`, or attach it again.
+    pub async fn attach(&self, author: Option<AuthorIdentity>) {
         let enroll = SpaceIpcRequest::EnrollInfo {
             ipc_version: IPC_VERSION_V1,
         };
