@@ -305,7 +305,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--render", required=True, help="the built example render_library")
     parser.add_argument("--work", required=True, help="new directory for homes, logs and output")
-    parser.add_argument("--path", default="", help="directory with node, for harnesses that need it")
+    parser.add_argument("--path", default="", help="directory of node, if needed")
     parser.add_argument("harness", nargs="+", metavar="NAME=BINARY", help=", ".join(HARNESSES))
     options = parser.parse_args()
     options.render = shutil.which(options.render) or parser.error("--render is not executable")

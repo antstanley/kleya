@@ -337,7 +337,7 @@
       }
     },
     "LibraryIndex": {
-      "description": "First part of the bundle. skills maps each skill to its directory, skills/<name> or plugins/<label>/skills/<name>. harnesses is written out, also for a server that names none in the manifest. Object keys, files, plugins and harnesses are sorted by bytes and the JSON has no whitespace, so equal content gives equal bytes. plugin names the plugin of a server, whose command may then start with ./ and whose args, env and cwd may use its placeholders.",
+      "description": "First part of the bundle. skills maps each skill to its directory, skills/<name> or plugins/<label>/skills/<name>. harnesses is written out, also for a server that names none in the manifest. Object keys, files, plugins and harnesses are sorted by bytes and the JSON has no whitespace, so equal content gives equal bytes. Optional fields that are empty or false are left out. plugin names the plugin of a server, whose command may then start with ./ and whose args, env and cwd may use its placeholders.",
       "type": "object",
       "additionalProperties": false,
       "required": ["version", "name", "harnesses", "skills", "plugins", "servers", "files"],
@@ -372,7 +372,7 @@
       }
     },
     "LibraryReport": {
-      "description": "name and digest are those of the Library that is attached when the request ends. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",
+      "description": "name and digest are those of the Library that is attached when the request ends, and both are null if there is none. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "digest", "outcome", "stale", "items", "items_total", "missing_commands", "credentials_needed", "credentials_expire"],

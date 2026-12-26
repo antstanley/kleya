@@ -86,8 +86,8 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > | Item | Meaning |
 > |---|---|
-> | `[skills.<label>]` | `path` is a directory with a `SKILL.md`, or one whose immediate children have one. The skill's `name` decides where it is installed; the label only names the entry |
-> | `[mcp.<name>]` | One MCP server: either `command` with `args`, `env` and `cwd`, or `url` with `headers` and `bearer`. `cwd` is relative to the home directory of the Node. Without it, the harness decides |
+> | `[skills.<label>]` | `path` is a directory with a `SKILL.md`, or one whose immediate children all have one. A loose file beside these children is not sent, and `check` names it. The skill's `name` decides where it is installed; the label only names the entry |
+> | `[mcp.<name>]` | One MCP server: either `command` with `args`, `env` and `cwd`, or `url` with `headers` and `bearer`. A `command` is a name or an absolute path. `cwd` is a directory below the home directory of the Node. Without it, the harness decides |
 > | `[plugins.<label>]` | `path` is a directory with a `plugin.json` |
 > | `[plugins.<label>.mcp.<server>]` | Adds credentials, `harnesses` or `floating` to a server of the plugin. A name that the plugin does not have, or a variable or header that it already sets, is an error |
 > | `harnesses` on a server | Limits this server to some of the Library's harnesses. Any other harness is an error |
@@ -101,17 +101,17 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > All contents are files below the Library directory. To use a skill or plugin from a Git repository, the operator puts it there, as a copy, a subtree or a submodule. Kleya fetches nothing.
 >
 > - The Library directory and everything that is read from it belongs to the operator or `root` and is not writable by group or others.
-> - A Library inside the mountpoint of a mounted Space is refused, after links in its path are resolved, because every host that can write to the Space could change what the operator's other Nodes run.
+> - A Library inside the mountpoint of a mounted Space, or around one, is refused, after links in its path are resolved, because every host that can write to the Space could change what the operator's other Nodes run. Any NFS file system from a loopback address counts as a Space, so this also holds if its daemon does not answer.
 > - Symlinks and special files are refused. Paths are printable ASCII without `\`, and no two paths of one directory differ only by case. `.git` and `.DS_Store` are left out at every level, before any other rule applies.
 >
-> **Skills** follow the Agent Skills specification: `name` is 1–64 characters of `a-z`, `0-9` and single inner hyphens, and `description` is 1–1,024 characters. The frontmatter is a YAML mapping without duplicate or merge (`<<`) keys. A skill may contain more than instructions, so these are refused, although some harness accepts them:
+> **Skills** follow the Agent Skills specification: `name` is 1–64 characters of `a-z`, `0-9` and single inner hyphens, and `description` is 1–1,024 characters. The frontmatter is a YAML mapping without duplicate or merge (`<<`) keys. Harnesses have different parsers, so it is also refused if two of them could find a different end or different fields: it begins and ends with a line `---`, has line feeds only, no control character, and no other line that begins with `---` or `...`. A skill may contain more than instructions, so these are refused, although some harness accepts them:
 >
 > | In a skill | Reason |
 > |---|---|
 > | Any file or directory whose name begins with `.` | With a `.claude-plugin/plugin.json`, Claude Code loads the skill as a plugin and runs its hooks and MCP servers at the start of a session, without a question |
 > | The frontmatter field `hooks` | Claude Code runs these commands |
 >
-> `kleya library check` names every other frontmatter field that the specification does not have, every `allowed-tools`, every body that contains `` !` `` (a command that Claude Code runs when it loads the skill), and every `agents/openai.yaml` (which can declare MCP servers to Codex). These are accepted, because they take effect only once the skill is used.
+> `kleya library check` names every other frontmatter field that the specification does not have, every `allowed-tools`, every body that contains `` !` `` or a block that begins with `` ```! `` (commands that Claude Code runs when it loads the skill), and every `agents/openai.yaml` (which can declare MCP servers to Codex), and every further `SKILL.md` deeper in a skill, which must pass the same rules because some harnesses search every depth. These are accepted, because they take effect only once the skill is used.
 >
 > ## Neutral plugin
 >
@@ -119,15 +119,15 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > | Part of the package | Treatment |
 > |---|---|
-> | `skills/` | Each skill is installed under its own name, by the same rules as above |
+> | `skills/` | Each skill is installed under its own name, which must be that of its directory, by the same rules as above |
 > | `mcp.json`, `stdio` and `streamable-http` | Each server is installed under its own name, which must be a `LibraryServerName` |
 > | `${PLUGIN_ROOT}`, `${PLUGIN_DATA}` | Replaced by absolute paths on the Node in `args`, `env` and `cwd`, and set in the environment of the plugin's stdio servers |
 > | `mcp.json`, `sse` | No common support. Refused unless `omit` lists `mcp.<server>` |
-> | `hooks.json` | No common support. Refused unless `omit` lists `hooks` |
-> | An `extensions` field, or a root directory with a `.` in its name | Belongs to one client. Refused unless `omit` lists `extensions`; then it is not sent |
+> | `hooks.json` | No common support. Refused unless `omit` lists `hooks`; then it is not sent |
+> | A field `extensions` in `plugin.json` or of a server in `mcp.json`, or a root directory with a `.` in its name | Belongs to one client. Refused unless `omit` lists `extensions`; then the directory is not sent, and the field has no effect |
 > | Any other entry at the root | Sent with the package. `kleya library check` names it |
 >
-> An `omit` entry that matches nothing is an error. A package with only a client-specific manifest, such as `.claude-plugin/plugin.json`, is not a neutral plugin. Its `skills/` directory can be used as a `[skills.<label>]` path, and its MCP servers are declared in `library.toml`.
+> `mcp.<server>` in `omit` leaves out a server of any transport. An `omit` entry that matches nothing is an error. A package with only a client-specific manifest, such as `.claude-plugin/plugin.json`, is not a neutral plugin. Its `skills/` directory can be used as a `[skills.<label>]` path, and its MCP servers are declared in `library.toml`.
 >
 > ## Supported harnesses
 >
@@ -166,7 +166,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > `kleya` packs the Library into one **bundle**: the length of the index as four bytes, big-endian, the index (`LibraryIndex` as canonical JSON), and the bytes of each file in the order of the index. The **Library digest** is the BLAKE3 digest of the bundle. It covers every skill, plugin file and server definition, so two Nodes with the same digest were given the same Library. File times, owners and `library.toml` itself are not part of it.
 >
-> The index lists each file with its path, size and executable bit. Its paths are `skills/<name>/…` and `plugins/<label>/…`.
+> The index lists each file with its path, size and executable bit. An optional field that is empty or `false` is left out of it, and a Node refuses an index that is not in this one form. Its paths are `skills/<name>/…` and `plugins/<label>/…`.
 >
 > A server's command often fetches a program when it starts. The program must then be pinned in `args`, or Nodes with one digest could run different programs:
 >
@@ -176,7 +176,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | `uvx`, `pipx run` | The package has an exact version (`name==1.2.3` or `name@1.2.3`) |
 > | `docker run`, `podman run` | An argument ends with an image digest (`@sha256:` and 64 hexadecimal digits) |
 >
-> The package is the value of each `--package`, `-p`, `--from` or `--spec`, or if there is none, the first argument after the subcommand that does not begin with `-`. If Kleya finds no pinned package this way, the server is refused unless it sets `floating = true`, which `check` shows. This prevents accidents. It does not see through a shell script or another launcher, and an exact version does not pin the dependencies of a package. For identical bytes, a plugin contains the server and starts it as `./bin/<name>`.
+> The package is the value of each `--package`, `-p`, `--from` or `--spec`, or if there is none, the first argument after the subcommand that does not begin with `-`. Each of them must be pinned, so `uvx -p 3.12 …`, where `-p` names a Python version, needs `floating`. If Kleya finds no pinned package this way, the server is refused unless it sets `floating = true`, which `check` shows. This prevents accidents. It does not see through a shell script or another launcher, and an exact version does not pin the dependencies of a package. For identical bytes, a plugin contains the server and starts it as `./bin/<name>`.
 >
 > ## Attach
 >
@@ -268,7 +268,7 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 >
 > - `kleya-noded` keeps the values in memory only and wipes them at expiry, on `creds revoke`, on detach, when another digest is attached, and when it stops. No request returns them. The end of the copy does not end a stored secret at its issuer, and `creds revoke` says so.
 > - The packet names the Library digest. `kleya-noded` refuses it if it has another one, so a changed server does not receive a secret that was meant for an earlier one.
-> - Each value has a variable of its own: `KLEYA_MCP_<SERVER>__<NAME>`, in upper case with `_` for `-`, where `<NAME>` is the environment variable or header of the server. `bearer` is the header `Authorization`, with `Bearer ` in the value. `kleya-noded` refuses any other name in this packet. Two names of one server that give the same variable are refused. Values with control characters are refused.
+> - Each value has a variable of its own: `KLEYA_MCP_<SERVER>__<NAME>`, in upper case with `_` for `-`, where `<NAME>` is the environment variable or header of the server. `bearer` is the header `Authorization`, with `Bearer ` in the value. `kleya-noded` refuses any other name in this packet. Two names of one server that give the same variable are refused. Values with control characters are refused, and for a header also values with `"`, `\`, `$` or `{`: OpenCode 1 puts the value into the text of its JSON file before it parses that, so a value could add a server with a command, and Claude Code expands `${NAME}` in the value once more. Both `kleya` and `kleya-noded` check this. Values for `env` have no such limit, because the launcher passes them on.
 > - These variables are set for programs started with `kleya node harness`, `kleya node terminal` and the shell of `kleya connect`. `kleya node exec` and jobs do not get them. A `--preset` of the same command sets its own variables beside them. No other name is set, so a harness, `gh` or `git` does not take a secret of a server for its own login.
 > - Files hold only the name of the variable. A server without its value starts without it, and `status` names what is missing.
 >
@@ -306,8 +306,10 @@ Links in the quoted text resolve from this file and are adjusted at the merge.
 > | `LIBRARY_BUNDLE_BYTES_MAX` | `16_777_216` | Bundle, which is held in memory (16 MiB) |
 > | `LIBRARY_INDEX_BYTES_MAX` | `1_048_576` | Index in the bundle |
 > | `LIBRARY_FILES_MAX` | `4_096` | Files in one Library |
+> | `LIBRARY_ENTRIES_MAX` | `16_384` | Files and directories that `kleya` looks at to pack one Library, with those that it leaves out |
 > | `LIBRARY_PATH_BYTES_MAX` | `256` | Path of a file in the index |
 > | `LIBRARY_MANIFEST_BYTES_MAX` | `262_144` | `library.toml`, `plugin.json` and `mcp.json`, each |
+> | `LIBRARY_FRONTMATTER_BYTES_MAX` | `65_536` | Frontmatter of a `SKILL.md` |
 > | `LIBRARY_SKILLS_MAX` | `128` | Skills, including those of plugins |
 > | `LIBRARY_SERVERS_MAX` | `32` | MCP servers, including those of plugins |
 > | `LIBRARY_PLUGINS_MAX` | `32` | Plugins |
@@ -678,7 +680,7 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
       }
     },
     "LibraryIndex": {
-      "$comment": "New. First part of the bundle. skills maps each skill to its directory, skills/<name> or plugins/<label>/skills/<name>. harnesses is written out, also for a server that names none in the manifest. Object keys, files, plugins and harnesses are sorted by bytes and the JSON has no whitespace, so equal content gives equal bytes. plugin names the plugin of a server, whose command may then start with ./ and whose args, env and cwd may use its placeholders.",
+      "$comment": "New. First part of the bundle. skills maps each skill to its directory, skills/<name> or plugins/<label>/skills/<name>. harnesses is written out, also for a server that names none in the manifest. Object keys, files, plugins and harnesses are sorted by bytes and the JSON has no whitespace, so equal content gives equal bytes. Optional fields that are empty or false are left out. plugin names the plugin of a server, whose command may then start with ./ and whose args, env and cwd may use its placeholders.",
       "type": "object",
       "additionalProperties": false,
       "required": ["version", "name", "harnesses", "skills", "plugins", "servers", "files"],
@@ -713,7 +715,7 @@ Additions and changes to `.specs/nodes/specs/canonical-types.schema.json`:
       }
     },
     "LibraryReport": {
-      "$comment": "New. name and digest are those of the Library that is attached when the request ends. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",
+      "$comment": "New. name and digest are those of the Library that is attached when the request ends, and both are null if there is none. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "digest", "outcome", "stale", "items", "items_total", "missing_commands", "credentials_needed", "credentials_expire"],
@@ -861,7 +863,7 @@ Each step is one pull request that can be tested without the next.
 
 | PR | Content | Tested by |
 |---|---|---|
-| 1. Model and `check` | `node-core::library`: manifest, index, bundle and report types, validation, limits and the three schemas. `node-core::library::harness`: one module for each harness. `LibraryName` in `kleya-core`, and `SecretName` if it is not there yet. `kleya library check` | Unit and boundary tests, snapshots, schema checks, [check with real harnesses](#check-with-real-harnesses) |
+| 1. Model and `check` | `node-core::library`: manifest, index, bundle and report types, validation, limits, and these types in the schemas; each later step adds its own. `node-core::library::harness`: one module for each harness. `LibraryName` in `kleya-core`, and `SecretName` if it is not there yet. `kleya library check` | Unit and boundary tests, snapshots, schema checks, [check with real harnesses](#check-with-real-harnesses) |
 | 2. Attach | Lossless merge and removal of an entry in TOML and JSONC, `LibraryStore` in `node-daemon`, role `9`, the three requests; `kleya library attach`, `detach`, `status`; the check in `node configure` | Round trips, loopback E2E, a stop after each write |
 | 3. Launch | `--library`, `--no-library`, `default_library` | `unified_cli` with the fake provider |
 | 4. Credentials | `NodeControlRequest`, the memory store, environment of `harness`, `terminal` and `connect`; `kleya library creds` | Loopback E2E, scan of files and logs for a marker value |
@@ -886,20 +888,21 @@ PRs 3 and 4 depend on 2 and not on each other. Until PR 4, `attach` works for a 
 
 ### Check with real harnesses
 
-On 2026-12-26, these programs ran on Linux arm64 with an empty home directory, without a login, and with one stdio and one HTTP test server configured at user level as described above. "Hostile value" is a secret with quotes, `$(…)` and backquotes.
+[`tools/library-harness-check/`](../../tools/library-harness-check/README.md) runs the output of the adapters in real harnesses, with an empty home directory and without a login. On 2026-12-26, on Linux arm64, it found this. The stdio servers got a secret with quotes, `$(…)`, backquotes, `${HOME}` and `\`, the HTTP server one without the characters that are refused for a header.
 
-| Harness | Version | stdio server through the launcher, hostile value | HTTP server with a credential header | Skill in `~/.agents/skills/` |
-|---|---|---|---|---|
-| Claude Code | 2.1.358 | Started, value unchanged | Header received | Not read there; uses its own copy |
-| Codex | 0.180.0 | Started, value unchanged | Header received | Found |
-| OpenCode | 1.19.6 | Started, value unchanged | Header received | Found once, although both copies exist |
-| OpenCode | 2.6.7 | Started, value unchanged | Header received | Not checked |
-| Grok Build | 1.0.116 | Started, value unchanged | Header received | Found once, although both copies exist |
-| Antigravity CLI | 1.6.4 | Started, value unchanged | Not checked; literal headers only | Not checked |
+| Harness | Version | stdio, own and of a plugin | HTTP with a credential | HTTP with a literal header | Skills, own and of a plugin |
+|---|---|---|---|---|---|
+| Claude Code | 2.1.358 | Values unchanged | Received | Received | Found |
+| Codex | 0.180.0 | Values unchanged | Received | Received | Found |
+| OpenCode | 1.19.6 | Values unchanged | Received | Received | Found |
+| OpenCode | 2.6.7 | Values unchanged | Received | Received | Found |
+| Grok Build | 1.0.116 | Values unchanged | Received | Received | Found |
+| Antigravity CLI | 1.6.4 | Values unchanged | Refused by the adapter | Received | Not checked: it lists its skills only after a login |
 
 What the documentation does not say, or says elsewhere:
 
 - Claude Code loads `~/.claude/skills/<name>/` as a plugin if it has a `.claude-plugin/plugin.json`. A `SessionStart` hook and an MCP server from such a "skill" ran in a directory that had never been trusted.
+- A credential with `${HOME}` in a header reached the server with the home directory in its place from Claude Code. `$HOME` stayed as it was. With quotes in the value, OpenCode 1 refused its whole configuration file as invalid JSON, and printed it with the secret. A value that was made for it added a second server with a command of its own. This is why such values are [refused for a header](#specsnodesspecs06-librarymd-add-new-page).
 - Claude Code passes `${V}` on as text if `V` is not set, so the adapters write `${V:-}`.
 - Grok Build also replaces `$V` without braces in `args`, and prints the result in `grok mcp doctor`.
 - Antigravity CLI replaces neither `${V}` nor `$V` in `env`, but passes its environment on to a stdio server. That is enough for the launcher.
@@ -907,7 +910,7 @@ What the documentation does not say, or says elsewhere:
 - The background service of OpenCode 2 used the old value of a credential after a client with a new one had connected.
 - Grok Build did not load the plugin directory for Claude Code, so it does not start the servers twice.
 
-PR 1 turns this into a script in `tools/` that runs the adapters' real output in each installed harness, and adds the entries that say "Not checked". It is run by hand on a throwaway Node, and again whenever an adapter changes.
+The script is run by hand on a throwaway Node, and again whenever an adapter changes.
 
 ### Sources for harness behaviour
 
@@ -939,7 +942,7 @@ The blocks on stored secrets and approvals change text that [Start an agent on a
 
 1. Create `.specs/nodes/specs/06-library.md` from its block, with the links adjusted, and add it to `.specs/nodes/README.md` and to the specification map of `AGENTS.md`.
 2. Apply the other blocks to the pages named in [Affected spec pages](#affected-spec-pages), and set the date of each to the merge date.
-3. Fold [Type changes](#type-changes) into the three schemas, without the `$comment` entries that say "New" or "Adds", and check every `$ref`.
+3. Fold those of the [Type changes](#type-changes) that are not there yet into the three schemas, without the `$comment` entries that say "New" or "Adds", and check every `$ref`.
 4. Record in the support tables and the Decisions of `06-library.md` what the check with real harnesses found. Move the Open questions that are still open there.
 5. Set this document to `Merged` with the date, move it to `.specs/changes/merged/` and correct its links.
 6. Move its entry in `.specs/README.md` from Proposed to Merged.
@@ -950,7 +953,6 @@ The blocks on stored secrets and approvals change text that [Start an agent on a
 
 **Assumptions**
 
-- Grok Build, Claude Code and OpenCode expand a reference in a header only once. A value that itself looks like a reference was not tried.
 - `kleya`, `kleyad` and `kleya-noded` have the same revision, so new requests need no negotiation.
 
 **Decisions**
