@@ -13,7 +13,7 @@ use super::{
 use crate::{
     limits::PACK_BEGIN_BYTES_MIN,
     proto::FType3,
-    storage::{Contributed, EditMark, Room, StoredInode, ROOT_INO},
+    storage::{Contributed, EditMark, Room, StoreTx, StoredInode, ROOT_INO},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
@@ -444,7 +444,7 @@ impl SharedChange<'_> {
     }
 
     /// Give `path` to the new object that `make` stores, and that is told its directory and name.
-    fn insert(
+    pub(super) fn insert(
         &mut self,
         path: &str,
         is_dir: bool,
@@ -518,8 +518,8 @@ impl SharedChange<'_> {
 
 /// A file that is written piece by piece, and has its name only at the end.
 pub struct NewObject {
-    ino: u64,
-    len: u64,
+    pub(super) ino: u64,
+    pub(super) len: u64,
 }
 
 /// What a complete file gets together with its name.
@@ -546,7 +546,9 @@ impl SpaceVfs {
         &self,
         change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        self.change_in(Room::Free, change)
+        self.change_in((Room::Free, 1), change, |tx, _| {
+            tx.commit_unsynced().map(drop)
+        })
     }
 
     /// Like [`SpaceVfs::change_shared`], for a change that only removes something. It is possible
@@ -555,18 +557,22 @@ impl SpaceVfs {
         &self,
         change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        self.change_in(Room::Reserve, change)
+        self.change_in((Room::Reserve, 1), change, |tx, _| {
+            tx.commit_unsynced().map(drop)
+        })
     }
 
-    fn change_in<T>(
+    /// Make a `change` that can add `count` objects by itself, and have `commit` store it.
+    pub(super) fn change_in<T>(
         &self,
-        room: Room,
+        (room, count): (Room, u64),
         change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,
+        commit: impl FnOnce(StoreTx<'_>, &T) -> Result<()>,
     ) -> Result<Option<T>> {
         let _guard = self.lock_metadata();
         let mut shared = SharedChange {
             vfs: self,
-            change: self.begin_change(1, room)?,
+            change: self.begin_change(count, room)?,
             names: Vec::new(),
             replaced: Vec::new(),
         };
@@ -578,7 +584,7 @@ impl SpaceVfs {
         let (tx, places) = (change.tx, change.places);
         let added: Vec<u64> = places.keys().copied().collect();
         self.note_places(places);
-        if let Err(err) = tx.commit_unsynced() {
+        if let Err(err) = commit(tx, &result) {
             self.forget_places(added);
             return Err(err);
         }
