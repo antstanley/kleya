@@ -590,6 +590,12 @@ Becomes:
 >
 > `describe` returns `mcp-<name>:<fingerprint>`, and `verified` means only that the operator stored the key here. `expires` is the time at which the Node wipes its copy, and the consent question says that the key works until its issuer ends it. `kleya library creds sync` sends the key to the memory of the `kleya-noded` of one Node after a question at the terminal. It is never written to a bucket: the commands for the credentials of a Space refuse the preset. The [blanket approval](2026-12-26-node_agents.md) does not cover it. `kleya node revoke` prints the names of the stored keys, without looking at the keys, and says that a key which the Node had has to be ended at its issuer.
 
+### `.specs/11-credentials-and-sso.md` → Browser-based login (Modify)
+
+The sentence on the one token that Kleya keeps, which [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds, becomes:
+
+> The only tokens that it keeps are the stored login of a coding agent and the stored keys of MCP servers, which the operator pastes and Kleya neither obtains nor renews.
+
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
 > - Verify the Library manifest, index and bundle at each limit, one below and one above it, and the refusal of every unsupported item, secret literal, placeholder, unpinned command, symlink, unsafe path, writable directory and Library in a mounted Space. A skill with a `.claude-plugin` directory or a `hooks` field is refused by `kleya` and by `kleya-noded`. Equal contents give equal digests on Linux and macOS.
