@@ -52,7 +52,7 @@ Current text:
 
 Becomes:
 
-> **Extended attributes of macOS.** NFSv3 has none, so the macOS client keeps those of `<name>` in a file `._<name>` beside it, and renames and removes that with the file. The server serves such an **attribute file** like any other, but it stays on its host, in every slice and on every operating system. An attribute file is a regular file whose name begins with `._` and is longer than that, and that is empty or begins with the four bytes `00 05 16 07`, with which every file of this format (AppleDouble) begins. A file of such a name with other content, and a symbolic link, is a file like any other, so nothing that a user made is left out without a word. The rule comes before `.spaceignore`, which cannot lift it.
+> **Extended attributes of macOS.** NFSv3 has none, so the macOS client keeps those of `<name>` in a file `._<name>` beside it, and renames and removes that with the file. The server serves such an **attribute file** like any other, but it stays on its host, in every slice and on every operating system. An attribute file is a regular file whose name begins with `._` and is longer than that, and that is empty or begins with the four bytes `00 05 16 07`, with which every file of this format (AppleDouble) begins. A file of such a name with other content, and a symbolic link, is a file like any other, so content of a user's own is never left out. The rule comes before `.spaceignore`, which cannot lift it.
 >
 > - It is in no snapshot, contribution, shared root, artifact or quarantine record, so it does not reach the bucket or another host.
 > - It does not count as an edit: `Status` never names it, and it neither makes a workspace `pending` nor keeps a local store from being dropped.
@@ -101,13 +101,13 @@ Two independent pull requests, and a measurement that decides about a third:
 2. **Attribute files.**
    - `is_attribute_file(name, head)` in `space-core` takes the name and the first four bytes. `route_path` in `slices.rs` knows only the path, so the check is not there but in the flush, which has the content, and in every place that lists files of `repo/`, `artifacts/` and `shared/`. In `crates/space-daemon/src/contributions/` these are `local_refs` and `operation_heads`.
    - The rule that pairs the conflict copies of a file and its attribute file is removed with its tests.
-   - `stability.rs` gets the promise of a call from the call and the name of its object. For calls that carry only a handle (`SETATTR3`, `WRITE3`, `COMMIT3`) the inode has a flag. It is set when a file is created under such a name or renamed to one, and cleared by the first write at offset 0 that does not begin with the four bytes, and by a rename to another name.
+   - `stability.rs` gets the promise of a call from the call and the name of its object. For calls that carry only a handle (`SETATTR3`, `WRITE3`, `COMMIT3`) the inode has a flag. It is set when a file is created under such a name, or renamed to one while its content fits, and cleared by any write or change of size after which the content is not empty and does not begin with the four bytes, and by a rename to another name. An inode without the flag, as each is after a restart of the daemon, has the full promise.
 3. **Barrier syncs**, only if the [measurement](#measurement) supports them.
 
 Tests:
 
 - `is_attribute_file` for `._x`, `._`, `..x` and `x`, each with 0, 3, 4 and 5 bytes, with and without the magic. A flush in every slice of `._x`, `a/._x/b`, a directory `._x/` and a symbolic link `._x`, with a `.spaceignore` that has `!._*`: a `._x` with other content reaches the second host.
-- Stability: a `._x` without the magic survives a simulated power failure once its `COMMIT3` is answered, and so does its name.
+- Stability: a `._x` without the magic survives a simulated power failure once its `COMMIT3` is answered, and so does its name. The same for a file with other content that is renamed to `._x`, and for one whose first write is not at offset 0.
 - `crates/space-daemon/tests/collection/shared.rs` and `shared_work/`: a host with `._main` beside `main`, `._<id>` in `op_heads/heads` and `._f` in `shared/` publishes only the others, its status is `clean`, and `kleya space ws release` names none of them, but still names a real ref that is not published. These replace the tests that expect the files on the second host.
 - `crates/space-nfs/tests/kernel_mount.rs` on macOS: `xattr -w` and `xattr -p` work on a file, `cp` of a file with attributes exits `0`, and the attributes are gone on a second host while the content is there.
 - The simulated power failures of the store run with a mix of both kinds of files: no other file or name is lost.

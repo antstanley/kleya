@@ -235,7 +235,7 @@ Becomes:
 >   - The host has no unexpired packet that was sent to it directly. That one is used alone, and presets are not mixed.
 >
 >   A missing or unreadable object changes nothing. `kleya space creds revoke` deletes the object and tells the peers, and exits `74` if the object could not be deleted.
-> - **Who can read a persisted packet.** Every member, also one whose grant covers a single workspace, so the consent question says `every host of space 'work', also later ones` in place of the Node. A member keeps what it has read. One with write access to the bucket can also put a deleted packet back, which later hosts then use until it expires or the keys are rotated. For this reason a [stored login](../11-credentials-and-sso.md) is never persisted.
+> - **Who can read a persisted packet.** Every member, also one whose grant covers a single workspace, so the consent question says `every host of space 'work', also later ones` in place of the Node. A member keeps what it has read. One with write access to the bucket can also put a deleted packet back, which hosts that attach or restart after that use until it expires or the keys are rotated. For this reason a [stored login](../11-credentials-and-sso.md) is never persisted.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Modify)
 
@@ -351,7 +351,7 @@ The global schema does not change: `SessionSource.provider` stays as it is, beca
       "description": "Names a packet that was stored with run-credentials."
     },
     "NodeControlRequest": {
-      "description": "JSON payload of CoreFrame::CapabilityControl for the capability nodes. At most 40,960 bytes.",
+      "description": "JSON payload of CoreFrame::CapabilityControl for the capability nodes. The packet is at most RUN_CREDENTIALS_BYTES_MAX bytes.",
       "oneOf": [
         {
           "type": "object",
@@ -503,6 +503,7 @@ Each is independent unless it says otherwise.
 - `exec`: from the home directory, from inside the workspace, from another workspace, without a mount and without a program. `node harness --space` against loopback daemons prints the workspace as its directory and has the synced variables.
 - Persisted credentials with two hosts: one that attaches later gets them; an expired packet, one with a wrong signature, an older one, one of an earlier key generation and a revoked one are ignored; one that was sent directly is kept; after `creds revoke` neither host has them, and a failed deletion is `74`.
 - A stored login with `--persist-s3` is refused, alone and beside another preset, and the object store sees no request.
+- `node revoke` and `space revoke` say that the token has to be ended at its issuer if a login is stored, and nothing if none is.
 - `--ttl-hours` 0, 1, 168 and 169, and one longer than the expiry of the source.
 - `node harness --space --preset`: the program has the login of the run and not that of the Space, for `agent` and `git`, and never two variables of `agent`.
 - Bootstrap: an existing `~/.claude.json` keeps its fields, and a Codex installer that fails leaves a ready Node.

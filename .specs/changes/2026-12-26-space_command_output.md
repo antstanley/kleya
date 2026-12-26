@@ -52,7 +52,7 @@ A new section before this one:
 
 After the paragraph on `kleya space init`:
 
-> **The profile of a Space.** `kleya space init` stores the profile that it uses as `profile`: that of `--profile` or `KLEYA_PROFILE`, or else `[providers.aws] profile` if no `--endpoint-url` is given. stdout then ends with `uses AWS profile 'dev'`. Without any of them nothing is stored. All later commands use the stored one, and `--profile` replaces it for one command. A daemon that runs already takes the new one from the next `mount` or `attach`. To change it for good, edit `profile` in `~/.config/kleya/spaces/<name>.json`.
+> **The profile of a Space.** `kleya space init` stores the profile that it uses as `profile`: that of `--profile` or `KLEYA_PROFILE`, or else `[providers.aws] profile` if no `--endpoint-url` is given. stdout then ends with `uses AWS profile 'dev'`. Without any of them nothing is stored. All later commands use the stored one, and `--profile` replaces it for one command. A daemon that runs already takes the new one from the next `mount` or `attach`. `kleya launch --space` and `kleya node harness --space` use the stored one, because their `--profile` selects the account of the compute provider. To change it for good, edit `profile` in `~/.config/kleya/spaces/<name>.json`.
 >
 > **What `mount` and `attach` say.** Both ask the daemon for its `Status` afterwards and print what it has, not what was asked for:
 >
@@ -192,7 +192,7 @@ Four independent pull requests:
 
 Tests:
 
-- `kleya space` against a fake S3 endpoint with a credentials file of two profiles: each source of the profile, their order, `AWS_ACCESS_KEY_ID` in the environment beside a selected profile, a profile that does not exist, and a config for a Node without the field.
+- `kleya space` against a fake S3 endpoint with a credentials file of two profiles: each source of the profile, their order, `AWS_ACCESS_KEY_ID` in the environment beside a selected profile, a profile that does not exist, a name of 128 and 129 characters, `launch --space` with another `--profile`, a config for a Node without the field, and `serve --system-node` with one that has it.
 - stderr of `space init` with SSO and static profiles has no line below `warn`. A test feeds one `info` event of a foreign crate to each program's filter.
 - `space attach` with and without a mount, and with a daemon that does not answer `Status`.
 - `ws list` with two hosts: held here, held there, released, expired grant, detached `HEAD`, no checkout, a branch name with a tab and one of 1,024 and 1,025 bytes, answers of `WORKSPACE_PAGE_BYTES_MAX` and one entry more, and a Space that is not attached.

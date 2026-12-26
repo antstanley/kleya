@@ -79,11 +79,11 @@ After the paragraph on `artifact list`:
 
 > **`import NAME SOURCE [--remote REMOTE]`** needs the Space mounted on this host. `SOURCE` is a URL or a path that Git accepts, and `--remote` defaults to `origin`. The host needs an unlimited grant, as the owner's own mount has. The command adds the remote, fetches its branches and tags, and makes the remote's default branch the branch of `repo/.git/HEAD` if the Space has no branch yet. Other branches stay `refs/remotes/<remote>/*` until a checkout needs them. It then makes the `jj` repository if the Space uses `jj`. stdout gets one line: `imported 14 branches from <SOURCE>; main is at 8d481df`. An `http` or `https` URL with a user name or password is refused, because the remote is shared with all hosts and a user name can be a token too. So is a URL that Git hands to another program (`ext::` and every other `<helper>::`), and a `SOURCE` that begins with `-`. The message does not repeat the URL.
 >
-> **A path** means nothing on another host. The command fetches from it into `refs/remotes/<remote>/*` and adds no remote, and says so on stderr. If a remote of that name exists, a path is refused.
+> **A path**, also as a `file` URL, means nothing on another host. The command fetches from it into `refs/remotes/<remote>/*` and adds no remote, and says so on stderr. If a remote of that name exists, a path is refused. A branch that is made from such a fetch follows nothing.
 >
 > Repeating the command with the same source fetches again and changes no branch of the Space. A remote of that name with another URL is refused.
 >
-> **`ws attach NAME WS --branch BRANCH [--from REVISION]`** also makes a checkout. If `BRANCH` exists in the Space, that is checked out. If only one remote has it, it is created from there and follows it. Otherwise it is created at `REVISION`, which defaults to the branch of `repo/.git/HEAD`. A workspace that this host already holds is not attached again. One that already has this branch checked out is left as it is. `--from` without `--branch` is a usage error (`2`), and `--from` is refused if `BRANCH` exists. A `BRANCH` or `REVISION` that begins with `-` is refused, and a name is passed to `git check-ref-format --branch` first. stdout gets `workspace 'agent-1' is on branch 'feat/x' at 8d481df`.
+> **`ws attach NAME WS --branch BRANCH [--from REVISION]`** also makes a checkout. If `BRANCH` exists in the Space, that is checked out. If only one name under `refs/remotes/` has it, it is created from there and follows it. Otherwise it is created at `REVISION`, which defaults to the branch of `repo/.git/HEAD`. A workspace that this host already holds is not attached again. One that already has this branch checked out is left as it is. `--from` without `--branch` is a usage error (`2`), and `--from` is refused if `BRANCH` exists. A `BRANCH` or `REVISION` that begins with `-` is refused, and a name is passed to `git check-ref-format --branch` first. stdout gets `workspace 'agent-1' is on branch 'feat/x' at 8d481df`.
 >
 > | Failure | Exit |
 > |---|---|
@@ -148,7 +148,7 @@ This was tried by hand with `jj` 0.48.0 and Git 2.56.1 on a local disk: two work
 
 Tests, with real `git` and `jj` and a loopback daemon:
 
-- `import` of a local bare repository into an empty Space, repeated, with another URL, with a password, with a token as user name, with `ext::`, from a path, on a host with a limited grant, and into a Space that has branches.
+- `import` of a local bare repository into an empty Space, repeated, with another URL, with a password, with a token as user name, with `ext::`, from a path and a `file` URL (no remote is added, and a checkout works), on a host with a limited grant, and into a Space that has branches.
 - `ws attach --branch` for each row of both tables, for each `vcs`. The script `JJ_REPOSITORY` in the tests of `space-daemon` is replaced by the same steps.
 - Two hosts: the second one gets the `jj` repository of the first, makes a workspace, and both see each other's bookmarks.
 - The kernel mount tests on Linux and macOS make one checkout with `both`.
