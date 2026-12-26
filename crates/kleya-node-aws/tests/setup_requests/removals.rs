@@ -663,7 +663,23 @@ async fn a_group_in_use_is_pending_and_names_the_way_to_look() {
 /// Something that happens between the plan and the step.
 type Change = (&'static str, fn(&mut World), bool);
 
-const CHANGES: [Change; 11] = [
+const CHANGES: [Change; 13] = [
+    (
+        "enrollment-policy",
+        |w| w.roles.get_mut(NODE).unwrap().tags = Tags::new(),
+        false,
+    ),
+    (
+        "enrollment-policy",
+        |w| {
+            w.roles
+                .get_mut(NODE)
+                .unwrap()
+                .policies
+                .remove("kleya-enroll");
+        },
+        true,
+    ),
     (
         "node-role",
         |w| w.roles.get_mut(NODE).unwrap().tags = Tags::new(),

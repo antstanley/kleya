@@ -246,7 +246,12 @@ impl Teardown {
         let now = fresh
             .into_iter()
             .find(|(other, _)| other.id() == piece.id());
+        let policies = found.holder.as_ref().map(|holder| &holder.role.policies);
+        let left = |name| policies.is_some_and(|all| all.contains_key(name));
         let now = match now {
+            None if matches!(piece, Piece::Policy(name) if left(name)) => {
+                return Err(changed("the role that it belongs to is no longer kleya's"));
+            }
             // Another operator was faster.
             None | Some((_, Fate::Gone(_))) => return Ok(Some(Stepped::Done)),
             Some((_, Fate::Keep(why) | Fate::Conflict(why))) => return Err(changed(&why)),
