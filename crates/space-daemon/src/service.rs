@@ -59,9 +59,6 @@ use tokio::sync::Mutex;
 use tracing::warn;
 use zeroize::Zeroize;
 
-/// Default `gpg.ssh.program` shim invoked by Git inside `kleya space exec`.
-pub const DEFAULT_SIGN_PROGRAM: &str = "kleya-space-sign-commit";
-
 const ENV_NAME_BYTES_MAX: usize = 128;
 
 const ENV_DENY_EXACT: &[&str] = &[
@@ -192,8 +189,6 @@ pub struct DaemonOptions {
     pub object_store_override: Option<Arc<dyn ObjectStore>>,
     /// Optional local cache size cap override in bytes.
     pub cache_max_bytes_override: Option<u64>,
-    /// Program configured for `gpg.ssh.program` in `ExecEnv`.
-    pub sign_program: String,
     /// How to mount and unmount the mountpoint that `AttachGrant` names.
     pub os_mounts: Arc<dyn OsMounts>,
     /// Clocks of the host.
@@ -580,16 +575,22 @@ impl SpaceDaemon {
         }
     }
 
-    async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
-        // A refresh reads before it waits for the state, and then suspends the Space itself. Who
-        // asks for the state of a lease is not to wait for the state of the Space, which can be
-        // locked while the store is slow to answer.
+    /// End a grant that is over before `request` is looked at.
+    ///
+    /// A refresh reads before it waits for the state, and then suspends the Space itself. Who asks
+    /// for the state of a lease is not to wait for the state of the Space, which can be locked
+    /// while the store is slow to answer.
+    async fn end_grant_before(&self, request: &SpaceIpcRequest) {
         if !matches!(
-            req,
+            request,
             SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
         ) {
             self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         }
+    }
+
+    async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
+        self.end_grant_before(&req).await;
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -663,7 +664,11 @@ impl SpaceDaemon {
                 discard_commits,
                 ..
             } => Box::pin(self.handle_delete_quarantine(&id, snapshot, discard_commits)).await,
-            SpaceIpcRequest::ExecEnv { workspace, .. } => self.handle_exec_env(&workspace).await,
+            SpaceIpcRequest::ExecEnv {
+                workspace,
+                sign_program,
+                ..
+            } => self.handle_exec_env(&workspace, sign_program).await,
             SpaceIpcRequest::SignCommit {
                 workspace,
                 vcs,
@@ -1137,7 +1142,11 @@ impl SpaceDaemon {
         }
     }
 
-    async fn handle_exec_env(&self, workspace: &WorkspaceName) -> Result<SpaceIpcResponse> {
+    async fn handle_exec_env(
+        &self,
+        workspace: &WorkspaceName,
+        sign_program: String,
+    ) -> Result<SpaceIpcResponse> {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
@@ -1163,34 +1172,7 @@ impl SpaceDaemon {
         env.insert("JJ_USER".into(), author.author_name);
         env.insert("JJ_EMAIL".into(), author.author_email);
 
-        if attached.config.commit_signing {
-            if let Some(cs) = attached
-                .leases
-                .get(workspace)
-                .and_then(|l| l.commit_signer.as_ref())
-            {
-                let pubkey = format_openssh_ed25519_pubkey(&cs.cert.commit_public_key)?;
-                let mut pairs: Vec<(&str, String)> = vec![
-                    ("gpg.format", "ssh".into()),
-                    ("commit.gpgsign", "true".into()),
-                    ("user.signingkey", format!("key::{pubkey}")),
-                    ("gpg.ssh.program", self.options.sign_program.clone()),
-                ];
-                if let Some(mp) = &attached.mountpoint {
-                    pairs.push((
-                        "gpg.ssh.allowedSignersFile",
-                        mp.join("repo/.git/kleya-space/allowed_signers")
-                            .display()
-                            .to_string(),
-                    ));
-                }
-                env.insert("GIT_CONFIG_COUNT".into(), pairs.len().to_string());
-                for (idx, (key, val)) in pairs.into_iter().enumerate() {
-                    env.insert(format!("GIT_CONFIG_KEY_{idx}"), key.to_owned());
-                    env.insert(format!("GIT_CONFIG_VALUE_{idx}"), val);
-                }
-            }
-        }
+        env.extend(git_signing_env(attached, workspace, sign_program)?);
         Ok(SpaceIpcResponse::ExecEnv { env })
     }
 
@@ -1384,6 +1366,41 @@ fn error_response(err: &SpaceError) -> SpaceIpcResponse {
         code: error_code(err),
         reason: err.to_string(),
     }
+}
+
+/// Settings with which Git signs the commits in `workspace`, if this host can sign there.
+fn git_signing_env(
+    attached: &AttachedSpace,
+    workspace: &WorkspaceName,
+    sign_program: String,
+) -> Result<BTreeMap<String, String>> {
+    let lease = attached.leases.get(workspace);
+    let signer = lease.and_then(|lease| lease.commit_signer.as_ref());
+    let Some(signer) = signer.filter(|_| attached.config.commit_signing) else {
+        return Ok(BTreeMap::new());
+    };
+    let public_key = format_openssh_ed25519_pubkey(&signer.cert.commit_public_key)?;
+    let mut settings = vec![
+        ("gpg.format", "ssh".to_owned()),
+        ("commit.gpgsign", "true".to_owned()),
+        ("user.signingkey", format!("key::{public_key}")),
+        ("gpg.ssh.program", sign_program),
+    ];
+    if let Some(mountpoint) = &attached.mountpoint {
+        let signers = mountpoint.join("repo/.git/kleya-space/allowed_signers");
+        settings.push(("gpg.ssh.allowedSignersFile", signers.display().to_string()));
+    }
+    let count = ("GIT_CONFIG_COUNT".to_owned(), settings.len().to_string());
+    let numbered = settings
+        .into_iter()
+        .enumerate()
+        .flat_map(|(at, (key, value))| {
+            [
+                (format!("GIT_CONFIG_KEY_{at}"), key.to_owned()),
+                (format!("GIT_CONFIG_VALUE_{at}"), value),
+            ]
+        });
+    Ok(numbered.chain([count]).collect())
 }
 
 fn resolve_author(config: &SpaceConfig, workspace: &WorkspaceName) -> Result<AuthorIdentity> {

@@ -327,7 +327,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
             .env("HOME", &home)
             .env("KLEYA_RUNTIME_DIR", &run_dir_c)
             .env("KLEYA_SPACE", "demo")
-            .env("KLEYA_WORKSPACE", "main")
+            .env("KLEYA_SPACE_WS", "main")
             .args([
                 "--config",
                 &cfg_str,
