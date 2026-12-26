@@ -2,7 +2,11 @@
 //!
 //! `kleya` links zero `iroh` crates and delegates all mesh transport to `kleyad`.
 
-use kleya_core::{AlpnName, Blake3Digest, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result};
+use crate::{bindings::BindingStore, output};
+use kleya_core::{
+    limits::NODE_WAIT_HINT_SECONDS, AlpnName, Blake3Digest, Error, IpcVersion, IrohEndpointId,
+    ParsedConfig, Result,
+};
 use kleya_ipc::{
     claim_stream, connect_verified, is_system_runtime_dir, resolve_runtime_dir,
     verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
@@ -15,6 +19,7 @@ use serde::de::DeserializeOwned;
 use space_core::model::{SpaceIpcRequest, SpaceIpcResponse};
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -30,6 +35,7 @@ pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
 /// Maximum time to wait for an auto-started local `kleyad` to accept connections.
 const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTOSTART_POLL: Duration = Duration::from_millis(50);
+const NODE_WAIT_HINT: Duration = Duration::from_secs(NODE_WAIT_HINT_SECONDS);
 /// Maximum time to wait for systemd to start the `kleyad` of a Node again (`RestartSec` is 5 s).
 const SERVICE_RESTART_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -211,6 +217,9 @@ pub struct KleyadBus {
     paths: RuntimePaths,
     pending_uni_claims: VecDeque<(String, StreamClaimToken)>,
     claimed_uni_roles: HashMap<u8, VecDeque<UnixStream>>,
+    /// Whether a request to a Node that takes long says so, and names a Node that does not
+    /// answer. A caller that waits for its Node turns this off and says so itself.
+    pub(crate) announces_waits: bool,
 }
 
 impl KleyadBus {
@@ -234,6 +243,7 @@ impl KleyadBus {
             paths: paths.clone(),
             pending_uni_claims: VecDeque::new(),
             claimed_uni_roles: HashMap::new(),
+            announces_waits: true,
         }))
     }
 
@@ -419,6 +429,19 @@ impl KleyadBus {
         }
     }
 
+    /// Refuse a local `kleyad` of another build, which would refuse the Nodes of this one.
+    pub(crate) async fn require_own_revision(&mut self) -> Result<LocalHostInfo> {
+        let info = self.host_info().await?;
+        if info.revision == LOCAL_REVISION {
+            return Ok(info);
+        }
+        Err(Error::Io(io::Error::other(format!(
+            "the local kleyad runs revision {}, but this kleya is {LOCAL_REVISION}; \
+             run: kleya daemon stop",
+            info.revision
+        ))))
+    }
+
     /// Query capabilities currently registered with `kleyad`.
     pub async fn list_capabilities(&mut self) -> Result<Vec<CapabilityDescriptor>> {
         match self.request(&BusRequest::ListCapabilities).await? {
@@ -562,12 +585,22 @@ impl KleyadBus {
         if options.direct_addrs.is_empty() {
             options.direct_addrs = direct_addrs_from_env();
         }
+        let node = binding.host_id.clone();
+        // A binary takes its time. Its Node has answered before.
+        let hints = self.announces_waits && !frame.carries_binary();
         let request = BusRequest::RemoteCoreRequest {
             binding: Box::new(binding),
             frame,
             options: Box::new(options),
         };
-        match self.try_request(&request).await? {
+        let named = self.announces_waits;
+        let asked = tokio::time::Instant::now();
+        let hint = || {
+            let node = name_of_node(&node);
+            output::hint(format_args!("waiting for Node '{node}' to answer"));
+        };
+        let answer = hint_if_slow(self.try_request(&request), hints, hint).await?;
+        match answer {
             Ok(BusResponse::RemoteCoreReply {
                 frame,
                 node_revision,
@@ -577,12 +610,45 @@ impl KleyadBus {
                 frame,
                 node_revision,
             })),
-            Err(failure) => Ok(Err(failure)),
+            Err(mut failure) => {
+                if named && failure.code == BusErrorCode::NoAnswer {
+                    failure.reason = no_answer(&name_of_node(&node), asked.elapsed());
+                }
+                Ok(Err(failure))
+            }
             Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected reply to RemoteCoreRequest",
             ))),
         }
     }
+}
+
+/// Wait for `answer`, and call `hint` once if it takes [`NODE_WAIT_HINT`] and `hints` is set.
+async fn hint_if_slow<T>(answer: impl Future<Output = T>, hints: bool, hint: impl FnOnce()) -> T {
+    let mut answer = std::pin::pin!(answer);
+    if hints {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(NODE_WAIT_HINT) => hint(),
+            answer = &mut answer => return answer,
+        }
+    }
+    answer.await
+}
+
+/// How the operator names the Node `host_id`.
+fn name_of_node(host_id: &str) -> String {
+    let store = BindingStore::open_default();
+    let name = store.and_then(|store| store.name_of(host_id));
+    name.ok().flatten().unwrap_or_else(|| host_id.to_owned())
+}
+
+fn no_answer(node: &str, waited: Duration) -> String {
+    let seconds = waited.as_secs();
+    format!(
+        "Node '{node}' did not answer within {seconds} s. It may be starting, stopped or without \
+         a network. 'kleya list' shows its state"
+    )
 }
 
 /// Send one framed request to the control socket of a Space on this host.
@@ -685,6 +751,10 @@ fn map_bus_error(code: BusErrorCode, reason: &str) -> Error {
         BusErrorCode::Unauthorized => Error::ConfigInvalid {
             reason: format!("unauthorized on kleyad bus: {reason}"),
         },
+        BusErrorCode::RevisionMismatch => Error::RevisionMismatch {
+            reason: reason.to_owned(),
+        },
+        BusErrorCode::NoAnswer => Error::Io(io::Error::other(reason.to_owned())),
         BusErrorCode::Busy | BusErrorCode::Stale | BusErrorCode::Io => {
             Error::Io(std::io::Error::other(format!("kleyad bus error: {reason}")))
         }
@@ -697,6 +767,28 @@ mod tests {
     use super::*;
     use kleya_ipc::read_frame;
     use kleya_ipc::PrivateUnixListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_answer_gets_one_hint() {
+        let seconds = Duration::from_secs;
+        assert_eq!(NODE_WAIT_HINT, seconds(3));
+        for (delay, hints, expected) in [
+            (0, true, 0),
+            (2, true, 0),
+            (3, true, 1),
+            (4, true, 1),
+            (60, true, 1),
+            (60, false, 0),
+        ] {
+            let mut shown = 0;
+            let answer = async {
+                tokio::time::sleep(seconds(delay)).await;
+                delay
+            };
+            assert_eq!(hint_if_slow(answer, hints, || shown += 1).await, delay);
+            assert_eq!(shown, expected, "{delay} s, {hints}");
+        }
+    }
 
     #[tokio::test]
     async fn bus_client_connects_and_queries_mock_kleyad() -> Result<()> {

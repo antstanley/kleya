@@ -172,6 +172,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
         state_dir: opts.state_dir.clone(),
         readiness: opts.readiness.clone(),
         replay_ring: Arc::new(Mutex::new(OpReplayRing::default())),
+        last_refusal: Mutex::new(None),
     });
 
     let mut backoff = RECONNECT_MIN;

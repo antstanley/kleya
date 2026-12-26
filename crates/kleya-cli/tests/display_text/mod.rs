@@ -62,10 +62,10 @@ pub fn assert_escaped(shown: &str) {
     }
 }
 
-struct Host {
-    tmp: tempfile::TempDir,
-    bin_dir: PathBuf,
-    run_dir: PathBuf,
+pub struct Host {
+    pub tmp: tempfile::TempDir,
+    pub bin_dir: PathBuf,
+    pub run_dir: PathBuf,
     cfg_path: PathBuf,
 }
 
@@ -81,7 +81,7 @@ fn shown(output: Output) -> Shown {
 }
 
 impl Host {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
         save_paired_binding(&tmp.path().join("bindings"));
         Self {
@@ -92,7 +92,7 @@ impl Host {
         }
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", self.tmp.path())
@@ -107,7 +107,7 @@ impl Host {
     }
 
     /// Let the compute provider `mock` answer every request with `reply`.
-    fn provider(&self, reply: &str) {
+    pub fn provider(&self, reply: &str) {
         let file = self.tmp.path().join("reply");
         fs::write(&file, format!("{reply}\n")).unwrap();
         let script = format!("while read -r _; do cat '{}'; done", file.display());
@@ -300,6 +300,7 @@ async fn reasons_from_kleyad_and_from_a_node_are_escaped() {
     let list = ["cap", "list", "--node", UPDATED_NODE];
     for (code, status) in [
         (BusErrorCode::Io, 74),
+        (BusErrorCode::RevisionMismatch, 74),
         (BusErrorCode::Stale, 74),
         (BusErrorCode::Invalid, 2),
     ] {
@@ -698,7 +699,7 @@ async fn a_launched_node_is_enrolled_although_nobody_reads_that_it_runs() {
         let mut stream = next.await.unwrap();
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         asked.push(read_frame::<_, BusRequest>(&mut stream).await.unwrap());
-        let info = super::own_host_info("rev1");
+        let info = super::own_host_info(kleya_cli::bus::LOCAL_REVISION);
         write_frame(&mut stream, &info).await.unwrap();
     }
     child.kill().unwrap();

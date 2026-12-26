@@ -3,6 +3,7 @@
 use super::{revoke, Bench, Machine, Out, ROTATE};
 use crate::bench::{finish, Member};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_cli::bus::LOCAL_REVISION;
 use kleya_core::{Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint};
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
@@ -75,7 +76,7 @@ pub fn said(answer: &SpaceIpcResponse) -> BusResponse {
 pub fn reply(frame: CoreFrame) -> BusResponse {
     BusResponse::RemoteCoreReply {
         frame,
-        node_revision: "rev".into(),
+        node_revision: LOCAL_REVISION.into(),
         binding: None,
     }
 }
@@ -414,7 +415,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
             endpoint_id: CoreEndpoint::new("a".repeat(64)).unwrap(),
             pqc_digest: hex("4"),
             fingerprint: hex("5"),
-            revision: "rev".into(),
+            revision: LOCAL_REVISION.into(),
             relay_url: None,
             direct_addrs: Vec::new(),
         },
@@ -425,7 +426,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
             binding.state = HostBindingState::Paired;
             BusResponse::RemoteCoreReply {
                 frame: CoreFrame::Parked,
-                node_revision: "rev".into(),
+                node_revision: LOCAL_REVISION.into(),
                 binding: Some(binding),
             }
         }
@@ -457,14 +458,15 @@ async fn say_ready(streams: &PrivateUnixListener) {
     stream.read_exact(&mut token).await.unwrap();
     assert_eq!(token, [7; 32]);
     stream.write_all(&[0]).await.unwrap();
-    // Both have the same revision.
+    // Both have the same revision, and the Node speaks first.
+    let length = u8::try_from(LOCAL_REVISION.len()).unwrap();
+    stream.write_all(&[length]).await.unwrap();
+    stream.write_all(LOCAL_REVISION.as_bytes()).await.unwrap();
     let mut revision = vec![0; usize::from(stream.read_u8().await.unwrap())];
     stream.read_exact(&mut revision).await.unwrap();
-    let length = u8::try_from(revision.len()).unwrap();
-    stream.write_all(&[length]).await.unwrap();
-    stream.write_all(&revision).await.unwrap();
+    assert_eq!(revision, LOCAL_REVISION.as_bytes());
     let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
     assert!(matches!(asked, NodeFrame::Check));
-    let ready = NodeFrame::Ready { ready: true };
+    let ready = NodeFrame::ready();
     write_frame(&mut stream, &ready).await.unwrap();
 }

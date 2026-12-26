@@ -656,6 +656,10 @@ pub enum BusErrorCode {
     NotFound,
     /// A remote Node had the whole request but did not answer, and may have acted on it.
     Stale,
+    /// The remote `kleyad` has another build revision, so it was not asked.
+    RevisionMismatch,
+    /// No connection with the remote Node was reached in time, so it has not acted.
+    NoAnswer,
     /// Transport or local I/O error.
     Io,
 }

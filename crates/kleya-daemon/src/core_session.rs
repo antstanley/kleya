@@ -787,8 +787,8 @@ impl DaemonCoreHandler {
         }
 
         Err((
-            BusErrorCode::Io,
-            "timed out waiting for authenticated kleya/core/1 session".into(),
+            BusErrorCode::NoAnswer,
+            "no connection with the Node was reached in time".into(),
         ))
     }
 
@@ -950,10 +950,12 @@ impl CoreCall<'_> {
     }
 }
 
-/// `io` if the Node cannot have acted on the request, `unauthorized` if it is not the bound Node.
+/// `unauthorized` if it is not the bound Node. With the other codes it cannot have acted on the
+/// request.
 fn handshake_error_code(failure: &HandshakeFailure) -> BusErrorCode {
     match failure {
-        HandshakeFailure::RevisionMismatch { .. } | HandshakeFailure::Lost(_) => BusErrorCode::Io,
+        HandshakeFailure::RevisionMismatch { .. } => BusErrorCode::RevisionMismatch,
+        HandshakeFailure::Lost(_) => BusErrorCode::Io,
         HandshakeFailure::Refused(_) => BusErrorCode::Unauthorized,
     }
 }

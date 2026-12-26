@@ -1,0 +1,485 @@
+//! The wait of `kleya launch` for a Node that has just been started, and what it says meanwhile.
+
+use crate::{
+    bindings::BindingStore,
+    bus::{resolve_runtime_paths, KleyadBus, RemoteAnswer, LOCAL_REVISION},
+    exit_code::code_for,
+    node_session::{mismatch_allowed, open_ready_session, revision_mismatch, NotReady, Refusal},
+    output,
+};
+use kleya_core::{
+    limits::{CLOUD_INIT_TIMEOUT_SECONDS, LAUNCH_PROGRESS_SECONDS, REMOTE_REASON_CHARS_MAX},
+    Error, ParsedConfig, Result,
+};
+use kleya_ipc::{CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
+use std::{fmt, future::Future, time::Duration};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const READY_BUDGET: Duration = Duration::from_secs(CLOUD_INIT_TIMEOUT_SECONDS);
+const POLL_MIN: Duration = Duration::from_millis(200);
+const POLL_MAX: Duration = Duration::from_secs(2);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(LAUNCH_PROGRESS_SECONDS);
+
+/// Why a launch waits before its first attempt has ended.
+const UNANSWERED: &str = "it has not answered yet";
+
+/// How often a wait looks whether a line is due.
+const TELL_INTERVAL: Duration = Duration::from_secs(1);
+const BUDGET_MINUTES: u64 = READY_BUDGET.as_secs() / 60;
+
+const _: () = assert!(POLL_MAX.as_secs() < LAUNCH_PROGRESS_SECONDS);
+
+/// A time since the start of the command.
+struct Clock(Duration);
+
+impl fmt::Display for Clock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let seconds = self.0.as_secs();
+        write!(f, "{} min {} s", seconds / 60, seconds % 60)
+    }
+}
+
+/// What is shown of a reason, which can come from another host.
+fn shortened(reason: &str) -> String {
+    reason.chars().take(REMOTE_REASON_CHARS_MAX).collect()
+}
+
+/// Decides when a wait gets a line. It takes the time as an argument.
+#[derive(Debug, Default)]
+struct WaitReport {
+    /// The reasons printed in the last [`PROGRESS_INTERVAL`], with their times.
+    printed: Vec<(String, Duration)>,
+}
+
+impl WaitReport {
+    /// The line for `reason` at `elapsed`, or `None` if it had one in the last
+    /// [`PROGRESS_INTERVAL`]. So two reasons that alternate cannot fill the screen, and a wait is
+    /// never silent for longer than that.
+    fn line(&mut self, elapsed: Duration, reason: &str) -> Option<String> {
+        let recent = |at: &Duration| elapsed.saturating_sub(*at) < PROGRESS_INTERVAL;
+        self.printed.retain(|(_, at)| recent(at));
+        if self.printed.iter().any(|(printed, _)| *printed == reason) {
+            return None;
+        }
+        let line = format!("waiting: {}; {reason}", Clock(elapsed));
+        self.said(reason, elapsed);
+        Some(line)
+    }
+
+    /// Note that a line has just given `reason`.
+    fn said(&mut self, reason: &str, elapsed: Duration) {
+        self.printed.push((reason.to_owned(), elapsed));
+    }
+}
+
+/// What a launch has printed and how long it may still wait.
+pub(crate) struct Progress {
+    started: Instant,
+    deadline: Instant,
+    report: WaitReport,
+    /// Why the last attempt failed.
+    reason: Option<String>,
+}
+
+impl Progress {
+    /// Say that the Node of a command that began at `started` runs, and begin the wait for it.
+    pub(crate) fn node_runs(started: Instant) -> Self {
+        output::hint(format_args!(
+            "running: {}; waiting for the Node to connect, for at most {BUDGET_MINUTES} min",
+            Clock(started.elapsed()),
+        ));
+        let mut progress = Self {
+            started,
+            deadline: Instant::now() + READY_BUDGET,
+            report: WaitReport::default(),
+            reason: None,
+        };
+        progress.begin_stage();
+        progress
+    }
+
+    /// Forget the last reason. The line of the new stage counts as one, so the first attempt gets
+    /// its own only if it takes longer than [`PROGRESS_INTERVAL`].
+    fn begin_stage(&mut self) {
+        self.reason = None;
+        self.report.said(UNANSWERED, self.started.elapsed());
+    }
+
+    /// Say that the Node is paired, and begin the wait for its bootstrap.
+    fn node_is_paired(&mut self) {
+        output::hint(format_args!(
+            "paired: {}; waiting until the Node is ready",
+            Clock(self.started.elapsed())
+        ));
+        self.begin_stage();
+    }
+
+    fn failed(&mut self, reason: &str) {
+        self.reason = Some(shortened(reason));
+        self.tell();
+    }
+
+    /// Print why the launch still waits, if it is time for that.
+    fn tell(&mut self) {
+        let reason = self.reason.as_deref().unwrap_or(UNANSWERED);
+        if let Some(line) = self.report.line(self.started.elapsed(), reason) {
+            output::hint(line);
+        }
+    }
+
+    /// Why the launch still waits.
+    fn last_reason(&self) -> &str {
+        self.reason.as_deref().unwrap_or(UNANSWERED)
+    }
+
+    /// Run one attempt, for no longer than the budget lasts. `None` if that is used up.
+    async fn attempt<T>(
+        &mut self,
+        attempt: impl Future<Output = T>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<T>> {
+        let mut attempt = std::pin::pin!(attempt);
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Error::UserAborted),
+                () = tokio::time::sleep_until(self.deadline) => return Ok(None),
+                done = &mut attempt => return Ok(Some(done)),
+                () = tokio::time::sleep(TELL_INTERVAL) => self.tell(),
+            }
+        }
+    }
+}
+
+/// The pause between two attempts.
+struct Pause(Duration);
+
+impl Pause {
+    async fn wait(&mut self, cancel: &CancellationToken) -> Result<()> {
+        assert!(self.0 >= POLL_MIN && self.0 <= POLL_MAX);
+        let pause = self.0;
+        self.0 = (pause * 2).min(POLL_MAX);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::UserAborted),
+            () = tokio::time::sleep(pause) => Ok(()),
+        }
+    }
+}
+
+/// Why a launch does not wait any longer. The Node keeps running.
+#[derive(Debug)]
+pub(crate) enum WaitEnd {
+    /// This host cannot go on, or the operator has interrupted it.
+    Failed(Error),
+    /// Waiting is useless or has taken too long.
+    GaveUp {
+        error: Error,
+        /// Whether `kleya node exec` can reach the Node.
+        can_examine: bool,
+    },
+}
+
+impl From<Error> for WaitEnd {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Say why the launch gave up and what can be done, and return the exit code.
+pub(crate) fn explain(error: &Error, handle: &str, can_examine: bool) -> i32 {
+    // The reason comes first, so it is not left to `main`.
+    tracing::error!(error = %error);
+    if can_examine {
+        output::hint(format_args!(
+            "see its log with: kleya node exec {handle} --ignore-readiness -- \
+             sudo tail -n 50 /var/log/cloud-init-output.log"
+        ));
+    }
+    output::hint(format_args!("end it with: kleya terminate {handle}"));
+    let code = code_for(error);
+    assert_ne!(code, 0);
+    code
+}
+
+/// Pair with the Node of `pending`, and wait until it is ready.
+pub(crate) async fn pair_and_wait(
+    cfg: &ParsedConfig,
+    store: &BindingStore,
+    pending: HostBinding,
+    provider_config: serde_json::Value,
+    alias: &str,
+    progress: &mut Progress,
+    cancel: &CancellationToken,
+) -> std::result::Result<HostBinding, WaitEnd> {
+    assert_eq!(pending.state, HostBindingState::Pending);
+    let (binding, revision) = pair(cfg, &pending, &provider_config, progress, cancel).await?;
+    store.save(&binding, Some(alias))?;
+    if revision != LOCAL_REVISION && !mismatch_allowed() {
+        return Err(WaitEnd::GaveUp {
+            error: revision_mismatch("kleyad", &binding.host_id, &revision, LOCAL_REVISION),
+            can_examine: false,
+        });
+    }
+    progress.node_is_paired();
+    wait_ready(cfg, &binding, progress, cancel).await?;
+    Ok(binding)
+}
+
+/// A connection to the local `kleyad` for a wait that says itself what it waits for.
+async fn quiet_bus(cfg: &ParsedConfig) -> Result<KleyadBus> {
+    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    bus.announces_waits = false;
+    Ok(bus)
+}
+
+/// Repeat the enrollment until it succeeds. Return the paired binding and the revision of the
+/// `kleyad` on the Node.
+async fn pair(
+    cfg: &ParsedConfig,
+    pending: &HostBinding,
+    provider_config: &serde_json::Value,
+    progress: &mut Progress,
+    cancel: &CancellationToken,
+) -> std::result::Result<(HostBinding, String), WaitEnd> {
+    let mut pause = Pause(POLL_MIN);
+    loop {
+        let Some(bus) = progress.attempt(quiet_bus(cfg), cancel).await? else {
+            return Err(never_connected(progress.last_reason()));
+        };
+        let mut bus = bus?;
+        let options = RemoteCoreOptions {
+            provider_config: Some(provider_config.clone()),
+            // `kleya node update` needs a paired Node.
+            allow_revision_mismatch: true,
+            ..RemoteCoreOptions::default()
+        };
+        let asked = bus.try_remote_core(pending.clone(), CoreFrame::Park, options);
+        let Some(answer) = progress.attempt(asked, cancel).await? else {
+            return Err(never_connected(progress.last_reason()));
+        };
+        let reason = match answer {
+            Ok(Ok(answer)) => match paired(answer) {
+                Ok(paired) => return Ok(paired),
+                Err(reason) => reason,
+            },
+            Ok(Err(failure)) => failure.reason,
+            Err(error) => error.to_string(),
+        };
+        progress.failed(&reason);
+        pause.wait(cancel).await?;
+    }
+}
+
+/// The binding and the revision in the answer of a Node that is now paired, or why it is not.
+fn paired(answer: RemoteAnswer) -> std::result::Result<(HostBinding, String), String> {
+    match (answer.binding, answer.frame) {
+        (Some(binding), _) if binding.state == HostBindingState::Paired => {
+            Ok((binding, answer.node_revision))
+        }
+        (_, CoreFrame::Error { reason, .. }) => Err(reason),
+        _ => Err("the Node answered, but it is not paired yet".into()),
+    }
+}
+
+fn never_connected(last: &str) -> WaitEnd {
+    let status = format!("the Node did not connect within {BUDGET_MINUTES} min: {last}");
+    WaitEnd::GaveUp {
+        error: Error::CloudInitFailed { status },
+        can_examine: false,
+    }
+}
+
+/// Ask the paired Node until it is ready.
+async fn wait_ready(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    progress: &mut Progress,
+    cancel: &CancellationToken,
+) -> std::result::Result<(), WaitEnd> {
+    assert_eq!(binding.state, HostBindingState::Paired);
+    let mut pause = Pause(POLL_MIN);
+    loop {
+        let opened = async {
+            let bus = quiet_bus(cfg).await.map_err(WaitEnd::Failed)?;
+            Ok(open_ready_session(bus, cfg, binding, cancel).await)
+        };
+        let opened: Option<std::result::Result<_, WaitEnd>> =
+            progress.attempt(opened, cancel).await?;
+        let refusal = match opened.transpose()? {
+            Some(Ok((mut bus, session_id, _ctrl))) => {
+                let _ = bus.close_session(&session_id).await;
+                return Ok(());
+            }
+            Some(Err(refusal)) => refusal,
+            None => return Err(never_ready(progress.last_reason().to_owned())),
+        };
+        let reason = keep_waiting(refusal)?;
+        progress.failed(&reason);
+        pause.wait(cancel).await?;
+    }
+}
+
+/// Why the Node has to be asked again, or the end of the wait if that is useless.
+fn keep_waiting(refusal: Refusal) -> std::result::Result<String, WaitEnd> {
+    match refusal {
+        Refusal::NotReady(refusal) if refusal.is_final => Err(never_ready(refusal.reason)),
+        Refusal::NotReady(refusal) => Ok(refusal.reason),
+        Refusal::Failed(Error::UserAborted) => Err(Error::UserAborted.into()),
+        Refusal::Failed(error @ Error::RevisionMismatch { .. }) => Err(WaitEnd::GaveUp {
+            error,
+            can_examine: false,
+        }),
+        Refusal::Failed(error) => Ok(error.to_string()),
+    }
+}
+
+fn never_ready(reason: String) -> WaitEnd {
+    let refusal = NotReady {
+        reason,
+        is_final: true,
+    };
+    WaitEnd::GaveUp {
+        error: Refusal::NotReady(refusal).into(),
+        can_examine: true,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const fn at(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn a_reason_is_repeated_after_a_minute() {
+        assert_eq!(LAUNCH_PROGRESS_SECONDS, 60);
+        for (seconds, repeated) in [(59, false), (60, true), (61, true)] {
+            let mut report = WaitReport::default();
+            let first = report.line(at(101), "stage 'init'");
+            assert_eq!(first.unwrap(), "waiting: 1 min 41 s; stage 'init'");
+            let second = report.line(at(101 + seconds), "stage 'init'");
+            assert_eq!(second.is_some(), repeated, "{seconds} s");
+        }
+    }
+
+    #[test]
+    fn a_new_reason_is_printed_at_once_and_alternating_ones_are_not_repeated() {
+        let mut report = WaitReport::default();
+        let mut lines = Vec::new();
+        for second in 0..120 {
+            let reason = if second % 2 == 0 { "even" } else { "odd" };
+            lines.extend(report.line(at(second), reason));
+        }
+        let expected = [
+            "waiting: 0 min 0 s; even",
+            "waiting: 0 min 1 s; odd",
+            "waiting: 1 min 0 s; even",
+            "waiting: 1 min 1 s; odd",
+        ];
+        assert_eq!(lines, expected);
+        assert_eq!(report.printed.len(), 2);
+    }
+
+    #[test]
+    fn a_reason_is_cut_at_its_limit() {
+        for (chars, shown) in [(199, 199), (200, 200), (201, 200)] {
+            assert_eq!(shortened(&"é".repeat(chars)).chars().count(), shown);
+        }
+    }
+
+    fn progress() -> Progress {
+        Progress {
+            started: Instant::now(),
+            deadline: Instant::now() + READY_BUDGET,
+            report: WaitReport::default(),
+            reason: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_cannot_hold_an_attempt_beyond_the_budget() {
+        let cancel = CancellationToken::new();
+        for (seconds, ends) in [(899, true), (900, false), (901, false)] {
+            let mut progress = progress();
+            let answer = tokio::time::sleep(at(seconds));
+            let answered = progress.attempt(answer, &cancel).await.unwrap();
+            assert_eq!(answered.is_some(), ends, "{seconds} s");
+            assert!(progress.started.elapsed() <= at(900));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_attempt_does_not_silence_the_wait() {
+        let mut progress = progress();
+        progress.failed("no answer");
+        let cancel = CancellationToken::new();
+        let long = tokio::time::sleep(at(90));
+        assert!(progress.attempt(long, &cancel).await.unwrap().is_some());
+        let last = progress.report.printed.last().unwrap();
+        assert!(last.1 >= at(60) && last.1 < at(62), "{last:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_never_answers_does_not_silence_the_wait() {
+        let cancel = CancellationToken::new();
+        let mut progress = Progress::node_runs(Instant::now());
+        for paired in [false, true] {
+            if paired {
+                progress.node_is_paired();
+            }
+            let began = progress.started.elapsed();
+            for (seconds, lines) in [(58, 0), (4, 1)] {
+                let slow = tokio::time::sleep(at(seconds));
+                assert!(progress.attempt(slow, &cancel).await.unwrap().is_some());
+                let printed = progress.report.printed.iter();
+                let later = printed.filter(|(_, time)| *time > began).count();
+                assert_eq!(later, lines, "{paired} {seconds}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_ends_an_attempt_and_a_pause() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let never = std::future::pending::<()>();
+        let attempted = progress().attempt(never, &cancel).await;
+        assert!(matches!(attempted, Err(Error::UserAborted)));
+        let paused = Pause(POLL_MIN).wait(&cancel).await;
+        assert!(matches!(paused, Err(Error::UserAborted)));
+    }
+
+    #[test]
+    fn only_a_final_refusal_or_another_version_ends_the_wait() {
+        let not_ready = |is_final| {
+            let reason = "stage 'final'".to_owned();
+            keep_waiting(Refusal::NotReady(NotReady { reason, is_final }))
+        };
+        assert_eq!(not_ready(false).unwrap(), "stage 'final'");
+        let gave_up = |end| match end {
+            WaitEnd::GaveUp { error, can_examine } => {
+                (error.to_string(), code_for(&error), can_examine)
+            }
+            WaitEnd::Failed(error) => panic!("{error}"),
+        };
+        let text = "the Node is not ready: stage 'final'".to_owned();
+        assert_eq!(gave_up(not_ready(true).unwrap_err()), (text, 8, true));
+        let mismatch = revision_mismatch("kleya-noded", "box-1", "a", "b");
+        let ended = keep_waiting(Refusal::Failed(mismatch)).unwrap_err();
+        let (_, code, can_examine) = gave_up(ended);
+        assert_eq!((code, can_examine), (74, false));
+        let lost = Error::Io(std::io::Error::other("lost"));
+        assert!(keep_waiting(Refusal::Failed(lost))
+            .unwrap()
+            .contains("lost"));
+        let aborted = keep_waiting(Refusal::Failed(Error::UserAborted));
+        assert!(matches!(aborted, Err(WaitEnd::Failed(Error::UserAborted))));
+        let text = "the Node did not connect within 15 min: no route".to_owned();
+        assert_eq!(gave_up(never_connected("no route")), (text, 8, false));
+    }
+}

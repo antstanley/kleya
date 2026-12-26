@@ -4,8 +4,8 @@
 use crate::{
     bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
-        direct_addrs_from_env, invalid_reply, is_invalid_reply, read_next_frame_from,
-        resolve_bin_dir, resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
+        invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
+        resolve_runtime_paths, KleyadBus,
     },
     cap::map_core_error,
     clap_args::{
@@ -13,7 +13,9 @@ use crate::{
         NodeKindArg, ProviderCommand,
     },
     envelope::{print_json_list, ProviderPluginStatus},
-    node_revoke,
+    launch_wait::{self, pair_and_wait, Progress, WaitEnd},
+    missing_nodes, node_revoke,
+    node_session::{mismatch_allowed, open_session_to_run, open_verified_node_session},
     node_update::{self, UpdateFiles},
     output,
     plugin::{
@@ -32,7 +34,7 @@ use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use kleya_core::{
     model::{instance::InstanceId, market::MarketKind},
     remote::{Enrollment, FILE_MAX, FRAME_MAX},
-    AlpnName, Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
+    Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
     write_frame, CoreFrame, FrameReader, HostBinding, HostBindingState, NodeKind,
@@ -49,20 +51,17 @@ use std::{
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
     net::UnixStream,
     process::Command,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
-const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_mins(15);
-const BOOTSTRAP_POLL_MIN: Duration = Duration::from_millis(200);
-const BOOTSTRAP_POLL_MAX: Duration = Duration::from_secs(2);
-const NODE_REVISION_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const COPY_BUF_BYTES: usize = 256 * 1024;
 const PIPE_CHUNK_BYTES: usize = 16 * 1024;
@@ -210,9 +209,10 @@ pub async fn run_list(
         cli.region.as_deref(),
         cli.profile.as_deref(),
     );
-    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let nodes = client.list(None, pcfg, cancel).await?;
     let _ = client.shutdown().await;
+    let missing = missing_nodes::hint(&provider, &nodes);
     if args.json {
         print_json_list(&nodes)?;
     } else {
@@ -225,6 +225,9 @@ pub async fn run_list(
                 &n.summary.as_deref().unwrap_or("-"),
             ])?;
         }
+    }
+    if let Some(missing) = missing {
+        output::hint(missing);
     }
     Ok(0)
 }
@@ -262,6 +265,7 @@ pub async fn run_launch(
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
+    let started = Instant::now();
     validate_launch_flags(args)?;
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
@@ -307,7 +311,14 @@ pub async fn run_launch(
         }
     } else {
         let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-        bus.host_info().await?.endpoint_id
+        let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
+        let info = if waits && !mismatch_allowed() {
+            // Another one would refuse every session with the Node that this launch waits for.
+            bus.require_own_revision().await?
+        } else {
+            bus.host_info().await?
+        };
+        info.endpoint_id
     };
 
     let mut enabled_capabilities: Vec<String> = cfg
@@ -391,14 +402,18 @@ pub async fn run_launch(
         .await?;
     let _ = client.shutdown().await;
 
-    let handle = running
-        .name
-        .as_deref()
-        .unwrap_or_else(|| running.node_id.as_str());
-    // The Node is set up whether or not anybody reads this.
-    let shown = output::line(format_args!("ready: id={} name={handle}", running.node_id));
-
+    let started = Started {
+        node: &running,
+        handle: running
+            .name
+            .as_deref()
+            .unwrap_or_else(|| running.node_id.as_str()),
+        since: started,
+    };
     if enrollment == Enrollment::Fingerprint {
+        let handle = started.handle;
+        // The hints are shown whether or not anybody reads this.
+        let shown = started.say("running");
         output::hint(
             "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
         );
@@ -409,73 +424,121 @@ pub async fn run_launch(
         return Ok(0);
     }
     if args.no_wait_bootstrap {
-        shown?;
-        output::line(format_args!("connect with: kleya connect {handle}"))?;
+        started.say("running")?;
+        started.say_how_to_connect()?;
         return Ok(0);
     }
-
-    let status = finish_launch_bootstrap(
-        args,
-        cfg,
-        &store,
-        pending,
-        pcfg,
-        handle,
-        machine_bytes.as_deref(),
-        job_bundle.as_ref(),
-        cancel,
-    )
-    .await?;
-    if status == 0 {
-        shown?;
-    }
-    Ok(status)
+    let setup = Setup {
+        machine: machine_bytes.as_deref(),
+        job: job_bundle.as_ref(),
+    };
+    finish_launch_bootstrap(args, cfg, &store, pending, pcfg, &started, &setup, cancel).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A Node that this command has launched and that now runs.
+struct Started<'a> {
+    node: &'a ProviderNode,
+    /// How the operator names it.
+    handle: &'a str,
+    /// When the command began.
+    since: Instant,
+}
+
+impl Started<'_> {
+    /// Print the line that scripts read.
+    fn say(&self, state: &str) -> Result<()> {
+        let (id, name) = (&self.node.node_id, self.handle);
+        output::line(format_args!("{state}: id={id} name={name}"))
+    }
+
+    fn say_how_to_connect(&self) -> Result<()> {
+        output::line(format_args!("connect with: kleya connect {}", self.handle))
+    }
+}
+
+/// What a new Node gets when it is ready, apart from a Space.
+struct Setup<'a> {
+    machine: Option<&'a [u8]>,
+    job: Option<&'a (Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// Wait until the Node is ready, say so and set it up.
+#[allow(clippy::too_many_arguments)] // Each comes from another part of the command.
 async fn finish_launch_bootstrap(
     args: &LaunchArgs,
     cfg: &ParsedConfig,
     store: &BindingStore,
     pending: HostBinding,
     pcfg: serde_json::Value,
-    handle: &str,
-    machine_bytes: Option<&[u8]>,
-    job_bundle: Option<&(Vec<u8>, Option<Vec<u8>>)>,
+    started: &Started<'_>,
+    setup: &Setup<'_>,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let deadline = Instant::now() + BOOTSTRAP_READY_BUDGET;
     let host_id = pending.host_id.clone();
-    let binding =
-        enroll_and_wait_node_ready(cfg, store, pending, pcfg, Some(handle), deadline, cancel)
-            .await
-            .map_err(|e| map_launch_wait_cancel(e, &host_id))?;
+    let mut progress = Progress::node_runs(started.since);
+    let handle = started.handle;
+    let waited = pair_and_wait(cfg, store, pending, pcfg, handle, &mut progress, cancel).await;
+    let binding = match waited {
+        Ok(binding) => binding,
+        Err(WaitEnd::Failed(e)) => return Err(map_launch_wait_cancel(e, &host_id)),
+        Err(WaitEnd::GaveUp { error, can_examine }) => {
+            return Ok(launch_wait::explain(&error, handle, can_examine));
+        }
+    };
+    // The Node is set up whether or not anybody reads this.
+    let shown = started.say("ready");
+    let status = set_up_node(args, cfg, &binding, setup, cancel).await?;
+    if status != 0 {
+        return Ok(status);
+    }
+    shown?;
+    if !args.connect {
+        started.say_how_to_connect()?;
+    }
+    Ok(0)
+}
 
+/// Attach the Space, apply the machine settings, run the job and open the shell that `args` ask
+/// for, and return the exit code.
+async fn set_up_node(
+    args: &LaunchArgs,
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    setup: &Setup<'_>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    assert_eq!(binding.state, HostBindingState::Paired);
     if let Some(space_name) = args.space.as_deref() {
+        output::hint(format_args!("attaching space '{space_name}'"));
         let mode = to_space_lease_mode(args.lease_mode.unwrap_or(LeaseModeArg::Strict));
         let scope = Scope::to_enter(args.ws.as_deref(), args.shared_write)?;
         let mut options = AttachOptions::to_enter(scope, args.site.clone());
         options.lease_mode = Some(mode);
-        space::attach_new_node(cfg, space_name, &binding, &options, cancel).await?;
+        space::attach_new_node(cfg, space_name, binding, &options, cancel).await?;
     }
-    if let Some(bytes) = machine_bytes {
-        run_node_configure(cfg, &binding, bytes, cancel).await?;
+    if let Some(bytes) = setup.machine {
+        output::hint("applying machine settings");
+        run_node_configure(cfg, binding, bytes, cancel).await?;
     }
-    if let Some((job_bytes, script_bytes)) = job_bundle {
-        let status =
-            run_node_apply(cfg, &binding, job_bytes, script_bytes.as_deref(), cancel).await?;
+    if let Some((job_bytes, script_bytes)) = setup.job {
+        output::hint("running the job");
+        let script = script_bytes.as_deref();
+        let status = run_node_apply(cfg, binding, job_bytes, script, cancel).await?;
         if status != 0 {
             return Ok(status);
         }
     }
     if args.connect {
         let Some(space) = args.space.as_deref() else {
-            return run_node_shell(cfg, &binding, cancel).await;
+            return run_node_shell(cfg, binding, false, cancel).await;
         };
         let shell = space::enter::remote_argv(space, args.ws.as_deref(), &[])?;
-        return run_node_exec(cfg, &binding, shell, true, cancel).await;
+        let mode = RunMode {
+            pty: true,
+            ignore_readiness: false,
+        };
+        return run_node_exec(cfg, binding, shell, mode, cancel).await;
     }
-    output::line(format_args!("connect with: kleya connect {handle}"))?;
     Ok(0)
 }
 
@@ -491,83 +554,6 @@ fn map_launch_wait_cancel(err: Error, host_id: &str) -> Error {
     }
 }
 
-async fn enroll_and_wait_node_ready(
-    cfg: &ParsedConfig,
-    store: &BindingStore,
-    mut binding: HostBinding,
-    pcfg: serde_json::Value,
-    alias: Option<&str>,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> Result<HostBinding> {
-    let mut backoff = BOOTSTRAP_POLL_MIN;
-    let paths = resolve_runtime_paths()?;
-    while binding.state == HostBindingState::Pending {
-        if cancel.is_cancelled() {
-            return Err(Error::UserAborted);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::CloudInitFailed {
-                status: "timed out waiting for Node kleya/core/1 enrollment".into(),
-            });
-        }
-        let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-        let opts = RemoteCoreOptions {
-            provider_config: Some(pcfg.clone()),
-            ..RemoteCoreOptions::default()
-        };
-        let fut = bus.remote_core_with_options(binding.clone(), CoreFrame::ListCapabilities, opts);
-        let attempt = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(Error::UserAborted),
-            res = fut => res,
-        };
-        match attempt {
-            Ok((Some(updated), _)) if updated.state == HostBindingState::Paired => {
-                store.save(&updated, alias)?;
-                binding = updated;
-                break;
-            }
-            Err(e @ Error::PluginFailed { .. }) => return Err(e),
-            _ => {
-                sleep_cancellable(backoff, cancel).await?;
-                backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
-            }
-        }
-    }
-
-    backoff = BOOTSTRAP_POLL_MIN;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(Error::UserAborted);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::CloudInitFailed {
-                status: "timed out waiting for Node bootstrap readiness".into(),
-            });
-        }
-        match open_verified_node_session(cfg, &binding, cancel).await {
-            Ok((mut bus, session_id, _ctrl)) => {
-                let _ = bus.close_session(&session_id).await;
-                return Ok(binding);
-            }
-            Err(Error::UserAborted) => return Err(Error::UserAborted),
-            Err(_) => {
-                sleep_cancellable(backoff, cancel).await?;
-                backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
-            }
-        }
-    }
-}
-
-async fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> Result<()> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::UserAborted),
-        () = tokio::time::sleep(duration) => Ok(()),
-    }
-}
-
 /// Dispatch `kleya connect HANDLE`.
 pub async fn run_connect(
     args: &ConnectArgs,
@@ -576,7 +562,7 @@ pub async fn run_connect(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let binding = resolve_binding_for_handle(&args.handle, cli, cfg, cancel).await?;
-    run_node_shell(cfg, &binding, cancel).await
+    run_node_shell(cfg, &binding, args.ignore_readiness, cancel).await
 }
 
 /// Dispatch `kleya node <subcommand>`.
@@ -618,10 +604,18 @@ pub async fn run_node(
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref(), cancel).await
         }
-        NodeCommand::Exec { handle, argv } => {
+        NodeCommand::Exec {
+            handle,
+            ignore_readiness,
+            argv,
+        } => {
             let argv = RemoteArgv::new(argv)?;
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            run_node_exec(cfg, &binding, argv, false, cancel).await
+            let mode = RunMode {
+                ignore_readiness,
+                ..RunMode::default()
+            };
+            run_node_exec(cfg, &binding, argv, mode, cancel).await
         }
         NodeCommand::Harness {
             handle,
@@ -643,7 +637,11 @@ pub async fn run_node(
                 let node = (handle.as_str(), &binding);
                 space::enter_on_node(cfg, space_name, node, &options, cancel).await?;
             }
-            run_node_exec(cfg, &binding, argv, pty, cancel).await
+            let mode = RunMode {
+                pty,
+                ..RunMode::default()
+            };
+            run_node_exec(cfg, &binding, argv, mode, cancel).await
         }
         NodeCommand::Terminal {
             handle,
@@ -782,160 +780,6 @@ async fn run_node_enroll(
     Ok(0)
 }
 
-async fn ensure_paired_for_node_session(
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    bus: &mut KleyadBus,
-    cancel: &CancellationToken,
-) -> Result<HostBinding> {
-    refuse_revoked(binding)?;
-    let provider_config = if binding.state == HostBindingState::Pending {
-        if binding.enrollment != Enrollment::Secret {
-            return Err(Error::ConfigInvalid {
-                reason: format!(
-                    "node '{}' is pending fingerprint enrollment; run: \
-                     kleya node enroll {} --fingerprint <64-HEX>",
-                    binding.host_id, binding.host_id
-                ),
-            });
-        }
-        Some(build_provider_config(cfg, &binding.provider, None, None))
-    } else {
-        None
-    };
-    let opts = RemoteCoreOptions {
-        provider_config,
-        ..RemoteCoreOptions::default()
-    };
-
-    let (updated, reply) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = bus.remote_core_with_options(binding.clone(), CoreFrame::Park, opts) => res?,
-    };
-    if let CoreFrame::Error { code, reason } = reply {
-        return Err(map_core_error(code, &reason));
-    }
-    let current = if let Some(b) = updated {
-        if &b != binding {
-            if let Ok(store) = BindingStore::open_default() {
-                let _ = store.save(&b, None);
-            }
-        }
-        b
-    } else {
-        binding.clone()
-    };
-    if current.state != HostBindingState::Paired {
-        return Err(Error::ConfigInvalid {
-            reason: format!("node '{}' is not paired yet", current.host_id),
-        });
-    }
-    Ok(current)
-}
-
-async fn exchange_node_revision(ctrl: &mut UnixStream) -> Result<()> {
-    tokio::time::timeout(NODE_REVISION_TIMEOUT, async {
-        let len = u8::try_from(LOCAL_REVISION.len())
-            .map_err(|_| Error::Io(io::Error::other("invalid local revision length")))?;
-        let mut header = Vec::with_capacity(1 + LOCAL_REVISION.len());
-        header.push(len);
-        header.extend_from_slice(LOCAL_REVISION.as_bytes());
-        ctrl.write_all(&header).await?;
-        ctrl.flush().await?;
-
-        let peer_len = usize::from(ctrl.read_u8().await?);
-        if peer_len == 0 || peer_len > 64 {
-            return Err(Error::Io(io::Error::other(
-                "invalid remote kleya-noded revision header",
-            )));
-        }
-        let mut buf = vec![0u8; peer_len];
-        ctrl.read_exact(&mut buf).await?;
-        if !buf.iter().all(u8::is_ascii_graphic) {
-            return Err(Error::Io(io::Error::other(
-                "non-ASCII remote kleya-noded revision header",
-            )));
-        }
-        let peer_rev = String::from_utf8(buf)
-            .map_err(|_| Error::Io(io::Error::other("invalid UTF-8 revision")))?;
-        let allow_mismatch =
-            std::env::var_os("KLEYA_ALLOW_REVISION_MISMATCH").is_some_and(|v| v == "1");
-        if peer_rev != LOCAL_REVISION && !allow_mismatch {
-            return Err(Error::Io(io::Error::other(format!(
-                "kleya-noded revision mismatch (local={LOCAL_REVISION}, remote={peer_rev}); \
-                 run: kleya node update <HANDLE>"
-            ))));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| Error::Io(io::Error::other("kleya-noded revision handshake timed out")))?
-}
-
-async fn open_verified_node_session(
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    cancel: &CancellationToken,
-) -> Result<(KleyadBus, String, UnixStream)> {
-    let paths = resolve_runtime_paths()?;
-    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-    let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus, cancel).await?;
-    let peer = active_binding
-        .node_endpoint
-        .clone()
-        .ok_or_else(|| Error::ConfigInvalid {
-            reason: format!("node '{}' is not paired yet", active_binding.host_id),
-        })?;
-    let session = bus
-        .dial_peer(
-            peer,
-            AlpnName::node_v1(),
-            None,
-            None,
-            direct_addrs_from_env(),
-        )
-        .await?;
-    if let (Some(actual_pqc), Some(expected_pqc)) =
-        (&session.verified_peer_pqc, &active_binding.node_pqc)
-    {
-        if actual_pqc != expected_pqc {
-            let _ = bus.close_session(&session.session_id).await;
-            return Err(Error::ConfigInvalid {
-                reason: "remote Node ML-DSA-65 identity does not match pinned HostBinding".into(),
-            });
-        }
-    }
-    let (_stream_id, _token, mut ctrl) = bus
-        .open_and_claim_stream(&session.session_id, StreamDirection::Bi, None)
-        .await?;
-    if let Err(e) = exchange_node_revision(&mut ctrl).await {
-        let _ = bus.close_session(&session.session_id).await;
-        return Err(e);
-    }
-    write_frame(&mut ctrl, &NodeFrame::Check).await?;
-    match read_frame_cancellable(&mut ctrl, cancel).await {
-        Ok(NodeFrame::Ready { ready: true }) => Ok((bus, session.session_id, ctrl)),
-        Ok(NodeFrame::Ready { ready: false }) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(Error::CloudInitFailed {
-                status: "node readiness probe reported not ready".into(),
-            })
-        }
-        Ok(other) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(Error::Io(io::Error::other(format!(
-                "unexpected readiness frame from kleya-noded: {}",
-                other.kind()
-            ))))
-        }
-        Err(e) => {
-            let _ = bus.close_session(&session.session_id).await;
-            Err(e)
-        }
-    }
-}
-
 fn zstd_reader<'a, R: AsyncRead + Unpin + Send + 'a>(
     stream: R,
     zstd: bool,
@@ -1057,6 +901,7 @@ async fn run_node_configure(
         request: NodeRequest::Configure {
             document: Payload::from_bytes(machine_bytes)?,
         },
+        ignore_readiness: false,
     };
     write_frame(&mut ctrl, &start).await?;
     let (_, _, mut stream) = bus
@@ -1098,6 +943,7 @@ async fn run_node_apply(
             document: Payload::from_bytes(job_bytes)?,
             script: script_payload,
         },
+        ignore_readiness: false,
     };
     write_frame(&mut ctrl, &start).await?;
 
@@ -1170,40 +1016,57 @@ async fn run_node_apply(
 async fn run_node_shell(
     cfg: &ParsedConfig,
     binding: &HostBinding,
+    ignore_readiness: bool,
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let size = terminal_dimensions()?;
     let term = std::env::var("TERM").ok();
+    let session = open_session_to_run(cfg, binding, ignore_readiness, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = session;
+    // Until here an interrupt ends the command, and lines for the operator begin at the left.
     let _raw = RawTerminal::enter()?;
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
     let op_id = random_digest()?;
     write_frame(
         &mut ctrl,
         &NodeFrame::Start {
             id: op_id.as_str().to_owned(),
             request: NodeRequest::Shell { size, term },
+            ignore_readiness,
         },
     )
     .await?;
     pump_interactive_session(&mut bus, &session_id, &mut ctrl, true, false, cancel).await
 }
 
+/// How a program runs on a Node.
+#[derive(Debug, Clone, Copy, Default)]
+struct RunMode {
+    /// On a terminal, with one stream for its output.
+    pty: bool,
+    /// Although the Node is not ready.
+    ignore_readiness: bool,
+}
+
 async fn run_node_exec(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     argv: RemoteArgv,
-    pty: bool,
+    mode: RunMode,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let (size, term, _raw) = if pty {
-        let s = terminal_dimensions()?;
-        let t = std::env::var("TERM").ok();
-        (Some(s), t, Some(RawTerminal::enter()?))
+    let RunMode {
+        pty,
+        ignore_readiness,
+    } = mode;
+    let (size, term) = if pty {
+        (Some(terminal_dimensions()?), std::env::var("TERM").ok())
     } else {
-        (None, None, None)
+        (None, None)
     };
     let zstd = !pty && std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let session = open_session_to_run(cfg, binding, ignore_readiness, cancel).await?;
+    let (mut bus, session_id, mut ctrl) = session;
+    let _raw = pty.then(RawTerminal::enter).transpose()?;
     let op_id = random_digest()?;
     write_frame(
         &mut ctrl,
@@ -1215,6 +1078,7 @@ async fn run_node_exec(
                 term,
                 zstd,
             },
+            ignore_readiness,
         },
     )
     .await?;
@@ -1330,6 +1194,7 @@ async fn run_remote_terminal(
         &NodeFrame::Start {
             id: op_id.as_str().to_owned(),
             request: NodeRequest::Terminal { argv },
+            ignore_readiness: false,
         },
     )
     .await?;
@@ -1586,6 +1451,7 @@ async fn download_file(
                 resume: resume_sum,
                 zstd,
             },
+            ignore_readiness: false,
         },
     )
     .await?;
@@ -1743,6 +1609,7 @@ async fn upload_file(
                 force,
                 zstd,
             },
+            ignore_readiness: false,
         },
     )
     .await?;
@@ -1829,7 +1696,7 @@ async fn read_next_node_frame(
     Ok(frame)
 }
 
-async fn read_frame_cancellable(
+pub(crate) async fn read_frame_cancellable(
     ctrl: &mut UnixStream,
     cancel: &CancellationToken,
 ) -> Result<NodeFrame> {

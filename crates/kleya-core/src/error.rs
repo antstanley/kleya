@@ -60,8 +60,8 @@ pub enum Error {
     #[error("bootstrap template render failed: {reason}")]
     BootstrapRender { reason: String },
 
-    /// Node readiness / bootstrap failed or timed out.
-    #[error("bootstrap readiness failed: {status}")]
+    /// The Node is not ready, or did not become so in time. The status says why.
+    #[error("{status}")]
     CloudInitFailed { status: String },
 
     /// User declined a confirmation or consent prompt without `--yes`.
@@ -91,6 +91,11 @@ pub enum Error {
          ({reason}); to tell it again, run: kleya node revoke {node}"
     )]
     RevokeNotAcknowledged { node: String, reason: String },
+
+    /// A daemon on a Node has another build revision than this host. The reason names both and the
+    /// command that helps.
+    #[error("{reason}")]
+    RevisionMismatch { reason: String },
 
     /// Out-of-process provider or capability plugin returned a structured failure.
     #[error("plugin {plugin} failed ({code}): {message}")]
