@@ -46,7 +46,7 @@ pub(super) struct Teardown {
 
 impl Teardown {
     /// Whether the Space ends although some of its edits are in the local store only.
-    const fn accepts_unflushed(self) -> bool {
+    pub(super) const fn accepts_unflushed(self) -> bool {
         self.force || self.offline || self.discard
     }
 }
@@ -220,6 +220,10 @@ impl SpaceDaemon {
         };
         let settled = attached.left_out_and_stored().unwrap_or_default();
         attached.vfs.flights().close();
+        if let Some(copy) = &attached.copy {
+            // Its files stay, and nothing reads them until the Space is attached again.
+            copy.abandon();
+        }
         if let Some(server) = &attached.nfs {
             server.refuse_reads();
         }
@@ -331,7 +335,7 @@ impl SpaceDaemon {
     }
 
     pub(super) async fn handle_unmount(&self, teardown: Teardown) -> Result<SpaceIpcResponse> {
-        let durability = self.tear_down(teardown).await?;
+        let durability = self.tear_down(teardown, false).await?;
         Ok(SpaceIpcResponse::Unmounted {
             store_retained: self.store_dir.has_store(),
             durability,
@@ -349,24 +353,21 @@ impl SpaceDaemon {
         };
         // What programs have written before the end of a grant has the time that is left for it.
         self.evict_ended_grant_if_needed().await;
-        self.tear_down(teardown).await.map(drop)
+        self.tear_down(teardown, true).await.map(drop)
     }
 
     /// End the Space on this host. Returns what then exists here only, if this daemon can tell.
     ///
-    /// While workspaces are flushed, the state is not locked. The grant may end meanwhile.
-    async fn tear_down(&self, teardown: Teardown) -> Result<Option<DurabilityStatus>> {
+    /// While workspaces are flushed, the state is not locked. The grant may end meanwhile. If the
+    /// daemon is `exiting`, it ends the Space even if files of a local copy are left.
+    async fn tear_down(
+        &self,
+        teardown: Teardown,
+        exiting: bool,
+    ) -> Result<Option<DurabilityStatus>> {
         let _alone = self.teardown.lock().await;
         let goes_on = teardown.force || teardown.discard;
-        if teardown.offline {
-            self.flushes.stop().await;
-        } else if let Err(error) = self.publish_before_unmount().await {
-            self.flushes.wanted.notify_one();
-            if !goes_on {
-                return Err(error);
-            }
-            warn!(%error, "contributions are not stored before the unmount");
-        }
+        self.store_before_unmount(teardown).await?;
         let revoked = {
             let mut state = self.state.lock().await;
             let revoked = match &mut state.space {
@@ -385,11 +386,18 @@ impl SpaceDaemon {
             self.mesh.send_last_announcements().await;
             stored
         };
+        let mut left = Ok(());
+        if stored.is_ok() || goes_on {
+            self.flushes.stop().await;
+            // The state is not locked, because this can take as long as copying in.
+            left = self.end_copy(teardown).await;
+        }
         let mut state = self.state.lock().await;
-        let ended = match stored {
-            Err(err) if !goes_on => Err(err),
-            stored => {
-                if let Err(err) = stored {
+        let ended = match (stored, left) {
+            (Err(err), _) if !goes_on => Err(err),
+            (_, Err(err)) if !exiting => Err(err),
+            (stored, left) => {
+                for err in [stored, left].into_iter().filter_map(Result::err) {
                     warn!(error = %err, "the teardown goes on without storing every edit");
                 }
                 self.flushes.stop().await;
@@ -398,9 +406,33 @@ impl SpaceDaemon {
         };
         if ended.is_err() {
             state.closing = false;
+            drop(state);
+            self.go_on_with_copy().await;
             self.flushes.wanted.notify_one();
         }
         ended
+    }
+
+    /// Store what can only be stored, or be read, while programs still have the Space. Fails only
+    /// if the teardown must not go on. Then nothing has changed for them.
+    async fn store_before_unmount(&self, teardown: Teardown) -> Result<()> {
+        if teardown.offline {
+            self.flushes.stop().await;
+        }
+        let mut stored = self.store_copy_edits(teardown).await;
+        if stored.is_ok() && !teardown.offline {
+            stored = self.publish_before_unmount().await;
+        }
+        let Err(error) = stored else {
+            return Ok(());
+        };
+        self.flushes.wanted.notify_one();
+        if !(teardown.force || teardown.discard) {
+            self.go_on_with_copy().await;
+            return Err(error);
+        }
+        warn!(%error, "not everything is stored before the unmount");
+        Ok(())
     }
 
     /// Step 5: give up the keys, and delete or keep the local store.
@@ -462,6 +494,10 @@ impl SpaceDaemon {
         if let Err(err) = attached.local.seal() {
             warn!(error = %err, "the local store stays marked as having unflushed edits");
         }
+        if self.has_copy_files() {
+            // They may differ from what the store has.
+            attached.local.note_unflushed();
+        }
         if let Some(RevokedServer { server, since }) = revoked {
             tokio::time::sleep_until(since + REVOKE_DRAIN).await;
             server.shutdown().await;
@@ -482,7 +518,9 @@ impl SpaceDaemon {
         teardown: Teardown,
     ) {
         assert!(local.store().is_locked());
-        let must_retain = durability.is_none_or(|durability| durability.must_retain);
+        // Only the store says which files of a copy that is left are stored.
+        let must_retain =
+            durability.is_none_or(|durability| durability.must_retain) || self.has_copy_files();
         let path = self.store_dir.path();
         let path = path.display();
         if teardown.discard || !must_retain {

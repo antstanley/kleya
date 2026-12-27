@@ -68,8 +68,12 @@ pub struct Report {
     pub problems: CopyProblems,
     /// Names that have changed in the store.
     pub edits: u64,
-    /// The first of them, relative to the Space.
-    pub first_edit: Option<String>,
+    /// The first edit of each tree that has any, relative to the Space.
+    pub edited: BTreeMap<DiskTree, String>,
+    /// The trees that it has read.
+    pub trees: BTreeSet<DiskTree>,
+    /// The problems of each tree that has any.
+    pub problems_of: BTreeMap<DiskTree, CopyProblems>,
     /// Whether the store has the state of Git that this pass has seen. If not, it did not keep
     /// still, or an object is missing, and the store has that of an earlier pass.
     pub has_git_state: bool,
@@ -411,9 +415,11 @@ impl<'c> Pass<'c> {
             tree.second.keep_elsewhere([there]);
         }
         self.report.edits += done.edited.len() as u64;
-        if let (None, Some(path)) = (&self.report.first_edit, done.edited.first()) {
-            let path = format!("{}/{path}", self.trees[tree].tree.path());
-            self.report.first_edit = Some(path);
+        if let Some(path) = done.edited.first() {
+            let tree = &self.trees[tree].tree;
+            let path = || format!("{}/{path}", tree.path());
+            let edited = &mut self.report.edited;
+            edited.entry(tree.clone()).or_insert_with(path);
         }
         Ok(())
     }
@@ -490,6 +496,7 @@ impl<'c> Pass<'c> {
 
     fn end(self) -> (Report, PassOrder) {
         let mut report = self.report;
+        report.trees = self.trees.iter().map(|of| of.tree.clone()).collect();
         let mut problems = self.problems;
         for of in &self.trees {
             // The first listing says nothing any more once there was a second.
@@ -508,7 +515,16 @@ impl<'c> Pass<'c> {
             problems.extend(git.problems);
         }
         for (path, reason) in problems {
-            report.problems.add(CopyProblem { path, reason });
+            let problem = CopyProblem { path, reason };
+            let tree = self.trees.iter().map(|of| &of.tree).find(|tree| {
+                let rest = problem.path.strip_prefix(&tree.path());
+                rest.is_some_and(|rest| rest.starts_with('/'))
+            });
+            if let Some(tree) = tree {
+                let of = report.problems_of.entry(tree.clone()).or_default();
+                of.add(problem.clone());
+            }
+            report.problems.add(problem);
         }
         self.paces.prune();
         (report, self.order)

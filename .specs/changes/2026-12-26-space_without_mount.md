@@ -113,15 +113,15 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > The root has mode `0500`, so no other user but root can read anything. `ws/`, `repo/`, and everything in `shared/` have no write permission either (`0555`, `0444`). Git therefore cannot add a worktree in `ws/` that nobody would store, and a program that writes to `shared/` gets `EACCES`. The daemon gives itself the permission for the moment of a change there. These modes stop mistakes. They do not stop root, or a program of the same user that changes them. `status` names files that have appeared where nothing is stored.
 >
-> **The record of the copy.** `<state_dir>/<space>/copy.json` ([`LocalCopyRecord`](canonical-types.schema.json)) has the path of the copy, its `copy-id`, and the `boot_id` of the kernel under which it was made. It is written before the first file and removed after the last one. It is not encrypted, so that a daemon without a key can say where files are and `unmount --discard` can delete them. The daemon reads, changes and deletes files only in a directory whose `copy-id` is the one in the record.
+> **The record of the copy.** `<state_dir>/<space>/copy.json` ([`LocalCopyRecord`](canonical-types.schema.json)) has the path of the copy, its `copy-id`, and the `boot_id` of the kernel under which it was made. It is written before the first file and removed after the last one. It is not encrypted, so that a daemon without a key can say where files are and `unmount --discard` can delete them. It stays in `<state_dir>` also if [`store_dir`](05-loopback-nfs-and-recovery.md#place-of-the-local-store) has the local store elsewhere, so that it is found while that disk is not there. The daemon reads, changes and deletes files only in a directory whose `copy-id` is the one in the record.
 >
-> The directory must be empty or be the copy in the record. It must be on ext4, XFS, or an overlay file system that is not mounted `volatile`. Others are refused with `Validation`: on `tmpfs`, on network file systems and with `volatile`, the daemon could miss changes ([Changes without a new time](#changes-without-a-new-time)).
+> The directory must be empty or be the copy in the record. It must not be inside the local copy of any Space, whose passes would store its files for everybody who reads that Space. For the same reason it must neither contain the place of the local store nor lie in it, and no place of a store may be chosen in a copy. Links on the paths are resolved first. It must be on ext4, XFS, or an overlay file system that is not mounted `volatile`. Others are refused with `Validation`: on `tmpfs`, on network file systems and with `volatile`, the daemon could miss changes ([Changes without a new time](#changes-without-a-new-time)).
 >
 > ---
 >
 > ## Copying in
 >
-> **Whole, not on demand.** Without a file system of its own the daemon does not learn that a program opens a file. So everything is copied before a program starts: first `repo/`, then the workspace. The listings give the size in advance. If the volume would then have less than the [reserve](03-sparse-storage-and-s3.md#local-cache-reclamation) left, or if there were more than `COPY_FILES_MAX` files, the attach fails with `Validation` and both numbers, and nothing is written. The limit on files applies only here. A partial or shallow clone would make the repository smaller, but [such a repository cannot be shared](02-namespace-and-vcs.md#contributions). A repository that is too large needs a Node with a larger disk or one that can mount.
+> **Whole, not on demand.** Without a file system of its own the daemon does not learn that a program opens a file. So everything is copied before a program starts: first `repo/`, then the workspace. The listings give the size in advance. If the volume would then have less than the [reserve](03-sparse-storage-and-s3.md#local-cache-reclamation) left, or if there were more than `COPY_FILES_MAX` files, copying in fails with both numbers, and nothing is written. The limit on files applies only here. A partial or shallow clone would make the repository smaller, but [such a repository cannot be shared](02-namespace-and-vcs.md#contributions). A repository that is too large needs a Node with a larger disk or one that can mount.
 >
 > **Each tree has a state in the local store.** The trees are `repo/` and each `ws/<ws>/`. The state says where a tree is and what its files mean, also after a crash:
 >
@@ -145,7 +145,7 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > **A further workspace** is copied in while programs use the others. Branches that come with it are only created. One that exists on the disk with another value is treated as [changed by both](02-namespace-and-vcs.md#contributions), so no branch moves that a program uses.
 >
-> **After a failure or a stop.** A bucket that does not answer is tried again every `COPY_FETCH_RETRY_MS` until the grant ends. Any other failure, such as a full disk, removes `.kleya/new/`, and a tree that was already renamed but could not be noted as `placed`, gives the lease back as a [failed attach](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) does, and appears in `status`. What a killed daemon has left stays unread until the Space is attached again. No path of a workspace ever shows part of it, and the bucket is unchanged.
+> **After a failure or a stop.** A bucket that does not answer is asked again every `COPY_FETCH_RETRY_MS` until the grant ends, and `status` says why the workspace is not there yet. Any other failure, such as a full disk, removes `.kleya/new/`, and a tree that was already renamed but could not be noted as `placed`, gives the lease back as a [failed attach](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) does, and appears in `status`, which names the workspace under `failed`. A workspace whose edits are in a store that was kept is not given back. What a killed daemon has left stays unread until the Space is attached again. No path of a workspace ever shows part of it, and the bucket is unchanged.
 >
 > Git finds other inode numbers and change times than its index has, so the first `git status` reads every file once. The files keep their modification times, so build tools that compare them work.
 >
@@ -211,7 +211,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | A socket, a pipe or a device. It has no content | Succeed and name it on stderr |
 > | `.jj/` that a program has made here, a name that is not UTF-8, a submodule whose name ends in `.lock`, a file over `FILE_BYTES_MAX`, a path with more than 128 names, which a mount refuses too, a file or directory that the daemon's user cannot read, another file system that is mounted there | Exit `74` and name it, because content would be lost |
 >
-> **A full disk.** The copy and the local store share a volume, and programs do not see the store's reserve. If the store finds no room, it gives up cached chunks and the extents of flushed files [as under a mount](03-sparse-storage-and-s3.md#flushed-files-and-their-extents). If that is not enough, the pass ends, `status` shows the copy as `failing`, and the edits stay in their files until a later pass has room. Nothing is deleted from the store or the disk. An edit needs its size a second time until it is flushed, so a workspace should not fill more than half of what is free after copying in.
+> **A full disk.** The copy and the local store share a volume unless `store_dir` names another one, and programs do not see the store's reserve. If the store finds no room, it gives up cached chunks and the extents of flushed files [as under a mount](03-sparse-storage-and-s3.md#flushed-files-and-their-extents). If that is not enough, the pass ends, `status` shows the copy as `failing`, and the edits stay in their files until a later pass has room. Nothing is deleted from the store or the disk. An edit needs its size a second time until it is flushed, so a workspace should not fill more than half of what is free after copying in.
 >
 > ### Changes without a new time
 >
@@ -326,8 +326,8 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > `kleya space unmount`, `ws release`, the end of a grant and a stop signal end a copy, or one workspace of it. On a copy, these steps take the place of steps 1 and 2 of [every teardown](05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry):
 >
-> 1. Run a pass and flush. `unmount --offline` and the end of a grant do not flush.
-> 2. Run a second pass. If it finds an edit, a program is still writing. `unmount` and `ws release` without `--force`, `--offline` or `--discard` then exit `74` like for a busy mountpoint and name the file, and nothing has changed. In all other cases the edit is in the store now, and is flushed if there is a grant.
+> 1. Run a pass and flush. If the pass could not store a file with content, or the Git state, `unmount` and `ws release` without `--force`, `--offline` or `--discard` exit `74` with its name, and nothing has changed. `unmount --offline` and the end of a grant do not flush.
+> 2. Run a second pass. If it finds an edit, a program is still writing. `unmount` and `ws release` without `--force`, `--offline` or `--discard` then exit `74` like for a busy mountpoint and name the file, and nothing has changed. In all other cases the edit is in the store now, and is flushed if there is a grant. No other pass begins after this one, also not for a `ws flush`, which then exits `74`: an edit that is stored after the last flush of its workspace would be released as if it were in the bucket.
 > 3. Release the workspaces, or keep the [local store](05-loopback-nfs-and-recovery.md#retained-local-store), as for a mount. If this fails, the copy stays as it is.
 > 4. Note the trees as `ended` and rename them to `.kleya/ended/`, so that no new program finds them. No pass reads them any more.
 > 5. Delete each file whose state is the one that the store has noted. An [unsettled](#changes-without-a-new-time) file can have changed without a new time, so it is compared with the store first. A directory whose mode shuts out its owner is opened for that. Then delete what passes skip (ignored directories, sockets, and lock and unfinished files of Git), then `shared/`, and `copy.json` last. This includes `ws/.quarantine/`. When one workspace of several ends, only its tree and `worktrees/<ws>/` go.
@@ -349,9 +349,9 @@ Links in the quoted text resolve from the page that it goes to.
 > 3. Keep every other file there, and name it in `status` as `kept`. It is an edit that no pass had seen, or an older version. The user decides, and nothing is lost either way.
 > 4. Write a new record, and copy the trees in anew from the store, with all edits that it has.
 >
-> Until then `status` works without a key: it says that the store is kept, that `flushed` is false, and where the files are.
+> Until then `status` works without a key and without a daemon: it says that the store is kept, that `flushed` is false, and where the files are.
 >
-> A `copy.json` without a store is what somebody has left who deleted the store by hand. Nothing says which files are stored, so the attach fails with `Validation` and names the directory. `unmount --discard` deletes it.
+> A `copy.json` without a store is what somebody has left who deleted the store by hand. Nothing says which files are stored, so the attach fails with `Validation` and names the directory. `unmount --discard` deletes it. The reverse is refused too, with a mount and with a copy: a store that notes the files of a copy which no `copy.json` names. Nothing would keep what it notes in step with the files.
 >
 > ---
 >
@@ -448,6 +448,8 @@ Becomes:
 > | `COPY_LAST_PASS_TIMEOUT_SECONDS` | `45` | Both last passes together after a stop signal, at the end of a grant and with `--force` |
 > | `COPY_SILENCE_SECONDS` | `60` | Time without an answer of the daemon after which `exec` says that edits are not being stored |
 > | `COPY_PROBLEMS_MAX` / `COPY_PROBLEMS_BYTES_MAX` | `64` / `8_192` | Files that `Status` names, and the length of their paths together. It counts all, and names those whose content would be lost before others |
+> | `COPY_ERROR_CHARS_MAX` | `1_024` | Characters of the last error in the status of a copy |
+> | `COPY_RECORD_BYTES_MAX` | `32_768` | Largest `copy.json` that is read |
 >
 > Compile-time assertions keep `COPY_PASS_GAP_MIN_SECONDS` below `COPY_PASS_GAP_MAX_SECONDS`, that at or below `FLUSH_DELAY_MAX_SECONDS`, `COPY_PROBE_TIMEOUT_SECONDS` below `IPC_TIMEOUT`, `COPY_LAST_PASS_TIMEOUT_SECONDS` at or below half of `SPACE_STOP_TIMEOUT_SECONDS`, and `COPY_PROBLEMS_BYTES_MAX` below a quarter of `FRAME_MAX`, because `kleyad` forwards the answer.
 
@@ -455,7 +457,7 @@ Becomes:
 
 > - **`MountSupport`** — what `EnrollInfo` says of the host: `result` (`yes`, `impossible` or `failed`) and a `reason` for the last two.
 > - **`LocalCopyRecord`** — plaintext `0600` file `<state_dir>/<space>/copy.json` for a [local copy](08-local-copy.md#what-is-on-the-disk), holding `version` (`1`), `space_id`, the absolute `path` of the copy, its random `copy_id`, and the `boot_id` of the kernel under which it was made. After a restart of the host its files are [not read any more](08-local-copy.md#restarts).
-> - **`LocalCopyStatus`** — what `Status` says of a local copy: its `path`, its `state`, the workspaces that are still being copied in, files and bytes so far and in all, the end and length of the last pass, the number of problems with the first of them, and the last error. A `CopyProblem` is a `path` with a `reason`: `no-content`, `unsupported-name`, `too-large`, `unreadable`, `other-mount`, `jj`, `changing`, `not-stored-here` or `kept`.
+> - **`LocalCopyStatus`** — what `Status` says of a local copy: its `path`, its `state`, the workspaces that are still being copied in, those that could not be, files and bytes so far and in all, the end and length of the last pass, the number of problems with the first of them, and the last error. A `CopyProblem` is a `path` with a `reason`: `no-content`, `unsupported-name`, `too-large`, `unreadable`, `other-mount`, `jj`, `changing`, `not-stored-here` or `kept`.
 >
 >   | `state` | Meaning |
 >   |---|---|
@@ -535,13 +537,13 @@ Becomes:
 Current text:
 
 > ```text
->                    [--mountpoint <path>] [--lease-mode strict|optimistic]
+>                    [--mountpoint <path> | --no-mount] [--lease-mode strict|optimistic]
 > ```
 
 Becomes:
 
 > ```text
->                    [--mountpoint <path>] [--copy] [--lease-mode strict|optimistic]
+>                    [--mountpoint <path> | --no-mount] [--copy] [--lease-mode strict|optimistic]
 > ```
 
 In the same section, current text:
@@ -570,9 +572,9 @@ A new section after "Single quarantines":
 >
 > | Command | On a copy |
 > |---|---|
-> | `mount --copy` | Needs `--ws`, and signs a grant for that workspace only |
+> | `mount --copy` | Needs `--ws`, and signs a grant for that workspace only. It ends when the files are there |
 > | `attach --node`, `launch --space`, `node harness --space` | Use a copy by themselves if the Node reports that a mount is impossible. `--mountpoint` names the directory. They end when the files are there, and show the progress on stderr. If copying fails, they exit `74` with the reason |
-> | `status` | A line `copy path=<path> state=<state> copying=<workspaces> files=<n> bytes=<n> last_pass=<time> pass_ms=<n> problems=<n> last_error=<error>`, and one line `copy-problem reason=<reason> path=<path>` for each that is named. `--json` has them as `copy` ([`LocalCopyStatus`](canonical-types.schema.json)). `mounted` is false |
+> | `status` | A line `copy path=<path> state=<state> copying=<workspaces> failed=<workspaces> files=<n> bytes=<n> last_pass=<time> pass_ms=<n> problems=<n> last_error=<error>`, and one line `copy-problem reason=<reason> path=<path>` for each that is named. Without a daemon, `state=left` and the path come from `copy.json`. `--json` has them as `copy` ([`LocalCopyStatus`](canonical-types.schema.json)). `mounted` is false |
 > | `ws attach` | Copies one more workspace in, and ends when it is there |
 > | `ws flush` | Runs a pass and flushes, with [this promise](08-local-copy.md#what-ws-flush-promises) |
 > | `ws release`, `unmount`, `daemon stop` | [End the copy](08-local-copy.md#the-end), or that of the workspace, and delete its files |
@@ -753,6 +755,13 @@ Becomes:
             "$ref": "#/$defs/WorkspaceName"
           }
         },
+        "failed": {
+          "type": "array",
+          "description": "Workspaces that could not be copied in. last_error says why.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceName"
+          }
+        },
         "files": {
           "type": "integer",
           "minimum": 0
@@ -837,8 +846,8 @@ Each can be tested on an ordinary Linux host without AWS. The store is `space-co
 | C2 | Decisions in `space-core` | — | Tables and generated histories: each attribute changed alone; names that appear and vanish between two listings; a crash in each state of a tree; gap at 0, 199, 200, 201 ms, 2,999, 3,000 and 3,001 ms |
 | C3 | Taking over in `space-nfs` | — | Same store content as after the same calls over NFS; refused while fenced or not leased; power failure after each transaction; full volume |
 | C4a | The engine: copying in, passes for workspaces and repository, settling and the end, as a library of `space-daemon` that nothing calls yet | C1–C3 | [Below](#boundary-and-failure-tests), on real files with real Git and a real local store |
-| C4b | `--copy`, the record with its `boot_id`, `ws flush`, the end, `status`. An attach over a copy that a daemon has left is refused, in the same boot or a later one | C4a | [Below](#boundary-and-failure-tests), with real daemons |
-| C5 | Refs and objects of others, fence, pause, narrower grant, expiry, `SIGTERM`, crash and resume, with the rule for [another boot](#restarts) | C4b | Two hosts, one with a mount and one with a copy: commits, index, an unfinished rebase and a contributed pack cross in both directions; Git changes refs while the daemon writes its own 1,000 times; a crash after each step; edits made while no daemon ran; a program that goes on writing |
+| C4b | `--copy`, the record with its `boot_id`, `ws flush`, the end, `status`. An attach over a copy that a daemon has left is refused, in the same boot or a later one. So is a workspace that comes with branches and commits of another host, also of an earlier copy on the same one. A copy and the place of a local store, which `store_dir` can name, are never inside one another, and `store move` waits for the end of the copy | C4a | [Below](#boundary-and-failure-tests), with real daemons |
+| C5 | Attaching a workspace again that another host had taken, which C4b refuses while its old files are there, because a pass would take them for edits. Refs and objects of others, with which a workspace can be copied in that has them, fence, pause, narrower grant, expiry, `SIGTERM`, crash and resume, with the rule for [another boot](#restarts) | C4b | Two hosts, one with a mount and one with a copy: commits, index, an unfinished rebase and a contributed pack cross in both directions; Git changes refs while the daemon writes its own 1,000 times; a crash after each step; edits made while no daemon ran; a program that goes on writing |
 | C6 | `attach`, `launch` and `harness` choose the form, `exec` waits and warns, `shared/`, documentation and skill | C5 | `unified_cli` against loopback daemons; the whole path in a container without `CAP_SYS_ADMIN` |
 
 C1, C2 and C3 can start at once. Live runs on Fargate and a MicroVM belong to the pull requests of the AWS backends.
@@ -861,25 +870,25 @@ C1, C2 and C3 can start at once. Live runs on Fargate and a MicroVM belong to th
 
 ### Other change specs
 
-They are on branches of their own and are not linked, because the files are not on this one.
+Each is a proposal of its own. Of `node_agents`, `exec` that starts in the workspace is built, and of `node_library` the model of a Library.
 
 | Change spec | Overlap |
 |---|---|
-| `aws_compute_backends` | Says that Spaces work on EC2 only, and has `spaces: false` for `fargate` and `microvm`, a refusal of `--space` with exit `2`, a Decision against copies and pull request B9. With this change, `NodeBackend.spaces` becomes `mount`, `copy` or `none`. The supervisor gets `kleya-spaced` as a unit for each Space, which starts after and stops after `kleya-noded`, and `SUPERVISE_STOP_SECONDS` (90) has to leave the daemon its own 90 s below the 120 s of ECS. The task or execution role needs the policies for the Space's bucket. The unit runs as the same user as the agents, and not as root. AWS calls a `/terminate` hook in a MicroVM before it ends it; the supervisor should answer it and stop its units then, as after `SIGTERM`. The disk has to hold the Space beside the image: 20 GiB on Fargate unless `ephemeralStorage` is set, 32 GB measured on a MicroVM |
-| `node_agents` | Brings the default mountpoint, `--no-mount`, and `exec` that starts in the workspace. `exec-env` returns `mountpoint`, which for a copy is its path. `--no-mount` and `--copy` exclude each other. Merge it before C6 |
-| `space_repository` | `import` and `ws attach --branch` run Git in the mount. On a copy `import` needs an unlimited grant and is refused. `--branch` works with `git worktree add` into the empty `ws/<ws>/`, and leaves out `jj` |
-| `space_command_output` | Changes the output of `attach` and `status`, which get a line for the copy |
-| `spaces_cache` | Adds `07-build-cache.md`, hence the number 08 here. Its directory lies outside the mount and works beside a copy. It holds only compiled results. `SCCACHE_BASEDIRS` then has the path of the copy in place of the mountpoint |
-| `packages_outside_the_mount` | Adds `09-host-files.md`. Its settings for pnpm, uv and Cargo are not used on a copy, which is on the local disk already, so `exec` neither creates a directory nor sets their variables there |
-| `node_library` | None in the design. It refuses a Library inside a mounted Space, and has to treat a copy the same way |
+| [`aws_compute_backends`](2026-12-26-aws_compute_backends.md) | Says that Spaces work on EC2 only, and has `spaces: false` for `fargate` and `microvm`, a refusal of `--space` with exit `2`, a Decision against copies and pull request B9. With this change, `NodeBackend.spaces` becomes `mount`, `copy` or `none`. The supervisor gets `kleya-spaced` as a unit for each Space, which starts after and stops after `kleya-noded`, and `SUPERVISE_STOP_SECONDS` (90) has to leave the daemon its own 90 s below the 120 s of ECS. The task or execution role needs the policies for the Space's bucket. The unit runs as the same user as the agents, and not as root. AWS calls a `/terminate` hook in a MicroVM before it ends it; the supervisor should answer it and stop its units then, as after `SIGTERM`. The disk has to hold the Space beside the image: 20 GiB on Fargate unless `ephemeralStorage` is set, 32 GB measured on a MicroVM |
+| [`node_agents`](2026-12-26-node_agents.md) | Brings the default mountpoint, `--no-mount`, and `exec` that starts in the workspace. `exec-env` returns `mountpoint`, which for a copy is its path. `--no-mount` and `--copy` exclude each other. Merge it before C6 |
+| [`space_repository`](2026-12-26-space_repository.md) | `import` and `ws attach --branch` run Git in the mount. On a copy `import` needs an unlimited grant and is refused. `--branch` works with `git worktree add` into the empty `ws/<ws>/`, and leaves out `jj` |
+| [`space_command_output`](2026-12-26-space_command_output.md) | Changes the output of `attach` and `status`, which get a line for the copy |
+| [`spaces_cache`](2026-12-26-spaces_cache.md) | Adds `07-build-cache.md`, hence the number 08 here. Its directory lies outside the mount and works beside a copy. It holds only compiled results. `SCCACHE_BASEDIRS` then has the path of the copy in place of the mountpoint |
+| [`packages_outside_the_mount`](2026-12-26-packages_outside_the_mount.md) | Adds `09-host-files.md`. Its settings for pnpm, uv and Cargo are not used on a copy, which is on the local disk already, so `exec` neither creates a directory nor sets their variables there |
+| [`node_library`](2026-12-26-node_library.md) | None in the design. It refuses a Library inside a mounted Space, and has to treat a copy the same way |
 
 ---
 
 ## Merge plan
 
-1. Create `.specs/spaces/specs/08-local-copy.md` from its block. Index it in [`spaces/README.md`](../spaces/README.md) and in [`AGENTS.md`](../../AGENTS.md).
-2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements. C1 has put the table and the trial of [When a copy is used](#when-a-copy-is-used) into `06-ipc-and-daemon.md`; move them from there to `08-local-copy.md`.
-3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`. `MountSupport` and `mount_support` are there since C1.
+1. Since C4, [`08-local-copy.md`](../spaces/specs/08-local-copy.md) describes what C4 has built, and lists at its end what is missing. The other pages have what belongs to it. C5 and C6 put the rest of each block in place.
+2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements.
+3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`. All of them are there since C4.
 4. If `aws_compute_backends` is merged first, change its rows and its Decision on Spaces as [above](#other-change-specs).
 5. In this file, set `**Status:**` to `Merged` and add `**Merged:** YYYY-MM-DD`. Move it to `.specs/changes/merged/` and add one `../` to each relative link.
 6. Move its entry in [`.specs/README.md`](../README.md) from Proposed to Merged.

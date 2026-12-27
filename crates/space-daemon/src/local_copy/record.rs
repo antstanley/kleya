@@ -7,135 +7,48 @@
 use super::disk::{at, set_mode, Disk, COPY_ID_FILE, OWN_DIR};
 use crate::lease_marks::replace_file;
 use nix::unistd::{geteuid, AccessFlags};
-use serde::{Deserialize, Serialize};
-use space_core::{crypto::random_bytes, model::SpaceId, Result, SpaceError};
+use space_core::{
+    model::{LocalCopyRecord, SpaceId},
+    Result, SpaceError,
+};
 use std::{
     fs,
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
-/// Name of the record in the state directory of the Space.
-pub const COPY_RECORD_FILE: &str = "copy.json";
 /// Where the kernel says which boot this is.
 const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
-const RECORD_VERSION: u32 = 1;
-/// Largest record that is read, in bytes: a path of 4,096, escaped, and the rest.
-const RECORD_BYTES_MAX: u64 = 32 * 1024;
-const COPY_ID_BYTES: usize = 16;
 /// Mode of the root of a copy: nobody but its owner reads it, and nobody creates names in it.
 const ROOT_MODE: u32 = 0o500;
 const WORKSPACES_MODE: u32 = 0o555;
-
-/// The plaintext record of a local copy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalCopyRecord {
-    /// Always `1`.
-    pub version: u32,
-    /// Identity of the Space.
-    pub space_id: SpaceId,
-    /// Absolute path of the copy.
-    pub path: PathBuf,
-    /// 16 random bytes as hex, also in the copy itself.
-    pub copy_id: String,
-    /// The boot in which the copy was made. After another one its files may be older than what the
-    /// store has, and nothing tells which are, so no pass reads them any more.
-    pub boot_id: String,
-}
 
 fn invalid(reason: String) -> SpaceError {
     SpaceError::Validation { reason }
 }
 
-/// The boot that this program runs in.
-pub fn boot_id() -> Result<String> {
-    let id = fs::read_to_string(BOOT_ID_FILE)?.trim().to_owned();
-    if !is_boot_id(&id) {
-        return Err(invalid(format!("{BOOT_ID_FILE} has no boot ID")));
-    }
-    Ok(id)
+/// A record for a new copy at `path`, which has to be absolute.
+pub fn new_record(space_id: SpaceId, path: PathBuf) -> Result<LocalCopyRecord> {
+    let boot_id = fs::read_to_string(BOOT_ID_FILE)?;
+    LocalCopyRecord::new(space_id, path, boot_id.trim().to_owned())
 }
 
-fn is_hex(text: &str, len: usize) -> bool {
-    let is_digit = |digit: u8| digit.is_ascii_digit() || (b'a'..=b'f').contains(&digit);
-    text.len() == len && text.bytes().all(is_digit)
+/// Store the record in `space_dir`, durably.
+pub fn write_record(space_dir: &Path, record: &LocalCopyRecord) -> Result<()> {
+    record.validate()?;
+    let json = serde_json::to_vec(record).map_err(|err| SpaceError::Serialization {
+        reason: format!("the record of the local copy: {err}"),
+    })?;
+    replace_file(&space_dir.join(LocalCopyRecord::FILE), &json)?;
+    Ok(())
 }
 
-fn is_boot_id(id: &str) -> bool {
-    let parts: Vec<&str> = id.split('-').collect();
-    let lengths = [8, 4, 4, 4, 12];
-    parts.len() == lengths.len()
-        && parts
-            .iter()
-            .zip(lengths)
-            .all(|(part, len)| is_hex(part, len))
-}
-
-impl LocalCopyRecord {
-    /// A record for a new copy at `path`, which has to be absolute.
-    pub fn new(space_id: SpaceId, path: PathBuf) -> Result<Self> {
-        let id: [u8; COPY_ID_BYTES] = random_bytes()?;
-        let record = Self {
-            version: RECORD_VERSION,
-            space_id,
-            path,
-            copy_id: format!("{:032x}", u128::from_be_bytes(id)),
-            boot_id: boot_id()?,
-        };
-        record.validate()?;
-        Ok(record)
-    }
-
-    fn validate(&self) -> Result<()> {
-        let is_valid = self.version == RECORD_VERSION
-            && self.path.is_absolute()
-            && is_hex(&self.copy_id, COPY_ID_BYTES * 2)
-            && is_boot_id(&self.boot_id);
-        if is_valid {
-            return Ok(());
-        }
-        Err(invalid("the record of the local copy is damaged".into()))
-    }
-
-    /// Read the record in `space_dir`. `None` if this host has no copy of the Space.
-    pub fn read(space_dir: &Path) -> Result<Option<Self>> {
-        let path = space_dir.join(COPY_RECORD_FILE);
-        let file = match fs::File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let mut json = Vec::new();
-        file.take(RECORD_BYTES_MAX).read_to_end(&mut json)?;
-        let damaged = |reason: String| invalid(format!("{}: {reason}", path.display()));
-        let record: Self = serde_json::from_slice(&json).map_err(|err| damaged(err.to_string()))?;
-        record.validate().map_err(|err| damaged(err.to_string()))?;
-        Ok(Some(record))
-    }
-
-    /// Store the record in `space_dir`, durably.
-    pub fn write(&self, space_dir: &Path) -> Result<()> {
-        self.validate()?;
-        let json = serde_json::to_vec(self).map_err(|err| SpaceError::Serialization {
-            reason: format!("the record of the local copy: {err}"),
-        })?;
-        replace_file(&space_dir.join(COPY_RECORD_FILE), &json)?;
-        Ok(())
-    }
-
-    /// Delete the record in `space_dir`, after the last file of the copy.
-    pub fn delete(space_dir: &Path) -> Result<()> {
-        match fs::remove_file(space_dir.join(COPY_RECORD_FILE)) {
-            Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
-            _ => Ok(()),
-        }
-    }
-
-    /// Whether the files may be older than what the store has.
-    pub fn is_of_other_boot(&self) -> Result<bool> {
-        Ok(boot_id()? != self.boot_id)
+/// Delete the record in `space_dir`, after the last file of the copy.
+pub fn delete_record(space_dir: &Path) -> Result<()> {
+    match fs::remove_file(space_dir.join(LocalCopyRecord::FILE)) {
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
     }
 }
 
@@ -163,7 +76,26 @@ pub fn check_place(path: &Path) -> Result<()> {
     if there != path && nix::unistd::access(there, AccessFlags::W_OK).is_err() {
         return Err(refused(format!("{} is not writable", there.display())));
     }
+    if let Some(copy) = copy_around(&fs::canonicalize(there)?) {
+        let around = copy.display();
+        return Err(refused(format!("it is inside the local copy at {around}")));
+    }
     file_system::check(there).map_err(refused)
+}
+
+/// `path` without symbolic links. What is not there yet has none.
+pub(crate) fn resolved(path: &Path) -> io::Result<PathBuf> {
+    let there = path.ancestors().find(|dir| dir.is_dir());
+    let there = there.unwrap_or(Path::new("/"));
+    let missing = path.strip_prefix(there).unwrap_or(path);
+    Ok(fs::canonicalize(there)?.join(missing))
+}
+
+/// The copy of any Space that `dir`, a path without links, is in. Its passes would store what is
+/// written there for everybody who reads that Space.
+pub(crate) fn copy_around(dir: &Path) -> Option<&Path> {
+    dir.ancestors()
+        .find(|above| fs::symlink_metadata(above.join(COPY_ID_FILE)).is_ok())
 }
 
 /// Create the directories of the copy in `record`, at a place that [`check_place`] has passed.
@@ -269,45 +201,25 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    fn record(path: &Path) -> LocalCopyRecord {
+    fn record(path: &Path) -> Result<LocalCopyRecord> {
         let id = space_core::model::Blake3Digest::hash(b"a Space");
         let space_id = serde_json::from_value(serde_json::json!(id.to_hex())).unwrap();
-        LocalCopyRecord::new(space_id, path.to_path_buf()).unwrap()
+        new_record(space_id, path.to_path_buf())
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_record_is_read_as_it_was_written_and_a_damaged_one_is_refused() {
+    fn a_record_is_there_until_it_is_deleted_and_only_for_its_owner() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(LocalCopyRecord::read(dir.path()).unwrap(), None);
-        let written = record(Path::new("/somewhere"));
-        written.write(dir.path()).unwrap();
+        let written = record(Path::new("/somewhere")).unwrap();
+        assert!(record(Path::new("somewhere")).is_err());
+        write_record(dir.path(), &written).unwrap();
         assert_eq!(LocalCopyRecord::read(dir.path()).unwrap(), Some(written));
-        let path = dir.path().join(COPY_RECORD_FILE);
+        let path = dir.path().join(LocalCopyRecord::FILE);
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        let json = fs::read_to_string(&path).unwrap();
-        for (from, to) in [
-            ("\"version\":1", "\"version\":2"),
-            ("/somewhere", "somewhere"),
-            ("\"copy_id\":\"", "\"copy_id\":\"f"),
-            ("\"boot_id\":\"", "\"boot_id\":\"f"),
-            ("{", "{\"x\":1,"),
-        ] {
-            fs::write(&path, json.replacen(from, to, 1)).unwrap();
-            assert!(LocalCopyRecord::read(dir.path()).is_err(), "{from}");
-        }
-        LocalCopyRecord::delete(dir.path()).unwrap();
-        LocalCopyRecord::delete(dir.path()).unwrap();
+        delete_record(dir.path()).unwrap();
+        delete_record(dir.path()).unwrap();
         assert_eq!(LocalCopyRecord::read(dir.path()).unwrap(), None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_copy_is_of_the_boot_in_which_it_was_made() {
-        let mut record = record(Path::new("/somewhere"));
-        assert!(!record.is_of_other_boot().unwrap());
-        record.boot_id = "00000000-0000-0000-0000-000000000000".into();
-        assert!(record.is_of_other_boot().unwrap());
     }
 
     #[cfg(target_os = "linux")]
@@ -338,7 +250,7 @@ mod tests {
         // It has come after the place was checked.
         fs::create_dir_all(path.join("ws")).unwrap();
         fs::write(path.join("ws/x"), "x").unwrap();
-        let record = record(&path);
+        let record = record(&path).unwrap();
         assert!(create_root(&record).is_err());
         let names = fs::read_dir(&path).unwrap();
         let names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
