@@ -119,6 +119,12 @@ pub enum Cmd {
     Launch(LaunchArgs),
     /// List Kleya-managed Nodes from the active compute provider
     List(ListArgs),
+    /// Show how this host and all paired Nodes are, and what needs attention
+    ///
+    /// Asks the hosts themselves, at the same time, and needs no provider. It changes nothing.
+    /// Exits with 0 if all is well, 1 if something needs attention, and 74 if nothing does but
+    /// something could not be asked.
+    Status(StatusArgs),
     /// Open an interactive shell on a paired Node over kleyad
     Connect(ConnectArgs),
     /// Gracefully release Spaces and terminate a Node
@@ -353,6 +359,16 @@ pub enum VcsModeArg {
     Git,
     Jj,
     Both,
+}
+
+#[derive(Args, Debug)]
+pub struct StatusArgs {
+    /// Paired Nodes to show [default: this host and every paired Node]
+    #[arg(value_name = "HANDLE")]
+    pub handles: Vec<String>,
+    /// Print a versioned JSON envelope instead of rows
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
