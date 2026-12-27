@@ -10,6 +10,7 @@ fn name(raw: &str) -> LibraryServerName {
     LibraryServerName::new(raw).unwrap()
 }
 
+#[allow(clippy::needless_pass_by_value)] // `json!` makes a value.
 fn fields(value: Value) -> Fields {
     value.as_object().unwrap().clone()
 }
@@ -301,6 +302,15 @@ fn a_file_that_cannot_be_edited_safely_is_refused() {
     }
     let refused = ConfigFile::open(Some(b"a = '\xff'\n"), TOML.0, TOML.1);
     assert_eq!(refused.err(), Some(LibraryCause::Syntax));
+}
+
+#[test]
+fn a_document_as_deep_as_the_parser_allows_is_edited() {
+    let nested = |depth: usize| format!("{{\"a\": {}{}}}\n", "[".repeat(depth), "]".repeat(depth));
+    for depth in [1, 400] {
+        round_trip(&nested(depth), JSON);
+    }
+    assert_eq!(open(&nested(600), JSON).err(), Some(LibraryCause::Syntax));
 }
 
 #[test]

@@ -1,0 +1,291 @@
+//! Stops the store at each of its steps, and looks at what the next request makes of it.
+
+use super::*;
+use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
+    rc::Rc,
+};
+
+/// How a step ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum End {
+    /// The daemon is gone, and nothing after this step runs.
+    Stopped,
+    /// This one step fails.
+    Failed,
+    /// This step and every later one fail, as on a full disk.
+    FullDisk,
+}
+
+/// Let the step with the number `at` end like this. Returns whether it was reached.
+fn end_at(node: &mut Node, at: usize, end: End) -> Rc<Cell<bool>> {
+    let (count, reached) = (Cell::new(0), Rc::new(Cell::new(false)));
+    let is_reached = Rc::clone(&reached);
+    node.hook = Some(Rc::new(move |_, _| {
+        let now = count.replace(count.get() + 1);
+        if now < at || (now > at && end != End::FullDisk) {
+            return Ok(());
+        }
+        is_reached.set(true);
+        assert!(end != End::Stopped, "stopped by the test");
+        Err(Error::Io(std::io::ErrorKind::StorageFull.into()))
+    }));
+    reached
+}
+
+type Snapshot = BTreeMap<String, (u32, String)>;
+
+/// A change that begins with a prepared Node.
+struct Change {
+    prepare: fn() -> Node,
+    run: fn(&Node) -> Result<LibraryReport>,
+}
+
+impl Change {
+    /// The files before and after it.
+    fn ends(&self) -> (Snapshot, Snapshot) {
+        let node = (self.prepare)();
+        let before = node.snapshot();
+        let report = (self.run)(&node).unwrap();
+        assert_eq!(report.outcome, LibraryOutcome::Changed);
+        (before, node.snapshot())
+    }
+}
+
+fn updated() -> Node {
+    let node = Node::with_settings();
+    node.attach(&first());
+    node
+}
+
+/// A Node on which somebody has changed two items of the Library.
+fn edited() -> Node {
+    let node = updated();
+    node.write(SKILL, "mine");
+    node.replace(CODEX, "example.com/1", "example.com/mine");
+    node
+}
+
+const CHANGES: [Change; 5] = [
+    Change {
+        prepare: Node::with_settings,
+        run: |node| node.try_attach(&first(), Options::default()),
+    },
+    Change {
+        prepare: updated,
+        run: |node| node.try_attach(&second(), Options::default()),
+    },
+    Change {
+        prepare: updated,
+        run: |node| node.with(|store| store.detach(Options::default())),
+    },
+    Change {
+        prepare: edited,
+        run: |node| node.try_attach(&second(), FORCE),
+    },
+    Change {
+        prepare: edited,
+        run: |node| node.with(|store| store.detach(FORCE)),
+    },
+];
+
+/// Check that the Node is in one of these states and knows it.
+fn settled(node: &Node, ends: [&Snapshot; 2], context: &str) {
+    let status = node.status();
+    let now = node.snapshot();
+    assert!(ends.contains(&&now), "{context}: {now:#?}");
+    assert!(
+        !node.state().join("pending-library.json").exists(),
+        "{context}"
+    );
+    let is_known = status.name.is_some() == now.contains_key(SKILL);
+    assert!(is_known, "{context}: {status:?}");
+    // Whatever the state is, the Library can be replaced and removed.
+    node.try_attach(&second(), FORCE).unwrap();
+    assert_eq!(node.status().items, [], "{context}");
+    node.detach(Options::default());
+    assert_eq!(
+        node.snapshot(),
+        Node::with_settings().snapshot(),
+        "{context}"
+    );
+    assert!(node.stored().is_empty(), "{context}: {:?}", node.stored());
+}
+
+fn stop_quietly(run: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(run));
+}
+
+/// Run each change with a step that ends early, for `share` of all steps.
+fn at_every_step(end: End, change: &Change, check: impl Fn(&mut Node, &Snapshot, &Snapshot, &str)) {
+    let (before, after) = change.ends();
+    for at in 0.. {
+        let mut node = (change.prepare)();
+        let reached = end_at(&mut node, at, end);
+        stop_quietly(|| {
+            let outcome = (change.run)(&node);
+            assert!(outcome.is_err() || !reached.get() || node.snapshot() == after);
+        });
+        node.hook = None;
+        if !reached.get() {
+            assert!(at > 20, "a change has more steps");
+            return;
+        }
+        check(&mut node, &before, &after, &format!("{end:?} at {at}"));
+    }
+}
+
+fn stop_every_step(change: &Change) {
+    at_every_step(End::Stopped, change, |node, before, after, context| {
+        settled(node, [before, after], context);
+    });
+}
+
+#[test]
+fn a_first_attach_can_stop_anywhere() {
+    stop_every_step(&CHANGES[0]);
+}
+
+#[test]
+fn an_update_can_stop_anywhere() {
+    stop_every_step(&CHANGES[1]);
+}
+
+#[test]
+fn a_detach_can_stop_anywhere() {
+    stop_every_step(&CHANGES[2]);
+}
+
+#[test]
+fn a_forced_update_can_stop_anywhere() {
+    stop_every_step(&CHANGES[3]);
+}
+
+#[test]
+fn a_forced_detach_can_stop_anywhere() {
+    stop_every_step(&CHANGES[4]);
+}
+
+fn fail_every_step(change: &Change) {
+    at_every_step(End::Failed, change, |node, before, after, context| {
+        let now = node.snapshot();
+        // A failure after the record was written is no failure of the change.
+        assert!(now == *before || now == *after, "{context}: {now:#?}");
+        settled(node, [before, after], context);
+    });
+}
+
+#[test]
+fn a_first_attach_that_fails_is_undone_at_once() {
+    fail_every_step(&CHANGES[0]);
+}
+
+#[test]
+fn an_update_that_fails_is_undone_at_once() {
+    fail_every_step(&CHANGES[1]);
+}
+
+#[test]
+fn a_detach_that_fails_is_undone_at_once() {
+    fail_every_step(&CHANGES[2]);
+}
+
+fn fill_disk_at_every_step(change: &Change) {
+    at_every_step(End::FullDisk, change, |node, before, after, context| {
+        settled(node, [before, after], context);
+    });
+}
+
+#[test]
+fn a_first_attach_on_a_full_disk_ends_when_there_is_space_again() {
+    fill_disk_at_every_step(&CHANGES[0]);
+}
+
+#[test]
+fn an_update_on_a_full_disk_ends_when_there_is_space_again() {
+    fill_disk_at_every_step(&CHANGES[1]);
+}
+
+#[test]
+fn a_detach_on_a_full_disk_ends_when_there_is_space_again() {
+    fill_disk_at_every_step(&CHANGES[2]);
+}
+
+#[test]
+fn a_recovery_can_stop_anywhere_too() {
+    let change = &CHANGES[1];
+    let (before, after) = change.ends();
+    for (at, end) in [(15, End::Stopped), (40, End::Stopped), (60, End::FullDisk)] {
+        for second_stop in 0.. {
+            let mut node = (change.prepare)();
+            let reached = end_at(&mut node, at, end);
+            stop_quietly(|| drop((change.run)(&node)));
+            assert!(reached.get());
+            let reached = end_at(&mut node, second_stop, End::Stopped);
+            stop_quietly(|| drop(node.with(|store| store.status(""))));
+            node.hook = None;
+            settled(
+                &node,
+                [&before, &after],
+                &format!("{at}, then {second_stop}"),
+            );
+            if !reached.get() {
+                break;
+            }
+        }
+    }
+}
+
+/// Stop an update after half of its files, and let somebody change `path` before the next request.
+fn changed_between(path: &str, text: &str) -> Node {
+    let mut node = updated();
+    end_at(&mut node, 45, End::Stopped);
+    stop_quietly(|| drop(node.try_attach(&second(), Options::default())));
+    node.hook = None;
+    assert!(node.state().join("pending-library.json").exists());
+    node.write(path, text);
+    node
+}
+
+#[test]
+fn what_somebody_changed_after_a_stop_is_left_and_reported() {
+    // Files of the new Library, and one that the change removes.
+    for path in [SKILL, ".agents/skills/gone/SKILL.md"] {
+        let node = changed_between(path, "mine");
+        let status = node.status();
+        assert_eq!(status.name.as_ref().unwrap().as_str(), "other");
+        assert_eq!(node.read(path), "mine");
+        let item = directory_of_test(path);
+        assert_eq!(states(&status), [(item, State::Modified)]);
+        assert_eq!(
+            node.detach(Options::default()).outcome,
+            LibraryOutcome::Refused
+        );
+        assert_eq!(node.detach(FORCE).outcome, LibraryOutcome::Changed);
+        assert_eq!(node.snapshot(), Node::with_settings().snapshot());
+    }
+}
+
+fn directory_of_test(path: &str) -> &str {
+    path.strip_suffix("/SKILL.md").unwrap()
+}
+
+#[test]
+fn a_failed_recovery_keeps_the_journal_and_is_tried_again() {
+    let node = changed_between(CODEX, "broken = \n");
+    for _ in 0..2 {
+        let error = node.with(|store| store.status("")).unwrap_err().to_string();
+        assert!(
+            error.contains(".codex/config.toml cannot be parsed"),
+            "{error}"
+        );
+        assert!(node.state().join("pending-library.json").exists());
+        assert_eq!(node.read(CODEX), "broken = \n");
+    }
+    fs::write(node.home(CODEX), CODEX_TEXT).unwrap();
+    // The entries of the old Library are gone, which is what somebody else has done.
+    assert_eq!(node.status().items_total, 1);
+    node.try_attach(&second(), FORCE).unwrap();
+    assert_eq!(node.status().items, []);
+}

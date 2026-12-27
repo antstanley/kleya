@@ -66,7 +66,7 @@ impl<'a> ConfigFile<'a> {
     /// Returns the cause if the file is too large or broken, if it could not be written back as
     /// it is, or if something other than a table is where the servers belong.
     pub fn open(bytes: Option<&[u8]>, format: ConfigFormat, keys: &'a [&'a str]) -> Edited<Self> {
-        assert!(!keys.is_empty());
+        debug_assert_ne!(keys.len(), 0);
         let bytes = bytes.unwrap_or_default();
         if bytes.len() > LIBRARY_CONFIG_BYTES_MAX {
             return Err(LibraryCause::Size);

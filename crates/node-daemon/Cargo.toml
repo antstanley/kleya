@@ -27,7 +27,7 @@ blake3 = "1"
 clap = { workspace = true }
 nix = { version = "0.31", features = ["signal", "fs"] }
 portable-pty = "0.9"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

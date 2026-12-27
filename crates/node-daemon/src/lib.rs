@@ -11,6 +11,7 @@
 pub mod bus;
 pub mod codec;
 pub mod copy;
+pub mod library;
 pub mod process;
 pub mod readiness;
 pub mod session;
