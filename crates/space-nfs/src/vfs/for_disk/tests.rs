@@ -130,6 +130,43 @@ fn only_what_belongs_on_the_disk_is_listed() {
     assert!(vfs.files_for_disk(&missing).unwrap().is_empty());
 }
 
+/// Objects that others have made come to the disk, and nothing else of the repository does.
+#[test]
+fn only_objects_that_the_disk_lacks_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path(), Elsewhere::default());
+    let repository = DiskTree::Repository;
+    let add = |object: &str| {
+        vfs.seed_remote_dir(&format!("repo/.git/objects/{object}"), 0o755)
+            .unwrap();
+    };
+    add("aa");
+    let missing = || {
+        let files = vfs.objects_not_on_disk().unwrap();
+        let paths = paths(&files).into_iter();
+        paths.map(str::to_owned).collect::<Vec<_>>()
+    };
+    // Until the repository is there, all of it is still to be written.
+    assert_eq!(missing(), [""; 0]);
+    vfs.set_disk_tree(&repository, Some(TreeState::New))
+        .unwrap();
+    assert_eq!(missing(), [""; 0]);
+    vfs.set_disk_tree(&repository, Some(TreeState::Placed))
+        .unwrap();
+    add("aa/b");
+    add("cc");
+    vfs.seed_remote_dir("repo/.git/refs/heads", 0o755).unwrap();
+    vfs.seed_remote_dir("repo/.git/objects/pack/tmp_pack_1", 0o755)
+        .unwrap();
+    let objects = [
+        ".git/objects/aa",
+        ".git/objects/aa/b",
+        ".git/objects/cc",
+        ".git/objects/pack",
+    ];
+    assert_eq!(missing(), objects);
+}
+
 #[test]
 fn a_path_ends_at_the_limit_of_names() {
     let dir = tempfile::tempdir().unwrap();

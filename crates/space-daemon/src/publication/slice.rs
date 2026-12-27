@@ -92,8 +92,11 @@ pub struct SliceJob {
     pub ignore: SpaceIgnore,
     /// Where chunks are.
     pub packlet_index: Arc<PackletIndex>,
-    /// Whether Git and `jj` can read the repository.
+    /// Whether Git and `jj` can read the repository through a mount.
     pub is_mounted: bool,
+    /// Whether the repository is in a local copy. Git can read it there, `jj` has no files, and
+    /// the daemon moves no ref.
+    pub is_copied: bool,
     /// Changes the shared areas, and has Git and `jj`.
     pub applier: Applier,
     /// Held while the root of `coord` is read, merged with and replaced. An operation of a client
@@ -267,7 +270,7 @@ fn adopt_files(vfs: &SpaceVfs, listing: &Listing) -> Result<()> {
 }
 
 /// Forget that the files of the listings are here, because some were deleted.
-pub(super) fn forget_adopted(vfs: &SpaceVfs) -> Result<()> {
+pub fn forget_adopted(vfs: &SpaceVfs) -> Result<()> {
     update_alone(vfs, ADOPTED, |adopted: &mut Adopted| {
         *adopted = Adopted::default();
         Ok(())
@@ -340,9 +343,9 @@ impl SliceJob {
         self.grant.allows_shared_write()
     }
 
-    /// Git and `jj`, or `None` while they cannot read the repository.
+    /// Git, or `None` while it cannot read the repository.
     pub(super) fn tools(&self) -> Option<&RepoTools> {
-        self.is_mounted.then_some(&self.applier.tools)
+        (self.is_mounted || self.is_copied).then_some(&self.applier.tools)
     }
 
     pub(super) fn uploader(
@@ -502,7 +505,7 @@ impl SliceJob {
         if slice != SharedSlice::UnionCas {
             return Ok(());
         }
-        self.blocking(move |vfs| {
+        let adopted = self.blocking(move |vfs| {
             let adopted: Adopted = read(vfs.store(), ADOPTED)?;
             if adopted.parts.contains(&digest) || adopted.snapshot == Some(digest) {
                 return Ok(());
@@ -517,8 +520,10 @@ impl SliceJob {
                 }
                 Ok(())
             })
-        })
-        .await
+        });
+        adopted.await?;
+        self.applier.expect_objects();
+        Ok(())
     }
 
     /// Upload every chunk that `listing` needs and that neither the replaced snapshot has nor

@@ -87,6 +87,7 @@ async fn answer(listener: PrivateUnixListener, vfs: Arc<SpaceVfs>, mountpoint: S
                 store_retained: false,
                 durability: None,
                 hydration: None,
+                host_files: Vec::new(),
                 grant: None,
                 stuck_mount: None,
                 lost_writes: None,

@@ -81,6 +81,8 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > - `kleya-spaced` creates it for the first `exec-env` that asks for host files, in a workspace that this host mounts and holds. `$XDG_CACHE_HOME` is that of the daemon, and counts only if it is an absolute path.
 > - Each part of the path from `kleya/` on is created with mode `0700`, or must be a directory of this user, not a link, and gets that mode. A path inside a mounted Space is refused. If the directory cannot be used, `exec` sets no variables, says why and starts the program all the same.
+> - The directory for caches itself may be a link. It must belong to this user or to root, and must not be writable by every user, unless it has the sticky bit. A volume that ignores who owns a file is refused, and so are one that other hosts can use too, whose daemons do not see each other's locks, and a directory in which the local store lies.
+> - The daemon that uses the directory of a Space holds a lock on it (`flock`), so that a second one of the same Space, with another state directory, does not delete at its start what programs of the first are using.
 > - `kleya/workspaces/` is never deleted. A program that goes on after a [deletion](#lifetime-and-disk-space) can make its directories again with an ordinary mode, and other users still cannot enter them.
 > - `uv.toml` is written anew, by a rename, for each `exec-env` that asks for host files.
 > - The store and what is installed from it are on one file system, so tools make hard links and store each file once.
@@ -205,14 +207,15 @@ Links in the quoted text resolve from the page that it goes to.
 > | Event | What `kleya-spaced` deletes |
 > |---|---|
 > | `unmount` with every option, `daemon stop`, a termination signal | The directories of the Space, after the last [step](05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry) |
-> | One of these stops at an error in step 1, 3 or 4 | Nothing until it is repeated and gets to the end |
-> | The grant ends or is revoked | The directories of the Space, once it is no longer mounted |
+> | One of these stops at an error in step 1, 3 or 4 | Nothing until it is repeated and gets to the end, except the directories of workspaces that step 4 has released before the error |
+> | The grant ends or is revoked | The directories of the Space, after the unmount that follows, also if that fails even by force |
 > | A new grant before the old one ends | Nothing. If it leaves a workspace out, the directory stays until the workspace leaves the lease list |
 > | `ws release`, a takeover by another host, an attach that replaces the content of the workspace | The directory of this workspace |
 > | Start of the daemon, after a crash or a restart of the host | What is left of the Space, before it attaches |
 >
 > - **How.** A directory is first renamed to `.deleted-<ws>-<random>` beside it, which no workspace can be called, so that a new one can be used at once. Then it is removed from the inside. The daemon opens each directory relative to the one above and follows no link: a link is removed as such, also one that has taken the place of the directory. It gives itself write access to directories in it that lack it.
 > - **Programs that still run** find their files missing and fail. They are not stopped. One that writes to its old path makes it anew. A daemon that ends therefore looks once more as its last act, and one that goes on after a grant looks again before the next attach. What a program writes after that stays until the next start.
+> - **How long.** The answer to `Unmount` waits for the deletion for at most 5 s, and no longer than 20 s after the request, because `kleyad` gives a request 30 s in all. The daemon then goes on for up to 30 s while it ends. The next start deletes the rest.
 > - **An error,** for example at files that `sudo` or a container has made as root, changes no exit code. It is logged, the answer to `Unmount` and `status` name the path that is left, `kleya` prints it on stderr, and the next start tries again.
 > - **If no daemon of the Space starts again,** for example after a crash of a laptop, the files stay, readable for whoever gets the disk. `scratch clean --host-files` starts a daemon if there is none, and so deletes them. A daemon that is started with another `$XDG_CACHE_HOME` does not find them.
 >
@@ -545,7 +548,7 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 
 ### Order of the work
 
-1. **Directory and lifetime.** `host_files` in the types, `exec-env`, creation, deletion and the sweep at the start in `kleya-spaced`, `status`, `scratch clean --host-files`, and `.venv` in `info/exclude`.
+1. **Directory and lifetime.** Built on 2026-12-27, without `config/uv/uv.toml`, which comes with part 2. `host_files` in the types, `exec-env`, creation, deletion and the sweep at the start in `kleya-spaced`, `status`, `scratch clean --host-files`, and `.venv` in `info/exclude`.
 2. **pnpm and uv.** The look at settings and versions, the variables, `--no-host-files`, user documentation and the skill.
 3. **Cargo**, by itself. `CARGO_BUILD_BUILD_DIR`, the look at `.cargo/config.toml`, and its part of the documentation.
 4. **`.pnpm-store/`**, by itself and at any time. One more entry in `DEFAULT_SPACEIGNORE_PATTERNS`, and the list in `docs/spaces.md`. It works in existing Spaces too, because `space init` stores no patterns in the manifest and each host uses its own defaults. The daemon notices at the attach that the patterns have changed, and marks each workspace that it holds, so the next snapshot leaves out what was uploaded (`use_ignore` in [`durable.rs`](../../crates/space-daemon/src/service/durable.rs)). The files stay on this host and are missing on the next one, also if a project tracks them: Git then shows them as deleted there, and `git restore` brings them back. A host with an older version goes on to upload the directory.
