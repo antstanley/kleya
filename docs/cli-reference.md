@@ -82,7 +82,7 @@ With `--node`, pushes the binary from `bin_dir` if it is trusted and built for t
 kleya cap disable <CAPABILITY> [--node <HANDLE>] [--force]
 ```
 
-Stops and disables a capability without deleting user data. `spaces` unmounts each local Space first. One that cannot be unmounted, for example because it is busy, stops the command and stays enabled. With `--node`, a launched Node refuses the change with exit `74`, and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
+Stops and disables a capability without deleting user data. `spaces` unmounts each local Space first. One that cannot be unmounted, for example because it is busy, stops the command and stays enabled. Ctrl-C while a Space is unmounted exits `130`: that Space is still unmounted, and `spaces` stays enabled. With `--node`, a launched Node refuses the change with exit `74`, and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -424,7 +424,7 @@ kleya space unmount <NAME> [--force] [--offline] [--discard [--yes]]
 | `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete. If the disk with the store is not there, gives the store up instead |
 | `--yes` | Off | Do not ask. Only with `--discard` |
 
-Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
+Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. Ctrl-C ends only the wait, with `130`: `kleya-spaced` goes on to unmount the Space. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
 
 ### `kleya space status`
 
@@ -493,6 +493,7 @@ kleya space ws list <NAME> [--json]
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
 - `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
+- Ctrl-C while `attach` or `release` waits for `kleya-spaced` exits `130`. The daemon goes on, and `kleya space status` shows the result.
 - `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Names what a host that attaches the workspace does not get, such as a stash.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 
@@ -842,7 +843,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `74` | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node. `kleya-spaced` completes an unmount, a flush, or the attach or release of a workspace that it has begun |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`).
 

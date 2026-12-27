@@ -137,6 +137,8 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 
+SIGINT while `kleya space unmount`, `space daemon stop`, `space ws attach`, `space ws flush`, `space ws release` or `cap disable spaces` waits for `kleya-spaced` ends only the wait, with `130`. The daemon goes on, and stderr says with what. `cap disable` then leaves the Space registered.
+
 `kleya space revoke`, `kleya space rotate-keys` and `kleya space recover --lost-record` wait for `kleya-spaced worker` once it has been asked to write the access record. If the record was stored, they save the local copy, skip telling the hosts and exit `1`. If it is not known whether the record is or will be in force, they exit `74` and say so. Otherwise they exit `130` with nothing changed.
 
 ---

@@ -20,6 +20,8 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 **A mount right after an unmount works.** `kleya space mount` failed with `did not start within 5s` if the `kleya-spaced` of the unmounted Space had not quite ended. It now waits for that one. If `kleya-spaced` cannot start, the command says why at once.
 
+**Ctrl-C ends `kleya space unmount`, `daemon stop`, `ws attach`, `ws release` and `kleya cap disable spaces` while they wait.** They ignored it until `kleya-spaced` had answered. They now exit with status 130 and say what `kleya-spaced` still completes.
+
 **Edits in quarantine are named.** If edits of a host are in `ws/.quarantine/` and not restored, `kleya space mount`, `ws attach`, `attach --node`, `node harness --space` and `status` now say so on stderr, with the commands that [bring them back](docs/spaces.md#getting-edits-back-from-a-quarantine). `status --json` has them as `quarantines`. Only `unmount` mentioned a quarantine until now.
 
 **A restore of a quarantine is faster, and says how far it is.** `kleya space quarantine restore` read every file from the bucket, also on the host that had them all in `ws/.quarantine/`. It now reads them from the disk there. Other hosts ask for more at once. Progress is on stderr.

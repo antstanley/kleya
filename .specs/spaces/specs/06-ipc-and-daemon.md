@@ -128,7 +128,7 @@ to move it there:      kleya space store move work
 to leave it there:     set spaces.work.store_dir to '/Users/me/.config/kleya/spaces'
 ```
 
-The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is attached without a mount or suspended, the message says so, and gives the commands to [unmount it first](05-loopback-nfs-and-recovery.md#moving-the-local-store). If it is mounted, `mount` only renews the grant: it says `The Space stays mounted with it, and only its grant is renewed.` in place of the second sentence, gives the same commands, and goes on. `unmount` compares nothing, so a Space can always be unmounted.
+The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is attached without a mount or suspended, the message says so, and gives the commands to [unmount it first](05-loopback-nfs-and-recovery.md#moving-the-local-store). If it is mounted, `mount` only renews the grant: it says `The Space stays mounted with it, and only its grant is renewed.` in place of the second sentence, gives the same commands, and goes on. For `mount --copy` of a [local copy](#local-copies) it says `The local copy goes on with it, and only its grant is renewed.` `unmount` compares nothing, so a Space can always be unmounted.
 
 **A new store.** If there was no store before the attach, `mount` says on stderr where it was made once the Space is mounted, with the volume, so that a mistyped path or a disk that is not connected is noticed. It asks nothing. The second line is printed only if no place was recorded for the Space on this host before:
 
@@ -185,7 +185,7 @@ Repeating the command after any of these is safe. After an interruption the copy
 
 `kleya space attach --node` and `kleya launch --space` go by the record of the Node. If its configuration was changed and nothing was moved, they go on with the store that counts, and only `kleya space status` on the Node shows the difference. What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket. The place is then missing, and `kleya space unmount <name> --discard` on the Node gives it up.
 
-**`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
+**`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. The same holds for `ws attach`, `ws release`, `unmount` and `daemon stop`, which can wait for a flush, and on a [local copy](#local-copies) for passes: the daemon carries out what it was asked for, and stderr says so. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
 
 **`ws release`** stores the workspace with its [contribution](02-namespace-and-vcs.md#contributions) first, and fails if it cannot. It then warns if `repo/` is still unpublished, and names what the next host will not have, such as a stash.
 
@@ -293,6 +293,7 @@ What a [local copy](08-local-copy.md) changes for each command. The help does no
 | `ws attach` | Copies one more workspace in, and ends when it is there. The workspace must be one of the grant |
 | `ws flush` | Runs a pass and flushes, with [this promise](08-local-copy.md#what-ws-flush-promises) |
 | `ws release`, `unmount`, `daemon stop` | [End the copy](08-local-copy.md#the-end), or that of the workspace, and delete its files |
+| `store move` | Refused with exit `2` while the Space is a copy, with the [commands](08-local-copy.md#restarts) that move the store |
 | `unmount --discard` | Deletes the files too. The question says so and names the directory |
 | `ws list`, `verify-commit`, `sign-commit`, `creds`, `artifact list`, `quarantine list`, `quarantine delete` | The same |
 | `exec` | Is watched in the same way |
