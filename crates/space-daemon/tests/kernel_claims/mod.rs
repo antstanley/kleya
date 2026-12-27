@@ -332,7 +332,7 @@ async fn contend(
     limit: Duration,
 ) -> Tally {
     let auth = SpaceAuthority::new("alpha", 0x7C);
-    auth.init(store.as_ref());
+    auth.init_in(store.as_ref()).await;
     let mut mounted = Vec::new();
     for _ in 0..mounts {
         mounted.push(Box::pin(mount(&store, &auth, limit)).await);

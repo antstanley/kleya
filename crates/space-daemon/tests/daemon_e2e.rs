@@ -203,18 +203,20 @@ impl SpaceAuthority {
     }
 
     /// Store the manifest, as `kleya space init` does. A Space of which nothing is in the bucket
-    /// cannot be attached. Without `await`, for a `store` in memory.
-    fn init(&self, store: &dyn ObjectStore) {
+    /// cannot be attached.
+    async fn init_in(&self, store: &dyn ObjectStore) {
         let manifest = self.manifest();
         let (key, aad) = (s3_keys::manifest(), b"kleya-space-manifest-v1");
         let any = PutCondition::Unconditional;
-        let put = put_sealed(store, &self.keys, key, aad, &manifest, any);
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let polled = std::pin::pin!(put).poll(&mut context);
-        let std::task::Poll::Ready(stored) = polled else {
-            panic!("this store is not in memory");
-        };
+        let stored = put_sealed(store, &self.keys, key, aad, &manifest, any).await;
         stored.unwrap();
+    }
+
+    /// The same without `await`, for a `store` in memory.
+    fn init(&self, store: &dyn ObjectStore) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let stored = std::pin::pin!(self.init_in(store)).poll(&mut context);
+        assert!(stored.is_ready(), "this store is not in memory");
     }
 
     fn manifest(&self) -> SpaceManifest {
