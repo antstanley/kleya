@@ -8,6 +8,8 @@ use super::*;
 
 /// Make a repository of `jj` in the Space and a workspace of it in `ws/agent-2`, with one commit on
 /// `main`. Then add the workspace `agent-1`. Both have a Git worktree.
+///
+/// `rm` has `-f` because macOS deletes a file `._<name>` with its file, and `rm -r` then misses it.
 const TWO_WORKSPACES: &str = "
     git -C repo/.git worktree add -q --orphan -b start \"$PWD/ws/agent-2\"
     cd ws/agent-2
@@ -22,7 +24,7 @@ const TWO_WORKSPACES: &str = "
     git -C ../../repo/.git worktree add -q --detach \"$PWD/../agent-1\" main
     jj workspace add --quiet --no-colocate --name agent-1 -r main ../agent-1/new
     mv ../agent-1/new/.jj ../agent-1/.jj
-    rm -r ../agent-1/new
+    rm -rf ../agent-1/new
     printf ../../../repo/.jj/repo > ../agent-1/.jj/repo
     jj -R ../agent-1 status --quiet";
 

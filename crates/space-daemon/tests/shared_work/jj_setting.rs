@@ -54,7 +54,7 @@ async fn a_repository_gets_the_setting_when_it_is_made_moved_or_replaced() {
     a.look().await;
     a.prints(VALUE, KEPT).await;
     for by in ["pass", "flush"] {
-        a.sh("rm -r ws/agent-1/.jj").await;
+        a.sh("rm -rf ws/agent-1/.jj").await;
         a.sh(OWN_REPOSITORY).await;
         if by == "pass" {
             a.exchange_limited().await;
@@ -88,8 +88,10 @@ async fn a_shared_repository_has_the_setting_before_its_operations_come() {
     assert_eq!(b.sh(VALUE).await, KEPT);
 
     // The daemon is updated: a new one goes on with a repository that lacks the setting.
-    b.sh(&format!("{SETTINGS} > /dev/null; rm -r \"$HOME/jj/repos\""))
-        .await;
+    b.sh(&format!(
+        "{SETTINGS} > /dev/null; rm -rf \"$HOME/jj/repos\""
+    ))
+    .await;
     b.daemon.shutdown().await.unwrap();
     b.daemon = lab.start_daemon(&b.node, false);
     b.grant(&lab, &["agent-1"]).await;
@@ -122,7 +124,7 @@ async fn what_the_user_has_set_stays() {
 
     // The opposite is an answer too, also for a new daemon.
     let opposite = "jj -R ws/agent-1 config set --repo git.abandon-unreachable-commits true";
-    a.sh("rm -r ws/agent-1/.jj").await;
+    a.sh("rm -rf ws/agent-1/.jj").await;
     a.sh(OWN_REPOSITORY).await;
     a.sh(opposite).await;
     a.look().await;
