@@ -122,6 +122,11 @@ pub(super) async fn work(root: &Path) {
     mark(root, "released");
 }
 
+/// Note that another test has killed a child at every step up to now.
+fn note_first_step(root: &Path) {
+    fs::write(root.join("first"), steps_taken().to_string()).unwrap();
+}
+
 /// Lose the workspace of a copy to another host, with edits that no pass has read.
 pub(super) async fn lose(root: &Path) {
     let host = Machine::start(root, "a").await;
