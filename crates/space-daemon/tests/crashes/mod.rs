@@ -373,11 +373,6 @@ fn is_marked(root: &Path, what: &str) -> bool {
     root.join(format!("done-{what}")).exists()
 }
 
-/// Note that another test has killed a child at every step up to now.
-fn note_first_step(root: &Path) {
-    fs::write(root.join("first"), steps_taken().to_string()).unwrap();
-}
-
 fn assert_ok(answer: &SpaceIpcResponse) {
     assert_eq!(*answer, SpaceIpcResponse::Ok);
 }
