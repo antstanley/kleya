@@ -1,12 +1,17 @@
 //! `kleya library attach`, `detach` and `status` over a real `kleyad` and `kleya-noded`.
 
-use super::kleya_bin;
+use super::{kleya_bin, save_paired_binding, UPDATED_NODE};
+use nix::{
+    sys::signal::{kill, Signal},
+    unistd::Pid,
+};
 use serde_json::Value;
 use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt as _,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
+    time::Duration,
 };
 
 type Kleya<'a> = &'a dyn Fn(&[&str]) -> Command;
@@ -58,6 +63,7 @@ pub fn check(kleya: Kleya<'_>, home: &Path, node: &Path) {
     attach_and_detach(kleya, node);
     changes_on_the_node(kleya, home, node);
     errors_change_nothing(kleya, node);
+    a_node_that_does_not_answer(kleya, home);
     let (code, _, err) = run(kleya, &["detach", "--node", "studio", "--force"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
@@ -204,4 +210,53 @@ fn errors_change_nothing(kleya: Kleya<'_>, node: &Path) {
     let row = "studio\tconflict\t.codex/config.toml\tcannot be parsed or has duplicate keys\n";
     assert!(out.contains(row), "{out}");
     fs::write(&config, before).unwrap();
+}
+
+/// Another Node is paired, and nothing listens at its endpoint.
+fn a_node_that_does_not_answer(kleya: Kleya<'_>, home: &Path) {
+    let bindings = home.join(".config/kleya/bindings");
+    save_paired_binding(&bindings);
+    let (code, out, err) = run(kleya, &["status"]);
+    assert_eq!(code, 74, "{err}");
+    let rows: Vec<_> = out.lines().map(|row| columns(row)[..2].to_vec()).collect();
+    assert_eq!(rows.len(), 2, "{out}");
+    assert!(rows.contains(&vec!["studio", "current"]), "{out}");
+    assert!(rows.contains(&vec![UPDATED_NODE, "unreachable"]), "{out}");
+
+    // An interrupt ends the wait, and the Node after it is not changed.
+    let args = [
+        "library",
+        "detach",
+        "--node",
+        UPDATED_NODE,
+        "--node",
+        "studio",
+    ];
+    let mut command = kleya(&args);
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let id = Pid::from_raw(i32::try_from(child.id()).unwrap());
+    kill(id, Signal::SIGINT).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(130), "{said}");
+    assert!(said.contains("kleya library status --node"), "{said}");
+    assert_eq!(output.stdout, b"");
+    assert_eq!(run(kleya, &["status", "--node", "studio"]).0, 0);
+
+    // A Node that fails does not keep the next one from being changed. This one is not enrolled.
+    let file = bindings.join(format!("{UPDATED_NODE}.json"));
+    let mut binding: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for field in ["node_endpoint", "node_pqc", "pairing_key"] {
+        binding[field] = Value::Null;
+    }
+    binding["state"] = "pending".into();
+    fs::write(&file, binding.to_string()).unwrap();
+    let detach = ["detach", "--node", UPDATED_NODE, "--node", "studio"];
+    let (code, out, err) = run(kleya, &detach);
+    assert_eq!(code, 2, "{err}");
+    let rows: Vec<_> = out.lines().map(|row| columns(row)[..2].to_vec()).collect();
+    assert_eq!(rows[..2], [[UPDATED_NODE, "failed"], ["studio", "changed"]]);
+    fs::remove_file(file).unwrap();
 }

@@ -234,7 +234,7 @@ fn a_changed_item_is_overwritten_with_consent_only() {
         );
         assert_eq!(node.status().items, [], "{what}");
         change_back(&node);
-        // Something that is gone is no obstacle for a detach, and something changed is with consent.
+        // For a detach, only something changed needs consent, and not something that is gone.
         node.attach(&first());
         change(&node);
         let options = if state == State::Modified {
