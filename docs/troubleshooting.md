@@ -524,8 +524,11 @@ If `restore` exits `74`, its message says what is missing: the restored files ar
 - **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
 - **`jj is not installed`:** `kleya-spaced` looks on its own `PATH` and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
 - **`Configuration cannot be parsed`:** correct the file that the message names.
+- **`jj has not answered within 5 seconds`:** the host is busy, or your home directory is slow. If the line stays, run `jj config list --repo` in the workspace to see what `jj` waits for.
 
-It is tried again within a minute. You can also run this in the workspace yourself:
+If `local_only` has `the settings in <path> cannot be moved to your configuration directory yet`, the cause is the same. These are settings of a `jj` before 0.37, and they stay where they are until `~/.config/jj/` can be written.
+
+It is tried again within a minute. If files disappear although `last_error` names nothing, your shell may have another `XDG_CONFIG_HOME` than `kleya-spaced`, and then `jj` reads other settings. In both cases, run this in the workspace yourself:
 
 ```bash
 jj config set --repo git.abandon-unreachable-commits false
