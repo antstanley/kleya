@@ -35,6 +35,7 @@ use std::{
 mod display_text;
 mod handles;
 mod launch_progress;
+mod library_nodes;
 mod node_session;
 mod on_terminal;
 mod provider_setup;
@@ -1245,6 +1246,9 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
             cmd
         };
         display_text::streams::check(&kleya, &node_home, &work_dir);
+
+        // 9c. A Library is attached, compared and removed.
+        library_nodes::check(&kleya, &home, &node_home);
 
         // 10. `kleya node revoke` revokes the binding here and then on the Node. Once the Node
         // has acknowledged, repeating the command tells it nothing.

@@ -69,8 +69,17 @@ impl StoredInode {
 
     /// Chunks that the content consists of, in order. None if the content is here.
     pub(crate) fn remote_chunks(&self) -> Vec<Blake3Digest> {
-        let chunks = self.stored_chunks().filter(|_| self.is_remote());
-        chunks.map(|(chunk, _)| chunk).collect()
+        let chunks = self.placed_chunks().filter(|_| self.is_remote());
+        chunks.map(|(_, chunk)| chunk).collect()
+    }
+
+    /// The chunks of [`Self::stored_chunks`], each with the byte at which it begins.
+    pub(crate) fn placed_chunks(&self) -> impl Iterator<Item = (u64, Blake3Digest)> + '_ {
+        let mut end = 0;
+        self.stored_chunks().map(move |(chunk, len)| {
+            end += len;
+            (end - len, chunk)
+        })
     }
 }
 

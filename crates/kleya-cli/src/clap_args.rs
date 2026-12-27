@@ -166,7 +166,7 @@ pub enum Cmd {
         #[command(subcommand)]
         action: CredsCommand,
     },
-    /// Check a Library of skills, MCP servers and plugins for coding harnesses
+    /// Manage a Library of skills, MCP servers and plugins for coding harnesses
     Library {
         #[command(subcommand)]
         action: LibraryCommand,
@@ -236,6 +236,49 @@ pub enum LibraryCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Install or update a Library on paired Nodes
+    #[command(
+        override_usage = "kleya library attach [OPTIONS] <LIBRARY>\n       --node <HANDLE>..."
+    )]
+    Attach {
+        /// Name below ~/.config/kleya/libraries, or a path that contains a '/'
+        library: String,
+        #[command(flatten)]
+        change: LibraryChangeArgs,
+    },
+    /// Remove the Library from paired Nodes
+    #[command(override_usage = "kleya library detach [OPTIONS] --node <HANDLE>...")]
+    Detach {
+        #[command(flatten)]
+        change: LibraryChangeArgs,
+    },
+    /// Compare the Library of each Node with its files and with the one on this machine
+    Status {
+        /// Library to compare with. Default: the one here that has the name the Node reports
+        library: Option<String>,
+        /// Node to ask, repeatable. Default: every paired Node
+        #[arg(long = "node", value_name = "HANDLE")]
+        nodes: Vec<String>,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryChangeArgs {
+    /// Node to change, repeatable
+    #[arg(long = "node", value_name = "HANDLE", required = true)]
+    pub nodes: Vec<String>,
+    /// Print what would change, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also overwrite or remove what was changed on the Node since Kleya wrote it
+    #[arg(long)]
+    pub force: bool,
+    /// Print a versioned JSON envelope instead of text
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
