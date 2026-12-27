@@ -33,8 +33,8 @@ use support::{
     gate::Switch,
     gated_space,
     kernel::{
-        blocking, can_mount, mount_table, run, run_as, run_ok, text, unmount, MountGuard, Seen,
-        Tap, ESTALE,
+        blocking, can_mount, mount_table, names_without_attributes, run, run_as, run_ok, text,
+        unmount, MountGuard, Seen, Tap, ESTALE,
     },
     owner_uid, private_dir, RpcClient,
 };
@@ -630,11 +630,7 @@ async fn files_and_directories_work_as_usual() {
         for index in 0..FILES {
             fs::write(many.join(format!("file-{index}")), index.to_string()).unwrap();
         }
-        let names: BTreeSet<_> = fs::read_dir(&many)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), FILES);
+        assert_eq!(names_without_attributes(&many).len(), FILES);
     })
     .await;
     blocking(move || {

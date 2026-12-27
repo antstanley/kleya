@@ -18,7 +18,7 @@ mod nfs_client;
 use kleya_core::CapabilityName;
 use kleya_ipc::{capability_socket_path, read_frame, write_frame, PrivateUnixListener};
 use nfs_client::{
-    kernel::{blocking, can_mount, unmount, MountGuard},
+    kernel::{blocking, can_mount, names_without_attributes, unmount, MountGuard, Tap},
     private_dir,
     volume::{Volume, VOLUME_BYTES},
 };
@@ -51,6 +51,8 @@ struct Out {
 struct Host {
     // Unmounts before the directories are removed.
     _guard: MountGuard,
+    /// Its connections end with it.
+    _tap: Tap,
     server: Option<NfsServerHandle>,
     answers: JoinHandle<()>,
     mountpoint: PathBuf,
@@ -126,7 +128,8 @@ impl Host {
             token: server.export_token(),
             mountpoint: &mountpoint,
         };
-        mount_space(server.address(), request).await.unwrap();
+        let tap = Tap::start(home.path(), server.address());
+        mount_space(&tap.address, request).await.unwrap();
         server.activate().await.unwrap();
 
         fs::write(home.path().join("config.toml"), "").unwrap();
@@ -136,6 +139,7 @@ impl Host {
         let answers = tokio::spawn(answer(listener, vfs, mountpoint.display().to_string()));
         Self {
             _guard: guard,
+            _tap: tap,
             server: Some(server),
             answers,
             mountpoint,
@@ -187,19 +191,20 @@ impl Host {
         ended(self.command(args).spawn().unwrap()).await
     }
 
-    /// Names in a directory of the mount, as programs see them.
+    /// Names in a directory of the mount, without the files in which macOS keeps attributes.
     async fn names(&self, dir: &str) -> Vec<String> {
         let dir = self.at(dir);
-        blocking(move || {
-            let entries = fs::read_dir(dir).unwrap();
-            let name = |entry: std::io::Result<fs::DirEntry>| entry.unwrap().file_name();
-            let mut names: Vec<String> = entries
-                .map(|entry| name(entry).into_string().unwrap())
-                .collect();
-            names.sort_unstable();
-            names
-        })
-        .await
+        blocking(move || names_without_attributes(&dir)).await
+    }
+
+    /// Wait until a publish writes to a file of its own. By then it handles signals.
+    async fn publish_begins(&self) {
+        let started = Instant::now();
+        let is_staged = |name: &String| name.starts_with(".kleya-publish-");
+        while !self.names("artifacts").await.iter().any(is_staged) {
+            assert!(started.elapsed() < START_LIMIT, "it does not begin");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn read(&self, path: &str) -> Vec<u8> {
@@ -319,11 +324,7 @@ async fn an_interrupted_publish_leaves_the_earlier_version_and_no_other_file() {
         .unwrap();
     let child = host.command(&["publish", "demo", &endless, "--key", "key"]);
     let child = { child }.spawn().unwrap();
-    let started = Instant::now();
-    while host.names("artifacts").await.len() < 2 {
-        assert!(started.elapsed() < START_LIMIT, "it does not begin");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    host.publish_begins().await;
     let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap();
     kill_process(pid, Signal::INT).unwrap();
     let out = ended(child).await;

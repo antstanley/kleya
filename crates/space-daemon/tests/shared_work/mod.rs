@@ -14,6 +14,7 @@ mod parts;
 mod publication;
 mod quarantines;
 mod replaced;
+mod tapped;
 mod unmounts;
 
 use super::{
@@ -35,21 +36,29 @@ use space_core::{
     },
     ports::{Clock, ObjectStore},
 };
-use space_daemon::{
-    ipc::ipc_request, os_mount::SystemMounts, run, run::RunningDaemon, worker::execute_worker,
-};
+use space_daemon::{ipc::ipc_request, run, run::RunningDaemon, worker::execute_worker};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tapped::TappedMounts;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 /// Longest time that a kernel may go on by what it knew before a change of the daemon: `acdirmax`
 /// is 3 seconds, and a busy machine needs some more.
 const KNOWN_BEFORE_LIMIT: Duration = Duration::from_secs(20);
+
+/// How long the hosts of a test that makes many commits may last. On macOS each new file waits for
+/// `F_FULLFSYNC` and has a second one for its attributes, so one commit can take a second. The test
+/// runner has the same limit for `parts`.
+const MANY_COMMITS_LIMIT: Duration = if cfg!(target_os = "macos") {
+    Duration::from_mins(12)
+} else {
+    Duration::from_mins(4)
+};
 
 /// A Space in a bucket that is in memory.
 struct Lab {
@@ -135,7 +144,7 @@ impl Lab {
             (&node.kleyad.run_dir, &node.state_dir()),
             Arc::clone(&self.store) as Arc<dyn ObjectStore>,
             Arc::clone(&self.clock) as Arc<dyn Clock>,
-            Arc::new(SystemMounts),
+            Arc::new(TappedMounts::default()),
         );
         options.follows_contributions = follows;
         options.heartbeats_on_request = !follows;
