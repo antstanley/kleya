@@ -1,7 +1,7 @@
 //! The end of a copy, and of one workspace of it.
 
 use super::{
-    changes::Mapped,
+    disk_support::Mapped,
     local_copy_support::{dev, disk_dir, Copy, Stored},
 };
 use space_core::local_copy::TreeState;

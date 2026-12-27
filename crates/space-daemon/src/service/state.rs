@@ -59,6 +59,17 @@ pub(super) enum SpaceState {
     Suspended(Box<SuspendedSpace>),
 }
 
+impl SpaceState {
+    /// The local copy of the Space. It outlives the grant.
+    pub(super) fn copy(&self) -> Option<&Arc<LocalCopy>> {
+        match self {
+            Self::Attached(space) => space.copy.as_ref(),
+            Self::Suspended(space) => space.copy.as_ref(),
+            Self::Detached => None,
+        }
+    }
+}
+
 impl DaemonState {
     /// The attached Space, or why requests that need one are refused.
     pub(super) fn attached_mut(
@@ -176,6 +187,8 @@ pub(super) struct SuspendedSpace {
     pub(super) nfs: Option<NfsServerHandle>,
     /// Whether forcing the unmount failed as well.
     pub(super) still_mounted: bool,
+    /// The local copy, also once its files are deleted or kept.
+    pub(super) copy: Option<Arc<LocalCopy>>,
     /// Workspaces of which the bucket had everything and that the last grant did not permit.
     pub(super) settled: BTreeSet<WorkspaceName>,
     /// Until when the kernel may send what programs have written.
