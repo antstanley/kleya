@@ -134,10 +134,8 @@ pub async fn run_cap(
     match action {
         CapCommand::List { node, json } => {
             let items = if let Some(handle) = node.as_deref() {
-                {
-                    let listed = list_remote_capabilities(cfg, handle);
-                    wait_or_cancel(handle, cancel, listed).await?
-                }
+                let listed = list_remote_capabilities(cfg, handle);
+                wait_or_cancel(handle, cancel, listed).await?
             } else {
                 list_local_capabilities(cfg).await?
             };

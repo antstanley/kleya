@@ -1372,6 +1372,7 @@ fn load_space_config_in(dir: &Path, name: &str) -> Result<SpaceConfig> {
     Ok(cfg)
 }
 
+/// Read the root key of a Space from its key store.
 ///
 /// An interrupt ends the wait for the user of a key store with [`Error::UserAborted`].
 async fn unlock_key_envelope_in(
