@@ -19,7 +19,11 @@ use space_core::{
 };
 use space_daemon::{ipc::ipc_request, limits::IPC_CONNECTIONS_MAX, run::RunningDaemon};
 use space_nfs::proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    io::{Read as _, Write as _},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt},
     net::UnixStream,
@@ -714,19 +718,39 @@ async fn the_daemon_ends_after_an_unmount_whose_client_has_gone() {
 
 /// Whoever has the answer to an unmount may start the next daemon at once, so it must not reach
 /// the old one any more. That one would only say that it is stopping.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nobody_reaches_a_daemon_that_has_answered_an_unmount() {
-    const ROUNDS: usize = 100;
-    let t = Timed::plain(0xBC);
-    let node = Node::new().await;
-    for round in 0..ROUNDS {
-        let daemon = t.spawn(&node);
-        let answer = unmount(&daemon, false, false).await;
-        assert!(!daemon.control_socket().exists(), "round {round}");
-        assert!(matches!(answer, SpaceIpcResponse::Unmounted { .. }));
+///
+/// The daemon has one thread, and another task holds it up between any two steps. So a client on
+/// a thread of its own sees what is there right after the answer.
+#[test]
+fn nobody_reaches_a_daemon_that_has_answered_an_unmount() {
+    const HELD_UP: Duration = Duration::from_millis(5);
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    // Look for input after each step, although there is always a task to run.
+    let runtime = runtime.enable_all().event_interval(1).build().unwrap();
+    runtime.block_on(async {
+        let node = Node::new().await;
+        let daemon = Timed::plain(0xBC).spawn(&node);
+        let socket = daemon.control_socket().to_path_buf();
+        let holding_up = tokio::spawn(std::future::poll_fn(|context| {
+            std::thread::sleep(HELD_UP);
+            context.waker().wake_by_ref();
+            std::task::Poll::<()>::Pending
+        }));
+        let client = tokio::task::spawn_blocking(move || {
+            let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
+            let request = serde_json::to_vec(&PLAIN_UNMOUNT).unwrap();
+            let length = u32::try_from(request.len()).unwrap();
+            client.write_all(&length.to_be_bytes()).unwrap();
+            client.write_all(&request).unwrap();
+            client.read_exact(&mut [0; 4]).unwrap();
+            assert!(!socket.exists(), "the old daemon can still be reached");
+        });
+        client.await.unwrap();
+        holding_up.abort();
         timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
-    }
-    node.kleyad.stop().await;
+        node.kleyad.stop().await;
+    });
 }
 
 const PLAIN_UNMOUNT: SpaceIpcRequest = SpaceIpcRequest::Unmount {
