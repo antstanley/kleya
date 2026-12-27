@@ -115,6 +115,16 @@ impl Copied {
         self.host.daemon().daemon().tend_local_copy().await
     }
 
+    /// Have the daemon copy in the repository, which comes before the first workspace.
+    async fn copy_repository(&self) {
+        let waiting = self.copy().await.copying;
+        assert_eq!(self.tend().await, Duration::ZERO);
+        let status = self.copy().await;
+        assert_eq!(status.state, LocalCopyState::Copying);
+        assert_eq!((status.copying, status.last_error), (waiting, None));
+        assert!(status.files > 0 && status.files == status.files_total);
+    }
+
     /// Have the daemon do what it does by itself until all workspaces are there.
     async fn copy_in(&self) {
         while !self.copy().await.copying.is_empty() {
@@ -181,6 +191,7 @@ impl Copied {
             ipc_version: IPC_VERSION_V1,
             workspace: name("agent-1"),
             sign_program: "/usr/bin/kleya".into(),
+            host_files: false,
         };
         self.host.ipc(request).await
     }

@@ -59,10 +59,9 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
     let state = match instance.state().and_then(e::InstanceState::name) {
         Some(e::InstanceStateName::Pending) => ProviderNodeState::Pending,
         Some(e::InstanceStateName::Running) => ProviderNodeState::Running,
-        Some(e::InstanceStateName::ShuttingDown | e::InstanceStateName::Stopping) => {
-            ProviderNodeState::Stopping
-        }
+        Some(e::InstanceStateName::Stopping) => ProviderNodeState::Stopping,
         Some(e::InstanceStateName::Stopped) => ProviderNodeState::Stopped,
+        Some(e::InstanceStateName::ShuttingDown) => ProviderNodeState::Terminating,
         Some(e::InstanceStateName::Terminated) => ProviderNodeState::Terminated,
         Some(_) | None => ProviderNodeState::Unknown,
     };
@@ -115,6 +114,29 @@ mod tests {
         assert_eq!(node.state, ProviderNodeState::Running);
         assert!(node.managed);
         assert_eq!(node.summary.as_deref(), Some("m8g.xlarge"));
+    }
+
+    /// An instance that shuts down never comes back, and one that stops can.
+    #[test]
+    fn every_state_of_an_instance_is_told_apart() {
+        use e::InstanceStateName as Name;
+        for (name, state) in [
+            (Name::Pending, ProviderNodeState::Pending),
+            (Name::Running, ProviderNodeState::Running),
+            (Name::Stopping, ProviderNodeState::Stopping),
+            (Name::Stopped, ProviderNodeState::Stopped),
+            (Name::ShuttingDown, ProviderNodeState::Terminating),
+            (Name::Terminated, ProviderNodeState::Terminated),
+            (Name::from("resting"), ProviderNodeState::Unknown),
+        ] {
+            let shown = e::InstanceState::builder().name(name.clone()).build();
+            let instance = e::Instance::builder()
+                .instance_id("i-0123456789abcdef0")
+                .state(shown)
+                .build();
+            let node = map_instance(&instance, "123456789012/eu-west-1").unwrap();
+            assert_eq!(node.state, state, "{name:?}");
+        }
     }
 
     #[test]

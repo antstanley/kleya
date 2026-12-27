@@ -27,7 +27,7 @@ use space_core::{
     limits::SHARED_POLL_SECONDS,
     model::{Blake3Digest, SpaceConfig, SpaceGrant, StoreCopyWindow, WorkspaceName},
     ports::ObjectStore,
-    shared::LinkedFiles,
+    shared::{LinkedFiles, RefName, MANAGED_REMOTE},
     Result, SpaceError,
 };
 use space_nfs::{beside_tasks, crash_point, SpaceVfs};
@@ -222,7 +222,7 @@ impl AttachedSpace {
         keys: &HasKeys,
         scratch: PathBuf,
     ) -> Option<ApplyJob> {
-        self.mounted_at()?;
+        self.repository_at()?;
         let held = self.leases.iter();
         let held = held.map(|(workspace, active)| (workspace.clone(), active.confirmed));
         Some(ApplyJob {
@@ -293,11 +293,21 @@ impl SpaceDaemon {
             self.restore_all(&job).await?;
             self.apply_all(&job, &mut seen).await
         };
-        let applied = tokio::select! {
+        let mut applied = tokio::select! {
             biased;
             () = stop.cancelled() => Ok(()),
             applied = applied => applied,
         };
+        let shown = self.show_in_copy(&keys, &stop).await;
+        let again = match shown {
+            Ok(lost) => self.look_again(&lost).await,
+            Err(error) => Err(error),
+        };
+        match again {
+            Ok(false) => {}
+            Ok(true) => seen.clear(),
+            Err(error) => applied = applied.and(Err(error)),
+        }
         drop(keys);
         let failed = applied.err().map(|err| err.to_string());
         self.contributions.note("leases/", failed);
@@ -305,6 +315,58 @@ impl SpaceDaemon {
         let retry = retries.map(|failed| failed.again_at).min();
         let poll = Instant::now() + POLL;
         retry.map_or(poll, |retry| retry.min(poll))
+    }
+
+    /// Bring to the disk of a local copy what the store shows of other hosts now. Returns the refs
+    /// whose commits were deleted here.
+    pub(super) async fn show_in_copy(
+        &self,
+        keys: &HasKeys,
+        stop: &CancellationToken,
+    ) -> Result<BTreeSet<RefName>> {
+        let (copy, applier) = {
+            let Ok(attached) = self.lock_attached().await else {
+                return Ok(BTreeSet::new());
+            };
+            let Some(copy) = attached.live_copy().filter(|copy| copy.has_repository()) else {
+                return Ok(BTreeSet::new());
+            };
+            let scratch = self.scratch_dir("contributions");
+            let applier = attached.applier(&self.contributions, keys, scratch);
+            (Arc::clone(copy), applier)
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Ok(BTreeSet::new()),
+            shown = copy.bring_refs(&applier.tools) => shown,
+        }
+    }
+
+    /// Have the contributions of the `lost` refs applied anew. Returns whether there are any: one
+    /// that is not complete is tried again anyway.
+    async fn look_again(&self, lost: &BTreeSet<RefName>) -> Result<bool> {
+        if lost.is_empty() {
+            return Ok(false);
+        }
+        let vfs = Arc::clone(&self.lock_attached().await?.vfs);
+        let below = format!("{MANAGED_REMOTE}/");
+        let places = lost.iter().filter_map(|name| {
+            let place = name.as_str().strip_prefix(&below)?;
+            WorkspaceName::new(place.split('/').next()?).ok()
+        });
+        let mut is_any = false;
+        for workspace in places.collect::<BTreeSet<_>>() {
+            let name = applied_name(&workspace);
+            let is_applied = vfs.store().get_meta(&name)?;
+            if is_applied.is_some_and(|applied| !applied.is_empty()) {
+                vfs.change_shared(|change| change.put_meta(&name, b"").map(Some))?;
+                is_any = true;
+            }
+        }
+        if is_any {
+            self.contributions.held_packs.forget_all();
+        }
+        Ok(is_any)
     }
 
     /// Fetch the large objects that the last passes have left, and ask for another pass.
@@ -359,7 +421,7 @@ impl SpaceDaemon {
         Ok(installed.problem)
     }
 
-    /// `None` if the Space is not mounted.
+    /// `None` if no Git can read the repository.
     async fn apply_job(&self, keys: &HasKeys) -> Option<ApplyJob> {
         let attached = self.lock_attached().await.ok()?;
         let scratch = self.scratch_dir("contributions");
@@ -534,26 +596,42 @@ impl SpaceDaemon {
         if restored.is_ok() {
             crash_point();
             self.flushes.wanted.notify_one();
+            self.copy_wanted.notify_one();
         }
         restored
+    }
+
+    /// Take over what the last holders of the workspaces of this host have left with them.
+    async fn restore_held(&self) -> Result<()> {
+        let _alone = self.contributions.seen.lock().await;
+        let (keys, stop) = self.flushes.keys().await;
+        let Some(job) = self.apply_job(&keys).await else {
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Ok(()),
+            restored = self.restore_all(&job) => restored,
+        }
+    }
+
+    /// Take over what `workspace` comes with, so that it can be copied in. Returns why that is not
+    /// done if it is not.
+    pub(super) async fn restore_for_copy(&self, workspace: &WorkspaceName) -> String {
+        let restored = self.restore_held().await.err().map(|err| err.to_string());
+        // Others that wait may need no more than this.
+        self.copy_wanted.notify_one();
+        let why = restored.or_else(|| {
+            let report = self.contributions.report();
+            report.errors.get(workspace.as_str()).cloned()
+        });
+        why.unwrap_or_else(|| "its branches and commits are not taken over yet".into())
     }
 
     /// Wait for the branches, the index and the operations of a workspace that was just attached,
     /// but not for longer than a client waits. What is left is done in the background.
     pub(super) async fn await_restored(&self) {
-        let restored = async {
-            let _alone = self.contributions.seen.lock().await;
-            let (keys, stop) = self.flushes.keys().await;
-            let Some(job) = self.apply_job(&keys).await else {
-                return Ok(());
-            };
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => Ok(()),
-                restored = self.restore_all(&job) => restored,
-            }
-        };
-        match timeout(ATTACH_RESTORE_WAIT, restored).await {
+        match timeout(ATTACH_RESTORE_WAIT, self.restore_held()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(%error, "the contribution of a workspace is taken over later"),
             Err(_) => info!("the contribution of a workspace is still being taken over"),

@@ -96,7 +96,7 @@
 | `LISTING_PARTS_MAX` | `1_024` | Parts of one `union-cas` snapshot, or of the contribution in one workspace snapshot |
 | `LISTED_FILES_MAX` / `SHARED_DEPTH_MAX` | `1_000_000` / `64` | Files and directories, and directory levels, that one snapshot of a shared slice lists itself |
 | `SHARED_PASS_GAP` | `1 s` | Least time between two passes over the shared slices (`space-daemon`) |
-| `SHARED_FIRST_TIMEOUT` | `10 s` | Time for which the flush of a workspace waits for the publication of shared data (`space-daemon`) |
+| `SHARED_FIRST_TIMEOUT` | `10 s` | Time for which the flush of a workspace, and the copying in of a repository, wait for the shared data (`space-daemon`) |
 | `NAME_CALLS_MAX` / `NAME_CALLS_UNTOLD_MAX` | `128` / `64` | Changes of names in `shared/` under way at once, and answers kept whose client has gone (`space-daemon`) |
 | `CLAIM_RETRY_PAUSE` | `200 ms` | Pause before a change of a claim is tried again (`space-daemon`) |
 | `CLAIM_REPEAT_LIMIT` | `120 s` | Time for which a claim, or the answer to a change of names in `shared/`, is kept whose client left before it got the answer (`space-daemon`) |
@@ -219,6 +219,9 @@
 | `STORE_LOCATION_BYTES_MAX` | `32_768` | Largest `store-location.json` or `place.json` a host will read (32 KiB) |
 | `STORE_PLACE_CHECK_TIMEOUT_SECONDS` | `5` | Limit on looking at a chosen place, whose volume may not answer |
 | `STORE_COPY_BUFFER_BYTES` | `1_048_576` | Read at once when a store is copied or compared (1 MiB) |
+| `HOST_FILES_PATH_BYTES_MAX` | `4_096` | Longest path of a directory for [host files](09-host-files.md) |
+| `HOST_FILES_ERROR_CHARS_MAX` | `256` | Longest reason why it cannot be used |
+| `HOST_FILES_COUNT_TIMEOUT_MS` | `2_000` | Time in which `status` adds up sizes. After that it shows what it has as a lower bound |
 | `STORE_MOVE_ANSWER_SECONDS` | `1` | Longest wait for an answer to `MoveStore` |
 | `STORE_MOVE_PROGRESS_SECONDS` | `5` | Time between two lines of progress |
 | `STORE_MOVE_ABANDONED_SECONDS` | `10` | Time without an open request after which a move is cancelled |
@@ -269,7 +272,9 @@ Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < 
 
 ## Entities
 
-- **`SpaceConfig`** — local per-Space configuration record (`~/.config/kleya/spaces/<space>.json`, overridable via `KLEYA_SPACES_DIR` and written atomically at mode `0600`) holding `space_name`, `space_id`, `bucket`, `prefix`, optional `endpoint_url` and `region`, `key_store`, optional `key_selector` (required when `key_store == "op"`), `cache_max_gib`, `commit_signing` (`bool`, default `true`), `credential_sources` (`SessionSources`), optional `author_template` (`AuthorIdentity`), and optional `hydration` (`HydrationPolicy`) with rules for the sources of chunks.
+- **`SpaceConfig`** — local per-Space configuration record (`~/.config/kleya/spaces/<space>.json`, overridable via `KLEYA_SPACES_DIR` and written atomically at mode `0600`) holding `space_name`, `space_id`, `bucket`, `prefix`, optional `endpoint_url` and `region`, `key_store`, optional `key_selector` (required when `key_store == "op"`), `cache_max_gib`, `commit_signing` (`bool`, default `true`), `credential_sources` (`SessionSources`), optional `author_template` (`AuthorIdentity`), optional `hydration` (`HydrationPolicy`) with rules for the sources of chunks, and optional `host_files` (`HostFilesConfig`) with the tools that keep their files in the mount.
+- **`HostFilesConfig`** — `disabled`, the tools (`pnpm`, `uv`, `cargo`) for which [host files](09-host-files.md) are off in this Space. `AttachGrant` carries it.
+- **`HostFilesStatus`** — what one workspace has outside the mount: its directory, and the size for each tool.
 - **`HydrationPolicy` & `HydrationRule`** — operator overrides for the [choice of chunk sources](03-sparse-storage-and-s3.md#hydration-source-selection). The policy holds an optional `local_site` (the `SiteLabel` that a local `kleya space mount` signs into the grant) and an ordered `rules` list. Each rule holds a `reader` selector, a `source` selector, a `strategy` (`HydrationStrategy`) and an optional `max_concurrency`, which a `never` rule cannot have. A selector is `*`, a `SiteLabel` or an `IrohEndpointId`; a source selector may also be `s3`. `*` matches every member, and as a source also `s3`.
 - **`SealedEnvelope`** — self-contained AEAD wrapper (`version`, `key_id`, 32-byte random `salt_b64`, 12-byte `nonce_b64`, `ciphertext_b64`) used for every S3 control record so no workspace names, peer addresses, or VCS pointers appear in plaintext at rest.
 - **`SpaceManifest`** — root metadata decrypted from `manifest.sealed` in S3: `version` (`1`), `space_id`, `space_name`, `root_public_key` (`HybridSigningPublicKey` whose `BLAKE3` digest equals `space_id`), `vcs` (`VcsMode`), `created_at`, `key_check_b64` (AEAD verification tag), `default_ignore` patterns, `store_copies` (up to `STORE_COPIES_MAX` `StoreCopyWindow` entries, normally empty), and root `signature` (`HybridSignature`). It contains no wrapped private key material.

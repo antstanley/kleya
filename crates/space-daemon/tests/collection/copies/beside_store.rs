@@ -322,3 +322,51 @@ async fn a_copy_that_could_not_go_on_keeps_its_store_and_can_be_repeated() {
     assert_eq!(committed(&lab).await, files(&EDITS));
     copied.stop().await;
 }
+
+/// What a program committed, and what another host did, while no daemon ran and the store moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_cross_a_copy_that_was_left_and_whose_store_was_moved() {
+    let lab = Lab::new(0x67).await;
+    let first = Copied::ready(&lab).await;
+    first.add_worktree();
+    let commit = |text: &str| {
+        first.write("agent-1/a.txt", text.as_bytes());
+        first.git("ws/agent-1", &["add", "."]);
+        first.git("ws/agent-1", &["commit", "-qm", text]);
+        first.git("ws/agent-1", &["rev-parse", "HEAD"])
+    };
+    let early = commit("early");
+    assert_eq!(first.flush("agent-1").await, SpaceIpcResponse::Ok);
+
+    let mut second = Copied::idle(&lab, &["agent-1", "agent-2"]).await;
+    assert_eq!(second.mount("agent-2").await, SpaceIpcResponse::Ok);
+    second.copy_in().await;
+    let shown = "refs/remotes/space/agent-1/agent-1";
+    Box::pin(second.host.daemon().daemon().apply_contributions()).await;
+    assert_eq!(second.git("repo", &["rev-parse", shown]), early);
+
+    second.kill().await;
+    // A branch of a program, and a change that programs cannot make to what the daemon shows.
+    second.git("repo", &["branch", "mine", shown]);
+    second.git("repo", &["update-ref", "-d", shown]);
+    let late = commit("late");
+    assert_eq!(first.flush("agent-1").await, SpaceIpcResponse::Ok);
+    second.host.spawn();
+    let stores = second.stores();
+    second.moves_store(Some(&stores)).await;
+    assert_eq!(second.mount("agent-2").await, SpaceIpcResponse::Ok);
+    Box::pin(second.host.daemon().daemon().apply_contributions()).await;
+    assert_eq!(second.git("repo", &["rev-parse", shown]), late);
+    assert_eq!(second.git("repo", &["rev-parse", "mine"]), early);
+    second.git("repo", &["fsck", "--connectivity-only"]);
+    let status = second.copy().await;
+    assert_eq!(
+        (status.state, status.last_error),
+        (LocalCopyState::Ready, None)
+    );
+    assert_eq!(second.flush("agent-2").await, SpaceIpcResponse::Ok);
+    assert!(!is_retained(&second.end(false, false, false).await));
+    assert!(!second.path().exists());
+    second.stop().await;
+    first.stop().await;
+}
