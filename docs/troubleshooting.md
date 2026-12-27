@@ -190,6 +190,15 @@ The variables `KLEYA_AWS_ENROLLMENT_*` of earlier versions have no effect any mo
 
 A resource with a name that Kleya uses does not have Kleya's tags, or holds something else. Nothing was changed. The `conflict` line says what is wrong and which command resolves it. Hand a resource over to Kleya only if nothing else uses it.
 
+For `s3-bucket`:
+
+- `S3 refuses it to account …` means that another account has a bucket of this name, or that you may not read yours. With the rights [for a setup](aws-setup.md#to-set-up), it is the former. Make a bucket of your own and use `--space-access`.
+- `its lifecycle rule … deletes objects by their age` and the like mean that somebody added a rule that would destroy a Space. Remove or disable that rule.
+
+### `another setup works on it, or AWS has not finished an earlier change to it` (exit `2`)
+
+Two setups ran at the same time, or a bucket of that name was deleted a short while ago. S3 can refuse the name for an hour or more. Run the command again later.
+
 ### A setup step failed (exit `70`, `74` or `2`)
 
 What was made before stays, and the message names it. For `AccessDenied`, compare your rights with [those for a setup](aws-setup.md#to-set-up). Then run the command from the message, which does the rest.
@@ -263,6 +272,12 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
 `kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
+
+### `the connection to Node '...' ended before the program did` (exit `74`)
+
+The session ended without the program's exit status. Most often `kleyad` or `kleya-noded` restarted on the Node, for example during `kleya node update`, or the Node stopped or lost its network. The program was then ended too, and what it had done until then stays. `kleya status` shows whether the Node answers. If it does, read `journalctl -u kleyad -u kleya-noded` there before you start long work again: [a lack of memory](#all-programs-on-a-node-ended-at-once) can be the cause.
+
+`node configure`, `node copy` and `node terminal` say `ended before it answered`. The Node may have carried out the request all the same, so check that before you repeat it.
 
 ### A Node is missing from `kleya list`
 

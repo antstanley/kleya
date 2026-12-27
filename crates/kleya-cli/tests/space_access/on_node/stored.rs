@@ -63,7 +63,7 @@ impl Setting {
     /// The same with a Node that was enrolled by hand, or by itself after its launch.
     pub(super) async fn enrolled(enrollment: Enrollment) -> Self {
         let bench = Bench::new().await;
-        let node = Node::start_with(&bench, enrollment).await;
+        let node = Node::start_expecting(&bench, enrollment, |_| {}).await;
         match enrollment {
             Enrollment::Fingerprint => node.enroll(&bench.machine).await,
             Enrollment::Secret => node.launched(&bench.machine).await,

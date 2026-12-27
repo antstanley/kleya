@@ -254,7 +254,7 @@ A new section after "Reference AWS provider":
 > |---|---|
 > | All | `sts:GetCallerIdentity` |
 > | Launch, list and terminate on `ec2` | `ec2:DescribeImages`, `ec2:DescribeInstances`, `ec2:DescribeVpcs`, `ec2:DescribeSubnets`, `ec2:DescribeSecurityGroups`, `ec2:CreateSecurityGroup`, `ec2:RunInstances`, `ec2:CreateTags` with `ec2:CreateAction`, `ec2:TerminateInstances` with `aws:ResourceTag/kleya:managed`, `ssm:GetParameter` on the public AL2023 parameters, `iam:GetInstanceProfile`, `iam:GetRole`, `iam:PassRole`, `kms:DescribeKey`, `kms:ListResourceTags` and `kms:Encrypt` on the key, and once in an account `iam:CreateServiceLinkedRole` for `spot.amazonaws.com` |
-> | Plan | `kms:DescribeKey`, `kms:ListKeys`, `kms:ListAliases`, `kms:ListResourceTags`, `kms:GetKeyRotationStatus`, `iam:GetRole`, `iam:GetRolePolicy`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies`, `iam:ListInstanceProfilesForRole`, `iam:GetInstanceProfile`, `s3:ListBucket`, `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads` and the `s3:GetBucket*`, `s3:GetEncryptionConfiguration`, `s3:GetLifecycleConfiguration`, `s3:ListTagsForResource` reads, `ec2:DescribeInstances`, `ec2:DescribeSecurityGroups` |
+> | Plan | `kms:DescribeKey`, `kms:ListKeys`, `kms:ListAliases`, `kms:ListResourceTags`, `kms:GetKeyRotationStatus`, `iam:GetRole`, `iam:GetRolePolicy`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies`, `iam:ListInstanceProfilesForRole`, `iam:GetInstanceProfile`, `s3:ListBucket`, `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads` and the `s3:GetBucket*`, `s3:GetEncryptionConfiguration`, `s3:GetLifecycleConfiguration` reads, `ec2:DescribeInstances`, `ec2:DescribeSecurityGroups` |
 > | Apply | `kms:CreateKey`, `kms:CreateAlias`, `kms:EnableKeyRotation`, `kms:TagResource`, `kms:CancelKeyDeletion`, `kms:EnableKey`, `kms:ScheduleKeyDeletion` for a spare key, `iam:CreateRole`, `iam:TagRole`, `iam:UpdateAssumeRolePolicy`, `iam:PutRolePolicy`, `iam:CreateInstanceProfile`, `iam:TagInstanceProfile`, `iam:AddRoleToInstanceProfile`, `iam:PassRole`, `s3:CreateBucket`, `s3:TagResource`, `s3:PutBucketVersioning`, `s3:PutBucketPublicAccessBlock`, `s3:PutBucketOwnershipControls`, `s3:PutBucketPolicy`, `s3:PutEncryptionConfiguration`, `s3:PutLifecycleConfiguration` |
 > | Remove | `iam:RemoveRoleFromInstanceProfile`, `iam:DeleteInstanceProfile`, `iam:DeleteRolePolicy`, `iam:DeleteRole`, `kms:DeleteAlias`, `kms:ScheduleKeyDeletion`, `s3:DeleteBucket`, `ec2:DeleteSecurityGroup` |
 
@@ -365,7 +365,7 @@ New text:
 
 ### `docs/nodes.md` → Binaries on first boot (Add)
 
-Pull request S1 brings this section, which names the table for binaries of your own but not how to fill it. S3 completes it, because it brings `--space-access`. After its list of rules for URLs:
+S3 has applied this block. S1 brought the section, which named the table for binaries of your own but not how to fill it. After its list of rules for URLs:
 
 > **From a build to a Node.** Commit first. A build with uncommitted changes names its commit with `-dirty`, which does not say what is in it.
 >
@@ -571,6 +571,7 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
 | `KMS_DELETION_WINDOW_DAYS` | 30 | `kleya-node-aws` |
 | `MULTIPART_ABORT_DAYS` | 7 | `kleya-node-aws` |
 | `SPACE_VERSION_DAYS` | 14 | `kleya-node-aws` |
+| `VERSIONING_PROPAGATION_MINUTES` | 15 | `kleya-node-aws` |
 | `ROLE_INLINE_POLICY_CHARS_MAX` | 10,240 | `kleya-node-aws` |
 
 A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX` (65,536). The plugin measures the encoded plan and shortens `detail`, never `name`.
@@ -602,7 +603,7 @@ S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits f
 
 **Applied.** S1 has applied its parts of the blocks above to the canonical pages: "First-boot digests" and its two decisions, the "Override semantics" of the bootstrap, and `ReleaseArtifact` and `release_artifacts` in the schema. `setup-plan` is not named there yet. The "Current text" of those blocks is therefore out of date.
 
-S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 adds the bucket, Space access, the `--space*` flags and `ROLE_INLINE_POLICY_CHARS_MAX`. S4 adds everything about teardown. Until then, the plugin answers `config-invalid` to a `SetupSpec` that asks for either. These rules were settled while S2 was built and reviewed:
+S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 has added the bucket, Space access, the `--space*` flags and their limits. S4 adds everything about teardown. Until then, the plugin answers `config-invalid` to a `SetupSpec` that asks for it. These rules were settled while S2 was built and reviewed:
 
 - `enrollment_key_arn` and `instance_profile_arn` are set together or not at all, because the role in the profile must be allowed to use that key.
 - `CreateKey` is not repeated by the SDK. A second key after a lost reply would cost money and nobody would know of it.
@@ -610,6 +611,19 @@ S2 has applied its parts to the canonical pages: the command tree, the wire prot
 - `ConcurrentModification`, with which IAM refuses one of two calls at the same moment, leads to a new reading, as `EntityAlreadyExists` does.
 - The `conflict` on a resource of a newer kleya has no command that adds the tags. Commands in messages name the profile of the operator.
 - The right to `kms:ScheduleKeyDeletion` depends on the window of 30 days and not on a tag, because KMS can take five minutes to apply a condition on the tags of a new key.
+
+These were settled while S3 was built:
+
+- S3 answers `403` both for a bucket of another account and for a missing right, so either is the `conflict` of "a bucket name that belongs to another account", and its text names both.
+- The tags of a bucket are read with `s3:GetBucketTagging`. `s3:ListTagsForResource` belongs to another API and is not needed. The command that hands a bucket over is `aws s3control tag-resource`, because `put-bucket-tagging` deletes every tag that it does not name.
+- The bucket policy and the lifecycle rules exist only as a whole. Setup owns one statement and two rules in them, by name, and writes the others back.
+- A lifecycle rule of others that would delete, archive or no longer restore objects of a Space in the plan is a `conflict`.
+- `--space-access` to a bucket that does not exist is a `conflict`.
+- `--space-region` without `--space` is `config-invalid`.
+- Nothing in S3 is read without `--space` or `--space-access`, so EC2 alone needs no right in S3.
+- An `update` of the bucket goes on if only some of the settings that were shown are still missing.
+- Access to a bucket from elsewhere is a `conflict` if S3 no longer says about it what it said for the plan.
+- After versioning was turned on, the plan says to wait 15 minutes before the first `kleya space init`, because S3 can answer `404` for new objects until then.
 
 ### Tests
 
@@ -640,7 +654,7 @@ S2 has applied its parts to the canonical pages: the command tree, the wire prot
 - The operator who runs `setup` may create IAM roles. Where that is not allowed, an administrator runs it, or creates the resources and gives the two ARNs.
 - `SHA256SUMS` is an asset of the GitHub release, and the same file as on `dl.kleya.dev`. It lists the raw Linux executables, as the release workflow writes it today.
 - No other program uses the names `kleya-*` in the account.
-- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
+- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Another project [reports](https://github.com/superdurable/dex/pull/864) `404` from S3 with the same kind of condition. Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
 - `BLAKE3` of an account ID is not secret. The bucket name lets someone who already guesses the account confirm it, which AWS does not treat as a secret either.
 
 **Decisions**

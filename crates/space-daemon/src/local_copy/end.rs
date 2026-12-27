@@ -252,6 +252,30 @@ pub fn delete_all(disk: &Disk, path: &str) -> Result<()> {
     disk.delete_dir(path).map_err(|err| fail(path, &err))
 }
 
+/// Delete everything in the copy but the file `path`, which the user has given up.
+pub(super) fn delete_but(disk: &Disk, path: &str) -> Result<()> {
+    let judge = |of: &str, _: &Seen| match path.strip_prefix(of) {
+        Some("") => Fate::Keep,
+        Some(rest) if rest.starts_with('/') => Fate::KeepDir,
+        _ => Fate::Delete,
+    };
+    let mut deleting = Deleting {
+        disk,
+        judge: &judge,
+        is_stored: &|_, _, _| false,
+        kept: Vec::new(),
+    };
+    let root = disk.dir("").map_err(|err| fail("", &err))?;
+    deleting.run(root, "")?;
+    match deleting.kept.iter().find(|kept| *kept != path) {
+        None => Ok(()),
+        Some(kept) => {
+            let err = io::Error::other("it is in use, or on another file system");
+            Err(fail(kept, &err))
+        }
+    }
+}
+
 /// What becomes of a file of a tree that has ended. Only what the store has as it is on the disk
 /// goes, and what passes skip because it is of no use without the copy.
 fn fate(rules: TreeRules<'_>, noted: &NotedFiles, path: &str, seen: &Seen) -> Fate {
@@ -332,7 +356,8 @@ pub fn end_tree(
     if is_moved.is_none() {
         let is_there = disk.state(place).map_err(|err| fail(place, &err))?;
         if has_ended && is_there.is_none() {
-            // Nothing is left of it, and only the state was not removed.
+            // Its user has moved the files that were kept somewhere else, or nothing is left of
+            // it, and only the state was not removed.
             vfs.set_disk_tree(tree, None)?;
             return Ok(Vec::new());
         }

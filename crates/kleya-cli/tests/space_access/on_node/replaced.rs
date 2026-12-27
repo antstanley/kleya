@@ -15,7 +15,7 @@ async fn lose_a_node(bench: &Arc<Bench>) {
         .unwrap();
     let on = Arc::clone(bench);
     let node = runtime.spawn(async move {
-        let node = Node::start_with(&on, Enrollment::Secret).await;
+        let node = Node::start_expecting(&on, Enrollment::Secret, |_| {}).await;
         node.launched(&on.machine).await;
         let attach = ["space", "attach", "alpha", "--node", "studio"];
         let attach = [&attach[..], &["--ws", "agent-1", "--no-mount"]].concat();
@@ -43,7 +43,7 @@ async fn a_lost_node_is_replaced_with_nobody_there() {
     lose_a_node(&bench).await;
 
     // The machine of the owner, where the Space is mounted, and the next Node before its launch.
-    let node = Node::start_with(&bench, Enrollment::Secret).await;
+    let node = Node::start_expecting(&bench, Enrollment::Secret, |_| {}).await;
     let _guard = MountGuard::new(&node.mountpoint());
     let run_dir = bench.machine.path("run");
     let options = DaemonOptions {
