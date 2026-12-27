@@ -215,7 +215,8 @@ pub async fn create(kms: &Client, place: &Place, patience: Patience<'_>) -> Resu
         .map_err(|err| {
             AwsPluginError::sdk(err).leaving(
                 "the KMS key was not made, or AWS did not say so. A key that exists all the same \
-                 has kleya's tags, and the next setup uses it, unless another key has the alias by then"
+                 has kleya's tags, and the next setup uses it, unless another key has the \
+                 alias by then"
                     .into(),
             )
         })?;
