@@ -204,14 +204,14 @@ impl JjSettings {
         names_missing: bool,
     ) -> Option<String> {
         let tools = tools.clone().until(Instant::now() + JJ_SETTING_TIMEOUT);
-        let (mut used, mut first) = (BTreeSet::new(), None);
+        let (mut seen, mut first) = (BTreeSet::new(), None);
         for workspace in workspaces {
             let kept = self.keep_in(&tools, files, user, workspace).await;
             let problem = match kept {
                 Ok(Some(path)) => {
                     let known = self.0.get(&path);
                     let problem = known.and_then(|known| known.problem.clone());
-                    used.insert(path);
+                    seen.insert(path);
                     problem
                 }
                 Ok(None) => None,
@@ -223,7 +223,7 @@ impl JjSettings {
                 first.get_or_insert(format!("jj may hide commits in {place}: {problem}"));
             }
         }
-        self.0.retain(|path, _| used.contains(path));
+        self.0.retain(|path, _| seen.contains(path));
         first
     }
 

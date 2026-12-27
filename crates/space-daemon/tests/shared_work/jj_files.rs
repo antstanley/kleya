@@ -208,6 +208,12 @@ async fn owner_changes_topic(seed: u8, change: &str) {
     limited.work(&["on-topic"]).await;
     limited.publish("agent-1").await;
     owner.sh(&format!("cd ws/agent-2; {change}")).await;
+    // The refs come before the operations, which wait until the workspace of the owner is stored.
+    Box::pin(owner.daemon.daemon().publish_shared())
+        .await
+        .unwrap();
+    limited.exchange_limited().await;
+    limited.loses_nothing(&["on-topic", "topic.txt"]).await;
     owner.exchange().await;
     limited.exchange_limited().await;
     limited.loses_nothing(&["on-topic", "topic.txt"]).await;

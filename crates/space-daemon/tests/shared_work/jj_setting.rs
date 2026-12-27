@@ -1,1 +1,280 @@
-//! x
+//! When the managed setting of `jj` is made, and what it leaves alone.
+
+use super::{copied::Copied, moves::hide_jj, *};
+use std::{fs, os::unix::fs::PermissionsExt as _};
+
+/// What `jj` says of the setting in the repository that `ws/agent-1` uses.
+const VALUE: &str =
+    "jj -R ws/agent-1 --ignore-working-copy config list --repo git.abandon-unreachable-commits";
+const KEPT: &str = "git.abandon-unreachable-commits = false";
+const SETTINGS: &str =
+    "cat \"$(jj -R ws/agent-1 --ignore-working-copy config path --repo 2> /dev/null)\"";
+/// A repository of `jj` in the workspace, which uses the Git repository of the Space.
+const OWN_REPOSITORY: &str = "cd ws/agent-1; jj git init --quiet --colocate 2> /dev/null";
+
+impl Host {
+    fn home(&self) -> PathBuf {
+        self.node.tmp.path().join("home")
+    }
+
+    async fn problem(&self) -> Option<String> {
+        self.shared().await.last_error
+    }
+
+    async fn look(&self) {
+        Box::pin(self.daemon.daemon().apply_contributions()).await;
+    }
+}
+
+/// A host on which `ws/agent-1` is a Git worktree with one commit.
+async fn with_git(lab: &Lab) -> Host {
+    let host = lab.host().await;
+    host.attach("agent-1", false).await;
+    host.sh(GIT_REPOSITORY).await;
+    host
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_gets_the_setting_when_it_is_made_moved_or_replaced() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x91);
+    let (a, b) = (with_git(&lab).await, lab.host().await);
+    a.look().await;
+    a.sh(OWN_REPOSITORY).await;
+    a.sh("cd ws/agent-1; jj config set --repo ui.color never")
+        .await;
+    a.prints(
+        VALUE,
+        "Warning: No matching config key for: git.abandon-unreachable-commits",
+    )
+    .await;
+    // Each of these finds it: a look for contributions, a pass over the shared data and a flush.
+    a.look().await;
+    a.prints(VALUE, KEPT).await;
+    for by in ["pass", "flush"] {
+        a.sh("rm -r ws/agent-1/.jj").await;
+        a.sh(OWN_REPOSITORY).await;
+        if by == "pass" {
+            a.exchange_limited().await;
+        } else {
+            a.flush("agent-1").await;
+        }
+        a.prints(VALUE, KEPT).await;
+    }
+    let id = a.sh("cat ws/agent-1/.jj/repo/config-id").await;
+    a.release("agent-1").await;
+
+    // The ID comes along, but the settings do not. They are there when the attach answers.
+    b.attach("agent-1", false).await;
+    assert_eq!(b.sh("cat ws/agent-1/.jj/repo/config-id").await, id);
+    assert_eq!(b.sh(VALUE).await, KEPT);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_repository_has_the_setting_before_its_operations_come() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x92);
+    let (a, mut b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    assert_eq!(b.sh(VALUE).await, KEPT);
+
+    // The daemon is updated: a new one goes on with a repository that lacks the setting.
+    b.sh(&format!("{SETTINGS} > /dev/null; rm -r \"$HOME/jj/repos\""))
+        .await;
+    b.daemon.shutdown().await.unwrap();
+    b.daemon = lab.start_daemon(&b.node, false);
+    b.grant(&lab, &["agent-1"]).await;
+    b.attach("agent-1", false).await;
+    assert_eq!(b.sh(VALUE).await, KEPT);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_user_has_set_stays() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x93);
+    let a = with_git(&lab).await;
+    a.sh(OWN_REPOSITORY).await;
+    // Neither of the programs that are named here runs.
+    let settings = "# mine\n[ui]\ncolor = \"never\" # keep\npager = \"touch ran\"\n\
+                    [aliases]\nconfig = [\"util\", \"exec\", \"--\", \"touch\", \"ran\"]\n";
+    let write = format!(
+        "cd ws/agent-1; jj config set --repo ui.color never
+         cat > \"$(jj config path --repo)\" <<'END'\n{settings}END"
+    );
+    a.sh(&write).await;
+    a.look().await;
+    let with_setting = format!("{settings}\n[git]\nabandon-unreachable-commits = false");
+    a.prints(SETTINGS, &with_setting).await;
+    a.sh("! ls ran ws/agent-1/ran / | grep -x ran").await;
+
+    // The opposite is an answer too, also for a new daemon.
+    let opposite = "jj -R ws/agent-1 config set --repo git.abandon-unreachable-commits true";
+    a.sh("rm -r ws/agent-1/.jj").await;
+    a.sh(OWN_REPOSITORY).await;
+    a.sh(opposite).await;
+    a.look().await;
+    a.prints(VALUE, &KEPT.replace("false", "true")).await;
+    assert_eq!(a.problem().await, None);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_of_an_old_repository_go_to_the_user() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x94);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh("rm -f repo/.jj/repo/config-id; echo 'ui.color = \"never\"' > repo/.jj/repo/config.toml")
+        .await;
+    a.publish("agent-1").await;
+    a.prints(
+        SETTINGS,
+        "ui.color = \"never\"\n\n[git]\nabandon-unreachable-commits = false",
+    )
+    .await;
+    a.stop().await;
+}
+
+/// `jj` stops in a repository with settings if it cannot write to the directory for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_is_stored_and_moves_after_a_user_has_set_something() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x95);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh("cd ws/agent-1; jj config set --repo ui.color never")
+        .await;
+    for host in [&a, &b] {
+        host.attach("agent-1", false).await;
+        host.sh("cd ws/agent-1; echo more >> more.txt; jj commit --quiet -m more")
+            .await;
+        host.publish("agent-1").await;
+        assert_eq!(host.shared().await.unpublished, [""; 0]);
+        host.release("agent-1").await;
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_outside_the_space_is_left_alone() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x96);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh("jj git init --quiet \"$HOME/other\"
+          mkdir ws/agent-1/.jj; printf \"$HOME/other/.jj/repo\" > ws/agent-1/.jj/repo")
+        .await;
+    a.look().await;
+    a.sh("! ls \"$HOME/other/.jj/repo/config-id\" \"$HOME/jj\" 2> /dev/null")
+        .await;
+    assert_eq!(a.problem().await, None);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_status_says_why_a_setting_is_missing_and_all_else_works() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x97);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    let set_mode = |mode| fs::set_permissions(a.home(), fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o500);
+    a.look().await;
+    let problem = a.problem().await.expect("the setting is missing");
+    assert!(problem.starts_with("jj may hide commits in ws/agent-1: "));
+    assert!(problem.contains("Permission denied"), "{problem}");
+    a.flush("agent-1").await;
+    let shared = a.shared().await;
+    assert_eq!(shared.state, SharedPublicationState::Clean, "{shared:?}");
+    // An attach tries it again at once, and any other look a little later.
+    set_mode(0o700);
+    a.look().await;
+    assert_eq!(a.problem().await, Some(problem));
+    a.attach("agent-1", false).await;
+    assert_eq!(a.problem().await, None);
+    assert_eq!(a.sh(VALUE).await, KEPT);
+    a.release("agent-1").await;
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_jj_is_named_once() {
+    if !can_mount() || Path::new("/usr/local/bin/jj").exists() {
+        return;
+    }
+    let lab = Lab::new(0x98);
+    let (limited, owner) = (lab.host().await, lab.publisher().await);
+    for host in [&limited, &owner] {
+        host.attach("agent-1", true).await;
+        host.sh("rm -rf ws/agent-1/.jj").await;
+        let make = JJ_REPOSITORY.replace("git init -q --bare repo/.git", "");
+        host.sh(&make).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let jj = std::env::var_os("PATH").unwrap();
+    let jj = std::env::split_paths(&jj).map(|dir| dir.join("jj"));
+    let jj = jj.into_iter().find(|jj| jj.is_file()).unwrap();
+    if hide_jj(dir.path()).is_none() || Path::new("/opt/homebrew/bin/jj").exists() {
+        return;
+    }
+    owner.look().await;
+    let missing = "jj may hide commits in ws/agent-1: jj is not installed";
+    assert_eq!(owner.problem().await.as_deref(), Some(missing));
+
+    // The one of the user is found, although the `PATH` of the daemon does not have it.
+    let bin = owner.home().join(".cargo/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(jj, bin.join("jj")).unwrap();
+    owner.attach("agent-1", false).await;
+    assert_eq!(owner.problem().await, None);
+    owner
+        .sh(&format!(
+            "PATH=\"$HOME/.cargo/bin:$PATH\"; test \"$({VALUE})\" = '{KEPT}'"
+        ))
+        .await;
+    limited.stop().await;
+    owner.stop().await;
+}
+
+/// `jj` is not for a local copy, but nothing keeps a program from using it there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jj_in_a_local_copy_has_the_setting() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x99);
+    let a = with_git(&lab).await;
+    a.release("agent-1").await;
+    let copied = Copied::new(&lab, "agent-1").await;
+    copied.sh(OWN_REPOSITORY).await;
+    copied.look().await;
+    assert_eq!(copied.sh(VALUE).await, KEPT);
+    a.stop().await;
+    copied.0.stop().await;
+}
