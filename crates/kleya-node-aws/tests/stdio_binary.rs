@@ -199,6 +199,11 @@ async fn no_node_is_found_by_a_name_that_has_the_form_of_an_id() {
         panic!("there is nothing to ask AWS for");
     };
     assert_eq!(nodes, []);
-    let (code, message) = refused(named("devbox")).await;
-    assert_eq!(code, ProviderErrorCode::Provider, "{message}");
+    // No instance has an ID this short, so an earlier Node keeps its name.
+    for name in ["devbox", "i-ada", "i-0123456"] {
+        let (code, message) = refused(named(name)).await;
+        assert_eq!(code, ProviderErrorCode::Provider, "{name}: {message}");
+    }
+    let shortest = answer(named("i-01234567")).await;
+    assert!(matches!(shortest, NodeProviderResponse::Nodes { nodes, .. } if nodes.is_empty()));
 }

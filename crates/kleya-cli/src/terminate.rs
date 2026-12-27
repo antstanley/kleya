@@ -2,11 +2,11 @@
 //! terminate the Node. `06-launch-and-connect.md` specifies the steps.
 
 use crate::{
-    bindings::BindingStore,
+    bindings::{can_be_of, BindingStore},
     clap_args::{Cli, TerminateArgs},
-    dispatch::{ask_within, confirm_or_cancel, Answer},
+    dispatch::{ask_within, confirm_or_cancel, drop_typed_ahead, Answer},
     exit_code::code_for,
-    node::resolve_provider_node_id,
+    node::{refuse_unmanaged, resolve_provider_node_id},
     output,
     plugin::{
         build_provider_config, resolve_active_provider, resolve_node_provider_binary,
@@ -26,9 +26,6 @@ use node_core::{ProviderNode, ProviderNodeId};
 use space_core::model::SpaceName;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-
-/// Provider in the binding of a Node that was enrolled by hand.
-const MANUAL_PROVIDER: &str = "manual";
 
 /// Longest reason that is printed for one Space, in characters.
 const REASON_CHARS_MAX: usize = 300;
@@ -90,9 +87,9 @@ pub async fn run_within(
     limits: Limits,
 ) -> Result<i32> {
     let store = BindingStore::open_default()?;
-    let mut binding = store.resolve(&args.handle)?;
-    if let Some(binding) = &binding {
-        check_scope(binding, cli)?;
+    let known = store.resolve(&args.handle)?;
+    if let Some(known) = &known {
+        check_scope(known, cli)?;
     }
 
     // A plugin or Node that is missing is found before any Space is unmounted.
@@ -101,27 +98,22 @@ pub async fn run_within(
     let (region, profile) = (cli.region.as_deref(), cli.profile.as_deref());
     let pcfg = build_provider_config(cfg, &provider, region, profile);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let target_id = match &binding {
-        Some(binding) => ProviderNodeId::new(&binding.host_id)?,
+    let target_id = match &known {
+        Some(known) => ProviderNodeId::new(&known.host_id)?,
         None => resolve_provider_node_id(&mut client, &args.handle, &pcfg, cancel).await?,
     };
-    if binding.is_none() {
-        // The provider can know a paired Node by a name that is no alias on this host.
-        binding = store.resolve(target_id.as_str())?;
-        if let Some(binding) = &binding {
-            check_scope(binding, cli)?;
-        }
-    }
-    if let Some(binding) = &binding {
-        check_provider(binding, &provider)?;
-    }
+    // The provider can know a paired Node by a name that is no alias on this host.
+    let mut binding = binding_of(&store, &target_id, cli, &provider)?;
     if !args.yes {
         let node = client.describe(target_id.clone(), pcfg.clone(), cancel);
         let question = end_question(&args.handle, &target_id, &node.await?)?;
+        drop_typed_ahead()?;
         if !confirm_or_cancel(question, cancel).await? {
             let _ = client.shutdown().await;
             return Err(Error::UserAborted);
         }
+        // It can have been paired and given a Space while nobody answered.
+        binding = binding_of(&store, &target_id, cli, &provider)?;
     }
 
     if let Some(binding) = &binding {
@@ -140,6 +132,21 @@ pub async fn run_within(
     Ok(0)
 }
 
+/// What this host knows now about the machine to end.
+fn binding_of(
+    store: &BindingStore,
+    id: &ProviderNodeId,
+    cli: &Cli,
+    provider: &PluginName,
+) -> Result<Option<HostBinding>> {
+    let binding = store.of_machine(id.as_str())?;
+    if let Some(binding) = &binding {
+        check_scope(binding, cli)?;
+        check_provider(binding, provider)?;
+    }
+    Ok(binding)
+}
+
 fn check_scope(binding: &HostBinding, cli: &Cli) -> Result<()> {
     match cli.expected_account.as_deref() {
         Some(expected) if binding.scope != expected => Err(Error::ConfigInvalid {
@@ -155,10 +162,10 @@ fn check_scope(binding: &HostBinding, cli: &Cli) -> Result<()> {
 /// Refuse a Node of another provider. An ID is unique only at its own, and another provider could
 /// end some other machine by it.
 fn check_provider(binding: &HostBinding, provider: &PluginName) -> Result<()> {
-    let known = &binding.provider;
-    if known == provider || known.as_str() == MANUAL_PROVIDER {
+    if can_be_of(binding, provider) {
         return Ok(());
     }
+    let known = &binding.provider;
     Err(Error::ConfigInvalid {
         reason: format!(
             "this host knows '{}' as a Node of the compute provider '{known}', not of \
@@ -175,6 +182,7 @@ fn end_question(handle: &str, id: &ProviderNodeId, node: &ProviderNode) -> Resul
             "the compute provider plugin was asked about the Node {id} and answered with another"
         ))));
     }
+    refuse_unmanaged(node)?;
     let name = node.name.as_deref();
     let node = match name {
         Some(name) => format!("'{name}' ({id})"),

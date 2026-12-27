@@ -283,3 +283,78 @@ fn a_node_of_another_provider_is_not_ended_by_its_id() {
     assert_eq!(lab.run(&["terminate", "box", "--yes"]).code, 0);
     assert_eq!(lab.ended(), ["7"]);
 }
+
+/// A plugin can show machines that `kleya` did not start, and need not refuse to end one.
+#[test]
+fn a_machine_that_is_not_managed_is_never_taken() {
+    let mut foreign = node("n-1", Some("dev"));
+    foreign["managed"] = false.into();
+    let by_name = [
+        ("describe", refusal("not-found", "none")),
+        ("list", nodes(std::slice::from_ref(&foreign))),
+        ended(),
+    ];
+    let lab = Lab::new(&by_name);
+    for args in COMMANDS {
+        let shown = lab.run(args);
+        assert_eq!(shown.code, 9, "{args:?}: {}", shown.err);
+        assert!(shown.err.contains("n-1"), "{}", shown.err);
+    }
+    assert_eq!(lab.ended(), [] as [&str; 0]);
+
+    let lab = Lab::new(&[("describe", described(&foreign)), ended()]);
+    assert_eq!(lab.run(&["terminate", "n-1", "--yes"]).code, 9);
+    // The question is not asked either, and no Space is unmounted for nothing.
+    lab.bind("n-1", "box", "mock");
+    let shown = lab.run(&["terminate", "box"]);
+    assert_eq!(shown.code, 9, "{}", shown.err);
+    assert!(!shown.err.contains("[y/N]"), "{}", shown.err);
+    assert_eq!(lab.ended(), [] as [&str; 0]);
+}
+
+/// The provider names the Node `n-1`. This host knows another one by that text, or one of another
+/// provider.
+#[test]
+fn a_node_found_by_name_is_not_taken_for_another_one_of_this_host() {
+    for (id, name, provider) in [("n-9", "n-1", "mock"), ("n-1", "box", "other")] {
+        let lab = Lab::new(&[
+            ("describe", refusal("not-found", "none")),
+            ("list", nodes(&[node("n-1", Some("dev"))])),
+        ]);
+        lab.bind(id, name, provider);
+        for args in &COMMANDS[1..] {
+            let shown = lab.run(args);
+            assert_eq!(shown.code, 3, "{args:?}: {}", shown.err);
+            assert!(shown.err.contains("local-bindings"), "{}", shown.err);
+        }
+    }
+}
+
+/// No record on this host can have such an ID, so there is none to remove.
+#[test]
+fn a_node_whose_id_is_no_file_name_is_ended_without_an_error() {
+    let lab = Lab::new(&[
+        ("describe", refusal("not-found", "none")),
+        ("list", nodes(&[node("zone/7", Some("dev"))])),
+        ended(),
+    ]);
+    let shown = lab.run(&["terminate", "dev", "--yes"]);
+    let told = (shown.code, shown.out.as_str());
+    assert_eq!(told, (0, "terminated zone/7\n"), "{}", shown.err);
+    assert_eq!(lab.ended(), ["zone/7"]);
+}
+
+/// A provider can accept the end of a machine that is gone. That is how its record goes.
+#[test]
+fn the_record_of_a_machine_that_is_gone_can_be_removed() {
+    let lab = Lab::new(&[("describe", refusal("not-found", "none")), ended()]);
+    lab.bind("n-1", "box", "mock");
+    let shown = lab.run(&["terminate", "box", "--yes"]);
+    assert_eq!(shown.code, 0, "{}", shown.err);
+    assert_eq!(lab.ended(), ["n-1"]);
+    let store = kleya_cli::bindings::BindingStore::open_at(lab.tmp.path().join("bindings"));
+    let store = store.unwrap();
+    for handle in ["box", "n-1"] {
+        assert_eq!(store.resolve(handle).unwrap(), None);
+    }
+}

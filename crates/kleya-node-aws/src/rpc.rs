@@ -121,10 +121,18 @@ impl AwsBackend {
     }
 }
 
+/// Fewest hexadecimal digits in the ID of an EC2 instance.
+const ID_DIGITS_MIN: usize = 8;
+
 /// Whether `text` has the form of the ID of an EC2 instance, whatever its length.
 fn has_id_form(text: &str) -> bool {
     let hex = text.strip_prefix("i-").unwrap_or_default();
     !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `text` can be the ID of an instance that exists.
+fn can_be_id(text: &str) -> bool {
+    has_id_form(text) && text.len() >= "i-".len() + ID_DIGITS_MIN
 }
 
 /// Refuse a handle that cannot be the ID of a Node, so that `kleya` takes it for a name whatever
@@ -196,7 +204,7 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<Vec<ProviderNode>> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
-        if name.is_some_and(has_id_form) {
+        if name.is_some_and(can_be_id) {
             // A `kleya` from before the exact names asks for this if the lookup of an ID failed,
             // and ends the Node that it gets.
             return Ok(Vec::new());

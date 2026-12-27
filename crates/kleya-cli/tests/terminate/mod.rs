@@ -337,6 +337,38 @@ async fn an_interrupt_at_the_first_question_ends_the_command() {
     lab.assert_terminated(false);
 }
 
+/// The question comes only after the provider has answered, and shows what nobody has seen yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_typed_during_the_lookup_does_not_answer_the_first_question() {
+    let lab = Lab::new(&[("docs", &[])]);
+    let mut run = OnTerminal::start(lab.terminate(&[]), "y\nyes\n");
+    run.wait_for("terminate 'web' (box-1)? [y/N]").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(run.child.try_wait().unwrap().is_none(), "{}", run.screen());
+    run.enter("y\n");
+    let (code, stdout, screen) = run.end().await;
+    let told = (code, stdout.as_str());
+    assert_eq!(told, (0, "terminated box-1\n"), "{screen}");
+    lab.assert_terminated(true);
+}
+
+/// `kleya launch --space` can go on in another terminal while nobody answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_is_paired_during_the_first_question_keeps_its_edits() {
+    let lab = Lab::new(&[("docs", &[busy()])]);
+    lab.set_state(HostBindingState::Pending);
+    let mut run = OnTerminal::start(lab.terminate(&[]), "");
+    run.wait_for("terminate 'web' (box-1)? [y/N]").await;
+    save_paired_binding(&lab.tmp.path().join("bindings"));
+    run.enter("y\n");
+    run.wait_for(QUESTION).await;
+    run.enter("n\n");
+    let (code, _, screen) = run.end().await;
+    assert_eq!(code, 10, "{screen}");
+    assert_eq!(lab.asked(), [("docs".into(), false)]);
+    assert_kept(&lab, &screen);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_that_only_the_provider_knows_does_not_skip_the_spaces() {
     let lab = Lab::new(&[("docs", &[busy()])]);
