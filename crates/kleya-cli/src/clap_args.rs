@@ -352,6 +352,13 @@ pub struct LaunchArgs {
     /// Apply persistent machine settings from a JSON document
     #[arg(long)]
     pub machine: Option<PathBuf>,
+    /// Attach this Library: a name below ~/.config/kleya/libraries, or a path that contains a '/'
+    /// [default: default_library in the configuration]
+    #[arg(long, value_name = "LIBRARY", conflicts_with = "no_library")]
+    pub library: Option<String>,
+    /// Attach no Library, whatever the configuration has as default_library
+    #[arg(long)]
+    pub no_library: bool,
     /// Run a local job document after machine configuration
     #[arg(long)]
     pub remote_job: Option<PathBuf>,

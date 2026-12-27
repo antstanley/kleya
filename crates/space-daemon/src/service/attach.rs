@@ -50,7 +50,10 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
-use tokio::{sync::MappedMutexGuard, time::timeout};
+use tokio::{
+    sync::{MappedMutexGuard, MutexGuard},
+    time::timeout,
+};
 use tracing::{info, warn};
 
 /// Content of an `AttachGrant` request.
@@ -139,16 +142,8 @@ impl SpaceDaemon {
         lease_mode: Option<LeaseMode>,
     ) -> Result<SpaceIpcResponse> {
         let now = self.options.clock.now_unix();
-        let mut guard = self.state.lock().await;
-        let state = &mut *guard;
-        if state.ended || state.closing {
-            if state.ended {
-                withdraw_presence(&access).await;
-            }
-            return Err(daemon_is_stopping());
-        }
-        self.enter(state, access, &place).await?;
-        let attached = state.attached_mut(&self.options.space, now)?;
+        let mut guard = self.enter_and_recover(access, &place).await?;
+        let attached = guard.attached_mut(&self.options.space, now)?;
         if lease_mode.is_some() && attached.lease_mode != lease_mode {
             attached.lease_mode = lease_mode;
             attached.save(|_| Ok(()))?;
@@ -190,6 +185,38 @@ impl SpaceDaemon {
         self.flushes.try_again();
         self.publications.try_again();
         Ok(SpaceIpcResponse::Ok)
+    }
+
+    /// Make `access` the current one, and go on with the files of a local copy that was left. The
+    /// state is not locked while they are read.
+    async fn enter_and_recover(
+        &self,
+        access: Access,
+        place: &Place,
+    ) -> Result<MutexGuard<'_, DaemonState>> {
+        let mut state = self.state.lock().await;
+        if state.ended || state.closing {
+            if state.ended {
+                withdraw_presence(&access).await;
+            }
+            return Err(daemon_is_stopping());
+        }
+        self.enter(&mut state, access, place).await?;
+        if !matches!(place, Place::CopiedTo(_)) {
+            return Ok(state);
+        }
+        let now = self.options.clock.now_unix();
+        let attached = state.attached_mut(&self.options.space, now)?;
+        let Some(copy) = self.find_left_copy(attached)? else {
+            return Ok(state);
+        };
+        drop(state);
+        self.recover_copy(&copy).await?;
+        let state = self.state.lock().await;
+        if state.closing {
+            return Err(daemon_is_stopping());
+        }
+        Ok(state)
     }
 
     /// Let programs use an attached Space.
@@ -262,6 +289,7 @@ impl SpaceDaemon {
         path: &Path,
     ) -> Result<MappedMutexGuard<'_, AttachedSpace>> {
         let is_new = !self.lock_open().await?.leases.contains_key(&workspace);
+        self.clear_of_copy(&workspace).await?;
         let attached = self.attach_workspace(workspace.clone(), mode, takeover);
         let mut attached = attached.await?;
         self.copy_in(&mut attached, &workspace, path, is_new)
@@ -633,6 +661,7 @@ impl SpaceDaemon {
             nfs: None,
             still_mounted,
             settled: BTreeSet::new(),
+            copy: None,
             writes_until: Instant::now(),
         })
     }

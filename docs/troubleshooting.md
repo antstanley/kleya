@@ -285,6 +285,16 @@ A record that names only a region was made without an answer about the account, 
 
   Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
 
+### A launch did not attach the Library (exit `2` or `74`)
+
+Unless nothing was started, the Node runs, so do not launch again.
+
+- **`the Node refused the Library '...'`** (exit `2`): the lines before it name what is in conflict. Rename or remove it on the Node, or change the Library, and then run the commands that `kleya` prints under `To go on`.
+- **`the Node does not have the Library '...'`**: the launch ended before this step. Wait until the Node is ready, and run the commands below that line in their order.
+- **`the Library '...' cannot be used`** (exit `2`): nothing was started. The Library is `default_library` in the file that the error names. Correct one of the two, or launch with `--no-library`.
+- **Another reason, or an interrupt:** run the commands under `To go on`. If the Node has the Library already, `kleya library attach` changes nothing.
+- **`the settings of --machine and the Library '...' exclude each other`** (exit `2`): nothing was started. The document manages a file that the Library writes to, or moves the directory of a harness with a variable such as `CODEX_HOME`. Remove that, or launch with `--no-library`.
+
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
 `kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.

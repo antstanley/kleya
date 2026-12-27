@@ -67,3 +67,34 @@ fn strict_config_rejects_unknown_and_legacy_sections() {
         );
     }
 }
+
+#[test]
+fn a_default_library_is_a_name_and_reads_the_same_in_every_format() {
+    let longest = "a".repeat(32);
+    for (name, is_valid) in [
+        ("team", true),
+        (longest.as_str(), true),
+        (&"a".repeat(33), false),
+        ("kleya-library", false),
+        ("Team", false),
+        ("./team", false),
+        ("", false),
+    ] {
+        let toml = toml::from_str::<Config>(&format!("default_library = '{name}'\n"));
+        let yaml = serde_saphyr::from_str::<Config>(&format!("default_library: '{name}'\n"));
+        let json = serde_json::from_str::<Config>(&format!(r#"{{"default_library":"{name}"}}"#));
+        assert_eq!(
+            [toml.is_ok(), yaml.is_ok(), json.is_ok()],
+            [is_valid; 3],
+            "{name:?}"
+        );
+        let Ok(config) = toml else { continue };
+        assert_eq!(yaml.unwrap(), config);
+        assert_eq!(json.unwrap(), config);
+        // What `kleya config show` prints can be read again.
+        let shown = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&shown).unwrap(), config);
+        let parsed = config.parse().unwrap();
+        assert_eq!(parsed.default_library.unwrap().as_str(), name);
+    }
+}
