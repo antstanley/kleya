@@ -55,6 +55,8 @@ mod stored;
 #[cfg(not(target_os = "macos"))]
 mod approved;
 mod programs;
+#[cfg(not(target_os = "macos"))]
+mod replaced;
 
 /// The daemons run already, so `kleyad` has no unit to change.
 struct NoUnits;
