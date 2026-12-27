@@ -259,6 +259,8 @@ kleya creds store agent                       # the token that `claude setup-tok
 kleya creds store npm --variable NPM_TOKEN    # any other name needs --variable
 kleya creds status --json                     # what is stored, and which Nodes got it. Has no values
 kleya creds remove npm                        # Nodes that got it keep it
+kleya creds approve agent npm --hours 12      # the user, at a terminal: send them to launched Nodes without asking
+kleya creds approve --end                     # end all approvals. Needs no terminal
 
 # To one program: exec, harness, terminal, apply, connect and launch have --preset NAME[=VARIABLE]
 kleya node exec dev --preset npm=NODE_AUTH_TOKEN -- npm ci
@@ -268,7 +270,9 @@ kleya space creds sync work --preset agent --preset npm --node dev
 ```
 
 - **Never handle the value.** Ask the user to run `kleya creds store` in their own terminal and to paste it there. Never ask for a token in the chat, write one into a command, a file or an environment variable, or read `~/.config/kleya/creds/secrets/`.
-- Only the user can agree to `--preset`, for `kleya space creds sync` and for each command that starts a program. Exit `10` without a terminal means that they have to run it. Do not open a pseudo terminal to answer the question.
+- Only the user can agree to `--preset`, for `kleya space creds sync` and for each command that starts a program, or in advance with `kleya creds approve`. Exit `10` without a terminal means that no approval covers it. Show the user the reason and the command on stderr, and wait. Never open a pseudo terminal to answer a question, never run `kleya creds approve NAME` yourself, and never write a file below `~/.config/kleya/creds/`.
+- An approval covers the stored secrets that it names, with the value of that moment, on Nodes that this machine launched and that enrolled by themselves, and copies of up to 24 hours. It does not cover `github`, `aws` or other expiring presets, Nodes enrolled by hand, or this machine. Storing a secret again ends its approval.
+- If the user wants you to work on Nodes while they are away, propose `kleya creds approve` with only the names and hours that the work needs, and say that until then every program that runs as them on this machine can send these secrets to Nodes. When the work is done, end the approvals.
 - Before the user agrees, say that every program on the Node can read and keep the secret, also if it is sent for one program, and that only its issuer can end it. `kleya node revoke`, `kleya terminate` and `kleya space creds revoke` do not take it back.
 - Prefer `--preset` on the one command that needs the secret to a sync into the Space. It wins over a variable of the machine config, the job and the Space. Never put a secret into the `env` of a job or of the machine config.
 - With `kleya node terminal`, a terminal server that runs on the Node already does not pass the secret on, and one that the command starts keeps it for all its later sessions. Use `kleya node harness --pty` if only one program is to have it.
@@ -276,6 +280,19 @@ kleya space creds sync work --preset agent --preset npm --node dev
 - `credentials of this run are gone` (exit `74`): nothing was started, and the user can repeat the command.
 - A stored secret is refused with `--persist-s3`. A copy on a host is wiped after 24 hours, or after `--ttl-hours` (1 to 168).
 - If a Node is not trusted any more, show the user which secrets it got (`kleya creds status`), so that they end them at the issuers.
+
+### Replacing a lost Node alone
+
+If a spot Node was reclaimed and the user wants the work to go on, check first that the approvals last long enough: `expires` (Unix seconds) under `secrets[].approval` of `kleya creds status --json`, or `null`. If they do not, ask the user before you launch a Node that you could not use. Then, with the Space mounted on this machine:
+
+```bash
+kleya space ws attach work agent-1 --takeover     # the lost Node still holds the workspace
+kleya space ws release work agent-1
+kleya launch --name dev-2 --space work --ws agent-1
+kleya node harness dev-2 --preset agent --preset npm --space work --ws agent-1 -- claude -p "…"
+```
+
+Take a workspace over only from a Node that is gone. If it still runs, it loses the workspace, and edits that it has not stored go to a quarantine. If the last command exits `10`, the approval has ended: the new Node keeps running, so tell the user and do not launch again.
 
 ## Library of skills, MCP servers and plugins
 
@@ -357,6 +374,10 @@ Read `data.entries[].action` from `kleya update --check --json`: `replace` and `
 
 Update the workstation first, then each paired Node with `kleya node update`, before any other command to that Node. The files come from `bin_dir` and must be built for the Node, so a macOS workstation needs both flags for a Linux Node. The command waits up to four minutes for the Node to return and ends open sessions on it. If it exits `74`, read the reason: a refused binary changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe.
 
+Run `pnpm install` and `uv sync` for a Space workspace in `kleya space exec`. Packages are then on the disk of the host, unencrypted, and `node_modules/` and `.venv` have links to them. They are gone after an unmount, and an install brings them back; for pnpm delete `node_modules/` first. If `exec` says that a `node_modules/` or `.venv` in the mount will be deleted by the next install, ask the user before you install, unless you have made it yourself. `--no-host-files` keeps it. Use `--no-host-files` for `pnpm add -g` too, because a global program installed without it stops working at the unmount. Settings of the project and the user win, so do not set `PNPM_CONFIG_*`, `UV_*` or `CARGO_*` variables to work around it.
+
+Run `cargo` for a Space workspace in `kleya space exec` too. Finished programs are in `target/`, and everything else that Cargo writes is outside the mount: do not look for `target/*/deps` or `target/*/build`. After an unmount the first build compiles everything. If a build stays at `Compiling` without using the processor and no other build runs, a build script may have started Cargo for its own workspace, and both wait for ever: stop it and repeat it with `env -u CARGO_BUILD_BUILD_DIR` or `--no-host-files`. On Linux, `exec` says `a build waits for ever` then, but not with `--no-watch` or in a session of `kleya node harness`.
+
 If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, unless it was given `--no-watch`. `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
 
 If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache and files that are already in the bucket have made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
@@ -424,6 +445,7 @@ kleya space init|mount|unmount|status|ws|attach|quarantine|scratch|artifact|cred
 # Stored secrets
 kleya creds store <name> [--variable <V>]
 kleya creds remove <name>
+kleya creds approve <name>... [--hours <h>] | --end [<name>...]     # only the user approves
 kleya creds status [<name>] [--json]
 kleya space creds sync <s> --preset <name[=V]>... [--ttl-hours <h>] [--persist-s3] [--node <h>]
 

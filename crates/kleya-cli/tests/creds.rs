@@ -436,3 +436,288 @@ async fn an_interrupt_ends_the_wait_for_another_command() {
     assert!(begun.elapsed() < Duration::from_secs(5), "{screen}");
     assert!(home.file("npm").exists());
 }
+
+const APPROVE: [&str; 4] = ["creds", "approve", "npm", "docs"];
+const LIMIT: &str = "? [y/N] (60 s, then no) ";
+
+impl Home {
+    fn approval(&self, name: &str) -> PathBuf {
+        self.path(".config/kleya/creds/approvals")
+            .join(format!("{name}.json"))
+    }
+
+    /// The end of the approval that `status` shows, in Unix seconds.
+    fn approved(&self, name: &str) -> Option<u64> {
+        let out = self.run(&["creds", "status", name, "--json"], "").exits(0);
+        assert!(!out.has_marker());
+        let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        json["data"]["secrets"][0]["approval"]["expires"].as_u64()
+    }
+
+    /// Answer the question of `args` with `answer`.
+    async fn answer(&self, args: &[&str], answer: &str) -> (i32, String, String) {
+        let mut approve = OnTerminal::start(self.command(args), "");
+        approve.wait_for(LIMIT).await;
+        // It has read the files with the values. With 1, the kernel gives a dump to nobody.
+        #[cfg(target_os = "linux")]
+        {
+            let limits = format!("/proc/{}/limits", approve.child.id());
+            let limits = fs::read_to_string(limits).unwrap();
+            let core = limits.lines().find(|it| it.contains("core file size"));
+            let core: Vec<_> = core.unwrap().split_whitespace().skip(4).collect();
+            assert_eq!(core, ["1", "1", "bytes"]);
+        }
+        approve.enter(answer);
+        approve.end().await
+    }
+}
+
+fn now() -> u64 {
+    let now = std::time::SystemTime::now();
+    now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[tokio::test]
+async fn a_person_approves_the_named_secrets_and_nothing_else_does() {
+    let home = Home::new();
+    for (name, variable) in [
+        ("npm", "NPM_TOKEN"),
+        ("docs", "DOCS_KEY"),
+        ("other", "O_KEY"),
+    ] {
+        home.store(name, variable);
+    }
+    let begun = now();
+    let (code, stdout, screen) = home.answer(&APPROVE, "y\n").await;
+    assert_eq!(code, 0, "{screen}");
+    let means =
+        "Programs on these Nodes can read and keep these secrets, and each works until its \
+                 issuer ends it, also after this approval has ended:";
+    let question = "Send them without asking to every Node that this machine has launched or \
+                    launches, for 12 hours, until ";
+    for text in [
+        means,
+        "  npm   NPM_TOKEN  ",
+        "  docs  DOCS_KEY   ",
+        question,
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(!screen.contains("other") && !screen.contains("is approved until"));
+    assert_eq!(stdout.matches("approved ").count(), 2, "{stdout}");
+    let until = home.approved("npm").unwrap();
+    assert!((begun + 43_200..=now() + 43_200).contains(&until));
+    assert_eq!(
+        (home.approved("docs"), home.approved("other")),
+        (Some(until), None)
+    );
+    let file = fs::read_to_string(home.approval("npm")).unwrap();
+    assert!(!file.contains(MARKER) && !screen.contains(MARKER));
+    let mode = fs::metadata(home.approval("npm"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let shown = home.run(&["creds", "status", "npm"], "").exits(0).stdout;
+    assert!(
+        shown.contains("\tapproved until ") && shown.ends_with(" UTC\n"),
+        "{shown}"
+    );
+
+    // Everything but a yes leaves that as it is.
+    for answer in ["n\n", "\n", "yy\n"] {
+        let (code, stdout, screen) = home.answer(&APPROVE, answer).await;
+        assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+        assert!(screen.contains("npm is approved until "), "{screen}");
+    }
+    let typed_ahead = OnTerminal::start(home.command(&APPROVE), "y\n");
+    typed_ahead.wait_for(LIMIT).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    typed_ahead.interrupt();
+    assert_eq!(typed_ahead.end().await.0, 10);
+    assert_eq!(home.approved("npm"), Some(until));
+}
+
+#[tokio::test]
+async fn an_approval_ends_with_its_value_and_when_the_person_says_so() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    home.store("docs", "DOCS_KEY");
+    let (code, _, screen) = home.answer(&APPROVE, "y\n").await;
+    assert_eq!(code, 0, "{screen}");
+    let until = home.approved("docs").unwrap();
+    assert_eq!(home.approved("npm"), Some(until));
+
+    // Storing one again, with the same value, ends its approval and no other.
+    let out = home.store("npm", "NPM_TOKEN");
+    assert!(
+        out.stderr.contains("the approval of npm has ended"),
+        "{out:?}"
+    );
+    assert_eq!(
+        (home.approved("npm"), home.approved("docs")),
+        (None, Some(until))
+    );
+    let (code, _, screen) = home
+        .answer(&["creds", "approve", "npm", "--hours", "1"], "y\n")
+        .await;
+    assert_eq!(code, 0, "{screen}");
+    assert!(screen.contains("for 1 hour, until "), "{screen}");
+    let ends = home.approved("npm").unwrap();
+    assert!(
+        (3_500..=3_600).contains(&(ends - now())),
+        "it has replaced the other"
+    );
+
+    let out = home.run(&["creds", "approve", "--end", "npm"], "").exits(0);
+    assert_eq!(out.stdout, "not approved any more: npm\n");
+    assert!(out.stderr.contains("can still use it"), "{out:?}");
+    assert_eq!(
+        (home.approved("npm"), home.approved("docs")),
+        (None, Some(until))
+    );
+    for _ in 0..2 {
+        let out = home.run(&["creds", "approve", "--end"], "").exits(0);
+        assert_eq!(out.stdout, "no secret is approved any more\n");
+        assert_eq!(home.approved("docs"), None);
+    }
+}
+
+#[test]
+fn nothing_is_approved_outside_the_rules_or_without_a_terminal() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    home.store("docs", "DOCS_TOKEN");
+    let approve = ["creds", "approve"];
+    for (more, words) in [
+        (&[][..], "required arguments"),
+        (&["npm", "--hours", "0"], "1 to 168 hours"),
+        (&["npm", "--hours", "169"], "1 to 168 hours"),
+        (&["npm", "--hours", MARKER], "is not repeated"),
+        (&["npm", "--end", "--hours", "3"], "cannot be used with"),
+        (&["npm", "--yes"], "unexpected argument"),
+        (
+            &["npm", "gone"],
+            "kleya creds store gone --variable GONE_TOKEN",
+        ),
+        (&["npm", "aws"], "aws has sources of its own"),
+        (&["npm", MARKER], "SecretName"),
+        (&["--end", MARKER], "SecretName"),
+    ] {
+        let out = home.run(&[&approve[..], more].concat(), "y\n").exits(2);
+        assert!(!out.has_marker(), "{out:?}");
+        let words = if words == "SecretName" { "" } else { words };
+        assert!(out.stderr.contains(words), "{more:?}: {out:?}");
+    }
+    // An answer that no person has given.
+    let out = home.run(&APPROVE, "y\n").exits(10);
+    assert!(out.stderr.contains("only a person can approve"), "{out:?}");
+    for limit in ["1", "168"] {
+        let args = ["creds", "approve", "npm", "--hours", limit];
+        home.run(&args, "y\n").exits(10);
+    }
+
+    let on_node = |command: &mut Command| {
+        command.env("KLEYA_RUNTIME_DIR", "/run/kleya");
+    };
+    let out = home.run_with(&APPROVE, "y\n", on_node).exits(2);
+    assert!(out.stderr.contains("this machine is a Node"), "{out:?}");
+    let provided = |command: &mut Command| {
+        command.env("KLEYA_SESSION_PROVIDER", "/bin/false");
+    };
+    let out = home.run_with(&APPROVE, "y\n", provided).exits(2);
+    assert!(
+        out.stderr.contains("only a stored secret can be"),
+        "{out:?}"
+    );
+    let plugin = home.path("bin/kleya-auth-npm");
+    fs::write(&plugin, "#!/bin/sh\nexit 1\n").unwrap();
+    set_mode(&plugin, 0o700);
+    let out = home.run(&APPROVE, "y\n").exits(2);
+    assert!(out.stderr.contains("the plugin '"), "{out:?}");
+    fs::remove_file(&plugin).unwrap();
+    let mut config = fs::read_to_string(home.path("config.toml")).unwrap();
+    config +=
+        "[credentials.npm]\nprovider = \"macos-keychain\"\nselector = \"a\"\nidentity = \"b\"\n";
+    fs::write(home.path("config.toml"), config).unwrap();
+    let out = home.run(&APPROVE, "y\n").exits(2);
+    assert!(out.stderr.contains("credentials.npm of the"), "{out:?}");
+    assert!(!home.path(".config/kleya/creds/approvals").exists());
+}
+
+#[tokio::test]
+async fn half_a_terminal_is_none() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    for typed in [true, false] {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = home.command(&["creds", "approve", "npm"]);
+        if typed {
+            command.stdin(Stdio::from(pty.slave));
+        } else {
+            command.stderr(Stdio::from(pty.slave));
+        }
+        let status = command.spawn().unwrap().wait().unwrap();
+        assert_eq!(status.code(), Some(10), "{typed}");
+    }
+    assert!(!home.approval("npm").exists());
+}
+
+#[tokio::test]
+async fn a_secret_that_changes_while_the_question_waits_is_not_approved() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    home.store("docs", "DOCS_TOKEN");
+    for again in [true, false] {
+        let mut approve = OnTerminal::start(home.command(&APPROVE), "");
+        approve.wait_for(LIMIT).await;
+        if again {
+            home.store("docs", "DOCS_TOKEN");
+        } else {
+            home.run(&["creds", "remove", "docs"], "").exits(0);
+        }
+        approve.enter("y\n");
+        let (code, stdout, screen) = approve.end().await;
+        assert_eq!((code, stdout.as_str()), (2, ""), "{screen}");
+        assert!(screen.contains("docs has been stored again"), "{screen}");
+        assert_eq!(home.approved("npm"), None);
+    }
+}
+
+#[tokio::test]
+async fn no_answer_within_a_minute_means_no() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    let approve = OnTerminal::start(home.command(&["creds", "approve", "npm"]), "");
+    approve.wait_for(LIMIT).await;
+    let asked = Instant::now();
+    tokio::time::sleep(Duration::from_secs(55)).await;
+    assert!(!approve.screen().contains("no answer"), "too early");
+    approve
+        .wait_for("no answer within 60 s; nothing was approved")
+        .await;
+    assert!(asked.elapsed() > Duration::from_secs(58));
+    assert_eq!(approve.end().await.0, 10);
+    assert_eq!(home.approved("npm"), None);
+}
+
+#[test]
+fn status_names_an_approval_that_is_not_used_and_shows_the_rest() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    home.store("docs", "DOCS_TOKEN");
+    let approvals = home.path(".config/kleya/creds/approvals");
+    fs::create_dir(&approvals).unwrap();
+    set_mode(&approvals, 0o700);
+    fs::write(home.approval("npm"), "{}").unwrap();
+    set_mode(&home.approval("npm"), 0o600);
+    let out = home.run(&["creds", "status"], "").exits(2);
+    assert_eq!(out.stdout.matches("\tnot approved\n").count(), 2, "{out:?}");
+    assert!(
+        out.stderr.contains("approvals/npm.json' is not used"),
+        "{out:?}"
+    );
+    assert!(!out.stderr.contains("not complete"), "{out:?}");
+    home.run(&["creds", "approve", "--end", "npm"], "").exits(0);
+    home.run(&["creds", "status"], "").exits(0);
+}

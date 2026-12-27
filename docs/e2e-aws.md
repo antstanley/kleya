@@ -294,6 +294,27 @@ s3() { aws --profile admin --region $other s3api "$@"; }
    kleya node exec e2e-smoke -- env | grep -c CLAUDE_CODE_OAUTH_TOKEN      # 0: only that program had it
    ```
 
+6. Check an approval in advance with a new Node, and then with one that replaces it. It needs a mounted Space `work`. `< /dev/null 2> log` takes the terminal away, so nothing can be asked:
+   ```bash
+   kleya creds approve agent --hours 1                                     # answer y
+   kleya launch --name e2e-a --space work --ws agent-1
+   kleya node harness e2e-a --preset agent --space work --ws agent-1 -- claude -p 'say hello' < /dev/null 2> log
+   grep 'without asking' log                                               # names agent, the Node and the end
+   kleya node harness e2e-a --space work --ws agent-1 -- codex --version
+   ```
+   Terminate the instance `e2e-a` in the AWS console, so that it keeps its workspace as a reclaimed one does. Then replace it:
+   ```bash
+   kleya space ws attach work agent-1 --takeover
+   kleya space ws release work agent-1
+   kleya launch --name e2e-b --space work --ws agent-1
+   kleya node harness e2e-b --preset agent --space work --ws agent-1 -- claude -p 'say hello' < /dev/null 2> log
+   kleya creds approve --end
+   kleya node harness e2e-b --preset agent -- claude -p 'say hello' < /dev/null 2> log    # 10, sends nothing
+   kleya creds status agent                                                # both Nodes, approved
+   kleya terminate e2e-b --yes
+   ```
+   On a Mac, repeat the first `kleya node harness` after an update of `kleya`. macOS then wants to ask whether the new version may read the item, and without a terminal the command must exit `10` and send nothing.
+
 ## Manual `kleyad` update and rollback
 
 Restart and rollback of `kleyad` depend on `kleyad.service`, which the automated tests do not run. Check both on a launched Node, with `kleyad` and `kleya-noded` built for it from a newer commit and with `kleya` and the local `kleyad` built from that same commit:

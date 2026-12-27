@@ -1,11 +1,16 @@
 //! The last steps before secrets leave this machine, the same for a Space and for one program.
 
-use super::{invalid, io, now_unix, plan::Consented, Authorized, Plan, Result, Sources};
+use super::{
+    approval::{self, Use},
+    invalid, io, now_unix,
+    plan::{explain_not_sent, Consented},
+    Authorized, Plan, Receiver, Result, Sources, StoredUse,
+};
 use crate::{
     bindings::BindingStore,
     bus::{resolve_bin_dir, KleyadBus},
     cap::map_core_error,
-    creds::{self, SecretDelivery, SecretInfo, SecretStore},
+    creds::{self, utc_minutes, SecretDelivery, SecretInfo, SecretStore},
     node_session::mismatch_allowed,
     output,
     space::load_space_config,
@@ -73,24 +78,93 @@ impl Named {
     }
 }
 
-/// Refuse to send if this machine does not trust exactly this Node any more.
-fn check_still_paired(asked: &HostBinding) -> Result<()> {
+/// The binding as it is now. Refuses to send if this machine does not trust exactly this Node any
+/// more.
+fn still_paired(asked: &HostBinding) -> Result<HostBinding> {
     let now = BindingStore::open_default()?.read_by_id(&asked.host_id)?;
-    let is_same = now.is_some_and(|now| {
+    let same = now.filter(|now| {
         now.state == HostBindingState::Paired
             && now.nonce == asked.nonce
             && now.node_endpoint == asked.node_endpoint
     });
-    if !is_same {
-        return Err(invalid(&format!(
+    same.ok_or_else(|| {
+        invalid(&format!(
             "node '{}' was revoked, removed or enrolled again in the meantime; nothing was sent",
             asked.host_id
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
-/// Look at the trust and the clock again, and then write the list of deliveries.
+/// Refuse to send if an approval that was needed does not count any more. Returns each secret that
+/// goes without a question, and until when it is approved.
+///
+/// A secret about which a person has just answered needs no approval.
+pub(super) fn still_approved(
+    store: &SecretStore,
+    receiver: Receiver<'_>,
+    authorized: &Authorized,
+) -> Result<Vec<(SecretInfo, u64)>> {
+    let approved = authorized.stored.iter().filter(|it| it.approved);
+    let infos: Vec<SecretInfo> = approved.map(|it| it.info.clone()).collect();
+    let what = Use {
+        enrollment: receiver.enrollment(),
+        copy_hours: authorized.copy_hours,
+        copy_until: authorized.copy_hours.map(|_| authorized.packet.expires),
+    };
+    let checked = approval::check(store, &infos, what)?;
+    assert_eq!(checked.len(), infos.len());
+    let pairs = infos.iter().zip(&checked);
+    let ended = pairs.filter_map(|(info, checked)| Some((info, checked.as_ref().err()?)));
+    let ended: Vec<_> = ended.collect();
+    if !ended.is_empty() {
+        let left_undone = match authorized.copy_hours {
+            Some(_) => "Nothing was sent",
+            None => "No program was started",
+        };
+        explain_not_sent(&ended, receiver, left_undone);
+        return Err(Error::UserAborted);
+    }
+    let until: Vec<u64> = checked.into_iter().flatten().collect();
+    Ok(infos.into_iter().zip(until).collect())
+}
+
+/// Tell the operator what goes to `receiver` although nobody was asked.
+fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
+    for (info, until) in approved {
+        output::hint(format_args!(
+            "sending {} as {} ({}) to {receiver} without asking: approved until {}",
+            info.name,
+            info.variable,
+            info.fingerprint,
+            utc_minutes(*until)
+        ));
+    }
+}
+
+/// Refuse to send what this machine would not send any more: to a Node that it does not trust now,
+/// under an approval that has ended, or after the end of the credentials. Returns each secret that
+/// goes without a question, and until when it is approved.
+fn look_again(
+    store: &SecretStore,
+    node: Option<(&str, &HostBinding)>,
+    authorized: &Authorized,
+) -> Result<Vec<(SecretInfo, u64)>> {
+    let current = node.map(|(_, binding)| still_paired(binding)).transpose()?;
+    let receiver = match (node, &current) {
+        (Some((handle, _)), Some(binding)) => Receiver::node(handle, binding),
+        _ => Receiver::ThisMachine,
+    };
+    let approved = still_approved(store, receiver, authorized)?;
+    if authorized.packet.expires <= now_unix()? {
+        return Err(invalid(
+            "the credentials ended before they could be sent; nothing was sent",
+        ));
+    }
+    Ok(approved)
+}
+
+/// Look at the trust, the approvals and the clock again, write the list of deliveries, and tell
+/// the operator what goes without a question. The caller sends right after that.
 ///
 /// `node` is the name and the binding of the receiver, or `None` for this machine, which has its
 /// stored secrets anyway. `copy_until` is when a daemon there wipes its copy, if it keeps one.
@@ -100,29 +174,27 @@ pub(crate) fn prepare_to_send(
     authorized: &Authorized,
     copy_until: Option<u64>,
 ) -> Result<()> {
-    if let Some((_, binding)) = node {
-        check_still_paired(binding)?;
-    }
+    let approved = look_again(store, node, authorized)?;
+    let Some((handle, binding)) = node else {
+        assert!(approved.is_empty(), "no approval covers this machine");
+        return Ok(());
+    };
     let now = now_unix()?;
-    if authorized.packet.expires <= now {
-        return Err(invalid(
-            "the credentials ended before they could be sent; nothing was sent",
-        ));
-    }
-    let entries = node.map(|(handle, binding)| {
-        let entry = |info: &SecretInfo| SecretDelivery {
-            time: now,
-            node: handle.to_owned(),
-            host_id: binding.host_id.clone(),
-            name: info.name.clone(),
-            variable: info.variable.clone(),
-            fingerprint: info.fingerprint.clone(),
-            approved: false,
-            copy_until,
-        };
-        authorized.stored.iter().map(entry).collect::<Vec<_>>()
-    });
-    creds::record(store, &entries.unwrap_or_default(), now)
+    let entry = |StoredUse { info, approved }: &StoredUse| SecretDelivery {
+        time: now,
+        node: handle.to_owned(),
+        host_id: binding.host_id.clone(),
+        name: info.name.clone(),
+        variable: info.variable.clone(),
+        fingerprint: info.fingerprint.clone(),
+        approved: *approved,
+        copy_until,
+    };
+    let entries: Vec<_> = authorized.stored.iter().map(entry).collect();
+    creds::record(store, &entries, now)?;
+    say_sending(&approved, Receiver::node(handle, binding));
+    // The disk can have been slow, and a paused terminal keeps a line for as long as it likes.
+    look_again(store, node, authorized).map(drop)
 }
 
 /// Refuse a payload that is too large for the way to a Node, before it is in the list.
