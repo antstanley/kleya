@@ -2,6 +2,7 @@
 
 use super::*;
 use kleya_core::limits::CORE_SETUPS_MAX;
+use std::{future::Future, pin::pin};
 
 /// A Node whose `kleyad` accepts connections and never says anything.
 pub(super) struct SilentNode {
@@ -296,6 +297,22 @@ async fn two_enrollments_at_once_both_succeed() -> Result<()> {
     Ok(())
 }
 
+/// The answers to a request that waits in vain for its Node, and to one that waits for its turn
+/// after it. `kleyad` gives them over two connections, so on a busy machine the second can be read
+/// a moment before the first. Without the turn, it would come many seconds before.
+async fn in_turn<A>(first: impl Future<Output = A>, second: impl Future<Output = A>) -> (A, A) {
+    const SWAPPED_LIMIT: Duration = Duration::from_secs(3);
+    let (mut first, mut second) = (pin!(first), pin!(second));
+    tokio::select! {
+        biased;
+        one = &mut first => (one, second.await),
+        two = &mut second => match tokio::time::timeout(SWAPPED_LIMIT, first).await {
+            Ok(one) => (one, two),
+            Err(_) => unreachable!("did not wait for the other handle"),
+        },
+    }
+}
+
 /// A machine that has a new binding greets under its new handle, so a request under the old one
 /// fails. The enrollment waits for that request and then has all its time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -314,15 +331,10 @@ async fn machine_is_enrolled_under_another_handle_while_the_old_one_is_asked() -
         () = ctrl.is_asked(1, 1) => {}
         ended = &mut old => unreachable!("ended {ended:?}"),
     }
-    let mut enrolling = Box::pin(ctrl.ask(Some(&node), &pending, CoreFrame::Park, options));
-    let failed = tokio::select! {
-        biased;
-        failed = &mut old => failed,
-        ended = &mut enrolling => unreachable!("did not wait for the other handle: {ended:?}"),
-    };
+    let enrolling = ctrl.ask(Some(&node), &pending, CoreFrame::Park, options);
+    let (failed, enrolled) = in_turn(old, enrolling).await;
     assert_eq!(failed.unwrap_err().0, BusErrorCode::Io);
-    drop(old);
-    let enrolled = enrolling.await.unwrap().binding;
+    let enrolled = enrolled.unwrap().binding;
     assert_eq!(enrolled.host_id, "box-1-again");
     assert_eq!(enrolled.state, HostBindingState::Paired);
     node.stop().await;
@@ -351,13 +363,9 @@ async fn requests_under_two_handles_of_one_machine_take_turns() -> Result<()> {
         ended = &mut current => unreachable!("ended {ended:?}"),
     }
     let _dials = DialsIn::start(&node, &lab, &ctrl);
-    tokio::select! {
-        biased;
-        failed = &mut old => assert_eq!(failed.unwrap_err().0, BusErrorCode::Io),
-        ended = &mut current => unreachable!("did not wait for the other handle: {ended:?}"),
-    }
-    drop(old);
-    assert_eq!(current.await.unwrap().binding, lab.binding);
+    let (failed, answer) = in_turn(old, current).await;
+    assert_eq!(failed.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(answer.unwrap().binding, lab.binding);
     node.stop().await;
     ctrl.stop().await;
     Ok(())
