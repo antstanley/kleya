@@ -317,3 +317,22 @@ fn changes_and_conflicts_are_told_apart() {
     let conflicts: Vec<_> = mixed.conflicts().map(|step| step.action).collect();
     assert_eq!(conflicts, [SetupAction::Conflict]);
 }
+
+#[test]
+fn a_bucket_and_prefix_are_read_from_one_word() {
+    let access: SpaceAccess = "my-bucket/team/work".parse().unwrap();
+    assert_eq!(
+        (&*access.bucket, &*access.prefix),
+        ("my-bucket", "team/work")
+    );
+    for wrong in [
+        "my-bucket",
+        "my-bucket/",
+        "/work",
+        "my-bucket//work",
+        "my-bucket/work/",
+        "",
+    ] {
+        assert!(wrong.parse::<SpaceAccess>().is_err(), "{wrong}");
+    }
+}

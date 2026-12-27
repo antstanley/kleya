@@ -210,6 +210,7 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
     }) = read_frame(&mut stream).await
     {
         let answer = answer_start(&request, script).await;
+        let runs = matches!(request, NodeRequest::Run { .. } | NodeRequest::Shell { .. });
         {
             let mut script = script.lock().unwrap();
             script.started.push(ignore_readiness);
@@ -219,6 +220,10 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
             Answer::Frame(frame) => drop(write_frame(&mut stream, &frame).await),
             Answer::Close => {}
             Answer::Silence => drop(stream.read_u8().await),
+        }
+        if runs {
+            // A program goes on until `kleya` ends the session.
+            let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
         }
     }
 }

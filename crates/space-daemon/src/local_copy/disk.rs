@@ -8,6 +8,7 @@ use nix::{
     dir::Dir,
     errno::Errno,
     fcntl::{openat, readlinkat, renameat, AtFlags, OFlag},
+    libc::dev_t,
     sys::{
         stat::{
             fchmod, fstat, fstatat, futimens, mkdirat, utimensat, FileStat, Mode, UtimensatFlags,
@@ -46,8 +47,8 @@ pub const COPY_ID_FILE: &str = ".kleya/copy-id";
 pub struct Seen {
     /// What is compared with the store.
     pub state: DiskState,
-    /// File system that it is on.
-    pub device: u64,
+    /// File system that it is on, in the type of the system. It is only compared.
+    pub device: dev_t,
 }
 
 // The types of the fields differ between systems.
@@ -64,9 +65,6 @@ fn seen(stat: &FileStat) -> Seen {
         seconds,
         nanos: u32::try_from(nanos).unwrap_or(0),
     };
-    // On macOS it is an `i32`. It is only compared, so the sign does not matter.
-    #[allow(clippy::cast_sign_loss)]
-    let device = stat.st_dev as u64;
     Seen {
         state: DiskState {
             ino: stat.st_ino as u64,
@@ -76,7 +74,7 @@ fn seen(stat: &FileStat) -> Seen {
             mtime: time(i64::from(stat.st_mtime), i64::from(stat.st_mtime_nsec)),
             ctime: time(i64::from(stat.st_ctime), i64::from(stat.st_ctime_nsec)),
         },
-        device,
+        device: stat.st_dev,
     }
 }
 
@@ -132,9 +130,9 @@ pub fn at(what: &str, path: &str, err: &io::Error) -> SpaceError {
 pub struct Disk {
     root: OwnedFd,
     /// Device of its directories.
-    dirs: u64,
+    dirs: dev_t,
     /// Device of its files, which differs from that on some overlay file systems.
-    files: u64,
+    files: dev_t,
 }
 
 impl Disk {
