@@ -39,8 +39,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-pub(crate) use command::quoted as shell_word;
-
 mod command;
 mod finish;
 mod prefix;

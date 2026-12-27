@@ -40,7 +40,7 @@ Clap handles `-h` / `--help` and top-level `-V` / `--version` before setup. Flag
 | `KLEYA_ALLOW_REVISION_MISMATCH` | `kleya launch`, `kleya connect`, `kleya node`, `kleya cap --node`, and the local `kleyad` that `kleya` starts | When set to `1`, permit operations against a paired `kleyad` or `kleya-noded` announcing a different build revision. `kleya node update` does not need it |
 | `KLEYA_UPDATE_API_URL` | `kleya update`, `kleya cap`, `kleya node provider`, `kleya launch` | Override the HTTPS GitHub Releases API base URL for release, `blake3.sum` and [`SHA256SUMS`](cli/specs/02-capability-lifecycle.md#first-boot-digests) lookups |
 
-Provider-specific environment variables (such as AWS KMS enrollment ARNs or initial AL2023 bootstrap URLs) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`). `kleya` discards the output of a `kleyad` that it starts. If that `kleyad` is not ready within 5 seconds, the command fails with `Io` (74). The error gives the exit status if `kleyad` has exited, and says to run `kleyad serve`, which prints the reason.
+Provider-specific environment variables (such as `KLEYA_AWS_ENDPOINT_URL`) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`). `kleya` discards the output of a `kleyad` that it starts. If that `kleyad` is not ready within 5 seconds, the command fails with `Io` (74). The error gives the exit status if `kleyad` has exited, and says to run `kleyad serve`, which prints the reason.
 
 ---
 
@@ -52,12 +52,13 @@ kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap
 kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
              [--market spot|on-demand] [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap]
              [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
-             [--lease-mode strict|optimistic] [--site LABEL]] [--connect]
+             [--lease-mode strict|optimistic] [--site LABEL]] [--connect] [--preset NAME[=VARIABLE]]...
 kleya list [--provider NAME] [--json]
 kleya status [HANDLE...] [--json]
-kleya connect HANDLE [--provider NAME] [--memory SIZE] [--ignore-readiness]
+kleya connect HANDLE [--provider NAME] [--memory SIZE] [--ignore-readiness] [--preset NAME[=VARIABLE]]...
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
+kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
 kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
@@ -86,8 +87,9 @@ kleya completions <shell>
 
 ### `kleya node` and `kleya space`
 
-- `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`.
+- `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`. [`setup`](cli/specs/01-command-tree.md#provider-setup) makes what they need in the account of the operator, after a plan and a question.
 - `kleya connect`, `kleya node exec`, `kleya node harness` and `kleya node apply` accept `--memory SIZE`, for example `--memory 8GiB`. It limits [the memory of this session](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) and replaces `memory` of the machine settings. A size that is not valid, or a Node that cannot limit memory, is refused (`2`) and nothing is started. `kleya node terminal` has no such option, because the terminal server can be running already.
+- `kleya node exec`, `node harness`, `node terminal`, `node apply`, `kleya connect` and `kleya launch` accept `--preset NAME[=VARIABLE]`, once for each secret that the program gets as an environment variable. It means the same for each of them, and as for `kleya space creds sync` it needs a terminal for the consent. See [Secrets for programs](11-credentials-and-sso.md#secrets-for-programs).
 - `kleya launch` and `kleya node harness` accept `--site LABEL` only together with `--space`; without it they exit `2`.
 - `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
@@ -99,6 +101,10 @@ kleya completions <shell>
   kleya creds store NAME [--variable VARIABLE]
   kleya creds remove NAME
   kleya creds status [NAME] [--json]
+  kleya node exec HANDLE [--preset NAME[=VARIABLE]]... -- ARGV...
+  kleya node harness HANDLE [--preset NAME[=VARIABLE]]... [--pty] [--space SPACE ...] -- ARGV...
+  kleya node terminal HANDLE [--preset NAME[=VARIABLE]]... [--local-adapter FILE] -- ARGV...
+  kleya node apply HANDLE FILE [--preset NAME[=VARIABLE]]...
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
 
@@ -144,7 +150,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 
 SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request before closing stdin), `kleyad.sock` bus requests, `kleya-spaced` IPC calls, Node operations, and Space `exec` invocations cleanly without leaving orphaned temporary files or leaked root key material. In raw PTY mode Ctrl-C is forwarded as a keystroke to the remote child; external SIGINT still cancels the invocation.
 
-`kleya connect`, `kleya node exec`, `node harness`, `node apply`, `node configure`, `node copy` and `node terminal` end within a second after SIGINT, wherever they wait: for `kleyad` to start, for the Node, for a stream or for a program. They exit `130` (`NodeWaitCancelled`), also if a program was running. If the Node has said by then that [memory ran out](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) in the session, that line comes first. `kleya launch` does the same while it looks up its release, while it waits for `kleyad` and, once the Node runs, for the Node to connect, to be ready and to be set up; the Node keeps running. `kleya` closes its session and does not wait for the Node, which ends the program (see [Cancellation](nodes/specs/03-process-io-and-terminals.md#pipe-and-pty-rules)). The terminal becomes raw only once the streams of the program are open, so until then Ctrl-C is a SIGINT. Two things can take longer: a provider plugin that looks up the handle gets 2 seconds to end, and a change of an access record that has begun is completed first. A question that the user declines returns `UserAborted` (10) as elsewhere.
+`kleya connect`, `kleya node exec`, `node harness`, `node apply`, `node configure`, `node copy` and `node terminal` end within a second after SIGINT, wherever they wait: for `kleyad` to start, for the Node, for a stream or for a program. They exit `130` (`NodeWaitCancelled`), also if a program was running. If the Node has said by then that [memory ran out](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) in the session, that line comes first. `kleya launch` does the same while it looks up its release, while it waits for `kleyad` and, once the Node runs, for the Node to connect, to be ready and to be set up; the Node keeps running. `kleya` closes its session and does not wait for the Node, which ends the program (see [Cancellation](nodes/specs/03-process-io-and-terminals.md#pipe-and-pty-rules)). The terminal becomes raw only once the streams of the program are open, so until then Ctrl-C is a SIGINT. Two things can take longer: a provider plugin that looks up the handle gets 2 seconds to end, and a change of an access record that has begun is completed first. A question that the user declines returns `UserAborted` (10) as elsewhere, and so does SIGINT at a question of `--preset` or while a provider program gets the values. Once such a secret has begun to be sent, the Node can have got it, and its entry in the list of deliveries stays.
 
 `kleya status` ends within a second after SIGINT with `130`, prints nothing on stdout unless it had begun to, and gives up its requests to all Nodes. It also ends if nobody reads what it prints.
 

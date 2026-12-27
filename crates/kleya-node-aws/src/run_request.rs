@@ -1,6 +1,6 @@
 //! The `RunInstances` request of one launch.
 
-use crate::purchase::Purchase;
+use crate::{purchase::Purchase, setup::plan::ownership_tags};
 use aws_sdk_ec2::{
     operation::run_instances::builders::RunInstancesFluentBuilder, types as e, Client as Ec2Client,
 };
@@ -20,19 +20,35 @@ pub(crate) struct RunPlan<'a> {
     pub user_data_b64: String,
 }
 
+fn tag(key: &str, value: &str) -> e::Tag {
+    e::Tag::builder().key(key).value(value).build()
+}
+
 /// The tags of everything that a launch makes.
-pub(crate) fn tags_of(resource: e::ResourceType, name: &str) -> e::TagSpecification {
+fn tags_of(resource: e::ResourceType, name: &str) -> e::TagSpecification {
     assert_ne!(name, "", "a resource of kleya has a name");
     let tags = [
-        ("Name", name),
-        ("kleya:managed", "true"),
-        ("kleya:transport", "iroh"),
-    ]
-    .map(|(key, value)| e::Tag::builder().key(key).value(value).build());
+        tag("Name", name),
+        tag("kleya:managed", "true"),
+        tag("kleya:transport", "iroh"),
+    ];
     e::TagSpecification::builder()
         .resource_type(resource)
         .set_tags(Some(tags.into()))
         .build()
+}
+
+/// The tags of the security group, which all Nodes of a VPC share. They are those of a launch and
+/// those of a setup, whose teardown removes the group.
+pub(crate) fn group_tags(name: &str, region: &str) -> e::TagSpecification {
+    let mut all = tags_of(e::ResourceType::SecurityGroup, name);
+    let tags = all.tags.get_or_insert_default();
+    for (key, value) in ownership_tags(region) {
+        if tags.iter().all(|tag| tag.key() != Some(key)) {
+            tags.push(tag(key, &value));
+        }
+    }
+    all
 }
 
 /// The tags of the instance and of each resource that `RunInstances` makes with it.

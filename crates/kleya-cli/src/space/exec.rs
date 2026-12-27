@@ -5,7 +5,8 @@ use super::{
     send_local_space_ipc, sign_commit,
 };
 use crate::output;
-use kleya_core::{Error, Result};
+use kleya_core::{secrets::other_logins, Error, Result};
+use kleya_ipc::hide_memory;
 use nix::{
     sys::{
         signal::{kill, SigSet, SigmaskHow, Signal},
@@ -111,10 +112,12 @@ impl Terminal {
 /// Dispatch `kleya space exec NAME --ws WS [--no-watch] [--no-host-files] [-- COMMAND...]`.
 ///
 /// Exits with the status of the command, or fails with `LeaseFenced` after stopping it. Without
-/// `is_watched`, this process becomes the command.
+/// `is_watched`, this process becomes the command. `own_variables` of this process win over those
+/// of the Space.
 pub(super) async fn run_space_exec(
     name: &str,
     ws: &str,
+    own_variables: &[String],
     command: &[String],
     is_watched: bool,
     has_host_files: bool,
@@ -125,10 +128,11 @@ pub(super) async fn run_space_exec(
         workspace: parse_ws_name(ws)?,
         has_host_files,
     };
-    #[cfg(target_os = "linux")]
-    keep_out_of_core_dumps()?;
+    // Credentials of the program pass through this process. The limit that other commands set would
+    // also hold for the program, and this ends when it is started.
+    hide_memory()?;
     let ready = async {
-        let ready = target.command(command).await?;
+        let ready = target.command(own_variables, command).await?;
         match target.lost().await {
             Some(lost) => Err(target.refusal(lost, "not started")),
             None => Ok(ready),
@@ -145,15 +149,6 @@ pub(super) async fn run_space_exec(
     }
     // Whoever started this process so signals the program itself, and sees how it ended.
     Err(Error::Io(command.into_std().exec()))
-}
-
-/// Keep the credentials of the program, which pass through this process, out of its core dumps.
-///
-/// The limit that other commands set would also hold for the program. This ends when the program
-/// is started, and there is nothing like it on macOS.
-#[cfg(target_os = "linux")]
-fn keep_out_of_core_dumps() -> io::Result<()> {
-    nix::sys::prctl::set_dumpable(false).map_err(Into::into)
 }
 
 /// What has become of a command. One that runs as another user cannot always be stopped, and that
@@ -196,9 +191,13 @@ fn is_absent(err: &io::Error) -> bool {
 impl Target {
     /// The process for `argv`, with the environment of the workspace and in its directory, and
     /// where Cargo keeps its build files if that is outside the mount.
-    async fn command(&self, asked: &[String]) -> Result<(Command, Option<PathBuf>)> {
+    async fn command(
+        &self,
+        own: &[String],
+        asked: &[String],
+    ) -> Result<(Command, Option<PathBuf>)> {
         let Environment {
-            variables: env,
+            variables: mut env,
             mountpoint,
             host_files,
         } = self.exec_env().await?;
@@ -210,6 +209,7 @@ impl Target {
         if let Some(hint) = author::invented_hint(&env, &self.space, &self.workspace) {
             output::hint(hint);
         }
+        enter::keep_own(&mut env, own, |name| std::env::var(name).ok())?;
         let shell = if asked.is_empty() {
             enter::login_shell()
         } else {
@@ -221,7 +221,7 @@ impl Target {
             reason: "exec requires a command".into(),
         })?;
         let mut command = Command::new(program);
-        for name in enter::other_logins(&env) {
+        for name in other_logins(&env) {
             command.env_remove(name);
         }
         command.args(words).envs(&env);

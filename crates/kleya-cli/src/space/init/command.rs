@@ -2,6 +2,7 @@
 
 use crate::clap_args::SpaceInitArgs;
 use clap::ValueEnum;
+use kleya_core::util::shell_word;
 use space_core::model::{SpaceId, SpaceName};
 
 /// Digits of the `space_id` in a proposed prefix.
@@ -29,7 +30,7 @@ pub(super) fn with_prefix(args: &SpaceInitArgs, prefix: Option<&str>) -> String 
         let Some(value) = value else { continue };
         // Otherwise the value would be taken for another option.
         let joint = if value.starts_with('-') { '=' } else { ' ' };
-        command = format!("{command} {option}{joint}{}", quoted(value));
+        command = format!("{command} {option}{joint}{}", shell_word(value));
     }
     if args.no_commit_signing {
         command.push_str(" --no-commit-signing");
@@ -45,22 +46,13 @@ pub(super) fn mount(name: &SpaceName, config_file: Option<&str>) -> String {
         return command;
     };
     let joint = if file.starts_with('-') { '=' } else { ' ' };
-    format!("{command} --config{joint}{}", quoted(file))
+    format!("{command} --config{joint}{}", shell_word(file))
 }
 
 /// How a choice is written on the command line.
 fn spelled(choice: Option<&impl ValueEnum>) -> Option<String> {
     let value = choice?.to_possible_value()?;
     Some(value.get_name().to_owned())
-}
-
-/// `value` as one word of a POSIX shell.
-pub(crate) fn quoted(value: &str) -> String {
-    let is_plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
-    if !value.is_empty() && value.chars().all(is_plain) {
-        return value.to_owned();
-    }
-    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 /// A prefix for the Space `id` beside `in_use`, which another Space has.
@@ -138,23 +130,6 @@ mod tests {
         for file in ["/tmp/a b/it's.toml", "-odd.toml", "conf.toml"] {
             let cli = Cli::try_parse_from(words(&mount(&name, Some(file)))).unwrap();
             assert_eq!(cli.config.as_deref(), Some(file));
-        }
-    }
-
-    #[test]
-    fn only_words_that_every_shell_leaves_alone_stay_unquoted() {
-        for plain in ["eu-west-1", "a/b_c.d", "https://h:9000", "a@b.c"] {
-            assert_eq!(quoted(plain), plain);
-        }
-        for (value, word) in [
-            ("", "''"),
-            ("~", "'~'"),
-            ("=x", "'=x'"),
-            ("a b", "'a b'"),
-            ("it's", r"'it'\''s'"),
-            ("\u{e9}", "'\u{e9}'"),
-        ] {
-            assert_eq!(quoted(value), word);
         }
     }
 
