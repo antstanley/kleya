@@ -675,10 +675,7 @@ impl SpaceDaemon {
                 }))
                 .await
             }
-            SpaceIpcRequest::Status { .. } => {
-                let status = self.handle_status().await?;
-                Ok(self.add_host_files(status).await)
-            }
+            SpaceIpcRequest::Status { .. } => self.handle_status_with_host_files().await,
             SpaceIpcRequest::UseStoreDir { dir, .. } => self.handle_use_store_dir(dir).await,
             SpaceIpcRequest::MoveStore { dir, cancel, .. } => self.moves.handle(dir, cancel).await,
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
@@ -690,12 +687,12 @@ impl SpaceDaemon {
                 discard,
                 ..
             } => {
-                let how = Teardown {
+                self.handle_unmount(Teardown {
                     force,
                     offline,
                     discard,
-                };
-                self.handle_unmount(how).await
+                })
+                .await
             }
             SpaceIpcRequest::WsAttach {
                 workspace,
@@ -733,10 +730,7 @@ impl SpaceDaemon {
                 sign_program,
                 host_files,
                 ..
-            } => {
-                let asked = self.handle_exec_env(&workspace, sign_program, host_files);
-                asked.await
-            }
+            } => (self.handle_exec_env(&workspace, sign_program, host_files)).await,
             SpaceIpcRequest::CleanHostFiles { .. } => self.handle_clean_host_files().await,
             SpaceIpcRequest::SignCommit {
                 workspace,

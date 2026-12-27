@@ -36,6 +36,19 @@ struct Holder {
     tools: BTreeSet<HostFilesTool>,
 }
 
+/// The answer for a directory that can be used.
+fn place(path: PathBuf, created: bool, tools: BTreeSet<HostFilesTool>) -> HostFilesPlace {
+    match path.into_os_string().into_string() {
+        Ok(path) => HostFilesPlace {
+            path: Some(path),
+            created,
+            error: None,
+            tools,
+        },
+        Err(_) => unusable(&io::Error::other("the path of the directory is not UTF-8")),
+    }
+}
+
 /// Whether there is time to go on with adding up sizes.
 fn may_count(elapsed: Duration) -> bool {
     elapsed < COUNT_LIMIT
@@ -118,39 +131,17 @@ impl SpaceDaemon {
                 Err(err) => return Some(unusable(&err)),
             };
             is_new |= created;
-            let before = std::mem::replace(
-                &mut holder,
-                match self.holder_of(workspace).await {
-                    Some(after) => after,
-                    None => {
-                        self.host_files.give_up(space, Some(workspace));
-                        return None;
-                    }
-                },
-            );
-            if holder == before {
-                return Some(self.place(path, is_new, holder.tools));
+            let Some(after) = self.holder_of(workspace).await else {
+                self.host_files.give_up(space, Some(workspace));
+                return None;
+            };
+            if after == holder {
+                return Some(place(path, is_new, holder.tools));
             }
+            holder = after;
         }
         let changes = io::Error::other("the workspace changes hands; repeat the command");
         Some(unusable(&changes))
-    }
-
-    fn place(
-        &self,
-        path: PathBuf,
-        created: bool,
-        tools: BTreeSet<HostFilesTool>,
-    ) -> HostFilesPlace {
-        match path.into_os_string().into_string() {
-            Ok(path) => HostFilesPlace {
-                path: Some(path),
-                created,
-                error: None,
-                tools,
-            },
-            Err(_) => unusable(&io::Error::other("the path of the directory is not UTF-8")),
-        }
     }
 
     /// Delete the host files of every workspace on this host.
@@ -170,9 +161,14 @@ impl SpaceDaemon {
         }
     }
 
+    pub(super) async fn handle_status_with_host_files(&self) -> Result<SpaceIpcResponse> {
+        let status = self.handle_status().await?;
+        Ok(self.add_host_files(status).await)
+    }
+
     /// Add to the status what each workspace takes outside the mount. Without an answer from the
     /// disk in time, it says nothing about that.
-    pub(super) async fn add_host_files(&self, mut status: SpaceIpcResponse) -> SpaceIpcResponse {
+    async fn add_host_files(&self, mut status: SpaceIpcResponse) -> SpaceIpcResponse {
         if let SpaceIpcResponse::Status {
             space_id,
             host_files,
@@ -239,10 +235,11 @@ mod tests {
 
     #[test]
     fn sizes_are_added_up_until_the_limit() {
-        let step = Duration::from_millis(1);
-        assert!(may_count(COUNT_LIMIT - step));
-        assert!(!may_count(COUNT_LIMIT));
-        assert!(!may_count(COUNT_LIMIT + step));
+        let at = |ms: u64| may_count(Duration::from_millis(ms));
+        let limit = HOST_FILES_COUNT_TIMEOUT_MS;
+        assert!(at(limit - 1));
+        assert!(!at(limit));
+        assert!(!at(limit + 1));
     }
 
     #[test]

@@ -219,21 +219,18 @@ pub(super) fn remove(top: &File, name: &CStr, aside: Aside<'_>) -> io::Result<()
             levels.len() < HOST_FILES_OPEN_DIRS_MAX,
             "few directories are open"
         );
-        let step = match level.waiting.pop() {
-            Some((name, told)) => {
-                let below = remove_entry(&level, &name, told, dev);
-                let has_room = levels.len() + 1 < HOST_FILES_OPEN_DIRS_MAX;
-                let below = match below {
-                    Ok(Some(below)) if !has_room => move_up(&level, &below, top, aside),
-                    below => below,
-                };
-                levels.push(level);
-                below
-            }
-            None => {
-                let above = levels.last().map_or(top, |level| &level.dir);
-                level.leave(above).map(|left| (!left).then_some(level))
-            }
+        let step = if let Some((name, told)) = level.waiting.pop() {
+            let below = remove_entry(&level, &name, told, dev);
+            let has_room = levels.len() + 1 < HOST_FILES_OPEN_DIRS_MAX;
+            let below = match below {
+                Ok(Some(below)) if !has_room => move_up(&level, &below, top, aside),
+                below => below,
+            };
+            levels.push(level);
+            below
+        } else {
+            let above = levels.last().map_or(top, |level| &level.dir);
+            level.leave(above).map(|left| (!left).then_some(level))
         };
         match step {
             Ok(next) => levels.extend(next),

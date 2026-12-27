@@ -83,7 +83,7 @@ async fn wait_gone(path: &Path) {
     // Renamed first, and removed after that.
     let space = path.parent().unwrap().to_path_buf();
     wait_until(PATIENCE, || {
-        let names = fs::read_dir(&space).map(Iterator::count).unwrap_or(0);
+        let names = fs::read_dir(&space).map_or(0, Iterator::count);
         async move { names == 0 }
     })
     .await;

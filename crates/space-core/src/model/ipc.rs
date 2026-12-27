@@ -706,28 +706,7 @@ impl SpaceIpcResponse {
                 });
             }
             Self::CommitVerified { author, .. } => author.validate()?,
-            Self::Status {
-                durability,
-                quarantines,
-                host_files,
-                ..
-            } => {
-                host_files.iter().try_for_each(HostFilesStatus::validate)?;
-                let durability = durability.as_ref();
-                durability.map_or(Ok(()), DurabilityStatus::validate)?;
-                let quarantines = quarantines.as_ref();
-                quarantines.map_or(Ok(()), UnrestoredQuarantines::validate)?;
-            }
-            Self::Unmounted {
-                durability,
-                host_files_left,
-                ..
-            } => {
-                let durability = durability.as_ref();
-                durability.map_or(Ok(()), DurabilityStatus::validate)?;
-                let left = host_files_left.as_deref();
-                left.map_or(Ok(()), validate_host_path)?;
-            }
+            Self::Status { .. } | Self::Unmounted { .. } => self.validate_state()?,
             Self::StorePlace {
                 store_dir,
                 configured_store_dir,
@@ -755,6 +734,31 @@ impl SpaceIpcResponse {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The same for an answer that says what this host has.
+    fn validate_state(&self) -> Result<()> {
+        let (Self::Status { durability, .. } | Self::Unmounted { durability, .. }) = self else {
+            return Ok(());
+        };
+        let durability = durability.as_ref();
+        durability.map_or(Ok(()), DurabilityStatus::validate)?;
+        match self {
+            Self::Status {
+                quarantines,
+                host_files,
+                ..
+            } => {
+                host_files.iter().try_for_each(HostFilesStatus::validate)?;
+                let quarantines = quarantines.as_ref();
+                quarantines.map_or(Ok(()), UnrestoredQuarantines::validate)
+            }
+            Self::Unmounted {
+                host_files_left: Some(left),
+                ..
+            } => validate_host_path(left),
+            _ => Ok(()),
+        }
     }
 }
 
