@@ -266,9 +266,7 @@ pub(super) async fn run_discard(
         Ok(_) => true,
         Err(err) => is_invalid_reply(err),
     };
-    // A record of a copy that cannot be read is one.
-    let has_no_copy = matches!(left_copy(space), Ok(None));
-    if !is_running && has_no_copy && !may_have_store(space)? {
+    if !is_running && !may_have_left(space)? {
         return Err(Error::InstanceNotFound {
             name: format!("local store of space '{space}'"),
             region: "this host".into(),
@@ -325,6 +323,13 @@ pub(super) async fn run_discard(
         "unmounted space '{space}' and deleted its local store"
     ))?;
     Ok(0)
+}
+
+/// Whether this host can have a local store or files of a local copy. A record of a copy that
+/// cannot be read is one.
+fn may_have_left(space: &SpaceName) -> Result<bool> {
+    let has_copy = !matches!(left_copy(space), Ok(None));
+    Ok(has_copy || may_have_store(space)?)
 }
 
 /// What the question says of files that this host has from a copy.

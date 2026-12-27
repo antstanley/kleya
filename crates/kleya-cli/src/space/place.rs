@@ -258,8 +258,8 @@ async fn stop_at_difference(
     Compared::Refused(refuse(text))
 }
 
-/// Fail unless the Space is still mounted or a local copy, before a grant that was only to be renewed is sent.
-/// Otherwise the attach would open a store that is not where the setting names it.
+/// Fail unless the Space is still mounted or a local copy, before a grant that was only to be
+/// renewed is sent. Otherwise the attach would open a store that is not where the setting names it.
 pub(super) async fn check_still_mounted(space: &SpaceName) -> Result<()> {
     let status = send_local_space_ipc(space.as_str(), &STATUS).await;
     let open = status.ok().as_ref().and_then(Open::of);

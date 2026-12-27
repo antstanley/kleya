@@ -97,8 +97,8 @@ impl Host {
                         modes.lock().unwrap().push(mode);
                         SpaceIpcResponse::Ok
                     }
-                    // Without an answer to this, the Space is taken for a mounted one, and nothing is
-                    // said of quarantines.
+                    // Without an answer to this, the Space is taken for a mounted one, and
+                    // nothing is said of quarantines.
                     SpaceIpcRequest::Status { .. } => SpaceIpcResponse::Error {
                         code: SpaceIpcErrorCode::Io,
                         reason: "the status is not known".into(),
