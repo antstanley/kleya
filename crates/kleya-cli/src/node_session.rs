@@ -106,7 +106,7 @@ pub(crate) async fn paired(cfg: &ParsedConfig, binding: HostBinding) -> Result<H
         return Ok(binding);
     }
     let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
-    ensure_paired_for_node_session(cfg, &binding, &mut bus).await
+    ensure_paired_for_node_session(&binding, &mut bus).await
 }
 
 async fn ensure_paired_for_node_session(
