@@ -3,8 +3,9 @@
 use crate::output;
 use kleya_core::{Blake3Digest, LibraryName, Result};
 use node_core::library::{
-    harness::SHARED_SKILLS, HarnessId, IndexedServer, Library, LibraryServer, LibraryServerName,
-    Note, Setting, SkillName, Transport,
+    harness::{self, SHARED_SKILLS},
+    HarnessId, IndexedServer, Library, LibraryServer, LibraryServerName, Note, Setting, SkillName,
+    Transport,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -23,8 +24,9 @@ pub(super) struct LibraryCheck {
 }
 
 impl LibraryCheck {
-    pub fn new(library: &Library, mut notes: Vec<Note>) -> Self {
+    pub fn new(library: &Library, mut notes: Vec<Note>) -> Result<Self> {
         let index = library.index();
+        notes.extend(harness::notes(library)?);
         if !index.skills.is_empty() {
             notes.push(Note {
                 item: format!("~/{SHARED_SKILLS}"),
@@ -34,7 +36,7 @@ impl LibraryCheck {
             });
         }
         let servers = index.servers.iter();
-        Self {
+        Ok(Self {
             name: index.name.clone(),
             digest: library.digest().clone(),
             size: library.bundle().len(),
@@ -44,7 +46,7 @@ impl LibraryCheck {
                 .map(|(name, entry)| (name.clone(), entry.server.clone()))
                 .collect(),
             notes,
-        }
+        })
     }
 }
 

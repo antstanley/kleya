@@ -11,6 +11,7 @@ use super::{
     harness::ConfigFormat, limits::LIBRARY_CONFIG_BYTES_MAX, names::LibraryServerName,
     report::LibraryCause,
 };
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -245,6 +246,14 @@ impl<'a> ConfigFile<'a> {
         }
         value
     }
+}
+
+/// Whether every JSON parser takes the file: it has neither a comment nor a trailing comma nor a
+/// byte order mark. A file without a value is a new one.
+#[must_use]
+pub fn is_strict_json(bytes: &[u8]) -> bool {
+    let is_blank = bytes.iter().all(|byte| b" \t\r\n".contains(byte));
+    is_blank || serde_json::from_slice::<IgnoredAny>(bytes).is_ok()
 }
 
 /// Whether an entry has each of these fields with the same value.

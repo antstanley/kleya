@@ -14,6 +14,7 @@ import os
 import pathlib
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -26,7 +27,20 @@ HERE = pathlib.Path(__file__).resolve().parent
 SECRET = "a 'b' \"c\" $(touch pwned) `touch pwned` $HOME ${HOME} \\ *"
 # Without the characters `"`, `\`, `$` and `{`: Claude Code expands `${HOME}` in the value of a
 # variable once more, and OpenCode 1 puts the value into the text of its JSON file.
-HEADER_SECRET = "a 'b' `touch pwned` }()[]<>|;&*?#%=~+/,.:!@^_- z"
+# It begins with `!`, because OMP runs such a value if it stands in the wrong place.
+HEADER_SECRET = "!touch pwned; a 'b' `touch pwned` }()[]<>|;&*?#%=~+/,.:!@^_- z"
+# Literals that OMP would replace, run or leave out if they were written as they are.
+LITERALS = {
+    "CHECK_LITERAL": "literal",
+    "CHECK_LITERAL_NAME": "HOME",
+    "CHECK_LITERAL_COMMAND": "!touch pwned; echo it's",
+    "CHECK_LITERAL_EMPTY": "",
+}
+LITERAL_HEADERS = {
+    "X-Check-Literal": "literal",
+    "X-Check-Name": "HOME",
+    "X-Check-Command": "!touch pwned; echo it's",
+}
 ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
 WAIT_SECONDS = 45
 LOGIN_NEEDED = "not checked, lists its skills only after a login"
@@ -39,6 +53,8 @@ SETTINGS = {
     "opencode-2": (".config/opencode/opencode.jsonc",
                    '{\n    // mine\n    "share": "disabled", /* keep */\n}\n'),
     "antigravity": (".gemini/config/mcp_config.json", '{\n   "mcpServers": {}\n}\n'),
+    # OMP ignores a file with comments.
+    "omp": (".omp/agent/mcp.json", '{\n   "disabledServers": ["mine"],\n   "mcpServers": {}\n}\n'),
 }
 VARIABLES = {
     "KLEYA_MCP_CHECK_STDIO__CHECK_TOKEN": SECRET,
@@ -52,6 +68,10 @@ def write(path, text, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     path.chmod(mode)
+
+
+def inline_table(values):
+    return ", ".join(f"{name} = {json.dumps(value)}" for name, value in values.items())
 
 
 def write_library(root, log, port):
@@ -69,18 +89,18 @@ path = "skills/check-skill"
 [mcp.check-stdio]
 command = {python}
 args = [{script}, {json.dumps(str(log))}, "check-stdio", {json.dumps(ARGUMENT)}]
-env = {{ CHECK_LITERAL = "literal", CHECK_TOKEN = {token} }}
+env = {{ {inline_table(LITERALS)}, CHECK_TOKEN = {token} }}
 cwd = "my work"
 
 [mcp.check-http]
 url = "http://127.0.0.1:{port}/credential"
 headers = {{ X-Check-Literal = "literal", X-Check-Key = {token} }}
 bearer = {token}
-harnesses = ["claude-code", "codex", "opencode", "grok"]
+harnesses = ["claude-code", "codex", "opencode", "grok", "omp"]
 
 [mcp.check-literal]
 url = "http://127.0.0.1:{port}/literal"
-headers = {{ X-Check-Literal = "literal" }}
+headers = {{ {inline_table(LITERAL_HEADERS)} }}
 
 [plugins.check]
 path = "plugins/check"
@@ -88,7 +108,10 @@ path = "plugins/check"
 [plugins.check.mcp.check-plugin]
 env = {{ CHECK_TOKEN = {token} }}
 """)
-    skill = "---\nname: {0}\ndescription: Checks that a harness finds {0}.\n---\n\nSay hello.\n"
+    skill = (
+        "---\nname: {0}\ndescription: Checks that a harness finds {0}.\n---\n\n"
+        "Say hello from {0}.\n"
+    )
     write(root / "skills/check-skill/SKILL.md", skill.format("check-skill"))
     plugin = root / "plugins/check"
     schemas = "https://agent-plugins.org/schemas/1.1.0/"
@@ -161,6 +184,16 @@ class Run:
         with self.output.open("a") as output:
             output.write(f"$ {self.name} {' '.join(args)}\n{text}\n")
         return text
+
+    def stop_leftovers(self):
+        """End background processes of the harness, known by the home directory of this run."""
+        home = f"HOME={self.home}".encode()
+        for directory in pathlib.Path("/proc").glob("[0-9]*"):
+            try:
+                if home in (directory / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(directory.name), signal.SIGKILL)
+            except OSError:
+                continue  # Another user's process, or one that has just ended.
 
     def records(self):
         if not self.log.exists():
@@ -256,6 +289,16 @@ def antigravity(run):
     return run.call("-p", "hello", "--print-timeout", "20s")
 
 
+def omp(run):
+    # A list of the resources waits for every configured server. It needs no model.
+    run.call("read", "mcp://")
+    run.wait_for("check-stdio", "check-plugin", "/credential", "/literal")
+    # An error names every skill, so only the text of a skill shows that it was found.
+    names = ("check-skill", "plugin-skill")
+    texts = {name: run.call("read", f"skill://{name}") for name in names}
+    return [name for name, text in texts.items() if f"Say hello from {name}." in text]
+
+
 HARNESSES = {
     "claude-code": claude_code,
     "codex": codex,
@@ -263,6 +306,7 @@ HARNESSES = {
     "opencode-2": opencode_2,
     "grok": grok,
     "antigravity": antigravity,
+    "omp": omp,
 }
 
 
@@ -302,14 +346,14 @@ def verify(run, skills):
         "stdio, hostile value": outcome("check-stdio", {
             "args": [ARGUMENT],
             "cwd": str(run.home / "my work"),
-            "env": {"CHECK_TOKEN": SECRET, "CHECK_LITERAL": "literal"},
+            "env": {"CHECK_TOKEN": SECRET, **LITERALS},
         }),
         "stdio of a plugin": outcome("check-plugin", {
             "args": [f"{contents}/x", f"{data}/y"],
             "cwd": str(contents),
             "env": {"CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(contents), "PLUGIN_DATA": str(data)},
         }),
-        "http, literal header": outcome("/literal", {"headers": {"X-Check-Literal": "literal"}}),
+        "http, literal headers": outcome("/literal", {"headers": LITERAL_HEADERS}),
     }
     if run.name != "antigravity":
         results["http, credential"] = outcome("/credential", {"headers": {
@@ -333,6 +377,7 @@ def check(name, binary, options):
         skills = HARNESSES[name](run)
         return version[-1] if version else "?", verify(run, skills)
     finally:
+        run.stop_leftovers()
         run.http.shutdown()
 
 
