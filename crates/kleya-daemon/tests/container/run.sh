@@ -49,7 +49,8 @@ until_ok() {
     done
     fail "$what"
 }
-log_has() { "$docker" logs "$box" 2>&1 | grep -qF -- "$1"; }
+# Reads to the end. With -q the writer could fail, and with it the pipe.
+log_has() { "$docker" logs "$box" 2>&1 | grep -cF -- "$1" >/dev/null; }
 pid_of() { in_box pgrep -o -f -- "$1"; }
 runs() { in_box pgrep -f -- "$1"; }
 # Send one line to the supervisor as the account of the Node, and print its answer.
@@ -118,7 +119,10 @@ if grep -q "'a\{64\}'" "$files/install.sh"; then fail 'an artifact has no digest
 "$docker" rm -f "$setup" >/dev/null
 ok 'the script installs a Node'
 
-start() { "$docker" run -d --name "$box" --network none "$@" /bin/bash -c "$(cat "$files/start.sh")" >/dev/null; }
+start() {
+    "$docker" run -d --name "$box" --network none "$@" \
+        /bin/bash -c "$(cat "$files/start.sh")" >/dev/null
+}
 
 # --- The first start. Both hosts know of each other, as after a launch.
 "$docker" run --name "$box" "$image" grep -oE 'endpoint=[0-9a-f]{64}' /home/laptop/status \
@@ -140,7 +144,8 @@ for unit in /opt/kleya/bin/kleyad /opt/kleya/bin/kleya-noded 'sleep infinity'; d
     status=$(in_box cat "/proc/$(pid_of "$unit")/status")
     grep -q '^Uid:.1000.1000.1000.1000$' <<<"$status" || fail "$unit has another account"
     grep -q '^CapEff:.0*$' <<<"$status" || fail "$unit has capabilities"
-    grep -Eq '^Groups:[[:space:]]*(1000)?[[:space:]]*$' <<<"$status" || fail "$unit: $(grep Groups <<<"$status")"
+    grep -Eq '^Groups:[[:space:]]*(1000)?[[:space:]]*$' <<<"$status" ||
+        fail "$unit: $(grep Groups <<<"$status")"
 done
 as_node cat "/proc/$(pid_of 'sleep infinity')/environ" | tr '\0' '\n' >"$files/environ"
 if grep -q kleya-test-mark "$files/environ"; then fail 'a unit sees the environment of the task'; fi
@@ -162,12 +167,12 @@ ok 'the account can change nothing that root runs or trusts'
 
 in_box bash -c 'for i in 1 2 3 4 5; do (setsid sleep 0.2 &) ; done'
 sleep 1
-if in_box ps -eo stat= | grep -q '^Z'; then fail 'an orphan was not collected'; fi
+if in_box ps -eo stat= | grep -c '^Z' >/dev/null; then fail 'an orphan was not collected'; fi
 ok 'orphans are collected'
 
 # --- Another host pairs with it over the loopback interface and uses it
 port() { # The first UDP socket over IPv4 of the account
-    in_box awk '$8 == 1000 && substr($2, 1, 8) == "00000000" {split($2, a, ":"); print a[2]; exit}' \
+    in_box awk '$8 == 1000 && $2 ~ /^00000000:/ {split($2, a, ":"); print a[2]; exit}' \
         /proc/net/udp
 }
 until_ok 'kleyad has no UDP socket' test -n "$(port)"
@@ -176,10 +181,12 @@ laptop() {
     "$docker" exec -u laptop -e HOME=/home/laptop -e USER=laptop \
         -e KLEYA_PEER_DIRECT_ADDRS="$address" "$box" /home/laptop/bin/kleya "$@"
 }
-fingerprint=$(as_node /opt/kleya/bin/kleyad fingerprint --system-node | grep -oE '[0-9a-f]{64}' | head -1)
+fingerprint=$(as_node /opt/kleya/bin/kleyad fingerprint --system-node |
+    grep -oE '[0-9a-f]{64}')
 endpoint=$(as_node env KLEYA_RUNTIME_DIR=/run/kleya /opt/kleya/bin/kleya daemon status |
     grep -oE 'endpoint=[0-9a-f]{64}' | cut -d= -f2)
-"$docker" exec -i -u laptop -e HOME=/home/laptop "$box" bash -c 'umask 077 && mkdir -p ~/.config/kleya/bindings &&
+"$docker" exec -i -u laptop -e HOME=/home/laptop "$box" bash -c '
+    umask 077 && mkdir -p ~/.config/kleya/bindings &&
     cat >~/.config/kleya/bindings/box.json' <<<"$binding"
 laptop node enroll box --fingerprint "$fingerprint" --endpoint "$endpoint" --node-kind container
 [ "$(laptop node exec box -- id -un)" = ec2-user ] || fail 'node exec'

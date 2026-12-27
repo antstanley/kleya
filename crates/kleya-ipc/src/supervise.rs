@@ -358,7 +358,9 @@ mod tests {
             let name = format!("kleya{}", "a".repeat(rest));
             assert_eq!(UnitName::new(name).is_ok(), valid, "{rest}");
         }
-        assert!(UnitName::new("kleya").is_ok() && UnitName::new("kleya-spaced9").is_ok());
+        for name in ["kleya", "kleya-spaced9"] {
+            assert_eq!(UnitName::new(name).unwrap().as_str(), name);
+        }
         for name in [
             "", "kley", "sshd", "Kleyad", "kleya_d", "kleya/d", "kleyad@a", "xkleyad",
         ] {

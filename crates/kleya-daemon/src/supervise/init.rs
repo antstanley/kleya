@@ -42,7 +42,8 @@ pub async fn run_as_init() -> Result<u8> {
     }
 }
 
-/// Collect every process that has ended, of any process group. Returns the status of `supervisor` if it is one of them.
+/// Collect every process that has ended, of any process group. Returns the status of `supervisor`
+/// if it is one of them.
 fn collect(supervisor: Pid) -> Option<WaitStatus> {
     let mut found = None;
     while let Ok(Some((process, status))) = wait(WaitOptions::NOHANG) {

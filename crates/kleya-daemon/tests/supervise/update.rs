@@ -17,7 +17,12 @@ use kleya_net::{
     transport::{bind_endpoint, close_endpoint},
 };
 use serde_json::json;
-use std::{fs, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const RETURN_LIMIT: Duration = Duration::from_secs(40);
@@ -165,7 +170,21 @@ impl Pair {
         assert!(answered.is_ok(), "{}", self.host.read("container.log"));
     }
 
-    async fn push_kleyad(&self, body: &[u8]) -> Answer {
+    /// Push a `kleyad`, and wait until the next one has an address. The old one goes on for a
+    /// moment, and whoever calls it as it ends waits for the 30 seconds of a request.
+    async fn push_kleyad(&self, body: &[u8]) {
+        let old = self.node_addrs().await.unwrap();
+        assert_eq!(self.install_kleyad(body).await, Ok(CoreFrame::Ok));
+        let returned = async {
+            while self.node_addrs().await.is_none_or(|new| new == old) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let returned = tokio::time::timeout(RETURN_LIMIT, returned).await;
+        assert!(returned.is_ok(), "{}", self.host.read("container.log"));
+    }
+
+    async fn install_kleyad(&self, body: &[u8]) -> Answer {
         let path = self.host.path("pushed");
         fs::write(&path, body).unwrap();
         let frame = CoreFrame::InstallCore {
@@ -198,7 +217,7 @@ async fn a_pushed_kleyad_replaces_itself_and_the_supervisor_does_not_notice() {
     // The same program with another content.
     let mut pushed = fs::read(env!("CARGO_BIN_EXE_kleyad")).unwrap();
     pushed.push(0);
-    assert_eq!(pair.push_kleyad(&pushed).await, Ok(CoreFrame::Ok));
+    pair.push_kleyad(&pushed).await;
     pair.answers().await;
     let size = |name: &str| fs::metadata(pair.host.path(name)).unwrap().len();
     assert_eq!(size("bin/kleyad"), pushed.len() as u64);
@@ -216,7 +235,7 @@ async fn push_one_that_ends(status: u8) {
     let pushed = format!(
         "#!/bin/sh\n[ \"$1\" != revision ] || {{ echo {LOCAL_REVISION}; exit; }}\nexit {status}\n"
     );
-    assert_eq!(pair.push_kleyad(pushed.as_bytes()).await, Ok(CoreFrame::Ok));
+    pair.push_kleyad(pushed.as_bytes()).await;
     pair.answers().await;
     let original = fs::metadata(env!("CARGO_BIN_EXE_kleyad")).unwrap().len();
     let restored = fs::metadata(pair.host.path("bin/kleyad")).unwrap().len();
