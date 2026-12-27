@@ -135,3 +135,120 @@ async fn git_does_not_show_the_link_that_uv_makes() {
     assert_eq!(out.stdout, "?? .gitignore\n?? shown\n", "{out:?}");
     host.end().await;
 }
+
+/// Directories with `pnpm`, `node` and `uv` for the test below, as in `PATH`.
+const TOOLS: &str = "KLEYA_TEST_TOOLS";
+
+struct Tools<'a> {
+    host: &'a Host,
+    path: std::ffi::OsString,
+}
+
+impl Tools<'_> {
+    /// Run `script` in the workspace `ws`, which must succeed. Returns what it printed.
+    async fn run(&self, ws: &str, options: &[&str], script: &str) -> Out {
+        let exec = ["space", "exec", "demo", "--ws", ws];
+        let script = ["--", "/bin/sh", "-ec", script];
+        let args = [&exec[..], options, &script].concat();
+        let mut command = self.host.kleya(&args);
+        command.env("PATH", &self.path);
+        let out = ended(command).await;
+        assert_eq!(out.code, Some(0), "{script:?}: {out:?}");
+        out
+    }
+}
+
+const NEW_PROJECT: &str = r#"
+    cd ../../repo
+    git rev-parse --git-dir >/dev/null 2>&1 || git init --quiet .
+    git worktree add --quiet --orphan -b "$KLEYA_SPACE_WS" "../ws/$KLEYA_SPACE_WS"
+    cd "../ws/$KLEYA_SPACE_WS"
+    printf 'node_modules/\n.venv/\n' > .gitignore
+    echo '{"name":"x","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}' > package.json
+    printf '[project]\nname="x"\nversion="1.0.0"\nrequires-python=">=3.9"\n' > pyproject.toml
+    echo 'dependencies=["idna==3.7"]' >> pyproject.toml
+    git add .gitignore package.json pyproject.toml"#;
+const INSTALL: &str = "pnpm install 2>&1; uv sync 2>&1";
+/// Fails unless the packages can be used. Prints where they are.
+const USE: &str = "node -e 'require(\"is-odd\")'
+    uv run --offline python -c 'import idna'
+    readlink -f node_modules/is-odd .venv";
+
+/// Whether `USE` found the packages in the directory for host files.
+fn are_outside(used: &Out) -> [bool; 2] {
+    let mut lines = used.stdout.lines();
+    let mut is_outside = || lines.next().unwrap().contains("/cache/kleya/workspaces/");
+    [is_outside(), is_outside()]
+}
+
+/// Needs a network, and pnpm from 11.23 and uv from 0.11.25 on:
+/// `KLEYA_TEST_TOOLS=<dirs> cargo nextest run -p kleya-cli --run-ignored only real_tools`
+#[ignore = "installs packages from the network with tools of the host"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_tools_install_outside_the_mount_and_repair_what_was_deleted() {
+    let tools = std::env::var_os(TOOLS).expect("KLEYA_TEST_TOOLS names the tools");
+    assert!(can_mount());
+    let dirs = std::env::split_paths(&tools).chain(["/usr/bin".into(), "/bin".into()]);
+    let path = std::env::join_paths(dirs).unwrap();
+    let host = Host::start(Some(author())).await;
+    let tools = Tools { host: &host, path };
+    let ws = "agent-1";
+    tools.run(ws, &["--no-host-files"], NEW_PROJECT).await;
+
+    // As before, and then told of what is there.
+    tools.run(ws, &["--no-host-files"], INSTALL).await;
+    let used = tools.run(ws, &["--no-host-files"], USE).await;
+    assert_eq!(are_outside(&used), [false; 2], "{used:?}");
+    let told = tools.run(ws, &[], "true").await.stderr;
+    assert!(told.contains("'node_modules' is in the mount"), "{told}");
+    assert!(told.contains("'.venv' is in the mount"), "{told}");
+    tools
+        .run(ws, &[], &format!("rm -rf node_modules\n{INSTALL}"))
+        .await;
+    let used = tools.run(ws, &[], USE).await;
+    assert_eq!(are_outside(&used), [true; 2], "{used:?}");
+    assert_eq!(used.stderr, "");
+    let shown = tools
+        .run(ws, &[], "git status --porcelain -- .venv node_modules")
+        .await;
+    assert_eq!(shown.stdout, "");
+
+    // Another workspace has its own packages.
+    let attach = host.kleya(&["space", "ws", "attach", "demo", "agent-2"]);
+    let attached = ended(attach).await;
+    assert_eq!(attached.code, Some(0), "{attached:?}");
+    tools
+        .run("agent-2", &[], &format!("{NEW_PROJECT}\n{INSTALL}"))
+        .await;
+    let other = tools.run("agent-2", &[], USE).await;
+    assert_eq!(are_outside(&other), [true; 2], "{other:?}");
+    assert!(other.stdout.lines().all(|line| line.contains("/agent-2/")));
+
+    // What was deleted is told, and comes back with an install.
+    let clean = host.kleya(&["space", "scratch", "clean", "demo", "--host-files"]);
+    let cleaned = ended(clean).await;
+    assert_eq!(cleaned.code, Some(0), "{cleaned:?}");
+    let told = tools.run(ws, &[], "true").await.stderr;
+    assert!(
+        told.contains("the packages of 'node_modules' are gone"),
+        "{told}"
+    );
+    assert!(
+        told.contains("the environment of '.venv' is gone"),
+        "{told}"
+    );
+    tools
+        .run(ws, &[], &format!("rm -rf node_modules\n{INSTALL}"))
+        .await;
+    assert_eq!(are_outside(&tools.run(ws, &[], USE).await), [true; 2]);
+
+    // A choice of the project wins.
+    let choose = "echo 'virtualStoreType: project' > pnpm-workspace.yaml
+        printf '[tool.uv]\\npreview-features = []\\n' >> pyproject.toml
+        rm -rf node_modules .venv";
+    tools.run(ws, &[], choose).await;
+    let quiet = tools.run(ws, &[], INSTALL).await;
+    assert_eq!(quiet.stderr, "");
+    assert_eq!(are_outside(&tools.run(ws, &[], USE).await), [false; 2]);
+    host.end().await;
+}

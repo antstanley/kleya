@@ -44,6 +44,10 @@ const UV_OF_HOST: &str = "/etc/uv/uv.toml";
 const PNPM_SETTINGS: &str = "pnpm-workspace.yaml";
 const UV_SETTINGS: &str = "uv.toml";
 const UV_PROJECT: &str = "pyproject.toml";
+/// Where programs are started for a look. One that chooses among several versions of a tool can
+/// take the choice, and even a path, from a file in the current directory, so that must not be in
+/// the project.
+const NEUTRAL_DIR: &str = "/";
 /// Files that a project tracks and that matter here. The lock files show where it is installed.
 const TRACKED: [&str; 5] = [
     PNPM_SETTINGS,
@@ -313,8 +317,7 @@ impl Look {
         let mut versions = Vec::new();
         for program in programs {
             let mut command = Command::new(&program);
-            // A program that stands for several versions can depend on the directory.
-            command.arg("--version").current_dir(&self.start);
+            command.arg("--version").current_dir(NEUTRAL_DIR);
             let answer = output_of(&mut command, VERSION_BYTES_MAX).await;
             versions.push((program, answer.ok().and_then(|answer| version_in(&answer))));
         }
@@ -346,15 +349,29 @@ impl Look {
         };
         let unknown = |why: &str| format!("{name} does not list the files of the project: {why}");
         let program = found.first().ok_or_else(|| unknown("it is not in PATH"))?;
+        let mut command = self.list_with(program, (name == "git").then_some(&*worktree));
+        let list = output_of(&mut command, LIST_BYTES_MAX).await;
+        let list = list.map_err(|err| unknown(&err.to_string()))?;
+        let paths = list
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty());
+        let paths = paths.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
+        Ok(paths.collect())
+    }
+
+    /// The command that lists the files with Git, whose data for the workspace is in `worktree`, or
+    /// else with `jj`.
+    fn list_with(&self, program: &Path, worktree: Option<&Path>) -> Command {
         let mut command = Command::new(program);
-        if name == "git" {
+        command.current_dir(NEUTRAL_DIR);
+        if let Some(worktree) = worktree {
             let mut dir = OsString::from("--git-dir=");
-            dir.push(&worktree);
-            command
-                .arg(dir)
-                .args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--"]);
+            dir.push(worktree);
+            command.arg("-C").arg(self.root()).arg(dir);
+            command.args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--"]);
             command.args(TRACKED.map(|name| format!(":(top,glob)**/{name}")));
         } else {
+            command.arg("-R").arg(self.root());
             command.args(["--ignore-working-copy", "--no-pager", "--color", "never"]);
             command.args(["file", "list", "-T", r#"path ++ "\0""#]);
             command.args(TRACKED.map(|name| format!("root-glob:\"**/{name}\"")));
@@ -363,13 +380,7 @@ impl Look {
         for variable in self.variables.keys().filter(of_git) {
             command.env_remove(variable);
         }
-        let list = output_of(command.current_dir(&root), LIST_BYTES_MAX).await;
-        let list = list.map_err(|err| unknown(&err.to_string()))?;
-        let paths = list
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty());
-        let paths = paths.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
-        Ok(paths.collect())
+        command
     }
 
     fn judge(

@@ -336,14 +336,16 @@ async fn jj_is_asked_without_a_snapshot_of_the_files() {
     fs::create_dir(host.root.join(".jj")).unwrap();
     let asked = host.home.join("asked");
     let answer = format!(
-        "echo \"$@\" > {}; printf 'web/pnpm-workspace.yaml\\0'",
+        "pwd > {0}; echo \"$@\" >> {0}; printf 'web/pnpm-workspace.yaml\\0'",
         asked.display()
     );
     script(&host.home.join("bin/jj"), &answer);
     put(&host.root.join("web/pnpm-workspace.yaml"), "storeDir: /x");
     assert_eq!(host.both().await.0, Finding::Choice);
     let asked = fs::read_to_string(asked).unwrap();
-    assert!(asked.starts_with("--ignore-working-copy "), "{asked}");
+    // Not in the project, which could name a program that is started in the place of `jj`.
+    assert!(asked.starts_with("/\n-R "), "{asked}");
+    assert!(asked.contains(" --ignore-working-copy "), "{asked}");
 }
 
 #[tokio::test(start_paused = true)]
