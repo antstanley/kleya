@@ -94,8 +94,8 @@ fn kept_files(path: &Path, files: &str) -> SpaceError {
 fn kept_after_release(path: &Path, workspace: &WorkspaceName, files: &str) -> SpaceError {
     failed(format!(
         "workspace '{workspace}' was released, but these files are not in the Space and stay in \
-         the local copy at '{}': {files}; move them away, and unmount the Space before you attach \
-         the workspace here again",
+         the local copy at '{}': {files}; move them away. If you attach the workspace here again \
+         before, they stay below .kleya/ended",
         path.display()
     ))
 }

@@ -269,14 +269,25 @@ async fn check_lost(root: PathBuf) {
     assert!(!is_marked(&root, "late") || committed == taken());
     assert_ok(&host.flush_copy().await);
     assert_eq!(host.committed().await, committed);
-    assert!(!is_retained(&host.unmount(false, !aside.is_empty()).await));
+    // What is in quarantine on this host keeps its store until it is deleted.
+    let ended = host.unmount(false, !aside.is_empty()).await;
+    assert!(is_retained(&ended) == aside.is_empty(), "{ended:?}");
     host.stop().await;
     assert!(!path.exists(), "something of the copy is left");
 }
 
-#[test]
-fn a_crash_while_a_copy_loses_its_workspace_loses_no_edit() {
-    at_every_step(&["seed"], "lose a copy", check_lost);
+mod a_crash_while_a_copy_loses_its_workspace_loses_no_edit {
+    use super::*;
+
+    #[test]
+    fn part_1() {
+        at_steps(&["seed"], "lose a copy", (0, 2), check_lost);
+    }
+
+    #[test]
+    fn part_2() {
+        at_steps(&["seed"], "lose a copy", (1, 2), check_lost);
+    }
 }
 
 #[test]
