@@ -56,6 +56,8 @@ mod leaving_clients;
 mod many_nodes;
 #[path = "core_loopback/receive_limits.rs"]
 mod receive_limits;
+#[path = "core_loopback/replaced_pairing.rs"]
+mod replaced_pairing;
 #[path = "core_loopback/revocation.rs"]
 mod revocation;
 

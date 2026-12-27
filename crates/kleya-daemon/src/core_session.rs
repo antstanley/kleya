@@ -407,6 +407,10 @@ impl ParkedSession {
         self.conn.remote_id()
     }
 
+    pub(crate) fn binding(&self) -> &HostBinding {
+        &self.binding
+    }
+
     fn matches_binding(&self, want: &HostBinding) -> bool {
         self.binding.provider == want.provider
             && self.binding.scope == want.scope
@@ -930,6 +934,7 @@ impl DaemonCoreHandler {
         let outcome = controller_handshake(&conn, &mut admission).await;
         if enrolls && binding.state == HostBindingState::Paired {
             self.accept_paired_again(binding, bpath, &conn.remote_id(), router);
+            self.drop_replaced_sessions(binding).await;
         }
         match outcome {
             Ok(Some(session)) => Ok(Some(Greeted { conn, session })),
