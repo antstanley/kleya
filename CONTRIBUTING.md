@@ -263,12 +263,12 @@ Then configure the GitHub **`downloads`** environment variables (`AWS_DOWNLOADS_
 
 ### Cutting a release
 
-Keep versions in lockstep across all 15 `crates/*/Cargo.toml`, `Cargo.lock`, `README.md`, `docs/getting-started.md`, `docs/configuration.md`, `docs/nodes.md`, and `skills/using-kleya/SKILL.md`:
+Keep versions in lockstep across all 15 `crates/*/Cargo.toml`, `Cargo.lock`, `README.md`, `docs/getting-started.md`, and the home page of the website, `apps/website/src/content/docs/index.mdx`. Give `## Unreleased` in `CHANGELOG.md` the name of the release:
 
 ```bash
-# 1. Bump versions across the workspace (OLD -> NEW, e.g. 0.1.0-rc.7 -> 0.1.0-rc.8)
-OLD=0.1.0-rc.7; NEW=0.1.0-rc.8
-sed -i "s/$OLD/$NEW/g" crates/*/Cargo.toml README.md docs/getting-started.md docs/configuration.md docs/nodes.md skills/using-kleya/SKILL.md   # macOS: sed -i ''
+# 1. Bump versions across the workspace (OLD -> NEW, e.g. 0.1.0-rc.8 -> 0.1.0-rc.9)
+OLD=0.1.0-rc.8; NEW=0.1.0-rc.9
+sed -i "s/$OLD/$NEW/g" crates/*/Cargo.toml README.md docs/getting-started.md apps/website/src/content/docs/index.mdx   # macOS: sed -i ''
 cargo update --workspace            # refresh Cargo.lock's workspace entries; commit it with the bump
 
 # 2. Verify local gates (Rust + downloads infra + installer tests + actions-lock)

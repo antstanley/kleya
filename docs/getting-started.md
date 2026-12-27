@@ -37,7 +37,7 @@ curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --pre
 curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --pre --with spaces,aws
 
 # One exact version
-curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --version v0.1.0-rc.8
+curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --version v0.1.0-rc.9
 ```
 
 So far there are only prereleases, so without `--pre` or `--version` the installer finds nothing and stops.
@@ -45,7 +45,7 @@ So far there are only prereleases, so without `--pre` or `--version` the install
 | Option | Meaning |
 |---|---|
 | `--pre` | Install the latest prerelease. Not together with `--version` |
-| `--version <tag>` | Install this version, for example `v0.1.0-rc.8` |
+| `--version <tag>` | Install this version, for example `v0.1.0-rc.9` |
 | `--with <list>` | Also install other programs, separated by commas: `spaces` (`kleya-spaced`), `nodes` (`kleya-noded`), `aws` (`kleya-node-aws`), `enroll-aws` (`kleya-enroll-aws`) or `all` |
 | `--bin-dir <dir>` | Where to install. Default: `~/.local/bin`, or `/usr/local/bin` as root |
 | `--dry-run` | Show what would be installed, and download no program |
@@ -57,7 +57,7 @@ The installer downloads only from `https://dl.kleya.dev`.
 #### Verify `install.sh` before running it
 
 ```bash
-VERSION=v0.1.0-rc.8
+VERSION=v0.1.0-rc.9
 curl -fsSLO "https://dl.kleya.dev/releases/${VERSION}/install.sh"
 curl -fsSLO "https://dl.kleya.dev/releases/${VERSION}/install.sh.sigstore.bundle"
 cosign verify-blob \
@@ -89,7 +89,7 @@ The files of a release are at `https://dl.kleya.dev/releases/v<version>/` and on
 Check an archive before you unpack it. First check the signatures, then the digests:
 
 ```bash
-VERSION=v0.1.0-rc.8
+VERSION=v0.1.0-rc.9
 TARGET=aarch64-apple-darwin
 BASE="https://dl.kleya.dev/releases/${VERSION}"
 

@@ -8,7 +8,7 @@ Kleya gives you and your coding agents remote machines to work on, without SSH, 
 
 All connections between your machines are encrypted, also against a future quantum computer. [Networking & Encryption](docs/networking.md) says how.
 
-> **Status:** `v0.1.0-rc.8`, a prerelease. Kleya runs on Linux (`x86_64` and `aarch64`) and on Macs with Apple Silicon. It does not run on Intel Macs, or on Windows without WSL.
+> **Status:** `v0.1.0-rc.9`, a prerelease. Kleya runs on Linux (`x86_64` and `aarch64`) and on Macs with Apple Silicon. It does not run on Intel Macs, or on Windows without WSL.
 
 ## Install
 
