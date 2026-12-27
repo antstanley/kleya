@@ -773,7 +773,7 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 | `2` | Invalid arguments, no manifest in the bucket, or neither a mark nor an acceptable lease for the workspace. With `--lost-record`: also a host that you have not decided about, a time that is not before the search, or more than 1,024 unknown keys. For those, delete the objects on the `unopened` lines and repeat the command |
 | `10` | A repair was declined, or there is no terminal to ask on |
 | `74` | The store failed, or the bucket changed while the question was open. With `--lost-record`: also if it is not known whether the new record is in force, which the message says. Run the command again |
-| `130` | `--lost-record` was interrupted before anything was changed. Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
+| `130` | Interrupted before anything was changed. With `--lost-record`: Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
 
 The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` and `--shared` do this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
 

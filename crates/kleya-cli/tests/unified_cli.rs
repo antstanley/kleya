@@ -1652,7 +1652,7 @@ fn space_recover_questions_end_with_an_interrupt() {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(status.code(), Some(10), "{args:?}");
+        assert_eq!(status.code(), Some(130), "{args:?}");
         assert_eq!(requests_in(&host.tmp).len(), 1, "{args:?}");
         fs::remove_file(host.tmp.path().join("requests")).unwrap();
         drop(pty.master);
