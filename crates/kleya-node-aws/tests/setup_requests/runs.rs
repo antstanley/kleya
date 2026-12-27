@@ -2,7 +2,12 @@ use crate::{
     fake::{FakeAws, REGION},
     world::{is_write, key_arn, own_tags, Fault, World, ACCOUNT},
 };
-use kleya_node_aws::{config::AwsProviderConfig, enrollment::preflight, setup, AwsPluginError};
+use kleya_node_aws::{
+    config::AwsProviderConfig,
+    enrollment::preflight,
+    setup::{self, Prepared},
+    AwsPluginError,
+};
 use node_core::{ProviderErrorCode, SetupAction, SetupDirection, SetupPlan, SetupSpec};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -526,6 +531,87 @@ async fn a_spare_key_that_cannot_be_given_up_is_named_with_the_command() {
                    --pending-window-in-days 30";
     assert!(text.contains(command), "{text}");
     assert!(text.contains("costs money"), "{text}");
+}
+
+/// A setup that finds the alias taken by another one after it has made `key-2`.
+async fn beaten(fault: &'static str, faults: Vec<Option<Fault>>) -> (FakeAws, Prepared) {
+    let fake = FakeAws::default();
+    let (prepared, _) = fake.prepare(REGION).await.unwrap();
+    fake.with(|world| {
+        let other = world.add_key(REGION, own_tags(REGION));
+        world.key(&other).rotates = true;
+        // Not there when the step starts, and there once the alias is refused.
+        let unseen = Some(Fault::Refused("NotFoundException"));
+        world.faults.insert("DescribeKey", [unseen].into());
+        world.faults.insert("ListResourceTags", [unseen].into());
+        world.aliases.insert(REGION.into(), other);
+        world.faults.insert(fault, faults.into());
+    });
+    (fake, prepared)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spare_key_is_given_up_although_the_answer_is_lost_or_kms_is_late() {
+    let unseen = Some(Fault::Refused("NotFoundException"));
+    for faults in [vec![Some(Fault::Lost)], vec![unseen; 3]] {
+        let (fake, prepared) = beaten("ScheduleKeyDeletion", faults.clone()).await;
+        let cancel = CancellationToken::new();
+        let done = prepared.step("enrollment-key", &cancel).await;
+        assert!(done.is_ok(), "{faults:?}: {done:?}");
+        fake.with(|world| {
+            assert_eq!(world.key("key-2").state, "PendingDeletion");
+            assert_eq!(world.aliases[REGION], "key-1");
+            assert_eq!(world.key("key-1").state, "Enabled");
+            assert_eq!(world.keys.len(), 2);
+        });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spare_key_that_is_in_another_state_is_not_taken_for_given_up() {
+    let invalid = Some(Fault::Refused("KMSInvalidStateException"));
+    let (fake, prepared) = beaten("ScheduleKeyDeletion", vec![invalid]).await;
+    let cancel = CancellationToken::new();
+    let err = prepared.step("enrollment-key", &cancel).await.unwrap_err();
+    let text = err.sanitized_message();
+    assert!(text.contains("--key-id key-2"), "{text}");
+    fake.with(|world| assert_eq!(world.key("key-2").state, "Enabled"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_step_names_its_key_and_when_that_is_a_spare_one() {
+    let unseen = Some(Fault::Refused("NotFoundException"));
+    for action in ["EnableKeyRotation", "ScheduleKeyDeletion"] {
+        let (fake, prepared) = beaten(action, vec![unseen; 10]).await;
+        let cancel = CancellationToken::new();
+        let step = prepared.step("enrollment-key", &cancel);
+        let (done, ()) = tokio::join!(step, async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            cancel.cancel();
+        });
+        let err = done.unwrap_err();
+        assert_eq!(err.code(), ProviderErrorCode::Cancelled, "{action}");
+        let text = err.sanitized_message();
+        let command = "aws kms schedule-key-deletion --region eu-west-1 --key-id key-2";
+        assert!(text.contains(command), "{action}: {text}");
+        fake.with(|world| assert_eq!(world.key("key-2").state, "Enabled"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_that_aws_throttles_are_repeated() {
+    let fake = FakeAws::default();
+    fake.setup(REGION).await.unwrap();
+    let all = fake.with(|world| world.calls.clone());
+    for (action, _) in all.iter().filter(|(action, _)| action != "CreateKey") {
+        let fake = FakeAws::default();
+        let action: &'static str = action.clone().leak();
+        let busy = [Some(Fault::Refused("ThrottlingException")); 2];
+        fake.with(|world| world.faults.insert(action, busy.into()));
+        let done = fake.setup(REGION).await;
+        assert!(done.is_ok(), "{action}: {done:?}");
+        check_complete(&fake, REGION);
+    }
 }
 
 #[tokio::test(start_paused = true)]

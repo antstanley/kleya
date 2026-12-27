@@ -19,8 +19,10 @@ use aws_sdk_kms::{
 };
 
 /// What KMS answers for some seconds about a key that has just been made or changed.
-const UNSEEN: [&str; 3] = [NOT_FOUND, "KMSInvalidStateException", "DisabledException"];
+const UNSEEN: [&str; 3] = [NOT_FOUND, WRONG_STATE, "DisabledException"];
 const NOT_FOUND: &str = "NotFoundException";
+/// What it answers if the state of a key does not allow the call.
+const WRONG_STATE: &str = "KMSInvalidStateException";
 
 type TagsError = SdkError<ListResourceTagsError>;
 
@@ -213,7 +215,8 @@ pub async fn create(kms: &Client, place: &Place, patience: Patience<'_>) -> Resu
         .map_err(|err| {
             AwsPluginError::sdk(err).leaving(
                 "the KMS key was not made, or AWS did not say so. A key that exists all the same \
-                 has kleya's tags, and the next setup uses it"
+                 has kleya's tags, and the next setup uses it, unless another key has the \
+                 alias by then"
                     .into(),
             )
         })?;
@@ -224,7 +227,9 @@ pub async fn create(kms: &Client, place: &Place, patience: Patience<'_>) -> Resu
     assert_ne!(id, "", "KMS names each key");
     let unfinished = |err: AwsPluginError| {
         err.leaving(format!(
-            "the KMS key {id} exists with kleya's tags, and is not ready. The next setup uses it"
+            "the KMS key {id} exists with kleya's tags, and is not ready. The next setup uses it, \
+             unless another key has {KEY_ALIAS} by then. If so, run: {}",
+            give_up_command(place, id)
         ))
     };
     rotate(kms, id, patience).await.map_err(unfinished)?;
@@ -280,14 +285,8 @@ async fn settle(kms: &Client, place: &Place, own: &str, patience: Patience<'_>) 
     if key.id == own {
         return Ok(Acted::Done);
     }
-    let given_up = kms
-        .schedule_key_deletion()
-        .key_id(own)
-        .pending_window_in_days(KMS_DELETION_WINDOW_DAYS)
-        .send()
-        .await;
-    given_up.map_err(|err| {
-        AwsPluginError::sdk(err).leaving(format!(
+    give_up(kms, own, patience).await.map_err(|err| {
+        err.leaving(format!(
             "another setup was faster, and its key {} is used. The spare key {own} of this one \
              was not given up and costs money. Run: {}",
             key.id,
@@ -295,6 +294,26 @@ async fn settle(kms: &Client, place: &Place, own: &str, patience: Patience<'_>) 
         ))
     })?;
     Ok(Acted::LookAgain)
+}
+
+/// Schedule the deletion of the key `id`, which this process has made.
+async fn give_up(kms: &Client, id: &str, patience: Patience<'_>) -> Result<()> {
+    let call = || {
+        let request = kms.schedule_key_deletion().key_id(id);
+        let request = request.pending_window_in_days(KMS_DELETION_WINDOW_DAYS);
+        request.send()
+    };
+    let Err(err) = patience.persist(&[NOT_FOUND], call).await? else {
+        return Ok(());
+    };
+    // The SDK repeats a call whose answer was lost, and KMS refuses the second one.
+    if has_code(&err, WRONG_STATE) {
+        let now = describe(kms, id).await.ok().flatten();
+        if now.is_some_and(|(_, key)| key.state == KeyState::PendingDeletion) {
+            return Ok(());
+        }
+    }
+    Err(AwsPluginError::sdk(err))
 }
 
 /// The window is named although it is the default: the documented policy allows only this one.
@@ -319,7 +338,7 @@ pub async fn repair(kms: &Client, reading: &KeyReading, patience: Patience<'_>) 
         match kms.cancel_key_deletion().key_id(id).send().await {
             Ok(_) => {}
             // Another operator has cancelled it first.
-            Err(err) if has_code(&err, "KMSInvalidStateException") => {}
+            Err(err) if has_code(&err, WRONG_STATE) => {}
             Err(err) => return Err(AwsPluginError::sdk(err)),
         }
     }

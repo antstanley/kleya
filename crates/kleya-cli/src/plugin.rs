@@ -127,6 +127,8 @@ pub struct NodeProviderClient {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// Why the call that was interrupted last had failed, if the plugin still said so.
+    last_words: Option<String>,
 }
 
 impl NodeProviderClient {
@@ -157,6 +159,7 @@ impl NodeProviderClient {
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             next_id: 1,
+            last_words: None,
         })
     }
 
@@ -216,7 +219,7 @@ impl NodeProviderClient {
             }
         };
         let Some(raw_line) = maybe_line else {
-            self.send_cancel_and_teardown().await;
+            self.last_words = self.send_cancel_and_teardown(expected_id).await;
             return Err(Error::UserAborted);
         };
         let resp: NodeProviderResponse = decode_rpc_line(&raw_line)
@@ -241,7 +244,9 @@ impl NodeProviderClient {
     }
 
     /// Send `Cancel`, close stdin, and wait briefly for graceful plugin exit.
-    async fn send_cancel_and_teardown(&mut self) {
+    ///
+    /// Returns what the plugin says in this time about the failure of the request `asked`.
+    async fn send_cancel_and_teardown(&mut self, asked: u64) -> Option<String> {
         let cancel_id = self.alloc_id();
         let cancel_req = NodeProviderRequest::Cancel {
             id: cancel_id,
@@ -253,9 +258,15 @@ impl NodeProviderClient {
             let _ = stdin.flush().await;
         }
         self.stdin = None;
-        let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, self.child.wait()).await;
+        let mut said = None;
+        let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, async {
+            said = failure_of(&mut self.stdout, asked).await;
+            let _ = self.child.wait().await;
+        })
+        .await;
         self.kill_group();
         let _ = self.child.kill().await;
+        said
     }
 
     fn kill_group(&self) {
@@ -525,7 +536,11 @@ impl NodeProviderClient {
             ))),
             Err(e) => Err(e),
         };
-        let outcome = format!("the step '{step}' may have been carried out all the same");
+        let mut outcome = format!("the step '{step}' may have been carried out all the same");
+        if let Some(said) = self.last_words.take() {
+            // It can name something that costs money and that no later setup finds.
+            outcome = format!("{outcome}. The provider says: {said}");
+        }
         done.map_err(|e| unsettled(e, &outcome))
     }
 
@@ -577,6 +592,21 @@ fn unsettled(error: Error, outcome: &str) -> Error {
             Error::UserAborted
         }
         refused => refused,
+    }
+}
+
+/// The message of the plugin if the request `asked` fails. `None` for any other end.
+async fn failure_of(reader: &mut BufReader<ChildStdout>, asked: u64) -> Option<String> {
+    loop {
+        let line = read_bounded_line(reader).await.ok()?;
+        let reply: NodeProviderResponse = decode_rpc_line(&line).ok()?;
+        reply.validate().ok()?;
+        match reply {
+            NodeProviderResponse::Error { id, message, .. } if id == asked => return Some(message),
+            other if other.id() == asked => return None,
+            // The answer to `cancel` comes first.
+            _ => {}
+        }
     }
 }
 

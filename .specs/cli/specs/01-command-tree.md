@@ -57,7 +57,7 @@ It makes what Nodes need in the account of the operator. `--profile` and `--regi
 
 **Pinned account.** `--account` and `account_id` must agree if both are given. The plugin compares the pin with the account of its credentials before any other call and refuses a difference with `config-invalid`. `account_id` also applies to `launch`, `list` and `terminate`.
 
-**Interruption and failure.** The first step that fails ends the command. It names the step, says how many changes were made, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that the provider has already accepted takes effect.
+**Interruption and failure.** The first step that fails ends the command. It names the step, says how many changes were made, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that the provider has already accepted takes effect. If the plugin still says within two seconds why the interrupted step failed, `kleya` prints that on stderr.
 
 **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. `pending` stands for a step whose end `kleya` did not learn. If nobody could be asked, `result` is `planned`. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 
