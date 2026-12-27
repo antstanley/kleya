@@ -42,7 +42,7 @@ export const GET: APIRoute = async ({ site }) => {
   const lines: string[] = [
     "# kleya",
     "",
-    "> Modular, post-quantum-secured platform for launching and controlling remote development Nodes and mounting encrypted, sparse S3-backed Spaces over outbound iroh QUIC tunnels (zero SSH, zero FUSE).",
+    "> Kleya gives people and coding agents remote machines (Nodes), encrypted folders that several machines share (Spaces), and one definition of skills, MCP servers and plugins for the coding agents on those Nodes (Library). It needs no SSH, open ports or VPN.",
     "",
     `Every documentation page is available as raw Markdown by appending \`.md\` to its URL path (for example, ${abs("/getting-started.md")} or ${abs("/reference/cli.md")}).`,
     "",

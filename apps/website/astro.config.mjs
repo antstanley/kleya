@@ -12,7 +12,7 @@ export default defineConfig({
     starlight({
       title: "kleya",
       description:
-        "Modular, post-quantum-secured remote development Nodes and encrypted, sparse S3-backed Spaces over outbound iroh QUIC tunnels.",
+        "Remote machines, shared encrypted folders and one set of tools for you and your coding agents, without SSH, open ports or a VPN.",
       components: {
         MarkdownContent: "./src/components/MarkdownContent.astro",
       },
