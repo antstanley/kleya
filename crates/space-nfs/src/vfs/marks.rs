@@ -1,6 +1,10 @@
 //! Which changes by clients exist on this host only, and what a snapshot has covered of them.
 
-use super::{attribute_files::last_name, SpaceVfs};
+use super::{
+    attribute_files::last_name,
+    containers::{check_beside_containers, is_beside_containers},
+    SpaceVfs,
+};
 use crate::{
     proto::FType3,
     stability::{note_touched, Touched},
@@ -62,7 +66,9 @@ fn repo_mark(path: &str) -> Option<EditMark> {
 /// Whether a path is one of the repository that is no object, so that it can matter for refs.
 fn is_repository_state(rel_path: &str) -> bool {
     let path = rel_path.strip_prefix("repo/").map(classify_repo_path);
-    path.is_some_and(|path| !matches!(path, RepoPath::GitObject(_) | RepoPath::GitPack { .. }))
+    !is_beside_containers(rel_path)
+        && path
+            .is_some_and(|path| !matches!(path, RepoPath::GitObject(_) | RepoPath::GitPack { .. }))
 }
 
 impl SpaceVfs {
@@ -95,6 +101,7 @@ impl SpaceVfs {
         touched: Touched,
     ) -> Result<()> {
         assert!(!rel_paths.is_empty() && touched != Touched::Nothing);
+        check_beside_containers(rel_paths, touched)?;
         if touched == Touched::Attributes {
             tx.commit_unsynced()?;
             note_touched(touched);
@@ -103,6 +110,7 @@ impl SpaceVfs {
         let ignore = self.current_ignore();
         let marks: BTreeSet<EditMark> = rel_paths
             .iter()
+            .filter(|path| !is_beside_containers(path.as_ref()))
             .filter(|path| !self.is_foreign_pack(path.as_ref()))
             .filter_map(|path| edit_mark(path.as_ref(), &ignore))
             .filter(|mark| self.is_made_here(mark))

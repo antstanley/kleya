@@ -31,6 +31,8 @@ pub use {
     taken_over::{DiskContent, DiskFile, OnDiskAs, TakeOver, TakenOver, WrittenFile},
 };
 
+use containers::is_beside_containers;
+
 use crate::{
     claims::SharedClaims,
     flights::{in_order, ChunkFlights, ChunkHydrator, ColdReadPolicy, Unavailable},
@@ -63,6 +65,7 @@ use space_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError, RwLock,
@@ -102,7 +105,12 @@ fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
 
 /// Refuse anything but a directory at `ws/<name>`. A flush would find no files in it, and store
 /// the workspace as empty.
+///
+/// Attributes that macOS sets on that directory are in a file beside it.
 fn check_not_workspace_root(rel_path: &str) -> std::result::Result<(), NfsStat3> {
+    if is_beside_containers(rel_path) {
+        return Ok(());
+    }
     match rel_path.strip_prefix("ws/") {
         Some(name) if !name.contains('/') => Err(NfsStat3::Acces),
         _ => Ok(()),
@@ -122,6 +130,8 @@ fn check_not_artifacts_root(rel_path: &str) -> std::result::Result<(), NfsStat3>
 fn change_failed(err: &SpaceError) -> NfsStat3 {
     if is_out_of_space(err) {
         NfsStat3::NoSpc
+    } else if matches!(err, SpaceError::Io(err) if err.kind() == ErrorKind::ReadOnlyFilesystem) {
+        NfsStat3::RoFs
     } else {
         warn!(error = %err, "the local store has not made a change");
         NfsStat3::Io
@@ -758,6 +768,9 @@ impl SpaceVfs {
         rel_path: &str,
         kind: WriteKind,
     ) -> std::result::Result<(), NfsStat3> {
+        if is_beside_containers(rel_path) {
+            return Ok(());
+        }
         let ignore = self
             .ignore
             .read()
