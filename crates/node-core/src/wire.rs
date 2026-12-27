@@ -3,9 +3,9 @@
 use crate::{
     blake3_hex, config_invalid, is_lower_hex_64,
     library::{LibraryPayload, LibraryReport},
-    RemoteArgv, FILE_MAX, FRAME_MAX,
+    MemoryShortage, RemoteArgv, FILE_MAX, FRAME_MAX,
 };
-use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Result};
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Result};
 use serde::{Deserialize, Serialize};
 
 /// ALPN registered by `kleya-noded` with local `kleyad`.
@@ -257,6 +257,9 @@ pub enum NodeRequest {
         /// Optional metadata for the `SCRIPT` stream (`<= 1 MiB`).
         #[serde(default)]
         script: Option<Payload>,
+        /// Memory that the session may use, in place of that of the machine settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemorySize>,
     },
     /// Run a foreground program in pipe or PTY mode.
     Run {
@@ -270,6 +273,9 @@ pub enum NodeRequest {
         term: Option<String>,
         /// Compress `INPUT`, `OUTPUT`, and `STDERR` with zstd level 1 (pipe mode).
         zstd: bool,
+        /// Memory that the session may use, in place of that of the machine settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemorySize>,
     },
     /// Open an interactive login shell in PTY mode.
     Shell {
@@ -278,6 +284,9 @@ pub enum NodeRequest {
         /// Optional `TERM` override.
         #[serde(default)]
         term: Option<String>,
+        /// Memory that the session may use, in place of that of the machine settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemorySize>,
     },
     /// Launch a configured remote `TerminalAdapter` with literal child argv.
     Terminal {
@@ -339,7 +348,9 @@ impl NodeRequest {
             Self::LibraryAttach { bundle, .. } => bundle.validate(),
             Self::LibraryDetach { .. } | Self::LibraryStatus => Ok(()),
             Self::Configure { document } => document.validate(),
-            Self::Apply { document, script } => {
+            Self::Apply {
+                document, script, ..
+            } => {
                 document.validate()?;
                 if document.size > FRAME_MAX {
                     return Err(config_invalid("job document payload exceeds 64 KiB"));
@@ -354,6 +365,7 @@ impl NodeRequest {
                 pty,
                 term,
                 zstd,
+                ..
             } => {
                 crate::validate_argv(argv.as_slice())?;
                 if let Some(size) = pty {
@@ -369,7 +381,7 @@ impl NodeRequest {
                 }
                 Ok(())
             }
-            Self::Shell { size, term } => {
+            Self::Shell { size, term, .. } => {
                 size.validate()?;
                 if term.as_deref().is_some_and(|t| t.contains('\0')) {
                     return Err(config_invalid("TERM value must not contain NUL"));
@@ -442,6 +454,9 @@ pub enum NodeFrame {
     Finished {
         /// Exit status code (`0` for success).
         status: i32,
+        /// Processes of the session that the kernel ended for lack of memory, if there are any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemoryShortage>,
     },
     /// Remote terminal adapter returned a validated session reference.
     Created {
@@ -500,6 +515,15 @@ fn validate_reason(reason: &str) -> Result<()> {
 }
 
 impl NodeFrame {
+    /// The end of an operation that lost no process for lack of memory.
+    #[must_use]
+    pub const fn finished(status: i32) -> Self {
+        Self::Finished {
+            status,
+            memory: None,
+        }
+    }
+
     /// Answer of a Node that is ready.
     #[must_use]
     pub const fn ready() -> Self {
@@ -551,12 +575,12 @@ impl NodeFrame {
     /// Returns [`kleya_core::Error::ConfigInvalid`] if any field violates schema bounds.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Check
-            | Self::Step { .. }
-            | Self::StepDone
-            | Self::Finished { .. }
-            | Self::Cancel
-            | Self::Drained => Ok(()),
+            Self::Check | Self::Step { .. } | Self::StepDone | Self::Cancel | Self::Drained => {
+                Ok(())
+            }
+            Self::Finished { memory, .. } => {
+                memory.as_ref().map_or(Ok(()), MemoryShortage::validate)
+            }
             Self::Ready {
                 ready,
                 reason,
@@ -692,6 +716,7 @@ mod tests {
                     pty: Some(TerminalSize { rows: 24, cols: 80 }),
                     term: Some("xterm-256color".into()),
                     zstd: false,
+                    memory: Some("8GiB".parse().unwrap()),
                 },
                 ignore_readiness: false,
             },
@@ -715,7 +740,7 @@ mod tests {
             },
             NodeFrame::Step { step: 1 },
             NodeFrame::StepDone,
-            NodeFrame::Finished { status: 0 },
+            NodeFrame::finished(0),
             NodeFrame::Created {
                 reference: "sess:1".into(),
             },
@@ -757,6 +782,35 @@ mod tests {
         // Verify exact kebab-case discriminator for StepDone.
         let step_done = String::from_utf8(NodeFrame::StepDone.to_json_bytes().unwrap()).unwrap();
         assert_eq!(step_done, r#"{"kind":"step-done"}"#);
+    }
+
+    #[test]
+    fn a_memory_limit_is_optional_and_has_a_unit() {
+        let digest = "a".repeat(64);
+        let payload = format!(r#"{{"size":1,"blake3":"{digest}"}}"#);
+        for request in [
+            r#""kind":"run","argv":["a"],"zstd":false"#.to_owned(),
+            r#""kind":"shell","size":{"rows":1,"cols":1}"#.to_owned(),
+            format!(r#""kind":"apply","document":{payload}"#),
+        ] {
+            let read = |memory: &str| {
+                let json = format!("{{{request}{memory}}}");
+                serde_json::from_str::<NodeRequest>(&json)
+            };
+            let without = read("").unwrap();
+            assert_eq!(read(r#","memory":null"#).unwrap(), without);
+            assert!(!serde_json::to_string(&without).unwrap().contains("memory"));
+            let limited = read(r#","memory":"64MiB""#).unwrap();
+            assert!(limited != without && limited.validate().is_ok());
+            assert_eq!(serde_json::to_value(&limited).unwrap()["memory"], "64MiB");
+            for refused in ["63MiB", "8", "8GB"] {
+                assert!(read(&format!(r#","memory":"{refused}""#)).is_err());
+            }
+            assert!(read(r#","memory":67108864"#).is_err());
+        }
+        // A terminal server can be running already.
+        let terminal = r#"{"kind":"terminal","argv":["a"],"memory":"8GiB"}"#;
+        assert!(serde_json::from_str::<NodeRequest>(terminal).is_err());
     }
 
     fn is_valid_reason(reason: &str) -> bool {
@@ -869,6 +923,7 @@ mod tests {
             pty: Some(TerminalSize { rows: 24, cols: 80 }),
             term: None,
             zstd: true,
+            memory: None,
         };
         assert!(pty_with_zstd.validate().is_err());
 

@@ -22,6 +22,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Library (local)** | `kleya library check` | No | None |
 | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
+| **Stored secrets** | `kleya creds store\|remove\|status` | No | None |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |
 
 ---
@@ -30,7 +31,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 
 - Result payloads write exclusively to stdout; confirmation prompts, credential consent summaries, fingerprint instructions, and `tracing` logs write exclusively to stderr.
 - `--json` emits versioned `CliEnvelope` objects (`{ "version": "1", ... }`) matching [`canonical-types.schema.json`](canonical-types.schema.json) (with `items` for list commands and `data` for single-record commands).
-- `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout exclusively for child bytes and return child exit status (or `128 + signal`) directly.
+- `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout exclusively for child bytes and return child exit status (or `128 + signal`) directly, or `77` if the program on a Node failed after [memory ran out](../../nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory), unless its status is `75`.
 - `kleya space sign-commit` implements `ssh-keygen -Y <sign|verify|check-novalidate|find-principals>` as a thin client over `caps/spaces/<space>.sock`, emitting OpenSSH `SSHSIG` armor on stdout and diagnostics on stderr. Git calls it as `kleya -Y ...`, see [the signing program](../../spaces/specs/02-namespace-and-vcs.md#unattended-commit-signing-git-and-jj). It does not read the operator's configuration.
 - Text lines, prompts and logs are escaped as described in [Text from other hosts](../../design-guidelines.md#text-from-other-hosts). `--json` writes the same characters as JSON `\u` escapes and loses nothing.
 - Child bytes are written unchanged, including any control sequences: `kleya connect`, `kleya node exec`, `kleya node harness`, the step output of `kleya node apply`, and `kleya space exec`. An operator who does not trust the program on the other end redirects its output to a file.
@@ -45,7 +46,8 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 1. Mark as `revoked` every `paired` binding in `~/.config/kleya/bindings/` with the same `node_endpoint`.
 2. Send `RevokeHost` to `kleyad`, starting it if needed, and print `revoked node '<host_id>' (closed <N> sessions)`. This happens even if step 1 failed.
 3. Unless `revoke_acknowledged` is already set, send the notice (`CoreFrame::Revoke`). On success, store the updated binding and print `node acknowledged the revocation`. On failure, print the reason. The outcome is known and printed at this point, and nothing that follows changes it.
-4. See to the [Spaces of the Node](#spaces-of-the-node).
+4. Name the [stored secrets that the Node got](../../11-credentials-and-sso.md#deliveries-of-stored-secrets) on stderr, or say that the list is not complete. Only their issuers can end them. This changes no exit code.
+5. See to the [Spaces of the Node](#spaces-of-the-node).
 
 | Outcome of the Node's own revocation | stdout | Exit |
 |---|---|---|
@@ -62,7 +64,7 @@ Writes to the binding store take an exclusive lock on `bindings/lock` and never 
 
 ### Spaces of the Node
 
-A revoked Node keeps its [Space grants](../../spaces/specs/04-mesh-and-credentials.md) until they expire. Step 4 therefore looks at the Spaces that are configured on this host, after every outcome except `2`, also if `kleyad` did not confirm.
+A revoked Node keeps its [Space grants](../../spaces/specs/04-mesh-and-credentials.md) until they expire. Step 5 therefore looks at the Spaces that are configured on this host, after every outcome except `2`, also if `kleyad` did not confirm.
 
 | Called | What happens |
 |---|---|

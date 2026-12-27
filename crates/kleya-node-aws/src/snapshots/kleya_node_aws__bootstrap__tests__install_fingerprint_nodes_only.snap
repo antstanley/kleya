@@ -125,6 +125,14 @@ MemoryMax=50%
 WantedBy=multi-user.target
 KLEYAD_UNIT
 
+cat >/etc/systemd/system/kleya.slice <<'SLICE_UNIT'
+[Unit]
+Description=Programs of the Kleya Node
+
+[Slice]
+MemoryMax=85%
+SLICE_UNIT
+
 cat >/etc/systemd/system/kleya-noded.service <<'NODED_UNIT'
 [Unit]
 Description=Kleya remote compute execution capability daemon
@@ -138,6 +146,9 @@ ExecStart=/opt/kleya/bin/kleya-noded serve --system-node --config /etc/kleya/nod
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target

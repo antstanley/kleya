@@ -1,5 +1,6 @@
 //! Private, bounded subprocess transport. No shell interpolation or error output.
 use super::{invalid, io, Result};
+use crate::interrupt::until_interrupt;
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::{
     future::Future,
@@ -12,7 +13,7 @@ pub(super) const LIMIT: u64 = 128 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 // Attachment is synchronous and can run inside the CLI current-thread runtime.
-// Keep SDK and pipe deadlines independent of the caller's executor.
+// Keep SDK and pipe deadlines independent of the caller's executor, and so the end at an interrupt.
 pub(super) fn run<T: Send>(future: impl Future<Output = Result<T>> + Send) -> Result<T> {
     std::thread::scope(|scope| {
         scope
@@ -25,6 +26,7 @@ pub(super) fn run<T: Send>(future: impl Future<Output = Result<T>> + Send) -> Re
                     .build()
                     .map_err(|_| io("provider runtime"))?;
                 runtime.block_on(async {
+                    let future = until_interrupt(future);
                     tokio::time::timeout(TIMEOUT + Duration::from_secs(2), future)
                         .await
                         .map_err(|_| io("session provider timed out"))?
@@ -72,6 +74,18 @@ pub(super) fn bridge_capture(command: Command, input: &[u8]) -> Result<Vec<u8>> 
     run(exchange(command, input, TIMEOUT, true))
 }
 
+/// Ends a helper with all its descendants, unless it has succeeded. Also if nobody waits for it
+/// any more.
+struct Group(Option<Pid>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+}
+
 async fn exchange(
     command: Command,
     input: &[u8],
@@ -91,10 +105,8 @@ async fn exchange(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| io("cannot start session helper"))?;
-    let group = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(Pid::from_raw);
+    let id = child.id().and_then(|id| i32::try_from(id).ok());
+    let mut group = Group(id.and_then(Pid::from_raw));
     let mut stdout = child.stdout.take().ok_or_else(failure)?.take(LIMIT + 1);
     let result = tokio::time::timeout(timeout, async {
         if let Some(mut stdin) = child.stdin.take() {
@@ -116,10 +128,10 @@ async fn exchange(
     })
     .await
     .unwrap_or_else(|_| Err(io("session helper timed out")));
-    if result.is_err() {
-        if let Some(pid) = group {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
+    if result.is_ok() {
+        group.0 = None;
+    } else {
+        drop(group);
         let _ = child.kill().await;
     }
     result

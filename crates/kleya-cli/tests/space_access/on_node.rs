@@ -40,6 +40,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+// On macOS it would change the real Keychain of whoever runs the tests.
+#[cfg(not(target_os = "macos"))]
+mod stored;
+
 /// The daemons run already, so `kleyad` has no unit to change.
 struct NoUnits;
 
@@ -131,6 +135,7 @@ impl Node {
             kleyad_socket: None,
             run_dir: Some(path("run")),
             system_node: false,
+            helper: None,
         };
         tokio::spawn(run_node_daemon(programs, cancel.clone()));
         let space = start(space_options(bench, tmp.path()), CancellationToken::new());

@@ -4,7 +4,9 @@
 
 use crate::storage::failure;
 use iroh::{
-    endpoint::{presets, ConnectOptions, Connection, QuicTransportConfig, VarInt},
+    endpoint::{
+        presets, Builder, ConnectOptions, Connection, PortmapperConfig, QuicTransportConfig, VarInt,
+    },
     Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
 };
 use kleya_core::{
@@ -14,7 +16,10 @@ use kleya_core::{
     },
     AlpnName, Blake3Digest, Error, IrohEndpointId, Result,
 };
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Per-stream QUIC receive window (64 MiB).
@@ -96,23 +101,35 @@ pub fn raise_receive_limits(conn: &Connection) {
 /// [`restricted_transport_config`], except those that [`dial_alpn`] opens.
 ///
 /// When `loopback_only` is `false`, uses `presets::N0` (relay-only discovery).
-/// When `loopback_only` is `true` (tests), uses `presets::Minimal` with zero external relays.
+/// When `loopback_only` is `true` (tests), uses `presets::Minimal` with zero external relays and
+/// binds `127.0.0.1` only. No other host reaches it, it reaches no other host, and it does not ask
+/// the router for a port.
 pub async fn bind_endpoint(
     key: SecretKey,
     alpns: Vec<Vec<u8>>,
     loopback_only: bool,
 ) -> Result<Endpoint> {
-    let mut builder = if loopback_only {
-        Endpoint::builder(presets::Minimal)
-    } else {
-        Endpoint::builder(presets::N0)
-    }
-    .secret_key(key)
-    .transport_config(restricted_transport_config());
+    let mut builder = addressed_builder(loopback_only)?
+        .secret_key(key)
+        .transport_config(restricted_transport_config());
     if !alpns.is_empty() {
         builder = builder.alpns(alpns);
     }
     builder.bind().await.map_err(channel_err)
+}
+
+/// The addresses of an endpoint, and how it finds others.
+fn addressed_builder(loopback_only: bool) -> Result<Builder> {
+    if !loopback_only {
+        return Ok(Endpoint::builder(presets::N0));
+    }
+    Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        // It would look for a router by multicast from every interface, and tell peers the
+        // address that the router gives.
+        .portmapper_config(PortmapperConfig::Disabled)
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .map_err(channel_err)
 }
 
 /// Build an [`EndpointAddr`] from a validated [`IrohEndpointId`] plus optional relay URL
@@ -233,6 +250,31 @@ mod tests {
 
     async fn proceeds<T, E>(action: impl Future<Output = std::result::Result<T, E>>) -> bool {
         matches!(tokio::time::timeout(ANSWER_LIMIT, action).await, Ok(Ok(_)))
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_for_loopback_has_no_other_address() -> Result<()> {
+        let endpoint = bind_endpoint(SecretKey::generate(), vec![], true).await?;
+        let bound = endpoint.bound_sockets();
+        assert_eq!(bound.len(), 1, "{bound:?}");
+        assert!(bound[0].ip().is_loopback(), "{bound:?}");
+        // What a peer is told: one address that it can dial, and no relay.
+        let told = endpoint.addr();
+        assert_eq!(told.ip_addrs().collect::<Vec<_>>(), [&bound[0]]);
+        assert_eq!(told.relay_urls().count(), 0);
+        close_endpoint(&endpoint).await;
+        Ok(())
+    }
+
+    /// Only the settings show it: what a router answers depends on the network of the test.
+    #[test]
+    fn only_an_endpoint_for_loopback_asks_no_router_for_a_port() -> Result<()> {
+        for (loopback_only, setting) in [(true, "Disabled"), (false, "Enabled")] {
+            let settings = format!("{:?}", addressed_builder(loopback_only)?);
+            let expected = format!("portmapper_config: {setting}");
+            assert!(settings.contains(&expected), "{settings}");
+        }
+        Ok(())
     }
 
     /// Two endpoints with one connection from the second to the first: `(dialed, accepted)`.

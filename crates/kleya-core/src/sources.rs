@@ -1,6 +1,6 @@
 //! Public, inert source bindings. Secret material stays in adapters.
 #![allow(missing_docs)]
-use crate::{Error, Result};
+use crate::{model::primitives::SecretName, secrets::is_preset, Error, Result};
 use serde::{
     de::{MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -155,7 +155,8 @@ pub fn valid_identity(preset: &str, s: &str) -> bool {
         "github" => label(s, 100) && !s.contains('.') && !s.ends_with('-'),
         "cloudflare" => hex_id(s),
         "agent" => true,
-        _ => false,
+        // Any other name of a secret has the rules of `agent`.
+        other => !is_preset(other) && SecretName::new(other).is_ok(),
     }
 }
 impl SessionSource {
@@ -179,8 +180,10 @@ impl SessionSource {
                     && s.split('/')
                         .all(|v| v.len() == 26 && v.bytes().all(|b| b.is_ascii_alphanumeric()))
             }
-            Provider::MacosKeychain | Provider::WindowsCredentialManager => {
-                preset != "git" && label(s, 128)
+            Provider::MacosKeychain => preset != "git" && label(s, 128),
+            // The signed helper on Windows knows the presets alone.
+            Provider::WindowsCredentialManager => {
+                preset != "git" && is_preset(preset) && label(s, 128)
             }
         }
     }

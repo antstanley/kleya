@@ -46,6 +46,7 @@ impl Loopback {
             kleyad_socket: Some(server.control_socket_path()),
             run_dir: None,
             system_node: false,
+            helper: Some(env!("CARGO_BIN_EXE_kleya-noded").into()),
         };
         tokio::spawn(server.run(cancel.clone()));
         tokio::spawn(run_node_daemon(options, cancel.clone()));
@@ -308,7 +309,7 @@ async fn echo(node: &Loopback, id: u64) -> String {
     let (conn, mut tx, mut rx) = node.session().await;
     let (_input, mut output) = start_on_terminal(&conn, &mut tx, (id, "echo works")).await;
     let printed = output.read_to_end(1024).await.unwrap();
-    let finished = NodeFrame::Finished { status: 0 };
+    let finished = NodeFrame::finished(0);
     assert_eq!(read_frame::<_, NodeFrame>(&mut rx).await.unwrap(), finished);
     String::from_utf8(printed).unwrap()
 }
@@ -373,7 +374,7 @@ async fn machine_settings_do_not_move_an_attached_library() {
     };
     assert!(reason.contains("CODEX_HOME"), "{reason}");
     assert!(!node.state.join("machine.json").exists());
-    let finished = NodeFrame::Finished { status: 0 };
+    let finished = NodeFrame::finished(0);
     assert_eq!(node.ask(3, configure(other), Some(other)).await, finished);
     let status = report(node.ask(4, NodeRequest::LibraryStatus, None).await);
     assert_eq!(status.items, []);
