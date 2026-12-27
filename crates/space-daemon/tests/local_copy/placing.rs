@@ -12,7 +12,10 @@ use space_daemon::local_copy::{
     pass::Stop,
     place::{check_room, Placing, Progress, TreePlan},
 };
-use space_nfs::{DiskTree, VolumeSpace};
+use space_nfs::{
+    proto::{CreateHow3, SAttr3},
+    DiskTree, VolumeSpace,
+};
 use std::{
     fs,
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
@@ -455,4 +458,57 @@ fn a_worktree_that_could_not_be_noted_does_not_stay() {
     copy.place(&super::local_copy_support::workspace("other"))
         .unwrap();
     copy.settled_pass();
+}
+
+/// On a mount, no listing shows them to Git. On the disk nothing can hide them, and Git takes
+/// `._pack-<id>.idx` for a pack.
+#[test]
+fn attributes_that_a_listing_hides_from_git_do_not_reach_the_disk() {
+    const ATTRIBUTES: [u8; 8] = [0, 5, 0x16, 7, 0, 2, 0, 0];
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    copy.git("ws/dev", &["init", "-q", "clone"]);
+    copy.write("ws/dev/clone/.git/refs/heads/topic/x", "");
+    copy.settled_pass();
+    assert_eq!(copy.end(&dev()), [""; 0]);
+    let hidden = [
+        "clone/.git/objects/pack/._pack-1.idx",
+        "clone/.git/refs/heads/topic/._x",
+    ];
+    for path in hidden.iter().chain(&["clone/._shown"]) {
+        put_in_store(&copy, &format!("ws/dev/{path}"), &ATTRIBUTES);
+    }
+    put_in_store(&copy, "ws/dev/clone/.git/objects/pack/._mine", b"mine");
+
+    copy.place(&dev()).unwrap();
+    let on_disk = copy.on_disk(&dev());
+    for path in hidden {
+        assert!(!on_disk.contains_key(path), "{path}");
+        assert!(copy.stored(&dev()).contains_key(path), "{path}");
+    }
+    assert!(on_disk.contains_key("clone/._shown"));
+    assert!(on_disk.contains_key("clone/.git/objects/pack/._mine"));
+    // That they are not on the disk does not mean that they were deleted, nor do they keep the
+    // directory that they are in.
+    let report = copy.settled_pass();
+    assert_eq!((report.edits, report.edited.len()), (0, 0));
+    fs::remove_dir_all(copy.at("ws/dev/clone/.git/refs/heads/topic")).unwrap();
+    copy.settled_pass();
+    let stored = copy.stored(&dev());
+    assert!(stored.contains_key(hidden[0]));
+    assert!(!stored.keys().any(|path| path.contains("heads/topic")));
+    // Nothing of them is in the way of the end of the copy.
+    assert_eq!(copy.end(&dev()), [""; 0]);
+}
+
+/// Store a file as a client of a mount does.
+fn put_in_store(copy: &Copy, path: &str, content: &[u8]) {
+    let (dir, name) = path.rsplit_once('/').unwrap();
+    let dir = copy.vfs.lookup_rel_path(dir).unwrap().unwrap();
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let written = async {
+        let file = copy.vfs.create(dir, name, how).await.unwrap().ino;
+        copy.vfs.write(file, 0, content).await.unwrap();
+    };
+    copy.runtime.block_on(written);
 }

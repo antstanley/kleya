@@ -33,6 +33,7 @@ use crate::{
         resolve_node_provider_binary, Described, NodeProviderClient,
     },
     session::{ForRun, Named},
+    setup::{self, Asked},
     space::{self, AttachOptions, Scope},
     update,
 };
@@ -105,7 +106,7 @@ pub fn manual_enroll_nonce(controller: &IrohEndpointId, host_id: &str) -> Blake3
     Blake3Digest::from_bytes(hasher.finalize().as_bytes())
 }
 
-/// Dispatch `kleya node provider [list | enable | disable | update | setup]`.
+/// Dispatch `kleya node provider [list | enable | disable | update | setup | teardown]`.
 pub async fn run_provider(
     action: ProviderCommand,
     cli: &Cli,
@@ -151,7 +152,10 @@ pub async fn run_provider(
             }
             shown.map(|()| 0)
         }
-        ProviderCommand::Setup(args) => crate::setup::run(&args, cli, cfg, cancel).await,
+        ProviderCommand::Setup(args) => setup::run(Asked::setup(&args)?, cli, cfg, cancel).await,
+        ProviderCommand::Teardown(args) => {
+            setup::run(Asked::teardown(&args)?, cli, cfg, cancel).await
+        }
     }
 }
 

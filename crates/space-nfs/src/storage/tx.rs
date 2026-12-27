@@ -44,7 +44,7 @@ const EXTENT: u64 = LOCAL_EXTENT_BYTES as u64;
 /// Dropping it without [`StoreTx::commit`] changes nothing. While it exists, no other write to
 /// the store proceeds, so its owner must not call a writing method of the store itself.
 pub struct StoreTx<'s> {
-    store: &'s EncryptedLocalStore,
+    pub(super) store: &'s EncryptedLocalStore,
     key: RwLockReadGuard<'s, LocalKey>,
     /// `None` once the outcome is decided.
     tx: Option<WriteTransaction>,
@@ -363,7 +363,7 @@ impl<'s> StoreTx<'s> {
         Ok(row.map(|version| version.value()))
     }
 
-    fn read_extent(&self, ino: u64, index: u64) -> Result<Option<Vec<u8>>> {
+    pub(super) fn read_extent(&self, ino: u64, index: u64) -> Result<Option<Vec<u8>>> {
         self.extent_version(ino, index)?
             .map(|version| self.store.read_extent(&self.key, ino, index, version))
             .transpose()

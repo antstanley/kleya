@@ -2,6 +2,7 @@
 //! idempotency, exact `wcc_data`, virtual `allowed_signers`, and cold-chunk hydration.
 
 mod artifacts;
+mod attribute_files;
 mod capture;
 mod claims;
 mod containers;
@@ -30,6 +31,8 @@ pub use {
     taken_over::{DiskContent, DiskFile, OnDiskAs, TakeOver, TakenOver, WrittenFile},
 };
 
+use containers::is_beside_containers;
+
 use crate::{
     claims::SharedClaims,
     flights::{in_order, ChunkFlights, ChunkHydrator, ColdReadPolicy, Unavailable},
@@ -40,6 +43,7 @@ use crate::{
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     readahead::ReadAhead,
     siblings::Siblings,
+    stability::{note_touched, Touched},
     storage::{
         Contributed, EncryptedLocalStore, Room, StoreTx, StoredInode, ROOT_INO,
         VIRTUAL_ALLOWED_SIGNERS_INO,
@@ -100,7 +104,12 @@ fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
 
 /// Refuse anything but a directory at `ws/<name>`. A flush would find no files in it, and store
 /// the workspace as empty.
+///
+/// Attributes that macOS sets on that directory are in a file beside it.
 fn check_not_workspace_root(rel_path: &str) -> std::result::Result<(), NfsStat3> {
+    if is_beside_containers(rel_path) {
+        return Ok(());
+    }
     match rel_path.strip_prefix("ws/") {
         Some(name) if !name.contains('/') => Err(NfsStat3::Acces),
         _ => Ok(()),
@@ -120,6 +129,8 @@ fn check_not_artifacts_root(rel_path: &str) -> std::result::Result<(), NfsStat3>
 fn change_failed(err: &SpaceError) -> NfsStat3 {
     if is_out_of_space(err) {
         NfsStat3::NoSpc
+    } else if containers::is_refusal(err) {
+        NfsStat3::RoFs
     } else {
         warn!(error = %err, "the local store has not made a change");
         NfsStat3::Io
@@ -769,6 +780,10 @@ impl SpaceVfs {
         rel_path: &str,
         kind: WriteKind,
     ) -> std::result::Result<(), NfsStat3> {
+        // What is there on the disk of a local copy is not taken over.
+        if kind != WriteKind::TakenOver && is_beside_containers(rel_path) {
+            return Ok(());
+        }
         let ignore = self
             .ignore
             .read()
@@ -1269,10 +1284,11 @@ impl SpaceVfs {
             }
             tx.put_dirents(dir.ino, &entries)?;
             tx.put_inode(dir)?;
-            step.note(&mut tx)
+            step.note(&mut tx)?;
+            Self::touched_as(&tx, name, new)
         };
         let rel = self.rel_path_for(dir.ino, Some(name));
-        let stored = store().and_then(|()| self.commit_edit(tx, &[&rel]));
+        let stored = store().and_then(|touched| self.commit_edit(tx, &[&rel], touched));
         stored.map_err(|err| {
             if let Ok(mut parents) = self.parent_map.write() {
                 parents.remove(&new.ino);
@@ -1352,25 +1368,22 @@ impl SpaceVfs {
         let written_len = payload.len();
         let reported_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
 
-        let mut tx = self
-            .store
-            .begin(Room::Free)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
+        let failed = |err: SpaceError| (change_failed(&err), err_wcc);
+        let mut tx = self.store.begin(Room::Free).map_err(failed)?;
+        let before = Self::touches(&tx, &names, &current).map_err(failed)?;
         // Extents that a remote file has are not its content.
-        tx.write_whole(ino, content.as_deref())
-            .map_err(|err| (change_failed(&err), err_wcc))?;
+        tx.write_whole(ino, content.as_deref()).map_err(failed)?;
         let pre_wcc = current.to_fattr3().to_wcc_attr();
 
         if payload.len() != data.len() && offset == 0 {
             tx.truncate_extents(ino, payload.len() as u64)
-                .map_err(|err| (change_failed(&err), err_wcc))?;
+                .map_err(failed)?;
             current.size = payload.len() as u64;
         }
         if offset > current.size {
             Self::cut_extents(&mut tx, &current, offset).map_err(|stat| (stat, err_wcc))?;
         }
-        tx.write_extents(ino, offset, &payload)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
+        tx.write_extents(ino, offset, &payload).map_err(failed)?;
         let end_off = offset.saturating_add(written_len as u64);
         assert!(end_off <= FILE_BYTES_MAX);
         if written_len > 0 && end_off > current.size {
@@ -1381,8 +1394,9 @@ impl SpaceVfs {
         current.mtime_ns = now;
         current.ctime_ns = now;
         tx.put_inode(&current)
-            .and_then(|()| self.commit_edit(tx, &names))
-            .map_err(|err| (change_failed(&err), err_wcc))?;
+            .and_then(|()| Self::touches(&tx, &names, &current))
+            .and_then(|after| self.commit_edit(tx, &names, before.max(after)))
+            .map_err(failed)?;
 
         Ok(WriteResult {
             file_wcc: WccData {
@@ -1485,6 +1499,8 @@ impl SpaceVfs {
             .store
             .begin(Room::Reserve)
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        let before =
+            Self::touches(&tx, &names, &current).map_err(|err| (change_failed(&err), err_wcc))?;
         // Extents that a remote file has are not its content.
         tx.write_whole(ino, content.as_deref())
             .map_err(|err| (change_failed(&err), err_wcc))?;
@@ -1499,12 +1515,14 @@ impl SpaceVfs {
         }
         current.set_mode_and_times(&sattr, now);
         tx.put_inode(&current)
-            .and_then(|()| {
-                if sattr.is_edit() {
-                    self.commit_edit(tx, &names)
+            .and_then(|()| Self::touches(&tx, &names, &current))
+            .and_then(|after| {
+                let touched = before.max(after);
+                if sattr.is_edit() || touched == Touched::Attributes {
+                    self.commit_edit(tx, &names, touched)
                 } else {
                     // The server waits for the disk if it has to, as after an edit.
-                    tx.commit_unsynced().map(drop)
+                    tx.commit_unsynced().map(|_| note_touched(touched))
                 }
             })
             .map_err(|err| (change_failed(&err), err_wcc))?;
@@ -1735,6 +1753,8 @@ impl SpaceVfs {
             .store
             .begin(Room::Reserve)
             .map_err(|err| change_failed(&err))?;
+        let names = self.names_of(existing.ino);
+        let before = Self::touches(&tx, &names, &existing).map_err(|err| change_failed(&err))?;
         if let Some(new_size) = sattr.size {
             assert!(content.is_some() || !existing.is_remote() || new_size == 0);
             tx.write_whole(existing.ino, content)
@@ -1748,9 +1768,9 @@ impl SpaceVfs {
         }
         existing.mtime_ns = now;
         existing.ctime_ns = now;
-        let names = self.names_of(existing.ino);
         tx.put_inode(&existing)
-            .and_then(|()| self.commit_edit(tx, &names))
+            .and_then(|()| Self::touches(&tx, &names, &existing))
+            .and_then(|after| self.commit_edit(tx, &names, before.max(after)))
             .map_err(|err| change_failed(&err))?;
         Ok(existing)
     }
@@ -2024,6 +2044,12 @@ impl SpaceVfs {
         if !self.may_remove(&child, &target_rel) {
             return Err((NfsStat3::RoFs, err_wcc));
         }
+        let touched = Self::touched_as(&tx, name, &child);
+        let mut touched = touched.map_err(|err| (change_failed(&err), err_wcc))?;
+        if is_beside_containers(&target_rel) {
+            // Only a damaged file can seem to be one of the user there, and has to go, too.
+            touched = touched.min(Touched::Unwritten);
+        }
         entries.remove(name);
         tx.put_dirents(dir_ino, &entries)
             .map_err(|err| (change_failed(&err), err_wcc))?;
@@ -2048,7 +2074,7 @@ impl SpaceVfs {
         }
         tx.put_inode(&dir)
             .and_then(|()| step.note(&mut tx))
-            .and_then(|()| self.commit_edit(tx, &[&target_rel]))
+            .and_then(|()| self.commit_edit(tx, &[&target_rel], touched))
             .map_err(|err| (change_failed(&err), err_wcc))?;
         self.unlink_parent_ref(child.ino, dir_ino, name, child.nlink == 0);
         Ok(done)
@@ -2097,15 +2123,15 @@ impl SpaceVfs {
         let child_entries = tx
             .dirents(child.ino)
             .map_err(|err| (change_failed(&err), err_wcc))?;
-        if !child_entries.is_empty() {
-            return Err((NfsStat3::NotEmpty, err_wcc));
-        }
+        let hidden = Self::hidden_entries(&tx, &target_rel, child_entries)
+            .map_err(|err| (change_failed(&err), err_wcc))?
+            .ok_or((NfsStat3::NotEmpty, err_wcc))?;
         entries.remove(name);
-        tx.put_dirents(dir_ino, &entries)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        tx.delete_inode(child.ino)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
         let now = self.store.next_monotonic_ns();
+        tx.put_dirents(dir_ino, &entries)
+            .and_then(|()| tx.delete_contents(child.ino, now))
+            .and_then(|()| tx.delete_inode(child.ino))
+            .map_err(|err| (change_failed(&err), err_wcc))?;
         dir.nlink = dir.nlink.saturating_sub(1).max(2);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
@@ -2118,8 +2144,9 @@ impl SpaceVfs {
         }
         tx.put_inode(&dir)
             .and_then(|()| step.note(&mut tx))
-            .and_then(|()| self.commit_edit(tx, &[&target_rel]))
+            .and_then(|()| self.commit_edit(tx, &[&target_rel], Touched::Other))
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        self.forget_hidden(child.ino, &hidden);
         if let Ok(mut pm) = self.parent_map.write() {
             pm.remove(&child.ino);
         }
@@ -2236,6 +2263,9 @@ impl SpaceVfs {
         check_not_workspace_root(&dest_rel)
             .map_err(|stat| (stat, Some(target.to_fattr3()), err_wcc))?;
         let now = self.store.next_monotonic_ns();
+        let names = self.names_of(file_ino);
+        Self::note_named_content(&tx, &mut target, (&names, name), now)
+            .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         target.nlink = target.nlink.saturating_add(1);
         target.ctime_ns = now;
         entries.insert(name.to_owned(), file_ino);
@@ -2254,7 +2284,8 @@ impl SpaceVfs {
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         tx.put_inode(&dir)
             .and_then(|()| step.note(&mut tx))
-            .and_then(|()| self.commit_edit(tx, &[&dest_rel]))
+            .and_then(|()| Self::touched_as(&tx, name, &target))
+            .and_then(|touched| self.commit_edit(tx, &[&dest_rel], touched))
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         self.add_link(file_ino, dir_ino, name);
         Ok((target.to_fattr3(), done))
@@ -2321,6 +2352,7 @@ impl SpaceVfs {
             entries.remove(&claims.name);
             all.push(claims);
         }
+        self.hide_attribute_files(dir_ino, &mut entries);
         for (name, child_ino) in entries {
             if let Ok(attr) = self.getattr(child_ino) {
                 all.push(DirEntryItem {

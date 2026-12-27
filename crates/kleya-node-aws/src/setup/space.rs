@@ -43,6 +43,13 @@ pub(super) fn policy_name(access: &SpaceAccess) -> String {
     format!("{SPACE_POLICY_PREFIX}{hash}")
 }
 
+/// Whether an inline policy of this name can be one of kleya's for a Space.
+pub(super) fn is_policy_name(name: &str) -> bool {
+    let hash = name.strip_prefix(SPACE_POLICY_PREFIX);
+    let digit = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    hash.is_some_and(|hash| hash.len() == HASH_DIGITS && hash.bytes().all(digit))
+}
+
 /// What an operator wants for Spaces.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Wanted {

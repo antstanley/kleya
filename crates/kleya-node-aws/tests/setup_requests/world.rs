@@ -28,6 +28,33 @@ pub struct Role {
     pub tags: Tags,
     pub trust: String,
     pub policies: BTreeMap<String, String>,
+    /// ARNs of managed policies.
+    pub attached: Vec<String>,
+}
+
+/// An instance, or a spot request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub id: String,
+    pub region: String,
+    pub name: String,
+    pub state: &'static str,
+    /// The instance of a spot request.
+    pub instance: String,
+    /// Whether it has kleya's tag.
+    pub managed: bool,
+    /// ARN of the instance profile that an instance has now, or empty.
+    pub profile: String,
+}
+
+/// A security group with the name `kleya-service`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub id: String,
+    pub region: String,
+    pub tags: Tags,
+    /// For how many more calls something uses it.
+    pub used: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,6 +83,9 @@ pub struct World {
     pub roles: BTreeMap<String, Role>,
     pub profiles: BTreeMap<String, Profile>,
     pub buckets: Buckets,
+    pub instances: Vec<Node>,
+    pub spot_requests: Vec<Node>,
+    pub groups: Vec<Group>,
     /// What happens to the next calls of an action.
     pub faults: BTreeMap<&'static str, VecDeque<Option<Fault>>>,
     /// Name and parameters of each call.
@@ -154,7 +184,8 @@ impl World {
         let reply = self.kms(action, region, params);
         let reply = reply.or_else(|| self.iam(action, params));
         let reply = reply.or_else(|| self.buckets.answer(action, region, params));
-        let reply = reply.or_else(|| ec2(action));
+        let reply = reply.or_else(|| self.ec2(action, region, params));
+        let reply = reply.or_else(|| launch(action));
         if fault == Some(Fault::Lost) {
             return Err(Fault::Lost);
         }
@@ -201,7 +232,18 @@ impl World {
             "CancelKeyDeletion" => self.move_key(region, &id, "PendingDeletion", "Disabled"),
             "ScheduleKeyDeletion" => {
                 assert_eq!(params["PendingWindowInDays"], 30);
-                self.move_key(region, &id, "Enabled", "PendingDeletion")
+                self.find_key(region, &id).and_then(|key| {
+                    if !["Enabled", "Disabled"].contains(&key.state) {
+                        return Err("KMSInvalidStateException");
+                    }
+                    key.state = "PendingDeletion";
+                    Ok(json!({"KeyId": key.id}))
+                })
+            }
+            "DeleteAlias" => {
+                assert_eq!(params["AliasName"], "alias/kleya-enroll");
+                let gone = self.aliases.remove(region);
+                gone.map(|_| json!({})).ok_or("NotFoundException")
             }
             "CreateAlias" => self.create_alias(region, params),
             _ => return None,
@@ -305,8 +347,165 @@ impl World {
                 profile.roles.push(role_name);
                 Ok(json!({}))
             }),
+            _ => return self.iam_teardown(action, &role_name, &profile_name, policy_name),
+        })
+    }
+
+    /// What only a teardown asks IAM, which refuses to delete what something else refers to.
+    fn iam_teardown(
+        &mut self,
+        action: &str,
+        role: &str,
+        profile: &str,
+        policy: &str,
+    ) -> Option<Reply> {
+        let used = self
+            .profiles
+            .values()
+            .any(|p| p.roles.iter().any(|r| r == role));
+        let done = |gone: bool| {
+            if gone {
+                Ok(json!({}))
+            } else {
+                Err("NoSuchEntity")
+            }
+        };
+        let found_role = self.roles.get_mut(role).ok_or("NoSuchEntity");
+        let found_profile = self.profiles.get_mut(profile).ok_or("NoSuchEntity");
+        Some(match action {
+            "ListAttachedRolePolicies" => found_role.map(|role| {
+                let one = |arn: &String| json!({"PolicyArn": arn, "PolicyName": "other"});
+                let all: Value = role.attached.iter().map(one).collect();
+                json!({"AttachedPolicies": all, "IsTruncated": false})
+            }),
+            "ListInstanceProfilesForRole" => found_role.map(|_| {
+                let all = self.profiles.iter();
+                let holds = all.filter(|(_, profile)| profile.roles.iter().any(|r| r == role));
+                let all: Value = holds.map(|(n, p)| shown_profile(n, p)).collect();
+                json!({"InstanceProfiles": all, "IsTruncated": false})
+            }),
+            "DeleteRolePolicy" => {
+                found_role.and_then(|found| done(found.policies.remove(policy).is_some()))
+            }
+            "RemoveRoleFromInstanceProfile" => found_profile.and_then(|found| {
+                let before = found.roles.len();
+                found.roles.retain(|other| other != role);
+                done(found.roles.len() < before)
+            }),
+            "DeleteInstanceProfile" => match found_profile {
+                Ok(found) if !found.roles.is_empty() => Err("DeleteConflict"),
+                _ => done(self.profiles.remove(profile).is_some()),
+            },
+            "DeleteRole" => match found_role {
+                Ok(found) if used || !found.policies.is_empty() || !found.attached.is_empty() => {
+                    Err("DeleteConflict")
+                }
+                _ => done(self.roles.remove(role).is_some()),
+            },
             _ => return None,
         })
+    }
+
+    fn delete_group(&mut self, region: &str, id: &str) -> Reply {
+        let mut all = self.groups.iter_mut();
+        let group = all.find(|group| group.region == region && group.id == id);
+        let group = group.ok_or("InvalidGroup.NotFound")?;
+        if group.used > 0 {
+            group.used -= 1;
+            return Err("DependencyViolation");
+        }
+        self.groups.retain(|group| group.id != id);
+        Ok("<return>true</return>".into())
+    }
+
+    fn ec2(&mut self, action: &str, region: &str, params: &Value) -> Option<Reply> {
+        let filtered = |name: &str, value: &str| {
+            assert_eq!(params["Filter.1.Name"], name, "{params}");
+            assert_eq!(params["Filter.1.Value.1"], value, "{params}");
+        };
+        let named = |node: &Node| {
+            let managed = if node.managed {
+                "<item><key>kleya:managed</key><value>true</value></item>"
+            } else {
+                ""
+            };
+            let name = &node.name;
+            format!("<tagSet><item><key>Name</key><value>{name}</value></item>{managed}</tagSet>")
+        };
+        let body = match action {
+            "DescribeInstances" => {
+                let wanted = text(params, "Filter.1.Value.1");
+                let by_tag = params["Filter.1.Name"] == "tag:kleya:managed" && wanted == "true";
+                let by_profile = params["Filter.1.Name"] == "iam-instance-profile.arn";
+                assert!(by_tag || by_profile, "{params}");
+                assert_eq!(params["MaxResults"], "1000", "{params}");
+                let all = self.instances.iter().filter(|node| {
+                    let found = if by_tag {
+                        node.managed
+                    } else {
+                        node.profile == wanted
+                    };
+                    node.region == region && found
+                });
+                let all: Vec<_> = all.collect();
+                let start = text(params, "NextToken").parse().unwrap_or(0);
+                let end = all.len().min(start + PAGE);
+                let token = if end < all.len() {
+                    format!("<nextToken>{end}</nextToken>")
+                } else {
+                    String::new()
+                };
+                let one = |node: &Node| {
+                    format!(
+                        "<item><instancesSet><item><instanceId>{}</instanceId><instanceState>\
+                         <name>{}</name></instanceState>{}</item></instancesSet></item>",
+                        node.id,
+                        node.state,
+                        named(node)
+                    )
+                };
+                let page: String = all[start..end].iter().copied().map(one).collect();
+                format!("<reservationSet>{page}</reservationSet>{token}")
+            }
+            "DescribeSpotInstanceRequests" => {
+                filtered("tag:kleya:managed", "true");
+                let all = self.spot_requests.iter().filter(|r| r.region == region);
+                let one = |request: &Node| {
+                    format!(
+                        "<item><spotInstanceRequestId>{}</spotInstanceRequestId><state>{}</state>\
+                         <instanceId>{}</instanceId>{}</item>",
+                        request.id,
+                        request.state,
+                        request.instance,
+                        named(request)
+                    )
+                };
+                let all: String = all.map(one).collect();
+                format!("<spotInstanceRequestSet>{all}</spotInstanceRequestSet>")
+            }
+            "DescribeSecurityGroups" => {
+                filtered("group-name", "kleya-service");
+                let all = self.groups.iter().filter(|group| group.region == region);
+                let one = |group: &Group| {
+                    let tag = |(key, value): (&String, &String)| {
+                        format!("<item><key>{key}</key><value>{value}</value></item>")
+                    };
+                    let tags: String = group.tags.iter().map(tag).collect();
+                    format!(
+                        "<item><groupId>{}</groupId><vpcId>vpc-1</vpcId><tagSet>{tags}</tagSet>\
+                         </item>",
+                        group.id
+                    )
+                };
+                let all: String = all.map(one).collect();
+                format!("<securityGroupInfo>{all}</securityGroupInfo>")
+            }
+            "DeleteSecurityGroup" => {
+                return Some(self.delete_group(region, text(params, "GroupId")))
+            }
+            _ => return None,
+        };
+        Some(Ok(body.into()))
     }
 }
 
@@ -322,7 +521,7 @@ fn page_of(names: &[String], marker: &str) -> Value {
 }
 
 /// The image and the subnet of a launch, which are all that a dry run asks EC2 for.
-fn ec2(action: &str) -> Option<Reply> {
+fn launch(action: &str) -> Option<Reply> {
     let body = match action {
         "DescribeImages" => {
             "<imagesSet><item><imageId>ami-0123456789abcdef0</imageId>\

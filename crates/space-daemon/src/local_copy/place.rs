@@ -309,6 +309,9 @@ impl Placing<'_> {
         for file in &plan.files {
             let path = format!("{}/{}", plan.tree.path(), file.path);
             let seen = self.look_at(&path)?;
+            if seen.is_none() && self.stays_in_store(plan, file)? {
+                continue;
+            }
             let Some(seen) = seen.filter(|seen| seen.state.kind == kind_of(file)) else {
                 return Ok(false);
             };
@@ -392,20 +395,32 @@ impl Placing<'_> {
         self.vfs.note_written(&plan.tree, &notes)
     }
 
+    /// Whether a file has no place on the disk, because of what is in it.
+    fn stays_in_store(&self, plan: &TreePlan, file: &StoredFile) -> Result<bool> {
+        if !file.is_decided_by_content(&plan.tree) {
+            return Ok(false);
+        }
+        Ok(file.stays_in_store(&plan.tree, &self.read(file, 0)?))
+    }
+
     /// Write all files of `plan` below `place`. Returns what to note of them.
     fn write_files(&self, plan: &TreePlan, place: &str) -> Result<Vec<WrittenFile>> {
         let mut ahead = Ahead::new(plan);
+        let mut left_out = BTreeSet::new();
         for (number, file) in plan.files.iter().enumerate() {
             self.stop.check((self.clock)())?;
-            self.write_one(
-                &format!("{place}/{}", file.path),
-                (number, file),
-                &mut ahead,
-            )?;
+            if self.stays_in_store(plan, file)? {
+                left_out.insert(file.path.as_str());
+                let bytes = file.inode.size;
+                self.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+            } else {
+                let path = format!("{place}/{}", file.path);
+                self.write_one(&path, (number, file), &mut ahead)?;
+            }
             self.progress.files.fetch_add(1, Ordering::Relaxed);
         }
         crash_point();
-        self.finish(plan, place)
+        self.finish(plan, place, &left_out)
     }
 
     pub(super) fn write_one(
@@ -475,10 +490,18 @@ impl Placing<'_> {
     /// Give the directories their modes and times, and note every file as it is on the disk. The
     /// kernel has written all of them back after that, and the clock has moved on, so they are
     /// settled: only the daemon has written to them.
-    fn finish(&self, plan: &TreePlan, place: &str) -> Result<Vec<WrittenFile>> {
+    ///
+    /// The files in `left_out` were not written.
+    fn finish(
+        &self,
+        plan: &TreePlan,
+        place: &str,
+        left_out: &BTreeSet<&str>,
+    ) -> Result<Vec<WrittenFile>> {
         let mut written = Vec::with_capacity(plan.files.len());
+        let files = plan.files.iter().rev();
         // What is in a directory comes before it, because its mode can close it to its owner.
-        for file in plan.files.iter().rev() {
+        for file in files.filter(|file| !left_out.contains(file.path.as_str())) {
             let path = format!("{place}/{}", file.path);
             let seen = if file.inode.ftype == FType3::Dir {
                 let finished = self.finish_dir(&path, file);
@@ -500,7 +523,7 @@ impl Placing<'_> {
                 },
             });
         }
-        assert_eq!(written.len(), plan.files.len());
+        assert_eq!(written.len() + left_out.len(), plan.files.len());
         let times: Vec<_> = written.iter().map(|file| file.noted.state.ctime).collect();
         let is_settled = write_back(self.disk, &times)?;
         for file in &mut written {

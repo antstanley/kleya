@@ -50,7 +50,7 @@ pub(crate) const GIT_DIR: &str = "repo/.git";
 const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\
                           \tbare = true\n";
 /// `info/exclude` of a new repository. macOS keeps extended attributes of `<name>` on a mount in a
-/// file `._<name>` beside it. They stay with the files of a workspace, but `jj` would commit them.
+/// file `._<name>` beside it. They never leave the host by themselves, but `jj` would commit them.
 /// `uv` can make `.venv` a link, which a `.gitignore` with `.venv/` does not cover.
 const NEW_EXCLUDE: &str =
     "# Extended attributes of macOS\n._*\n# Environment of uv, which can be a link\n.venv\n";

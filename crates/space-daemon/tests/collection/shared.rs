@@ -248,55 +248,6 @@ async fn what_a_root_names_is_stored_again_if_it_cannot_be_confirmed() {
     other.stop().await;
 }
 
-/// macOS keeps the extended attributes of `<name>` in a file `._<name>`, which is like any other.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn attributes_of_macos_are_shared_with_their_file_and_make_no_copies_by_themselves() {
-    let lab = Lab::new(0xB8).await;
-    let (a, b) = (lab.host().await, lab.host().await);
-    let paths = [
-        "shared/doc",
-        "shared/._doc",
-        "artifacts/out",
-        "artifacts/._out",
-    ];
-    for path in paths {
-        a.put(path, b"of a").await;
-    }
-    // One host after the other changes them, as when each one opens the file.
-    for round in 0..3_u8 {
-        for (from, to) in [(&a, &b), (&b, &a)] {
-            from.exchange().await;
-            to.exchange().await;
-            to.put("shared/._doc", &[round; 50]).await;
-        }
-        a.exchange().await;
-    }
-    for host in [&a, &b] {
-        host.exchange().await;
-        assert_eq!(host.shared_names().await, ["._doc", "doc"]);
-        for path in paths {
-            assert!(host.content_at(path).await.is_some(), "{path}");
-        }
-    }
-
-    // Both change them at once. The copies of both files belong together, and stay the only ones.
-    for (host, by) in [(&a, b"1"), (&b, b"2")] {
-        host.put("shared/doc", by).await;
-        host.put("shared/._doc", by).await;
-    }
-    for _ in 0..3 {
-        a.exchange().await;
-        b.exchange().await;
-    }
-    let names = a.shared_names().await;
-    assert_eq!(names.len(), 4, "{names:?}");
-    let copy = names.iter().find(|name| name.starts_with("doc.conflict-"));
-    assert!(names.contains(&format!("._{}", copy.unwrap())), "{names:?}");
-    assert_eq!(a.shared_files().await, b.shared_files().await);
-    a.stop().await;
-    b.stop().await;
-}
-
 /// `cp -Rp` sets the mode and times of the directories that it copies into.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mode_and_times_of_the_directories_of_a_space_publish_nothing() {

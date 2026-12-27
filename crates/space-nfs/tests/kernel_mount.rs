@@ -33,8 +33,8 @@ use support::{
     gate::Switch,
     gated_space,
     kernel::{
-        blocking, can_mount, mount_table, run, run_as, run_ok, text, unmount, MountGuard, Seen,
-        Tap, ESTALE,
+        blocking, can_mount, mount_table, names_without_attributes, run, run_as, run_ok, text,
+        unmount, MountGuard, Seen, Tap, ESTALE,
     },
     owner_uid, private_dir, RpcClient,
 };
@@ -630,11 +630,7 @@ async fn files_and_directories_work_as_usual() {
         for index in 0..FILES {
             fs::write(many.join(format!("file-{index}")), index.to_string()).unwrap();
         }
-        let names: BTreeSet<_> = fs::read_dir(&many)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), FILES);
+        assert_eq!(names_without_attributes(&many).len(), FILES);
     })
     .await;
     blocking(move || {
@@ -985,10 +981,10 @@ async fn extended_attributes_go_with_their_file() {
     let root = space.mountpoint.display();
     run_ok("mkdir", &["-p", &format!("{root}/repo/.jj/repo")]).await;
     for target in COPY_TARGETS {
-        // Nothing lists the directory: Apple's client creates no `._` file in one that it has
-        // just listed as a whole, and reports `EPERM` without asking the server.
+        // Apple's client would create no `._` file in a directory that it has just listed as a
+        // whole, and report `EPERM` without asking the server, if it listed with `READDIRPLUS3`.
         let script = format!(
-            "cd {root}/{target}; cp {outside} copied; xattr -p user.kleya copied; \
+            "cd {root}/{target}; ls -lA . > {outside}.list; cp {outside} copied; xattr -p user.kleya copied; \
              mv copied moved; xattr -p user.kleya moved; test -f ._moved; test ! -e ._copied"
         );
         let shown = run_ok("bash", &["-ec", &script]).await;
@@ -998,6 +994,14 @@ async fn extended_attributes_go_with_their_file() {
             run_ok("bash", &["-ec", &script]).await;
         }
     }
+    // Attributes can be set on a file of the Space, too. Git and `jj` do not see where they are.
+    let script = format!(
+        "cd {root}/repo/.jj/repo; mkdir own; cp {outside} own/file; \
+         ls -lA own > {outside}.list; xattr -w user.other set own/file; xattr -p user.other own/file; \
+         test -f own/._file; ls -A own; rm own/file; rmdir own"
+    );
+    let shown = run_ok("bash", &["-ec", &script]).await;
+    assert_eq!(shown, "set\nfile\n");
     unmount(&space.mountpoint).await;
     space.server.shutdown().await;
 }

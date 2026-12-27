@@ -76,7 +76,7 @@ A new section before "Node revocation":
 >
 > **Interruption and failure.** The first step that fails ends the command. It names the step, says what has been done, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that AWS has already accepted takes effect.
 >
-> **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a Space bucket unless `--delete-space-bucket` names it, and never one that holds an object: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and does not accept the two `--delete-*` flags.
+> **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. It does the same for an instance that kleya did not start, if that uses the role of the Nodes. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a Space bucket unless `--delete-space-bucket` names it, and never one that holds an object: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and does not accept the two `--delete-*` flags.
 >
 > **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 
@@ -327,7 +327,7 @@ New text:
 
 After the paragraph on updating binaries:
 
-> `kleya node provider setup` and `teardown` use the existing categories. A plan or step with a conflict, an account that differs from the pinned one, `--yes` without a pinned account, no terminal without `--yes`, and a teardown while Nodes remain return `ConfigInvalid` (2). Declining the question returns `UserAborted` (10). A step that AWS refuses returns `PluginFailed` (70), also if earlier steps succeeded. A step that is not finished within its limit returns `NodeWaitTimeout` (6). SIGINT returns `Cancelled` (130). `0` means that everything in the plan is in place, or for `--dry-run` that a plan without conflicts could be made.
+> `kleya node provider setup` and `teardown` use the existing categories. A plan or step with a conflict, an account that differs from the pinned one, `--yes` without a pinned account, no terminal without `--yes`, and a teardown while Nodes, or instances of others with their role, remain return `ConfigInvalid` (2). Declining the question returns `UserAborted` (10). A step that AWS refuses returns `PluginFailed` (70), also if earlier steps succeeded. A step that is not finished within its limit returns `NodeWaitTimeout` (6). SIGINT returns `Cancelled` (130). `0` means that everything in the plan is in place, or for `--dry-run` that a plan without conflicts could be made.
 
 ### `08-testing.md` → Regression coverage (Add)
 
@@ -603,7 +603,7 @@ S1 and S2 can start at once. Each is of use to EC2 Nodes alone, and none waits f
 
 **Applied.** S1 has applied its parts of the blocks above to the canonical pages: "First-boot digests" and its two decisions, the "Override semantics" of the bootstrap, and `ReleaseArtifact` and `release_artifacts` in the schema. `setup-plan` is not named there yet. The "Current text" of those blocks is therefore out of date.
 
-S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 has added the bucket, Space access, the `--space*` flags and their limits. S4 adds everything about teardown. Until then, the plugin answers `config-invalid` to a `SetupSpec` that asks for it. These rules were settled while S2 was built and reviewed:
+S2 has applied its parts to the canonical pages: the command tree, the wire protocol, "AWS resources" for the four EC2 resources, the pinned account, the exit codes, the tests, and all types except `ReleaseArtifact`, which was there. S3 has added the bucket, Space access, the `--space*` flags and their limits. S4 has added everything about teardown. These rules were settled while S2 was built and reviewed:
 
 - `enrollment_key_arn` and `instance_profile_arn` are set together or not at all, because the role in the profile must be allowed to use that key.
 - `CreateKey` is not repeated by the SDK. A second key after a lost reply would cost money and nobody would know of it.
@@ -624,6 +624,19 @@ These were settled while S3 was built:
 - An `update` of the bucket goes on if only some of the settings that were shown are still missing.
 - Access to a bucket from elsewhere is a `conflict` if S3 no longer says about it what it said for the plan.
 - After versioning was turned on, the plan says to wait 15 minutes before the first `kleya space init`, because S3 can answer `404` for new objects until then.
+
+These were settled while S4 was built:
+
+- In a teardown, a resource without kleya's tags is `keep` and not `conflict`. A conflict would block the removal of the rest, and the way out that a setup offers, to add the tags, would delete a resource of somebody else. A newer version stays a `conflict`. A bucket that `--delete-space-bucket` names and that is not kleya's is one too.
+- An inline policy of others on the role is a `conflict`, as an attached managed one is. So is a `kleya-space-…` policy whose text no longer gives the access that its name stands for.
+- A spot request that can still start a Node stops a teardown as a Node does, also a persistent one whose instance is terminated. This needs `ec2:DescribeSpotInstanceRequests`, which the launch policy has already.
+- Each step asks for Nodes again, and not only the plan.
+- An instance without kleya's tag that uses the instance profile of the Nodes stops a teardown too, in every state but `terminated`, and at each step: it would lose its role. The plugin finds it with the filter `iam-instance-profile.arn` of `ec2:DescribeInstances`, which also covers a profile that an instance got after its launch, and needs no further permission. EC2 selects these instances by the ARN of the profile, so a region with many others costs nothing more, and the list is read to its last page. A teardown does not look for instances in other regions, or for launch templates, Auto Scaling groups and spot requests of others that name the profile.
+- `--delete-space-bucket` with any other name than that of the setup is `config-invalid`.
+- A key with the tags that is not of the kind that a setup makes is kept.
+- `kleya` refuses a plan with actions of the other direction.
+- `teardown` prints the setup that brings everything back. It leaves out and names what a setup would refuse, which is access to a bucket that does not exist. It is printed also if the answer to a first step was lost.
+- `iam:ListAttachedRolePolicies` and `iam:ListInstanceProfilesForRole` are needed for a teardown only.
 
 ### Tests
 
@@ -654,7 +667,7 @@ These were settled while S3 was built:
 - The operator who runs `setup` may create IAM roles. Where that is not allowed, an administrator runs it, or creates the resources and gives the two ARNs.
 - `SHA256SUMS` is an asset of the GitHub release, and the same file as on `dl.kleya.dev`. It lists the raw Linux executables, as the release workflow writes it today.
 - No other program uses the names `kleya-*` in the account.
-- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Another project [reports](https://github.com/superdurable/dex/pull/864) `404` from S3 with the same kind of condition. Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
+- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". It was checked on 2026-12-27 with the role of a real Node, whose condition is `StringLike` with `kleya` and `kleya/*`: `GetObject` and `HeadObject` of a missing object below `kleya/` answer `NoSuchKey` and `404`, and outside the prefix `403`. The policy therefore needs no `StringLikeIfExists`. [The live run](../../docs/e2e-aws.md#storage-for-spaces) repeats the check.
 - `BLAKE3` of an account ID is not secret. The bucket name lets someone who already guesses the account confirm it, which AWS does not treat as a secret either.
 
 **Decisions**

@@ -314,6 +314,12 @@ impl Core {
         state.has_backlog(STORE_BACKLOG_CHANGES_MAX, STORE_BACKLOG_EXTENTS_MAX)
     }
 
+    /// Leave out the syncs that nobody asks for, unless there is much to sync.
+    #[cfg(test)]
+    pub(super) fn wait_for_ever(&self) {
+        self.state().delay = Duration::from_secs(100_000);
+    }
+
     pub(super) fn stats(&self) -> SyncStats {
         let state = self.state();
         SyncStats {

@@ -221,9 +221,10 @@ If a program makes a `.jj/` in a copy all the same, it gets the [managed setting
 
 ## What `ws flush` promises
 
-`kleya space ws flush` runs a pass that begins after the command and reads every unsettled file again, and then flushes. If it exits `0`, **everything that programs had written to the workspace, its index and the repository before the command was started is in the bucket and confirmed**, with three exceptions:
+`kleya space ws flush` runs a pass that begins after the command and reads every unsettled file again, and then flushes. If it exits `0`, **everything that programs had written to the workspace, its index and the repository before the command was started is in the bucket and confirmed**, with four exceptions:
 
 - ignored files,
+- [attribute files of macOS](02-namespace-and-vcs.md#directory-layout-and-slice-routing), such as those from an archive, which are never stored,
 - what this host [does not contribute](02-namespace-and-vcs.md#contributions), such as tags and stashes, which `status` lists under `local_only`,
 - sockets, pipes and devices, which stderr names.
 

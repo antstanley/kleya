@@ -69,6 +69,15 @@ pub(super) fn current(inode: &StoredInode) -> Option<SharedEntry> {
     }
 }
 
+/// What this host has at `path` that hosts can share. An attribute file of macOS counts as
+/// nothing, and gives way to whatever the store has there.
+fn shareable(change: &SharedChange<'_>, path: &str) -> Result<Option<StoredInode>> {
+    if change.is_attribute_file(path)? {
+        return Ok(None);
+    }
+    change.inode(path)
+}
+
 /// Merge the area of a slice on a host that publishes nothing. Files in `unknown`, whose content
 /// has not been read yet, stay as they are for now.
 pub(super) fn follow(
@@ -193,7 +202,7 @@ impl Aside<'_> {
             return Ok(None);
         };
         let path = format!("{}/{}", self.slice.area(), item.path);
-        let Some(here) = change.inode(&path)? else {
+        let Some(here) = shareable(change, &path)? else {
             return Ok(None);
         };
         let is_in_the_way = match here.ftype {
@@ -236,6 +245,34 @@ fn has_only_own(change: &SharedChange<'_>, slice: SharedSlice, dir: &str) -> Res
     Ok(!files.is_empty())
 }
 
+/// Whether `path` is a directory with anything in it that hosts can share.
+fn has_entries(change: &SharedChange<'_>, path: &str) -> Result<bool> {
+    let names = change.entries(path)?;
+    Ok(names.is_some_and(|names| !names.is_empty()))
+}
+
+/// Give the file at `source` the name of its conflict copy, `path`.
+fn move_copy(
+    change: &mut SharedChange<'_>,
+    slice: SharedSlice,
+    source: &str,
+    path: &str,
+    is_free: bool,
+) -> Result<Made> {
+    let is_whole = |file: &StoredInode| file.ftype != FType3::Dir && !stays_here(slice, file);
+    if !change.inode(source)?.is_some_and(|file| is_whole(&file)) {
+        return Ok(Made::Changed);
+    }
+    if is_free {
+        // An attribute file can have the name.
+        change.remove(path)?;
+    }
+    // What was written to it since goes with it, and is a change of the copy from now on. A merge
+    // that waits for a quiet moment would store one more copy each time.
+    change.rename(source, path)?;
+    Ok(Made::Yes)
+}
+
 /// Make one change. `source` is the path that a conflict copy had before.
 fn apply_one(
     change: &mut SharedChange<'_>,
@@ -247,7 +284,7 @@ fn apply_one(
 ) -> Result<Made> {
     let place = |path: &str| format!("{}/{path}", slice.area());
     let path = place(&item.path);
-    let here = change.inode(&path)?;
+    let here = shareable(change, &path)?;
     let is_moved = moved.contains(item.path.as_str());
     let is_expected = match (&here, &item.from) {
         (None, None) => true,
@@ -259,28 +296,23 @@ fn apply_one(
         return Ok(Made::Changed);
     }
     if let Some(source) = source {
-        let source = place(source);
-        let is_whole = |file: &StoredInode| file.ftype != FType3::Dir && !stays_here(slice, file);
-        if !change.inode(&source)?.is_some_and(|file| is_whole(&file)) {
-            return Ok(Made::Changed);
-        }
-        // What was written to it since goes with it, and is a change of the copy from now on. A
-        // merge that waits for a quiet moment would store one more copy each time.
-        change.rename(&source, &path)?;
-        return Ok(Made::Yes);
+        return move_copy(change, slice, &place(source), &path, here.is_none());
     }
     match (&here, &item.to) {
         (None, None) => {}
         (Some(_), None) => {
-            if change
-                .entries(&path)?
-                .is_some_and(|names| !names.is_empty())
-            {
+            if has_entries(change, &path)? {
                 // Otherwise something has been put into the directory since.
                 let is_kept = has_only_own(change, slice, &path)?;
                 return Ok(if is_kept { Made::Kept } else { Made::Changed });
             }
             change.remove(&path)?;
+        }
+        (Some(here), Some(SharedEntry::File { .. }))
+            if here.ftype == FType3::Dir && has_entries(change, &path)? =>
+        {
+            // The merge has emptied the directory, so this was put into it since.
+            return Ok(Made::Changed);
         }
         (here, Some(to)) => {
             let same = |here: &StoredInode| match (current(here), to) {
