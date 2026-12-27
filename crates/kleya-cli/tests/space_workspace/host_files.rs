@@ -202,7 +202,7 @@ async fn cargo_builds_outside_and_leaves_what_was_asked_for_in_the_mount() {
     let new = format!("{NEW_CRATE}\n{BUILD}");
     let inside = with_cargo(&host, &["--no-host-files"], &new).await;
     assert_eq!(inside[1], 0, "{inside:?}");
-    let build = with_cargo(&host, &[], &format!("rm -r target\n{BUILD}")).await;
+    let build = with_cargo(&host, &[], &format!("rm -rf target\n{BUILD}")).await;
     // The program, what it depends on, the locks and a mark for backups.
     assert!(build[0] <= 5 && build[0] < inside[0], "{build:?}");
     assert!(build[1] > 5, "{build:?}");
@@ -219,7 +219,7 @@ async fn cargo_builds_outside_and_leaves_what_was_asked_for_in_the_mount() {
     assert_eq!(with_cargo(&host, &[], &clean).await, build);
 
     // A choice of the project wins, and that of a program inside as far as Cargo lets it.
-    let option = "rm -r target \"$KLEYA_HOST_DIR/cargo\"
+    let option = "rm -rf target \"$KLEYA_HOST_DIR/cargo\"
         cargo --config 'build.build-dir=\"target\"' build --quiet --offline
         test ! -e \"$KLEYA_HOST_DIR/cargo\"";
     with_cargo(&host, &[], option).await;
@@ -260,7 +260,7 @@ async fn a_build_script_that_starts_cargo_comes_to_its_end() {
     assert_eq!(inside[1], 0, "{inside:?}");
 
     let handle = "sed -i.old 's|// more|cargo.env_remove(\"CARGO_BUILD_BUILD_DIR\");|' build.rs
-        rm -r target";
+        rm -rf target";
     with_cargo(&host, &[], handle).await;
     let outside = with_cargo(&host, &[], BUILD).await;
     assert!(outside[1] > 5 && outside[0] < inside[0], "{outside:?}");
