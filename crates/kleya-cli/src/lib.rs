@@ -24,6 +24,7 @@ pub mod memory;
 mod missing_nodes;
 pub mod node;
 pub mod node_revoke;
+mod node_secrets;
 mod node_session;
 pub mod node_update;
 pub mod output;

@@ -50,6 +50,13 @@ pub const PRESETS_MAX: usize = 16;
 pub const SECRET_COPY_HOURS: u64 = 24;
 /// Longest life that the operator can give the copy of a secret in a daemon, in hours.
 pub const SECRET_COPY_HOURS_MAX: u64 = 168;
+/// How long a Node waits for the request that names the secrets of a run, before it wipes them.
+pub const RUN_CREDENTIALS_SECONDS: u64 = 60;
+/// Packets with secrets of runs that wait on a Node at the same time.
+pub const RUN_CREDENTIALS_MAX: usize = 16;
+/// Longest packet with the secrets of one run, in bytes of JSON (32 KiB). It has to fit a frame
+/// after base64, beside the binding of the Node.
+pub const RUN_CREDENTIALS_BYTES_MAX: usize = 32_768;
 /// Size at which the list of deliveries takes no more entries (64 MiB). With one entry each
 /// minute, it is reached after some four months.
 pub const DELIVERIES_BYTES_MAX: u64 = 64 * 1024 * 1024;
@@ -230,6 +237,8 @@ const _: () = assert!(SECRET_VARIABLE_BYTES_MAX > "DATABASE_URL".len());
 const _: () = assert!(SECRET_BYTES_MAX < IPC_FRAME_BYTES_MAX && PRESETS_MAX <= SECRETS_MAX);
 const _: () = assert!(0 < SECRET_COPY_HOURS && SECRET_COPY_HOURS <= SECRET_COPY_HOURS_MAX);
 const _: () = assert!(DELIVERIES_BYTES_MAX == 67_108_864);
+const _: () = assert!(RUN_CREDENTIALS_SECONDS > 0 && RUN_CREDENTIALS_MAX > 0);
+const _: () = assert!(RUN_CREDENTIALS_BYTES_MAX > SECRET_BYTES_MAX);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(NODE_PROGRAMS_MEMORY_PERCENT >= 50 && NODE_PROGRAMS_MEMORY_PERCENT <= 95);

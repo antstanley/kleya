@@ -312,7 +312,14 @@ async fn a_login_shell_and_a_terminal_server_get_their_limit() {
     for (memory, mib) in [(None, 70), (Some("65MiB".parse().unwrap()), 65)] {
         let size = TerminalSize { rows: 24, cols: 80 };
         let term = None;
-        let ended = host.begin(NodeRequest::Shell { size, term, memory }).await;
+        let ended = host
+            .begin(NodeRequest::Shell {
+                size,
+                term,
+                memory,
+                credentials: None,
+            })
+            .await;
         let ended = ended.ended().await;
         assert_eq!(ended.frame, finished(0));
         // The files of the system can print more, before and after it.

@@ -4,13 +4,16 @@
 //! returned in `Zeroizing` memory for delivery to `kleya-spaced` (never via legacy SSH `SendEnv`).
 
 mod consent;
+mod delivery;
 mod plan;
 mod providers;
 mod stores;
 mod tool;
 
 pub use consent::{AtTerminal, Consent};
-pub use plan::{Authorized, Plan, Receiver, Sources, Terms};
+pub(crate) use delivery::{check_fits, prepare_to_send, say_how_to_go_on, ForRun, Named};
+pub use kleya_core::secrets::SessionPacket;
+pub use plan::{Authorized, Consented, Plan, Purpose, Receiver, Sources, Terms};
 
 use kleya_core::{
     secrets::{SecretVariable, AGENT_VARIABLES},
@@ -19,7 +22,6 @@ use kleya_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt,
     path::Path,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -49,36 +51,6 @@ struct Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         self.identity.zeroize();
-        self.expires.zeroize();
-        for value in self.values.values_mut() {
-            value.zeroize();
-        }
-        self.values.clear();
-    }
-}
-
-/// Authorized memory-only session credential packet ready for sealing into `SealedCredentials`.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct SessionPacket {
-    pub generation: u64,
-    pub expires: u64,
-    pub values: BTreeMap<String, String>,
-}
-
-impl fmt::Debug for SessionPacket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The variables, and none of their values.
-        f.debug_struct("SessionPacket")
-            .field("generation", &self.generation)
-            .field("expires", &self.expires)
-            .field("variables", &self.values.keys())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for SessionPacket {
-    fn drop(&mut self) {
-        self.generation.zeroize();
         self.expires.zeroize();
         for value in self.values.values_mut() {
             value.zeroize();

@@ -214,6 +214,13 @@ s3() { aws --profile admin --region $other s3api "$@"; }
    kleya node exec e2e-smoke -- no-such-program      # 74, names the program and the PATH
    ```
 
+5. Check that a harness gets a login. Store a token of your own first, and end it at its issuer afterwards:
+   ```bash
+   kleya creds store agent
+   kleya node harness e2e-smoke --pty --preset agent -- claude -p 'say hello'
+   kleya node exec e2e-smoke -- env | grep -c CLAUDE_CODE_OAUTH_TOKEN      # 0: only that program had it
+   ```
+
 ## Manual `kleyad` update and rollback
 
 Restart and rollback of `kleyad` depend on `kleyad.service`, which the automated tests do not run. Check both on a launched Node, with `kleyad` and `kleya-noded` built for it from a newer commit and with `kleya` and the local `kleyad` built from that same commit:
