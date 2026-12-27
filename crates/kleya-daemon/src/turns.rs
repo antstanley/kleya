@@ -244,7 +244,9 @@ mod tests {
                 held.push(turns.setup(false).await.unwrap());
             }
             let mut last = pin!(turns.setup(false));
-            assert_eq!(begin(&mut last).await.is_pending(), waits, "{requests}");
+            // Kept, because its place ends with it.
+            let begun = begin(&mut last).await;
+            assert_eq!(begun.is_pending(), waits, "{requests}");
             assert_eq!(turns.setups(), requests.min(CORE_SETUPS_MAX));
             if waits {
                 held.pop();

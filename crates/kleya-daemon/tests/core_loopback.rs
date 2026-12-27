@@ -1296,6 +1296,9 @@ async fn push_does_not_hold_up_requests_to_other_nodes() -> Result<()> {
             CoreFrame::InstallCore { .. }
         ));
         // The transfer is under way and stays unanswered.
+        let handler = &ctrl.handler;
+        assert_eq!(handler.requested_handle_count(), 0);
+        assert_eq!(handler.session_setup_count(), 0);
         let options = RemoteCoreOptions::default();
         let parked = ctrl.ask(Some(&other_node), &other.binding, CoreFrame::Park, options);
         let parked = tokio::time::timeout(LAB_LIMIT, parked).await.unwrap();
