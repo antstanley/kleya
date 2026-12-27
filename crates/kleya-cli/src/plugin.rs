@@ -2,6 +2,7 @@
 
 use crate::{
     bus::{invalid_reply, resolve_bin_dir},
+    caller::Kleya,
     output,
 };
 use kleya_core::{
@@ -66,7 +67,7 @@ pub fn resolve_node_provider_binary(cfg: &ParsedConfig, provider: &PluginName) -
         return Err(Error::ConfigInvalid {
             reason: format!(
                 "compute provider plugin '{bin_name}' is not installed in {}; \
-                 run: kleya node provider enable {provider}",
+                 run: {Kleya} node provider enable {provider}",
                 bin_dir.display()
             ),
         });
@@ -177,7 +178,7 @@ impl NodeProviderClient {
         };
         format!(
             "kleya-node-{provider} could not read the request, so it is probably of another \
-             version than this kleya.{optional} Run: kleya node provider update {provider}. If \
+             version than this kleya.{optional} Run: {Kleya} node provider update {provider}. If \
              you built kleya yourself, build the plugin from the same commit. The plugin says: \
              {message}"
         )
@@ -353,12 +354,14 @@ impl NodeProviderClient {
             Err(e) => Err(e),
         };
         launched.map_err(|e| {
-            let outcome = "a Node may have been launched all the same: look for it with \
-                           `kleya list`, and terminate it if it is not wanted";
+            let outcome = format!(
+                "a Node may have been launched all the same: look for it with `{Kleya} list`, \
+                 and terminate it if it is not wanted"
+            );
             if dry_run {
                 e
             } else {
-                unsettled(e, outcome)
+                unsettled(e, &outcome)
             }
         })
     }
@@ -489,9 +492,11 @@ impl NodeProviderClient {
             Err(e) => Err(e),
         };
         terminated.map_err(|e| {
-            let outcome = "the Node may be gone all the same: look for it with `kleya list`, \
-                           and repeat the command if it is still there";
-            unsettled(e, outcome)
+            let outcome = format!(
+                "the Node may be gone all the same: look for it with `{Kleya} list`, and repeat \
+                 the command if it is still there"
+            );
+            unsettled(e, &outcome)
         })
     }
 

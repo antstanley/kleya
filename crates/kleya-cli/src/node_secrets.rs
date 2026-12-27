@@ -2,6 +2,7 @@
 
 use crate::{
     bus::KleyadBus,
+    caller::Kleya,
     clap_args::LaunchArgs,
     interrupt::wait_or_cancel,
     node_session::{self, NodeSession},
@@ -138,15 +139,17 @@ fn commands_for_rest(args: &LaunchArgs, handle: &str, with_job: bool) -> Vec<Str
     let mut commands = Vec::new();
     if let Some(job) = args.remote_job.as_ref().filter(|_| with_job) {
         let job = shell_word(&job.to_string_lossy());
-        commands.push(format!("kleya node apply {handle} {job}{presets}"));
+        commands.push(format!("{Kleya} node apply {handle} {job}{presets}"));
     }
     if args.connect {
         commands.push(match &args.space {
-            None => format!("kleya connect {handle}{presets}"),
+            None => format!("{Kleya} connect {handle}{presets}"),
             Some(space) => {
                 let ws = args.ws.iter().map(|ws| format!(" --ws {ws}"));
                 let ws: String = ws.collect();
-                format!("kleya node harness {handle} --pty --space {space}{ws}{presets} -- bash -l")
+                format!(
+                    "{Kleya} node harness {handle} --pty --space {space}{ws}{presets} -- bash -l"
+                )
             }
         });
     }

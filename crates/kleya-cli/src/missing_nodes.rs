@@ -1,6 +1,7 @@
 //! What `kleya list` says about paired Nodes that the answer of the provider lacks.
 
 use crate::bindings::BindingStore;
+use crate::caller::Kleya;
 use kleya_core::{limits::LIST_MISSING_NODES_MAX, PluginName, Result};
 use kleya_ipc::HostBindingState;
 use node_core::ProviderNode;
@@ -47,7 +48,7 @@ fn describe(missing: &[String]) -> Option<String> {
     };
     Some(format!(
         "paired, but not in this answer: {}{others}. They are in another region or account, or \
-         were ended without kleya. 'kleya node revoke NAME' forgets one that is gone",
+         were ended without kleya. '{Kleya} node revoke NAME' forgets one that is gone",
         named.join(", ")
     ))
 }

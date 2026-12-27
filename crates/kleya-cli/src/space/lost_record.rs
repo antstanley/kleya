@@ -12,6 +12,7 @@ use super::{
     owner::{overtaken, unexpected, Query},
     utc,
 };
+use crate::caller::Kleya;
 use crate::output;
 use kleya_core::{Error, ParsedConfig, Result};
 use space_core::{
@@ -388,13 +389,13 @@ impl Recovery<'_> {
             "no lost key generation of Space '{}' was found; nothing changed",
             self.name
         ))?;
-        output::hint(
+        output::hint(format_args!(
             "An access record can be lost without a trace if nothing was stored after it. If a \
-             host should not have access, run `kleya space revoke --member` for it.",
-        );
+             host should not have access, run `{Kleya} space revoke --member` for it."
+        ));
         for lease in &reading.leases {
             output::hint(format_args!(
-                "a member without access holds workspace '{}'; run `kleya space rotate-keys`, \
+                "a member without access holds workspace '{}'; run `{Kleya} space rotate-keys`, \
                  which releases it",
                 lease.workspace
             ));

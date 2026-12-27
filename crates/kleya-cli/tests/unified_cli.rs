@@ -38,6 +38,7 @@ mod launch_progress;
 mod library_nodes;
 mod node_session;
 mod on_terminal;
+mod own_config;
 mod provider_setup;
 mod space_exec;
 mod space_quarantine;
@@ -756,7 +757,7 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
     let out = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = own_config::without_config(&String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(10), "{stderr}");
     assert!(!stderr.contains("pass --yes"), "it was given: {stderr}");
     assert!(
@@ -792,7 +793,7 @@ fn a_plugin_that_cannot_read_the_request_is_said_to_be_of_another_version() {
     // What the plugin of an earlier release answers to a field that it does not know.
     let unread = r#"{"kind":"error","id":0,"code":"config-invalid","message":"unknown field"}"#;
     let (out, _) = dry_launch(unread, &[]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = own_config::without_config(&String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     for told in ["unknown field", "kleya node provider update mock"] {
         assert!(stderr.contains(told), "{stderr}");
@@ -2074,7 +2075,7 @@ async fn run_node_update_into(
     UpdateRun {
         code: out.status.code(),
         stdout: String::from_utf8(out.stdout).unwrap(),
-        stderr: String::from_utf8(out.stderr).unwrap(),
+        stderr: own_config::without_config(&String::from_utf8(out.stderr).unwrap()),
         sent: server.await.unwrap(),
     }
 }

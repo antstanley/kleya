@@ -7,6 +7,7 @@ use super::{
     send_local_space_ipc, utc,
 };
 use crate::{
+    caller::Kleya,
     clap_args::SpaceQuarantineCommand,
     envelope::{print_json_data, print_json_list},
     output,
@@ -136,8 +137,10 @@ impl Unrestored {
     }
 
     fn lines(&self, space: &SpaceName, node: Option<&str>) -> Vec<String> {
-        let list = format!("`kleya space quarantine list {space}`");
-        let restore = format!("kleya space quarantine restore {space}");
+        // The options of this host mean nothing on a Node.
+        let kleya = node.map_or_else(|| Kleya.to_string(), |_| "kleya".to_owned());
+        let list = format!("`{kleya} space quarantine list {space}`");
+        let restore = format!("{kleya} space quarantine restore {space}");
         let (on, there) = match node {
             Some(node) => (format!(" on node '{node}'"), " there"),
             None => (String::new(), ""),
@@ -165,7 +168,7 @@ impl Unrestored {
             let before = match node {
                 _ if self.held.contains(workspace) => String::new(),
                 Some(node) => format!("attach '{workspace}' to node '{node}', then "),
-                None => format!("`kleya space ws attach {space} {workspace}`, then "),
+                None => format!("`{Kleya} space ws attach {space} {workspace}`, then "),
             };
             format!("to bring '{name}' back: {before}`{restore} {name}`{there}")
         });
@@ -333,7 +336,7 @@ fn host_prefix(host: &str) -> Result<String> {
     Err(Error::ConfigInvalid {
         reason: format!(
             "'{host}' does not name a host; give {HOST_CHARS_MIN} or more characters of its ID, \
-             as `kleya space quarantine list` shows them"
+             as `{Kleya} space quarantine list` shows them"
         ),
     })
 }
@@ -614,7 +617,7 @@ impl Restore {
         if let Some(reason) = &report.not_stored {
             return Err(Error::Io(io::Error::other(format!(
                 "the restored files are on this host only: {reason}; keep quarantine {id} until \
-                 `kleya space ws flush {space} {workspace}` succeeds"
+                 `{Kleya} space ws flush {space} {workspace}` succeeds"
             ))));
         }
         if report.missing > 0 && !self.dry_run {

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     bindings::BindingStore,
+    caller::Kleya,
     clap_args::{SpaceCredsCommand, SpaceCredsSyncArgs},
     creds::{self, SecretInfo, SecretStore},
     output,
@@ -207,7 +208,7 @@ impl Delivery<'_> {
         let reply = ask_daemon(self.cfg, self.space, self.binding, request, cancel).await;
         if matches!(reply, Err(Error::UserAborted)) {
             output::hint(format_args!(
-                "interrupted; {} can have got the credentials. To wipe them there: kleya space \
+                "interrupted; {} can have got the credentials. To wipe them there: {Kleya} space \
                  creds revoke {}{}",
                 self.receiver,
                 self.space,

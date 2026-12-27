@@ -52,7 +52,6 @@ pub(super) async fn run(
         return Ok(super::interrupted());
     }
     let name = &config.space_name;
-    let config_file = args.config_file.as_deref();
     let refusal = match looked?.0 {
         InitState::Empty | InitState::Unfinished => {
             output::hint(format_args!(
@@ -64,13 +63,13 @@ pub(super) async fn run(
         InitState::Complete => {
             format!(
                 "space '{name}' is complete. To use it, run: {}",
-                command::mount(name, config_file)
+                command::mount(name)
             )
         }
         InitState::KeysChanged => format!(
             "space '{name}' has changed its keys since it was made, so init cannot store a \
              manifest for it. It can be used without one, with default settings: {}",
-            command::mount(name, config_file)
+            command::mount(name)
         ),
     };
     Err(Error::ConfigInvalid { reason: refusal })

@@ -9,7 +9,7 @@ use super::{
     parse_space_name, parse_ws_name, quarantine::Unrestored, send_remote_space_ipc, utc,
     AttachHost, AttachOptions, NodeAnswer, Owner,
 };
-use crate::{bindings::BindingStore, output};
+use crate::{bindings::BindingStore, caller::Kleya, output};
 use kleya_core::{Error, ParsedConfig, Result};
 use kleya_ipc::HostBinding;
 use space_core::{
@@ -480,10 +480,10 @@ impl<'a> Attaching<'a> {
             ));
         }
         if !left_out.is_empty() {
-            output::hint(
-                "to let the node go on there, repeat `kleya space attach` with a --ws for each \
-                 workspace that it is to change",
-            );
+            output::hint(format_args!(
+                "to let the node go on there, repeat `{Kleya} space attach` with a --ws for each \
+                 workspace that it is to change"
+            ));
         }
     }
 }

@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     bindings::{write_private_atomic, TEMPORARY_PREFIX},
+    caller::Kleya,
     interrupt::block_until_interrupt,
 };
 use kleya_core::{
@@ -127,7 +128,7 @@ impl SecretStore {
         if others.count() >= SECRETS_MAX {
             return Err(invalid(format!(
                 "there are {SECRETS_MAX} stored secrets, and no more are possible; remove one \
-                 with: kleya creds remove NAME"
+                 with: {Kleya} creds remove NAME"
             )));
         }
         let salt = Salt::random()?;

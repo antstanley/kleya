@@ -4,6 +4,7 @@ use crate::{
     bench::{finish, Out},
     place::{has, has_store, older_status, private, quoted, run_with_state, stop, Site},
 };
+use kleya_core::util::shell_word;
 use kleya_core::CapabilityName;
 use kleya_ipc::{
     capability_socket_path, read_frame, store_place::LEASE_MARKS_FILE, write_frame,
@@ -51,7 +52,7 @@ async fn run_printed(site: &Site, line: &str) -> Out {
 
 /// The commands that a message has in lines of their own.
 fn commands(out: &Out) -> Vec<&str> {
-    let lines = out.stderr.lines().map(str::trim_start);
+    let lines = out.printed.lines().map(str::trim_start);
     lines.filter(|line| line.starts_with("kleya ")).collect()
 }
 
@@ -135,17 +136,13 @@ async fn the_commands_for_a_mounted_space_work_as_printed() {
     };
     let out = site.run(&MOVE).await.exits(2);
     assert_eq!(listing(&site), (true, false));
-    has(
-        &out,
-        &[
-            "space 'alpha' is mounted. Its local store can be moved once it is unmounted. No edit \
-             is lost by that:\n  kleya space unmount alpha --offline\n",
-            &format!(
-                "each of these commands needs `--config {}`",
-                quoted(&site.config())
-            ),
-        ],
+    // The daemon names the commands, and does not know the option.
+    let way_on = format!(
+        "space 'alpha' is mounted. Its local store can be moved once it is unmounted. No edit is \
+         lost by that:\n  kleya --config {} space unmount alpha --offline\n",
+        shell_word(&site.config().to_string_lossy())
     );
+    has(&out, &[&way_on]);
     let printed = commands(&out);
     assert_eq!(printed.len(), 3, "{out:?}");
     run_printed(&site, printed[0]).await.exits(0);

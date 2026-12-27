@@ -11,6 +11,7 @@ use crate::{
         ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
         KleyadBus,
     },
+    caller::Kleya,
     cap::map_core_error,
     clap_args::{
         KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceDaemonCommand, SpaceScratchCommand,
@@ -1256,7 +1257,7 @@ async fn mounted_space_root(name: &str, cancel: &CancellationToken) -> Result<Pa
         } => Ok(PathBuf::from(mp)),
         SpaceIpcResponse::Status { .. } => Err(Error::ConfigInvalid {
             reason: format!(
-                "space '{space_name}' is not mounted; run: kleya space mount {space_name}"
+                "space '{space_name}' is not mounted; run: {Kleya} space mount {space_name}"
             ),
         }),
         SpaceIpcResponse::Error { code, reason } => {
@@ -1273,7 +1274,7 @@ fn find_trusted_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
     if !candidate.exists() {
         return Err(Error::ConfigInvalid {
             reason: format!(
-                "kleya-spaced is not installed in {}; run: kleya cap enable spaces",
+                "kleya-spaced is not installed in {}; run: {Kleya} cap enable spaces",
                 bin_dir.display()
             ),
         });
@@ -1348,7 +1349,7 @@ fn load_space_config_in(dir: &Path, name: &str) -> Result<SpaceConfig> {
     if !path.exists() {
         return Err(Error::ConfigInvalid {
             reason: format!(
-                "space '{space_name}' is not configured; run: kleya space init {space_name} --bucket <BUCKET>"
+                "space '{space_name}' is not configured; run: {Kleya} space init {space_name} --bucket <BUCKET>"
             ),
         });
     }
@@ -1732,12 +1733,7 @@ mod tests {
             hydration: None,
         };
         ensure_private_dir(&spaces_dir)?;
-        init::create_in(
-            &spaces_dir,
-            &space_cfg,
-            &root.to_key_envelope(&master),
-            None,
-        )?;
+        init::create_in(&spaces_dir, &space_cfg, &root.to_key_envelope(&master))?;
         assert_eq!(load_space_config_in(&spaces_dir, "demo")?, space_cfg);
 
         // Simulate remote kleya-spaced EnrollInfo.

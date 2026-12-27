@@ -239,7 +239,7 @@ fn a_node_that_does_not_answer(kleya: Kleya<'_>, home: &Path) {
     let id = Pid::from_raw(i32::try_from(child.id()).unwrap());
     kill(id, Signal::SIGINT).unwrap();
     let output = child.wait_with_output().unwrap();
-    let said = String::from_utf8(output.stderr).unwrap();
+    let said = crate::own_config::without_config(&String::from_utf8(output.stderr).unwrap());
     assert_eq!(output.status.code(), Some(130), "{said}");
     assert!(said.contains("kleya library status --node"), "{said}");
     assert_eq!(output.stdout, b"");

@@ -1,5 +1,6 @@
 //! The `kleya space init` that a message proposes, with every option that the user gave.
 
+use crate::caller::Kleya;
 use crate::clap_args::SpaceInitArgs;
 use clap::ValueEnum;
 use kleya_core::util::shell_word;
@@ -23,9 +24,8 @@ pub(super) fn with_prefix(args: &SpaceInitArgs, prefix: Option<&str>) -> String 
         ("--cache-max-gib", cache.as_deref()),
         ("--author-name", args.author_name.as_deref()),
         ("--author-email", args.author_email.as_deref()),
-        ("--config", args.config_file.as_deref()),
     ];
-    let mut command = format!("kleya space init {}", args.name);
+    let mut command = format!("{Kleya} space init {}", args.name);
     for (option, value) in options {
         let Some(value) = value else { continue };
         // Otherwise the value would be taken for another option.
@@ -40,13 +40,8 @@ pub(super) fn with_prefix(args: &SpaceInitArgs, prefix: Option<&str>) -> String 
 
 /// The `kleya space mount` that a message proposes. It needs the configuration of the user, which
 /// can name the place of the local store.
-pub(super) fn mount(name: &SpaceName, config_file: Option<&str>) -> String {
-    let command = format!("kleya space mount {name}");
-    let Some(file) = config_file else {
-        return command;
-    };
-    let joint = if file.starts_with('-') { '=' } else { ' ' };
-    format!("{command} --config{joint}{}", shell_word(file))
+pub(super) fn mount(name: &SpaceName) -> String {
+    format!("{Kleya} space mount {name}")
 }
 
 /// How a choice is written on the command line.
@@ -78,14 +73,12 @@ mod tests {
 
     fn parse(words: &[String]) -> SpaceInitArgs {
         let cli = Cli::try_parse_from(words).unwrap();
-        let config = cli.config;
         let Cmd::Space {
-            action: SpaceCommand::Init(mut args),
+            action: SpaceCommand::Init(args),
         } = cli.command
         else {
             panic!("not an init: {words:?}");
         };
-        args.config_file = config;
         args
     }
 
@@ -104,7 +97,7 @@ mod tests {
         let line = "kleya space init work --bucket my-bucket --prefix 'a b' \
              --endpoint-url 'http://h:1/?a=1&b=$HOME' --region eu-west-1 --key-store file \
              --key-selector 'op://it'\\''s/x' --vcs jj --cache-max-gib 7 --author-name \"A 'B' C\" \
-             --author-email a@b.c --config /tmp/~x --no-commit-signing";
+             --author-email a@b.c --no-commit-signing";
         let given = parse(&words(line));
         let printed = with_prefix(&given, Some("-odd prefix"));
         let mut expected = given;
@@ -116,21 +109,10 @@ mod tests {
     #[test]
     fn what_was_not_given_is_not_printed() {
         let line = "kleya space init work --bucket my-bucket";
-        let mut args = parse(&words(line));
-        args.config_file = None;
+        let args = parse(&words(line));
         assert_eq!(with_prefix(&args, None), line);
         let with = with_prefix(&args, Some("work-5c1e09ab"));
         assert_eq!(with, format!("{line} --prefix work-5c1e09ab"));
-    }
-
-    #[test]
-    fn a_proposed_mount_reads_the_same_configuration() {
-        let name = SpaceName::new("work").unwrap();
-        assert_eq!(mount(&name, None), "kleya space mount work");
-        for file in ["/tmp/a b/it's.toml", "-odd.toml", "conf.toml"] {
-            let cli = Cli::try_parse_from(words(&mount(&name, Some(file)))).unwrap();
-            assert_eq!(cli.config.as_deref(), Some(file));
-        }
     }
 
     #[test]

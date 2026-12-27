@@ -716,21 +716,9 @@ pub struct SpaceInitArgs {
     /// Default commit author email
     #[arg(long)]
     pub author_email: Option<String>,
-    /// The file of the global `--config`, for the commands that messages print.
-    #[arg(skip)]
-    pub config_file: Option<String>,
 }
 
 impl SpaceCommand {
-    /// Tell a command that prints other commands which `--config` the user gave.
-    #[must_use]
-    pub fn with_config_file(mut self, config_file: Option<String>) -> Self {
-        if let Self::Init(args) = &mut self {
-            args.config_file = config_file;
-        }
-        self
-    }
-
     /// The Space that the command is about, if a daemon of this host could know it.
     #[must_use]
     pub fn space(&self) -> Option<&str> {

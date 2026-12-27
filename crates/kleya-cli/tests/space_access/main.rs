@@ -6,6 +6,7 @@
 
 mod bench;
 mod grants;
+mod hints;
 mod hosts;
 mod init;
 mod interrupted;
@@ -16,6 +17,8 @@ mod node_revoke;
 mod on_node;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
+#[path = "../own_config/mod.rs"]
+mod own_config;
 mod place;
 mod start;
 mod store_move;

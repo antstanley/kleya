@@ -19,6 +19,7 @@ use crate::{
         resolve_bin_dir, resolve_runtime_paths, stop_local_kleyad, DaemonHalt, KleyadBus,
         LOCAL_REVISION,
     },
+    caller::Kleya,
     envelope::{print_json_data, BinaryUpdateAction, UpdatePlan},
     output,
 };
@@ -368,13 +369,15 @@ async fn retire_daemon(json: bool) -> Result<()> {
         Ok(DaemonHalt::Busy) => {
             return report(
                 json,
-                "local kleyad has active capabilities running: run `kleya daemon stop` \
-             when ready to switch to the updated daemon",
+                &format!(
+                    "local kleyad has active capabilities running: run `{Kleya} daemon stop` \
+             when ready to switch to the updated daemon"
+                ),
             )
         }
         Err(e) => output::hint(format_args!(
             "the local kleyad of the previous version could not be stopped ({e}): \
-             run `kleya daemon stop`"
+             run `{Kleya} daemon stop`"
         )),
     }
     Ok(())
@@ -395,8 +398,8 @@ pub async fn run(o: &Options, cfg: &ParsedConfig, cancel: &CancellationToken) ->
         report(o.json, &format!("updated {names} to {}", done.version))?;
         report(
             o.json,
-            "Now run `kleya node update HANDLE` for each paired Node. No other command reaches a \
-             Node of another revision before that.",
+            &format!("Now run `{Kleya} node update HANDLE` for each paired Node. No other command reaches a \
+             Node of another revision before that."),
         )?;
     }
     Ok(0)

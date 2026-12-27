@@ -4,6 +4,7 @@ use super::{
     ask_local_space, author, enter, map_space_ipc_error, parse_space_name, parse_ws_name,
     send_local_space_ipc, sign_commit, start::is_absent,
 };
+use crate::caller::Kleya;
 use crate::output;
 use kleya_core::{secrets::other_logins, Error, Result};
 use kleya_ipc::hide_memory;
@@ -262,7 +263,7 @@ impl Target {
         Error::ConfigInvalid {
             reason: format!(
                 "the kleya-spaced that serves space '{space}' is older than this kleya; run \
-                 `kleya space unmount {space}` and mount the space again"
+                 `{Kleya} space unmount {space}` and mount the space again"
             ),
         }
     }

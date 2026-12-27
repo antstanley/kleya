@@ -3,6 +3,7 @@
 use crate::{
     bindings::BindingStore,
     bus::{resolve_runtime_paths, KleyadBus, RemoteAnswer, LOCAL_REVISION},
+    caller::Kleya,
     exit_code::code_for,
     node_session::{mismatch_allowed, open_ready_session, revision_mismatch, NotReady, Refusal},
     output,
@@ -193,11 +194,11 @@ pub(crate) fn explain(
     }
     if can_examine {
         output::hint(format_args!(
-            "see its log with: kleya node exec {handle} --ignore-readiness -- \
+            "see its log with: {Kleya} node exec {handle} --ignore-readiness -- \
              sudo tail -n 50 /var/log/cloud-init-output.log"
         ));
     }
-    output::hint(format_args!("end it with: kleya terminate {handle}"));
+    output::hint(format_args!("end it with: {Kleya} terminate {handle}"));
     let code = code_for(error);
     assert_ne!(code, 0);
     code

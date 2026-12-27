@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
+    caller::Kleya,
     envelope::print_json_data,
     output,
 };
@@ -151,7 +152,7 @@ pub(super) async fn run_move(
                 leftover,
             },
             SpaceIpcResponse::Error { code, reason } => {
-                return explain(code, space, &setting, reason);
+                return explain(code, space, reason);
             }
             _ => {
                 return Err(Error::Io(io::Error::other(
@@ -295,28 +296,16 @@ fn restart_patience(space: &SpaceName) -> Result<Duration> {
 }
 
 /// The exit code for a move that was refused or has failed.
-fn explain(
-    code: SpaceIpcErrorCode,
-    space: &SpaceName,
-    setting: &Setting,
-    reason: String,
-) -> Result<i32> {
+fn explain(code: SpaceIpcErrorCode, space: &SpaceName, reason: String) -> Result<i32> {
     if code == SpaceIpcErrorCode::Invalid && reason.starts_with(OLDER_REASON) {
         return Err(Error::ConfigInvalid {
             reason: format!(
                 "the running kleya-spaced of space '{space}' is of an earlier version and cannot \
-                 move its local store; run `kleya space daemon stop {space}` and repeat the command"
+                 move its local store; run `{Kleya} space daemon stop {space}` and repeat the command"
             ),
         });
     }
-    let has_commands = reason.contains("\n  kleya space ");
-    let refused = place::explain(code, space, reason)?;
-    if let Some(option) = setting.option().filter(|_| has_commands) {
-        output::hint(format_args!(
-            "each of these commands needs `{option}` after `kleya`, as this one did"
-        ));
-    }
-    Ok(refused)
+    place::explain(code, space, reason)
 }
 
 /// Print the end of the move.

@@ -1,5 +1,6 @@
 //! Which command helps. It has only names that this host knows itself, never one that a Node says.
 
+use crate::caller::Kleya;
 use kleya_core::{util::shell_word, PluginName};
 use space_core::model::SpaceName;
 use std::fmt::Write as _;
@@ -28,13 +29,13 @@ impl Place<'_> {
                     ""
                 };
                 format!(
-                    "run kleya space attach {space} --node {} with the --ws or --shared-write \
+                    "run {Kleya} space attach {space} --node {} with the --ws or --shared-write \
                      that it should have{headless}",
                     shell_word(node)
                 )
             }
             (None, true) => {
-                let mut command = format!("run kleya space mount {space}");
+                let mut command = format!("run {Kleya} space mount {space}");
                 if let Some(path) = self.mountpoint {
                     let _ = write!(command, " --mountpoint {}", shell_word(path));
                 }
@@ -48,11 +49,11 @@ impl Place<'_> {
     pub(super) fn space_command(&self, what: &str, space: &SpaceName) -> Option<String> {
         match (self.node, self.is_configured) {
             (Some(node), true) => Some(format!(
-                "kleya node exec {} -- kleya space {what} {space}",
+                "{Kleya} node exec {} -- kleya space {what} {space}",
                 shell_word(node)
             )),
             (Some(_), false) => None,
-            (None, _) => Some(format!("kleya space {what} {space}")),
+            (None, _) => Some(format!("{Kleya} space {what} {space}")),
         }
     }
 }
@@ -62,14 +63,14 @@ pub(super) fn about_absent(node: &str, provider: Option<&PluginName>) -> String 
     let state = provider.map_or_else(String::new, |it| format!("{}. ", state_at(it)));
     format!(
         "It may be starting, stopped or gone. {state}Only if it is gone for good, forget it with \
-         'kleya node revoke {}', which cannot be undone",
+         '{Kleya} node revoke {}', which cannot be undone",
         shell_word(node)
     )
 }
 
 /// Where the state of a Node of `provider` can be seen.
 pub(super) fn state_at(provider: &PluginName) -> String {
-    format!("'kleya list --provider {provider}' shows its state")
+    format!("'{Kleya} list --provider {provider}' shows its state")
 }
 
 #[cfg(test)]

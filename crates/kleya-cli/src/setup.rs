@@ -2,6 +2,7 @@
 //! ask, and make it. `cli/specs/01-command-tree.md` specifies the steps.
 
 use crate::{
+    caller::Kleya,
     clap_args::{Cli, SetupArgs},
     config_loader::{file_to_edit, unusual_file},
     dispatch::{ask_person, Answer},
@@ -71,7 +72,7 @@ pub async fn run(
     }
     let _ = client.shutdown().await;
     if let (Err(_), SetupResult::Failed | SetupResult::Cancelled) = (&ended, report.result) {
-        output::hint(way_on(args, cli, &report));
+        output::hint(way_on(args, &report));
     }
     let printed = if args.json {
         print_json_data(&report)
@@ -348,19 +349,19 @@ async fn carry_out(
 }
 
 /// What is there after a step that did not end well, and the command that goes on.
-fn way_on(args: &SetupArgs, cli: &Cli, report: &SetupReport) -> String {
+fn way_on(args: &SetupArgs, report: &SetupReport) -> String {
     let done = |outcome: &&SetupStepOutcome| outcome.state == SetupStepState::Done;
     let done = report.outcomes.iter().filter(done).count();
     format!(
         "{done} of {} are made, and they stay. To plan again from what exists and go on, run: {}",
         counted(report.outcomes.len(), "change"),
-        repeated(args, cli)
+        repeated(args)
     )
 }
 
 /// This command once more, for a shell.
-fn repeated(args: &SetupArgs, cli: &Cli) -> String {
-    let mut words = vec!["kleya".to_owned()];
+fn repeated(args: &SetupArgs) -> String {
+    let mut words = vec![Kleya.to_string()];
     let mut add = |flag: &str, value: Option<&String>| {
         if let Some(value) = value {
             // Otherwise the value would be taken for another option.
@@ -368,9 +369,6 @@ fn repeated(args: &SetupArgs, cli: &Cli) -> String {
             words.push(format!("{flag}{joint}{}", shell_word(value)));
         }
     };
-    add("--config", cli.config.as_ref());
-    add("--profile", cli.profile.as_ref());
-    add("--region", cli.region.as_ref());
     add("node provider setup", Some(&args.provider));
     for backend in &args.backends {
         add("--backend", Some(backend));

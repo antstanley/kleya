@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     bus::{ask_space, is_invalid_reply},
+    caller::Kleya,
     output,
 };
 use kleya_core::{Error, ParsedConfig, Result};
@@ -152,7 +153,7 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
             "the local store of space '{space}' is kept: {kept}"
         ));
         output::hint(format_args!(
-            "mount the Space again to go on with it, or delete it with `kleya space unmount \
+            "mount the Space again to go on with it, or delete it with `{Kleya} space unmount \
              {space} --discard`"
         ));
         let areas = kept
@@ -165,7 +166,7 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
         {
             output::hint(format_args!(
                 "it is kept for as long as it has a quarantine; while the Space is mounted, \
-                 `kleya space quarantine list {space}` shows them"
+                 `{Kleya} space quarantine list {space}` shows them"
             ));
         }
     }

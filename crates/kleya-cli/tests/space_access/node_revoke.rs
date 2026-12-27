@@ -688,11 +688,7 @@ async fn finish_alone(scene: &Scene, mut command: tokio::process::Command) -> Ou
     let status = tokio::time::timeout(PATIENCE, child.wait()).await;
     let [stdout, stderr] = paths.map(|path| fs::read_to_string(path).unwrap());
     let code = status.unwrap().unwrap().code();
-    Out {
-        code,
-        stdout,
-        stderr,
-    }
+    Out::new(code, stdout, stderr)
 }
 
 #[tokio::test(flavor = "multi_thread")]

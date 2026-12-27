@@ -18,6 +18,7 @@ pub(crate) use store::tests as store_tests;
 
 use crate::{
     bus::resolve_bin_dir,
+    caller::Kleya,
     clap_args::CredsCommand,
     output, plugin, session,
     space::{configured_spaces, load_space_config},
@@ -52,18 +53,18 @@ pub async fn run(
 /// The command that stores `name` again.
 fn store_command(name: &SecretName, variable: &SecretVariable) -> String {
     if name.as_str() == AGENT_PRESET && variable.as_str() == AGENT_VARIABLE_DEFAULT {
-        return format!("kleya creds store {name}");
+        return format!("{Kleya} creds store {name}");
     }
-    format!("kleya creds store {name} --variable {variable}")
+    format!("{Kleya} creds store {name} --variable {variable}")
 }
 
 /// A command that would store `name`, with a variable made of it.
 fn store_example(name: &SecretName) -> String {
     if name.as_str() == AGENT_PRESET {
-        return format!("kleya creds store {name}");
+        return format!("{Kleya} creds store {name}");
     }
     let variable = name.as_str().to_ascii_uppercase().replace('-', "_");
-    format!("kleya creds store {name} --variable {variable}_TOKEN")
+    format!("{Kleya} creds store {name} --variable {variable}_TOKEN")
 }
 
 /// Whether `kleya creds store` takes `name`: `agent`, and every name that is not a preset.
@@ -137,7 +138,7 @@ async fn run_store(
     if !can_be_stored(&name) {
         return Err(invalid(format!(
             "{name} has sources of its own and cannot be stored; give a permanent token for it \
-             another name, for example: kleya creds store my-{name} --variable VARIABLE"
+             another name, for example: {Kleya} creds store my-{name} --variable VARIABLE"
         )));
     }
     let variable = variable_for(&name, variable)?;
@@ -184,10 +185,10 @@ fn run_remove(name: &str) -> Result<i32> {
     let name = SecretName::new(name)?;
     SecretStore::open_default()?.remove(&name)?;
     output::line(format_args!("{name} is no longer stored on this machine"))?;
-    output::hint(
-        "Nodes that got it can still use it: kleya creds status names them, and only its issuer \
-         can end it",
-    );
+    output::hint(format_args!(
+        "Nodes that got it can still use it: {Kleya} creds status names them, and only its issuer \
+         can end it"
+    ));
     Ok(0)
 }
 

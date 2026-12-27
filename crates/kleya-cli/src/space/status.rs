@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
+    caller::Kleya,
     envelope::print_json_data,
     output,
 };
@@ -70,15 +71,13 @@ impl Places {
         format!("{shown} configured_store_dir={}", self.configured)
     }
 
-    fn hint_move(&self, cfg: &ParsedConfig, space: &SpaceName) -> Result<()> {
+    fn hint_move(&self, space: &SpaceName) {
         if !self.agree() {
-            let command = Setting::of(cfg, space)?.command(&format!("store move {space}"));
             output::hint(format_args!(
                 "the local store of space '{space}' is not where the configuration says; \
-                 `{command}` moves it there once the Space is unmounted"
+                 `{Kleya} space store move {space}` moves it there once the Space is unmounted"
             ));
         }
-        Ok(())
     }
 }
 
@@ -107,14 +106,16 @@ pub(super) async fn run_status(
             if let Some(unrestored) = unrestored {
                 unrestored.hint(space, None);
             }
-            places.hint_move(cfg, space).map(|()| 0)
+            places.hint_move(space);
+            Ok(0)
         }
         Err(err) if is_invalid_reply(&err) || matches!(err, Error::UserAborted) => Err(err),
         Err(err) => {
             let record = retained_store(space)?.ok_or(err)?;
             let places = Places::find(cfg, space, None)?;
             print_store(space, &record, &places, json)?;
-            places.hint_move(cfg, space).map(|()| 0)
+            places.hint_move(space);
+            Ok(0)
         }
     }
 }

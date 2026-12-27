@@ -6,7 +6,7 @@ use super::{
     access::INTERRUPTED, map_space_err, map_space_ipc_error, mounted_space_root,
     send_local_space_ipc,
 };
-use crate::{clap_args::SpaceArtifactCommand, envelope::print_json_list, output};
+use crate::{caller::Kleya, clap_args::SpaceArtifactCommand, envelope::print_json_list, output};
 use inside::Root;
 use kleya_core::{
     limits::{ARTIFACT_INTERRUPT_SECONDS_MAX, ARTIFACT_UNSTORED_BYTES_MAX, STREAM_COPY_BUF_BYTES},
@@ -453,7 +453,7 @@ fn show(space: &str, files: &[ArtifactEntry], json: bool) -> Result<()> {
         };
         output::hint(format_args!(
             "'{ARTIFACTS_DIR}/{}' {more} not published, because a program wrote to that path \
-             directly; use: kleya space artifact publish {space} <FILE> --key <KEY>",
+             directly; use: {Kleya} space artifact publish {space} <FILE> --key <KEY>",
             first.key
         ));
     }

@@ -9,6 +9,7 @@
 
 #[path = "on_terminal/mod.rs"]
 mod on_terminal;
+mod own_config;
 
 use nix::{
     sys::signal::{kill, Signal},
@@ -88,7 +89,7 @@ impl Home {
         Out {
             code: done.status.code().unwrap(),
             stdout: String::from_utf8(done.stdout).unwrap(),
-            stderr: String::from_utf8(done.stderr).unwrap(),
+            stderr: own_config::without_config(&String::from_utf8(done.stderr).unwrap()),
         }
     }
 

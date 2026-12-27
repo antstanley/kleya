@@ -57,6 +57,8 @@ stdout gets the result. `ready:` is printed as soon as the Node is ready, before
 | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 | `--enrollment fingerprint` | `running: id=<id> name=<name>`. The hints for the enrollment stay on stderr |
 
+The command after `connect with:` and those on stderr repeat the global options of the caller, as in [Terminal design guidelines](design-guidelines.md#interaction-and-adaptation): for example `kleya --region eu-west-1 connect dev`.
+
 `kleya` stops waiting when the budget is used up, or at once when `Ready` has `is_final`. Both are `CloudInitFailed` (8). The Node keeps running. stderr then shows the reason and what can be done:
 
 ```text
