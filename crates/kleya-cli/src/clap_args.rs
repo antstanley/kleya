@@ -328,6 +328,9 @@ pub struct ListArgs {
 pub struct ConnectArgs {
     /// Managed Node name or provider ID
     pub handle: String,
+    /// Open the shell although the Node is not ready, to examine a failed or unfinished bootstrap
+    #[arg(long)]
+    pub ignore_readiness: bool,
 }
 
 #[derive(Args, Debug)]
@@ -367,6 +370,9 @@ pub enum NodeCommand {
     Exec {
         /// Paired Node name or host ID
         handle: String,
+        /// Run it although the Node is not ready, to examine a failed or unfinished bootstrap
+        #[arg(long)]
+        ignore_readiness: bool,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -499,27 +505,27 @@ pub struct SpaceInitArgs {
     /// S3 bucket name
     #[arg(long)]
     pub bucket: String,
-    /// Optional key prefix within the bucket
-    #[arg(long, default_value = "")]
-    pub prefix: String,
+    /// Optional key prefix within the bucket. Nothing of another Space may be there
+    #[arg(long)]
+    pub prefix: Option<String>,
     /// Optional custom S3-compatible endpoint URL
     #[arg(long)]
     pub endpoint_url: Option<String>,
     /// Optional S3 region name
     #[arg(long)]
     pub region: Option<String>,
-    /// Keyring backend storing the root KeyEnvelope
-    #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
-    pub key_store: KeyStoreArg,
+    /// Keyring backend storing the root KeyEnvelope [default: file]
+    #[arg(long, value_enum)]
+    pub key_store: Option<KeyStoreArg>,
     /// Selector required when --key-store op is used
     #[arg(long)]
     pub key_selector: Option<String>,
-    /// Enabled VCS mode for this Space
-    #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
-    pub vcs: VcsModeArg,
-    /// Local NVMe cache LRU budget in GiB
-    #[arg(long, default_value_t = 20)]
-    pub cache_max_gib: u32,
+    /// Enabled VCS mode for this Space [default: both]
+    #[arg(long, value_enum)]
+    pub vcs: Option<VcsModeArg>,
+    /// Local NVMe cache LRU budget in GiB [default: 20]
+    #[arg(long)]
+    pub cache_max_gib: Option<u32>,
     /// Disable unattended per-(workspace, epoch) commit signing
     #[arg(long)]
     pub no_commit_signing: bool,
@@ -529,13 +535,34 @@ pub struct SpaceInitArgs {
     /// Default commit author email
     #[arg(long)]
     pub author_email: Option<String>,
+    /// The file of the global `--config`, for the commands that messages print.
+    #[arg(skip)]
+    pub config_file: Option<String>,
+}
+
+impl SpaceCommand {
+    /// Tell a command that prints other commands which `--config` the user gave.
+    #[must_use]
+    pub fn with_config_file(mut self, config_file: Option<String>) -> Self {
+        if let Self::Init(args) = &mut self {
+            args.config_file = config_file;
+        }
+        self
+    }
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
     /// Initialize a new encrypted Space and store its root KeyEnvelope
+    ///
+    /// To keep its local store on another disk, set `store_dir` under `[spaces]` in the
+    /// configuration before the first mount.
     Init(SpaceInitArgs),
     /// Mount a Space locally via kleya-spaced and loopback NFSv3
+    ///
+    /// The local store of the Space has its cache and the edits that are not in the bucket yet. It
+    /// is in ~/.config/kleya/spaces/ unless `store_dir` under `[spaces]` in the configuration
+    /// names a directory on another disk.
     Mount {
         /// Space handle
         name: String,
@@ -579,6 +606,11 @@ pub enum SpaceCommand {
         /// Print a versioned JSON envelope instead of text
         #[arg(long)]
         json: bool,
+    },
+    /// Move the local store of a Space on this host
+    Store {
+        #[command(subcommand)]
+        action: SpaceStoreCommand,
     },
     /// Manage Space workspaces and exclusive leases
     Ws {
@@ -884,6 +916,22 @@ pub enum SpaceQuarantineCommand {
         /// Delete those as well
         #[arg(long)]
         discard_commits: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceStoreCommand {
+    /// Move the local store to the place that the configuration names
+    ///
+    /// The place is `store_dir` under `[spaces]` or `[spaces.<name>]`. The Space must not be
+    /// mounted: `kleya space unmount <name> --offline` keeps every edit in the store. The old
+    /// store is deleted once the new one is complete, compared and in use.
+    Move {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
     },
 }
 

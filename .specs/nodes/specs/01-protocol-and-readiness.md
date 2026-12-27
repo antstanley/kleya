@@ -21,17 +21,38 @@ Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer t
 | `7` (`FETCH`) | Node → Controller | `copy` regular file bytes from Node |
 | `8` (`STORE`) | Controller → Node | `copy` regular file bytes to Node |
 
-Both ends validate every `NodeFrame` they receive and end the session if one is invalid. A `reason` in `Invalid` or `Failed` is 1 to `REMOTE_REASON_CHARS_MAX` (200) characters with no control characters; `kleya-noded` cleans and shortens its reasons to fit. A `reference` in `Created` is not blank and has no control characters. Validation protects the protocol. It does not make text safe to print: `kleya` also escapes what it shows (see [Text from other hosts](../../design-guidelines.md#text-from-other-hosts)).
+**Order of the revision check.** `kleya` sends only the length of its revision, reads that of the Node, and then sends the rest. A Node of any release sends its own before it needs more than that first byte, so `kleya` always learns it. If the two differ, `kleya` fails with `RevisionMismatch` (74), names both and `kleya node update HANDLE`, and closes the session. `kleya-noded` that refuses a revision first waits until the controller has closed the session, for at most `NODE_REVISION_REFUSAL_SECONDS` (3), so that an older `kleya` receives its revision too.
+
+Both ends validate every `NodeFrame` they receive and end the session if one is invalid. A `reason` in `Invalid`, `Failed` or `Ready` is 1 to `REMOTE_REASON_CHARS_MAX` (200) characters with no control characters; `kleya-noded` cleans and shortens its reasons to fit. A `reference` in `Created` is not blank and has no control characters. Validation protects the protocol. It does not make text safe to print: `kleya` also escapes what it shows (see [Text from other hosts](../../design-guidelines.md#text-from-other-hosts)).
 
 ---
 
 ## Replay protection, start semantics and readiness
 
-- **Pipelined readiness and stream-arrival start:** The controller sends `Check` followed immediately by `Start { id, request }` (where `request` is a `NodeRequest`) and waits for `Ready(true)` before opening any data stream. `kleya-noded` answers `Check` first and closes the session without starting work if not ready. An operation is recorded as begun in the 4,096-entry in-memory op-ID replay ring only when its first controller stream arrives (`MACHINE`, `JOB`, `INPUT`, or `STORE`); `Fetch` changes nothing on the Node and is never recorded as begun, while `Terminal` carries no controller stream and begins on read. A duplicate begun op-ID closes the session.
+- **Readiness and stream-arrival start:** The controller sends `Check` and `Start { id, request }` (where `request` is a `NodeRequest`), and opens a data stream only after the answer to `Check`. `kleya` sends `Start` after that answer too. `kleya-noded` answers `Check` first. If it is not ready, it reads the next frame and closes the session without starting work, unless that frame is a `Start` with `ignore_readiness` and a `Run` or `Shell` request. That operation then follows the same rules for replay and for its first stream as any other. An operation is recorded as begun in the 4,096-entry in-memory op-ID replay ring only when its first controller stream arrives (`MACHINE`, `JOB`, `INPUT`, or `STORE`); `Fetch` changes nothing on the Node and is never recorded as begun, while `Terminal` carries no controller stream and begins on read. A duplicate begun op-ID closes the session.
 - **Pluggable `NodeReadinessProbe`:** `NodeDaemonConfig.readiness` selects how `Check` evaluates readiness for the host's `NodeKind`:
   - `cloud-init`: verifies `cloud-init status` completed successfully and confirms no OpenSSH listener or unmasked SSH activation unit exists (default on `aws-ec2` Nodes).
   - `immediate`: reports `Ready(true)` immediately once `kleya-noded` is initialized (default on `bare-metal`, `macos`, and `container` Nodes).
   - `command`: executes a configured literal argv probe with a 5-second timeout and maps exit code 0 to `Ready(true)`.
+
+### Why a Node is not ready
+
+`Ready(true)` is `Ready { ready: true }`. With `ready: false`, `Ready` also has a `reason` and `is_final`. `reason` follows the rules for reasons above. `is_final` says that the result cannot change without an operator, so waiting is useless. The first check that fails gives the reason:
+
+| Probe | Finding | `reason` | `is_final` |
+|---|---|---|---|
+| `cloud-init` | No record | `cloud-init has written no record yet` | No |
+| `cloud-init` | The record cannot be used | `the cloud-init record cannot be read: <why>` | No |
+| `cloud-init` | A stage runs or is still to come | `cloud-init is running: stage '<stage>'`, or `cloud-init is between two stages` | No |
+| `cloud-init` | Every stage has ended, and one has errors | `cloud-init failed in stage '<stage>': <first error>` | Yes |
+| `cloud-init` | SSH is possible | `SSH is not off: port 22 accepts connections`, `SSH is not off: unit '<unit>' is not masked` or `SSH is not off: kleya-check-ssh failed` | No |
+| `cloud-init` | `systemctl` or the table of open ports gives no answer | `SSH cannot be checked: <why>` | No |
+| `command` | The program ended | `the readiness command ended with status <n>` | No |
+| `command` | It did not end within 5 seconds, or cannot be started | `the readiness command did not end within 5 s` or `the readiness command cannot be started: <why>` | No |
+
+A record can hold an error of any length and content, so `<why>`, `<stage>` and `<first error>` are cleaned and cut like every reason. `is_final` is only ever a hint for waiting: a Node that sets it wrongly delays nothing and gains nothing, because `kleya` ends its own wait and changes nothing on the Node. `kleya` waits for the answer to `Check` for at most `NODE_READY_REPLY_SECONDS_MAX` (45).
+
+`kleya-noded` also logs the reason at `info` whenever it differs from the last one.
 
 ---
 
@@ -45,6 +66,10 @@ Both ends validate every `NodeFrame` they receive and end the session if one is 
 
 - *Pluggable readiness probes.* **Replace hardcoded AL2023 `cloud-init` checks with `NodeReadinessProbe` (`cloud-init`, `immediate`, `command`).** Enables bare-metal Linux servers, macOS machines, and containers to run `kleya-noded` identically to cloud VMs.
 - *Invalid frames.* **Refused, not repaired.** `kleya-noded` already meets the rules, and there is no older version to support.
+
+- *Where the reason comes from.* **The probe itself.** A separate command for diagnosis could disagree with the check that refuses the session.
+- *A way into a Node that is not ready.* **An explicit flag on two commands.** The controller is already authenticated, and the check protects against using a half-installed Node by accident, not against its owner. A job, a copy or machine settings are not needed to read a log.
+- *Which end gives its revision first.* **The Node.** Only `kleya` can say what to do, and Nodes of v0.1.0-rc.8 are in use. Sending one byte first costs no round trip and needs nothing new on the Node.
 
 **Open questions**
 
