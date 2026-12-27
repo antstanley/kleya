@@ -395,6 +395,7 @@ mod tests {
             lost_writes: None,
             store_dir: None,
             quarantines: None,
+            manifest_missing: false,
         };
         let edited = || {
             Some(status(

@@ -355,12 +355,18 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
                  [--author-name <NAME> --author-email <EMAIL>]
 ```
 
-Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`, whatever the options are. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+Needs `kleya-spaced` on this host (`kleya cap enable spaces`), and exits `2` without it.
+
+Exits `2` and changes nothing if this host already has a configuration, a root key or an access record of `<NAME>`. No option replaces a Space: see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+
+Exits `2` and changes nothing if the prefix holds a Space or parts of one, and `74` if it cannot be listed: see [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74). Exit `0` means that the Space is stored in the bucket.
+
+If the upload fails (`74`) or you press Ctrl-C (`130`), the configuration and the root key stay, and the same command finishes the Space with the same key. Options that you give again must agree with `<NAME>.json`, except `--vcs`, which applies as given. See [`init` did not finish](troubleshooting.md#init-did-not-finish-exit-74-or-2).
 
 | Flag | Default | Description |
 |---|---|---|
 | `--bucket <BUCKET>` | Required | S3-compatible bucket name |
-| `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket |
+| `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket. Nothing of another Space may be there |
 | `--endpoint-url <URL>` | Unset | Custom S3-compatible endpoint URL (R2, Tigris, MinIO) |
 | `--region <REGION>` | Unset | S3 region name |
 | `--key-store <STORE>` | `file` | Root `KeyEnvelope` backend: `file` or `macos-keychain` (`space init` writes directly); `op` (requires manual `KeyEnvelope` import after `--key-store file`); `windows-credential-manager` (reserved) |
@@ -414,7 +420,7 @@ Edits that are not stored in the bucket are [kept on the host](spaces.md#what-st
 kleya space status <NAME> [--json]
 ```
 
-Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept.
+Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept. A line of its own says if the Space [has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest).
 
 `store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
 
@@ -462,7 +468,7 @@ If there is something to say about `repo/`, `artifacts/` and `shared/`, a line s
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
 
-`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant), `grant` (`role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` if the Space has no live grant), `stuck_mount` (what [a mount that was removed by force](troubleshooting.md#programs-or-sync-hang-after-a-space-was-unmounted-by-force) can still make wait, or `null`), and `lost_writes` (that [something was not saved](spaces.md#when-the-grant-expires) when the grant ended, or `null`). `quarantines` has the quarantines of this host that are not restored: up to 16 `names` and the `count` of all, or `null` if that is not known.
+`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant), `grant` (`role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` if the Space has no live grant), `stuck_mount` (what [a mount that was removed by force](troubleshooting.md#programs-or-sync-hang-after-a-space-was-unmounted-by-force) can still make wait, or `null`), and `lost_writes` (that [something was not saved](spaces.md#when-the-grant-expires) when the grant ended, or `null`). `manifest_missing` is `true` if the Space was attached without `manifest.sealed` and so has the default settings, `false` if it was not or is not attached now, and `null` if no daemon runs; see [there is nothing of the Space, or it has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest). `quarantines` has the quarantines of this host that are not restored: up to 16 `names` and the `count` of all, or `null` if that is not known.
 
 ### `kleya space ws`
 
@@ -817,14 +823,14 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
 | `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll`, `kleya cap enable --node`, `kleya space attach` or a request to a provider plugin interrupted. The Node may go on with a change that it has received |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `71` | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started; try later, or another size, market or zone |
 | `72` | `QuotaExceeded` | A quota of the provider account is reached. Nothing was started, and repeating does not help |
 | `74` | `Io` | Local I/O, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`).
 
@@ -868,7 +874,7 @@ kleya-spaced revision
 ```
 
 - `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`, or where `<state_dir>/<space>/store-location.json` says. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
-- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
+- `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

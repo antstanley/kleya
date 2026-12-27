@@ -34,8 +34,8 @@ use space_core::{
         AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, DurabilityStatus,
         GitRefLock, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind,
         LeaseMode, OpId, SharedPublicationScope, SharedPublicationStatus, SiteLabel, SliceKind,
-        SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode,
-        WorkspaceLease, WorkspaceName,
+        SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceManifest,
+        SpaceName, VcsMode, WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
@@ -59,6 +59,7 @@ use space_nfs::{
 };
 use std::{
     collections::BTreeMap,
+    future::Future as _,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -97,6 +98,7 @@ mod retained;
 mod shared_work;
 mod system_mount;
 mod teardown;
+mod without_manifest;
 
 use mounts::FakeMounts;
 use nfs_client::RpcClient;
@@ -198,6 +200,28 @@ impl SpaceAuthority {
             access,
             config,
         }
+    }
+
+    /// Store the manifest, as `kleya space init` does. A Space of which nothing is in the bucket
+    /// cannot be attached.
+    async fn init_in(&self, store: &dyn ObjectStore) {
+        let manifest = self.manifest();
+        let (key, aad) = (s3_keys::manifest(), b"kleya-space-manifest-v1");
+        let any = PutCondition::Unconditional;
+        let stored = put_sealed(store, &self.keys, key, aad, &manifest, any).await;
+        stored.unwrap();
+    }
+
+    /// The same without `await`, for a `store` in memory.
+    fn init(&self, store: &dyn ObjectStore) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let stored = std::pin::pin!(self.init_in(store)).poll(&mut context);
+        assert!(stored.is_ready(), "this store is not in memory");
+    }
+
+    fn manifest(&self) -> SpaceManifest {
+        let name = self.config.space_name.clone();
+        sign_space_manifest(&self.root, &self.keys, name, VcsMode::Git, T0, vec![]).unwrap()
     }
 
     fn build_attach_request(
@@ -331,6 +355,8 @@ async fn capability_control_enroll_attach_updates_route_key() {
     let state_dir = tmp.path().join("state");
     let kleyad = TestKleyad::start(run_dir.clone()).await;
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let auth = SpaceAuthority::new("alpha", 0x11);
+    auth.init(store.as_ref());
     let daemon = spawn_daemon("alpha", &run_dir, &state_dir, store);
 
     wait_until(Duration::from_secs(5), || {
@@ -356,7 +382,6 @@ async fn capability_control_enroll_attach_updates_route_key() {
     let enroll: SpaceIpcResponse = serde_json::from_slice(&enroll_reply).unwrap();
 
     // Sign grant + seal subkeys, then forward AttachGrant through CapabilityControl.
-    let auth = SpaceAuthority::new("alpha", 0x11);
     let attach_req = auth.build_attach_request(&enroll, None);
     let attach_payload = serde_json::to_vec(&attach_req).unwrap();
     let attach_reply = forward_capability_control(Path::new(&desc.control_socket), &attach_payload)
@@ -417,31 +442,36 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
     let auth_b = SpaceAuthority::new("beta", 0x22);
     let auth_c = SpaceAuthority::new("rogue", 0x23);
 
+    let bucket = |auth: &SpaceAuthority| {
+        let store = InMemoryObjectStore::new(Arc::new(SystemClock));
+        auth.init(&store);
+        Arc::new(store)
+    };
     // Host X serves Space A (alpha) and Space B (beta).
     let alpha = spawn_daemon(
         "alpha",
         &kleyad_x.run_dir,
         &tmp_x.path().join("state-a"),
-        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
+        bucket(&auth_a),
     );
     let beta = spawn_daemon(
         "beta",
         &kleyad_x.run_dir,
         &tmp_x.path().join("state-b"),
-        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
+        bucket(&auth_b),
     );
     // Host Y runs beta (Space B) and rogue (Space C).
     let gamma = spawn_daemon(
         "beta",
         &kleyad_y.run_dir,
         &tmp_y.path().join("state-g"),
-        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
+        bucket(&auth_b),
     );
     let rogue = spawn_daemon(
         "rogue",
         &kleyad_y.run_dir,
         &tmp_y.path().join("state-r"),
-        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
+        bucket(&auth_c),
     );
 
     attach_via_ipc(&alpha, &auth_a, None).await;
@@ -567,8 +597,9 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
     .unwrap();
 
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
-    let daemon = spawn_daemon("alpha", &run_dir, &state_dir, store);
     let auth = SpaceAuthority::new("alpha", 0x31);
+    auth.init(store.as_ref());
+    let daemon = spawn_daemon("alpha", &run_dir, &state_dir, store);
 
     wait_until(Duration::from_secs(5), || {
         let d = Arc::clone(daemon.daemon());
@@ -685,8 +716,9 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
 
     let kleyad = TestKleyad::start(run_dir.clone()).await;
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
-    let daemon = spawn_daemon("alpha", &run_dir, &state_dir, Arc::clone(&store));
     let auth = SpaceAuthority::new("alpha", 0x41);
+    auth.init(store.as_ref());
+    let daemon = spawn_daemon("alpha", &run_dir, &state_dir, Arc::clone(&store));
     attach_via_ipc(&daemon, &auth, Some(mount_dir.display().to_string())).await;
 
     let ws = WorkspaceName::new("agent-1").unwrap();
@@ -997,7 +1029,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
         s3_credentials: None,
     };
 
-    // Init publishes manifest.sealed once and rejects duplicates via If-None-Match: "*".
+    // Init publishes manifest.sealed once via If-None-Match: "*", and a repeat replaces nothing.
     let manifest = sign_space_manifest(
         &auth.root,
         &auth.keys,
@@ -1022,13 +1054,11 @@ async fn worker_init_and_gc_mark_and_sweep() {
         .unwrap(),
         WorkerResponse::Ok
     );
-    assert!(execute_worker(
-        init_req,
-        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-        state.path()
-    )
-    .await
-    .is_err());
+    let stored = store.get(s3_keys::manifest()).await.unwrap();
+    let bucket = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let repeated = execute_worker(init_req, Some(bucket), state.path()).await;
+    assert_eq!(repeated.unwrap(), WorkerResponse::Ok);
+    assert_eq!(store.get(s3_keys::manifest()).await.unwrap(), stored);
 
     // Build 1 live packlet + 1 live snapshot referenced by a lease, plus 1 dead snapshot + 1 dead packlet.
     let live_chunk = b"live chunk data".repeat(500);
@@ -1471,6 +1501,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
 
     let store = Arc::new(OrderedObjectStore::new(Arc::new(SystemClock)));
     let auth = SpaceAuthority::new("alpha", 0x71);
+    auth.init(&store.inner);
     let clock = Arc::new(SystemClock);
 
     let daemon_a = spawn_daemon_with_clock(
@@ -1779,6 +1810,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         Arc::clone(&clock) as Arc<dyn Clock>
     ));
     let auth = SpaceAuthority::new("alpha", 0x81);
+    auth.init(store.as_ref());
 
     let daemon_a = spawn_daemon_with_clock(
         "alpha",
@@ -2049,6 +2081,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
     let kleyad = TestKleyad::start(run_dir.clone()).await;
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let auth = SpaceAuthority::new("alpha", 0x91);
+    auth.init(store.as_ref());
 
     let daemon = spawn_daemon("alpha", &run_dir, &state_dir, Arc::clone(&store));
     attach_via_ipc(&daemon, &auth, None).await;
@@ -2276,11 +2309,13 @@ const T0: u64 = 1_760_000_000;
 impl Timed {
     fn new(seed: u8, store: impl FnOnce(&Arc<FakeClock>) -> OrderedObjectStore) -> Self {
         let server = Arc::new(FakeClock::new(T0));
+        let (auth, store) = (SpaceAuthority::new("alpha", seed), store(&server));
+        auth.init(&store.inner);
         Self {
             host: Arc::new(FakeClock::new(T0)),
-            store: Arc::new(store(&server)),
+            store: Arc::new(store),
             server,
-            auth: SpaceAuthority::new("alpha", seed),
+            auth,
             ws: WorkspaceName::new("agent-1").unwrap(),
             grant: (T0 - 10, T0 + 10 * 86_400),
             mountpoint: None,

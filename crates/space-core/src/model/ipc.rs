@@ -499,6 +499,10 @@ pub enum SpaceIpcResponse {
         /// and from a daemon of an earlier version.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quarantines: Option<UnrestoredQuarantines>,
+        /// Whether the Space was attached without `manifest.sealed`, and so has the default
+        /// settings. Absent if not, because an older `kleya` does not know it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        manifest_missing: bool,
     },
     /// Answer to [`SpaceIpcRequest::UseStoreDir`]. Places are paths of `<dir>/<space>`.
     StorePlace {

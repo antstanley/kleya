@@ -2,10 +2,11 @@
 
 use super::{
     grants::describe_access,
-    map_space_ipc_error,
+    load_space_config, map_space_ipc_error,
+    owner::access_copy_path,
     place::{both_places, Setting},
     quarantine::Unrestored,
-    send_local_space_ipc,
+    send_local_space_ipc, spaces_config_dir,
     unmount::hint_each,
     utc,
 };
@@ -19,9 +20,9 @@ use kleya_ipc::{spaces_state_dir_beside, store_place};
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, HydrationStatus, LocalStoreRecord, SharedPublicationStatus, SpaceGrant,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability,
-        WorkspaceName,
+        DurabilityStatus, HydrationStatus, KeyId, LocalStoreRecord, SharedPublicationStatus,
+        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
+        WorkspaceDurability, WorkspaceName,
     },
 };
 use std::io;
@@ -144,6 +145,7 @@ fn print_store(
             "stuck_mount": null,
             "lost_writes": null,
             "quarantines": null,
+            "manifest_missing": null,
         }))
     } else {
         output::line(format_args!(
@@ -198,6 +200,7 @@ fn print_status(
         lost_writes,
         store_dir: _,
         quarantines,
+        manifest_missing,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -230,17 +233,11 @@ fn print_status(
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
             "quarantines": quarantines,
+            "manifest_missing": manifest_missing,
         }))?;
         return Ok(());
     }
-    let store = match flushed {
-        _ if !store_retained => String::new(),
-        Some(flushed) => format!(
-            " store=retained unflushed_edits={}",
-            unflushed_edits(flushed)
-        ),
-        None => " store=retained".to_owned(),
-    };
+    let store = store_field(store_retained, flushed);
     output::line(format_args!(
         "space={space_name} id={space_id} mounted={mounted} mountpoint={} peers={online_peers} \
          leased={}{store}{}",
@@ -248,6 +245,9 @@ fn print_status(
         leased_workspaces.len(),
         places.shown()
     ))?;
+    if manifest_missing {
+        output::line(without_manifest(space, grant.as_deref()))?;
+    }
     if let Some(grant) = grant {
         output::line(grant_line(&grant))?;
     }
@@ -259,6 +259,18 @@ fn print_status(
     }
     hint_each([stuck_mount, lost_writes]);
     Ok(())
+}
+
+/// What the first line says about a local store that is still there.
+fn store_field(is_retained: bool, flushed: Option<bool>) -> String {
+    match flushed {
+        _ if !is_retained => String::new(),
+        Some(flushed) => format!(
+            " store=retained unflushed_edits={}",
+            unflushed_edits(flushed)
+        ),
+        None => " store=retained".to_owned(),
+    }
 }
 
 fn print_durability(durability: &DurabilityStatus) -> Result<()> {
@@ -345,6 +357,30 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
     )
 }
 
+/// Whether this host has `<name>.access`, with which `init` refuses to finish a Space.
+fn has_access_record(space: &SpaceName) -> bool {
+    let record = spaces_config_dir().map(|dir| access_copy_path(&dir, space));
+    record.is_ok_and(|path| path.symlink_metadata().is_ok())
+}
+
+/// What to tell the user of a Space that was attached without a manifest.
+fn without_manifest(space: &SpaceName, grant: Option<&SpaceGrant>) -> String {
+    let missing =
+        format!("the Space '{space}' has no manifest, so its settings are the default ones");
+    // `init` can only seal one with the first keys. A grant from before a change still names them.
+    let has_later_grant = grant.is_some_and(|grant| grant.key_id != KeyId::FIRST);
+    if has_later_grant || has_access_record(space) {
+        return missing;
+    }
+    // A Node has no configuration of the Space.
+    let config = load_space_config(space.as_str()).ok();
+    let bucket = config.map_or_else(|| "<BUCKET>".into(), |config| config.bucket);
+    format!(
+        "{missing}. To store one, run on the host with its root key: kleya space init {space} \
+         --bucket {bucket}"
+    )
+}
+
 /// What a daemon says once it has mounted the Space.
 #[derive(Default)]
 pub(super) struct Mounted {
@@ -353,7 +389,8 @@ pub(super) struct Mounted {
     pub(super) unrestored: Option<Unrestored>,
 }
 
-/// Say what the daemon has noted about earlier mounts, to somebody who has mounted the Space.
+/// Say what the daemon has noted about the Space and its earlier mounts, to somebody who has
+/// mounted it.
 ///
 /// That the daemon does not answer is no reason to fail, because the Space is mounted.
 pub(super) async fn after_mount(space: &SpaceName) -> Mounted {
@@ -366,11 +403,16 @@ pub(super) async fn after_mount(space: &SpaceName) -> Mounted {
         stuck_mount,
         lost_writes,
         store_dir,
+        manifest_missing,
+        grant,
         ..
     }) = answer
     else {
         return Mounted::default();
     };
+    if manifest_missing {
+        output::hint(without_manifest(space, grant.as_deref()));
+    }
     hint_each([stuck_mount, lost_writes]);
     Mounted {
         store_dir,

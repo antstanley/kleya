@@ -751,6 +751,7 @@ pub fn older_status() -> SpaceIpcResponse {
         lost_writes: None,
         store_dir: None,
         quarantines: None,
+        manifest_missing: false,
     }
 }
 

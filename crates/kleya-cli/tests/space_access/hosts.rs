@@ -1,7 +1,7 @@
 //! The daemons that a change is announced to: on this host and on trusted Nodes.
 
 use super::{revoke, Bench, Machine, Out, ROTATE};
-use crate::bench::{finish, Member};
+use crate::bench::{finish, Member, DAY};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint};
 use kleya_ipc::{
@@ -13,8 +13,9 @@ use node_core::NodeFrame;
 use serde_json::json;
 use space_core::model::{
     KeyId, LeaseMode, MountSupport, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
-    SpaceIpcResponse, StorePlaceState, WorkspaceName,
+    SpaceIpcResponse, SpaceName, StorePlaceState, WorkspaceName,
 };
+use space_core::ports::Clock as _;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -65,7 +66,10 @@ fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::Joi
         loop {
             let mut stream = listener.accept().await;
             let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
-            assert!(matches!(request, SpaceIpcRequest::RefreshAccess { .. }));
+            assert!(matches!(
+                request,
+                SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::Status { .. }
+            ));
             write_frame(&mut stream, &answer).await.unwrap();
         }
     })
@@ -188,6 +192,18 @@ async fn mount<F: std::future::Future<Output = ()>>(
     refusals: usize,
     between: impl Fn() -> F,
 ) -> (Out, Vec<SpaceGrant>) {
+    // Whether an earlier mount still makes programs wait does not matter to most tests.
+    mount_with(bench, member, refusals, between, &refused()).await
+}
+
+/// The same with a daemon that gives `status` as its status.
+async fn mount_with<F: std::future::Future<Output = ()>>(
+    bench: &Bench,
+    member: &Member,
+    refusals: usize,
+    between: impl Fn() -> F,
+    status: &SpaceIpcResponse,
+) -> (Out, Vec<SpaceGrant>) {
     let machine = &bench.machine;
     let spaces = CapabilityName::new("spaces").unwrap();
     let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
@@ -221,8 +237,7 @@ async fn mount<F: std::future::Future<Output = ()>>(
                         refused()
                     }
                 }
-                // Whether an earlier mount still makes programs wait does not matter here.
-                SpaceIpcRequest::Status { .. } => refused(),
+                SpaceIpcRequest::Status { .. } => status.clone(),
                 other => panic!("unexpected request {other:?}"),
             };
             write_frame(&mut stream, &answer).await.unwrap();
@@ -274,6 +289,86 @@ async fn a_grant_is_made_again_only_if_a_newer_record_does_not_end_it() {
     assert_eq!(out.exits(0).stderr.matches(&again).count(), 1);
     assert_eq!((grants.len(), grants[1].revocations.len()), (2, 1));
     assert!(!bench.is_ended(&bob).await);
+}
+
+/// The user hears how to store a manifest, unless only `init` with the first keys could.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_without_a_manifest_says_so() {
+    let bench = Bench::new().await;
+    let alice = bench.member().await;
+    let ends = bench.clock.now_unix() + DAY;
+    let nothing = || async {};
+    let missing = "the Space 'alpha' has no manifest, so its settings are the default ones";
+    let way_on = "run on the host with its root key: kleya space init alpha --bucket alpha-bucket";
+    for has_changed_keys in [false, true] {
+        if has_changed_keys {
+            bench.machine.run(&ROTATE).await.exits(0);
+        }
+        let grant = bench.grant(&alice, &[], None, ends).await;
+        for manifest_missing in [false, true] {
+            let status = SpaceIpcResponse::Status {
+                space_name: SpaceName::new("alpha").unwrap(),
+                space_id: bench.config.space_id,
+                mounted: true,
+                mountpoint: None,
+                leased_workspaces: vec![],
+                online_peers: 0,
+                store_retained: false,
+                durability: None,
+                hydration: None,
+                grant: Some(Box::new(grant.clone())),
+                stuck_mount: None,
+                lost_writes: None,
+                store_dir: None,
+                quarantines: None,
+                manifest_missing,
+            };
+            let (out, _) = mount_with(&bench, &alice, 0, nothing, &status).await;
+            let out = out.exits(0);
+            assert_eq!(out.stderr.contains(missing), manifest_missing, "{out:#?}");
+            let is_told = manifest_missing && !has_changed_keys;
+            assert_eq!(out.stderr.contains(way_on), is_told, "{out:#?}");
+        }
+    }
+}
+
+/// The keys can change while the Space stays attached under a grant that names the first ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_without_a_manifest_does_not_propose_an_init_that_is_refused() {
+    let bench = Bench::new().await;
+    let alice = bench.member().await;
+    let grant = bench.grant(&alice, &[], None, bench.clock.now_unix() + DAY);
+    let grant = grant.await;
+    assert_eq!(grant.key_id, KeyId::FIRST);
+    let status = SpaceIpcResponse::Status {
+        space_name: SpaceName::new("alpha").unwrap(),
+        space_id: bench.config.space_id,
+        mounted: true,
+        mountpoint: None,
+        leased_workspaces: vec![],
+        online_peers: 0,
+        store_retained: false,
+        durability: None,
+        hydration: None,
+        grant: Some(Box::new(grant)),
+        stuck_mount: None,
+        lost_writes: None,
+        store_dir: None,
+        quarantines: None,
+        manifest_missing: true,
+    };
+    for has_changed_keys in [false, true] {
+        if has_changed_keys {
+            bench.machine.run(&ROTATE).await.exits(0);
+        }
+        let daemon = local_daemon(&bench.machine, status.clone());
+        let out = bench.machine.run(&["status", "alpha"]).await.exits(0);
+        daemon.abort();
+        let _ = daemon.await;
+        assert!(out.stdout.contains("has no manifest"), "{out:?}");
+        let is_told = out.stdout.contains("kleya space init alpha");
+        assert_eq!(is_told, !has_changed_keys, "{out:?}");
+    }
 }
 
 /// A Node whose `kleyad` serves nothing but one Space, for one command.
