@@ -985,10 +985,10 @@ async fn extended_attributes_go_with_their_file() {
     let root = space.mountpoint.display();
     run_ok("mkdir", &["-p", &format!("{root}/repo/.jj/repo")]).await;
     for target in COPY_TARGETS {
-        // Nothing lists the directory: Apple's client creates no `._` file in one that it has
-        // just listed as a whole, and reports `EPERM` without asking the server.
+        // Apple's client would create no `._` file in a directory that it has just listed as a
+        // whole, and report `EPERM` without asking the server, if it listed with `READDIRPLUS3`.
         let script = format!(
-            "cd {root}/{target}; cp {outside} copied; xattr -p user.kleya copied; \
+            "cd {root}/{target}; ls -lA . > {outside}.list; cp {outside} copied; xattr -p user.kleya copied; \
              mv copied moved; xattr -p user.kleya moved; test -f ._moved; test ! -e ._copied"
         );
         let shown = run_ok("bash", &["-ec", &script]).await;
@@ -1001,7 +1001,7 @@ async fn extended_attributes_go_with_their_file() {
     // Attributes can be set on a file of the Space, too. Git and `jj` do not see where they are.
     let script = format!(
         "cd {root}/repo/.jj/repo; mkdir own; cp {outside} own/file; \
-         xattr -w user.other set own/file; xattr -p user.other own/file; \
+         ls -lA own > {outside}.list; xattr -w user.other set own/file; xattr -p user.other own/file; \
          test -f own/._file; ls -A own; rm own/file; rmdir own"
     );
     let shown = run_ok("bash", &["-ec", &script]).await;

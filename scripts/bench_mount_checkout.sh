@@ -13,6 +13,7 @@
 # It prints, each as the median, the fastest and the slowest run:
 #   files     milliseconds for each of 100 new files of 4 KiB, made one after another
 #   checkout  seconds for "git worktree add" of COMMIT with the settings of the Space
+#   look      seconds for "ls -lR" and "git status" of that checkout, which ask about each file
 # Then come the calls of the NFS client for one run of each.
 #
 #   RUNS      runs of each, an odd number, default 5
@@ -84,6 +85,10 @@ check_out() {
   seconds git -C "$REPO" worktree add --quiet --detach "$TREE" "$COMMIT"
 }
 
+look() {
+  seconds sh -c 'ls -lR "$1" >/dev/null && git -C "$1" status --porcelain >/dev/null' sh "$TREE"
+}
+
 # Prints "NAME COUNT" for each kind of call. nfsstat prints a line of names above one of numbers.
 calls() {
   tr -d '\r' <"$1" | sed 's/[0-9.]*%//g' | awk '
@@ -113,7 +118,10 @@ measure() {
     if [ "$name" = files ]; then
       mkdir "$TREE/files"
     else
-      # macOS makes no attribute files in a directory while it remembers a listing of it.
+      if [ "$name" = look ]; then
+        check_out >/dev/null
+      fi
+      # What macOS remembers of a directory would make the run faster than usual.
       sleep "$LISTING_SECONDS"
     fi
     count_calls "$name.before"
@@ -144,7 +152,9 @@ echo "$(uname -sr), $(git --version), checkout.workers=$(
 ), commit $COMMIT with $(git -C "$REPO" ls-tree -r --name-only "$COMMIT" | wc -l | tr -d ' ') files"
 measure files "ms/file" make_files
 measure checkout "s" check_out
+measure look "s" look
 print_calls files
 print_calls checkout
+print_calls look
 echo
 echo "raw numbers: $KEEP_DIR"

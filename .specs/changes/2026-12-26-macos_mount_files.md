@@ -34,7 +34,7 @@ There are three causes, and they multiply:
 | Canonical page | Nature of change |
 |---|---|
 | [`spaces/specs/02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Attribute files are host-local; one more managed Git setting |
-| [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Exception from stable storage |
+| [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Exception from stable storage, `nordirplus` on macOS |
 
 No type changes. User documentation: [`docs/spaces.md`](../../docs/spaces.md) (extended attributes on macOS) and [`skills/using-kleya/SKILL.md`](../../skills/using-kleya/SKILL.md) (`cp -R` into a Space).
 
@@ -121,9 +121,9 @@ Tests:
 
 ### Measurement
 
-`scripts/bench_mount_checkout.sh` makes the measurements of the table above in a scratch workspace: 100 new files one after another, and `git worktree add` of a fixed commit with the default settings, five times each. It prints medians and the difference of `nfsstat -c`. It runs by hand on a Mac, not in CI, and its results go into the pull request for the state before, after 1, after 2, and with `F_BARRIERFSYNC` for rounds that no `COMMIT3` or `FILE_SYNC` write waits for.
+`scripts/bench_mount_checkout.sh` makes the measurements of the table above in a scratch workspace: 100 new files one after another, `git worktree add` of a fixed commit with the default settings, and `ls -lR` with `git status` of that checkout, five times each. It prints medians and the difference of `nfsstat -c`. It runs by hand on a Mac, not in CI, and its results go into the pull request for the state before, after 1, after 2, and with `F_BARRIERFSYNC` for rounds that no `COMMIT3` or `FILE_SYNC` write waits for.
 
-Pull request 2 is accepted if the 100 files take at most 60 % of the time before it. Barrier syncs are worth a pull request if they reduce `git worktree add` by at least another 30 %.
+Pull request 2 is accepted if the 100 files take at most 60 % of the time before it. `nordirplus` stays if `ls -lR` with `git status` takes at most twice the time without it. Barrier syncs are worth a pull request if they reduce `git worktree add` by at least another 30 %.
 
 ---
 
@@ -146,8 +146,9 @@ Pull request 2 is accepted if the 100 files take at most 60 % of the time before
 
 - *Refuse attribute files?* **No.** If `._<name>` cannot be created, `cp` on macOS copies the file, prints `could not copy extended attributes` and exits `1`, for every file with `com.apple.provenance`. No mount option of `mount_nfs` turns them off for NFSv3.
 - *Look into the file?* **At the name and the first four bytes, and no further.** A user's own `._marker` can be empty, so an empty file is one of theirs everywhere, and so is one whose content cannot be read. The name alone would drop a user's own `._config` from every other host without a word, on Linux too, where the name means nothing. Keeping only files with interesting attributes would need a parser for the format.
-- *Hide attribute files from every listing?* **No, only in `repo/`.** The macOS client answers questions about `._<name>` from a listing that it has kept. A file that it does not find there is not renamed or removed with `<name>`, and stays for ever. In `repo/` that costs a few small files on one host, and Git and `jj` work. In a workspace the user would copy, archive or build with them.
+- *Hide attribute files from every listing?* **No, only in `repo/`.** Git and `jj` read every file in their directories, so they need it. Elsewhere hidden files would surprise the user, who could not see why a directory is not empty, and a client that lists with `READDIRPLUS3` would not rename or remove a hidden `._<name>` with `<name>`.
 - *Allow attribute files where nothing else can be created?* **Yes, except in `shared/claims/`.** `cp -R src/. ws/dev/` sets the attributes of `src` on `ws/dev/`, for which macOS creates `ws/._dev`. The server refused that with `NFS3ERR_ROFS`, macOS turns every failure to create such a file into `EPERM`, and `cp` ended with status 1 after it had copied everything. No workspace can have such a name, and nothing lists `ws/` to find workspaces. The server still refuses whatever is not an attribute file there, because no other host would get it.
+- *Mount with `nordirplus` on macOS?* **Yes, if the measurement below does not speak against it.** With `READDIRPLUS3`, which is the default, the client takes a `._<name>` that a complete listing does not have for missing and does not ask, also when it is about to create it (`nfs_dir_buf_cache_lookup` in Apple's published NFS client). Every failure to create such a file becomes `EPERM` (`open_xattrfile` in `vfs_xattr.c`). So `cp`, `git` and `xattr -w` fail in a directory that was just listed. The server sees no call that it could answer differently. The option costs one `LOOKUP3` for each file after a listing, which the server answers from memory and without a sync. The sources can be older than the macOS that is used.
 - *Answer the removal of an attribute file that has gone with its file with success?* **No.** `rm -r` and `cargo clean` list `._p`, remove `p`, and then fail at `._p`, because macOS has removed it with `p`. Before `rm` removes a name, the client looks it up. It finds nothing, and reports that without a `REMOVE3`, so the server has nothing to answer. To be asked, the server would have to say that the file still exists. The [guide](../../docs/spaces.md) names `rm -rf`, which ignores it. This is concluded from how the client works, and `nfsstat -c` on a Mac can confirm it.
 - *Number of workers.* **16.** It was the fastest that was measured. A machine with fewer cores loses little, because the workers mostly wait.
 
