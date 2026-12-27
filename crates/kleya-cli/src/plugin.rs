@@ -1,6 +1,7 @@
 //! Trusted `bin_dir` plugin discovery and `node-provider/v1` stdio JSON-RPC client.
 
 use crate::{
+    backend::terminate_command,
     bus::{invalid_reply, resolve_bin_dir},
     output, update,
 };
@@ -181,6 +182,11 @@ impl NodeProviderClient {
         })
     }
 
+    /// Name of the provider.
+    pub(crate) fn provider(&self) -> &str {
+        self.provider.as_str()
+    }
+
     /// A reply that cannot be read, and the likely cause.
     fn invalid_response(&self) -> Error {
         let sender = format!("compute provider plugin kleya-node-{}", self.provider);
@@ -194,6 +200,16 @@ impl NodeProviderClient {
         Error::Io(std::io::Error::other(format!(
             "compute provider plugin kleya-node-{provider} chose another backend or enrollment \
              mode than it was asked for or offers, and nothing was launched"
+        )))
+    }
+
+    /// The plugin did not keep to `dry_run`. Nothing on this host knows the Node.
+    fn started_by_dry_run(&self, node: &ProviderNode) -> Error {
+        let (provider, id) = (self.provider(), &node.node_id);
+        Error::Io(std::io::Error::other(format!(
+            "compute provider plugin kleya-node-{provider} was asked for a plan only and started \
+             the Node {id}. It may cost money. To end it, run: {}",
+            terminate_command(id, provider)
         )))
     }
 
@@ -386,10 +402,13 @@ impl NodeProviderClient {
         };
         let launched = match self.call(&req, cancel).await {
             Ok(NodeProviderResponse::Launched {
+                node: Some(node), ..
+            }) if dry_run => Err(self.started_by_dry_run(&node)),
+            Ok(NodeProviderResponse::Launched {
                 dry_run_summary,
                 node,
                 ..
-            }) => Ok((dry_run_summary, node)),
+            }) if dry_run || node.is_some() => Ok((dry_run_summary, node)),
             Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to launch",
             ))),
@@ -422,7 +441,7 @@ impl NodeProviderClient {
             provider_config,
         };
         match self.call(&req, cancel).await {
-            Ok(NodeProviderResponse::Node { node, .. }) => Ok(node),
+            Ok(NodeProviderResponse::Node { node, .. }) if node.node_id == node_id => Ok(node),
             Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to wait-running",
             ))),

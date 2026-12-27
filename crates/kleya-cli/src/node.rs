@@ -42,9 +42,9 @@ use kleya_ipc::{
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
-    AdapterResult, NodeBackendInfo, NodeFrame, NodeLaunchSpec, NodeRequest, Payload,
-    ProviderNodeId, RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter,
-    TerminalSize,
+    AdapterResult, NodeBackendInfo, NodeFrame, NodeLaunchSpec, NodeProviderInfo, NodeRequest,
+    Payload, ProviderNodeId, RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum,
+    TerminalAdapter, TerminalSize,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -169,10 +169,7 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
     let discovered = discover_node_providers(bin_dir)?;
     let mut statuses = Vec::with_capacity(discovered.len());
     for (plugin, path) in discovered {
-        let mut client = NodeProviderClient::spawn(plugin.clone(), &path)?;
-        let described = client.describe_provider(cancel).await;
-        let _ = client.shutdown().await;
-        match described {
+        match describe_plugin(&plugin, &path, cancel).await {
             Ok(info) => statuses.push(ProviderPluginStatus {
                 provider: plugin,
                 binary_path: path.display().to_string(),
@@ -181,9 +178,9 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
                 enrollment_modes: modes_of(&info.backends),
                 backends: info.backends,
             }),
-            // One plugin of another version does not hide the others.
-            Err(err) if is_invalid_reply(&err) => output::hint(format_args!("left out: {err}")),
-            Err(err) => return Err(err),
+            Err(Error::UserAborted) => return Err(Error::UserAborted),
+            // One plugin that is broken or of another version does not hide the others.
+            Err(err) => output::hint(format_args!("kleya-node-{plugin} is left out: {err}")),
         }
     }
     if json {
@@ -209,6 +206,17 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
         }
     }
     Ok(0)
+}
+
+async fn describe_plugin(
+    plugin: &PluginName,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<NodeProviderInfo> {
+    let mut client = NodeProviderClient::spawn(plugin.clone(), path)?;
+    let described = client.describe_provider(cancel).await;
+    let _ = client.shutdown().await;
+    described
 }
 
 /// The enrollment modes of all backends, each once.
@@ -367,7 +375,7 @@ pub async fn run_launch(
         launch_nonce: nonce.as_str().to_owned(),
         controller: controller.as_str().to_owned(),
         // The settled one: the configuration cannot mean another one by now.
-        backend: Some(settled.backend.name),
+        backend: Some(settled.backend.name.clone()),
         enrollment,
         delivery_key: delivery_key.clone(),
         instance_type: args.instance_type.clone(),
@@ -418,6 +426,7 @@ pub async fn run_launch(
     };
     let store = BindingStore::open_default()?;
     store.save(&pending, launched.name.as_deref().or(Some(&name)))?;
+    backend::check_launched(&launched, &settled.backend.name, provider.as_str())?;
 
     let running = client
         .wait_running(
@@ -1946,41 +1955,16 @@ pub(crate) async fn resolve_provider_node_id(
     cancel: &CancellationToken,
 ) -> Result<ProviderNodeId> {
     if let Ok(id) = ProviderNodeId::new(handle) {
-        if client
-            .describe(id.clone(), pcfg.clone(), cancel)
-            .await
-            .is_ok()
-        {
-            return Ok(id);
+        match client.describe(id.clone(), pcfg.clone(), cancel).await {
+            Ok(node) if node.node_id == id => return Ok(id),
+            // It is not the ID of a Node, so it can be a name.
+            Ok(_) | Err(Error::InstanceNotFound { .. } | Error::ConfigInvalid { .. }) => {}
+            // It can be one. A Node with that text as its name would be the wrong one.
+            Err(err) => return Err(err),
         }
     }
     let listed = client.list(Some(handle.to_owned()), pcfg.clone(), cancel);
-    let matches = backend::read_nodes(listed.await?);
-    match matches.as_slice() {
-        [one] => Ok(one.node_id.clone()),
-        [] => Err(Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "provider".into(),
-        }),
-        many => {
-            output::hint(backend::choices(many));
-            let aws_ids: Option<Vec<InstanceId>> = many
-                .iter()
-                .map(|n| InstanceId::new(n.node_id.as_str()).ok())
-                .collect();
-            if let Some(candidates) = aws_ids {
-                Err(Error::AmbiguousHandle {
-                    name: handle.to_owned(),
-                    candidates,
-                })
-            } else {
-                Err(Error::AmbiguousNodeHandle {
-                    name: handle.to_owned(),
-                    candidates: many.iter().map(|n| n.node_id.as_str().to_owned()).collect(),
-                })
-            }
-        }
-    }
+    backend::only_named(listed.await?, handle, client.provider())
 }
 
 fn load_job_bundle(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {

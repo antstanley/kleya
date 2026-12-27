@@ -171,6 +171,17 @@ impl AwsBackend {
     }
 }
 
+/// Refuse a name that has the form of an ID. Who ends the Node with that ID would otherwise end
+/// the one with that name.
+fn check_name(name: &str) -> Result<()> {
+    if Backend::of_node(&ProviderNodeId::new(name)?).is_err() {
+        return Ok(());
+    }
+    Err(AwsPluginError::ConfigInvalid(format!(
+        "'{name}' has the form of the ID of a Node. Choose another --name"
+    )))
+}
+
 #[async_trait]
 impl NodeProviderBackend for AwsBackend {
     fn describe_provider(&self) -> Result<NodeProviderInfo> {
@@ -207,6 +218,7 @@ impl NodeProviderBackend for AwsBackend {
     ) -> Result<LaunchOutcome> {
         let cfg = AwsProviderConfig::from_value(&spec.provider_config)?;
         let backend = Backend::chosen(spec.backend.as_ref(), &cfg)?;
+        check_name(&spec.name)?;
         backend.connect(cfg).await.launch(spec, cancel).await
     }
 

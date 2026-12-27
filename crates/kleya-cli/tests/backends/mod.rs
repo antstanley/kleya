@@ -1,6 +1,9 @@
 //! A compute provider with two backends: `vm`, which mounts Spaces, and `box`, which does not.
 
 use super::{kleya_bin, setup_env_dir, write_exec};
+use kleya_ipc::{
+    read_frame, write_frame, BusHello, BusRequest, PrivateUnixListener, KLEYAD_SOCKET_NAME,
+};
 use serde_json::{json, Value};
 use std::{
     fmt::Write as _, fs, os::unix::fs::PermissionsExt as _, path::PathBuf, process::Command,
@@ -123,6 +126,13 @@ impl Lab {
             "prefix": "", "key_store": "file",
         });
         fs::write(spaces.join("demo.json"), demo.to_string()).unwrap();
+    }
+
+    /// ID of the Node that this host knows as `name`.
+    fn bound(&self, name: &str) -> Option<String> {
+        let store = kleya_cli::bindings::BindingStore::open_at(self.tmp.path().join("bindings"));
+        let found = store.unwrap().resolve(name).unwrap();
+        found.map(|binding| binding.host_id)
     }
 
     /// Know the Node `id` of the provider `mock` as `name`.
@@ -333,4 +343,190 @@ fn a_name_in_two_backends_is_ambiguous_and_ends_nothing() {
     let missing = "backend 'box' could not be read";
     assert!(shown.err.contains(missing), "{}", shown.err);
     assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+}
+
+/// `kleya launch --name dev` on `vm`, with these answers to `launch` and `wait-running`.
+async fn launched(answer: Value, running: Value) -> (Lab, Shown) {
+    let lab = Lab::new(&[
+        ("describe-provider", info()),
+        ("enrollment-preflight", ready("vm", "fingerprint")),
+        ("launch", answer),
+        ("wait-running", running),
+    ]);
+    fs::create_dir(&lab.run_dir).unwrap();
+    fs::set_permissions(&lab.run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = PrivateUnixListener::bind(lab.run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
+    let kleyad = tokio::spawn(async move {
+        let mut stream = listener.accept().await;
+        let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+        let asked: BusRequest = read_frame(&mut stream).await.unwrap();
+        assert_eq!(asked, BusRequest::HostInfo);
+        let info = super::own_host_info("rev1");
+        write_frame(&mut stream, &info).await.unwrap();
+    });
+    let run = tokio::task::spawn_blocking(move || {
+        let shown = lab.run(&["launch", "--name", "dev"]);
+        (lab, shown)
+    });
+    let ended = run.await.unwrap();
+    kleyad.await.unwrap();
+    ended
+}
+
+fn started(node: &Value) -> Value {
+    json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node})
+}
+
+fn is_node(node: &Value) -> Value {
+    json!({"kind": "node", "id": 0, "node": node})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_that_does_not_fit_the_launch_never_hides_the_node() {
+    let vm = node("n-1", Some("dev"), "vm");
+    let (lab, shown) = launched(started(&vm), is_node(&vm)).await;
+    assert_eq!(
+        (shown.code, shown.out.as_str()),
+        (0, "ready: id=n-1 name=dev\n")
+    );
+    assert_eq!(lab.bound("dev"), Some("n-1".into()));
+
+    // It runs on another backend than the one that was settled.
+    let other = node("n-1", Some("dev"), "box");
+    let (lab, shown) = launched(started(&other), is_node(&other)).await;
+    assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
+    for told in ["backend 'box'", "kleya terminate n-1 --provider mock"] {
+        assert!(shown.err.contains(told), "{told}: {}", shown.err);
+    }
+    assert_eq!(lab.asked("wait-running"), [] as [Value; 0]);
+    assert_eq!(lab.bound("dev"), Some("n-1".into()));
+
+    // Nobody asked for a plan, so nobody knows what was done.
+    let (_, shown) = launched(planned(), is_node(&vm)).await;
+    assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
+    let told = "a Node may have been launched all the same";
+    assert!(shown.err.contains(told), "{}", shown.err);
+
+    // Another Node runs, and nothing is known of this one.
+    let another = is_node(&node("n-2", Some("dev"), "vm"));
+    let (lab, shown) = launched(started(&vm), another).await;
+    assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
+    assert!(shown.err.contains("launched: id=n-1"), "{}", shown.err);
+    assert_eq!(lab.bound("dev"), Some("n-1".into()));
+}
+
+fn ended() -> (&'static str, Value) {
+    ("terminate", json!({"kind": "ok", "id": 0}))
+}
+
+/// The other backend can have a Node of the same name, and nothing says that it has not.
+#[test]
+fn a_name_is_not_settled_by_a_list_that_was_read_in_part() {
+    let unknown = ("describe", refusal("not-found", "none"));
+    let one = [node("n-1", Some("dev"), "vm")];
+    for found in [&one[..], &[]] {
+        let lab = Lab::new(&[unknown.clone(), ("list", nodes(found, &["box"])), ended()]);
+        for args in [
+            &["terminate", "dev", "--yes"][..],
+            &["connect", "dev"],
+            &["node", "exec", "dev", "--", "true"],
+            &["node", "revoke", "dev"],
+        ] {
+            let shown = lab.run(args);
+            assert_eq!(shown.code, 70, "{args:?}: {}", shown.err);
+            for told in ["backend 'box' could not be read", "by its ID"] {
+                assert!(shown.err.contains(told), "{args:?}: {}", shown.err);
+            }
+            let known = shown.err.contains("n-1 (vm)");
+            assert_eq!(known, !found.is_empty(), "{}", shown.err);
+        }
+        assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+    }
+
+    // The ID needs no list, and a name on this host is settled.
+    let known = json!({"kind": "node", "id": 0, "node": node("n-1", Some("dev"), "vm")});
+    let lab = Lab::new(&[("describe", known), ("list", nodes(&[], &["box"])), ended()]);
+    assert_eq!(lab.run(&["terminate", "n-1", "--yes"]).code, 0);
+    lab.bind("n-2", "sandbox");
+    assert_eq!(lab.run(&["terminate", "sandbox", "--yes"]).code, 0);
+    let ended: Vec<_> = lab.asked("terminate");
+    let ended: Vec<_> = ended.iter().map(|request| &request["node_id"]).collect();
+    assert_eq!(ended, ["n-1", "n-2"]);
+    assert_eq!(lab.asked("list"), [] as [Value; 0]);
+}
+
+/// A plugin can ignore the name that it is asked for, or take a part of a name for all of it.
+#[test]
+fn a_node_of_another_name_is_never_taken() {
+    let unknown = ("describe", refusal("config-invalid", "that is no ID"));
+    for other in [Some("devbox"), Some("DEV"), None] {
+        let found = nodes(&[node("n-1", other, "vm")], &[]);
+        let lab = Lab::new(&[unknown.clone(), ("list", found), ended()]);
+        let shown = lab.run(&["terminate", "dev", "--yes"]);
+        assert_eq!(shown.code, 3, "{}", shown.err);
+        assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+    }
+    let both = [
+        node("n-1", Some("devbox"), "vm"),
+        node("n-2", Some("dev"), "box"),
+    ];
+    let lab = Lab::new(&[unknown, ("list", nodes(&both, &[])), ended()]);
+    assert_eq!(lab.run(&["terminate", "dev", "--yes"]).code, 0);
+    assert_eq!(lab.asked("terminate")[0]["node_id"], "n-2");
+}
+
+/// Otherwise a Node whose name looks like the ID would be taken for the one that was meant.
+#[test]
+fn an_id_that_could_not_be_looked_up_is_not_taken_for_a_name() {
+    let named = nodes(&[node("n-9", Some("n-1"), "vm")], &[]);
+    let another = json!({"kind": "node", "id": 0, "node": node("n-7", Some("x"), "vm")});
+    for (described, code) in [
+        (refusal("provider", "throttled"), 70),
+        (refusal("timeout", "slow"), 70),
+        (refusal("unmanaged", "n-1 is of others"), 9),
+        (json!({"kind": "node"}), 74),
+    ] {
+        let lab = Lab::new(&[("describe", described), ("list", named.clone()), ended()]);
+        let shown = lab.run(&["terminate", "n-1", "--yes"]);
+        assert_eq!(shown.code, code, "{}", shown.err);
+        assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+    }
+    // One that answers with another Node did not take it for an ID.
+    let lab = Lab::new(&[("describe", another), ("list", nodes(&[], &[])), ended()]);
+    assert_eq!(lab.run(&["terminate", "n-1", "--yes"]).code, 3);
+    assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+}
+
+#[test]
+fn a_dry_run_that_started_a_node_names_it() {
+    let lab = Lab::new(&[
+        ("describe-provider", info()),
+        ("enrollment-preflight", ready("vm", "secret")),
+        ("launch", started(&node("n-1", Some("dev"), "vm"))),
+    ]);
+    let shown = lab.run(&["launch", "--name", "dev", "--dry-run"]);
+    assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
+    assert!(
+        shown.err.contains("kleya terminate n-1 --provider mock"),
+        "{}",
+        shown.err
+    );
+    assert_eq!(lab.asked("wait-running"), [] as [Value; 0]);
+}
+
+#[test]
+fn a_plugin_that_ends_without_an_answer_hides_no_other() {
+    let lab = Lab::new(&[("describe-provider", info())]);
+    write_exec(&lab.bin_dir.join("kleya-node-broken"), "exit 1");
+    let refuses = refusal("config-invalid", "no settings").to_string();
+    let refuses = format!("read -r _; echo '{refuses}'");
+    write_exec(&lab.bin_dir.join("kleya-node-refuses"), &refuses);
+    let shown = lab.run(&["node", "provider", "list"]);
+    assert_eq!(shown.code, 0, "{}", shown.err);
+    assert!(shown.out.starts_with("mock\t"), "{}", shown.out);
+    assert_eq!(shown.out.lines().count(), 1);
+    assert_eq!(shown.err.matches("left out").count(), 2, "{}", shown.err);
+    for name in ["broken", "refuses"] {
+        assert!(shown.err.contains(name), "{}", shown.err);
+    }
 }

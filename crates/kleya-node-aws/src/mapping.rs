@@ -3,13 +3,17 @@
 use crate::{backend::Backend, AwsPluginError, Result};
 use aws_sdk_ec2::{primitives::DateTimeFormat, types as e};
 use kleya_core::{
-    model::{
-        instance::{InstanceId, InstanceName},
-        market::MarketKind,
-    },
+    model::{instance::InstanceId, market::MarketKind},
     remote::NodeKind,
 };
-use node_core::{ProviderNode, ProviderNodeId, ProviderNodeState};
+use node_core::{is_node_name, ProviderNode, ProviderNodeId, ProviderNodeState};
+
+/// The `Name` tag of an instance, as it is.
+pub(crate) fn name_tag(instance: &e::Instance) -> Option<&str> {
+    let mut tags = instance.tags().iter();
+    tags.find(|tag| tag.key() == Some("Name"))
+        .and_then(e::Tag::value)
+}
 
 /// The market of an instance. AWS names a life cycle only for one that is not on demand.
 fn market_of(instance: &e::Instance) -> Option<MarketKind> {
@@ -71,13 +75,8 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         }
     }
 
-    let name = instance
-        .tags()
-        .iter()
-        .find(|t| t.key() == Some("Name"))
-        .and_then(e::Tag::value)
-        .and_then(|v| InstanceName::new(v).ok())
-        .map(|n| n.as_str().to_owned());
+    // Somebody can have renamed it to what `kleya launch` would refuse.
+    let name = name_tag(instance).filter(|name| is_node_name(name));
 
     let instance_type = instance.instance_type().map(|ty| ty.as_str().to_owned());
 
@@ -85,7 +84,7 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         provider: "aws".into(),
         scope: scope.to_owned(),
         node_id,
-        name,
+        name: name.map(str::to_owned),
         backend: Backend::Ec2.wire_name()?,
         node_kind: NodeKind::AwsEc2,
         state: state_of(instance),

@@ -24,10 +24,10 @@ pub use document::{
 };
 pub use kleya_core::remote::NodeKind;
 pub use provider::{
-    decode_rpc_line, encode_rpc_line, ArtifactTarget, NodeLaunchSpec, NodeProviderRequest,
-    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, ProviderNodeState,
-    ReleaseArtifact, ARTIFACT_URL_BYTES_MAX, INSTANCE_TYPE_BYTES_MAX, NODE_DISK_GIB_MAX,
-    NODE_PROVIDER_PROTOCOL, RELEASE_ARTIFACTS_MAX,
+    decode_rpc_line, encode_rpc_line, is_node_name, ArtifactTarget, NodeLaunchSpec,
+    NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
+    ProviderNodeState, ReleaseArtifact, ARTIFACT_URL_BYTES_MAX, INSTANCE_TYPE_BYTES_MAX,
+    NODE_DISK_GIB_MAX, NODE_PROVIDER_PROTOCOL, RELEASE_ARTIFACTS_MAX,
 };
 pub use replay::{OpReplayRing, OP_RING_CAPACITY};
 pub use setup::{

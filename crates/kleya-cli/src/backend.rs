@@ -5,8 +5,12 @@ use crate::{
     output,
     plugin::{Listed, NodeProviderClient},
 };
-use kleya_core::{remote::Enrollment, Error, ParsedConfig, Result};
-use node_core::{BackendName, NodeBackendInfo, NodeProviderInfo, ProviderNode, SpacesSupport};
+use kleya_core::{
+    model::instance::InstanceId, remote::Enrollment, util::shell_word, Error, ParsedConfig, Result,
+};
+use node_core::{
+    BackendName, NodeBackendInfo, NodeProviderInfo, ProviderNode, ProviderNodeId, SpacesSupport,
+};
 use tokio_util::sync::CancellationToken;
 
 /// The capability that holds Spaces on a Node.
@@ -111,6 +115,78 @@ pub(crate) fn capabilities(
     enabled
 }
 
+/// Check that the Node runs on the backend that was settled. It is started by now, so the error
+/// says how to end it. The caller has saved its binding before.
+pub(crate) fn check_launched(
+    node: &ProviderNode,
+    settled: &BackendName,
+    provider: &str,
+) -> Result<()> {
+    if node.backend == *settled {
+        return Ok(());
+    }
+    let id = &node.node_id;
+    Err(Error::Io(std::io::Error::other(format!(
+        "compute provider plugin kleya-node-{provider} started the Node {id} on the backend '{}' \
+         and not as settled on '{settled}'. It may cost money. To end it, run: {}",
+        node.backend,
+        terminate_command(id, provider)
+    ))))
+}
+
+/// The command that ends the Node `id`, also if `provider` is not the configured one.
+pub(crate) fn terminate_command(id: &ProviderNodeId, provider: &str) -> String {
+    let id = shell_word(id.as_str());
+    format!("kleya terminate {id} --provider {provider}")
+}
+
+/// The only Node called `handle`, by what the provider answered to a request for that name.
+///
+/// A plugin can ignore the name or take it for a pattern, so each Node is compared. One match
+/// settles nothing if a backend was not read: that can have a Node of the same name.
+pub(crate) fn only_named(listed: Listed, handle: &str, provider: &str) -> Result<ProviderNodeId> {
+    let whole = listed.unread.is_empty();
+    let mut nodes = read_nodes(listed);
+    nodes.retain(|node| node.name.as_deref() == Some(handle));
+    match nodes.as_slice() {
+        many @ [_, _, ..] => {
+            output::hint(choices(many));
+            Err(ambiguous(handle, many))
+        }
+        [one] if whole => Ok(one.node_id.clone()),
+        [] if whole => Err(Error::InstanceNotFound {
+            name: handle.to_owned(),
+            region: "provider".into(),
+        }),
+        found => {
+            let found = found
+                .iter()
+                .map(|node| format!(" It can be {} ({}).", node.node_id, node.backend));
+            Err(Error::PluginFailed {
+                plugin: provider.to_owned(),
+                code: "provider".into(),
+                message: format!(
+                    "not every backend could be read, so it is not certain which Node is called \
+                     '{handle}'.{} Name the Node by its ID",
+                    found.collect::<String>()
+                ),
+            })
+        }
+    }
+}
+
+fn ambiguous(handle: &str, nodes: &[ProviderNode]) -> Error {
+    let ids = nodes.iter().map(|node| node.node_id.as_str());
+    let name = handle.to_owned();
+    match ids.clone().map(InstanceId::new).collect() {
+        Ok(candidates) => Error::AmbiguousHandle { name, candidates },
+        Err(_) => Error::AmbiguousNodeHandle {
+            name,
+            candidates: ids.map(str::to_owned).collect(),
+        },
+    }
+}
+
 /// The Nodes that were read. stderr names each backend whose Nodes are missing among them.
 pub(crate) fn read_nodes(listed: Listed) -> Vec<ProviderNode> {
     for unread in &listed.unread {
@@ -123,7 +199,7 @@ pub(crate) fn read_nodes(listed: Listed) -> Vec<ProviderNode> {
 }
 
 /// The IDs to choose from if several Nodes have the name that was given, also in two backends.
-pub(crate) fn choices(nodes: &[ProviderNode]) -> String {
+fn choices(nodes: &[ProviderNode]) -> String {
     assert!(nodes.len() > 1, "there is something to choose");
     let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
     let shown: Vec<_> = shown
@@ -214,6 +290,20 @@ mod tests {
             let text = choices(&nodes);
             assert!(text.ends_with(end), "{text}");
         }
+    }
+
+    #[test]
+    fn a_node_on_another_backend_is_named_with_the_way_to_end_it() {
+        let node: ProviderNode = serde_json::from_value(serde_json::json!({
+            "provider": "mock", "scope": "lab", "node_id": "n 1", "backend": "vm",
+            "node_kind": "container", "state": "pending", "managed": true,
+        }))
+        .unwrap();
+        check_launched(&node, &BackendName::new("vm").unwrap(), "mock").unwrap();
+        let other = BackendName::new("box").unwrap();
+        let err = check_launched(&node, &other, "mock").unwrap_err();
+        let told = "run: kleya terminate 'n 1' --provider mock";
+        assert!(err.to_string().ends_with(told), "{err}");
     }
 
     #[test]

@@ -166,7 +166,7 @@ impl ProviderNode {
             return Err(config_invalid("provider node scope must be nonempty"));
         }
         if let Some(name) = &self.name {
-            if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
+            if !is_node_name(name) {
                 return Err(config_invalid("provider node name must be 1..=63 chars"));
             }
         }
@@ -178,6 +178,13 @@ impl ProviderNode {
         }
         Ok(())
     }
+}
+
+/// Whether a record of a Node, or a request for a list, can carry `name`: `1..=63` bytes without
+/// control characters. `kleya launch` takes fewer.
+#[must_use]
+pub fn is_node_name(name: &str) -> bool {
+    (1..=63).contains(&name.len()) && !name.chars().any(char::is_control)
 }
 
 /// Check the size of a Node, if one is given.
@@ -592,7 +599,7 @@ impl NodeProviderRequest {
                 ..
             } => {
                 if let Some(n) = name {
-                    if n.is_empty() || n.len() > 63 || n.chars().any(char::is_control) {
+                    if !is_node_name(n) {
                         return Err(config_invalid(
                             "list name filter must be 1..=63 non-control chars",
                         ));

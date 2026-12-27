@@ -11,7 +11,7 @@ use crate::{
     enrollment::{self, SealRequest},
     identity,
     limits::{IAM_PROPAGATION_SECONDS_MAX, SECURITY_GROUP_VISIBLE_SECONDS_MAX},
-    mapping::map_instance,
+    mapping::{map_instance, name_tag},
     patience::Patience,
     purchase::Purchase,
     refusal::{classify, Wanted},
@@ -688,7 +688,10 @@ impl AwsEc2Provider {
                 .iter()
                 .flat_map(e::Reservation::instances)
             {
-                nodes.push(map_instance(instance, &self.scope)?);
+                // EC2 takes `*` and `?` in the filter for any characters.
+                if name.is_none_or(|name| name_tag(instance) == Some(name)) {
+                    nodes.push(map_instance(instance, &self.scope)?);
+                }
             }
         }
         Ok(nodes)

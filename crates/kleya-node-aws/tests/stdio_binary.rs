@@ -214,3 +214,19 @@ async fn version_is_printed_without_reading_a_request() {
     let line = format!("kleya-node-aws {}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
 }
+
+/// Whoever ends the instance with that ID would otherwise end the Node with that name.
+#[tokio::test]
+async fn a_name_with_the_form_of_an_id_is_refused_before_any_call() {
+    for name in ["i-0123456789abcdef0", "i-dead"] {
+        let mut request = launch(None, &json!({}));
+        request["spec"]["name"] = name.into();
+        let [NodeProviderResponse::Error { code, message, .. }] = &answers(&[request]).await[..]
+        else {
+            panic!("{name} was not refused");
+        };
+        assert_eq!(*code, ProviderErrorCode::ConfigInvalid);
+        let told = format!("'{name}' has the form of the ID of a Node");
+        assert!(message.contains(&told), "{message}");
+    }
+}
