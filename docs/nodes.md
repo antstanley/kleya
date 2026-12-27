@@ -270,7 +270,7 @@ kleya node enroll my-mac \
 kleya-spaced serve --space work &
 ```
 
-Then attach the Space from your own machine:
+It ends when the Space is unmounted, so start it again before you attach the Space again. Then attach the Space from your own machine:
 
 ```bash
 kleya space attach work --node my-mac --ws agent-1

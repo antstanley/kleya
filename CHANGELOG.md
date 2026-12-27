@@ -66,6 +66,7 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 - **One command prepares your account.** `kleya node provider setup aws` makes the KMS key and the IAM role with which a Node pairs. With `--space` it also makes a bucket for Spaces. It shows a plan and asks first. See [AWS Setup](docs/aws-setup.md).
 - **`kleya node provider teardown aws` removes it again.** It refuses while Nodes are left, keeps the key and the bucket unless you name them, and prints the command that brings everything back. See [Remove everything](docs/aws-setup.md#remove-everything).
 - **Pin the account** with `account_id` in `[providers.aws]`. Every command then refuses to work in another one. See [Pin the account](docs/aws-setup.md#pin-the-account).
+- **`kleya launch` starts nothing if AWS does not say which account your login belongs to**, and exits `70`. See [Troubleshooting](docs/troubleshooting.md#nothing-was-started-because-aws-did-not-say-to-which-account-exit-70).
 - **Kleya tags the disk, the network interface and the spot request** of a Node too, and not only the instance.
 
 ### New: credentials
