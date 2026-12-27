@@ -12,6 +12,7 @@ pub mod bus;
 pub mod cap;
 pub mod clap_args;
 pub mod config_loader;
+pub mod creds;
 pub mod dispatch;
 pub mod envelope;
 pub mod exit_code;

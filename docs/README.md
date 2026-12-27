@@ -10,7 +10,7 @@ User-facing guides for operating Kleya Nodes, Spaces, capabilities, and session 
 - [Library Guide](library.md) — one definition of skills, MCP servers and plugins for coding harnesses, and `kleya library check`
 - [Capabilities & Plugins](capabilities.md) — pluggable Tier 1 daemons and Tier 2 stdio plugins, `kleya-ipc` `v1` bus reference, stream claiming, and how to build new capabilities
 - [Networking & Encryption](networking.md) — deep dive into `iroh` 1.7 QUIC transport, NAT traversal, DoS fairness, post-quantum handshakes (`ML-KEM-768`, `ML-DSA-65`, `BLAKE3`), `route_key` multiplexing, and at-rest/in-transit encryption
-- [Credentials Guide](credentials.md) — session presets, built-in providers, `kleya-session-v2` issuer pins, and `kleya-auth-<name>` plugins
+- [Credentials Guide](credentials.md) — session presets, stored secrets, built-in providers, `kleya-session-v2` issuer pins, and `kleya-auth-<name>` plugins
 - [Configuration Reference](configuration.md) — config search order, TOML/YAML/JSON/JSONC examples, Space configs, and environment variables
 - [CLI Reference](cli-reference.md) — every `kleya` command, flag, default, `--json` contract, exit code, and companion binary entrypoint
 - [Troubleshooting](troubleshooting.md) — sockets, `bin_dir` trust checks, KMS enrollment, NFSv3 mounts, and exit code `75` recovery
