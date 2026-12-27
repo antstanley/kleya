@@ -224,12 +224,12 @@ This table follows the documentation of the harnesses. Kiro CLI uses its V2 engi
 
 ### What is not checked yet
 
-Kleya's output for a harness is checked with the real program. A harness that shows something only after a login is listed here until somebody has checked it:
+Kleya's output for a harness is checked with the real program, as far as that works without a login. What a harness shows only after a login is listed here until somebody has checked it:
 
 | Harness | Not checked |
 |---|---|
 | Antigravity CLI | That it finds the skills, and a call of a tool with and without a permission |
-| Kiro CLI | That it starts the servers and passes the credentials on, that it finds the skills, and a call of a tool, each with `--v3` and with `--v2` |
+| Kiro CLI | Everything that it does with the files of Kleya, because even `kiro-cli mcp list` needs a login: that it reads its servers, starts them and passes the credentials on, that it finds the skills, and a call of a tool, each with `--v3` and with `--v2`. Checked is only what Kleya writes and removes |
 | OMP | A call of a tool by a model |
 
 ## Files
