@@ -453,7 +453,7 @@ async fn exec_unready(flags: &[&str]) -> (Option<i32>, String, Vec<bool>) {
     let stdout = host.tmp.path().join("stdout");
     fs::write(&stdout, "").unwrap();
     let mut child = tokio::process::Command::from(command).spawn().unwrap();
-    let served = tokio::spawn(answer_client(
+    let mut served = tokio::spawn(answer_client(
         listener.accept().await,
         streams,
         Arc::clone(&script),
@@ -462,22 +462,21 @@ async fn exec_unready(flags: &[&str]) -> (Option<i32>, String, Vec<bool>) {
     let ended = async {
         while script.lock().unwrap().started.is_empty() {
             tokio::select! {
-                _ = child.wait() => return false,
+                // Then its last request may still be on its way.
+                _ = child.wait() => return (&mut served).await.unwrap(),
                 () = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
         }
-        // It would wait for the output of a program that this Node does not run.
-        child.start_kill().unwrap();
-        true
-    };
-    let is_killed = tokio::time::timeout(SOON, ended).await.unwrap();
-    let done = child.wait_with_output().await.unwrap();
-    if is_killed {
-        // `kleyad` can wait for a stream that nobody claims any more.
+        // It would wait for the output of a program that this Node does not run. Its `kleyad` ends
+        // first: it would wait for ever for a stream that a killed command does not claim.
         served.abort();
-    } else {
-        served.await.unwrap();
-    }
+        if let Err(err) = (&mut served).await {
+            assert!(err.is_cancelled(), "{err}");
+        }
+        child.start_kill().unwrap();
+    };
+    tokio::time::timeout(SOON, ended).await.unwrap();
+    let done = child.wait_with_output().await.unwrap();
     let started = script.lock().unwrap().started.clone();
     let stderr = String::from_utf8(done.stderr).unwrap();
     (done.status.code(), stderr, started)
