@@ -83,6 +83,7 @@ impl Host {
                         None => SpaceIpcResponse::ExecEnv {
                             env: env.clone(),
                             mountpoint: mountpoint.clone(),
+                            host_files: None,
                         },
                         Some(reason) => SpaceIpcResponse::Error {
                             code: SpaceIpcErrorCode::Invalid,

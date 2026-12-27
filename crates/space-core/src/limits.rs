@@ -581,6 +581,14 @@ const _: () = assert!(FLUSH_RETRY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);
 
+/// Longest path of a directory for host files, in bytes. The system takes no longer one.
+pub const HOST_FILES_PATH_BYTES_MAX: usize = 4_096;
+/// Longest reason why host files cannot be used, in characters.
+pub const HOST_FILES_ERROR_CHARS_MAX: usize = 256;
+/// Time in which `status` adds up the sizes of host files, in milliseconds. After that it shows
+/// what it has as a lower bound.
+pub const HOST_FILES_COUNT_TIMEOUT_MS: u64 = 2_000;
+
 /// Longest wait for an answer to a request to move the local store, in seconds.
 pub const STORE_MOVE_ANSWER_SECONDS: u64 = 1;
 /// Time between two lines of progress of such a move, in seconds.

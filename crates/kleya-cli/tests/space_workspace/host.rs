@@ -127,6 +127,7 @@ fn config(root: &HybridSigningKeyPair, author: Option<AuthorIdentity>) -> SpaceC
         credential_sources: kleya_core::sources::SessionSources::default(),
         author_template: author,
         hydration: None,
+        host_files: None,
     }
 }
 
@@ -161,6 +162,7 @@ impl Host {
             heartbeats_on_request: false,
             flushes_in_background: false,
             follows_contributions: false,
+            cache_home: None,
         };
         let daemon = start(options, CancellationToken::new()).unwrap();
         let host = Self {

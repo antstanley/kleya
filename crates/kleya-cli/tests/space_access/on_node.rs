@@ -275,6 +275,7 @@ fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
         heartbeats_on_request: false,
         flushes_in_background: false,
         follows_contributions: false,
+        cache_home: None,
     }
 }
 

@@ -463,10 +463,17 @@ impl AttachedSpace {
         if let Some(active) = self.leases.remove(workspace) {
             self.vfs.stop_carrying(workspace, &active.carry, None);
         }
+        self.give_up_host_files(workspace);
         self.save(|tx| {
             put_carry(tx, workspace, &BTreeSet::new())?;
             tx.update_edits(|edits| edits.forget(workspace))
         })
+    }
+
+    /// Delete what the workspace has outside the mount. This waits for nothing.
+    pub(super) fn give_up_host_files(&self, workspace: &WorkspaceName) {
+        let space_id = self.config.space_id;
+        self.host_files.give_up(space_id, Some(workspace));
     }
 
     /// Note that another host has taken `workspace` with `winning_epoch`, whose edits here are all
@@ -493,6 +500,7 @@ impl AttachedSpace {
             self.leases.insert(workspace.clone(), active);
         } else {
             self.vfs.stop_carrying(workspace, &active.carry, None);
+            self.give_up_host_files(workspace);
         }
         saved
     }
@@ -542,6 +550,8 @@ impl AttachedSpace {
             self.fenced.remove(workspace);
             self.leases
                 .extend(active.map(|active| (workspace.clone(), active)));
+        } else {
+            self.give_up_host_files(workspace);
         }
         self.sync_watch();
         moved

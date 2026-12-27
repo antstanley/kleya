@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     access::{AccessSource, Followed},
+    host_files::HostFiles,
     keep::Keeper,
     lease_marks::LeaseMarksFile,
     local_store::LocalStore,
@@ -88,6 +89,8 @@ pub(super) fn not_attached(space: &SpaceName) -> SpaceError {
 }
 
 pub(super) struct AttachedSpace {
+    /// Files of its workspaces outside the mount.
+    pub(super) host_files: Arc<HostFiles>,
     pub(super) config: SpaceConfig,
     pub(super) grant: SpaceGrant,
     /// The grant that is about to replace the one above. Programs edit only what both permit.

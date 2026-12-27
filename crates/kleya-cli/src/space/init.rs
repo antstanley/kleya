@@ -121,6 +121,7 @@ fn new_config(
         credential_sources: cfg.credentials.clone(),
         author_template,
         hydration: None,
+        host_files: None,
     })
 }
 

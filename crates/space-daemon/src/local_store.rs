@@ -10,7 +10,10 @@
 //! | both, `flushed` is false | Edits or commit attestations may exist here only |
 //! | both, `flushed` is true | Every edit and commit attestation is in the bucket too |
 
-use crate::{lease_marks::replace_file, publication::scope};
+use crate::{
+    lease_marks::{replace_file, space_of_marks, LEASE_MARKS_FILE},
+    publication::scope,
+};
 use kleya_core::Blake3Digest as PlaceId;
 use kleya_ipc::{
     ensure_private_dir,
@@ -42,7 +45,7 @@ mod settle;
 mod takeover;
 mod target;
 mod transfer;
-mod volume;
+pub(crate) mod volume;
 
 use leftover::text_of;
 pub(crate) use settle::{Setting, Settled, Wish};
@@ -146,6 +149,14 @@ impl StoreDir {
     #[must_use]
     pub(crate) fn has_store(&self) -> bool {
         !matches!(self.record(), Ok(None))
+    }
+
+    /// The Spaces that this host has had under this name, as far as its records tell.
+    pub(crate) fn known_spaces(&self) -> Vec<SpaceId> {
+        let stored = self.record().ok().flatten().map(|record| record.space_id);
+        let marks = self.default_place().join(LEASE_MARKS_FILE);
+        let marked = space_of_marks(&marks).ok().flatten();
+        stored.into_iter().chain(marked).collect()
     }
 
     /// Fail, and name the path, if there is a store that cannot belong to `space_id`.

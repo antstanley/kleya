@@ -9,6 +9,7 @@ use crate::{
     claims::Claims,
     content::ContentStore,
     contributions::reader::RepoReader,
+    host_files::HostFiles,
     hydrate::PackletIndex,
     lease_watch::LeaseWatch,
     limits::{
@@ -158,6 +159,7 @@ mod durable;
 mod flush;
 mod flusher;
 mod heartbeat;
+mod host_files;
 mod names;
 mod narrow;
 mod place;
@@ -193,6 +195,8 @@ pub struct DaemonOptions {
     pub state_dir: PathBuf,
     /// Home directory below which a Space is mounted if nobody says where.
     pub home_dir: Option<PathBuf>,
+    /// Directory for caches of the user who runs this daemon, below which host files are.
+    pub cache_home: Option<PathBuf>,
     /// Paths to `kleyad.sock` and `kleyad-streams.sock`.
     pub sockets: KleyadSockets,
     /// Optional in-memory or custom object store (used by integration tests).
@@ -371,6 +375,8 @@ pub struct SpaceDaemon {
     names: Arc<NameCalls>,
     /// Where the local store is or will be.
     store_dir: StoreDir,
+    /// Files that tools keep outside the mount.
+    host_files: Arc<HostFiles>,
     /// Held while the record of its place is read or changed on another thread. Comes after
     /// `state`, and nothing else is locked after it.
     placing: Mutex<()>,
@@ -423,6 +429,7 @@ impl SpaceDaemon {
         let access = saved_access_path(&options.state_dir, &options.space);
         let access = Arc::new(AccessFollower::new(access));
         let store_dir = StoreDir::new(&options.state_dir, &options.space);
+        let host_files = HostFiles::new(options.cache_home.clone(), store_dir.clone());
         let leases = Arc::new(LeaseWatch::new(Arc::clone(&options.clock)));
         let store_clock = Arc::new(StoreClock::default());
         let claims = Claims::new(
@@ -436,6 +443,7 @@ impl SpaceDaemon {
             claims,
             leases,
             store_dir,
+            host_files: Arc::new(host_files),
             placing: Mutex::new(()),
             moves: Moves::new(Weak::clone(this)),
             restores: Restores::default(),
@@ -667,7 +675,10 @@ impl SpaceDaemon {
                 }))
                 .await
             }
-            SpaceIpcRequest::Status { .. } => self.handle_status().await,
+            SpaceIpcRequest::Status { .. } => {
+                let status = self.handle_status().await?;
+                Ok(self.add_host_files(status).await)
+            }
             SpaceIpcRequest::UseStoreDir { dir, .. } => self.handle_use_store_dir(dir).await,
             SpaceIpcRequest::MoveStore { dir, cancel, .. } => self.moves.handle(dir, cancel).await,
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
@@ -720,8 +731,13 @@ impl SpaceDaemon {
             SpaceIpcRequest::ExecEnv {
                 workspace,
                 sign_program,
+                host_files,
                 ..
-            } => self.handle_exec_env(&workspace, sign_program).await,
+            } => {
+                let asked = self.handle_exec_env(&workspace, sign_program, host_files);
+                asked.await
+            }
+            SpaceIpcRequest::CleanHostFiles { .. } => self.handle_clean_host_files().await,
             SpaceIpcRequest::SignCommit {
                 workspace,
                 vcs,
@@ -977,6 +993,7 @@ impl SpaceDaemon {
             lost_writes: self.noted_lost_writes().clone(),
             store_dir: Some(self.shown_place()),
             quarantines,
+            host_files: Vec::new(),
         })
     }
 
@@ -995,6 +1012,7 @@ impl SpaceDaemon {
             store_retained: true,
             durability: None,
             hydration: None,
+            host_files: Vec::new(),
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
@@ -1238,6 +1256,7 @@ impl SpaceDaemon {
         &self,
         workspace: &WorkspaceName,
         sign_program: String,
+        host_files: bool,
     ) -> Result<SpaceIpcResponse> {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
@@ -1256,7 +1275,17 @@ impl SpaceDaemon {
         env.extend(git_signing_env(attached, workspace, sign_program)?);
         let mountpoint = attached.mounted_at();
         let mountpoint = mountpoint.map(|path| path.display().to_string());
-        Ok(SpaceIpcResponse::ExecEnv { env, mountpoint })
+        drop(guard);
+        let host_files = if host_files {
+            self.host_files_for(workspace).await
+        } else {
+            None
+        };
+        Ok(SpaceIpcResponse::ExecEnv {
+            env,
+            mountpoint,
+            host_files,
+        })
     }
 
     async fn handle_sign_commit(

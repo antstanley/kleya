@@ -3,6 +3,7 @@
 pub mod access;
 pub mod access_search;
 pub mod durability;
+pub mod host_files;
 pub mod hydration;
 pub mod identifiers;
 pub mod ipc;
@@ -27,6 +28,7 @@ pub use durability::{
     SharedPublicationStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     WorkspaceLeaseState, LOCAL_STORE_RECORD_FILE,
 };
+pub use host_files::{HostFilesConfig, HostFilesPlace, HostFilesStatus, HostFilesTool};
 pub use hydration::{
     CacheStatus, ChunkSourceId, HydrationPolicy, HydrationReader, HydrationRule, HydrationSource,
     HydrationSourceStatus, HydrationStatus, HydrationStrategy, ReaderIdentity, SiteLabel,

@@ -2,7 +2,7 @@
 
 use super::{
     grants::describe_access,
-    map_space_ipc_error,
+    host_files, map_space_ipc_error,
     place::{both_places, Setting},
     quarantine::Unrestored,
     send_local_space_ipc,
@@ -198,6 +198,7 @@ fn print_status(
         lost_writes,
         store_dir: _,
         quarantines,
+        host_files: outside,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -230,6 +231,7 @@ fn print_status(
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
             "quarantines": quarantines,
+            "host_files": outside,
         }))?;
         return Ok(());
     }
@@ -256,6 +258,9 @@ fn print_status(
     }
     if let Some(hydration) = hydration {
         print_hydration(&hydration)?;
+    }
+    for status in &outside {
+        output::line(host_files::line(status))?;
     }
     hint_each([stuck_mount, lost_writes]);
     Ok(())

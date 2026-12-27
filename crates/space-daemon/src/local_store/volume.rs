@@ -5,6 +5,15 @@ use nix::sys::statvfs::fstatvfs;
 use space_core::{model::StoreVolume, Result, SpaceError};
 use std::{fs::File, io, path::Path};
 
+/// What is known of the mount that holds a file.
+pub(crate) struct MountOf {
+    pub(crate) mountpoint: String,
+    pub(crate) file_system: String,
+    /// What is mounted, such as a device or an export of a server.
+    pub(crate) source: String,
+    pub(crate) ignores_owners: bool,
+}
+
 /// Whether a new place may lie on `file_system`.
 pub(super) fn is_accepted(file_system: &str) -> bool {
     STORE_FILE_SYSTEMS.contains(&file_system)
@@ -22,12 +31,12 @@ pub(super) fn volume_of(dir: &Path) -> Result<StoreVolume> {
     // The types of the counts differ between systems.
     #[allow(clippy::useless_conversion)]
     let free = u64::from(stat.blocks_available());
-    let (mountpoint, file_system, ignores_owners) = mount_of(&dir)?;
+    let mount = mount_of(&dir)?;
     Ok(StoreVolume {
-        mountpoint,
-        file_system,
+        mountpoint: mount.mountpoint,
+        file_system: mount.file_system,
         available_bytes: free.saturating_mul(stat.fragment_size()),
-        ignores_owners,
+        ignores_owners: mount.ignores_owners,
     })
 }
 
@@ -37,29 +46,32 @@ fn unknown(what: &str) -> SpaceError {
     )))
 }
 
-/// Mountpoint, type and whether owners are ignored. `statfs` cannot serve on Linux, because ext2,
+/// The mount that holds `dir`. `statfs` cannot serve on Linux, because ext2,
 /// ext3 and ext4 have the same number.
 #[cfg(target_os = "linux")]
-fn mount_of(dir: &File) -> Result<(String, String, bool)> {
+pub(crate) fn mount_of(dir: &File) -> Result<MountOf> {
     use std::os::fd::AsRawFd as _;
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
     let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
     let id = id.ok_or_else(|| unknown("no mount ID"))?.trim();
     let table = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let (mountpoint, file_system) =
-        find_mount(&table, id).ok_or_else(|| unknown("it is not in the mount table"))?;
-    Ok((mountpoint, file_system, false))
+    find_mount(&table, id).ok_or_else(|| unknown("it is not in the mount table"))
 }
 
-/// Mountpoint and type in the line of `/proc/self/mountinfo` with the mount ID `id`.
+/// The mount in the line of `/proc/self/mountinfo` with the mount ID `id`.
 #[cfg(target_os = "linux")]
-fn find_mount(table: &str, id: &str) -> Option<(String, String)> {
+fn find_mount(table: &str, id: &str) -> Option<MountOf> {
     let line = table
         .lines()
         .find(|line| line.split(' ').next() == Some(id))?;
     let (mount, source) = line.split_once(" - ")?;
-    let mountpoint = unescaped(mount.split(' ').nth(4)?);
-    Some((mountpoint, source.split(' ').next()?.to_owned()))
+    let mut fields = source.split(' ');
+    Some(MountOf {
+        mountpoint: unescaped(mount.split(' ').nth(4)?),
+        file_system: fields.next()?.to_owned(),
+        source: unescaped(fields.next()?),
+        ignores_owners: false,
+    })
 }
 
 /// Decode the octal escapes that the kernel writes for blanks and backslashes.
@@ -81,7 +93,7 @@ fn unescaped(field: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn mount_of(dir: &File) -> Result<(String, String, bool)> {
+pub(crate) fn mount_of(dir: &File) -> Result<MountOf> {
     let stat = rustix::fs::fstatfs(dir).map_err(io::Error::from)?;
     let text = |field: &[std::ffi::c_char]| {
         let bytes = field.iter().map(|c| c.to_ne_bytes()[0]);
@@ -94,7 +106,12 @@ fn mount_of(dir: &File) -> Result<(String, String, bool)> {
     if mountpoint.is_empty() {
         return Err(unknown("it has no mountpoint"));
     }
-    Ok((mountpoint, text(&stat.f_fstypename), has_flag))
+    Ok(MountOf {
+        mountpoint,
+        file_system: text(&stat.f_fstypename),
+        source: text(&stat.f_mntfromname),
+        ignores_owners: has_flag,
+    })
 }
 
 #[cfg(test)]
@@ -129,11 +146,14 @@ mod tests {
         let table = "22 1 8:1 / / rw,noatime shared:1 - ext4 /dev/sda1 rw\n\
                      2 22 0:5 / /dev rw - devtmpfs devtmpfs rw\n\
                      220 22 7:0 /sub /mnt/my\\040disk\\134x rw master:1 - xfs /dev/loop0 rw\n";
-        let of = |id| find_mount(table, id);
-        let some = |at: &str, kind: &str| Some((at.to_owned(), kind.to_owned()));
-        assert_eq!(of("22"), some("/", "ext4"));
-        assert_eq!(of("2"), some("/dev", "devtmpfs"));
-        assert_eq!(of("220"), some("/mnt/my disk\\x", "xfs"));
+        let of = |id| {
+            let found = find_mount(table, id)?;
+            Some([found.mountpoint, found.file_system, found.source])
+        };
+        let some = |found: [&str; 3]| Some(found.map(str::to_owned));
+        assert_eq!(of("22"), some(["/", "ext4", "/dev/sda1"]));
+        assert_eq!(of("2"), some(["/dev", "devtmpfs", "devtmpfs"]));
+        assert_eq!(of("220"), some(["/mnt/my disk\\x", "xfs", "/dev/loop0"]));
         assert_eq!(of("3"), None);
         assert_eq!(unescaped("a\\9z\\"), "a\\9z\\");
     }

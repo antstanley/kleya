@@ -11,6 +11,7 @@ use crate::{
         STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
     },
     model::{
+        host_files::HostFilesConfig,
         hydration::{HydrationPolicy, SiteLabel},
         identifiers::{
             AuthorIdentity, Blake3Digest, ClaimName, CommitVcs, GrantRole, IrohEndpointId, KeyId,
@@ -234,6 +235,9 @@ pub struct SpaceConfig {
     /// Rules for the sources that chunks are read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hydration: Option<HydrationPolicy>,
+    /// Tools that keep their files in the mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_files: Option<HostFilesConfig>,
 }
 
 /// Refuse S3 directory buckets, where a rename keeps the old modification time of an object.

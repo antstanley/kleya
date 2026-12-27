@@ -384,6 +384,7 @@ async fn an_attach_that_the_end_of_the_daemon_overtakes_leaves_no_presence() {
                     durability: None,
                     stuck_mount: None,
                     lost_writes: None,
+                    host_files_left: None,
                 };
                 assert_eq!(host.ipc(unmount).await, ended);
             }

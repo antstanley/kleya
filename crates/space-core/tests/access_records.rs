@@ -664,6 +664,7 @@ fn space_config(root: &HybridSigningKeyPair) -> SpaceConfig {
         credential_sources: kleya_core::sources::SessionSources::default(),
         author_template: None,
         hydration: Some(largest_policy()),
+        host_files: None,
     }
 }
 
