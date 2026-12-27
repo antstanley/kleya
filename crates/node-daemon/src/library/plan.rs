@@ -142,7 +142,7 @@ pub fn next_record(
         plugins: library.index().plugins.clone(),
         files: files(library, rendered)?,
         configs,
-        directories: old.map(|old| old.directories.clone()).unwrap_or_default(),
+        directories: old.map_or_default(|old| old.directories.clone()),
     };
     record.directories.extend(new_directories(home, &record)?);
     Ok((record, items))

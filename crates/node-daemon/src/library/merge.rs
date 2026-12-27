@@ -73,6 +73,8 @@ impl<'a> Sides<'a> {
             if entry == Some(Entry::Other) {
                 file.remove(name)?;
             }
+            // An entry that somebody has removed or replaced has no field left to take away.
+            let from = from.filter(|_| matches!(entry, Some(Entry::Fields(_))));
             let gone = from.into_iter().flat_map(Fields::keys);
             let gone: Vec<&str> = gone
                 .filter(|key| !to.contains_key(*key))

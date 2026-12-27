@@ -90,11 +90,40 @@ const CHANGES: [Change; 5] = [
     },
 ];
 
+/// Every line of the configuration files in one order, because the fields of an entry that is put
+/// back can have another one. All other files are compared as they are.
+fn in_order(files: &Snapshot) -> Snapshot {
+    let mut files = files.clone();
+    for path in [CODEX, OPENCODE] {
+        if let Some((_, text)) = files.get_mut(path) {
+            let lines = text.lines().map(|line| line.trim_end_matches(','));
+            let mut lines: Vec<_> = lines.collect();
+            lines.sort_unstable();
+            *text = lines.join("\n");
+        }
+    }
+    files
+}
+
+/// What is not as in `expected`, because all files are too much to read.
+fn difference(now: &Snapshot, expected: &Snapshot) -> String {
+    let paths: std::collections::BTreeSet<_> = now.keys().chain(expected.keys()).collect();
+    let differ = paths
+        .into_iter()
+        .filter(|path| now.get(*path) != expected.get(*path));
+    let differ = differ.map(|path| format!("{path}: {:?}", now.get(path)));
+    differ.collect::<Vec<_>>().join(
+        "
+",
+    )
+}
+
 /// Check that the Node is in one of these states and knows it.
 fn settled(node: &Node, ends: [&Snapshot; 2], context: &str) {
     let status = node.status();
     let now = node.snapshot();
-    assert!(ends.contains(&&now), "{context}: {now:#?}");
+    let is_settled = ends.iter().any(|end| in_order(end) == in_order(&now));
+    assert!(is_settled, "{context}: {}", difference(&now, ends[0]));
     assert!(
         !node.state().join("pending-library.json").exists(),
         "{context}"
@@ -110,7 +139,7 @@ fn settled(node: &Node, ends: [&Snapshot; 2], context: &str) {
         Node::with_settings().snapshot(),
         "{context}"
     );
-    assert!(node.stored().is_empty(), "{context}: {:?}", node.stored());
+    assert!(node.stored().is_empty(), "{context}");
 }
 
 fn stop_quietly(run: impl FnOnce()) {
@@ -125,7 +154,11 @@ fn at_every_step(end: End, change: &Change, check: impl Fn(&mut Node, &Snapshot,
         let reached = end_at(&mut node, at, end);
         stop_quietly(|| {
             let outcome = (change.run)(&node);
-            assert!(outcome.is_err() || !reached.get() || node.snapshot() == after);
+            assert!(
+                outcome.is_err()
+                    || !reached.get()
+                    || in_order(&node.snapshot()) == in_order(&after)
+            );
         });
         node.hook = None;
         if !reached.get() {
@@ -171,7 +204,8 @@ fn fail_every_step(change: &Change) {
     at_every_step(End::Failed, change, |node, before, after, context| {
         let now = node.snapshot();
         // A failure after the record was written is no failure of the change.
-        assert!(now == *before || now == *after, "{context}: {now:#?}");
+        let is_settled = [before, after].contains(&&now) || in_order(&now) == in_order(before);
+        assert!(is_settled, "{context}: {}", difference(&now, before));
         settled(node, [before, after], context);
     });
 }

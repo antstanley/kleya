@@ -51,7 +51,7 @@ fn what_kleya_did_not_write_is_never_replaced() {
             let conflict = (item.to_owned(), State::Conflict, Some(cause));
             assert_eq!(refused(&node, &first(), options), conflict, "{text}");
             assert_eq!(node.status().name, None);
-            assert!(node.stored().is_empty());
+            assert_eq!(node.stored(), [""; 0]);
         }
     }
     // Even an equal file is not Kleya's, or a detach would remove it.
@@ -170,9 +170,12 @@ fn no_link_is_followed_anywhere() {
     assert_eq!(refused(&pipe, &first(), FORCE).2, Some(LibraryCause::Path));
 }
 
+/// Its name, what somebody does, and the item and state that a status then has.
+type Edit = (&'static str, fn(&Node), &'static str, State);
+
 #[test]
 fn a_changed_item_is_overwritten_with_consent_only() {
-    let changes: [(&str, fn(&Node), &str, State); 5] = [
+    let changes: [Edit; 5] = [
         (
             "edited",
             |node| node.write(SKILL, "mine"),
@@ -216,16 +219,18 @@ fn a_changed_item_is_overwritten_with_consent_only() {
         );
         assert_eq!(refused(&node, &second(), DRY_RUN).1, state, "{what}");
         if state == State::Modified {
-            let changed = node.snapshot();
+            let edited = node.snapshot();
             assert_eq!(
                 node.detach(Options::default()).outcome,
                 LibraryOutcome::Refused
             );
-            assert_eq!(node.snapshot(), changed, "{what}");
+            assert_eq!(node.snapshot(), edited, "{what}");
         }
+        let forced = node.try_attach(&second(), FORCE).unwrap();
         assert_eq!(
-            node.try_attach(&second(), FORCE).unwrap().outcome,
-            LibraryOutcome::Changed
+            forced.outcome,
+            LibraryOutcome::Changed,
+            "{what}: {forced:?}"
         );
         assert_eq!(node.status().items, [], "{what}");
         change_back(&node);

@@ -122,7 +122,8 @@ impl Node {
                 let mut text = String::new();
                 if path == ".local/state" {
                     continue;
-                } else if meta.is_dir() {
+                }
+                if meta.is_dir() {
                     open.push(format!("{path}/"));
                 } else if meta.is_file() {
                     let root = self.root.path().to_str().unwrap();
@@ -343,7 +344,8 @@ fn what_others_add_stays() {
     let text = node.read(CODEX);
     node.write(CODEX, &format!("# mine\n{text}"));
     node.detach(Options::default());
-    assert_eq!(node.read(CODEX), "# mine\n");
+    // With the empty line that was between two entries of Kleya.
+    assert_eq!(node.read(CODEX), "# mine\n\n");
     assert_eq!(node.read(".claude/settings.json"), "{}");
     let left: Vec<_> = node.snapshot().into_keys().collect();
     let expected = [
