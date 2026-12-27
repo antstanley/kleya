@@ -44,7 +44,7 @@ A new section before "Handle resolution":
 > **A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts anything and also with `--dry-run`. It looks in two places:
 >
 > 1. **This host.** The name is that of any record here, or the ID in one: `pending`, `paired` or `revoked`, of any provider, or enrolled by hand.
-> 2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error.
+> 2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](../06-launch-and-connect.md#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error.
 >
 > ```text
 > the name 'dev' is taken on this host by i-0123456789abcdef0 (aws, 123456789012/eu-west-1). Choose another --name. If that Node is gone, 'kleya terminate dev' removes its record
@@ -101,7 +101,7 @@ Current text:
 
 Becomes:
 
-> For a Node that has ended, the question has `, which has already ended`, and steps 2 and 3 are left out, because nothing can be unmounted there. Step 4 still runs, so that the plugin can settle what a machine leaves behind, such as a spot request. If the Node does not exist any more, see [A machine that is gone](#a-machine-that-is-gone). If it cannot be described for another reason, or is not managed by Kleya, nothing is asked and the command fails with that error, also with `--yes`. The binding stays. After the answer
+> For a Node that has ended, the question has `, which has already ended`, and steps 2 and 3 are left out, because nothing can be unmounted there. Step 4 still runs, so that the plugin can settle what a machine leaves behind, such as a spot request. If the Node does not exist any more, [A machine that is gone](#a-machine-that-is-gone) says what follows. If it cannot be described for another reason, or is not managed by Kleya and has not ended, nothing is asked and the command fails with that error, also with `--yes`. The binding stays. After the answer
 
 Current text:
 
@@ -117,7 +117,7 @@ A new section after "Terminate":
 
 > ## A machine that is gone
 >
-> A provider forgets a machine some time after its end, EC2 after about an hour. If this host still has a record of it, `kleya terminate` removes the record in place of steps 2 to 4:
+> A provider forgets a machine some time after its end, EC2 after about an hour. If this host still has a record of it, `kleya terminate` removes the record in place of steps 2 to 4. Without a record, there is nothing to do, and the command exits `3` or `9` as before:
 >
 > ```text
 > $ kleya terminate dev
@@ -169,11 +169,11 @@ Add to the bullets:
 
 Current text:
 
-> `'kleya node revoke NAME' forgets one that is gone`
+> 'kleya node revoke NAME' forgets one that is gone
 
 Becomes:
 
-> `'kleya terminate NAME' removes the record of one that is gone`
+> 'kleya terminate NAME' removes the record of one that is gone
 
 Current text:
 
@@ -333,7 +333,7 @@ The record and the rules for names are the same on Linux and macOS, and nothing 
 ## Merge plan
 
 1. Merge after `fix/exact-node-names`, whose text the blocks above quote.
-2. Apply each Proposed changes block to its page, adjust its links, point those to a new section at its anchor, and set the page's `**Date:**`.
+2. Apply each Proposed changes block to its page, adjust its links, point links to a new section at its anchor, and set the page's `**Date:**`.
 3. Fold the state and the field into `nodes/specs/canonical-types.schema.json`, keeping the other variants of `NodeProviderResponse`.
 4. Bring the user documentation and the skill up to date with the pull request that changes the behaviour. The skill gets three rules: choose another name if one is taken, never end a Node to free its name without asking, and never run `kleya terminate --yes` to find out whether a Node is gone.
 5. Set `**Status:**` to `Merged`, add `**Merged:**`, move this file to `.specs/changes/merged/`, add one `../` to its relative links, and move its entry in `.specs/README.md`.
