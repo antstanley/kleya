@@ -18,6 +18,7 @@ use super::{contributed::SharedChange, validate_entry_name, SpaceVfs, WriteKind}
 use crate::{
     limits::{PATH_DEPTH_MAX, TAKEN_BATCH_BYTES, TAKEN_BATCH_FILES},
     proto::FType3,
+    stability::Touched,
     storage::{Contributed, DiskTree, OnDisk, Room, StoreTx, StoredInode},
 };
 use content::Held;
@@ -304,8 +305,11 @@ impl Taking<'_, '_> {
             }
             self.check_empty(change, path)?;
         }
+        let is_edit = !change.is_attribute_file(&full)?;
         change.remove(&full)?;
-        self.done.edited.push(path.to_owned());
+        if is_edit {
+            self.done.edited.push(path.to_owned());
+        }
         Ok(())
     }
 
@@ -332,15 +336,28 @@ impl Taking<'_, '_> {
     }
 
     /// Fail if the directory at `path` still has something. What passes skip, such as ignored
-    /// files of an earlier mount, goes with it.
+    /// files of an earlier mount, goes with it, and so do attribute files of macOS that were not
+    /// written to the disk because Git would have found them.
     fn check_empty(&self, change: &SharedChange<'_>, path: &str) -> Result<()> {
         let rules = rules(self.tree, self.ignore);
-        for name in change.names(&format!("{}/{path}", self.tree.path()))? {
-            if rules.part(&format!("{path}/{name}")) != Part::Skipped {
+        let dir = format!("{}/{path}", self.tree.path());
+        for name in change.names(&dir)? {
+            let is_skipped = rules.part(&format!("{path}/{name}")) == Part::Skipped;
+            if !is_skipped && !self.is_only_in_store(change, &dir, &name)? {
                 return Err(invalid(path, "is not empty in the store"));
             }
         }
         Ok(())
+    }
+
+    /// Whether the file `name` in the directory `dir` was kept from the disk as an attribute file.
+    fn is_only_in_store(&self, change: &SharedChange<'_>, dir: &str, name: &str) -> Result<bool> {
+        let full = format!("{dir}/{name}");
+        if !SpaceVfs::hides_attribute_files(dir) || !change.is_attribute_file(&full)? {
+            return Ok(false);
+        }
+        let on_disk = change.inode(&full)?.and_then(|inode| inode.on_disk);
+        Ok(on_disk.is_none_or(|on_disk| on_disk.placement != self.placement))
     }
 
     fn store(&mut self, change: &mut SharedChange<'_>, file: &DiskFile<'_>) -> Result<()> {
@@ -374,8 +391,11 @@ impl Taking<'_, '_> {
         if !dir.is_some_and(|dir| dir.ftype == FType3::Dir) {
             return Err(invalid(&file.path, "has no directory in the store"));
         }
+        let had_attributes = change.is_attribute_file(&full)? || !change.exists(&full)?;
         self.create(change, &full, file)?;
-        self.done.edited.push(file.path.clone());
+        if !had_attributes || !change.is_attribute_file(&full)? {
+            self.done.edited.push(file.path.clone());
+        }
         Ok(())
     }
 
@@ -411,8 +431,9 @@ impl Taking<'_, '_> {
             }
             inode.ctime_ns = change.change.now.max(inode.ctime_ns.saturating_add(1));
             // Git renews the time of an object that it finds there, and the daemon gives one that
-            // it brings the time of that moment. Neither is work that somebody has to store.
-            if !is_object(full) {
+            // it brings the time of that moment. Neither is work that somebody has to store, and
+            // neither are extended attributes.
+            if !is_object(full) && !change.is_attribute_file(full)? {
                 self.done.edited.push(file.path.clone());
             }
         }
@@ -547,7 +568,7 @@ impl SpaceVfs {
             }
             let tree = taken.tree.path();
             let edited = done.edited.iter().map(|path| format!("{tree}/{path}"));
-            self.commit_edit(tx, &edited.collect::<Vec<_>>())
+            self.commit_edit(tx, &edited.collect::<Vec<_>>(), Touched::Other)
         };
         let done = self.change_in((room, count), work, commit)?;
         Ok(done.unwrap_or_default())

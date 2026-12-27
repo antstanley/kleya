@@ -278,6 +278,7 @@ impl<G> Uploader<G> {
     /// Rules for a walk that ends with `stop`.
     pub(super) fn rules(&self, stop: CancellationToken) -> TreeRules {
         TreeRules {
+            vfs: Arc::clone(&self.vfs),
             ignore: self.ignore.clone(),
             carry: Arc::clone(&self.carry),
             reads_all: self.uploads_all,

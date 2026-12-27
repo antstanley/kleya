@@ -51,17 +51,15 @@ enum Command {
     Revision,
 }
 
-/// Home directory of the user who runs this daemon, below which a Space is mounted by default.
-fn home_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    home.filter(|home| home.is_absolute())
+/// The directory that an environment variable of the user names, if it is an absolute path.
+fn directory_in(variable: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os(variable).map(PathBuf::from);
+    dir.filter(|dir| dir.is_absolute())
 }
 
 /// Directory for caches of this user, below which host files are.
 fn cache_home() -> Option<PathBuf> {
-    let chosen = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-    let chosen = chosen.filter(|dir| dir.is_absolute());
-    chosen.or_else(|| home_dir().map(|home| home.join(".cache")))
+    directory_in("XDG_CACHE_HOME").or_else(|| Some(directory_in("HOME")?.join(".cache")))
 }
 
 /// The log on stderr. An event can quote another host, so each is written as one escaped line.
@@ -170,8 +168,9 @@ fn main() -> ExitCode {
                     space: SpaceName::new(space)?,
                     run_dir,
                     state_dir,
-                    home_dir: home_dir(),
+                    home_dir: directory_in("HOME"),
                     cache_home: cache_home(),
+                    config_home: directory_in("XDG_CONFIG_HOME"),
                     sockets,
                     object_store_override: None,
                     cache_max_bytes_override: None,

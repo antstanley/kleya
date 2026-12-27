@@ -3,6 +3,7 @@
 
 mod support;
 
+use space_core::attribute_files::ATTRIBUTE_MAGIC;
 use space_nfs::{
     proto::{nfs_proc, NfsStat3, DATA_SYNC, FILE_SYNC, NFS_PROGRAM, UNSTABLE},
     xdr::{XdrReader, XdrWriter},
@@ -222,6 +223,104 @@ async fn removing_a_file_costs_one_change_and_one_sync() {
         "{before:?} {after:?}"
     );
     assert_eq!(after.extents, before.extents);
+    at.server.shutdown().await;
+}
+
+/// What the kernel of macOS writes into the file that it makes beside almost every other.
+fn attributes() -> Vec<u8> {
+    let mut content = vec![0; 4_096];
+    content[..ATTRIBUTE_MAGIC.len()].copy_from_slice(&ATTRIBUTE_MAGIC);
+    content
+}
+
+/// The kernel of macOS makes six calls or more for the attributes of each file that a program
+/// creates. A sync for each would take most of the time.
+#[tokio::test]
+async fn attribute_files_of_macos_do_not_wait_for_the_disk() {
+    const FILES: u64 = 50;
+    const CALLS: u64 = 6;
+    let mut at = Mounted::new().await;
+    let dir = at.dir.clone();
+    let mode = Attrs {
+        mode: Some(0o600),
+        ..Attrs::default()
+    };
+    let before = at.stats();
+    for index in 0..FILES {
+        let (name, moved) = (format!("._{index}"), format!("._moved{index}"));
+        let file = at.new_file(&name).await;
+        assert_eq!(at.client.setattr(&file, &mode).await, 0);
+        let args = write_args(&file, 0, &attributes(), FILE_SYNC);
+        // The client may forget the data, as after every such answer.
+        assert_eq!(write(&mut at.client, &args).await.0, FILE_SYNC);
+        write(&mut at.client, &write_args(&file, 9, b"x", UNSTABLE)).await;
+        commit(&mut at.client, &file).await;
+        let renamed = at.client.rename(&dir, &name, &dir, &moved).await;
+        assert_eq!(renamed.0, 0);
+        assert_eq!(at.client.remove(&dir, &moved).await, 0);
+    }
+    let after = at.stats();
+    assert_eq!(after.changes - before.changes, FILES * CALLS);
+    // Only the store itself has synced now and then.
+    assert!(after.rounds - before.rounds < FILES, "{before:?} {after:?}");
+    at.server.shutdown().await;
+}
+
+/// The name does not make an attribute file. The promise for anything else covers what was not
+/// promised before, like the creation of its name.
+#[tokio::test]
+async fn a_file_of_the_user_with_such_a_name_is_as_durable_as_any() {
+    let mut at = Mounted::new().await;
+    let dir = at.dir.clone();
+    let file = at.new_file("._synced").await;
+    write(&mut at.client, &write_args(&file, 0, b"mine", FILE_SYNC)).await;
+    at.assert_durable("the first content");
+    write(
+        &mut at.client,
+        &write_args(&file, 0, &ATTRIBUTE_MAGIC, FILE_SYNC),
+    )
+    .await;
+    at.assert_durable("content that is replaced");
+    write(&mut at.client, &write_args(&file, 0, b"mine", FILE_SYNC)).await;
+
+    let late = at.new_file("._late").await;
+    write(&mut at.client, &write_args(&late, 100, b"mine", UNSTABLE)).await;
+    commit(&mut at.client, &late).await;
+    at.assert_durable("a commit of content that does not begin at 0");
+    let empty = Attrs {
+        size: Some(0),
+        ..Attrs::default()
+    };
+    assert_eq!(at.client.setattr(&late, &empty).await, 0);
+    at.assert_durable("a truncation");
+
+    for name in ["._a", "._b", "._c"] {
+        let file = at.new_file(name).await;
+        write(
+            &mut at.client,
+            &write_args(&file, 0, &attributes(), UNSTABLE),
+        )
+        .await;
+    }
+    let renames = [
+        ("._a", "a"),
+        ("a", "._a"),
+        ("._synced", "._b"),
+        ("._a", "._b"),
+    ];
+    for (from, to) in renames {
+        assert_eq!(at.client.rename(&dir, from, &dir, to).await.0, 0);
+        at.assert_durable(&format!("{from} to {to}"));
+    }
+    let linked = at.client.lookup(&dir, "._c").await.1.unwrap();
+    assert_eq!(at.client.link(&linked, &dir, "c").await, 0);
+    at.assert_durable("another name");
+    write(&mut at.client, &write_args(&linked, 9, b"x", FILE_SYNC)).await;
+    at.assert_durable("a file that also has another name");
+    let file = at.new_file("._mine").await;
+    write(&mut at.client, &write_args(&file, 0, b"mine", UNSTABLE)).await;
+    assert_eq!(at.client.remove(&dir, "._mine").await, 0);
+    at.assert_durable("REMOVE");
     at.server.shutdown().await;
 }
 

@@ -6,6 +6,7 @@
 //! first what it relies on.
 
 use super::{
+    attribute_files::last_name,
     replaced::Replaced,
     staging::{Content, Staged, TreeChange},
     validate_entry_name, SpaceVfs,
@@ -197,21 +198,36 @@ impl SharedChange<'_> {
         }
     }
 
-    /// Names in the directory `path`, in order. There are none if it does not exist.
+    /// Names in the directory `path`, in order, also those of attribute files of macOS. There are
+    /// none if it does not exist.
     pub fn names(&self, path: &str) -> Result<Vec<String>> {
         let dir = self.find(path)?.filter(|inode| inode.ftype == FType3::Dir);
         let names = dir.map(|dir| self.change.tx.dirents(dir.ino)).transpose()?;
         Ok(names.unwrap_or_default().into_keys().collect())
     }
 
-    /// Paths of the files at or below `path`, in order.
+    /// Whether the file at `path` is an attribute file of macOS, which stays on this host.
+    pub fn is_attribute_file(&self, path: &str) -> Result<bool> {
+        let inode = self.find(path)?;
+        inode.map_or(Ok(false), |inode| {
+            self.is_attributes(last_name(path), &inode)
+        })
+    }
+
+    fn is_attributes(&self, name: &str, inode: &StoredInode) -> Result<bool> {
+        self.change.tx.is_attribute_file(name, inode)
+    }
+
+    /// Paths of the files at or below `path`, in order, without the attribute files of macOS.
     pub fn files(&self, path: &str) -> Result<Vec<String>> {
         let mut open: Vec<(StoredInode, String)> = Vec::new();
         open.extend(self.find(path)?.map(|inode| (inode, path.to_owned())));
         let mut files = Vec::new();
         while let Some((inode, path)) = open.pop() {
             if inode.ftype != FType3::Dir {
-                files.push(path);
+                if !self.is_attributes(last_name(&path), &inode)? {
+                    files.push(path);
+                }
                 continue;
             }
             for (name, ino) in self.change.tx.dirents(inode.ino)? {
@@ -239,11 +255,19 @@ impl SharedChange<'_> {
         self.find(path)
     }
 
-    /// Names in the directory at `path`, or `None` if there is no directory.
+    /// Names in the directory at `path`, without the attribute files of macOS, or `None` if there
+    /// is no directory.
     pub fn entries(&self, path: &str) -> Result<Option<BTreeSet<String>>> {
-        let dir = self.find(path)?.filter(|dir| dir.ftype == FType3::Dir);
-        let names = dir.map(|dir| self.change.tx.dirents(dir.ino)).transpose()?;
-        Ok(names.map(|names| names.into_keys().collect()))
+        let Some(dir) = self.find(path)?.filter(|dir| dir.ftype == FType3::Dir) else {
+            return Ok(None);
+        };
+        let mut names = BTreeSet::new();
+        for (name, ino) in self.change.tx.dirents(dir.ino)? {
+            if !self.is_attributes(&name, &self.change.stored_inode(ino)?)? {
+                names.insert(name);
+            }
+        }
+        Ok(Some(names))
     }
 
     /// Give the object at `path` another mode.

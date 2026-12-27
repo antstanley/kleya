@@ -1,28 +1,32 @@
-//! Files in which macOS keeps extended attributes on a mount that has none.
+//! The files in which macOS keeps extended attributes on a mount.
 //!
-//! The attributes of `<name>` are in `._<name>` beside it, in the format `AppleDouble`. macOS makes
-//! such files by itself, so they are not the work of a user.
+//! `NFSv3` has no attributes, so the macOS client writes those of `<name>` into a file `._<name>`
+//! beside it, in the format `AppleDouble`. They mean nothing on another host, and stay on the one
+//! that made them. A file of a user can have such a name as well, so its content decides, too.
 
-/// Beginning of the name of an attribute file.
+/// Bytes at the beginning of a file that tell its format.
+pub const ATTRIBUTE_HEAD_BYTES: usize = 4;
+/// What every file in the format `AppleDouble` begins with.
+pub const ATTRIBUTE_MAGIC: [u8; ATTRIBUTE_HEAD_BYTES] = [0x00, 0x05, 0x16, 0x07];
+
+/// Beginning of the names of attribute files.
 const PREFIX: &str = "._";
-/// The bytes with which every `AppleDouble` file begins.
-const MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
-/// How much of the content [`is_attribute_file`] needs.
-pub const ATTRIBUTE_FILE_HEAD_BYTES: u32 = 4;
-const _: () = assert!(ATTRIBUTE_FILE_HEAD_BYTES as usize == MAGIC.len());
 
-/// Whether a file with this name is an attribute file if its content fits.
+/// Whether an attribute file can have this name. Only the content tells whether it is one.
 #[must_use]
-pub fn has_attribute_name(name: &str) -> bool {
-    name.strip_prefix(PREFIX)
-        .is_some_and(|rest| !rest.is_empty())
+pub fn is_attribute_name(name: &str) -> bool {
+    name.len() > PREFIX.len() && name.starts_with(PREFIX)
 }
 
-/// Whether the regular file `name`, whose content begins with `head`, is an attribute file. That
-/// can still be empty. Any other content under such a name is a user's own.
+/// Whether a regular file is an attribute file of macOS. `head` is the beginning of its content,
+/// which is shorter than [`ATTRIBUTE_HEAD_BYTES`] only if the file is.
+///
+/// An empty one is not. The client creates the file before it writes to it, but a user can have made
+/// it as well, and nothing of theirs may be taken for an attribute file. For the same reason, one
+/// whose content cannot be read counts as a file of the user.
 #[must_use]
 pub fn is_attribute_file(name: &str, head: &[u8]) -> bool {
-    has_attribute_name(name) && (head.is_empty() || head.starts_with(&MAGIC))
+    is_attribute_name(name) && head.starts_with(&ATTRIBUTE_MAGIC)
 }
 
 #[cfg(test)]
@@ -30,31 +34,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_name_and_the_first_bytes_decide() {
-        let heads: [(&[u8], bool); 7] = [
-            (&[], true),
-            (&[0, 5, 0x16], false),
-            (&[0, 5, 0x16, 7], true),
-            (&[0, 5, 0x16, 7, 0], true),
-            (b"abc", false),
-            (b"abcd", false),
-            (b"abcde", false),
-        ];
-        for (name, fits) in [
-            ("._x", true),
-            ("._._x", true),
-            ("._", false),
-            ("..x", false),
-            (".x", false),
-            ("x._", false),
-            ("x", false),
-            ("", false),
-        ] {
-            assert_eq!(has_attribute_name(name), fits, "{name}");
-            for (head, is_one) in heads {
-                let expected = fits && is_one;
-                assert_eq!(is_attribute_file(name, head), expected, "{name} {head:?}");
+    fn name_and_beginning_make_an_attribute_file() {
+        let whole = [0x00, 0x05, 0x16, 0x07, 0x00];
+        for name in ["._x", "._", "..x", "x", "_.x", "a._x", "._._x"] {
+            let has_name = matches!(name, "._x" | "._._x");
+            assert_eq!(is_attribute_name(name), has_name, "{name}");
+            for len in [0, 3, 4, 5] {
+                let is_whole = len >= ATTRIBUTE_HEAD_BYTES;
+                let with_magic = is_attribute_file(name, &whole[..len]);
+                assert_eq!(with_magic, has_name && is_whole, "{name} with {len} bytes");
+                let of_user = !is_attribute_file(name, &b"mine!"[..len]);
+                assert!(of_user, "{name} with {len} bytes");
             }
+        }
+        // Each of the four bytes counts.
+        for at in 0..ATTRIBUTE_HEAD_BYTES {
+            let mut other = whole;
+            other[at] ^= 1;
+            assert!(!is_attribute_file("._x", &other), "{at}");
         }
     }
 }

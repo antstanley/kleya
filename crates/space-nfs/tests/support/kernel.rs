@@ -4,6 +4,8 @@
 //! say so elsewhere. On macOS nothing may be missing, and nothing is skipped.
 #![allow(clippy::panic, clippy::expect_used, clippy::print_stderr)]
 
+use super::calls::{self, status_name, told_ino, Log, Target, NO_STATUS};
+use space_core::attribute_files::{is_attribute_file, is_attribute_name, ATTRIBUTE_HEAD_BYTES};
 use space_nfs::{
     beside_tasks, is_space_mounted,
     proto::{mount_proc, nfs_proc, MOUNT_PROGRAM, NFS_PROGRAM},
@@ -14,7 +16,8 @@ use space_nfs::{
 };
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, fs,
+    io::{ErrorKind, Read as _},
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{
@@ -135,6 +138,7 @@ impl MountGuard {
             if watched.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
                 eprintln!("the test did not end within {limit:?}");
                 show_mounts();
+                calls::show_all();
                 force_unmount(&watched_mountpoint);
                 std::process::exit(101);
             }
@@ -150,6 +154,7 @@ impl Drop for MountGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
             show_mounts();
+            calls::show_all();
             std::mem::forget(self.finished.take());
             let started = Instant::now();
             force_unmount(&self.mountpoint);
@@ -163,6 +168,37 @@ impl Drop for MountGuard {
             return;
         }
         force_unmount(&self.mountpoint);
+    }
+}
+
+/// The names in a directory without the files in which macOS keeps attributes, in order.
+///
+/// macOS makes one beside almost every file on a mount, and removes it with the file.
+pub fn names_without_attributes(dir: &Path) -> Vec<String> {
+    let names = fs::read_dir(dir).unwrap();
+    let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names
+        .filter(|name| !keeps_attributes(&dir.join(name)))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// Whether macOS keeps attributes in a file, or has just removed it with the file they belong to.
+pub fn keeps_attributes(path: &Path) -> bool {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    if !is_attribute_name(name) {
+        return false;
+    }
+    let mut head = Vec::new();
+    let file = fs::File::open(path);
+    let read = file.and_then(|file| {
+        let limit = u64::try_from(ATTRIBUTE_HEAD_BYTES).unwrap();
+        file.take(limit).read_to_end(&mut head)
+    });
+    match read {
+        Ok(_) => is_attribute_file(name, &head),
+        Err(err) => err.kind() == ErrorKind::NotFound,
     }
 }
 
@@ -248,6 +284,7 @@ pub enum Seen {
         /// Uid in the `AUTH_SYS` credential.
         uid: Option<u32>,
         range: Option<Range>,
+        target: Option<Target>,
     },
     Reply {
         prog: u32,
@@ -256,6 +293,9 @@ pub enum Seen {
         uid: Option<u32>,
         status: Option<u32>,
         range: Option<Range>,
+        target: Option<Target>,
+        /// Time from the call to the reply.
+        took: Duration,
     },
 }
 
@@ -284,7 +324,7 @@ const NFS_PROCEDURES: [&str; 22] = [
     "COMMIT",
 ];
 
-fn procedure(prog: u32, proc_num: u32) -> String {
+pub fn procedure(prog: u32, proc_num: u32) -> String {
     let known = NFS_PROCEDURES.get(proc_num as usize);
     match (prog, known) {
         (NFS_PROGRAM, Some(name)) => (*name).to_owned(),
@@ -327,6 +367,24 @@ impl fmt::Debug for Range {
     }
 }
 
+fn write_target(
+    f: &mut fmt::Formatter<'_>,
+    range: Option<&Range>,
+    target: Option<&Target>,
+) -> fmt::Result {
+    if let Some(range) = range {
+        return write!(f, ", {range:?}");
+    }
+    let Some(target) = target else {
+        return Ok(());
+    };
+    write!(f, ", inode {}", target.ino)?;
+    target
+        .names
+        .iter()
+        .try_for_each(|name| write!(f, " {name:?}"))
+}
+
 impl fmt::Debug for Seen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -337,37 +395,36 @@ impl fmt::Debug for Seen {
                 proc_num,
                 uid,
                 range,
+                target,
             } => {
                 write!(f, "{} by uid {uid:?}", procedure(*prog, *proc_num))?;
-                range.map_or(Ok(()), |range| write!(f, ", {range:?}"))
+                write_target(f, range.as_ref(), target.as_ref())
             }
             Self::Reply {
                 prog,
                 proc_num,
                 status,
                 range,
+                target,
+                took,
                 ..
             } => {
-                write!(f, "  {} -> {status:?}", procedure(*prog, *proc_num))?;
-                range.map_or(Ok(()), |range| write!(f, ", {range:?}"))
+                let status = status.map_or_else(|| NO_STATUS.to_owned(), status_name);
+                write!(f, "  {} -> {status}", procedure(*prog, *proc_num))?;
+                write_target(f, range.as_ref(), target.as_ref())?;
+                write!(f, ", after {:.1} ms", took.as_secs_f64() * 1_000.0)
             }
         }
     }
 }
-
-/// Most events that a failed test prints.
-const SHOWN_MAX: usize = 400;
-
-type Log = Arc<Mutex<Vec<(Duration, Seen)>>>;
 
 /// Stands between the kernel's client and the server, and records what passes.
 ///
 /// It connects to the server as the owner, so it does not show whom the server admits.
 pub struct Tap {
     pub address: NfsAddress,
-    log: Log,
+    log: Arc<Log>,
     cut: watch::Sender<u32>,
-    started: Instant,
     write_delay_ms: Arc<AtomicU64>,
 }
 
@@ -375,7 +432,6 @@ impl Tap {
     /// Listen on the same kind of endpoint as `server`. A socket is put into `dir`.
     pub fn start(dir: &Path, server: &NfsAddress) -> Self {
         let (link, log, cut) = Link::to(server);
-        let started = link.started;
         let write_delay_ms = Arc::clone(&link.write_delay_ms);
         let address = match server {
             #[cfg(target_os = "linux")]
@@ -396,7 +452,6 @@ impl Tap {
             address,
             log,
             cut,
-            started,
             write_delay_ms,
         }
     }
@@ -406,14 +461,12 @@ impl Tap {
     pub fn on_port(port: u16, server: &NfsAddress) -> Self {
         assert_ne!(port, 0);
         let (link, log, cut) = Link::to(server);
-        let started = link.started;
         let write_delay_ms = Arc::clone(&link.write_delay_ms);
         let address = NfsAddress::Tcp(link.listen_on(port));
         Self {
             address,
             log,
             cut,
-            started,
             write_delay_ms,
         }
     }
@@ -426,17 +479,16 @@ impl Tap {
 
     /// Time on the clock of the recorded events.
     pub fn now(&self) -> Duration {
-        self.started.elapsed()
+        self.log.started.elapsed()
     }
 
     pub fn timed(&self) -> Vec<(Duration, Seen)> {
-        self.log.lock().unwrap().clone()
+        self.log.timed()
     }
 
     /// Everything that was seen so far.
     pub fn seen(&self) -> Vec<Seen> {
-        let log = self.log.lock().unwrap();
-        log.iter().map(|(_, seen)| seen.clone()).collect()
+        self.timed().into_iter().map(|(_, seen)| seen).collect()
     }
 
     pub fn mnt_calls(&self) -> usize {
@@ -508,37 +560,22 @@ impl Tap {
     }
 }
 
-impl Drop for Tap {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let log = self.log.lock().unwrap();
-            let left_out = log.len().saturating_sub(SHOWN_MAX);
-            eprintln!("what the kernel's client did, without {left_out} earlier events:");
-            for (at, seen) in &log[left_out..] {
-                eprintln!("{:>8.3} s  {seen:?}", at.as_secs_f64());
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 struct Link {
     server: NfsAddress,
-    log: Log,
+    log: Arc<Log>,
     cut: watch::Receiver<u32>,
-    started: Instant,
     write_delay_ms: Arc<AtomicU64>,
 }
 
 impl Link {
-    fn to(server: &NfsAddress) -> (Self, Log, watch::Sender<u32>) {
-        let log = Log::default();
+    fn to(server: &NfsAddress) -> (Self, Arc<Log>, watch::Sender<u32>) {
+        let log = Log::new();
         let (cut, watched) = watch::channel(0);
         let link = Self {
             server: server.clone(),
             log: Arc::clone(&log),
             cut: watched,
-            started: Instant::now(),
             write_delay_ms: Arc::default(),
         };
         (link, log, cut)
@@ -561,14 +598,39 @@ impl Link {
         address
     }
 
-    fn note(&self, seen: Seen) {
-        let at = self.started.elapsed();
-        self.log.lock().unwrap().push((at, seen));
+    fn note_reply(&self, took: Duration, call: Seen, record: &[u8]) {
+        let Seen::Call {
+            prog,
+            proc_num,
+            uid,
+            range,
+            target,
+        } = call
+        else {
+            return;
+        };
+        let result = read_result(record);
+        let status = result.as_ref().map(|(status, _)| *status);
+        let name = target.as_ref().and_then(|target| target.names.first());
+        if let (NFS_PROGRAM, Some(name), Some((0, result))) = (prog, name, result) {
+            if let Some(ino) = told_ino(proc_num, result) {
+                self.log.note_name(ino, name);
+            }
+        }
+        self.log.note(Seen::Reply {
+            prog,
+            proc_num,
+            uid,
+            status,
+            range,
+            target,
+            took,
+        });
     }
 
     async fn carry(mut self, client: impl super::Stream, uid: Option<u32>) {
         self.cut.mark_unchanged();
-        self.note(Seen::Connected(uid));
+        self.log.note(Seen::Connected(uid));
         let server = super::RpcClient::connect(&self.server).await.stream;
         let (mut from_client, mut to_client) = split(client);
         let (mut from_server, mut to_server) = split(server);
@@ -576,7 +638,8 @@ impl Link {
         let up = async {
             while let Ok(Some(record)) = read_rpc_record(&mut from_client).await {
                 if let Some((xid, call)) = read_call(&record) {
-                    calls.lock().unwrap().insert(xid, call.clone());
+                    let asked = (Instant::now(), call.clone());
+                    calls.lock().unwrap().insert(xid, asked);
                     let is_write = matches!(
                         call,
                         Seen::Call {
@@ -585,7 +648,7 @@ impl Link {
                             ..
                         }
                     );
-                    self.note(call);
+                    self.log.note(call);
                     let delay = self.write_delay_ms.load(Ordering::Relaxed);
                     if is_write && delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -600,20 +663,8 @@ impl Link {
             while let Ok(Some(record)) = read_rpc_record(&mut from_server).await {
                 let xid = record.first_chunk().map(|xid| u32::from_be_bytes(*xid));
                 let call = xid.and_then(|xid| calls.lock().unwrap().remove(&xid));
-                if let Some(Seen::Call {
-                    prog,
-                    proc_num,
-                    uid,
-                    range,
-                }) = call
-                {
-                    self.note(Seen::Reply {
-                        prog,
-                        proc_num,
-                        uid,
-                        status: read_status(&record),
-                        range,
-                    });
+                if let Some((asked, call)) = call {
+                    self.note_reply(asked.elapsed(), call, &record);
                 }
                 if write_rpc_record(&mut to_client, &record).await.is_err() {
                     return;
@@ -626,7 +677,7 @@ impl Link {
             () = down => {}
             _ = cut.changed() => {}
         }
-        self.note(Seen::Closed);
+        self.log.note(Seen::Closed);
     }
 }
 
@@ -645,17 +696,20 @@ fn read_call(record: &[u8]) -> Option<(u32, Seen)> {
     });
     let _verifier = (r.read_u32().ok()?, r.read_opaque(400).ok()?);
     let is_nfs = prog == NFS_PROGRAM;
+    let args = &record[record.len() - r.remaining()..];
+    let target = is_nfs.then(|| Target::of(proc_num, XdrReader::new(args)));
     let call = Seen::Call {
         prog,
         proc_num,
         uid: uid.flatten(),
         range: is_nfs.then(|| Range::of(proc_num, &mut r)).flatten(),
+        target: target.flatten(),
     };
     Some((xid, call))
 }
 
-/// The status of an accepted call is the first word of its result.
-fn read_status(record: &[u8]) -> Option<u32> {
+/// The status of an accepted call, which is the first word of its result, and what follows it.
+fn read_result(record: &[u8]) -> Option<(u32, XdrReader<'_>)> {
     let mut r = XdrReader::new(record);
     let (_xid, _reply) = (r.read_u32().ok()?, r.read_u32().ok()?);
     let denied = r.read_u32().ok()?;
@@ -664,5 +718,5 @@ fn read_status(record: &[u8]) -> Option<u32> {
     }
     let (_flavor, _verifier) = (r.read_u32().ok()?, r.read_opaque(400).ok()?);
     let _accepted = r.read_u32().ok()?;
-    r.read_u32().ok()
+    Some((r.read_u32().ok()?, r))
 }

@@ -83,11 +83,7 @@ async fn a_publish_that_is_told_to_end_leaves_nothing() {
     file.set_len(1 << 40).unwrap();
     let mut command = host.command(&["publish", "demo", &endless, "--key", "key"]);
     let child = command.spawn().unwrap();
-    let started = Instant::now();
-    while host.names("artifacts").await.is_empty() {
-        assert!(started.elapsed() < START_LIMIT, "it does not begin");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    host.publish_begins().await;
     signal(&child, Signal::TERM);
     let out = ended(child).await;
     assert_eq!((out.code, &*out.stdout), (Some(130), ""), "{out:?}");
@@ -120,11 +116,7 @@ async fn a_publish_can_be_interrupted_after_the_daemon_is_gone() {
     file.set_len(1 << 40).unwrap();
     let mut command = host.command(&["publish", "demo", &endless, "--key", "key"]);
     let child = command.spawn().unwrap();
-    let started = Instant::now();
-    while host.names("artifacts").await.is_empty() {
-        assert!(started.elapsed() < START_LIMIT, "it does not begin");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    host.publish_begins().await;
     host.server.take().unwrap().shutdown().await;
     // It waits for the daemon by now.
     tokio::time::sleep(Duration::from_secs(2)).await;

@@ -143,6 +143,7 @@ mod flush;
 mod flusher;
 mod heartbeat;
 mod host_files;
+mod jj_setting;
 mod names;
 mod narrow;
 mod place;
@@ -180,6 +181,8 @@ pub struct DaemonOptions {
     pub home_dir: Option<PathBuf>,
     /// Directory for caches of the user who runs this daemon, below which host files are.
     pub cache_home: Option<PathBuf>,
+    /// `XDG_CONFIG_HOME` of the user, if it is set. `jj` keeps the settings of repositories there.
+    pub config_home: Option<PathBuf>,
     /// Paths to `kleyad.sock` and `kleyad-streams.sock`.
     pub sockets: KleyadSockets,
     /// Optional in-memory or custom object store (used by integration tests).

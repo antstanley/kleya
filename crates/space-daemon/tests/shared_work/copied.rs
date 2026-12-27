@@ -5,7 +5,7 @@ use crate::disk_support::{disk_dir, DiskDir};
 use space_core::model::LocalCopyState;
 
 /// A host that has the Space as a local copy, and the directory of that.
-struct Copied(Host, #[allow(dead_code)] DiskDir);
+pub(super) struct Copied(pub(super) Host, #[allow(dead_code)] DiskDir);
 
 impl std::ops::Deref for Copied {
     type Target = Host;
@@ -16,7 +16,7 @@ impl std::ops::Deref for Copied {
 
 impl Copied {
     /// Begin a copy with `workspace`.
-    async fn new(lab: &Lab, workspace: &str) -> Self {
+    pub(super) async fn new(lab: &Lab, workspace: &str) -> Self {
         let dir = disk_dir();
         let node = Node::new().await;
         std::fs::create_dir(node.tmp.path().join("home")).unwrap();
