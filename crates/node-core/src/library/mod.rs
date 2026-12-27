@@ -12,6 +12,7 @@ pub mod harness;
 mod index;
 pub mod limits;
 mod literal;
+pub mod machine;
 mod manifest;
 mod names;
 mod paths;

@@ -67,6 +67,9 @@ pub const PATH_DEPTH_MAX: usize = 128;
 /// Content of one file of a local copy that is held in memory until it is stored, in bytes (1 MiB).
 /// That of a larger file goes into extents that nobody can see yet.
 pub const TAKEN_MEMORY_BYTES_MAX: u64 = 1024 * 1024;
+/// Part of a file that is read from the local store and written to the disk at once, in bytes
+/// (1 MiB). A chunk that has to be fetched is a part of its own.
+pub const DISK_PIECE_BYTES: usize = 1024 * 1024;
 /// Files of a local copy after which a transaction that can be split is full.
 pub const TAKEN_BATCH_FILES: usize = 256;
 /// Content in memory after which it is, in bytes (8 MiB).

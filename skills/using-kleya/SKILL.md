@@ -272,7 +272,7 @@ kleya space creds sync work --preset agent --preset npm --node dev
 
 ## Library of skills, MCP servers and plugins
 
-A Library is a directory with a `library.toml` that defines skills, MCP servers and neutral plugins for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI and OMP. `kleya launch` has no flag for it.
+A Library is a directory with a `library.toml` that defines skills, MCP servers and neutral plugins for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI and OMP. `kleya launch --library team` attaches one to a new Node.
 
 ```bash
 kleya library check team            # ~/.config/kleya/libraries/team/
@@ -281,10 +281,13 @@ kleya library attach team --node dev --node ci --dry-run
 kleya library attach team --node dev --node ci
 kleya library status --json         # every paired Node
 kleya library detach --node dev
+kleya launch --name dev --library team   # checked before anything is started
 ```
 
 - Exit `2` names the first rule that is broken. Fix the Library; do not set `floating = true` or an `omit` entry without telling the user what it accepts or leaves out.
 - Exit `1` of `attach` means that the Library is attached and a command or credential is missing on the Node. Exit `2` with a `refused` row means that nothing was changed there. Show the user the `conflict`, `modified` and `missing` rows.
+- `default_library = "team"` in `config.toml` makes every launch attach that Library, and stderr says so. `--no-library` leaves it out. Set it only if the user asks for it.
+- If a launch ends with commands under `To go on`, or with `the Node does not have the Library`, the Node runs. Resolve what stderr names, run these commands as they are and in their order, and do not launch again.
 - Use `--force` only if the user agrees to lose what was changed on the Node. It never replaces an item that Kleya did not write, so do not delete such an item to get past a conflict without asking.
 - Never write a secret into `library.toml`. Name it: `{ credential = "docs" }`, with a name that the user chooses, or the preset `github`, `gcp` or `cloudflare`. Only `aws` and `azure` also take a `variable`. The user can store such a secret with `kleya creds store docs --variable DOCS_TOKEN`. This release cannot deliver it to a server, so do not invent a command for that.
 - OMP reads `~/.omp/agent/mcp.json` only as plain JSON, so do not add a comment there. Its background process keeps servers and their credentials after a session ends: `omp ps` lists them.
@@ -399,7 +402,7 @@ kleya node provider enable|disable <provider>
 kleya node provider update [<provider>]
 kleya launch [--name <n>] [--instance-type <t>] [--disk <GiB>] [--market spot|on-demand]
              [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--shared-write] [--lease-mode strict|optimistic] [--site <l>]]
-             [--machine <f>] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
+             [--machine <f>] [--library <name-or-path>|--no-library] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
              [--preset <name[=V]>]...   # for the job and the shell
 kleya list [--json]
 kleya status [<handle>...] [--json]

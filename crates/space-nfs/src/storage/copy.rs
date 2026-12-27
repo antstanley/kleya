@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     cache::CACHE_DIR,
-    crash::{crash_point, full_disk_point},
+    crash::{crash_point, full_disk_point, slow_copy_point},
     limits::{STORE_COPY_BUFFER_BYTES, STORE_SYNC_THREADS},
 };
 use space_core::{Result, SpaceError};
@@ -114,6 +114,7 @@ impl StoreFiles {
         on_threads(&self.files, |file| {
             let digest = copy_file(&from.join(&file.path), &to.join(&file.path), file, advance)?;
             assert!(file.digest.set(digest).is_ok(), "a file is copied once");
+            slow_copy_point(from);
             crash_point();
             Ok(())
         })?;

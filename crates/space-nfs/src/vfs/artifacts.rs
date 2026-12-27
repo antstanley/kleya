@@ -14,10 +14,15 @@ use space_core::{
         artifact_key, compare_keys, is_removed, is_transient, ArtifactEntry, ArtifactPage,
         ARTIFACTS_DIR,
     },
-    limits::ARTIFACT_KEY_BYTES_MAX,
+    attribute_files::{has_attribute_name, is_attribute_file, ATTRIBUTE_FILE_HEAD_BYTES},
+    limits::{ARTIFACT_HEADS_SECONDS, ARTIFACT_KEY_BYTES_MAX},
     Result,
 };
-use std::collections::{btree_map, BTreeMap};
+use std::{
+    collections::{btree_map, BTreeMap},
+    time::Duration,
+};
+use tokio::time::{timeout_at, Instant};
 
 impl SpaceVfs {
     /// Note for the files in `moved`, which has just been renamed, whether they are published at
@@ -111,8 +116,23 @@ impl SpaceVfs {
         })
     }
 
-    /// List files in `artifacts/` from the first one after the key `after`.
-    pub fn list_artifacts(&self, after: Option<&str>) -> Result<ArtifactPage> {
+    /// Whether macOS keeps the attributes of another file in this one. `false` if its content is
+    /// not here by `until`, and for an empty file: that has no attributes, and can be a user's own.
+    async fn holds_attributes(&self, ino: u64, name: &str, until: Instant) -> bool {
+        if !has_attribute_name(name) {
+            return false;
+        }
+        // Content that is here is read even when the time is over.
+        let head = timeout_at(until, self.read(ino, 0, ATTRIBUTE_FILE_HEAD_BYTES)).await;
+        matches!(head, Ok(Ok(head)) if !head.data.is_empty() && is_attribute_file(name, &head.data))
+    }
+
+    /// List files in `artifacts/` from the first one after the key `after`, without those in which
+    /// macOS keeps attributes.
+    ///
+    /// Reads the database between two awaits, so this needs a thread that may block.
+    pub async fn list_artifacts(&self, after: Option<&str>) -> Result<ArtifactPage> {
+        let heads_until = Instant::now() + Duration::from_secs(ARTIFACT_HEADS_SECONDS);
         let mut page = ArtifactPage::default();
         let view = self.store.view()?;
         let after = after.unwrap_or("");
@@ -141,6 +161,9 @@ impl SpaceVfs {
                     dirs.push((prefix, entries));
                 }
                 FType3::Reg if compare_keys(&key, after).is_gt() => {
+                    if self.holds_attributes(ino, &name, heads_until).await {
+                        continue;
+                    }
                     let published = inode.artifact_published;
                     if !page.push(ArtifactEntry { key, published }) {
                         break;
