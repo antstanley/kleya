@@ -259,7 +259,7 @@ When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a 
 `.spaceignore` at `ws/<ws>/.spaceignore` (seeded with built-in defaults `**/target/`, `**/node_modules/`, `**/.venv/`, `**/__pycache__/`, `**/.pytest_cache/`, `**/*.local`, `**/.env.local`) marks matching subtrees as Slice 4 (`LocalScratch`).
 
 - Slice 4 paths exist inside the lease-holder's encrypted local NVMe upper extent store and remain invisible to snapshot hashing, S3 uploads, and remote read-only observers.
-- By default Slice 4 directories stay in-place inside `kleya-spaced`'s encrypted loopback upper store so tools sensitive to symlink `realpath` resolution (such as Node.js `node_modules`) see canonical paths and all local scratch bytes remain encrypted at rest under `kleya-spaced`'s memory-only key.
+- Slice 4 directories are in place inside `kleya-spaced`'s encrypted loopback upper store, encrypted at rest under its memory-only key. Programs under `kleya space exec` are the exception: pnpm, uv and Cargo keep packages and intermediate build files [unencrypted on the host](09-host-files.md), and Slice 4 then has the links to them.
 - `kleya space scratch path <space>` prints the mounted Space's host-local `<mountpoint>/scratch` directory path, and `kleya space scratch clean <space>` removes temporary entries inside it without affecting replicated workspace slices.
 - Build outputs and datasets are published at `artifacts/<key>`, by a rename or by `kleya space artifact publish`. They are inspected with `kleya space artifact list` and copied out with `kleya space artifact get`.
 
@@ -299,7 +299,7 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 - *Claims lapse with the grant.* **No separate expiry or heartbeat.** An agent whose Node is gone frees its tasks without an operator, at the latest when its grant ends.
 - *Note a claim before it is sent.* **Undo what no program was told of.** A creation that has failed for its program could otherwise block the task until the grant ends. The cost is two transactions of the local store for each claim.
 - *Hold the reply for the Git lock.* **Wait instead of returning `NFS3ERR_JUKEBOX`.** Clients repeat after 4 to 16 s, which is most of `CLAIM_TIMEOUT_SECONDS`.
-- *In-place scratch default.* **Keep Slice 4 directories such as `node_modules/` and `target/` in-place inside the encrypted local upper store and expose `kleya space scratch <path|clean>` for mount-local scratch management.** Node's module resolver resolves symlinks by default and breaks peer-dependency lookup when `node_modules` points outside the project hierarchy, while in-place upper extents preserve memory-key encryption at rest.
+- *Scratch in place, packages on the host.* **Ignored directories stay in the encrypted local upper store, and pnpm, uv and Cargo keep what they install or build in [host files](09-host-files.md).** Writing tens of thousands of files into the mount takes minutes. Each of the three has a setting for this. Kleya moves no directory by itself, because npm and `python -m venv` do not accept a link in its place, and Node.js looks for peer dependencies beside the real path of a package.
 - *Contributions travel in the workspace snapshot.* **No record type of their own.** The lease already gives them a single writer, authority, confirmation and protection from garbage collection.
 - *Contribute every own object.* **Do not work out which ones the branches need.** That takes no Git command and cannot leave out an object that a program was just about to use. The cost is that objects which no branch needs any more are kept until `git gc` deletes them.
 - *Check contributed objects.* **Download and verify them before Git can see them.** Git looks in packs before loose objects, so a writer could otherwise replace a file in the history of others. The cost is that contributions do not hydrate on demand.
@@ -308,4 +308,4 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 
 **Open questions**
 
-- Should `kleya space scratch` add an opt-in `link --unencrypted-host-scratch` helper symlinking individual build directories such as `target/` directly to `/var/tmp/kleya-space/` when compiler `mmap` workloads want to bypass loopback NFS?
+- Should `target/` of Cargo leave the mount too? [A change spec](../../changes/2026-12-26-packages_outside_the_mount.md) proposes it for the intermediate files.

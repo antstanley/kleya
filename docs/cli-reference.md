@@ -744,10 +744,12 @@ Signs commits and checks signatures for Git, which calls it like `ssh-keygen -Y`
 ### `kleya space exec`
 
 ```text
-kleya space exec <NAME> --ws <WS> [--no-watch] [-- <ARGV>...]
+kleya space exec <NAME> --ws <WS> [--no-watch] [--no-host-files] [-- <ARGV>...]
 ```
 
 Runs `<ARGV>...`, or your login shell without it, [in the workspace](spaces.md#programs-in-a-workspace), with the credentials, the author and the commit signing of the Space, and returns its exit code. If the Space is not mounted on this host, it exits `2` and names the command that mounts it. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already. With `--no-watch` a program that has started goes on, and its writes fail. `exec` says on stderr if commits get an [invented author](spaces.md#author-of-commits).
+
+pnpm and uv keep their packages, and Cargo its intermediate build files, [outside the mount](spaces.md#packages-and-build-files-outside-the-mount), unless you or the project have set something else. `--no-host-files` keeps them in the mount. `exec` says on stderr where they are when it creates the directory, and which packages in the mount the next install will delete.
 
 ### `kleya space gc`
 

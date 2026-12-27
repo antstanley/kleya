@@ -164,6 +164,10 @@ pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
 pub const LEASE_STRICT_GRACE_SECONDS: u64 = 120;
 /// Interval at which `kleya space exec` checks its workspace, in seconds.
 pub const EXEC_LEASE_POLL_SECONDS: u64 = 2;
+/// Interval at which it looks for a build that waits for itself, in seconds. It tells of one that
+/// two looks have found.
+pub const EXEC_STUCK_LOOK_SECONDS: u64 = 10;
+const _: () = assert!(EXEC_STUCK_LOOK_SECONDS >= EXEC_LEASE_POLL_SECONDS);
 /// Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace, in seconds.
 pub const EXEC_STOP_GRACE_SECONDS: u64 = 10;
 /// Stale recovery ceiling on `refs/git_lock.sealed` in seconds.
@@ -639,6 +643,15 @@ pub const HOST_FILES_ERROR_CHARS_MAX: usize = 256;
 /// Time in which `status` adds up the sizes of host files, in milliseconds. After that it shows
 /// what it has as a lower bound.
 pub const HOST_FILES_COUNT_TIMEOUT_MS: u64 = 2_000;
+
+/// Settings files of projects that `kleya space exec` reads for one tool. With more, it leaves the
+/// tool alone.
+pub const HOST_FILES_PROJECT_FILES_MAX: usize = 256;
+/// Largest settings file that it reads, in bytes.
+pub const HOST_FILES_SETTINGS_BYTES_MAX: usize = 1_048_576;
+/// Longest time that it looks for settings, in milliseconds. On a new Node the files can have to
+/// come from the bucket first.
+pub const HOST_FILES_LOOK_TIMEOUT_MS: u64 = 10_000;
 
 /// Longest wait for an answer to a request to move the local store, in seconds.
 pub const STORE_MOVE_ANSWER_SECONDS: u64 = 1;
