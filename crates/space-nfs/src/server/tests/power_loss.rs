@@ -110,10 +110,74 @@ fn files(store: &EncryptedLocalStore, dir: u64) -> Files {
 }
 
 /// What the client was told, and what it found after each of its calls.
-struct History {
+struct History<'a> {
+    client: &'a Client,
+    recording: &'a Recording,
     states: Vec<Files>,
     /// Moment, and number of calls that a failure from then on does not take.
     promises: Vec<(usize, usize)>,
+}
+
+impl History<'_> {
+    fn now(&self) -> Files {
+        files(self.client.vfs.store(), self.client.dir)
+    }
+
+    /// Note what the last call has left, and whether its answer was a promise.
+    fn note(&mut self, is_promised: bool) {
+        self.states.push(self.now());
+        if is_promised {
+            let promise = (self.recording.moment(), self.states.len() - 1);
+            self.promises.push(promise);
+        }
+    }
+
+    /// What macOS does to the attributes `name` of a file.
+    async fn set_attributes(&mut self, name: &str, number: usize) {
+        let mut attributes = vec![0; ATTRIBUTES_BYTES];
+        attributes[..4].copy_from_slice(&ATTRIBUTE_MAGIC);
+        attributes[4..12].copy_from_slice(&number.to_be_bytes());
+        let was_of_user = is_of_user(self.now().get(name));
+        self.client.create(name).await;
+        self.note(was_of_user);
+        self.client.write(name, 0, &attributes).await;
+        self.note(false);
+        self.client.commit(name).await;
+        self.note(false);
+    }
+
+    /// Not from the beginning, so that the file begins with zeros for a moment.
+    async fn write(&mut self, name: &str, content: &str) {
+        self.client.create(name).await;
+        self.note(false);
+        self.client.write(name, 4, &content.as_bytes()[4..]).await;
+        self.note(false);
+        self.client.write(name, 0, content.as_bytes()).await;
+        self.note(false);
+        self.client.commit(name).await;
+        self.note(true);
+    }
+
+    /// Write a file, and give it the name `name` then.
+    async fn replace(&mut self, name: &str, content: &str) {
+        self.client.create("new").await;
+        self.note(true);
+        self.client.write("new", 0, content.as_bytes()).await;
+        self.note(false);
+        self.client.rename("new", name).await;
+        self.note(true);
+    }
+
+    async fn remove(&mut self, index: usize) {
+        if let Some((name, content)) = self.now().into_iter().nth(index) {
+            self.client.remove(&name).await;
+            self.note(is_of_user(Some(&content)));
+        }
+    }
+}
+
+fn is_of_user(content: Option<&Vec<u8>>) -> bool {
+    content.is_some_and(|content| content.starts_with(b"user"))
 }
 
 /// Every call that changes something of the user is kept once it is answered. A failure takes
@@ -123,73 +187,34 @@ struct History {
 async fn a_power_failure_takes_attributes_and_nothing_else_that_was_promised() {
     let dir = tempfile::tempdir().unwrap();
     let client = Client::new(dir.path()).await;
-    let store = Arc::clone(client.vfs.store());
-    store.sync().unwrap();
+    client.vfs.store().sync().unwrap();
     let recording = Recording::of_store(dir.path());
-    let now = || files(&store, client.dir);
     let mut dice = Dice::new(5);
     let mut history = History {
-        states: vec![now()],
+        client: &client,
+        recording: &recording,
+        states: vec![Files::new()],
         promises: vec![(0, 0)],
     };
-    let mut attributes = vec![0; ATTRIBUTES_BYTES];
-    attributes[..4].copy_from_slice(&ATTRIBUTE_MAGIC);
+    assert_eq!(history.now(), Files::new());
     for number in 0..CHANGES {
-        let user = [
-            format!("f{}", dice.below(2)),
-            format!("._u{}", dice.below(2)),
-        ];
-        let user = &user[dice.below(2)];
-        let other = format!("._f{}", dice.below(3));
-        let mut note = |is_promised: bool| {
-            history.states.push(now());
-            if is_promised {
-                let promise = (recording.moment(), history.states.len() - 1);
-                history.promises.push(promise);
-            }
-        };
-        attributes[4..12].copy_from_slice(&number.to_be_bytes());
+        // Some files of the user have names of attribute files, and some of those are both in turn.
+        let attributes = format!("._f{}", dice.below(3));
+        let content = format!("user {number}");
         match dice.below(6) {
-            0 | 1 => {
-                let was_of_user = now().get(&other).is_some_and(|it| it.starts_with(b"user"));
-                client.create(&other).await;
-                note(was_of_user);
-                client.write(&other, 0, &attributes).await;
-                note(false);
-                client.commit(&other).await;
-                note(false);
-            }
-            // Not from the beginning, so that the file begins with zeros for a moment.
-            2 | 3 => {
-                let content = format!("user {number}");
-                client.create(user).await;
-                note(false);
-                client.write(user, 4, &content.as_bytes()[4..]).await;
-                note(false);
-                client.write(user, 0, content.as_bytes()).await;
-                note(false);
-                client.commit(user).await;
-                note(true);
-            }
-            // The user's own file gets the name of an attribute file.
-            4 => {
-                let source = format!("source{number}");
-                client.create(&source).await;
-                note(true);
-                client
-                    .write(&source, 0, format!("user {number}").as_bytes())
+            0 | 1 => history.set_attributes(&attributes, number).await,
+            2 => {
+                history
+                    .write(&format!("f{}", dice.below(2)), &content)
                     .await;
-                note(false);
-                client.rename(&source, &other).await;
-                note(true);
             }
-            _ => {
-                let Some((name, content)) = now().into_iter().nth(dice.below(4)) else {
-                    continue;
-                };
-                client.remove(&name).await;
-                note(content.starts_with(b"user"));
+            3 => {
+                history
+                    .write(&format!("._u{}", dice.below(2)), &content)
+                    .await;
             }
+            4 => history.replace(&attributes, &content).await,
+            _ => history.remove(dice.below(4)).await,
         }
     }
     let end = recording.moment();
@@ -203,11 +228,8 @@ async fn a_power_failure_takes_attributes_and_nothing_else_that_was_promised() {
         let kept = history.promises.iter().rev().find(|(at, _)| *at <= moment);
         let kept = kept.unwrap().1;
         let at = history.states[kept..].iter().position(|it| *it == found);
-        assert!(
-            at.is_some(),
-            "a promised change is lost at {moment}: {found:?}"
-        );
-        lost += usize::from(at == Some(0) && history.states.get(kept + 1).is_some());
+        assert!(at.is_some(), "a promise is broken at {moment}: {found:?}");
+        lost += usize::from(at == Some(0) && kept + 1 < history.states.len());
     }
     assert!(lost > 0, "no failure has lost anything");
     // Otherwise the attribute files have been promised, too.

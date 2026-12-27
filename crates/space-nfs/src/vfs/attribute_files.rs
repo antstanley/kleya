@@ -59,19 +59,24 @@ impl SpaceVfs {
     /// Git and `jj` take every file in their directories for one of their own: `git fsck` calls
     /// `refs/heads/._main` a damaged ref, and `jj` fails to read `._` files in its index. Whoever
     /// asks for the name still finds the file.
-    pub(super) fn hides_attribute_files(rel_path: &str) -> bool {
+    fn hides_attribute_files(rel_path: &str) -> bool {
         let rest = rel_path.strip_prefix(REPOSITORY);
         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
-    /// Whether the entry `name` of a directory that [`SpaceVfs::hides_attribute_files`] is hidden.
-    /// If that cannot be told, it is shown.
-    pub(super) fn is_hidden(&self, name: &str, ino: u64) -> bool {
-        let is_hidden = self.store.is_attribute_file(name, ino);
-        is_hidden.unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "a file cannot be read, so that it is listed");
-            false
-        })
+    /// Take the entries out that a listing of the directory `dir_ino` leaves out. One of which it
+    /// cannot be told stays.
+    pub(super) fn hide_attribute_files(&self, dir_ino: u64, entries: &mut BTreeMap<String, u64>) {
+        if !Self::hides_attribute_files(&self.rel_path_for(dir_ino, None)) {
+            return;
+        }
+        entries.retain(|name, ino| {
+            let is_hidden = self.store.is_attribute_file(name, *ino);
+            !is_hidden.unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "a file cannot be read, so that it is listed");
+                false
+            })
+        });
     }
 
     /// The attribute files in a directory at `rel_path` that seems empty, because a listing of it

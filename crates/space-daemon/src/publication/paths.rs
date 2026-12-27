@@ -245,6 +245,28 @@ fn has_only_own(change: &SharedChange<'_>, slice: SharedSlice, dir: &str) -> Res
     Ok(!files.is_empty())
 }
 
+/// Give the file at `source` the name of its conflict copy, `path`.
+fn move_copy(
+    change: &mut SharedChange<'_>,
+    slice: SharedSlice,
+    source: &str,
+    path: &str,
+    is_free: bool,
+) -> Result<Made> {
+    let is_whole = |file: &StoredInode| file.ftype != FType3::Dir && !stays_here(slice, file);
+    if !change.inode(source)?.is_some_and(|file| is_whole(&file)) {
+        return Ok(Made::Changed);
+    }
+    if is_free {
+        // An attribute file can have the name.
+        change.remove(path)?;
+    }
+    // What was written to it since goes with it, and is a change of the copy from now on. A merge
+    // that waits for a quiet moment would store one more copy each time.
+    change.rename(source, path)?;
+    Ok(Made::Yes)
+}
+
 /// Make one change. `source` is the path that a conflict copy had before.
 fn apply_one(
     change: &mut SharedChange<'_>,
@@ -268,19 +290,7 @@ fn apply_one(
         return Ok(Made::Changed);
     }
     if let Some(source) = source {
-        let source = place(source);
-        let is_whole = |file: &StoredInode| file.ftype != FType3::Dir && !stays_here(slice, file);
-        if !change.inode(&source)?.is_some_and(|file| is_whole(&file)) {
-            return Ok(Made::Changed);
-        }
-        if here.is_none() {
-            // An attribute file can have the name.
-            change.remove(&path)?;
-        }
-        // What was written to it since goes with it, and is a change of the copy from now on. A
-        // merge that waits for a quiet moment would store one more copy each time.
-        change.rename(&source, &path)?;
-        return Ok(Made::Yes);
+        return move_copy(change, slice, &place(source), &path, here.is_none());
     }
     match (&here, &item.to) {
         (None, None) => {}

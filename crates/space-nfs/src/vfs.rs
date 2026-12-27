@@ -1340,27 +1340,22 @@ impl SpaceVfs {
         let written_len = payload.len();
         let reported_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
 
-        let mut tx = self
-            .store
-            .begin(Room::Free)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        let before =
-            Self::touches(&tx, &names, &current).map_err(|err| (change_failed(&err), err_wcc))?;
+        let failed = |err: SpaceError| (change_failed(&err), err_wcc);
+        let mut tx = self.store.begin(Room::Free).map_err(failed)?;
+        let before = Self::touches(&tx, &names, &current).map_err(failed)?;
         // Extents that a remote file has are not its content.
-        tx.write_whole(ino, content.as_deref())
-            .map_err(|err| (change_failed(&err), err_wcc))?;
+        tx.write_whole(ino, content.as_deref()).map_err(failed)?;
         let pre_wcc = current.to_fattr3().to_wcc_attr();
 
         if payload.len() != data.len() && offset == 0 {
             tx.truncate_extents(ino, payload.len() as u64)
-                .map_err(|err| (change_failed(&err), err_wcc))?;
+                .map_err(failed)?;
             current.size = payload.len() as u64;
         }
         if offset > current.size {
             Self::cut_extents(&mut tx, &current, offset).map_err(|stat| (stat, err_wcc))?;
         }
-        tx.write_extents(ino, offset, &payload)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
+        tx.write_extents(ino, offset, &payload).map_err(failed)?;
         let end_off = offset.saturating_add(written_len as u64);
         assert!(end_off <= FILE_BYTES_MAX);
         if written_len > 0 && end_off > current.size {
@@ -1373,7 +1368,7 @@ impl SpaceVfs {
         tx.put_inode(&current)
             .and_then(|()| Self::touches(&tx, &names, &current))
             .and_then(|after| self.commit_edit(tx, &names, before.max(after)))
-            .map_err(|err| (change_failed(&err), err_wcc))?;
+            .map_err(failed)?;
 
         Ok(WriteResult {
             file_wcc: WccData {
@@ -2324,11 +2319,8 @@ impl SpaceVfs {
             entries.remove(&claims.name);
             all.push(claims);
         }
-        let hides = Self::hides_attribute_files(&self.rel_path_for(dir_ino, None));
+        self.hide_attribute_files(dir_ino, &mut entries);
         for (name, child_ino) in entries {
-            if hides && self.is_hidden(&name, child_ino) {
-                continue;
-            }
             if let Ok(attr) = self.getattr(child_ino) {
                 all.push(DirEntryItem {
                     ino: child_ino,
