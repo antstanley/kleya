@@ -2,8 +2,15 @@
 
 use crate::{AwsPluginError, Result};
 use aws_sdk_ec2::types as e;
-use kleya_core::model::instance::{InstanceId, InstanceName};
-use node_core::{ProviderNode, ProviderNodeId, ProviderNodeState};
+use kleya_core::model::instance::InstanceId;
+use node_core::{is_node_name, ProviderNode, ProviderNodeId, ProviderNodeState};
+
+/// The `Name` tag of an instance, as it is.
+pub(crate) fn name_tag(instance: &e::Instance) -> Option<&str> {
+    let mut tags = instance.tags().iter();
+    tags.find(|tag| tag.key() == Some("Name"))
+        .and_then(e::Tag::value)
+}
 
 /// Validate management tags and map one EC2 instance to [`ProviderNode`].
 ///
@@ -60,13 +67,8 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         Some(_) | None => ProviderNodeState::Unknown,
     };
 
-    let name = instance
-        .tags()
-        .iter()
-        .find(|t| t.key() == Some("Name"))
-        .and_then(e::Tag::value)
-        .and_then(|v| InstanceName::new(v).ok())
-        .map(|n| n.as_str().to_owned());
+    // Somebody can have renamed it to what `kleya launch` would refuse.
+    let name = name_tag(instance).filter(|name| is_node_name(name));
 
     let summary = instance.instance_type().map(|ty| ty.as_str().to_owned());
 
@@ -74,7 +76,7 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         provider: "aws".into(),
         scope: scope.to_owned(),
         node_id,
-        name,
+        name: name.map(str::to_owned),
         state,
         managed,
         summary,

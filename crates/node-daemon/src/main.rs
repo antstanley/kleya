@@ -7,10 +7,11 @@ use kleya_core::display_text::{escape_panics, EscapedWriter};
 use node_core::{NodeDaemonConfig, NodeReadinessProbe};
 use node_daemon::{
     bus::{run_node_daemon, NodeDaemonOptions},
+    programs,
     storage::read_bounded,
     LOCAL_REVISION,
 };
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -59,6 +60,28 @@ enum Command {
     },
     /// Print the running `kleya-noded` revision and exit.
     Revision,
+    /// Start a program of a session. Only `kleya-noded` itself calls this.
+    #[command(name = programs::ENTER_COMMAND, hide = true)]
+    Enter {
+        /// Control group to enter first.
+        #[arg(long)]
+        group: Option<PathBuf>,
+        /// File that gets the error if the program cannot be started.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// The program and its arguments.
+        #[arg(last = true, required = true)]
+        argv: Vec<OsString>,
+    },
+}
+
+/// The running executable, also after an update has replaced its file.
+const OWN_EXECUTABLE: &str = "/proc/self/exe";
+
+/// The executable through which programs are started, or `None` where that has no use.
+fn helper() -> Option<PathBuf> {
+    let own = PathBuf::from(OWN_EXECUTABLE);
+    (cfg!(target_os = "linux") && own.exists()).then_some(own)
 }
 
 fn default_home() -> PathBuf {
@@ -111,6 +134,7 @@ fn build_options(args: ServeArgs) -> kleya_core::Result<NodeDaemonOptions> {
         kleyad_socket,
         run_dir: args.run_dir,
         system_node: args.system_node,
+        helper: helper(),
     })
 }
 
@@ -129,6 +153,15 @@ fn print_revision() {
 fn main() -> std::process::ExitCode {
     escape_panics(log_writer);
     let cli = Cli::parse();
+    // First, because it becomes a program that must not notice anything of this one.
+    if let Command::Enter {
+        group,
+        report,
+        argv,
+    } = &cli.command
+    {
+        return programs::enter(group.as_deref(), report.as_deref(), argv);
+    }
     if matches!(cli.command, Command::Revision) {
         print_revision();
         return std::process::ExitCode::SUCCESS;

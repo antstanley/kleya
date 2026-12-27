@@ -4,18 +4,18 @@
 //! `kleya-cli` links zero `aws-sdk-s3`, zero `redb`, and zero `space-nfs` crates.
 
 use crate::{
-    bindings::{read_bounded_file, read_private_secret_file, BindingStore},
+    bindings::{read_bounded_file, read_private_secret_file},
     bus::{
         ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
         KleyadBus,
     },
     cap::map_core_error,
     clap_args::{
-        KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceCredsCommand, SpaceDaemonCommand,
-        SpaceScratchCommand, SpaceStoreCommand, SpaceWsCommand,
+        KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceDaemonCommand, SpaceScratchCommand,
+        SpaceStoreCommand, SpaceWsCommand,
     },
     envelope::{print_json_data, print_json_list},
-    output, session,
+    output,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{remote::FRAME_MAX, CapabilityName, Error, ParsedConfig, Result};
@@ -26,7 +26,7 @@ use kleya_ipc::{
 use space_core::{
     access::AccessState,
     crypto::{
-        random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_grant_at,
+        random_bytes, seal_attach_subkeys, sign_space_grant, sign_space_grant_at,
         DecodedKeyEnvelope, HybridSigningKeyPair,
     },
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
@@ -55,6 +55,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod author;
+mod creds;
 pub(crate) mod enter;
 mod exec;
 mod grants;
@@ -75,10 +76,14 @@ mod unmount;
 pub(crate) use access::Change;
 use access::INTERRUPTED;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
+pub(crate) use init::shell_word;
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
+pub(crate) use place::size;
+pub(crate) use quarantine::has_unrestored;
 pub use sign_commit::with_shim_command;
 use start::start_local_space;
+pub(crate) use status::retained_store;
 pub(crate) use unmount::unmount_at;
 
 /// Instance by which a Node knows a capability that has no instances of its own.
@@ -162,7 +167,7 @@ pub async fn run_space(
         SpaceCommand::Scratch { action } => run_space_scratch(action).await,
         SpaceCommand::Artifact { action } => artifact::run(action, cancel).await,
         SpaceCommand::Quarantine { action } => quarantine::run(action, cancel).await,
-        SpaceCommand::Creds { action } => run_space_creds(action, cfg, cancel).await,
+        SpaceCommand::Creds { action } => creds::run(action, cfg, cancel).await,
         SpaceCommand::VerifyCommit { name, rev, json } => {
             run_verify_commit(cfg, &name, &rev, json, cancel).await
         }
@@ -520,67 +525,6 @@ async fn run_space_scratch(action: SpaceScratchCommand) -> Result<i32> {
     Ok(0)
 }
 
-async fn run_space_creds(
-    action: SpaceCredsCommand,
-    cfg: &ParsedConfig,
-    cancel: &CancellationToken,
-) -> Result<i32> {
-    match action {
-        SpaceCredsCommand::Sync {
-            name,
-            presets,
-            persist_s3,
-            node,
-        } => {
-            let mut owner = Owner::open(cfg, &name)?;
-            let preset_refs: Vec<&str> = presets.iter().map(String::as_str).collect();
-            let mut sources = cfg.credentials.clone();
-            sources.extend(owner.config.credential_sources.clone());
-            let bin_dir = resolve_bin_dir(cfg).ok();
-            let (packet, bytes) = session::authorize_presets(
-                &preset_refs,
-                &sources,
-                bin_dir.as_deref(),
-                &format!("space:{name}"),
-                &mut session::consent,
-            )?;
-            // Last, because consent and the login of a source can take long.
-            let current = owner.current(cancel).await?;
-            let sealed = seal_credentials(
-                &current.subkeys.domain_keys,
-                &owner.root.signer,
-                owner.config.space_id,
-                packet.generation,
-                packet.expires,
-                &bytes,
-            )
-            .map_err(map_space_err)?;
-            drop(owner);
-            drop(current);
-            drop(bytes);
-
-            let req = SpaceIpcRequest::InstallCreds {
-                ipc_version: IPC_VERSION_V1,
-                sealed,
-                persist_s3,
-            };
-            let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
-            expect_space_ok(&name, None, resp)?;
-            output::line(format_args!("installed credentials for space '{name}'"))?;
-            Ok(0)
-        }
-        SpaceCredsCommand::Revoke { name, node } => {
-            let req = SpaceIpcRequest::RevokeCreds {
-                ipc_version: IPC_VERSION_V1,
-            };
-            let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
-            expect_space_ok(&name, None, resp)?;
-            output::line(format_args!("revoked credentials for space '{name}'"))?;
-            Ok(0)
-        }
-    }
-}
-
 /// Where a Space is attached.
 #[derive(Clone, Copy)]
 enum AttachHost<'a> {
@@ -890,8 +834,21 @@ pub(crate) enum RemoteUnmount {
 
 /// Names of the Spaces that are configured on this host, in order.
 pub(crate) fn configured_spaces() -> Result<Vec<SpaceName>> {
+    configured_in(&spaces_config_dir()?)
+}
+
+/// [`configured_spaces`] for a command that creates nothing, also not their directory.
+pub(crate) fn configured_spaces_here() -> Result<Vec<SpaceName>> {
+    let dir = spaces_config_path()?;
+    if dir.try_exists()? {
+        return configured_in(&dir);
+    }
+    Ok(Vec::new())
+}
+
+fn configured_in(dir: &Path) -> Result<Vec<SpaceName>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(spaces_config_dir()?)? {
+    for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_none_or(|kind| kind != "json") {
             continue;
@@ -1033,7 +990,7 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
 }
 
 /// Decode and validate the reply of a Space on a Node.
-fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
+pub(crate) fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
     let invalid = || invalid_reply("the Node's kleya-spaced", "SpaceIpcResponse");
     let raw = B64.decode(payload_b64).map_err(|_| invalid())?;
     let reply: SpaceIpcResponse = serde_json::from_slice(&raw).map_err(|_| invalid())?;
@@ -1121,21 +1078,6 @@ async fn invoke_spaced_worker(
     }
     serde_json::from_slice(&out_bytes)
         .map_err(|_| invalid_reply("kleya-spaced worker", "WorkerResponse"))
-}
-
-async fn dispatch_space_request(
-    cfg: &ParsedConfig,
-    space_name: &str,
-    node: Option<&str>,
-    req: &SpaceIpcRequest,
-    cancel: &CancellationToken,
-) -> Result<SpaceIpcResponse> {
-    if let Some(handle) = node {
-        let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
-        send_remote_space_ipc(cfg, &binding, space_name, req, cancel).await
-    } else {
-        send_local_space_ipc(space_name, req).await
-    }
 }
 
 /// Have the daemon store every edit of a workspace. An interrupt ends only the wait for that.
@@ -1243,6 +1185,12 @@ fn find_trusted_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
 }
 
 fn spaces_config_dir() -> Result<PathBuf> {
+    let dir = spaces_config_path()?;
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn spaces_config_path() -> Result<PathBuf> {
     let dir = if let Some(override_dir) =
         std::env::var_os("KLEYA_SPACES_DIR").filter(|v| !v.is_empty())
     {
@@ -1256,7 +1204,6 @@ fn spaces_config_dir() -> Result<PathBuf> {
             })?;
         home.join(".config/kleya/spaces")
     };
-    ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -1270,6 +1217,11 @@ pub(crate) fn any_space_configured() -> bool {
     })
 }
 
+/// Where a Space is mounted on this host if nothing else is said.
+pub(crate) fn usual_mountpoint(name: &SpaceName) -> Option<PathBuf> {
+    default_mountpoint(name).ok()
+}
+
 fn default_mountpoint(name: &SpaceName) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -1280,7 +1232,7 @@ fn default_mountpoint(name: &SpaceName) -> Result<PathBuf> {
     Ok(home.join("space").join(name.as_str()))
 }
 
-fn now_unix() -> Result<u64> {
+pub(crate) fn now_unix() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Io(io::Error::other("system clock unavailable")))?
@@ -1468,7 +1420,7 @@ async fn confirm_on_terminal(question: String, cancel: &CancellationToken) -> Re
     Err(Error::UserAborted)
 }
 
-fn utc(unix: u64) -> String {
+pub(crate) fn utc(unix: u64) -> String {
     let time = i64::try_from(unix)
         .ok()
         .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());

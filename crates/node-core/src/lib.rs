@@ -8,9 +8,11 @@
 #![allow(clippy::module_name_repetitions)]
 
 pub mod document;
+pub mod health;
 pub mod library;
 pub mod provider;
 pub mod replay;
+pub mod shortage;
 pub mod wire;
 
 pub use document::{
@@ -18,12 +20,13 @@ pub use document::{
     TerminalAdapter,
 };
 pub use provider::{
-    decode_rpc_line, encode_rpc_line, ArtifactTarget, NodeKind, NodeLaunchSpec, NodeProviderInfo,
-    NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
-    ProviderNodeState, ReleaseArtifact, ARTIFACT_URL_BYTES_MAX, NODE_DISK_GIB_MAX,
+    decode_rpc_line, encode_rpc_line, is_node_name, ArtifactTarget, NodeKind, NodeLaunchSpec,
+    NodeProviderInfo, NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode,
+    ProviderNodeId, ProviderNodeState, ReleaseArtifact, ARTIFACT_URL_BYTES_MAX, NODE_DISK_GIB_MAX,
     NODE_PROVIDER_PROTOCOL, RELEASE_ARTIFACTS_MAX,
 };
 pub use replay::{OpReplayRing, OP_RING_CAPACITY};
+pub use shortage::{MemoryShortage, ShortageScope};
 pub use wire::{
     NodeDaemonConfig, NodeFrame, NodeReadinessProbe, NodeRequest, Payload, StreamRole, Sum,
     TerminalSize, NODE_ALPN, STREAM_ROLE_FETCH, STREAM_ROLE_INPUT, STREAM_ROLE_JOB,
