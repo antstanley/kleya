@@ -72,7 +72,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 >
 > ## What `use` never does
 >
-> - **Overwrite something of the user.** A skill, a server or a file of the same name that Kleya did not write is the conflict `exists`, also if it is equal and also with `--force`. A directory with the name of a skill of the Library is one too, even if it holds no `SKILL.md`. The one exception is what a script of a skill leaves behind: a directory with nothing but `__pycache__` directories, and in a project the `.gitignore` of Kleya. The whole `use` is then refused, and the message names the item, its path and `--harness`.
+> - **Overwrite something of the user.** A skill, a server or a file of the same name that Kleya did not write is the conflict `exists`, also if it is equal and also with `--force`. A directory with the name of a skill of the Library is one too, even if it holds no `SKILL.md`. A conflict refuses the whole `use`, and the message names the item, its path and `--harness`. What a script of a skill left behind is no conflict: a directory with nothing but `__pycache__` directories, and in a project the `.gitignore` of Kleya.
 > - **Act on a default.** `default_library` is for `kleya launch`. `use` always needs a name.
 > - **Approve something in a harness.** Where a harness asks whether it may trust a folder or start a server, the operator answers. stderr says which harness will ask.
 > - **Install a harness, a runtime or a server,** or start one.
@@ -86,11 +86,11 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 > | `~/.config/kleya/in-use/projects/<id>/` | Set of a project. `<id>` is 16 random bytes as hex, made at the first `use` and kept until `use --none` |
 > | `~/.config/kleya/in-use/run/` | What `kleya library run` gives to a harness |
 >
-> Each set has the ownership record, the journal and the stored contents of the [Library page](../../nodes/specs/06-library.md#attach), and `originals/`. The record also has the path from which the Library was read, the harnesses, and the real directory of each harness, and for a project its real path, device and inode. `in-use/` has a `.gitignore` with `*`, because `~/.config` is a repository for some operators and `originals/` can hold secrets. Directories have mode `0700` and files `0600`, or `0700` for programs. The places are the same on Linux and macOS.
+> Each set has the ownership record, the journal and the stored contents of the [Library page](../../nodes/specs/06-library.md#attach), `originals/`, and an empty directory in which servers with a secret start. The record also has the path from which the Library was read, the harnesses, and the real directory of each harness, and for a project its real path, device and inode. `in-use/` has a `.gitignore` with `*`, because `~/.config` is a repository for some operators and `originals/` can hold secrets. Directories have mode `0700` and files `0600`, or `0700` for programs. The places are the same on Linux and macOS.
 >
 > **Lock.** Every command that reads or changes a set holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The lock leaves no file and ends with the process. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change. So does one on a file system without such locks. `use` asks its question about secrets before it takes the lock. Afterwards it compares everything again, and what has changed meanwhile counts. `run` holds the lock only until the harness starts. `start-server` takes none, because the record is replaced atomically.
 >
-> `kleya-noded` takes the lock of its home directory after its own, so a Node and an operator who share an account exclude each other. It does so only for a request about a Library and to finish an interrupted change of one. If it does not get the lock in the same time, that request fails and every other goes on. Where the file system has no such lock, it works without it.
+> For a request about a Library, `kleya-noded` takes the lock of its home directory too, before its own, so a Node and an operator who share an account exclude each other. If it does not get it in the same time, the request fails. Before any other request it finishes an interrupted change only if the lock is free, so that no program waits for a `use`. Where the file system has no such lock, it works without it.
 >
 > **Interruption.** The rules for [interrupted changes](../../nodes/specs/06-library.md#interrupted-changes) hold. The next `use` or `status` of the same place completes the change or undoes it. SIGINT before the first write changes nothing. After it, the change is completed first. A failed write, such as on a full disk, leads back to the state before. If there is no room for that either, the journal and the originals stay, the command says so (`74`), and the next one goes on from there.
 >
@@ -120,7 +120,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 >
 > **Variables.** `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIRO_HOME` and `XDG_CONFIG_HOME` (for `opencode`) move the directory of a harness. `use` follows the value in its own environment, prints it, and records it. A value that is not an absolute path, and the variables of `omp` (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE` and `PI_PROFILE`), are the conflict `machine`. Project files do not depend on these variables.
 >
-> If a variable or a link leads elsewhere at a later command, `status` reports `drifted` and names both directories. The next `use` removes the items from the recorded directory and installs them in the new one. `use --none` works on the recorded one.
+> If a variable or a link leads elsewhere at a later command, `status` reports `drifted` and names both directories. The next `use` removes the items from the recorded directory and installs them in the new one. For a link that leads elsewhere, it needs `--follow-links` again. `use --none` works on the recorded directory.
 >
 > ## A machine that is also a Node
 >
@@ -175,7 +175,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 > |---|---|
 > | A server of the project has the name of a server of the user | That of the project counts in `codex`, `opencode`, `grok` and `omp`, and by its documentation in `kiro`. For `antigravity` it is not known. Claude Code loads both, because each belongs to its plugin |
 > | A skill of the project has the name of a skill of the user with other contents, and the set covers `claude-code` | Conflict `hidden`: Claude Code would use the one of the user |
-> | The same in another harness | Allowed. Codex offers both. In `opencode`, `omp`, `antigravity` and `kiro`, one hides the other |
+> | The same in another harness | Allowed. Codex and OMP offer both. In `opencode`, `antigravity` and `kiro`, that of the project counts. For `grok` it is not known |
 > | Another project file of a harness has a server of the same name, such as `opencode.json` in the root | Conflict `exists` |
 >
 > The plugin directory of a project is called `kleya-project`. A Library with a skill of that name is refused for a project (`2`).
@@ -255,6 +255,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 > | `--force` | Only for what Kleya wrote | Same |
 > | Links, moved directories | Refused | Followed with `--follow-links`, or as the variables say |
 > | Bytes of a configuration file after removal | Layout can differ | As before, if nobody else changed the file |
+> | A write of a harness between the last look and the rename | Lost | Kept, where the file system can exchange two files |
 > | Credentials | In memory of `kleya-noded`, until an end | Read at each start, as long as the set is in use |
 > | Projects | No | Yes |
 > | `default_library` | At a launch | No effect |
@@ -335,7 +336,7 @@ Current text:
 
 Becomes:
 
-> Then it takes the lock that also protects the machine settings, and after it the [lock of the home directory](../../cli/specs/04-local-library.md#state), which `kleya library use` takes too:
+> Then it takes the [lock of the home directory](../../cli/specs/04-local-library.md#state), which `kleya library use` takes too, and after it the lock that also protects the machine settings:
 
 ### `.specs/nodes/specs/06-library.md` → Outside the scope (Modify)
 
@@ -578,12 +579,16 @@ After the bullets on a Library:
 
 > - Verify `kleya library use`, a change to another Library and `--none` for a user and a project on homes that have settings of every harness. After `--none`, all files have the bytes, mode, extended attributes and names from before. Cover a file without a last newline, JSON on one line, a byte order mark, and a file that a harness changed in between, whose new values stay.
 > - Verify that `use` starts no `kleyad`, reads no cloud setting and ignores `default_library`, in a home directory without any file of Kleya.
-> - Let every step of `use` and of `--none` fail as on a full disk, and end the process at every step, as for a Node. Run two `use` at once, and one beside a `kleya-noded` with the same home directory. The result is one of the two sets and no loss.
-> - Verify links to a directory and to a file with and without `--follow-links`, each variable that moves a directory, and a variable or link that leads elsewhere at the next command. Verify a second hard link, and on macOS an access list and names that differ only by case.
+> - Let every step of `use` and of `--none` fail as on a full disk, and end the process at every step, as for a Node. Run two `use` at once, and one beside a `kleya-noded` with the same home directory. The result is one of the two sets and no loss. While a `use` waits for an answer or for the lock, `kleya node exec` on this machine works.
+> - Let a second program write a configuration file right before and right after the exchange, during `use` and `use --none`. Its values are in the file at the end, also after `LIBRARY_MERGE_ATTEMPTS_MAX` such writes. Do the same on a file system that cannot exchange files, with the write before the last look.
+> - Verify that a cache which a script left in the directory of a skill stops neither a change between two Libraries and back nor a `use` after `--none`, and is not in `git status`.
+> - Verify links to a directory and to a file with and without `--follow-links`, each variable that moves a directory, and a variable or link that leads elsewhere at the next command. Cover `~/.claude/skills` as a link to `~/.agents/skills`, a relative value, and a link in a project, which is refused with every option. Verify a second hard link, and on macOS an access list and names that differ only by case.
 > - Verify that no file of a project set appears in `git status` or `jj status` at any step, in a Git worktree, a colocated `jj` repository, one without colocation, and a secondary workspace of each. Cover a `.gitignore` of the team that includes the path, `snapshot.auto-track = "all()"`, and a `.gitignore` of OpenCode that exists before `use` or files of OpenCode that exist at `--none`.
-> - Verify the conflict `tracked` for a path in the index, in a commit of another branch, in one that only `jj` keeps, and in one fetched after `use`. After a switch to a branch that has the file, `use --none --force` leaves that file alone. A search that ends too late, or without `git`, refuses the `use`.
-> - Verify that two projects and the user have different sets at once, that a moved project keeps its set, and that a home directory, a mounted Space and a local copy are refused as a project.
-> - Verify that a secret is in no file, argument, log or output, and that a server gets it at each start only as the permission says. A changed command, argument, variable or plugin file gets none before a new answer. Without a terminal `use` changes nothing.
+> - Verify the conflict `tracked` for a path in the index, in a commit of another branch, in one that only `jj` keeps, and in one fetched after `use`. After a switch to a branch that has the file, `use --none --force` leaves that file alone. Cover a path that only a merged and deleted branch had, one that differs by case on macOS, another file in the directory of a skill, and a shallow clone. A search that ends too late, one without `git`, and one in a clone without old trees refuse the `use`. The search contacts no host, runs no `core.fsmonitor` program and adds no operation to `jj`.
+> - Run `jj status` in a loop beside `use --project`. No file of the set is tracked at the end, or the change is undone.
+> - Verify that two projects and the user have different sets at once, that a moved project keeps its set, that a new project at the old path and a copy of the project do not get it, and that a home directory, a mounted Space and a local copy are refused as a project.
+> - Verify that a secret is in no file, argument, log or output, and that a server gets it at each start only as the permission says. A changed command, argument, variable or plugin file gets none before a new answer. Without a terminal `use` changes nothing. In a directory with a package of the same name and version in `node_modules` and an `.npmrc`, a server with a secret starts neither that package nor asks that registry.
+> - Verify that a literal that begins with `!` is refused for a project where OMP would run it, and that `use` writes `.agents/skills/` only for a harness that reads it.
 > - Check project files, `run` and `start-server` with the real harnesses in `tools/library-harness-check`.
 
 ---
@@ -677,9 +682,9 @@ The [quick start of the Library guide](../../docs/library.md) will begin with th
 
 Each pull request is complete by itself and has its tests, user documentation and packaged skill.
 
-1. **Move the store.** `crates/node-daemon/src/library/` moves to the new crate `crates/library-store`, with the lock of the home directory and without any other change of behaviour. The tests move along.
-2. **The user** (step 1 of the request): `use`, `use --none` and `status` for this machine. Servers with a credential are left out with exit `1`.
-3. **Projects** (step 2 of the request): `--project`.
+1. **Move the store.** `crates/node-daemon/src/library/` moves to the new crate `crates/library-store`, with the lock of the home directory and without any other change of behaviour. The tests move along, and so does the example `attach_library` of `kleya-cli`, with which `tools/library-harness-check` works.
+2. **The user** (step 1 of the request): `use`, `use --none` and `status` for this machine, with links, variables, originals and the exchange of files. Servers with a credential are left out with exit `1`. This is useful without the later pull requests: every skill and every server without a secret is there for all harnesses of the user.
+3. **Projects** (step 2 of the request): `--project`, the places in a project, the ignore files, the search of the history, and the causes `tracked` and `hidden`.
 4. **`kleya library run`,** for servers without a credential.
 5. **Credentials.** `start-server`, the question, and credentials in `run`.
 
@@ -690,14 +695,16 @@ Pull request 5 needs the digest of a server's definition and the list of servers
 References are to `feat/library-kiro` at `11ddbac`.
 
 - **Store.** `LibraryStore::open`, `attach`, `detach` and `status` in `crates/node-daemon/src/library/mod.rs:49-208` already take a home and a state directory. What ties them to the daemon is `crate::{invalid, failure}`, `storage::private_dir`, and `RemoteMachine` in `attach` and `check_machine`. `private_dir` moves along. In place of `RemoteMachine`, the store gets what `node-core::library::machine` reads from it, and `check_machine` stays in `node-daemon`.
-- **Lock.** `crates/node-daemon/src/session.rs:560-585` holds `machine.lock` around every use of the store. The home lock goes into `library-store`, on a descriptor of the directory that `Tree::open` (`tree.rs:108`) opens. A `kleya-noded` from before pull request 1 does not take it; `use` on such a machine is protected only by the second look before each rename.
+- **Lock.** `crates/node-daemon/src/session.rs:560-585` holds `machine.lock` around every use of the store. The home lock goes into `library-store`, on a descriptor of the directory that `Tree::open` (`tree.rs:108`) opens. `with_machine_store` also serves `exec` and jobs, and calls `library::recover` for each of them. Requests about a Library take the home lock before `machine.lock`. The others only try it, without waiting, if there is a journal of a Library, and go on without the recovery if it is taken. A `kleya-noded` from before pull request 1 does not take it; `use` on such a machine is protected only by the second look before each rename.
 - **Places.** `HarnessId::skills_directory`, `servers_file` and `directory_variables` (`crates/node-core/src/library/harness/mod.rs:135-172`) get a scope, user or project. The places stay pure data. `library-store` opens one `Tree` for each real directory, so that following a link once does not weaken the rule against links below it.
+- **Shared skills.** `render` (`mod.rs`) always writes `.agents/skills`. It gets the scope and the harnesses of the set, and does so always only for a Node.
 - **Skill directories.** Today the store looks at files only: a directory of the user with the name of a skill and without `SKILL.md` receives the files of the Library, and keeps them apart correctly at removal. The conflict `exists` for such a directory is new, and holds only for `use`, so that attached Nodes do not change.
 - **Attributes.** `Tree::write` (`tree.rs:187`) replaces a file by a new one. On Linux, `fgetxattr` and `fsetxattr` of `rustix` copy the attributes. On macOS, `fclonefileat` makes a copy with attributes and access list, whose contents are then replaced.
-- **`.gitignore`.** It is created with `O_EXCL` and one `write`, not through the temporary file, because nothing hides that yet. Lines are appended to an existing one with one `write` and removed through the temporary file, which the lines name.
-- **Tracked paths.** `git ls-files` for the index, then `git --git-dir <store> rev-list --all -1 -- <paths>`. The store is what `git rev-parse --git-common-dir` or, without `.git`, `jj git root` prints. `refs/jj/keep/` covers the commits that only `jj` keeps. `kleya-cli` runs the programs and passes the result to `library-store`.
+- **Exchange.** `renameat_with` of `rustix` with `RenameFlags::EXCHANGE`, which is `RENAME_EXCHANGE` on Linux and `RENAME_SWAP` on macOS. The file that comes out is under the temporary name. It is removed only after it was compared with what was merged. `EINVAL`, `ENOSYS` and `ENOTSUP` lead to the rename of today. If the process ends between the exchange and the comparison, `recover` finds the file under the temporary name. It must compare it before `remove_leftover` deletes it, and the journal therefore has the digest of what was merged.
+- **`.gitignore`.** A new one is written completely in the directory of the repository (`git rev-parse --absolute-git-dir`, or `.jj`), which neither Git nor `jj` looks at, and gets its name with `linkat`. An empty or half-written one can be recorded by a `jj` that runs at that moment, and then stays tracked. If the two are on different file systems, it is created with `O_EXCL` and one `write`, and the look at the end finds what went wrong. Lines are appended to an existing one with one `write` and removed through the temporary file, which the lines name.
+- **Tracked paths.** `git ls-files` for the index, then `git --git-dir <store> rev-list --all --full-history -1 -- <paths>`. Without `--full-history`, Git leaves out a path that only a merged branch had. A path is `:(top,literal)<path>`, on macOS with `icase`. The store is what `git rev-parse --git-common-dir` or, without `.git`, `jj --ignore-working-copy git root` prints. Without that option, `jj` first records the working copy. `refs/jj/keep/` covers the commits that only `jj` keeps, also that of the working copy, for which `jj --ignore-working-copy file list` takes the place of the index. Every `git` runs with `-c core.fsmonitor=false`, because `ls-files` otherwise starts the program that the configuration of the repository names, with `GIT_NO_LAZY_FETCH=1`, `GIT_TERMINAL_PROMPT=0` and `GIT_OPTIONAL_LOCKS=0`, and without the variables `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` and `GIT_INDEX_FILE`. `kleya-cli` runs the programs and passes the result to `library-store`.
 - **Refusal in a Space.** `crates/kleya-cli/src/library/mounts.rs` finds mounted Spaces. A local copy is found by its `.kleya/copy-id`.
-- **Status.** `crates/kleya-cli/src/library/status.rs` and `nodes.rs` ask Nodes only. The local part runs first and needs no bus.
+- **Status.** `crates/kleya-cli/src/library/status.rs` and `nodes.rs` ask Nodes only. The local part runs first and needs no bus. `BindingStore::open_existing` says whether a Node is paired and creates nothing, unlike `open_default`, which `Nodes::paired` uses.
 - **Repository pages.** `AGENTS.md` (crate map, invariants), `ONBOARDING.md` and `CONTRIBUTING.md` say 15 crates and change to 16 with pull request 1. So do `.mutants.toml`, whose paths name `crates/node-daemon/src/library`, and the release check of crate versions. The six programs stay six.
 
 ### What was measured
@@ -717,6 +724,13 @@ On Linux (arm64) with Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6 and 2.
 | `git switch` to such a branch | The file is replaced by that of the branch, and is gone after switching back |
 | Search for tracked paths in this repository (1,168 commits) | 0.26 seconds |
 | `flock` on a directory | A second process is refused until the first closes it |
+| `rev-list` for a path that only a merged and deleted branch had | Not found. Found with `--full-history` |
+| `rev-list` in a clone with `--filter=tree:0` and `GIT_NO_LAZY_FETCH=1` | Ends with `128`. With `--filter=blob:none` it works |
+| `git ls-files` with a program in `core.fsmonitor` | The program runs |
+| `jj git root` in a changed working copy | Records an operation. With `--ignore-working-copy` it does not |
+| `jj status` between the creation and the writing of a `.gitignore` | `jj` tracks the `.gitignore` from then on |
+| `npx -y <name>@<version>` in a directory that has this version in `node_modules` | The program in the directory runs, without a request to the registry |
+| Exchange of two files on XFS | Works |
 
 Project servers were started from the places in the table of projects for Claude Code, Codex, OpenCode 1 and 2, Grok and OMP, with a server of the same name in the user configuration. Claude Code needs another plugin name for the project than for the user, or the plugin of the user counts. Codex does not find the root of a `jj` repository without `.git`.
 
@@ -724,21 +738,25 @@ Project servers were started from the places in the table of projects for Claude
 
 - Nothing was run on macOS: `fclonefileat`, access lists, `flock` on a directory, the Keychain at the start of a server.
 - Kiro was not run. Antigravity started no project server without a login.
-- With `PI_CODING_AGENT_DIR` set, OMP found the user's skills in the new directory, but its list did not show the user's servers there. Pull request 2 has to explain this or make the variable a conflict.
-- The precedence of equal skill names outside Claude Code and Codex, and `.agents/skills/` in OMP from a subdirectory, come from documentation.
+- With `PI_CODING_AGENT_DIR` set, OMP found the user's skills in the new directory, but its list did not show the user's servers there, although its source reads `mcp.json` in that directory. Until somebody has explained this, the variable is a conflict.
+- That OMP starts the servers in the project files of Codex and OpenCode comes from its documentation and source.
+- The precedence of equal skill names outside Claude Code and Codex, and `.agents/skills/` in OMP from a subdirectory, come from documentation. So does `.grok/skills/`.
 - What a running harness notices comes from documentation.
 - Grok's `--plugin-dir` needs a login to check, and OMP's did not start a server in the one session that was tried. `run` leaves both out.
 
 ### Sources for harness behaviour
 
-- Claude Code: `code.claude.com/docs/en/` pages `mcp`, `skills`, `plugins/loading`, `cli-reference`
-- Codex: `learn.chatgpt.com/docs/` pages `config-file/config-basic`, `config-file/config-reference`, `build-skills`, `extend/mcp`
-- OpenCode: `opencode.ai/docs/config`, `opencode.ai/docs/skills`
-- Grok Build: `docs.grok.com/build/features/` pages `mcp-servers`, `skills-plugins-marketplaces`, and `docs.grok.com/build/settings/reference`
-- Antigravity: `antigravity.google/docs/customization-discovery`, `antigravity.google/docs/mcp`
-- Kiro: `kiro.dev/docs/` pages `mcp/configuration`, `skills`, `configuration`
-- OMP: `mcp-config.md`, `skills.md` and `environment-variables.md` in the documentation of version 19.8.14
+Read on 2026-12-27.
+
+- Claude Code: `code.claude.com/docs/en/` pages `mcp`, `skills`, `plugins/loading`, `worktrees`, `cli-reference`, `env-vars`
+- Codex: `learn.chatgpt.com/docs/` pages `config-file/config-basic`, `config-file/config-advanced`, `config-file/config-reference`, `build-skills`, `extend/mcp`
+- OpenCode 2: `opencode.ai/docs/` pages `config`, `skills`, `cli/commands`. OpenCode 1: `config/paths.ts`, `config/config.ts` and `skill/index.ts` in the source of version 1.19.6, for `OPENCODE_CONFIG_DIR` and the `.gitignore`
+- Grok Build: `docs.grok.com/build/features/` pages `mcp-servers`, `skills-plugins-marketplaces`, `docs.grok.com/build/settings/reference`, and `docs.grok.com/build/agents-window/skills`, which compares the directories that each surface reads
+- Antigravity: `antigravity.google/docs/` pages `customization-discovery`, `mcp`, `workspace-trust`
+- Kiro: `kiro.dev/docs/` pages `mcp/configuration`, `skills`, `configuration`, `permissions`
+- OMP: `mcp-config.md`, `skills.md` and `environment-variables.md` in the documentation of version 19.8.14, and `discovery/builtin.ts`, `discovery/codex.ts` and `discovery/opencode.ts` in its source
 - `jj`: `docs.jj-vcs.dev/latest/working-copy`
+- npm: `docs.npmjs.com/cli/v11/commands/npm-exec` and `docs.npmjs.com/cli/v11/configuring-npm/npmrc`
 
 ---
 
@@ -770,6 +788,9 @@ Project servers were started from the places in the table of projects for Claude
 
 Each has a recommendation, which the blocks above follow.
 
+- *Start a server with a secret outside the project?* It protects the secret from a cloned repository. A server that looks for the project in its directory instead of asking the harness then does not find it. **Recommendation:** yes. An option in `library.toml` that names the directory of the project can follow if a real server needs it.
+- *Does Grok ask before it starts the servers of a project, and does it find `.grok/skills/` of a set?* The documentation names a question only for hooks. **Recommendation:** find out with `tools/library-harness-check` in pull request 3, and correct the table.
+- *Which server does Antigravity CLI use if user and project have one of the same name?* The documentation says it for skills and agents only. **Recommendation:** name it as untested in the Library guide until somebody has checked it with a login.
 - *Files in the project, or only `kleya library run`?* With `jj`, a commit that is fetched later can still make a file of Kleya part of a change, and only `run` excludes that. But `run` serves two harnesses completely and one in part. **Recommendation:** files, with `run` beside them.
 - *Follow links without an option?* It would save a step for everyone whose settings are in a repository. **Recommendation:** no. `--follow-links` is needed once for each set, and shows the operator which repository changes.
 - *Set aside an item of the user that has the same name, and bring it back at `--none`?* **Recommendation:** no, refuse. An item that is set aside looks lost, and is lost if the state directory is deleted.
