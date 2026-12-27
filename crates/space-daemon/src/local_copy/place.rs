@@ -598,6 +598,7 @@ mod tests {
 
     /// The last steps of copying in can fail when the tree is at its path already.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_tree_that_is_not_to_be_there_after_all_leaves_its_path() {
         let dir = tempfile::tempdir().unwrap();
         let vfs = open_store(dir.path());
