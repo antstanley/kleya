@@ -1,8 +1,8 @@
 //! `kleya space unmount`, and what an unmounted Space has left on its host.
 
 use super::{
-    confirm_on_terminal, map_space_ipc_error, send_local_space_ipc, start_local_space,
-    status::retained_store,
+    confirm_on_terminal, local_copy::left_copy, map_space_ipc_error, send_local_space_ipc,
+    start_local_space, status::retained_store,
 };
 use crate::{
     bus::{ask_space, is_invalid_reply},
@@ -212,7 +212,9 @@ pub(super) async fn run_discard(
         Ok(_) => true,
         Err(err) => is_invalid_reply(err),
     };
-    if !is_running && matches!(retained_store(space), Ok(None)) {
+    let has_nothing =
+        matches!(retained_store(space), Ok(None)) && matches!(left_copy(space), Ok(None));
+    if !is_running && has_nothing {
         return Err(Error::InstanceNotFound {
             name: format!("local store of space '{space}'"),
             region: "this host".into(),
@@ -220,6 +222,14 @@ pub(super) async fn run_discard(
     }
     if !yes {
         let question = discard_question(space, status.ok().as_ref(), options);
+        let of_copy = left_copy(space).ok().flatten().map(|copy| {
+            format!(
+                " The files of the local copy at '{}' are deleted too, also those that are stored \
+                 nowhere else.",
+                copy.path.display()
+            )
+        });
+        let question = question + of_copy.as_deref().unwrap_or_default();
         confirm_on_terminal(question, cancel).await?;
     }
     if !is_running {

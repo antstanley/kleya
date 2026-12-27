@@ -1,7 +1,11 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
 use super::{
-    grants::describe_access, map_space_ipc_error, send_local_space_ipc, unmount::hint_each, utc,
+    grants::describe_access,
+    local_copy::{self, left_copy},
+    map_space_ipc_error, send_local_space_ipc,
+    unmount::hint_each,
+    utc,
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
@@ -13,9 +17,9 @@ use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, HydrationStatus, LocalStoreRecord, SharedPublicationStatus, SpaceGrant,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability,
-        WorkspaceName,
+        DurabilityStatus, HydrationStatus, LocalCopyRecord, LocalCopyStatus, LocalStoreRecord,
+        SharedPublicationStatus, SpaceGrant, SpaceId, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        UnpublishedArea, WorkspaceDurability, WorkspaceName,
     },
 };
 use std::io;
@@ -39,8 +43,12 @@ pub(super) async fn run_status(space: &SpaceName, json: bool) -> Result<i32> {
         Ok(status) => print_status(space, status, json),
         Err(err) if is_invalid_reply(&err) => Err(err),
         Err(err) => {
-            let record = retained_store(space)?.ok_or(err)?;
-            print_store(space, &record, json)
+            let kept = KeptHere {
+                store: retained_store(space)?,
+                copy: left_copy(space)?,
+            };
+            let space_id = kept.space_id().ok_or(err)?;
+            print_kept(space, space_id, &kept, json)
         }
     }
 }
@@ -54,31 +62,53 @@ const fn unflushed_edits(flushed: bool) -> &'static str {
     }
 }
 
-fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Result<i32> {
+/// What a Space has on this host while no daemon runs.
+struct KeptHere {
+    store: Option<LocalStoreRecord>,
+    copy: Option<LocalCopyRecord>,
+}
+
+impl KeptHere {
+    fn space_id(&self) -> Option<SpaceId> {
+        let of_store = self.store.as_ref().map(|store| store.space_id);
+        of_store.or_else(|| self.copy.as_ref().map(|copy| copy.space_id))
+    }
+}
+
+fn print_kept(space: &SpaceName, space_id: SpaceId, kept: &KeptHere, json: bool) -> Result<i32> {
+    let flushed = kept.store.as_ref().map(|store| store.flushed);
+    let copy = kept.copy.as_ref().map(LocalCopyStatus::of_left);
     if json {
         print_json_data(&serde_json::json!({
             "space_name": space,
-            "space_id": record.space_id,
+            "space_id": space_id,
             "daemon_running": false,
             "mounted": false,
             "mountpoint": null,
             "leased_workspaces": [],
             "online_peers": 0,
-            "store_retained": true,
-            "store_flushed": record.flushed,
+            "store_retained": flushed.is_some(),
+            "store_flushed": flushed,
             "durability": null,
             "hydration": null,
             "grant": null,
             "stuck_mount": null,
             "lost_writes": null,
+            "copy": copy,
         }))?;
-    } else {
-        output::line(format_args!(
-            "space={space} id={} mounted=false mountpoint=- peers=0 leased=0 store=retained \
-             unflushed_edits={}",
-            record.space_id,
-            unflushed_edits(record.flushed)
-        ))?;
+        return Ok(0);
+    }
+    let store = flushed.map_or_else(String::new, |flushed| {
+        format!(
+            " store=retained unflushed_edits={}",
+            unflushed_edits(flushed)
+        )
+    });
+    output::line(format_args!(
+        "space={space} id={space_id} mounted=false mountpoint=- peers=0 leased=0{store}"
+    ))?;
+    for line in copy.iter().flat_map(local_copy::lines) {
+        output::line(line)?;
     }
     Ok(0)
 }
@@ -118,6 +148,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         grant,
         stuck_mount,
         lost_writes,
+        copy,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -147,6 +178,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
             "grant": grant.as_deref().map(grant_json),
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
+            "copy": copy,
         }))?;
         return Ok(0);
     }
@@ -166,6 +198,9 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
     ))?;
     if let Some(grant) = grant {
         output::line(grant_line(&grant))?;
+    }
+    for line in copy.iter().flat_map(|copy| local_copy::lines(copy)) {
+        output::line(line)?;
     }
     if let Some(durability) = durability {
         print_durability(&durability)?;

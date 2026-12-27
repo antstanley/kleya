@@ -64,6 +64,7 @@ pub(crate) mod enter;
 mod exec;
 mod grants;
 mod init;
+mod local_copy;
 mod lost_record;
 mod node_access;
 mod owner;
@@ -76,6 +77,7 @@ mod unmount;
 pub(crate) use access::Change;
 use access::INTERRUPTED;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
+use local_copy::{Asked, Followed};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub use sign_commit::with_shim_command;
@@ -107,6 +109,7 @@ pub async fn run_space(
             name,
             mountpoint,
             ws,
+            copy,
             lease_mode,
             site,
         } => {
@@ -116,10 +119,29 @@ pub async fn run_space(
                 None => default_mountpoint(&space_cfg.space_name)?,
             };
             let ws_name = ws.as_deref().map(parse_ws_name).transpose()?;
-            let mode = map_lease_mode(lease_mode);
-            mount_local_space(cfg, &name, &mp, ws_name, mode, site, cancel).await?;
+            // A host that gives up a mount may not be able to tell for long that it lost a lease.
+            let usual = if copy {
+                LeaseModeArg::Strict
+            } else {
+                LeaseModeArg::Optimistic
+            };
+            let mode = map_lease_mode(lease_mode.unwrap_or(usual));
+            let form = Form {
+                mountpoint: &mp,
+                copy,
+            };
+            let mounted = mount_local_space(cfg, &name, form, ws_name, mode, site, cancel);
+            if mounted.await? == Followed::Interrupted {
+                return Ok(INTERRUPTED);
+            }
+            let done = if copy {
+                "copied space"
+            } else {
+                "mounted space"
+            };
+            let preposition = if copy { "to" } else { "at" };
             output::line(format_args!(
-                "mounted space '{}' at {}",
+                "{done} '{}' {preposition} {}",
                 space_cfg.space_name,
                 mp.display()
             ))?;
@@ -144,7 +166,7 @@ pub async fn run_space(
         SpaceCommand::Status { name, json } => {
             status::run_status(&parse_space_name(&name)?, json).await
         }
-        SpaceCommand::Ws { action } => run_space_ws(action, cancel).await,
+        SpaceCommand::Ws { action } => run_space_ws(cfg, action, cancel).await,
         SpaceCommand::Attach {
             name,
             node,
@@ -152,6 +174,7 @@ pub async fn run_space(
             shared_write,
             mountpoint,
             no_mount,
+            copy,
             lease_mode,
             grant_ttl_hours,
             site,
@@ -159,6 +182,7 @@ pub async fn run_space(
             let options = |scope| AttachOptions {
                 mountpoint,
                 headless: no_mount,
+                copy,
                 scope,
                 lease_mode: Some(map_lease_mode(lease_mode)),
                 grant_ttl_hours,
@@ -409,7 +433,11 @@ fn mint_worker_authority(
     Ok(authority)
 }
 
-async fn run_space_ws(action: SpaceWsCommand, cancel: &CancellationToken) -> Result<i32> {
+async fn run_space_ws(
+    cfg: &ParsedConfig,
+    action: SpaceWsCommand,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     match action {
         SpaceWsCommand::Attach {
             name,
@@ -430,6 +458,15 @@ async fn run_space_ws(action: SpaceWsCommand, cancel: &CancellationToken) -> Res
             )
             .await?;
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
+            let asked = Asked {
+                cfg,
+                host: AttachHost::Local,
+                space: &space_name,
+                cancel,
+            };
+            if asked.follow_if_copied(&ws_name).await? == Followed::Interrupted {
+                return Ok(INTERRUPTED);
+            }
             output::line(format_args!(
                 "attached workspace '{ws_name}' in space '{space_name}'"
             ))?;
@@ -594,6 +631,8 @@ pub(crate) struct AttachOptions {
     pub(crate) mountpoint: Option<String>,
     /// Attach without a mount.
     pub(crate) headless: bool,
+    /// Copy workspaces to the host instead of mounting the Space.
+    pub(crate) copy: bool,
     /// What the grant allows, and the workspace to attach.
     pub(crate) scope: Scope,
     /// `None` leaves a held workspace in its mode, and attaches another as `strict`.
@@ -609,6 +648,7 @@ impl AttachOptions {
         Self {
             mountpoint: None,
             headless: false,
+            copy: false,
             scope,
             lease_mode: None,
             grant_ttl_hours: GRANT_TTL_HOURS,
@@ -623,31 +663,51 @@ fn local_site(flag: Option<SiteLabel>, config: &SpaceConfig) -> Option<SiteLabel
     flag.or_else(configured)
 }
 
-/// Mount a Space on this host, for which `kleya-spaced` is started if it does not run.
+/// How this host gets the files of a Space, and where.
+#[derive(Clone, Copy)]
+struct Form<'a> {
+    mountpoint: &'a Path,
+    copy: bool,
+}
+
+/// Mount a Space on this host, or copy a workspace of it, for which `kleya-spaced` is started if it does not run.
 async fn mount_local_space(
     cfg: &ParsedConfig,
     name: &str,
-    mountpoint: &Path,
+    form: Form<'_>,
     workspace: Option<WorkspaceName>,
     lease_mode: LeaseMode,
     site: Option<SiteLabel>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Followed> {
     let mut owner = Owner::open(cfg, name)?;
     // The daemon has another working directory. It creates the mountpoint itself, because only it
     // can tell whether an earlier mount there still has a server.
-    let mountpoint = std::path::absolute(mountpoint)?;
+    let mountpoint = std::path::absolute(form.mountpoint)?;
+    let scope = match (form.copy, workspace.clone()) {
+        (true, Some(workspace)) => Scope::of_copy(workspace),
+        (_, workspace) => Scope::of_owner(workspace),
+    };
     let options = AttachOptions {
         mountpoint: Some(mountpoint.display().to_string()),
         headless: false,
-        scope: Scope::of_owner(workspace),
+        copy: form.copy,
+        scope,
         lease_mode: Some(lease_mode),
         grant_ttl_hours: GRANT_TTL_HOURS,
         site: local_site(site, &owner.config),
     };
-    attach_space(cfg, &mut owner, AttachHost::Local, &options, cancel)
-        .await
-        .map(drop)
+    attach_space(cfg, &mut owner, AttachHost::Local, &options, cancel).await?;
+    let asked = Asked {
+        cfg,
+        host: AttachHost::Local,
+        space: &owner.config.space_name,
+        cancel,
+    };
+    match workspace.filter(|_| form.copy) {
+        Some(workspace) => asked.follow(&workspace).await,
+        None => Ok(Followed::There),
+    }
 }
 
 /// Read the access record, sign a grant that takes account of it, and send grant and keys.
@@ -686,8 +746,10 @@ async fn attach_space(
             AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
         };
         check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
-        if matches!(host, AttachHost::Local) {
-            check_can_mount_here(&name, &enrolled)?;
+        match host {
+            _ if options.copy => check_can_copy(&name, host, &enrolled)?,
+            AttachHost::Local => check_can_mount_here(&name, &enrolled)?,
+            AttachHost::Node(_) => {}
         }
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
@@ -807,6 +869,35 @@ fn check_can_mount_here(space: &SpaceName, enrolled: &SpaceIpcResponse) -> Resul
     })
 }
 
+/// Refuse to sign a grant for a local copy that the daemon of `host` does not know how to make. It
+/// says whether it can mount since the version that can.
+fn check_can_copy(
+    space: &SpaceName,
+    host: AttachHost<'_>,
+    enrolled: &SpaceIpcResponse,
+) -> Result<()> {
+    let is_old = matches!(
+        enrolled,
+        SpaceIpcResponse::EnrollInfo {
+            mount_support: None,
+            ..
+        }
+    );
+    if !is_old {
+        return Ok(());
+    }
+    let update = match host {
+        AttachHost::Local => format!("`kleya update` and `kleya space unmount {space}`"),
+        AttachHost::Node(binding) => format!("`kleya node update {}`", binding.host_id),
+    };
+    Err(Error::ConfigInvalid {
+        reason: format!(
+            "the kleya-spaced that serves space '{space}' is older than this kleya and makes no \
+             local copies; run {update}, and repeat the command"
+        ),
+    })
+}
+
 /// Ask the local daemon of a Space for its keys, and start it if it does not answer.
 async fn enroll_local_space(
     cfg: &ParsedConfig,
@@ -920,7 +1011,7 @@ fn build_attach_grant_request(
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
         mountpoint: options.mountpoint.clone(),
         headless: options.headless,
-        copy: false,
+        copy: options.copy,
         workspace: options.scope.attached().cloned(),
         lease_mode: options.lease_mode,
     };
@@ -1212,6 +1303,7 @@ async fn flush_workspace(
         }
     };
     expect_space_ok(space.as_str(), Some(workspace.as_str()), answer)?;
+    local_copy::warn_of_left_out(space, workspace).await;
     output::line(format_args!(
         "flushed workspace '{workspace}' in space '{space}'"
     ))?;
@@ -1270,6 +1362,14 @@ async fn mounted_space_root(name: &str) -> Result<PathBuf> {
             mountpoint: Some(mp),
             ..
         } => Ok(PathBuf::from(mp)),
+        SpaceIpcResponse::Status {
+            copy: Some(copy), ..
+        } if copy.state.is_in_use() => Err(Error::ConfigInvalid {
+            reason: format!(
+                "this command needs a host that mounts space '{space_name}', and this one has a \
+                 local copy of it"
+            ),
+        }),
         SpaceIpcResponse::Status { .. } => Err(Error::ConfigInvalid {
             reason: format!(
                 "space '{space_name}' is not mounted; run: kleya space mount {space_name}"
@@ -1280,6 +1380,24 @@ async fn mounted_space_root(name: &str) -> Result<PathBuf> {
         }
         _ => Err(Error::Io(io::Error::other("unexpected status reply"))),
     }
+}
+
+/// Fail unless this host mounts the Space or has a local copy of it.
+async fn check_has_files(name: &str) -> Result<()> {
+    let space = parse_space_name(name)?;
+    let request = SpaceIpcRequest::Status {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let answer = send_local_space_ipc(space.as_str(), &request).await;
+    if let Ok(SpaceIpcResponse::Status {
+        copy: Some(copy), ..
+    }) = answer
+    {
+        if copy.state.is_in_use() {
+            return Ok(());
+        }
+    }
+    mounted_space_root(name).await.map(drop)
 }
 
 fn find_trusted_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
@@ -1749,6 +1867,7 @@ mod tests {
         let options = AttachOptions {
             mountpoint: Some("/home/dev/space/demo".into()),
             headless: false,
+            copy: false,
             scope: Scope::to_enter(None, false)?,
             lease_mode: Some(LeaseMode::Strict),
             grant_ttl_hours: 12,
