@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 442" width="860" height="442" class="kleya-svg" role="img" aria-label="Post-quantum enrollment and pairing handshake on kleya/core/1 between Controller kleyad and Node kleyad: controller dials kleya/core/1; Node replies with revision and Hello; controller generates an ephemeral ML-KEM-768 keypair and 32-byte challenge (optionally sealing a 32-byte secret via its kleya-node provider plugin) and sends Challenge; Node optionally decrypts the secret via its kleya-enroll helper, encapsulates ML-KEM-768, signs the 4,403-byte transcript with ML-DSA-65, derives keys via BLAKE3-XOF, and replies Proof; controller verifies signature, fingerprint or secret, and tag, persists HostBinding, and sends Commit; Node verifies Commit, persists HostBinding, and replies Paired.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 442" width="860" height="442" class="kleya-svg" role="img" aria-label="Post-quantum enrollment and pairing handshake on kleya/core/1 between Controller kleyad and Node kleyad: controller dials kleya/core/1; Node replies with revision and Hello; controller generates an ephemeral ML-KEM-768 keypair and 32-byte challenge (optionally sealing a 32-byte secret via its kleya-node provider plugin) and sends Challenge; Node optionally decrypts the secret via its kleya-enroll helper, encapsulates ML-KEM-768, signs the 4,439-byte transcript with ML-DSA-65, derives keys via BLAKE3-XOF, and replies Proof; controller verifies signature, fingerprint or secret, and tag, persists HostBinding, and sends Commit; Node verifies Commit, persists HostBinding, and replies Paired.">
   <defs>
     <style>
       .kleya-svg {
@@ -91,7 +91,7 @@
   <!-- Node local work (clean accent bar, right-aligned beside Node lifeline) -->
   <line x1="690" y1="228" x2="690" y2="276" class="k-line-core" stroke-width="2"/>
   <text x="680" y="241" text-anchor="end" class="k-sans k-muted" font-size="10">Secret mode: spawn <tspan class="k-mono">kleya-enroll-&lt;p&gt;</tspan> (IMDSv2 + KMS decrypt)</text>
-  <text x="680" y="257" text-anchor="end" class="k-sans k-ink" font-size="10.5">Encapsulate <tspan class="k-mono k-core-text">ML-KEM-768</tspan> · sign 4,403 B transcript (<tspan class="k-mono k-core-text">ML-DSA-65</tspan>)</text>
+  <text x="680" y="257" text-anchor="end" class="k-sans k-ink" font-size="10.5">Encapsulate <tspan class="k-mono k-core-text">ML-KEM-768</tspan> · sign 4,439 B transcript (<tspan class="k-mono k-core-text">ML-DSA-65</tspan>)</text>
   <text x="680" y="273" text-anchor="end" class="k-sans k-muted" font-size="10">Derive <tspan class="k-mono">pairing_key</tspan>, <tspan class="k-mono">node_proof_key</tspan>, <tspan class="k-mono">ack_key</tspan> via <tspan class="k-mono">BLAKE3-XOF</tspan></text>
 
   <!-- Step 4: Proof -->

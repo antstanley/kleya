@@ -1,10 +1,22 @@
 # Troubleshooting
 
-Practical diagnosis and recovery steps for the most common `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya-node-aws` issues.
+Search this page for the text of the message that you got: most headings are the messages themselves. The [exit code](cli-reference.md#exit-codes) also tells you what kind of problem it is.
 
-Run any command with `-v` (debug) or `-vv` (trace) — or set `RUST_LOG=debug` — to inspect structured diagnostics on stderr without polluting stdout.
+These come up most often:
 
-## Daemon and Unix socket paths (`SUN_LEN` fallback)
+| What you see | Go to |
+|---|---|
+| A Node does not answer | [Node did not answer](#node--did-not-answer-within-30-s-exit-74) |
+| A launch fails, or the Node is not ready | [Exit `8` and `6`](#bootstrap-readiness-timeout-exit-8-or-launch-wait-timeout-exit-6), [`secret enrollment needs`](#secret-enrollment-needs--exit-2), [no capacity or quota](#no-capacity-exit-71-or-quota-reached-exit-72) |
+| After an update, a Node has another version | [Revision mismatch](#revision-mismatch-between-kleya-and-kleya-noded-exit-74) |
+| `the AWS login has expired` for a Space | [Nothing complete from its bucket](#nothing-complete-from-its-bucket-since-) |
+| A Space cannot be mounted | [Mounting a Space](#mounting-a-space-macos-and-linux) |
+| A Space is not there any more | [A Space is no longer mounted](#a-space-is-no-longer-mounted) |
+| A workspace is read-only, or exit `75` | [Another machine has your workspace](#exit-code-75-leasefenced-recovery) |
+
+For more detail, repeat the command with `-v` or `-vv`. The messages go to stderr.
+
+## `kleyad` and its sockets
 
 ### `local kleyad did not become ready` or unreachable `kleyad.sock` (exit `74`)
 
@@ -13,12 +25,12 @@ Run any command with `-v` (debug) or `-vv` (trace) — or set `RUST_LOG=debug` �
    kleya daemon status
    kleya config show
    ```
-2. Verify `kleyad` exists in `capabilities.bin_dir` (defaults to the canonical parent directory of `kleya`, fallback `~/.local/bin`) and satisfies trusted binary permissions (see below).
-3. Test starting `kleyad` in the foreground to see stderr logs directly:
+2. Look whether `kleyad` is in the same directory as `kleya`, or in the `bin_dir` of the configuration, and whether it passes the [trust checks](#trusted-bin_dir-and-plugin-permission-errors).
+3. Start `kleyad` by hand to see its messages:
    ```bash
    kleyad -v serve
    ```
-4. If an older daemon is stuck after a rebuild or manual swap, stop it cleanly:
+4. If an older `kleyad` still runs, stop it:
    ```bash
    kleya daemon stop
    ```
@@ -242,7 +254,7 @@ The command is pinned to another account by `--account` or `account_id`. Choose 
 
 ### KMS / IAM preflight failures (exit `2` or `70`)
 
-With `enrollment_key_arn` and `instance_profile_arn` in the configuration, `kleya-node-aws` checks both before a launch:
+These concern only a key and a profile of your own, with `enrollment_key_arn` and `instance_profile_arn` in the configuration. Without them, run `kleya node provider setup aws`. The checks before a launch are:
 - **Account or region mismatch:** The KMS key ARN must match `arn:<partition>:kms:<region>:<account>:key/<id>` for the active STS caller account and target region.
 - **Key spec / usage:** The KMS key must be enabled, `SYMMETRIC_DEFAULT`, and `ENCRYPT_DECRYPT`.
 - **Instance profile:** Must match `arn:<partition>:iam::<account>:instance-profile/...` and attach **exactly one** IAM role.
@@ -381,26 +393,30 @@ When testing or running Nodes on a private network without public iroh discovery
 KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 ```
 
-## Loopback NFSv3 mount tips (macOS & Linux)
+## Mounting a Space (macOS and Linux)
 
 ### Linux (`mount -t nfs`)
 
 - **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
-- **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges. It also runs `sudo -n tee /sys/fs/nfs/<DEVICE>/shutdown` before it removes a mount by force, so that no program keeps waiting for it. Without the right to do that, it tells you if one [still does](#programs-or-sync-hang-after-a-space-was-unmounted-by-force).
+- **Non-root passwordless sudo:** `kleya-spaced` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If this fails with `a password is required`, allow your user to run `mount` and `umount` without a password. It also runs `sudo -n tee /sys/fs/nfs/<DEVICE>/shutdown` before it removes a mount by force, so that no program keeps waiting for it. Without the right to do that, it tells you if one [still does](#programs-or-sync-hang-after-a-space-was-unmounted-by-force).
 - **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` removes that mount and [goes on with your edits](spaces.md#what-stays-on-a-host). If it fails with `an earlier mount of space '<NAME>' is still at ...`, or because a program still answers at the address of its server, run the command that the message names and mount again.
 
 ### macOS (`mount_nfs`)
 
-- macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
-- Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
+- You need not install anything: macOS has what a mount needs.
+- Spotlight does not index a Space, and the Finder does not show it as a disk.
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
-- **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
+- **Reading a file fails with an I/O error after 15 seconds:** This machine does not have the file yet, and reaches neither the bucket nor a host that has it. Restore the connection and repeat it. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
+
+### `No such file or directory` for a Space (exit `74`)
+
+If `kleya space status <NAME>` prints only `io: No such file or directory (os error 2)`, this machine does not know a Space of that name. Look for `<NAME>.json` in `~/.config/kleya/spaces/`, and check the name.
 
 ### `this machine cannot mount a Space`
 
 `kleya space mount` exits with status 2 and signs no grant if a mount can never succeed on this Linux machine. The message gives the reason:
 
-- **`the host does not allow CAP_SYS_ADMIN`** or **`Operation not permitted`:** you are in a container or a user namespace. Mount the Space on its host instead.
+- **`the host does not allow CAP_SYS_ADMIN`** or **`Operation not permitted`:** you are in a container or a user namespace. Mount the Space on its host instead. There is also a [local copy](spaces.md#a-node-that-cannot-mount-a-local-copy), which is a preview for tests.
 - **`the host does not allow new privileges (NoNewPrivs)`:** `kleya-spaced` was started from a sandbox, in which `sudo` does not work. Start it from an ordinary shell.
 - **`Protocol not supported`:** the kernel has no NFSv3 client. Some distributions have it in a separate package of kernel modules.
 
@@ -533,7 +549,7 @@ To have everything in `target/` again, set `target-dir = "target"` under `[build
 
 ## Exit code `75` (`LeaseFenced`) recovery
 
-Exit code **`75`** (`Error::LeaseFenced`) means that this host may not write to a Space workspace any more. `kleya space status <SPACE>` says why:
+**Exit code `75` means that another machine has taken over your workspace, or that this one could not reach the bucket for too long.** This host may not write to the workspace any more. Your edits are kept. `kleya space status <SPACE>` says why:
 
 - **`paused`:** The workspace is in `strict` mode and could not check its lease in S3 for **120 seconds**. It is read-only, and your edits stay on this host. Restore the connection to S3. The workspace is writable again within about 20 seconds, without a new attach, unless another host has taken it. Then start the program again that `kleya space exec` has stopped. If this happens often, attach the workspace with `--lease-mode optimistic`.
 - **`fenced`:** Another host has taken over the workspace (`--takeover`). Follow the steps below.
@@ -901,5 +917,5 @@ If a command exits `74` with `the earlier state is not back yet`, or every `kley
 - **`release … does not contain, or lists no digest for: …` (exit `74`):** The release has no archive for a binary installed in `bin_dir`, so nothing was replaced. The named binaries speak one protocol revision with `kleya`, and a partial update would leave them unable to work together. Wait for a complete release or name another with `--version`. If you no longer want the binary, delete it from `bin_dir` and run `kleya update` again.
 - **`Replaced: … Not replaced: …` (exit `74`):** Replacing the binaries stopped part way, for example because a directory is in the place of one. Remove the cause given at the start of the message and run `kleya update` again. It replaces only what is not yet at the new version. `kleya` is replaced last, so `kleya --version` shows the old release until then.
 - **`… cannot be updated: trusted …` (exit `74`):** A binary in `bin_dir`, or the directory itself, fails the [trust checks](#trusted-bin_dir-and-plugin-permission-errors), so it was not run to learn its version, and nothing was replaced. Fix its permissions or delete it.
-- **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary. If the release notes ask for it, peers cannot fetch from a mounted Space until you do, and read from S3 instead.
-- **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready. On a Node, run `sudo systemctl restart kleyad` instead.
+- **`kleya-spaced` is marked `stage-only`:** This is no error. A Space that is mounted goes on with the old `kleya-spaced`, so that your programs are not interrupted. Unmount it and mount it again to use the new one. If the release notes ask for it, peers cannot fetch from a mounted Space until you do, and read from S3 instead.
+- **The old `kleyad` still runs after `kleya update`:** It stays while something uses it, such as a mounted Space. Run `kleya daemon stop` when you are ready. On a Node, run `sudo systemctl restart kleyad` instead.

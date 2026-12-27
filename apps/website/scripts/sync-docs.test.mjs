@@ -160,6 +160,15 @@ describe("renderSyncedDoc", () => {
     assert.doesNotMatch(rendered, /\n# Nodes Guide\n/);
     assert.match(rendered, /See \[Spaces\]\(\/guides\/spaces\/\)\./);
   });
+
+  it("puts the guides of the capabilities first, in the order of the home page", () => {
+    const guides = Object.values(DOC_MAP).filter(({ dest }) => dest.startsWith("guides/"));
+    guides.sort((a, b) => a.order - b.order);
+    assert.deepEqual(
+      guides.slice(0, 3).map(({ route }) => route),
+      ["/guides/nodes/", "/guides/spaces/", "/guides/library/"],
+    );
+  });
 });
 
 describe("inlineDiagramSvgs", () => {

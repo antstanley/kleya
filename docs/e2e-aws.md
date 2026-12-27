@@ -1,10 +1,12 @@
 # Live AWS E2E Checks (`kleya-node-aws`)
 
-This page documents opt-in verification of `kleya-node-aws` against a live AWS sandbox account (and its Floci emulator counterpart). Live AWS checks are **never** run in automated CI; run them only against a dedicated sandbox account, never production.
+This page is for people who work on Kleya. You do not need it to use Kleya. It lists checks of the AWS plugin that somebody runs by hand, against an emulator on your own machine or against a real AWS account.
+
+**The checks in a real account cost money, and they make and delete resources.** Use an account that is only for tests, and never one with anything that you need. CI does not run them.
 
 ## Emulator check (Floci)
 
-`crates/kleya-node-aws/tests/floci_node_lifecycle.rs` exercises EC2 Node launch, encrypted root EBS mappings, zero-ingress `kleya-service` security groups, `describe`, `list`, `find-by-nonce`, `terminate` (including refusal to terminate unmanaged instances), two setups in a row, with and without a Space, and a teardown with the way back, against [Floci](https://floci.io/):
+[Floci](https://floci.io/) imitates AWS on your own machine, so this check needs Docker and no account. `crates/kleya-node-aws/tests/floci_node_lifecycle.rs` launches a Node, looks at its disk and its security group, finds it again, and ends it. It also checks that Kleya does not end an instance that it did not launch, runs the setup twice, with and without a Space, and then removes it and sets it up again:
 
 ```bash
 docker run -d --rm --name kleya-floci -p 4566:4566 \
@@ -18,7 +20,7 @@ AWS_REGION=eu-west-1 \
 
 ## Live AWS IAM permissions
 
-[AWS Setup](aws-setup.md#permissions) has one policy each for setting up, tearing down and launching. Use exactly these in the checks below, with a principal for each, so that a right that is missing there shows.
+[AWS Setup](aws-setup.md#permissions) has one policy each for setting up, for tearing down and for launching. Use exactly these in the checks below, each with a user or role of its own. A right that is missing there then shows.
 
 ## Setup and secret enrollment
 
@@ -266,16 +268,16 @@ s3() { aws --profile admin --region $other s3api "$@"; }
 ## Manual live smoke procedure
 
 1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"`. With a `kleya` that is not a release, also [name binaries of the same commit](nodes.md#binaries-on-first-boot).
-2. Verify dry-run resolution without provisioning:
+2. Look at the plan, which starts nothing:
    ```bash
    kleya --region eu-west-1 launch --name e2e-smoke --enrollment fingerprint --dry-run
    ```
-3. Launch, enroll (automatic `secret` or manual `fingerprint`), run an exec check, copy a file, and terminate:
+3. Launch a Node, run a command and copy a file. The Node needs [a setup](aws-setup.md) in this region.
    ```bash
    kleya launch --name e2e-smoke --wait-bootstrap
    kleya list
    kleya node exec e2e-smoke -- uname -a
-   kleya terminate e2e-smoke --yes
+   kleya node copy e2e-smoke :/etc/os-release ./os-release
    ```
    `kleya launch --wait-bootstrap` must return `0` on the first boot, without a reboot of the Node. Check this on Amazon Linux 2023 before each release: no automated test covers the file modes of a real first boot.
 
@@ -314,6 +316,10 @@ s3() { aws --profile admin --region $other s3api "$@"; }
    kleya terminate e2e-b --yes
    ```
    On a Mac, repeat the first `kleya node harness` after an update of `kleya`. macOS then wants to ask whether the new version may read the item, and without a terminal the command must exit `10` and send nothing.
+7. The sections below use this Node too. End it after them:
+   ```bash
+   kleya terminate e2e-smoke --yes
+   ```
 
 ## Manual `kleyad` update and rollback
 
@@ -376,7 +382,7 @@ The command exits `74` and ends with `rolled back`. `kleya node exec e2e-smoke -
 
 ## Orphan cleanup
 
-If an interrupted check leaves an EC2 instance behind, inspect Kleya-managed instances in the target region:
+A check that was interrupted can leave an EC2 instance behind, which costs money. This lists all instances of Kleya in the region:
 
 ```bash
 aws ec2 describe-instances \
@@ -386,4 +392,4 @@ aws ec2 describe-instances \
   --output table
 ```
 
-Terminate stale test instances with `kleya terminate <name>` (or `aws ec2 terminate-instances`). The zero-ingress `kleya-service` security group can stay for the next run. `kleya node provider teardown aws` [removes the setup](aws-setup.md#remove-everything).
+End each one that you do not need with `kleya terminate <name>`, or with `aws ec2 terminate-instances`. The security group `kleya-service` can stay: it costs nothing, and the next launch uses it again. `kleya node provider teardown aws` [removes the setup](aws-setup.md#remove-everything).

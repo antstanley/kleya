@@ -1,7 +1,8 @@
 /*
  * Kleya documentation visual identity.
  * Palette harmonized with obsidian slate, drafting paper, and warm orange
- * functional accents. Every foreground/background pair meets WCAG AA (4.5:1+)
+ * functional accents. The capabilities have a color of their own: blue for Nodes,
+ * green for Spaces and yellow for Library. Every foreground/background pair meets WCAG AA (4.5:1+)
  * across both themes.
  */
 
@@ -59,6 +60,7 @@
   --kleya-diagram-bg: #f8fafc;
   --kleya-hl-nodes-rgb: 59, 130, 246;
   --kleya-hl-spaces-rgb: 34, 197, 94;
+  --kleya-hl-library-rgb: 204, 168, 0;
   --kleya-hl-orange-rgb: 249, 115, 22;
   --kleya-hl-edge: 0.82;
   --kleya-hl-mid-a: 0.48;
@@ -95,6 +97,7 @@
   --kleya-diagram-bg: #ffffff;
   --kleya-hl-nodes-rgb: 125, 211, 252;
   --kleya-hl-spaces-rgb: 130, 255, 173;
+  --kleya-hl-library-rgb: 253, 224, 71;
   --kleya-hl-orange-rgb: 253, 186, 116;
   --kleya-hl-edge: 0.95;
   --kleya-hl-mid-a: 0.55;
@@ -433,19 +436,18 @@ html[data-has-hero] .main-frame {
   text-decoration: underline;
 }
 
-/* Two-card Nodes & Spaces row */
+/* Nodes, Spaces and Library cards: three equal columns, or one column on a narrow screen */
 .kleya-feature-grid {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem;
   margin-top: 100px;
 }
 
 @media (min-width: 44rem) {
   .kleya-feature-grid {
-    flex-direction: row;
-    justify-content: space-around;
-    align-items: stretch;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: clamp(1.75rem, 4vw, 3.5rem);
   }
 }
 
@@ -454,17 +456,13 @@ html[data-has-hero] .main-frame {
   flex-direction: column;
   gap: 0.75rem;
   min-width: 0;
+  /* Starlight puts a margin above every sibling, which would lower the second and third card. */
+  margin: 0;
   padding: 0;
   border: 0;
   background: transparent;
   color: inherit;
   text-decoration: none;
-}
-
-@media (min-width: 44rem) {
-  .kleya-feature-card {
-    flex: 0 1 40%;
-  }
 }
 
 .kleya-feature-card:focus-visible {
@@ -559,6 +557,32 @@ html[data-has-hero] .main-frame {
     );
 }
 
+.kleya-feature-card h3.kleya-heading-library::before {
+  border-radius: 0.74em 0.4em 0.78em 0.34em / 0.42em 0.76em 0.36em 0.74em;
+  background:
+    linear-gradient(
+      106deg,
+      rgba(var(--kleya-hl-library-rgb), 0) 0.9%,
+      rgba(var(--kleya-hl-library-rgb), var(--kleya-hl-edge)) 3.2%,
+      rgba(var(--kleya-hl-library-rgb), var(--kleya-hl-mid-a)) 8%,
+      rgba(var(--kleya-hl-library-rgb), var(--kleya-hl-mid-b)) 91%,
+      rgba(var(--kleya-hl-library-rgb), var(--kleya-hl-end)) 96%,
+      rgba(var(--kleya-hl-library-rgb), 0) 99%
+    ),
+    linear-gradient(
+      182deg,
+      rgba(var(--kleya-hl-library-rgb), 0) 0%,
+      rgba(var(--kleya-hl-library-rgb), var(--kleya-hl-wash)) 12%,
+      rgba(var(--kleya-hl-library-rgb), 0) 24%
+    ),
+    linear-gradient(
+      2deg,
+      rgba(var(--kleya-hl-library-rgb), 0) 0%,
+      rgba(var(--kleya-hl-library-rgb), var(--kleya-hl-wash)) 10%,
+      rgba(var(--kleya-hl-library-rgb), 0) 22%
+    );
+}
+
 @keyframes kleya-highlight-swipe {
   from {
     clip-path: inset(0 100% 0 0);
@@ -568,7 +592,9 @@ html[data-has-hero] .main-frame {
   }
 }
 
-/* Sidebar active item highlighter mark (blue for Nodes, green for Spaces, orange for others) */
+/* Sidebar active item highlighter mark (blue for Nodes, green for Spaces,
+ * yellow for Library, orange for others). The mark itself, bold text and aria-current also show
+ * which page is open, so the color is never the only sign. */
 #starlight__sidebar {
   --sl-color-text-accent: transparent;
 }
@@ -593,6 +619,10 @@ html[data-has-hero] .main-frame {
 
 #starlight__sidebar a[aria-current="page"][href="/guides/spaces/"] {
   --kleya-sidebar-hl-rgb: var(--kleya-hl-spaces-rgb);
+}
+
+#starlight__sidebar a[aria-current="page"][href="/guides/library/"] {
+  --kleya-sidebar-hl-rgb: var(--kleya-hl-library-rgb);
 }
 
 #starlight__sidebar a[aria-current="page"] > span {
