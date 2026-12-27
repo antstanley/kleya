@@ -225,7 +225,8 @@ async fn a_library_comes_after_the_machine_settings_and_before_the_job() {
         .await;
     // What the servers lack is a warning. stdout is what scripts expect.
     assert_eq!(run.code, Some(0), "{:?}", run.lines);
-    assert_eq!(run.stdout, format!("{READY}{CONNECT}"));
+    let connect = format!("connect with:{}\n", &desk.command("connect new")[1..]);
+    assert_eq!(run.stdout, format!("{READY}{connect}"));
     assert_eq!(desk.kinds(), ["configure", "library-attach", "apply"]);
     let expected = [
         LAUNCHED,

@@ -867,14 +867,12 @@ async fn a_launch_names_the_steps_after_the_last_one_that_was_done() {
         let (out, asked) = node.launch(&bench, &alice, &flags).await;
         let out = out.exits(if has_space { 8 } else { 74 });
         assert_eq!(asked.grants.len(), usize::from(has_space));
-        let config = bench.machine.path("config.toml");
-        let kleya = format!("  kleya --config {}", config.display());
         let lines = out.stderr.lines();
         let named: Vec<_> = lines.filter(|line| line.starts_with("  kleya")).collect();
         let expected = [
-            format!("{kleya} space attach alpha --node box-2 --ws agent-1"),
-            format!("{kleya} node configure box-2 {machine}"),
-            format!("{kleya} library attach {team} --node box-2"),
+            "  kleya space attach alpha --node box-2 --ws agent-1".to_owned(),
+            format!("  kleya node configure box-2 {machine}"),
+            format!("  kleya library attach {team} --node box-2"),
         ];
         assert_eq!(named, expected[usize::from(has_space)..], "{out:?}");
     }
