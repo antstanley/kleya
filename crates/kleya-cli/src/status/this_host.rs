@@ -9,19 +9,19 @@ use super::{
 };
 use crate::{
     bus::{ask_space, is_invalid_reply, KleyadBus, RuntimePaths, LOCAL_REVISION},
-    space::usual_mountpoint,
+    space::{retained_store, usual_mountpoint},
 };
 use kleya_core::{
     limits::{NODES_ASKED_SECONDS, STATUS_SPACES_MAX},
     CapabilityName, Error, ParsedConfig, Result,
 };
 use kleya_ipc::{
-    capability_socket_path, is_system_runtime_dir, spaces_state_dir_beside,
-    spaces_with_local_store, CapabilityDescriptor,
+    capability_socket_path, has_local_store, is_system_runtime_dir, spaces_state_dir_beside,
+    spaces_with_state, CapabilityDescriptor,
 };
 use space_core::{
     limits::IPC_VERSION_V1,
-    model::{LocalStoreRecord, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName},
+    model::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -200,18 +200,16 @@ async fn ask_spaces(paths: &RuntimePaths, kleyad: &Kleyad) -> Result<(Vec<Local>
     // A daemon goes on without a `kleyad`, and its Space is mounted all the same.
     let mut running: BTreeSet<SpaceName> = registered.keys().cloned().collect();
     running.extend(spaces_with_socket(&paths.runtime_dir)?);
-    let state_dir = spaces_state_dir_beside(&paths.runtime_dir);
     let mut names = running.clone();
-    let stores = spaces_with_local_store(&state_dir)?.into_iter();
-    names.extend(stores.filter_map(|name| SpaceName::new(name).ok()));
+    names.extend(spaces_with_only_a_store(&paths.runtime_dir, &running).await?);
     let (names, left_out) = limited(names, &running, STATUS_SPACES_MAX);
 
     let mut asked = JoinSet::new();
     for space in names {
         let revision = registered.get(&space).cloned();
-        let (runtime_dir, state_dir) = (paths.runtime_dir.clone(), state_dir.clone());
+        let runtime_dir = paths.runtime_dir.clone();
         asked.spawn(async move {
-            let answer = ask_one(&runtime_dir, &state_dir, &space, revision.is_some()).await;
+            let answer = ask_one(&runtime_dir, &space, revision.is_some()).await;
             Local {
                 space,
                 revision,
@@ -223,6 +221,28 @@ async fn ask_spaces(paths: &RuntimePaths, kleyad: &Kleyad) -> Result<(Vec<Local>
     spaces.sort_by(|a, b| a.space.cmp(&b.space));
     assert!(spaces.len() <= STATUS_SPACES_MAX);
     Ok((spaces, left_out))
+}
+
+/// Spaces that are not `running` and have a local store here, or may have one. The disk of a store
+/// can be another one, and one that does not answer holds up only its own Space.
+async fn spaces_with_only_a_store(
+    runtime_dir: &Path,
+    running: &BTreeSet<SpaceName>,
+) -> Result<Vec<SpaceName>> {
+    let state_dir = spaces_state_dir_beside(runtime_dir)?;
+    let known = spaces_with_state(&state_dir)?.into_iter();
+    let mut looks = JoinSet::new();
+    for space in known.filter_map(|name| SpaceName::new(name).ok()) {
+        if running.contains(&space) {
+            continue;
+        }
+        let state_dir = state_dir.clone();
+        looks.spawn_blocking(move || {
+            let has_store = has_local_store(&state_dir, space.as_str());
+            has_store.then_some(space)
+        });
+    }
+    Ok(looks.join_all().await.into_iter().flatten().collect())
 }
 
 /// Spaces with a control socket in `runtime_dir`. A daemon that was killed leaves its own.
@@ -240,12 +260,7 @@ fn spaces_with_socket(runtime_dir: &Path) -> Result<Vec<SpaceName>> {
     Ok(spaces)
 }
 
-async fn ask_one(
-    runtime_dir: &Path,
-    state_dir: &Path,
-    space: &SpaceName,
-    is_registered: bool,
-) -> Answer {
+async fn ask_one(runtime_dir: &Path, space: &SpaceName, is_registered: bool) -> Answer {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
     };
@@ -266,7 +281,7 @@ async fn ask_one(
             return Answer::Idle;
         }
         Ok(Ok(SpaceIpcResponse::Error { reason, .. })) => return Answer::Unknown(reason),
-        Ok(Ok(answer)) => return read_answer(space, answer, state_dir),
+        Ok(Ok(answer)) => return read_answer(space, answer).await,
         Ok(Err(error)) => error,
     };
     let has_no_daemon = matches!(&error, Error::Io(e)
@@ -274,33 +289,43 @@ async fn ask_one(
     if is_invalid_reply(&error) || !has_no_daemon {
         return Answer::Unknown(format!("its daemon cannot be asked: {error}"));
     }
-    match record_of(state_dir, space) {
-        Ok(Some(record)) => Answer::Facts(Box::new(SpaceFacts {
+    match is_flushed(space).await {
+        Ok(Some(is_flushed)) => Answer::Facts(Box::new(SpaceFacts {
             is_retained: true,
-            is_flushed: Some(record.flushed),
+            is_flushed: Some(is_flushed),
             ..SpaceFacts::default()
         })),
         Ok(None) if is_registered => Answer::Unknown("its daemon does not answer".to_owned()),
         Ok(None) => Answer::Nothing,
-        Err(error) => Answer::Unknown(format!("its local store cannot be read: {error}")),
+        // The reason says what to do, for example if the disk of the store is not connected.
+        Err(Error::ConfigInvalid { reason: why }) => cannot_read(&why),
+        Err(error) => cannot_read(&error.to_string()),
     }
 }
 
-fn read_answer(space: &SpaceName, answer: SpaceIpcResponse, state_dir: &Path) -> Answer {
+fn cannot_read(why: &str) -> Answer {
+    Answer::Unknown(format!("its local store cannot be read: {why}"))
+}
+
+async fn read_answer(space: &SpaceName, answer: SpaceIpcResponse) -> Answer {
     let mut facts = match SpaceFacts::read(space, answer) {
         Ok(facts) => facts,
         Err(why) => return Answer::Unknown(why.to_owned()),
     };
     if facts.is_retained && facts.durability.is_none() {
         // Without a key, the daemon knows no more than this file does.
-        let record = record_of(state_dir, space).ok().flatten();
-        facts.is_flushed = record.map(|record| record.flushed);
+        facts.is_flushed = is_flushed(space).await.ok().flatten();
     }
     Answer::Facts(Box::new(facts))
 }
 
-fn record_of(state_dir: &Path, space: &SpaceName) -> space_core::Result<Option<LocalStoreRecord>> {
-    LocalStoreRecord::read(&LocalStoreRecord::store_dir(state_dir, space))
+/// Whether everything in the local store of `space` is in the bucket too. `None` if there is no
+/// store. Its disk may not answer for a while, so another thread looks.
+async fn is_flushed(space: &SpaceName) -> Result<Option<bool>> {
+    let space = space.clone();
+    let looked = tokio::task::spawn_blocking(move || retained_store(&space));
+    let record = looked.await.map_err(|e| Error::Io(io::Error::other(e)))??;
+    Ok(record.map(|record| record.flushed))
 }
 
 fn judge_space(host: &mut HostStatus, local: Local, configured: &[SpaceName], now: u64) {

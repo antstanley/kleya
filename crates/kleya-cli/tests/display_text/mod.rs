@@ -428,6 +428,9 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        store_dir: None,
+        quarantines: None,
+        manifest_missing: false,
     };
     let args = ["space", "status", "demo", "--json"];
     let (code, out, err) = host.ask_space(value(&status), &args[..3]).await;
@@ -437,6 +440,19 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     assert_escaped(&out);
     let document: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(document["data"]["mountpoint"], hostile());
+
+    assert_eq!(document["data"]["manifest_missing"], false);
+
+    // A Node has no configuration that would name the bucket.
+    let mut without_manifest = value(&status);
+    without_manifest["manifest_missing"] = true.into();
+    let (_, out, _) = host.ask_space(without_manifest.clone(), &args[..3]).await;
+    let line = "the Space 'demo' has no manifest, so its settings are the default ones. To store \
+                one, run on the host with its root key: kleya space init demo --bucket <BUCKET>";
+    assert_eq!(out.lines().nth(1), Some(line), "{out}");
+    let (_, out, _) = host.ask_space(without_manifest, &args).await;
+    let document: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(document["data"]["manifest_missing"], true);
 
     let hydration = serde_json::json!({
         "site": "home",
@@ -804,7 +820,7 @@ fn completions_and_the_configuration_are_printed_as_they_are() {
     let host = Host::new();
     let note = "\u{9b}31m\u{202e}";
     let config = fs::read_to_string(&host.cfg_path).unwrap();
-    let config = format!("{config}[providers.mock]\nnote = \"{note}\"\n");
+    let config = format!("{config}note = \"{note}\"\n");
     fs::write(&host.cfg_path, config).unwrap();
     let (code, out, err) = shown(host.command(&["config", "show"]).output().unwrap());
     assert_eq!(code, 0, "{err}");

@@ -2,7 +2,7 @@
 //! that runs the tests, so nothing here depends on whether they are full.
 
 use super::*;
-use kleya_ipc::{capability_socket_path, spaces_state_dir};
+use kleya_ipc::capability_socket_path;
 use space_core::model::{LocalStoreRecord, SpaceIpcErrorCode, SpaceIpcRequest};
 use std::path::Path;
 
@@ -29,12 +29,17 @@ fn space(user: &User, name: &str, answer: Option<SpaceIpcResponse>) -> Kleyad {
     }))
 }
 
+/// Where the command has the state of Spaces, below its home directory.
+const STATE: &str = ".config/kleya/spaces";
+
 /// Leave the record of a local store, as a daemon that has ended does.
 fn store(user: &User, name: &str, flushed: bool) {
-    // The state directory of the command, which has another environment than this test.
-    let state_dir = user.path("state").join("kleya/spaces");
-    assert_eq!(spaces_state_dir(false).file_name(), state_dir.file_name());
-    let dir = LocalStoreRecord::store_dir(&state_dir, &SpaceName::new(name).unwrap());
+    store_at(&user.path(STATE).join(name), flushed);
+}
+
+/// Leave the record of a local store in `place`.
+fn store_at(place: &Path, flushed: bool) {
+    let dir = place.join("store");
     fs::create_dir_all(&dir).unwrap();
     let record = LocalStoreRecord {
         version: 1,
@@ -151,7 +156,7 @@ async fn a_space_without_its_daemon_is_judged_by_its_store() {
         .iter()
         .all(|it| it["running"] == false && it["store_retained"] == true));
 
-    let damaged = user.path("state/kleya/spaces/done/store/store.json");
+    let damaged = user.path(STATE).join("done/store/store.json");
     fs::write(damaged, "{").unwrap();
     let (_, host, _) = look(&user).await;
     let unknown = host["unknown"].to_string();

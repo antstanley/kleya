@@ -159,3 +159,67 @@ fn a_reason_is_cut_between_characters() {
         assert_eq!(short_reason(&"é".repeat(len)).chars().count(), expected);
     }
 }
+
+#[test]
+fn as_many_unrestored_quarantines_are_named_as_there_is_room_for() {
+    let max = UNRESTORED_QUARANTINES_MAX as u64;
+    for count in [0, max - 1, max, max + 1] {
+        let all = (1..=count).map(|epoch| id(epoch).name).collect();
+        let unrestored = UnrestoredQuarantines::of(all);
+        assert_eq!(unrestored.count, count);
+        assert_eq!(unrestored.names.len() as u64, count.min(max));
+        unrestored.validate().unwrap();
+    }
+}
+
+#[test]
+fn a_wrong_count_of_unrestored_quarantines_is_refused() {
+    let names = |count| (1..=count).map(|epoch| id(epoch).name).collect();
+    let max = UNRESTORED_QUARANTINES_MAX as u64;
+    for (named, count, is_valid) in [
+        (0, 0, true),
+        (1, 1, true),
+        (1, 9, true),
+        (1, 0, false),
+        (0, 1, false),
+        (max, max, true),
+        (max + 1, max + 1, false),
+    ] {
+        let said = UnrestoredQuarantines {
+            names: names(named),
+            count,
+        };
+        assert_eq!(said.validate().is_ok(), is_valid, "{named} of {count}");
+    }
+}
+
+#[test]
+fn a_restore_is_complete_if_nothing_is_missing_unstored_or_hidden() {
+    let commits = |problem: Option<&str>| {
+        Some(ShownCommits {
+            refs: "refs/".into(),
+            problem: problem.map(Into::into),
+        })
+    };
+    let complete = RestoreReport {
+        commits: commits(None),
+        ..RestoreReport::default()
+    };
+    assert!(complete.is_complete() && RestoreReport::default().is_complete());
+    for incomplete in [
+        RestoreReport {
+            missing: 1,
+            ..complete.clone()
+        },
+        RestoreReport {
+            not_stored: Some("offline".into()),
+            ..complete.clone()
+        },
+        RestoreReport {
+            commits: commits(Some("not mounted")),
+            ..complete
+        },
+    ] {
+        assert!(!incomplete.is_complete(), "{incomplete:?}");
+    }
+}

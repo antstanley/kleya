@@ -134,7 +134,7 @@ impl User {
             .env("KLEYA_RUNTIME_DIR", self.path("run"))
             .env("KLEYA_BINDINGS_DIR", self.path("bindings"))
             .env("KLEYA_SPACES_DIR", self.path("spaces"))
-            .env("XDG_STATE_HOME", self.path("state"))
+            .env_remove("XDG_STATE_HOME")
             .env_remove("KLEYA_PEER_DIRECT_ADDRS")
             .arg("--config")
             .arg(self.path("config.toml"))
@@ -381,6 +381,9 @@ fn space_status(name: &str, left: u64) -> SpaceIpcResponse {
         grant: Some(Box::new(grant.unwrap())),
         stuck_mount: None,
         lost_writes: None,
+        store_dir: None,
+        quarantines: None,
+        manifest_missing: false,
     }
 }
 

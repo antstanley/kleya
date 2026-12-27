@@ -705,6 +705,9 @@ mod tests {
             grant: None,
             stuck_mount: None,
             lost_writes: None,
+            store_dir: None,
+            quarantines: None,
+            manifest_missing: false,
         };
         assert!(
             SpaceFacts::read(&space(), answer("work"))

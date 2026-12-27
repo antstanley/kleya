@@ -3,6 +3,9 @@
 #![allow(clippy::assertions_on_constants)]
 #![allow(missing_docs)]
 
+/// The largest list of digests (`blake3.sum` or `SHA256SUMS`) read from a release, in bytes.
+pub const RELEASE_SUMS_BYTES_MAX: u64 = 65_536;
+
 pub const CONFIG_BYTES_MAX: usize = 256 * 1024;
 pub const USER_DATA_RAW_BYTES_MAX: usize = 16 * 1024;
 pub const USER_DATA_GZIP_BYTES_MAX: usize = 16 * 1024;
@@ -44,6 +47,15 @@ pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 /// Time that an interrupted copy of an artifact has to remove its file, in seconds.
 pub const ARTIFACT_INTERRUPT_SECONDS_MAX: u64 = 20;
+/// Longest path of a chosen place for a local store, with the name of the Space, in bytes.
+///
+/// macOS allows 1,024 bytes for a whole path, and Kleya's own files lie below this one.
+pub const STORE_PATH_BYTES_MAX: usize = 768;
+/// Largest `store-location.json` or `place.json` a host will read, in bytes (32 KiB).
+pub const STORE_LOCATION_BYTES_MAX: usize = 32_768;
+/// Limit on looking at a chosen place, whose volume may not answer, in seconds.
+pub const STORE_PLACE_CHECK_TIMEOUT_SECONDS: u64 = 5;
+
 const _: () = assert!(ARTIFACT_UNSTORED_BYTES_MAX >= STREAM_COPY_BUF_BYTES as u64);
 pub const ENROLL_HELPER_TIMEOUT_SECONDS: u64 = 30;
 pub const ENROLL_HELPER_OUTPUT_BYTES_MAX: usize = 65_536;
@@ -173,6 +185,7 @@ const _: () = assert!(USER_DATA_GZIP_BYTES_MAX <= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(USER_DATA_BASE64_BYTES_MAX >= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(TAG_KEY_BYTES_MAX > 0 && TAG_VALUE_BYTES_MAX > 0);
 const _: () = assert!(HEX_DIGEST_BYTES == 64);
+const _: () = assert!(RELEASE_SUMS_BYTES_MAX == 65_536);
 const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
 const _: () = assert!(LIBRARY_NAME_BYTES_MAX == 32);
 const _: () = assert!(SECRET_NAME_BYTES_MAX == 32);

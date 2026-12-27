@@ -59,7 +59,7 @@ kleya launch --name worker \
 ```
 
 - stdout has `ready: id=... name=...` only when the Node is ready. `running: ...` (with `--no-wait-bootstrap` or `--enrollment fingerprint`) says nothing about its bootstrap. stderr says what the launch waits for.
-- Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN`, `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and pinned `kleya-enroll-aws`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
+- Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
   kleya node enroll studio --endpoint <64-HEX> --fingerprint <64-HEX> --node-kind macos
@@ -131,6 +131,7 @@ Commits made in a Space reach the other hosts by themselves, usually within a mi
 # Initialize and mount an encrypted S3/R2/Tigris/MinIO Space locally (default ~/space/<name>)
 # The last line names the author of commits, from --author-name/--author-email or the user's Git settings. If it says
 # `no author`, ask the user for a name and email and set `author_template` in ~/.config/kleya/spaces/work.json
+# Needs kleya-spaced on this machine: kleya cap enable spaces
 kleya space init work --bucket my-kleya-spaces --region eu-west-1
 kleya space mount work --ws main
 kleya space status work --json
@@ -215,6 +216,9 @@ kleya space rotate-keys work
 - If a command names hosts that cannot get the new keys, show them to the user. Never add `--allow-undelivered` unless the user has seen which hosts get no keys.
 - If a command reports `unknown-key` again after two minutes, an access record may be lost. You may run `kleya space recover work --lost-record --dry-run`, which at most puts back a record that a host or this machine still has. Show its output to the user, above all the `undecided` lines. Never choose `--keep` or `--revoked` for a host yourself, and never run the command without `--dry-run` yourself: it removes every host from the Space, and only the user knows whom they had revoked.
 - `kleya space init` exits `2` if this host already has a Space of that name. Use `kleya space mount <name>`, or another name for a new Space. Never move or delete `<name>.json` or `<name>.key` in `~/.config/kleya/spaces/` to get past this without asking the user: without the key nobody can open the Space as its owner.
+- `kleya space init` also exits `2` if the prefix in the bucket `is in use`, and `74` if it cannot be listed. Nothing was changed then. Never delete objects in the bucket to get past this: the prefix may hold the only copy of somebody's work. The message ends with a command for another prefix; ask the user before you run it. Exit `0` means that the Space is stored in the bucket.
+- If `kleya space init` exits `74` with `the manifest is not known to be in`, or was interrupted, run the same command again with the same options. It finishes the Space with the root key that is on this host. If it says that the Space `is complete`, mount it. If it says that `another host has made a Space`, ask the user before you change `prefix` in `<name>.json`.
+- If `kleya space mount` or `attach` exits `2` with `there is nothing of the Space`, ask the user whether the Space was ever used. If it was, `bucket`, `prefix`, `region` or `endpoint_url` in `<name>.json` is wrong; do not run `init`. If it was only just made, run the `kleya space init` that the message names. If a mount says that the Space `has no manifest`, it works with default settings; tell the user. If work is missing too, do not run `init`: the place in `<name>.json` may be wrong.
 - Never delete `~/.config/kleya/spaces/<name>.access`. If a message says that it cannot be used, show it to the user.
 - Exit `1` from `kleya space revoke` or `kleya space rotate-keys` means that the change is in force and a step named on stderr is left. Repeat the command, which is safe. Exit `1` from `recover --lost-record --dry-run` means that something is lost or cannot be opened, and nothing was changed.
 - `kleya node revoke --spaces --json` lists each Space under `spaces` with an `outcome`. Report every one that is not `revoked`, with its reason; a `not-listed` Node can still hold a grant. With exit `74` stdout is empty and stderr says the same. Do not run the `kleya space revoke` commands that it prints without asking.
@@ -256,18 +260,15 @@ market = "spot"
 spot_type = "one-time"
 ami_alias = "amazon-linux-2023-arm64"
 install_ghostty_terminfo = true
-
-[providers.aws.artifacts.arm64]
-kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 ```
+
+A launched Node downloads the binaries of the same release as `kleya`, and `kleya` finds their digests itself: do not add `[providers.aws.artifacts]` or copy digests. Only a `kleya` built from source needs that table, with Linux binaries of the same commit. Without it, `kleya launch` exits `2` and says "development build". A table left from an earlier version should be removed, because it makes Nodes start with old binaries.
 
 Use `kleya config show` and `kleya config path` to inspect effective settings. Never put secrets in `config.toml`.
 
 ### Picking AWS instance types
 
-AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"` and pin `[providers.aws.artifacts.x86_64]`):
+AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"`):
 - Light editing / cheap: `t4g.medium` or `t4g.large`
 - General-purpose dev: `m7g.xlarge` or `m8g.xlarge` (default)
 - CPU-heavy builds/tests: `c7g.2xlarge`, `c7g.4xlarge`, or `c7g.8xlarge`
@@ -295,7 +296,11 @@ If a write in a Space workspace fails with `Read-only file system`, the files an
 
 If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache and files that are already in the bucket have made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
 
+If `kleya space mount` exits `2` because the local store is not where the configuration says, or because its place is not there, nothing was changed. If the Space is mounted, a mount that only renews its grant prints the first message as a warning and exits `0`. Show the message to the user. Do not edit `store_dir`, `store-location.json` or `place.json`, do not move or delete a store, and do not use `--discard`: the store can have the only copy of edits. A user who wants the store of a Space on another disk sets `store_dir` under `[spaces]` in `~/.config/kleya/config.toml`. If there is a store already, `kleya space unmount <space> --offline`, `kleya space store move <space>` and a new mount take it there with every edit. Run these only if the user asks for the move, because programs lose the mount meanwhile. If `store move` fails or is interrupted, one whole store is left; repeat the command, and delete nothing. `kleya space status <space> --json` has the place in `store_dir`, and the one that the configuration names in `configured_store_dir`.
+
 If every write in a Space fails with `Input/output error` while files can still be read, the disk that holds the local store has reported an error, and Kleya calls nothing stored any more. Tell the user. Do not repeat the writes or use `--discard`. Once the disk is fine, `kleya space unmount <space> --offline` and a new mount bring back what was synced before the error.
+
+If a mount or an attach says on stderr that edits are in quarantine, or `quarantines.count` in `kleya space status <space> --json` is not `0`, a workspace lacks edits that were made on this host. They are not lost. Tell the user, and bring them back with the `kleya space quarantine restore` commands that the message gives, after a look with `--dry-run`. Files that somebody has changed since stay, and yours are put beside them.
 
 If `kleya space status <space> --json` or the output of `kleya space unmount` has `lost_writes`, the grant ended before everything that programs had written was saved. Tell the user what it says, and do not report that work as done. If it has `stuck_mount`, programs can still wait for a mount that was removed by force. Show the user the command that the message gives. It needs `sudo`, so do not run it without asking.
 
@@ -311,7 +316,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | The instance was started and may still run. Check `kleya list` before launching another |
-| `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, verify pinned artifact URLs/SHA-256 and outbound access, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
+| `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, check that the Node can reach `https://dl.kleya.dev`, and the URLs and SHA-256 in `[providers.aws.artifacts]` if the config has any, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
 | `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll` or `kleya cap enable --node` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error. If it says that a Node may have been started, was not terminated or still runs, tell the user and check `kleya list`: it costs money. `kleya list` does not show an instance for which stderr gives an `aws ec2 terminate-instances` command; ask before you run that |

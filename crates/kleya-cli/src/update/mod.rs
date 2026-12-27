@@ -9,6 +9,7 @@
 //! binaries through the same steps.
 
 pub mod archive;
+pub mod first_boot;
 pub mod install;
 pub mod plan;
 pub mod release;
