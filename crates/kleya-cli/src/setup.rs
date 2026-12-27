@@ -3,6 +3,7 @@
 
 use crate::{
     clap_args::{Cli, SetupArgs, TeardownArgs},
+    config_loader::{file_to_edit, unusual_file},
     dispatch::{can_ask, confirm_or_cancel, discard_typed_ahead},
     envelope::{print_json_data, SetupReport, SetupResult},
     output::{self, Results},
@@ -13,6 +14,7 @@ use kleya_core::{
     util::{shell_word, wait_or_cancel},
     Error, ParsedConfig, PluginName, Result,
 };
+use kleya_ipc::store_place::quoted;
 use node_core::{
     SetupAction, SetupDirection, SetupPlan, SetupSpec, SetupStep, SetupStepOutcome, SetupStepState,
     SpaceAccess,
@@ -142,8 +144,7 @@ pub async fn run(
     spec.account = pin;
     spec.validate()?;
     let binary = resolve_node_provider_binary(cfg, provider)?;
-    let (region, profile) = (cli.region.as_deref(), cli.profile.as_deref());
-    let pcfg = build_provider_config(cfg, provider, region, profile);
+    let pcfg = build_provider_config(cfg, provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let planned = client.setup_plan(spec, pcfg, cancel).await;
     let plan = planned.map_err(|err| interrupted(err, provider, direction))?;
@@ -152,6 +153,11 @@ pub async fn run(
 
     let mut report = new_report(&asked, plan);
     let ended = proceed(&asked, &mut client, &mut report, cancel).await;
+    if report.result == SetupResult::Done {
+        for line in what_next(cfg, &report.plan.next, direction) {
+            output::hint(line);
+        }
+    }
     let _ = client.shutdown().await;
     if let (Err(_), SetupResult::Failed | SetupResult::Cancelled) = (&ended, report.result) {
         output::hint(way_on(&asked, cli, &report));
@@ -315,10 +321,21 @@ async fn proceed(
             }
         }
     }
-    for line in &report.plan.next {
-        output::hint(line);
-    }
     done
+}
+
+/// What the provider says about the time after the command. A setup also has lines for what the
+/// provider calls the configuration file of kleya. Only this program knows which one that is.
+fn what_next(cfg: &ParsedConfig, next: &[String], direction: SetupDirection) -> Vec<String> {
+    if next.is_empty() || direction == SetupDirection::Teardown {
+        return next.to_vec();
+    }
+    let file = quoted(&file_to_edit(cfg.file.as_deref()));
+    let option = unusual_file(cfg).map_or_else(String::new, |_| {
+        format!(", which other commands read only with --config {file} or KLEYA_CONFIG")
+    });
+    let named = format!("the configuration file of kleya is {file}{option}");
+    std::iter::once(named).chain(next.iter().cloned()).collect()
 }
 
 /// The result of a command that did everything.
@@ -514,7 +531,9 @@ fn repeated(asked: &Asked, cli: &Cli) -> String {
     let mut words = vec!["kleya".to_owned()];
     let mut add = |flag: &str, value: Option<&String>| {
         if let Some(value) = value {
-            words.extend([flag.to_owned(), shell_word(value)]);
+            // Otherwise the value would be taken for another option.
+            let joint = if value.starts_with('-') { '=' } else { ' ' };
+            words.push(format!("{flag}{joint}{}", shell_word(value)));
         }
     };
     add("--config", cli.config.as_ref());

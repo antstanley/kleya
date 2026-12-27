@@ -1,7 +1,7 @@
 //! Unified CLI command dispatcher with zero-provider bypass guarantees.
 
 use clap::CommandFactory as _;
-use kleya_core::{Config, Error, ParsedConfig, Result};
+use kleya_core::{Config, Error, ParsedConfig, ProviderOverrides, Result};
 use nix::{
     errno::Errno,
     sys::{
@@ -89,9 +89,11 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                 verbose: cli.verbose,
                 log_format: cli.log_format,
             };
-            crate::node::run_node(action, &cli_ctx, &cfg, &cancel).await
+            Box::pin(crate::node::run_node(action, &cli_ctx, &cfg, &cancel)).await
         }
-        Cmd::Space { action } => crate::space::run_space(action, &cfg, &cancel).await,
+        Cmd::Space { action } => {
+            crate::space::run_space(action.with_config_file(cli.config), &cfg, &cancel).await
+        }
         Cmd::Library { action } => crate::library::run(&action),
         Cmd::Config { .. } | Cmd::Completions(_) => Ok(0),
     }
@@ -108,7 +110,12 @@ fn config_for(cli: &Cli) -> Result<ParsedConfig> {
     {
         return Config::default().parse();
     }
-    config_loader::load(cli.config.as_deref())
+    let mut cfg = config_loader::load(cli.config.as_deref())?;
+    cfg.provider_overrides = ProviderOverrides {
+        region: cli.region.clone(),
+        profile: cli.profile.clone(),
+    };
+    Ok(cfg)
 }
 
 pub(crate) fn confirm(action: &str) -> Result<bool> {

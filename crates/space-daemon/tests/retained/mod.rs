@@ -1,5 +1,10 @@
 //! What is left on a host after its daemon has ended, and what becomes of it.
 
+mod moves;
+mod places;
+#[cfg(target_os = "linux")]
+mod volume;
+
 use super::{refusal, unmounted_clean, Node, Timed};
 use nix::{
     sys::signal::{kill, Signal},
@@ -122,7 +127,7 @@ fn flushed(node: &Node) -> Option<bool> {
 }
 
 /// Assert what a daemon without a key says about the store it has found.
-async fn assert_only_the_store_is_reported(t: &Timed, daemon: &RunningDaemon) {
+async fn assert_only_the_store_is_reported(t: &Timed, node: &Node, daemon: &RunningDaemon) {
     let expected = SpaceIpcResponse::Status {
         space_name: t.auth.config.space_name.clone(),
         space_id: t.auth.config.space_id,
@@ -136,6 +141,9 @@ async fn assert_only_the_store_is_reported(t: &Timed, daemon: &RunningDaemon) {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        store_dir: Some(node.place().display().to_string()),
+        quarantines: None,
+        manifest_missing: false,
     };
     assert_eq!(send(daemon, &STATUS).await, expected);
 }
@@ -157,7 +165,7 @@ async fn local_commits_survive_a_clean_unmount_and_the_next_mount() {
 
     // Nobody can lose an edit by ending this one, so it may end, and keeps the store.
     let daemon = t.spawn(&node);
-    assert_only_the_store_is_reported(&t, &daemon).await;
+    assert_only_the_store_is_reported(&t, &node, &daemon).await;
     let ended = SpaceIpcResponse::Unmounted {
         store_retained: true,
         durability: None,
@@ -206,7 +214,7 @@ async fn no_unmount_without_discard_loses_an_edit() {
         t.store.inner.set_offline(false);
 
         let daemon = t.spawn(&node);
-        assert_only_the_store_is_reported(&t, &daemon).await;
+        assert_only_the_store_is_reported(&t, &node, &daemon).await;
         let refused = refusal(send(&daemon, &unmount(PLAIN)).await);
         assert!(refused.contains("grant expired"), "{refused}");
         assert_eq!(t.stored_lease().await, lease);

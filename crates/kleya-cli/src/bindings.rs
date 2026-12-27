@@ -109,6 +109,13 @@ impl BindingStore {
         Ok(())
     }
 
+    /// The first name that was given to the Node `host_id`, if any.
+    pub fn name_of(&self, host_id: &str) -> Result<Option<String>> {
+        let mut aliases = self.load_aliases()?.into_iter();
+        let found = aliases.find(|(_, id)| id == host_id);
+        Ok(found.map(|(name, _)| name))
+    }
+
     /// Mark every paired binding of the machine behind `binding` as revoked. Goes on after a
     /// failure and returns the first one. Changes nothing for a binding that was never paired.
     pub fn revoke_machine(&self, binding: &HostBinding) -> Result<()> {
@@ -329,6 +336,17 @@ pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Res
 /// Then the error is `Io` of the kind `AlreadyExists`, also for a symbolic link that leads nowhere.
 /// After every other error the name is free again.
 pub(crate) fn create_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
+    place_private(dir, dest, bytes)?;
+    sync_entry(dir).map_err(|e| {
+        // This call has created the file, and nobody has been told that it is there.
+        let _ = fs::remove_file(dest);
+        Error::Io(e)
+    })
+}
+
+/// [`create_private`] without its last step: a crash of the host can take the name away again
+/// until [`sync_entry`] has succeeded for `dir`.
+pub(crate) fn place_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     let staged = stage_private(dir, dest, bytes)?;
     match staged.persist_noclobber(dest) {
         Ok(_) => {}
@@ -336,12 +354,12 @@ pub(crate) fn create_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()
         Err(e) if e.error.kind() == ErrorKind::Unsupported => link_new(e.file.path(), dest)?,
         Err(e) => return Err(Error::Io(e.error)),
     }
-    let synced = File::open(dir).and_then(|dir| dir.sync_all());
-    synced.map_err(|e| {
-        // This call has created the file, and nobody has been told that it is there.
-        let _ = fs::remove_file(dest);
-        Error::Io(e)
-    })
+    Ok(())
+}
+
+/// Write a file, or the names in a directory, to the disk.
+pub(crate) fn sync_entry(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 /// Give the file `staged` the second name `dest`, unless something has it.

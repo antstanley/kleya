@@ -6,7 +6,7 @@ use kleya_net::router::RevokedHost;
 /// Longer than a local step may take, shorter than any wait for a Node.
 const LOCAL_LIMIT: Duration = Duration::from_secs(5);
 
-type Refusal = (BusErrorCode, String);
+pub(super) type Refusal = (BusErrorCode, String);
 
 impl Daemon {
     pub(super) async fn revoke_host(
@@ -43,7 +43,7 @@ impl Daemon {
     }
 
     /// Open capability sessions, `kleya/core/1` sessions, and parked sessions.
-    async fn sessions(&self) -> (usize, usize, usize) {
+    pub(super) async fn sessions(&self) -> (usize, usize, usize) {
         let parked = self.handler.parked_session_count().await;
         let router = &self.router;
         (
@@ -53,7 +53,11 @@ impl Daemon {
         )
     }
 
-    async fn park(&self, node: &Daemon, binding: &HostBinding) -> std::result::Result<(), Refusal> {
+    pub(super) async fn park(
+        &self,
+        node: &Daemon,
+        binding: &HostBinding,
+    ) -> std::result::Result<(), Refusal> {
         let options = RemoteCoreOptions::default();
         let answer = self
             .ask(Some(node), binding, CoreFrame::Park, options)
@@ -62,11 +66,11 @@ impl Daemon {
         Ok(())
     }
 
-    fn stored(&self, binding: &HostBinding) -> Result<Option<HostBinding>> {
+    pub(super) fn stored(&self, binding: &HostBinding) -> Result<Option<HostBinding>> {
         load_host_binding(&self.handler.binding_path(binding))
     }
 
-    fn write_record(&self, binding: &HostBinding) -> Result<PathBuf> {
+    pub(super) fn write_record(&self, binding: &HostBinding) -> Result<PathBuf> {
         let path = self.handler.binding_path(binding);
         kleya_net::storage::private_dir(path.parent().unwrap())?;
         save_host_binding(binding, &path)?;
@@ -75,12 +79,12 @@ impl Daemon {
 }
 
 impl Lab {
-    /// A second Node of the same controller.
-    fn beside(&self) -> Result<Lab> {
+    /// A further Node of the same controller, with its own handle.
+    pub(super) fn beside(&self, host_id: &str) -> Result<Lab> {
         let mut other = Lab::new()?;
         other.ctrl_id = Arc::clone(&self.ctrl_id);
         other.binding.controller = self.ctrl_id.endpoint_id();
-        other.binding.host_id = "box-2".into();
+        other.binding.host_id = host_id.into();
         save_host_binding(&other.binding, &other.node_binding_path())?;
         Ok(other)
     }
@@ -105,7 +109,7 @@ async fn revocation_is_complete_here_whatever_the_node_does() -> Result<()> {
     for behaviour in [Behaviour::Closed, Behaviour::Errors, Behaviour::Silent] {
         let lab = Lab::new()?;
         let ctrl = lab.controller().await?;
-        let beside = lab.beside()?;
+        let beside = lab.beside("box-2")?;
         let other = beside.node("rev-new").await?;
         ctrl.park(&other, &beside.binding).await.unwrap();
 

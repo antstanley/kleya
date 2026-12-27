@@ -251,11 +251,13 @@ s3() { aws --profile admin --region $other s3api "$@"; }
     run delete-object --bucket $bucket --key e2e/probe --version-id "$version"    # AccessDenied
     ```
 
-11. **Use the Space.** Write on the Node, and read on the workstation about a minute later:
+11. **Use the Space, and hand its workspace over.** A workspace belongs to one host at a time. The Node stores its files and releases it, and the workstation reads them once it has attached it:
 
     ```bash
     kleya node exec e2e-space -- sh -c 'echo hello > ~/space/e2e/ws/main/probe.txt'
+    kleya node exec e2e-space -- kleya space ws release e2e main   # released workspace 'main' in space 'e2e'
     kleya space mount e2e
+    kleya space ws attach e2e main
     cat ~/space/e2e/ws/main/probe.txt                          # hello
     ```
 
@@ -276,6 +278,14 @@ s3() { aws --profile admin --region $other s3api "$@"; }
    kleya terminate e2e-smoke --yes
    ```
    `kleya launch --wait-bootstrap` must return `0` on the first boot, without a reboot of the Node. Check this on Amazon Linux 2023 before each release: no automated test covers the file modes of a real first boot.
+
+4. Check the coding harnesses of a newly launched Node. No automated test runs their real installers:
+   ```bash
+   kleya node exec e2e-smoke -- claude --version
+   kleya node exec e2e-smoke -- codex --version
+   kleya node exec e2e-smoke -- grep hasCompletedOnboarding .claude.json
+   kleya node exec e2e-smoke -- no-such-program      # 74, names the program and the PATH
+   ```
 
 ## Manual `kleyad` update and rollback
 
