@@ -119,12 +119,18 @@ fn the_first_state_that_applies_counts() {
     let mut stale = status(Some(&ours));
     stale.stale = true;
     let drifted = with_item(stale.clone(), LibraryItemState::Modified);
+    // One of the two is enough, whatever a Node says.
+    let (mut renamed, mut changed) = (status(Some(&ours)), status(Some(&ours)));
+    renamed.name = Some(other.index().name.clone());
+    changed.digest = Some(other.digest().clone());
     for (report, here, state) in [
         (drifted.clone(), is(&ours), State::Drifted),
         (drifted, Here::Unknown, State::Drifted),
         (stale.clone(), is(&ours), State::Outdated),
         (stale, Here::Unknown, State::Outdated),
         (status(Some(&other)), is(&ours), State::Outdated),
+        (renamed, is(&ours), State::Outdated),
+        (changed, is(&ours), State::Outdated),
         (status(Some(&ours)), is(&ours), State::Current),
         (status(Some(&ours)), Here::Unknown, State::Unknown),
         (status(None), Here::Unknown, State::None),
@@ -207,4 +213,29 @@ fn json_has_the_fields_of_the_schema() {
     full.validate().unwrap();
     let item = &serde_json::to_value(&full).unwrap()["items"][0];
     assert_eq!(item["cause"], "syntax");
+}
+
+#[test]
+fn items_that_are_not_named_are_counted() {
+    let whole = with_item(
+        report(LibraryOutcome::Refused, None),
+        LibraryItemState::Missing,
+    );
+    for (more, count) in [(0, None), (1, Some(1)), (7, Some(7))] {
+        let mut report = whole.clone();
+        report.items_total += more;
+        assert_eq!(left_out(&report), count);
+    }
+}
+
+#[test]
+fn a_reason_is_bounded_and_visible() {
+    let error = |text: String| Error::Io(std::io::Error::other(text));
+    assert!(reason(&error("a\u{1b}[2J\nb".into())).ends_with("a[2Jb"));
+    let max = REMOTE_REASON_CHARS_MAX;
+    let prefix = error(String::new()).to_string().chars().count();
+    for (length, shown) in [(max - 1, max - 1), (max, max), (max + 1, max)] {
+        let text = reason(&error("\u{e4}".repeat(length - prefix)));
+        assert_eq!(text.chars().count(), shown);
+    }
 }

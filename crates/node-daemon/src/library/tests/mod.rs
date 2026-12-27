@@ -4,7 +4,10 @@ mod conflicts;
 mod interrupted;
 mod reports;
 
-use super::{tree::Hook, *};
+use super::{
+    tree::{Hook, Step},
+    *,
+};
 use kleya_core::Error;
 use node_core::library::{
     assemble, limits::LIBRARY_CONFIG_BYTES_MAX, LibraryCause, LibraryFile,

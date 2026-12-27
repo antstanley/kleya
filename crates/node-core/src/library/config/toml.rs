@@ -68,14 +68,14 @@ impl Document for Toml {
                 continue;
             }
             let mut new = toml(value).ok_or(LibraryCause::Shape)?;
-            if let Some(old) = entry.get(field).and_then(Item::as_value) {
-                // Its comment at the end of the line.
+            // In place, because a new key would lose the comments above the old one.
+            if let Some(old) = entry.get_mut(field).and_then(Item::as_value_mut) {
                 *new.decor_mut() = old.decor().clone();
+                *old = new;
+                continue;
             }
             // Without its key, a table of the harness would be written in place of a value.
-            if entry.get(field).is_some_and(|old| !old.is_value()) {
-                entry.remove(field);
-            }
+            entry.remove(field);
             entry.insert(field, Item::Value(new));
         }
         Ok(copy)

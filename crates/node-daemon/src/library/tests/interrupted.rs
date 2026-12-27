@@ -356,12 +356,18 @@ fn a_stopped_detach_that_meets_a_change_is_undone() {
 #[test]
 fn a_link_that_appears_after_a_stop_is_left_as_it_is() {
     let mut node = updated();
-    node.hook = Some(Rc::new(|_, path| {
-        assert_ne!(path, SKILL, "stopped by the test");
+    // The new contents are there, beside the file.
+    node.hook = Some(Rc::new(|step, path| {
+        assert!(step != Step::Look || path != SKILL, "stopped by the test");
         Ok(())
     }));
     stop_quietly(|| drop(node.try_attach(&second(), Options::default())));
     node.hook = None;
+    let beside = || {
+        let directory = node.home(directory_of_test(SKILL));
+        fs::read_dir(directory).unwrap().count()
+    };
+    let with_new = beside();
     node.write("outside", "private");
     fs::remove_file(node.home(SKILL)).unwrap();
     symlink(node.home("outside"), node.home(SKILL)).unwrap();
@@ -376,4 +382,5 @@ fn a_link_that_appears_after_a_stop_is_left_as_it_is() {
         node.home("outside")
     );
     assert_eq!(node.read("outside"), "private");
+    assert_eq!(beside(), with_new - 1);
 }

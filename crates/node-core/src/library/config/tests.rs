@@ -365,3 +365,85 @@ fn what_stands_at_a_name_is_told_apart() {
     let mut file = open(text, JSON).unwrap();
     assert!(file.set(&name("b"), &[], &ours()).is_err());
 }
+
+#[test]
+fn a_document_in_which_another_value_changed_is_never_written() {
+    for (format, before, after) in [
+        (TOML, "a = 1\n", "a = 2\n"),
+        (TOML, "a = 1\n", "a = \"1\"\n"),
+        (TOML, "a = 1979-05-27\n", "a = 1979-05-28\n"),
+        (TOML, "a = 1\n", ""),
+        (
+            TOML,
+            "[mcp_servers.x]\ncommand = \"a\"\n",
+            "[mcp_servers.x]\ncommand = \"b\"\n",
+        ),
+        (JSON, "{\"a\": 1.0}", "{\"a\": 1}"),
+        (JSON, "{\"a\": 1}", "{\"a\": 1, \"b\": null}"),
+        (
+            JSON,
+            "{\"mcp\": {\"servers\": {\"x\": 1}}}",
+            "{\"mcp\": {\"servers\": {}}}",
+        ),
+    ] {
+        let mut file = open(before, format).unwrap();
+        file.set(&name("ours"), &[], &ours()).unwrap();
+        assert!(file.finish().is_ok());
+        // As if the editor had done more than it was asked to.
+        file.document = parse(after, format.0).unwrap();
+        assert_eq!(file.finish().err(), Some(LibraryCause::Layout), "{after}");
+    }
+}
+
+#[test]
+fn fields_are_there_only_with_the_same_value() {
+    let entry = fields(json!({ "url": "1", "mine": true }));
+    for (wanted, is_there) in [
+        (json!({}), true),
+        (json!({ "url": "1" }), true),
+        (json!({ "url": "2" }), false),
+        (json!({ "url": "1", "headers": {} }), false),
+    ] {
+        assert_eq!(
+            has_fields(&entry, &fields(wanted.clone())),
+            is_there,
+            "{wanted}"
+        );
+    }
+}
+
+#[test]
+fn a_table_with_only_spaces_is_empty() {
+    let mut file = open("{\"mcp\": {\"servers\": { \n }}}", JSON).unwrap();
+    file.prune(0).unwrap();
+    assert_eq!(file.document.value(), Ok(json!({})));
+}
+
+#[test]
+fn a_new_value_stays_at_the_place_of_the_old_one() {
+    for (format, text) in [
+        (
+            TOML,
+            "[mcp_servers.ours]\n# USER1\ncommand = \"old\" # USER2\n\n# USER3\nenabled = false\n",
+        ),
+        (
+            TOML,
+            "# USER1\nmcp_servers.ours.command = \"old\" # USER2\n# USER3\nb = 1\n",
+        ),
+        (
+            TOML,
+            "[mcp_servers]\n# USER1\nours = { enabled = false, command = \"old\" } # USER2\n",
+        ),
+        (
+            JSON,
+            "{\n  \"mcp\": {\n    \"servers\": {\n      \"ours\": {\n        // USER1\n        \
+             \"command\": \"old\", // USER2\n        \"enabled\": false\n      }\n    }\n  }\n}\n",
+        ),
+    ] {
+        let mut file = open(text, format).unwrap();
+        let next = fields(json!({ "command": "new" }));
+        file.set(&name("ours"), &[], &next).unwrap();
+        let after = String::from_utf8(file.finish().unwrap()).unwrap();
+        assert_eq!(after, text.replace("old", "new"));
+    }
+}

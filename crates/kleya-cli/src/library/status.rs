@@ -205,10 +205,8 @@ impl LibraryNodeStatus {
                 None => output::row(&[node, &state, &item.item])?,
             }
         }
-        let shown = u64::try_from(report.items.len()).unwrap_or(u64::MAX);
-        if report.items_total > shown {
-            let more = format!("{} more items", report.items_total.saturating_sub(shown));
-            output::row(&[node, &"more", &more])?;
+        if let Some(count) = left_out(report) {
+            output::row(&[node, &"more", &format!("{count} more items")])?;
         }
         for server in &report.missing_commands {
             output::row(&[node, &"missing-command", server])?;
@@ -261,6 +259,13 @@ impl LibraryNodeStatus {
             ));
         }
     }
+}
+
+/// How many items the report counts but does not name.
+fn left_out(report: &LibraryReport) -> Option<u64> {
+    let shown = u64::try_from(report.items.len()).unwrap_or(u64::MAX);
+    let count = report.items_total.saturating_sub(shown);
+    (count > 0).then_some(count)
 }
 
 const fn item_state(state: LibraryItemState) -> &'static str {
