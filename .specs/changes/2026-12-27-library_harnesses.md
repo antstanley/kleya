@@ -202,7 +202,7 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 
 ### Check with real harnesses
 
-[`tools/library-harness-check/`](../../tools/library-harness-check/README.md) gets `omp` and `kiro`. No program of these vendors was run for this document, so every row is a plan.
+[`tools/library-harness-check/`](../../tools/library-harness-check/README.md) gets `omp` and `kiro`. This is the plan for each harness, written before any of these programs had run:
 
 | Harness | Without a login | Only with a login |
 |---|---|---|
@@ -211,6 +211,12 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 | Antigravity | As today: `agy mcp list` and `agy -p`, which starts the servers | Skills, and a tool call with and without a permission rule |
 
 `--login NAME` lets one harness keep the variables of its login from the environment of the script, and marks its other points as checked with a login. For Antigravity, it also writes `"modelProvider": "gemini"` to the settings of the test. A person runs it on a throwaway Node through `kleya node harness --preset`, so that the key is never in a file.
+
+Results of 2026-12-27, on a throwaway Node with Amazon Linux 2023 on arm64, with the pinned programs and without a login:
+
+| Harness | Result |
+|---|---|
+| OMP 19.8.14 | Every point is `ok`: hostile values over stdio, stdio of a plugin, literal headers, credentials in headers, both skills, the settings after the detach, and no value ran as shell text. A tool call by a model is not checked |
 
 ### Behaviour of the harnesses
 

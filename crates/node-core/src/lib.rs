@@ -7,13 +7,17 @@
 
 #![allow(clippy::module_name_repetitions)]
 
+pub mod control;
 pub mod document;
+pub mod health;
 pub mod library;
 pub mod provider;
 pub mod replay;
+pub mod setup;
 pub mod shortage;
 pub mod wire;
 
+pub use control::{NodeControlReply, NodeControlRequest, RunCredentialsId, HEALTH_OK};
 pub use document::{
     relative, validate_argv, AdapterResult, Environment, RemoteArgv, RemoteJob, RemoteMachine,
     TerminalAdapter,
@@ -25,6 +29,10 @@ pub use provider::{
     NODE_PROVIDER_PROTOCOL, RELEASE_ARTIFACTS_MAX,
 };
 pub use replay::{OpReplayRing, OP_RING_CAPACITY};
+pub use setup::{
+    SetupAction, SetupDirection, SetupPlan, SetupSpec, SetupStep, SetupStepOutcome, SetupStepState,
+    SpaceAccess,
+};
 pub use shortage::{MemoryShortage, ShortageScope};
 pub use wire::{
     NodeDaemonConfig, NodeFrame, NodeReadinessProbe, NodeRequest, Payload, StreamRole, Sum,

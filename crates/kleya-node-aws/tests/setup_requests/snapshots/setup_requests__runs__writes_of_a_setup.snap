@@ -1,0 +1,57 @@
+---
+source: crates/kleya-node-aws/tests/setup_requests/runs.rs
+expression: writes
+---
+CreateKey {
+  "Description": "Seals the enrollment secrets of Kleya Nodes",
+  "Tags": [
+    {
+      "TagKey": "kleya:managed",
+      "TagValue": "true"
+    },
+    {
+      "TagKey": "kleya:setup",
+      "TagValue": "v1"
+    },
+    {
+      "TagKey": "kleya:region",
+      "TagValue": "eu-west-1"
+    }
+  ]
+}
+EnableKeyRotation {
+  "KeyId": "key-1"
+}
+CreateAlias {
+  "AliasName": "alias/kleya-enroll",
+  "TargetKeyId": "key-1"
+}
+CreateRole {
+  "AssumeRolePolicyDocument": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+  "Description": "Role of Kleya Nodes",
+  "RoleName": "kleya-node-eu-west-1",
+  "Tags.member.1.Key": "kleya:managed",
+  "Tags.member.1.Value": "true",
+  "Tags.member.2.Key": "kleya:setup",
+  "Tags.member.2.Value": "v1",
+  "Tags.member.3.Key": "kleya:region",
+  "Tags.member.3.Value": "eu-west-1"
+}
+PutRolePolicy {
+  "PolicyDocument": "{\"Statement\":[{\"Action\":\"kms:Decrypt\",\"Condition\":{\"Null\":{\"ec2:SourceInstanceArn\":\"false\"},\"StringEquals\":{\"kms:EncryptionContext:instance\":\"${ec2:SourceInstanceArn}\",\"kms:EncryptionContext:purpose\":\"kleya/enroll/1\"}},\"Effect\":\"Allow\",\"Resource\":\"arn:aws:kms:eu-west-1:111122223333:key/key-1\"}],\"Version\":\"2012-10-17\"}",
+  "PolicyName": "kleya-enroll",
+  "RoleName": "kleya-node-eu-west-1"
+}
+CreateInstanceProfile {
+  "InstanceProfileName": "kleya-node-eu-west-1",
+  "Tags.member.1.Key": "kleya:managed",
+  "Tags.member.1.Value": "true",
+  "Tags.member.2.Key": "kleya:setup",
+  "Tags.member.2.Value": "v1",
+  "Tags.member.3.Key": "kleya:region",
+  "Tags.member.3.Value": "eu-west-1"
+}
+AddRoleToInstanceProfile {
+  "InstanceProfileName": "kleya-node-eu-west-1",
+  "RoleName": "kleya-node-eu-west-1"
+}

@@ -38,6 +38,7 @@ mod launch_progress;
 mod library_nodes;
 mod node_session;
 mod on_terminal;
+mod provider_setup;
 mod space_exec;
 mod space_quarantine;
 mod space_unmount;

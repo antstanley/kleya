@@ -142,6 +142,19 @@
         "notes": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["item", "note"], "properties": {"item": {"type": "string"}, "note": {"type": "string"}}}}
       }
     },
+    "SetupReport": {
+      "description": "The data of kleya node provider setup --json. One outcome for each step that changes something.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["direction", "dry_run", "result", "plan", "outcomes"],
+      "properties": {
+        "direction": { "const": "setup" },
+        "dry_run": { "type": "boolean" },
+        "result": { "enum": ["planned", "done", "conflict", "declined", "failed", "cancelled"] },
+        "plan": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/SetupPlan" },
+        "outcomes": { "type": "array", "maxItems": 64, "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/SetupStepOutcome" } }
+      }
+    },
     "SecretFingerprint": {
       "type": "string",
       "pattern": "^[0-9a-f]{16}$"
@@ -312,6 +325,54 @@
         "reason": {"anyOf": [{"type": "null"}, {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason"}]}
       }
     },
+    "HostStatus": {
+      "description": "One item of kleya status --json. An absent field is not known.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "is_this_host", "state", "problems", "unknown", "spaces"],
+      "properties": {
+        "host": { "type": "string", "minLength": 1, "description": "The alias or host ID of the Node, or this-host." },
+        "host_id": { "type": "string", "minLength": 1, "description": "Absent for this host." },
+        "other_names": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "description": "Further names under which this host has paired the same machine. Absent without any." },
+        "is_this_host": { "type": "boolean" },
+        "state": { "enum": ["ok", "problem", "unknown"], "description": "problem if there is at least one, or else unknown if anything is unknown." },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "text"],
+            "properties": {
+              "kind": { "enum": ["disk", "memory", "access-ends", "bucket", "edits", "mount", "revision", "nodes-stopped"] },
+              "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
+              "text": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "unknown": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "What could not be asked, and why." },
+        "kleyad_revision": { "type": "string" },
+        "health": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeHealth", "description": "Only of this host." },
+        "noded_revision": { "type": "string" },
+        "spaces": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["space"],
+            "properties": {
+              "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
+              "revision": { "type": "string", "description": "Build of its daemon." },
+              "running": { "type": "boolean", "description": "Whether its daemon runs." },
+              "mounted": { "type": "boolean" },
+              "expires_at": { "type": "integer", "minimum": 0, "description": "End of the access, in Unix seconds. Absent without a grant." },
+              "store_retained": { "type": "boolean", "description": "Whether the host has no access and keeps a local store." },
+              "durability": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/DurabilityStatus" }
+            }
+          }
+        }
+      }
+    },
     "CliEnvelope": {
       "description": "Versioned structured JSON output envelope for capability, plugin, and Space CLI commands.",
       "oneOf": [
@@ -326,6 +387,7 @@
               "anyOf": [
                 { "items": { "$ref": "#/$defs/CapabilityStatus" } },
                 { "items": { "$ref": "#/$defs/ProviderPluginStatus" } },
+                { "items": { "$ref": "#/$defs/HostStatus" } },
                 { "items": { "$ref": "#/$defs/LibraryNodeStatus" } },
                 { "items": { "type": "object" } }
               ]

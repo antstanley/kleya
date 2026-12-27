@@ -248,7 +248,7 @@ pub(super) async fn run_revoke(
     command.allow_undelivered = options.allow_undelivered;
     let published = command.run(cancel).await;
     if let Some(node) = host_ids.first() {
-        creds::warn_of_deliveries(node, &host_ids);
+        creds::warn_of_deliveries(node, &host_ids, creds::Parting::Revoked);
     }
     published?.exit_code()
 }
