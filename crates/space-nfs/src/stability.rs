@@ -7,6 +7,14 @@
 //! | every other call that changes something | the same, because its client cannot repeat it |
 //! | calls that only read | nothing |
 //!
+//! A call that touches only an attribute file of macOS promises nothing, whatever it asks for.
+//! The client makes one for almost every file, and what is in it stays on this host. A power
+//! failure can take the last attributes, but no file or name of anything else: changes are lost
+//! from the end, and a call that makes something else of such a file keeps the full promise, which
+//! covers all changes before it. The client creates the file empty and writes to it afterwards, so
+//! an empty file with such a name is treated the same, although it can be one of the user. Its
+//! `COMMIT` keeps the full promise.
+//!
 //! A client keeps what it wrote with `UNSTABLE` until a `COMMIT` returns the same write verifier
 //! as the `WRITE`. The verifier changes with each server, so a client that outlives the server
 //! sends such data again.
@@ -19,6 +27,42 @@ use crate::{
     xdr::XdrReader,
 };
 use space_core::Result;
+use std::{cell::Cell, future::Future, pin::Pin};
+
+/// What the changes of a call have touched. The later ones count for more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Touched {
+    /// Nothing that is known of.
+    Nothing,
+    /// Only attribute files of macOS, which were such files before as well, or did not exist.
+    Attributes,
+    /// Besides these only empty files that can become one. Each counts as a file of the user, but
+    /// macOS makes every attribute file in this way, so nobody waits for the disk.
+    Unwritten,
+    /// Something of the user.
+    Other,
+}
+
+tokio::task_local! {
+    /// The changes of a call are made far below the place that answers it, and by the same task.
+    /// If another one makes them, nothing is noted, and the call keeps its full promise.
+    static TOUCHED: Cell<Touched>;
+}
+
+/// Note that the call that this task carries out has made a change.
+pub(crate) fn note_touched(touched: Touched) {
+    // Nobody asks about the changes that the daemon makes itself.
+    let _ = TOUCHED.try_with(|noted| noted.set(noted.get().max(touched)));
+}
+
+/// Carry out a call, and find out what it touches.
+pub(crate) async fn observe<T>(call: Pin<&mut impl Future<Output = T>>) -> (T, Touched) {
+    let observed = async {
+        let reply = call.await;
+        (reply, TOUCHED.with(Cell::get))
+    };
+    TOUCHED.scope(Cell::new(Touched::Nothing), observed).await
+}
 
 /// What has to be durable before a call is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +95,15 @@ impl Promise {
             | nfs_proc::LINK
             | nfs_proc::COMMIT => Self::Durable,
             _ => Self::None,
+        }
+    }
+
+    /// The promise of a call that has `touched` so much.
+    pub(crate) fn after(self, touched: Touched) -> Self {
+        match (self, touched) {
+            // The disk must not fall far behind for these either.
+            (Self::Durable, Touched::Attributes | Touched::Unwritten) => Self::Later,
+            _ => self,
         }
     }
 
@@ -93,5 +146,28 @@ pub(crate) fn answered_stability(asked: u32) -> u32 {
         UNSTABLE
     } else {
         FILE_SYNC
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody waits for the disk because of an attribute file, and nothing of the user is answered
+    /// before it is there.
+    #[test]
+    fn only_what_touches_nothing_of_the_user_is_promised_less() {
+        for touched in [Touched::Attributes, Touched::Unwritten] {
+            assert_eq!(Promise::Durable.after(touched), Promise::Later);
+        }
+        // If nobody has noted what a call did, it can be anything.
+        for touched in [Touched::Nothing, Touched::Other] {
+            assert_eq!(Promise::Durable.after(touched), Promise::Durable);
+        }
+        for promise in [Promise::None, Promise::Later] {
+            for touched in [Touched::Attributes, Touched::Other] {
+                assert_eq!(promise.after(touched), promise);
+            }
+        }
     }
 }

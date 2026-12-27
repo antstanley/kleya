@@ -22,7 +22,7 @@ use crate::{
         build_accepted_reply, build_auth_error_reply, build_prog_mismatch_reply, nfs_status,
         AcceptStat, RpcCall, AUTH_SYS,
     },
-    stability::{answered_stability, Promise},
+    stability::{answered_stability, observe, Promise},
     storage::ROOT_INO,
     vfs::SpaceVfs,
     xdr::{XdrReader, XdrWriter},
@@ -31,6 +31,7 @@ use space_core::{crypto::random_bytes, limits::FILE_BYTES_MAX, Result, SpaceErro
 use std::{
     fmt::Write as _,
     io,
+    pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -404,12 +405,14 @@ async fn handle_authorized_nfs(
     }
     let patience = patience_of(ctx, vfs, call);
     let procedure = answer_nfs(ctx, vfs, call, access, &patience);
-    let reply = match connection.run(ctx, procedure, &patience).await {
+    let answered = pin!(connection.run(ctx, procedure, &patience));
+    let (reply, touched) = observe(answered).await;
+    let reply = match reply {
         Ok(reply) => reply,
         Err(stat) => return refused(stat),
     };
     // This is no wait that `run` may give up, because the change has been made.
-    let kept = promise.keep(vfs.store()).await;
+    let kept = promise.after(touched).keep(vfs.store()).await;
     kept.map_or_else(refused, |()| reply)
 }
 
@@ -1033,7 +1036,7 @@ async fn handle_nfs(
             else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            match fh_res.and_then(|ino| vfs.getattr(ino)) {
+            match fh_res.and_then(|ino| vfs.commit(ino)) {
                 Ok(attr) => {
                     w.write_u32(NfsStat3::Ok as u32);
                     w.write_bool(true);
@@ -1136,10 +1139,12 @@ mod tests {
     use space_core::model::SpaceName;
     use std::{
         collections::VecDeque,
-        pin::{pin, Pin},
+        pin::Pin,
         task::{Context, Poll},
     };
     use tokio::io::{duplex, AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
+
+    mod power_loss;
 
     impl Stream for DuplexStream {}
 

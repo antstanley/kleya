@@ -1,6 +1,9 @@
 //! What this host has of the shared data at the moment of a capture.
 
-use crate::contributions::repository::{find, RepoFiles, Repository, SmallFiles};
+use crate::{
+    attribute_files::AttributeFiles,
+    contributions::repository::{find, RepoFiles, Repository, SmallFiles},
+};
 use space_core::{
     limits::{MODE_MASK, SHARED_DEPTH_MAX},
     model::{InodePayload, SharedSlice, WorkspaceName},
@@ -23,6 +26,9 @@ pub(super) struct LocalArea {
     pub(super) files: RepoFiles,
     /// Paths that cannot be shared.
     pub(super) left_out: BTreeSet<String>,
+    /// How snapshots have the content of attribute files of macOS, if one does. An earlier version
+    /// has stored them.
+    pub(super) attributes: BTreeMap<String, InodePayload>,
 }
 
 /// Everything that is read of a capture.
@@ -65,8 +71,10 @@ pub(super) fn stays_here(slice: SharedSlice, inode: &StoredInode) -> bool {
 }
 
 impl LocalArea {
-    pub(super) fn read(view: &StoreView, slice: SharedSlice) -> Result<Self> {
+    /// Read it without the attribute files of macOS, which no other host gets.
+    pub(super) fn read(vfs: &SpaceVfs, view: &StoreView, slice: SharedSlice) -> Result<Self> {
         let mut area = Self::default();
+        let attribute_files = AttributeFiles::new(vfs, view);
         // No program can remove it. An empty area would delete what all hosts have in it.
         let root = find(view, slice.area())?.filter(|root| root.ftype == FType3::Dir);
         let root = root.ok_or_else(|| SpaceError::NotFound {
@@ -75,12 +83,19 @@ impl LocalArea {
         // The root directory of a listing is one level, and the area another.
         let mut open: Vec<(u64, String, usize)> = vec![(root.ino, String::new(), 2)];
         while let Some((dir, prefix, depth)) = open.pop() {
-            for (name, ino) in view.dirents(dir)? {
+            let entries = view.dirents(dir)?;
+            attribute_files.prefetch(&entries)?;
+            for (name, ino) in entries {
                 let path = format!("{prefix}{name}");
                 if slice.leaves_out(&path) {
                     continue;
                 }
                 let inode = view.named_inode(ino)?;
+                if attribute_files.has(&name, &inode)? {
+                    area.attributes
+                        .extend(payload_of(&inode).map(|payload| (path, payload)));
+                    continue;
+                }
                 match inode.ftype {
                     FType3::Dir if depth >= SHARED_DEPTH_MAX => {
                         area.left_out.insert(format!("{}/{path}", slice.area()));
@@ -147,8 +162,8 @@ impl LocalShared {
         }
         Ok(Self {
             repository: Repository::read(vfs, view, None, false)?,
-            artifacts: LocalArea::read(view, SharedSlice::UnionCas)?,
-            shared: LocalArea::read(view, SharedSlice::Coord)?,
+            artifacts: LocalArea::read(vfs, view, SharedSlice::UnionCas)?,
+            shared: LocalArea::read(vfs, view, SharedSlice::Coord)?,
             held,
             git_error: None,
         })

@@ -53,6 +53,7 @@ use tempfile::TempDir;
 
 mod access;
 mod artifacts;
+mod attribute_files;
 mod background;
 mod beside;
 mod claims;
@@ -1034,6 +1035,14 @@ impl Host {
         let vfs = self.daemon().daemon().vfs().await.unwrap();
         let (directory, name) = self.directory_of(path).await;
         write_in(&vfs, directory, name, bytes).await.unwrap();
+    }
+
+    /// Write `bytes` over the beginning of a file that is there, which is never empty meanwhile.
+    async fn overwrite(&self, path: &str, bytes: &[u8]) {
+        let vfs = self.daemon().daemon().vfs().await.unwrap();
+        let file = vfs.lookup_rel_path(&format!("ws/{path}")).unwrap();
+        let written = vfs.write(file.unwrap(), 0, bytes).await;
+        assert!(written.is_ok(), "{path}: {written:?}");
     }
 
     async fn read(&self, path: &str) -> Option<Vec<u8>> {

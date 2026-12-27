@@ -125,7 +125,7 @@ kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 ```
 
 `kleya space mount` starts `kleya-spaced` for this Space, gives it access [for 24 hours](#when-the-grant-expires), and opens the Space as a folder. The access has keys of its own: `kleya-spaced` never gets your root key. The folder is a network file system (NFS) that only this machine can reach. These are the exact commands:
-- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
+- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache,nordirplus :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
 - **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,lookupcache=positive 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
 
 `<token>` is a random value that works for this one mount.
@@ -197,7 +197,25 @@ All other paths at the top are read-only.
 
 You cannot create files in `repo/` itself. Always work in `ws/<ws>/`.
 
-**On macOS, extended attributes such as Finder tags are kept in files named `._<name>`**, as on every volume that has no attributes of its own. They stay with a workspace when it moves to another host, and in `shared/` all hosts have them. Git and `jj` do not add them, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. Attributes cannot be set on `ws/<ws>/` itself and the other directories at the top. The NFS client of macOS also refuses to set the first attribute of a file if it has just listed the whole directory. `cp -R` then copies everything, reports `unable to copy extended attributes` and exits with status 1. Use `cp -X`, which leaves attributes out.
+### Extended attributes on macOS
+
+macOS keeps extended attributes, such as Finder tags, in files named `._<name>`, as on every volume that has no attributes of its own. **They stay on the Mac that made them:**
+
+- They do not move with a workspace. Other hosts do not get them in `shared/` or `artifacts/`, and `kleya space status` does not count them.
+- Unmounting the Space deletes them with the local store. If the Mac loses power, the last attributes can be lost, and with them an empty file with such a name, but no other file.
+- You can also set attributes on `ws/<ws>/` itself and on the other directories at the top. The files for them, such as `ws/._<ws>`, are the only ones that can be created there. An empty file with such a name can be created there as well, but no other host gets it.
+
+**Do not give your own files such names.** A file of your own named `._<name>` is shared like any other, also an empty one, with two exceptions:
+
+- If it has the format of these files (AppleDouble), as in some archives from a Mac, it is never stored in the bucket, and `kleya space status` does not say so.
+- Several hosts can each create the same `._<name>` in `shared/` exclusively, so it does not work as a lock.
+
+**Git and `jj` do not add these files**, because `repo/.git/info/exclude` of a new Space repository names them. If you replace that file with your own, add the line `._*`. `git add -f` adds them all the same. In `repo/`, and in each `.git` and `.jj` in a workspace, `ls` does not show them, and you can remove a directory that has nothing else. In a bare repository of your own in a workspace, `git fsck` complains about them.
+
+**If a command fails because of them:**
+
+- `cp -R` can copy everything, report `unable to copy extended attributes` and exit with status 1, if an older version mounted the Space. Unmount the Space and mount it again, or use `cp -X`, which leaves attributes out.
+- `rm -r` and `cargo clean` can end with `No such file or directory` for a `._<name>`, because macOS removes it together with `<name>` before they get to it. Use `rm -rf`, or run `cargo clean` again.
 
 ### `.spaceignore` and local scratch
 
@@ -380,7 +398,7 @@ echo "$RESULT" > shared/result.tmp
 mv shared/result.tmp shared/result
 ```
 
-- **Creating a file exclusively, `mkdir`, links, renames and removals are decided by the bucket**, so of several hosts exactly one succeeds. The others get the error of a local disk, such as `File exists` or `No such file or directory`, or on macOS `Permission denied`. When the command returns, the change is stored, and what others find under a new name is complete. That takes a few tenths of a second.
+- **Creating a file exclusively, `mkdir`, links, renames and removals are decided by the bucket**, so of several hosts exactly one succeeds. The only exception is a file whose name begins with [`._`](#extended-attributes-on-macos). The others get the error of a local disk, such as `File exists` or `No such file or directory`, or on macOS `Permission denied`. When the command returns, the change is stored, and what others find under a new name is complete. That takes a few tenths of a second.
 - They fail with `Input/output error` if the bucket does not answer within 10 seconds or you are offline. The change can still have taken effect, so look before you repeat it.
 - **Changes of the content** of a file are stored in the background, usually within half a minute, and also work offline. Connected hosts then get them at once, and others within another 30 seconds. With tens of thousands of files in `shared/`, each creation or removal takes a second or more, so keep large collections in `artifacts/` or a workspace. Appending to one file from several hosts makes `.conflict-` copies: give each agent a file of its own.
 

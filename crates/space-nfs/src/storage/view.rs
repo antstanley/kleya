@@ -23,7 +23,7 @@ pub type ExtentList = Vec<(u64, u64)>;
 /// is for as long as walking a tree takes.
 #[derive(Clone)]
 pub struct StoreView {
-    store: Arc<EncryptedLocalStore>,
+    pub(super) store: Arc<EncryptedLocalStore>,
     tables: Arc<Tables>,
 }
 

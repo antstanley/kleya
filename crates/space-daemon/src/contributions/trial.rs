@@ -128,7 +128,7 @@ fn copy(
     }
     let repo = dir.join(JJ_REPO);
     let small = SmallFiles { vfs, view };
-    let files: RepoFiles = files_below(view, JJ_REPO)?;
+    let files: RepoFiles = files_below(&small, JJ_REPO)?;
     for (path, inode) in &files {
         let name = path.strip_prefix(".jj/repo/").unwrap_or(path);
         if TYPES.contains(&name) {
