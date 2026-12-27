@@ -46,7 +46,7 @@ At the end of the section:
 >
 > - **How.** `jj` keeps the settings of a repository outside of it, in the configuration directory of the user. The daemon runs `jj -R <mountpoint>/ws/<ws> --ignore-working-copy config set --repo git.abandon-unreachable-commits false`, with the home directory of the user that it runs as. It does so before `ws attach` and `mount` answer, and when a look for contributions finds a new `jj` repository or another `config-id` in it than the last one. A repository in the workspace brings its `config-id` along from another host but not its settings, so the daemon asks again on each host. A value that the repository has already on this host, also `true`, stays.
 > - **Only here.** A `.jj/repo` that leads out of the Space is not followed.
-> - **If it fails**, for example because the home directory cannot be written, `status` says `jj may hide commits in ws/<ws>: <reason>`. Nothing else stops.
+> - **If it fails**, for example because the home directory cannot be written, `status` says so in `last_error`: `jj may hide commits in ws/<ws>: <reason>`. Nothing else stops. Without `jj` where the daemon runs there is no such message, because `status` names that already.
 > - **What it changes for users.** The commits of a branch that was deleted or pruned stay visible until `jj abandon`. If another host rewrites a commit, both versions can show as divergent until its operations arrive. A workspace on top of it can then be stale, and `jj workspace update-stale` updates it without losing an edit.
 >
 > The daemon's own runs of `jj` read no settings of the user. They have a private configuration directory in the state directory of the Space, because `jj` stops in a repository with a `config-id` if it cannot write there.

@@ -57,7 +57,7 @@ A new section after this one:
 >
 > **With `both`, no branch is checked out for Git.** `jj` works on commits and not on a branch, and `jj bookmark set <branch>` moves the branch when the work is ready. An agent that uses only Git there commits onto the detached `HEAD` and then runs `git branch -f <branch>`, or `git switch <branch>` first. Kleya does not run `git switch` itself: a branch that is checked out does not follow other hosts, while the operations of `jj` do, and `jj` then sets its bookmark back.
 >
-> `jj` can add a workspace only from another one, and a host need not have any. `kleya` therefore runs it from a temporary workspace that it writes itself: `.jj/repo` names the repository of the Space, and `.jj/working_copy/` names its current operation. The new workspace gets relative pointers, as `jj` writes them. `kleya` then makes the [managed setting](#jujutsu-jj-workspace-mechanics) of `jj` for the repository, before the command ends, because the daemon would do so only at its next look.
+> `jj` can add a workspace only from another one, and a host need not have any. `kleya` therefore runs it from a temporary workspace that it writes itself: `.jj/repo` names the repository of the Space, and `.jj/working_copy/` names its current operation. The new workspace gets relative pointers, as `jj` writes them. `kleya` then makes the [managed setting](../spaces/specs/02-namespace-and-vcs.md#jujutsu-jj-workspace-mechanics) of `jj` for the repository, before the command ends, because the daemon would do so only at its next look.
 
 ### `.specs/spaces/specs/06-ipc-and-daemon.md` → `kleya space` command mapping (Modify)
 
@@ -101,11 +101,11 @@ After the paragraph on `artifact list`:
 
 Current text:
 
-> kleya space <init|mount|unmount|status|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
+> kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
 
 Becomes:
 
-> kleya space <init|import|mount|unmount|status|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
+> kleya space <init|import|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
 
 The bullet on `kleya space` below the list gets `import` after `init` as well.
 
