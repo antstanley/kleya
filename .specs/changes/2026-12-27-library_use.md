@@ -25,7 +25,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 | `.specs/cli/specs/04-local-library.md` | New page: use, status, projects, credentials and `run` on this machine |
 | `.specs/nodes/specs/06-library.md` | Project files are now written on request; refers to the new page |
 | [`cli/README.md`](../cli/README.md) | Row for the new page |
-| [`cli/specs/00-overview.md`](../cli/specs/00-overview.md) | Goal 5 names the Library |
+| [`cli/specs/00-overview.md`](../cli/specs/00-overview.md) | Goals 3 and 5: a server of a Library can get its secret without a question, and a Library needs no daemon |
 | [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | `use`, `run`, `status --here`, their requirements and exit codes |
 | [`02-cli-surface.md`](../02-cli-surface.md) | Subcommands, output, SIGINT |
 | [`03-configuration.md`](../03-configuration.md) | `default_library` has no effect on this machine |
@@ -55,9 +55,9 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 > ## Commands
 >
 > ```text
-> kleya library use <LIBRARY> [--project [DIR]] [--harness NAME]... [--follow-links]
+> kleya library use <LIBRARY> [--project[=DIR]] [--harness NAME]... [--follow-links]
 >                   [--dry-run] [--force] [--json]
-> kleya library use --none [--project [DIR]] [--dry-run] [--force] [--json]
+> kleya library use --none [--project[=DIR]] [--dry-run] [--force] [--json]
 > kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
 > kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
 > ```
@@ -86,7 +86,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 >
 > Each set has the ownership record, the journal and the stored contents of the [Library page](../../nodes/specs/06-library.md#attach), and `originals/`. The record also has the path from which the Library was read, the harnesses, and the real directory of each harness. Directories have mode `0700` and files `0600`, or `0700` for programs. The places are the same on Linux and macOS.
 >
-> **Lock.** Every command that reads or changes a set holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The lock leaves no file and ends with the process. `kleya-noded` takes the lock of its home directory after its own, so a Node and an operator who share an account exclude each other. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change.
+> **Lock.** Every command that reads or changes a set holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The lock leaves no file and ends with the process. `kleya-noded` takes the lock of its home directory after its own, so a Node and an operator who share an account exclude each other. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change. `run` holds the lock only until the harness starts. `start-server` takes none, because the record is replaced atomically.
 >
 > **Interruption.** The rules for [interrupted changes](../../nodes/specs/06-library.md#interrupted-changes) hold. The next `use` or `status` of the same place completes the change or undoes it. SIGINT before the first write changes nothing. After it, the change is completed first. A full disk leads back to the state before.
 >
@@ -120,9 +120,9 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 >
 > ## Projects
 >
-> The root of a project is the nearest directory at or above `DIR` that has `.jj` or `.git`, or else `DIR` itself. `DIR` is the current directory if it is not given. A Git worktree and a workspace of `jj` are projects of their own, so each can have its own set. The home directory, a directory above it, and `/` are refused. So is a project in a mounted Space or in a [local copy](../../spaces/specs/08-local-copy.md) of one, where the files would reach other hosts that do not have what they refer to. The message names `kleya library run`.
+> The root of a project is the nearest directory at or above `DIR` that has `.jj` or `.git`, or else `DIR` itself. `DIR` is the current directory if it is not given, and always follows a `=`, so that the name of a Library is never taken for it. A Git worktree and a workspace of `jj` are projects of their own, so each can have its own set. The home directory, a directory above it, and `/` are refused. So is a project in a mounted Space or in a [local copy](../../spaces/specs/08-local-copy.md) of one, where the files would reach other hosts that do not have what they refer to. The message names `kleya library run`.
 >
-> `kleya` finds the set of a project again after the project was moved, by the identity of its directory and the recorded items. `status --here` shows a set whose project is gone, and `use --none --project DIR` with the old path removes its state.
+> `kleya` finds the set of a project again after the project was moved, by the identity of its directory and the recorded items. `status --here` shows a set whose project is gone, and `use --none --project=DIR` with the old path removes its state.
 >
 > ### Files
 >
@@ -149,7 +149,7 @@ The page `06-library.md` does not exist yet. Its text is a block of [Attach a Li
 >
 > OpenCode writes `node_modules`, `package.json` and lock files into `.opencode/`, and a `.gitignore` that hides them and itself, unless there is one. The `.gitignore` of Kleya in `.opencode/` therefore names them too, and stays after `use --none` if one of them exists. If a `.gitignore` that is not tracked and hides itself is there already, Kleya adds its lines between two comments, and takes them out again. Any other `.gitignore` in such a directory is the conflict `exists`.
 >
-> **What remains.** A commit that is fetched later can have a file at a path of Kleya. Git then replaces the ignored file without a word. `jj` keeps the file of Kleya and shows it as a change of the tracked one, so the next commit would contain it. `use` and `status` report such a path as `tracked`, and `use --none --project` removes the file. `git add --force` also adds an ignored file. No file of Kleya holds a secret. Whoever needs a guarantee uses [`kleya library run`](#starting-a-harness-without-files).
+> **What remains.** A commit that is fetched later can have a file at a path of Kleya. Git then replaces the ignored file without a word. `jj` keeps the file of Kleya and shows it as a change of the tracked one, so the next commit would contain it. `status` reports such a path as `tracked`, and the next `use` is refused. A file there that is no longer the one that Kleya wrote belongs to the repository: Kleya gives it up, and neither overwrites nor removes it, also with `--force`. Otherwise `use --none --project` removes the file, and `jj restore` brings back that of the commit. `git add --force` also adds an ignored file. No file of Kleya holds a secret. Whoever needs a guarantee uses [`kleya library run`](#starting-a-harness-without-files).
 >
 > `git clean -x` deletes ignored files. `status` then reports `drifted`, and `use` with `--force` puts them back.
 >
@@ -330,6 +330,14 @@ After the row of `03-provisioning-and-orchestration.md`:
 
 Current text:
 
+> 3. Enforce strict privilege separation: only short-lived interactive `kleya` invocations unlock operator keychains or run `stderr` consent prompts; root keys zeroize before `kleya` exits.
+
+Becomes:
+
+> 3. Enforce strict privilege separation: only short-lived interactive `kleya` invocations unlock operator keychains or run `stderr` consent prompts; root keys zeroize before `kleya` exits. The one exception is [`kleya library start-server`](04-local-library.md#credentials-for-mcp-servers), which reads a stored secret without a terminal, for a server that the operator has allowed to have it, and never unlocks a keychain.
+
+Current text:
+
 > 5. Support provider-free workflows (`kleya space ...`, `kleya daemon ...`, `kleya cap ...`, bare-metal/macOS Nodes) without installing any `kleya-node-<provider>` plugin or cloud configuration.
 
 Becomes:
@@ -356,7 +364,7 @@ Current text:
 
 Becomes, inside the same block:
 
-> kleya library use (<LIBRARY> | --none) [--project [DIR]] [--harness NAME]... [--follow-links]
+> kleya library use (<LIBRARY> | --none) [--project[=DIR]] [--harness NAME]... [--follow-links]
 >                   [--dry-run] [--force] [--json]
 > kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
 > kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
@@ -470,7 +478,7 @@ A new section after "Deliveries of stored secrets":
 >
 > `kleya library use` can allow the servers of a Library to get stored secrets whenever a harness on this machine starts them. [Library on This Machine](cli/specs/04-local-library.md#credentials-for-mcp-servers) has the question, the permission and what gets no secret.
 >
-> This permission is no [approval in advance](#approval-in-advance): it allows no delivery to another host, is kept with the set and not below `creds/`, and has no end in time. It ends when the set is removed or the server is changed. It is the only consent that covers more than one start of a program. No daemon holds the value, so there is no copy to wipe, and `kleya creds status` lists no delivery. It names the sets that may use the secret.
+> This permission is no [approval in advance](#approval-in-advance): it allows no delivery to another host, is kept with the set and not below `creds/`, and has no end in time. It ends when the set is removed or the server is changed. It is the only consent that covers more than one start of a program. No daemon holds the value, so there is no copy to wipe, and `kleya creds status` lists no delivery.
 >
 > `kleya library start-server` forbids its core dumps before it reads a value. On macOS it never lets the Keychain ask. After an update of `kleya`, `kleya library status` on a terminal finds this out and lets macOS ask there.
 
@@ -543,7 +551,7 @@ After the bullets on a Library:
 > - Let every step of `use` and of `--none` fail as on a full disk, and end the process at every step, as for a Node. Run two `use` at once, and one beside a `kleya-noded` with the same home directory. The result is one of the two sets and no loss.
 > - Verify links to a directory and to a file with and without `--follow-links`, each variable that moves a directory, and a variable or link that leads elsewhere at the next command. Verify a second hard link, and on macOS an access list and names that differ only by case.
 > - Verify that no file of a project set appears in `git status` or `jj status` at any step, in a Git worktree, a colocated `jj` repository, one without colocation, and a secondary workspace of each. Cover a `.gitignore` of the team that includes the path, `snapshot.auto-track = "all()"`, and a `.gitignore` of OpenCode that exists before `use` or files of OpenCode that exist at `--none`.
-> - Verify the conflict `tracked` for a path in the index, in a commit of another branch, in one that only `jj` keeps, and in one fetched after `use`. A search that ends too late, or without `git`, refuses the `use`.
+> - Verify the conflict `tracked` for a path in the index, in a commit of another branch, in one that only `jj` keeps, and in one fetched after `use`. After a switch to a branch that has the file, `use --none --force` leaves that file alone. A search that ends too late, or without `git`, refuses the `use`.
 > - Verify that two projects and the user have different sets at once, that a moved project keeps its set, and that a home directory, a mounted Space and a local copy are refused as a project.
 > - Verify that a secret is in no file, argument, log or output, and that a server gets it at each start only as the permission says. A changed command, argument, variable or plugin file gets none before a new answer. Without a terminal `use` changes nothing.
 > - Check project files, `run` and `start-server` with the real harnesses in `tools/library-harness-check`.
@@ -706,7 +714,7 @@ Project servers were started from the places in the table of projects for Claude
 
 ## Merge plan
 
-1. Merge [`node_library`](2026-12-26-node_library.md) and [`library_harnesses`](2026-12-27-library_harnesses.md) first, which create `06-library.md` and complete its harnesses.
+1. Merge [`node_library`](2026-12-26-node_library.md) and [`library_harnesses`](2026-12-27-library_harnesses.md) first, which create `06-library.md` and complete its harnesses. The anchor `#approval-in-advance` in the block for the credentials page comes with the approvals of [`node_agents`](2026-12-26-node_agents.md), on which pull request 5 depends too.
 2. Add `.specs/cli/specs/04-local-library.md` from its block, with the date of the merge.
 3. Apply the other blocks. Pull requests before the merge apply the parts that they implement, as the pull requests of `node_library` do. Until `06-library.md` exists, the pages link to its block.
 4. Fold both schema fragments in, and check every `$ref`.
