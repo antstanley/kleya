@@ -95,6 +95,41 @@ pub const UNIT_STATE_SECONDS_MAX: u64 = 5;
 pub const SPACE_START_SECONDS_MAX: u64 = 50;
 /// Node: what is read of each output stream of one `systemctl` call.
 pub const UNIT_OUTPUT_BYTES_MAX: u64 = 4_096;
+/// `kleyad supervise`: pause before a unit that has failed starts again, as `RestartSec` on EC2.
+pub const SUPERVISE_RESTART_SECONDS: u64 = 5;
+/// `kleyad supervise`: a unit that has run this long counts as one that works.
+pub const SUPERVISE_STEADY_SECONDS: u64 = 60;
+/// `kleyad supervise`: time for all units to stop, one after the other. ECS waits 120 s at most.
+pub const SUPERVISE_STOP_SECONDS_MAX: u64 = 110;
+/// `kleyad supervise`: time that one unit may have to stop.
+pub const SUPERVISE_UNIT_STOP_SECONDS_MAX: u64 = 90;
+/// `kleyad supervise`: one run of a program before the start or after the end of a unit.
+pub const SUPERVISE_HOOK_SECONDS_MAX: u64 = 10;
+/// `kleyad supervise`: one request or reply, with its line feed.
+pub const SUPERVISE_LINE_BYTES_MAX: usize = 1_024;
+/// `kleyad supervise`: wait for a request, or for the client to take its reply.
+pub const SUPERVISE_IO_SECONDS: u64 = 5;
+/// `kleyad supervise`: requests that are answered at the same time. Further ones wait.
+pub const SUPERVISE_CONNECTIONS_MAX: usize = 16;
+/// `kleyad supervise`: size of one log file (10 MiB). Each unit has two.
+pub const SUPERVISE_LOG_BYTES_MAX: u64 = 10 << 20;
+/// `kleyad supervise`: largest configuration (64 KiB).
+pub const SUPERVISE_CONFIG_BYTES_MAX: u64 = 65_536;
+/// `kleyad supervise`: units in the configuration.
+pub const SUPERVISE_UNITS_MAX: usize = 16;
+/// `kleyad supervise`: different instances of templates in the life of one supervisor.
+pub const SUPERVISE_INSTANCES_MAX: usize = 64;
+/// `kleyad supervise`: arguments of a unit, with its program.
+pub const SUPERVISE_ARGUMENTS_MAX: usize = 32;
+/// `kleyad supervise`: variables that a unit may set.
+pub const SUPERVISE_VARIABLES_MAX: usize = 16;
+/// `kleyad supervise`: one argument, path or value of a variable, in bytes.
+pub const SUPERVISE_TEXT_BYTES_MAX: usize = 4_096;
+
+const _: () = assert!(SUPERVISE_UNIT_STOP_SECONDS_MAX >= SPACE_STOP_TIMEOUT_SECONDS);
+// Room for `kleyad` and `kleya-noded` beside a Space, and for the platform.
+const _: () = assert!(SUPERVISE_UNIT_STOP_SECONDS_MAX + 20 <= SUPERVISE_STOP_SECONDS_MAX);
+const _: () = assert!(SUPERVISE_STOP_SECONDS_MAX < 120);
 /// Node: one run of a staged `kleyad` that must print its revision.
 pub const CORE_UPDATE_REVISION_CHECK_SECONDS_MAX: u64 = 20;
 /// Node: time a pushed `kleyad` has to be confirmed by its controller.

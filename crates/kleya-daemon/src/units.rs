@@ -1,4 +1,9 @@
-//! Units that run the capabilities of a host, and their control through systemd.
+//! Units that run the capabilities of a host, and their control through systemd or through the
+//! supervisor of a host without it.
+
+mod supervised;
+
+pub use supervised::SupervisedUnitController;
 
 use crate::push::{failure, until, CORE_RPC_TIMEOUT};
 use async_trait::async_trait;

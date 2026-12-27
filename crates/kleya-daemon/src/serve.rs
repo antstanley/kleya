@@ -3,7 +3,8 @@
 use crate::{
     core_session::DaemonCoreHandler,
     push,
-    supervision::{CapabilitySupervisor, SystemdUnitController},
+    supervision::{CapabilitySupervisor, SystemdUnitController, UnitController},
+    units::SupervisedUnitController,
     update::{CoreUpdater, Seat},
     LOCAL_REVISION,
 };
@@ -46,6 +47,8 @@ pub struct ServeOptions {
     pub loopback_only: bool,
     /// Optional workstation inactivity timeout override (`None` uses 15m on workstations, disabled on `system_node`).
     pub idle_timeout_override: Option<Duration>,
+    /// Socket of `kleyad supervise`, which then controls the units instead of systemd.
+    pub supervisor: Option<PathBuf>,
     /// Arguments of the `kleyad` that an `InstallCore` update starts in place of this one.
     pub restart_args: Vec<String>,
 }
@@ -124,12 +127,22 @@ fn check_run_dir(run_dir: &Path, system_node: bool) -> Result<()> {
     if is_system_runtime_dir(run_dir) && !system_node {
         return Err(Error::ConfigInvalid {
             reason: format!(
-                "{} belongs to the kleyad that systemd runs with --system-node",
+                "{} belongs to the kleyad that runs as a service with --system-node",
                 run_dir.display()
             ),
         });
     }
     Ok(())
+}
+
+/// The way to restart units: the supervisor of a host without systemd, or systemd.
+fn unit_controller(supervisor: Option<PathBuf>, system_node: bool) -> Arc<dyn UnitController> {
+    match supervisor {
+        Some(socket) => Arc::new(SupervisedUnitController { socket }),
+        None => Arc::new(SystemdUnitController {
+            user_scope: !system_node,
+        }),
+    }
 }
 
 /// Serve, and meanwhile start the daemons of the Spaces that have a local store on this Node.
@@ -180,9 +193,7 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
         LOCAL_REVISION.to_owned(),
     ));
     router.refuse_nodes(revoked);
-    let units = Arc::new(SystemdUnitController {
-        user_scope: !opts.system_node,
-    });
+    let units = unit_controller(opts.supervisor, opts.system_node);
     let supervisor = CapabilitySupervisor::new(bin_dir.clone(), units);
     let supervisor = Arc::new(supervisor.with_spaces_dir(spaces_state_dir(opts.system_node)?));
     let updater = seat.map(|s| Arc::new(CoreUpdater::new(s, cancel.clone())));

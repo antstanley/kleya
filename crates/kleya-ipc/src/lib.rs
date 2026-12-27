@@ -17,6 +17,7 @@ pub mod paths;
 pub mod protocol;
 pub mod socket;
 pub mod store_place;
+pub mod supervise;
 pub mod trust;
 
 pub use frame::{read_frame, read_frame_after, write_frame, BusClient, FrameReader, FRAME_MAX};

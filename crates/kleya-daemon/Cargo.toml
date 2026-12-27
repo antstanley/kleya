@@ -25,7 +25,8 @@ clap = { workspace = true }
 kleya-core = { path = "../kleya-core" }
 kleya-ipc = { path = "../kleya-ipc" }
 kleya-net = { path = "../kleya-net" }
-rustix = { version = "1", features = ["process"] }
+nix = { version = "0.31", features = ["user"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

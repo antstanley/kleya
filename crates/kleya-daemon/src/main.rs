@@ -5,7 +5,8 @@
 
 use clap::{Parser, Subcommand};
 use kleya_core::display_text::{escape_panics, EscapedWriter};
-use kleya_daemon::{serve, LOCAL_REVISION};
+use kleya_daemon::{serve, supervise, LOCAL_REVISION};
+use kleya_ipc::supervise::{SUPERVISE_LOG_DIR, SUPERVISE_SOCKET, SUPERVISE_SOCKET_DIR};
 use std::{io::Write as _, path::PathBuf, process::ExitCode};
 use tokio_util::sync::CancellationToken;
 
@@ -47,6 +48,30 @@ enum Command {
         /// Bind loopback-only `iroh` endpoint (testing / offline mode).
         #[arg(long)]
         loopback_only: bool,
+        /// Restart services through `kleyad supervise` instead of systemd.
+        #[arg(
+            long,
+            value_name = "SOCKET",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = SUPERVISE_SOCKET
+        )]
+        supervisor: Option<PathBuf>,
+    },
+    /// Run the services of a host without systemd, such as a container. Stops them on SIGTERM.
+    Supervise {
+        /// JSON file that names the services. Only root may be able to change it.
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory of the socket for `kleyad serve --supervisor`.
+        #[arg(long, default_value = SUPERVISE_SOCKET_DIR)]
+        socket_dir: PathBuf,
+        /// Runtime directory to make for the services.
+        #[arg(long, default_value = kleya_ipc::SYSTEM_RUNTIME_DIR)]
+        run_dir: PathBuf,
+        /// Directory for the output of the services.
+        #[arg(long, default_value = SUPERVISE_LOG_DIR)]
+        log_dir: PathBuf,
     },
     /// Print the durable composite BLAKE3 host fingerprint (`kleya 2026-12-21 host fingerprint v3`).
     Fingerprint {
@@ -89,6 +114,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if matches!(cli.command, Command::Supervise { .. }) {
+        // The programs that it starts would inherit them.
+        kleya_ipc::close_inherited_fds();
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
@@ -128,6 +157,19 @@ fn init_logging(verbose: u8, json: bool) {
     }
 }
 
+/// Supervise the units, as process 1 through a child.
+async fn supervise(options: supervise::SuperviseOptions) -> ExitCode {
+    let ended = if std::process::id() == 1 {
+        supervise::run_as_init().await.map(ExitCode::from)
+    } else {
+        supervise::run(options).await.map(|()| ExitCode::SUCCESS)
+    };
+    ended.unwrap_or_else(|error| {
+        tracing::error!("kleyad supervise: {error}");
+        ExitCode::FAILURE
+    })
+}
+
 async fn run(cli: Cli) -> ExitCode {
     init_logging(cli.verbose, cli.json_logs);
     match cli.command {
@@ -142,12 +184,27 @@ async fn run(cli: Cli) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Supervise {
+            config,
+            socket_dir,
+            run_dir,
+            log_dir,
+        } => {
+            let options = supervise::SuperviseOptions {
+                config,
+                socket_dir,
+                run_dir,
+                log_dir,
+            };
+            supervise(options).await
+        }
         Command::Serve {
             state_dir,
             run_dir,
             bin_dir,
             system_node,
             loopback_only,
+            supervisor,
         } => {
             let cancel = CancellationToken::new();
             let cancel_sig = cancel.clone();
@@ -175,6 +232,7 @@ async fn run(cli: Cli) -> ExitCode {
                 system_node,
                 loopback_only,
                 idle_timeout_override: None,
+                supervisor,
                 restart_args,
             };
             match serve::run_daemon(opts, cancel).await {
