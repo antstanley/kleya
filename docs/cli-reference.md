@@ -24,7 +24,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
   - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space quarantine list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
-  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
+  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `creds status --json`, `library check --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
 - **Raw output:** `kleya connect`, `node exec`, `node harness`, the steps of `node apply`, and `space exec` pass the program's bytes through unchanged, including control sequences. If you do not trust the program, redirect its output to a file. `completions` and `config show` are not escaped either.
@@ -590,11 +590,11 @@ Ctrl-C and `SIGTERM` end `publish` and `get` with status `130` and leave everyth
 ### `kleya space creds`
 
 ```text
-kleya space creds sync <NAME> --preset <PRESET>... [--persist-s3] [--node <NODE>]
+kleya space creds sync <NAME> --preset <NAME[=VARIABLE]>... [--ttl-hours <HOURS>] [--persist-s3] [--node <NODE>]
 kleya space creds revoke <NAME> [--node <NODE>]
 ```
 
-- `sync`: interactively authorizes one or more repeatable `--preset` values (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`), seals a root-signed `SealedCredentials` packet, and installs it in `kleya-spaced` memory locally or on `--node <NODE>`. Pass `--persist-s3` to also persist `grants/current.sealed` to S3.
+- `sync`: interactively authorizes one or more repeatable `--preset` values (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`, or the name of a [stored secret](credentials.md#stored-secrets)), seals a root-signed `SealedCredentials` packet, and installs it in `kleya-spaced` memory locally or on `--node <NODE>`. `NAME=VARIABLE` gives the value another variable, such as `npm=NODE_AUTH_TOKEN`; not for `aws`, `azure` and `git`. `--ttl-hours` (1 to 168) wipes the copy earlier than the source ends, and sets the life of a stored secret there, which is 24 hours without it. Pass `--persist-s3` to also persist `grants/current.sealed` to S3; a stored secret is refused with it. All secrets are sent or none. Needs a terminal, otherwise it exits `10`. Ctrl-C ends it with `10` too, wherever it waits. If it was already sending, stderr says that the receiver can have got the credentials, and how to wipe them there.
 - `revoke`: immediately zeroizes cached credentials locally or on `--node <NODE>`. The host stays a member of the Space; [`kleya space revoke`](#kleya-space-revoke) ends that.
 
 ### `kleya space verify-commit`
@@ -762,6 +762,28 @@ Inspects the per-Space local `kleya-spaced` process like `kleya space status`, o
 
 ---
 
+## `kleya creds`
+
+Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on Nodes, and says which Nodes got one. It needs no daemon and no provider plugin. No command prints a value.
+
+```text
+kleya creds store <NAME> [--variable <VARIABLE>]
+kleya creds remove <NAME>
+kleya creds status [<NAME>] [--json]
+```
+
+- `store`: asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. Replaces a secret of the same name. `--variable` is the environment variable that programs get. Only `agent` has a default, `CLAUDE_CODE_OAUTH_TOKEN`. Prints the name, the variable and the fingerprint. Refused on a Node.
+- `remove`: deletes the secret from this machine, and succeeds if there is none. Nodes that got it keep it.
+- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked`, `copy until ...`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
+
+| Exit | Meaning |
+|---|---|
+| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` on a Node, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
+| `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access |
+| `74` | A file or the Keychain cannot be read or written |
+
+A usage error of these commands does not repeat what was typed, because it can be the secret.
+
 ## `kleya library`
 
 A [Library](library.md) is one definition of skills, MCP servers and plugins for coding harnesses.
@@ -835,7 +857,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
 | `8` | `CloudInitFailed` | The Node is not ready, its bootstrap has failed, or it did not become ready within 15 minutes. The text has the Node's reason |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll`, `kleya cap enable --node`, `kleya space attach` or a request to a provider plugin interrupted. The Node may go on with a change that it has received |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined, not given in time or needed without a terminal, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll`, `kleya cap enable --node`, `kleya space attach`, `kleya space creds` or a request to a provider plugin interrupted. The Node may go on with a change that it has received |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `71` | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started; try later, or another size, market or zone |
 | `72` | `QuotaExceeded` | A quota of the provider account is reached. Nothing was started, and repeating does not help |

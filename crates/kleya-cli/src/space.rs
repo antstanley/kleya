@@ -4,18 +4,18 @@
 //! `kleya-cli` links zero `aws-sdk-s3`, zero `redb`, and zero `space-nfs` crates.
 
 use crate::{
-    bindings::{read_bounded_file, read_private_secret_file, BindingStore},
+    bindings::{read_bounded_file, read_private_secret_file},
     bus::{
         ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
         KleyadBus,
     },
     cap::map_core_error,
     clap_args::{
-        KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceCredsCommand, SpaceDaemonCommand,
-        SpaceScratchCommand, SpaceStoreCommand, SpaceWsCommand,
+        KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceDaemonCommand, SpaceScratchCommand,
+        SpaceStoreCommand, SpaceWsCommand,
     },
     envelope::{print_json_data, print_json_list},
-    output, session,
+    output,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{remote::FRAME_MAX, CapabilityName, Error, ParsedConfig, Result};
@@ -26,7 +26,7 @@ use kleya_ipc::{
 use space_core::{
     access::AccessState,
     crypto::{
-        random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_grant_at,
+        random_bytes, seal_attach_subkeys, sign_space_grant, sign_space_grant_at,
         DecodedKeyEnvelope, HybridSigningKeyPair,
     },
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
@@ -55,6 +55,7 @@ use zeroize::Zeroizing;
 mod access;
 mod artifact;
 mod author;
+mod creds;
 pub(crate) mod enter;
 mod exec;
 mod grants;
@@ -162,7 +163,7 @@ pub async fn run_space(
         SpaceCommand::Scratch { action } => run_space_scratch(action).await,
         SpaceCommand::Artifact { action } => artifact::run(action, cancel).await,
         SpaceCommand::Quarantine { action } => quarantine::run(action, cancel).await,
-        SpaceCommand::Creds { action } => run_space_creds(action, cfg, cancel).await,
+        SpaceCommand::Creds { action } => creds::run(action, cfg, cancel).await,
         SpaceCommand::VerifyCommit { name, rev, json } => {
             run_verify_commit(cfg, &name, &rev, json, cancel).await
         }
@@ -518,67 +519,6 @@ async fn run_space_scratch(action: SpaceScratchCommand) -> Result<i32> {
         output::line(scratch.display())?;
     }
     Ok(0)
-}
-
-async fn run_space_creds(
-    action: SpaceCredsCommand,
-    cfg: &ParsedConfig,
-    cancel: &CancellationToken,
-) -> Result<i32> {
-    match action {
-        SpaceCredsCommand::Sync {
-            name,
-            presets,
-            persist_s3,
-            node,
-        } => {
-            let mut owner = Owner::open(cfg, &name)?;
-            let preset_refs: Vec<&str> = presets.iter().map(String::as_str).collect();
-            let mut sources = cfg.credentials.clone();
-            sources.extend(owner.config.credential_sources.clone());
-            let bin_dir = resolve_bin_dir(cfg).ok();
-            let (packet, bytes) = session::authorize_presets(
-                &preset_refs,
-                &sources,
-                bin_dir.as_deref(),
-                &format!("space:{name}"),
-                &mut session::consent,
-            )?;
-            // Last, because consent and the login of a source can take long.
-            let current = owner.current(cancel).await?;
-            let sealed = seal_credentials(
-                &current.subkeys.domain_keys,
-                &owner.root.signer,
-                owner.config.space_id,
-                packet.generation,
-                packet.expires,
-                &bytes,
-            )
-            .map_err(map_space_err)?;
-            drop(owner);
-            drop(current);
-            drop(bytes);
-
-            let req = SpaceIpcRequest::InstallCreds {
-                ipc_version: IPC_VERSION_V1,
-                sealed,
-                persist_s3,
-            };
-            let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
-            expect_space_ok(&name, None, resp)?;
-            output::line(format_args!("installed credentials for space '{name}'"))?;
-            Ok(0)
-        }
-        SpaceCredsCommand::Revoke { name, node } => {
-            let req = SpaceIpcRequest::RevokeCreds {
-                ipc_version: IPC_VERSION_V1,
-            };
-            let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
-            expect_space_ok(&name, None, resp)?;
-            output::line(format_args!("revoked credentials for space '{name}'"))?;
-            Ok(0)
-        }
-    }
 }
 
 /// Where a Space is attached.
@@ -1121,21 +1061,6 @@ async fn invoke_spaced_worker(
     }
     serde_json::from_slice(&out_bytes)
         .map_err(|_| invalid_reply("kleya-spaced worker", "WorkerResponse"))
-}
-
-async fn dispatch_space_request(
-    cfg: &ParsedConfig,
-    space_name: &str,
-    node: Option<&str>,
-    req: &SpaceIpcRequest,
-    cancel: &CancellationToken,
-) -> Result<SpaceIpcResponse> {
-    if let Some(handle) = node {
-        let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
-        send_remote_space_ipc(cfg, &binding, space_name, req, cancel).await
-    } else {
-        send_local_space_ipc(space_name, req).await
-    }
 }
 
 /// Have the daemon store every edit of a workspace. An interrupt ends only the wait for that.
