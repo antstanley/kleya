@@ -71,7 +71,7 @@ Every instance launched by `kleya-node-aws`, with its volumes, network interface
 
 ## Manual live smoke procedure
 
-1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"` and pinned AL2023 artifacts under `[providers.aws.artifacts.arm64]`.
+1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"`. With a `kleya` that is not a release, also [name binaries of the same commit](nodes.md#binaries-on-first-boot).
 2. Verify dry-run resolution without provisioning:
    ```bash
    kleya --region eu-west-1 launch --name e2e-smoke --enrollment fingerprint --dry-run
@@ -84,6 +84,14 @@ Every instance launched by `kleya-node-aws`, with its volumes, network interface
    kleya terminate e2e-smoke --yes
    ```
    `kleya launch --wait-bootstrap` must return `0` on the first boot, without a reboot of the Node. Check this on Amazon Linux 2023 before each release: no automated test covers the file modes of a real first boot.
+
+4. Check the coding harnesses of a newly launched Node. No automated test runs their real installers:
+   ```bash
+   kleya node exec e2e-smoke -- claude --version
+   kleya node exec e2e-smoke -- codex --version
+   kleya node exec e2e-smoke -- grep hasCompletedOnboarding .claude.json
+   kleya node exec e2e-smoke -- no-such-program      # 74, names the program and the PATH
+   ```
 
 ## Manual `kleyad` update and rollback
 

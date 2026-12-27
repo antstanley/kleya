@@ -15,6 +15,17 @@
 - **Raw output:** `kleya` writes `OUTPUT` and `STDERR` bytes to the operator's stdout and stderr unchanged in both modes, including control sequences. Escaping them would corrupt binary output and break terminal programs. Control frames are not part of these streams, and their text is escaped. The two streams are independent, as is their backpressure: each keeps its own order, but nothing keeps the order between them. If both go to one terminal or file, parts of one may appear between parts of the other. PTY mode has one stream and keeps the order.
 - **End of the output:** After `Finished`, `kleya` passes on everything the Node still sends, however slowly the operator's program reads it. If the end of a stream does not arrive, and nothing else does for `STREAM_DRAIN_TIMEOUT` (10 seconds), or if a byte cannot be written, the output is incomplete: the command returns `Io` (74) instead of `0`. A status of the process other than `0` is kept. `kleya` does not wait for more input once the process has ended.
 
+## Environment of programs
+
+A program starts with these variables and no others from the daemon. Later rows replace earlier ones:
+
+| Source | Variables |
+|---|---|
+| `kleya-noded` | `HOME`, `USER`, `LANG`, `PATH`, `TERM` with a PTY, and `KLEYA_RUNTIME_DIR` with the runtime directory of the daemon, so that `kleya` on the Node reaches the same daemons |
+| `RemoteMachine.env`, then `RemoteJob.env` | As configured |
+
+If a program is not found, the reason names it and the `PATH`: `program 'codex' not found in /home/ec2-user/.local/bin:…`. A program that was named with a `/` is not sought there, and the reason has no `PATH`. Pipes, a PTY, the steps of a job and a remote `TerminalAdapter` give the same reason. A reason has at most 200 characters: of a program name with more than 100 the end is kept, and a reason that was cut ends in `…`.
+
 ---
 
 ## Assumptions and open questions
