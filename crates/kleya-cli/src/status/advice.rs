@@ -92,9 +92,9 @@ pub(super) fn about_absent(node: &str, provider: &PluginName, is_listed: bool) -
         String::new()
     };
     format!(
-        "It may be starting, stopped or gone. {state}'kleya terminate {node}' with the --region \
-         and --profile of its launch removes the record if it is gone, and asks before it ends \
-         one that is not"
+        "It may be starting, stopped or gone. {state}'kleya terminate {node} --provider \
+         {provider}' with the --region and --profile of its launch removes the record if it is \
+         gone, and asks before it ends one that is not"
     )
 }
 
@@ -181,7 +181,10 @@ mod tests {
             "{listed}"
         );
         for text in [listed, about_absent("dev", &provider, false)] {
-            assert!(text.contains("'kleya terminate dev' with"), "{text}");
+            assert!(
+                text.contains("'kleya terminate dev --provider hetzner' with"),
+                "{text}"
+            );
             assert!(!text.contains("revoke"), "{text}");
         }
         // No provider can say that a Node is gone that was enrolled by hand.

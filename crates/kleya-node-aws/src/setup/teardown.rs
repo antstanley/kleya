@@ -4,7 +4,8 @@
 
 use super::{
     changed, ec2, iam, kms,
-    removal::{self, access_of, Asked, Fate, Found, Judged, Piece, Store},
+    plan::check_owner,
+    removal::{self, access_of, Asked, Fate, Found, Judged, Piece, Running, RunningKind, Store},
     Acted, Place, Setup, Stepped, BUSY,
 };
 use crate::{limits::IAM_PROPAGATION_SECONDS_MAX, patience::Patience, AwsPluginError, Result};
@@ -228,7 +229,15 @@ impl Teardown {
             return Ok(None);
         }
         let place = &self.setup.place;
-        let running = ec2::read_running(&self.ec2, place).await?;
+        let mut running = ec2::read_running(&self.ec2, place).await?;
+        let foreign = |one: &Running| one.kind == RunningKind::Foreign;
+        if running.iter().any(foreign) {
+            // A profile that only has the name stays, and so does what its instances get from it.
+            let profile = iam::read_profile(&self.setup.iam, place).await?;
+            if profile.is_some_and(|found| check_owner(&found.tags, &place.region).is_err()) {
+                running.retain(|one| !foreign(one));
+            }
+        }
         Ok(removal::nodes_left(place, &running))
     }
 

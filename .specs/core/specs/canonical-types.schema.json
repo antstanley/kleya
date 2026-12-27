@@ -6,7 +6,7 @@
   "$defs": {
     "NodeKind": {
       "type": "string",
-      "enum": ["aws-ec2", "bare-metal", "macos", "container"]
+      "enum": ["aws-ec2", "aws-fargate", "aws-microvm", "bare-metal", "macos", "container"]
     },
     "CapabilityAuthPolicy": {
       "type": "string",

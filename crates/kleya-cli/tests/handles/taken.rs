@@ -20,6 +20,13 @@ fn launch<'a>(name: &'a str, flags: &[&'a str]) -> Vec<&'a str> {
     [&launch[..], flags].concat()
 }
 
+/// A plugin that settles each launch and answers the rest with `replies`.
+fn lab(replies: &[(&str, Value)]) -> Lab {
+    let [info, ready] = crate::settling("fingerprint");
+    let settling = [("describe-provider", info), ("enrollment-preflight", ready)];
+    Lab::new(&[&settling[..], replies].concat())
+}
+
 /// Neither a plugin nor `kleyad` is started for it. This lab has none that would answer.
 #[test]
 fn a_name_of_this_host_is_refused_before_anything_is_started() {
@@ -30,7 +37,7 @@ fn a_name_of_this_host_is_refused_before_anything_is_started() {
         ("other", HostBindingState::Paired),
         ("manual", HostBindingState::Paired),
     ] {
-        let lab = Lab::new(&[("list", nodes(&[])), planned(), ended()]);
+        let lab = lab(&[("list", nodes(&[])), planned(), ended()]);
         lab.bind("n-1", "dev", provider);
         let store = BindingStore::open_at(lab.tmp.path().join("bindings")).unwrap();
         let mut record = store.resolve("dev").unwrap().unwrap();
@@ -50,7 +57,8 @@ fn a_name_of_this_host_is_refused_before_anything_is_started() {
                                another --name";
                 let by_launch = format!(
                     "is taken on this host by n-1 ({provider}, lab). Choose another --name. If \
-                     that Node is gone, 'kleya terminate {name}' removes its record"
+                     that Node is gone, 'kleya terminate {name} --provider {provider}' with the \
+                     --region and --profile of its launch removes its record"
                 );
                 let reason = if provider == "manual" {
                     by_hand
@@ -73,7 +81,7 @@ fn a_name_at_the_provider_is_refused_until_its_node_has_ended() {
             in_state("n-1", "dev", "terminated"),
             in_state("n-2", "dev", state),
         ];
-        let lab = Lab::new(&[("list", nodes(&found)), planned()]);
+        let lab = lab(&[("list", nodes(&found)), planned()]);
         let shown = lab.run(&dry);
         assert_eq!((shown.code, shown.out.as_str()), (2, ""), "{}", shown.err);
         let taken = "the name 'dev' is taken at mock by n-2 (";
@@ -87,7 +95,7 @@ fn a_name_at_the_provider_is_refused_until_its_node_has_ended() {
         node("n-3", Some("devbox")),
         node("n-4", None),
     ];
-    let lab = Lab::new(&[("list", nodes(&free)), planned()]);
+    let lab = lab(&[("list", nodes(&free)), planned()]);
     let shown = lab.run(&dry);
     assert_eq!(
         (shown.code, shown.out.as_str()),
@@ -104,8 +112,10 @@ fn a_provider_that_cannot_list_starts_nothing() {
     for (answer, code) in [
         (refusal("provider", "throttled"), 70),
         (json!({"kind": "ok", "id": 0}), 74),
+        // A plugin from before backends does not say whether it has read them all.
+        (json!({"kind": "nodes", "id": 0, "nodes": []}), 74),
     ] {
-        let lab = Lab::new(&[("list", answer), planned()]);
+        let lab = lab(&[("list", answer), planned()]);
         let shown = lab.run(&dry);
         assert_eq!(
             (shown.code, shown.out.as_str()),
@@ -120,7 +130,7 @@ fn a_provider_that_cannot_list_starts_nothing() {
 /// It is random, and one call less can fail.
 #[test]
 fn a_name_that_is_made_up_is_not_looked_for() {
-    let lab = Lab::new(&[("list", refusal("provider", "throttled")), planned()]);
+    let lab = lab(&[("list", refusal("provider", "throttled")), planned()]);
     let shown = lab.run(&["launch", "--enrollment", "fingerprint", "--dry-run"]);
     assert_eq!(
         (shown.code, shown.out.as_str()),
@@ -134,7 +144,7 @@ fn a_name_that_is_made_up_is_not_looked_for() {
 /// Somebody has deleted the file. Nothing else would free the name.
 #[test]
 fn a_name_without_a_record_is_free() {
-    let lab = Lab::new(&[("list", nodes(&[])), planned()]);
+    let lab = lab(&[("list", nodes(&[])), planned()]);
     lab.bind("n-1", "dev", "mock");
     fs::remove_file(lab.tmp.path().join("bindings/n-1.json")).unwrap();
     for name in ["dev", "n-1"] {
@@ -145,7 +155,7 @@ fn a_name_without_a_record_is_free() {
 
 #[test]
 fn a_dry_run_makes_no_store() {
-    let lab = Lab::new(&[("list", nodes(&[])), planned()]);
+    let lab = lab(&[("list", nodes(&[])), planned()]);
     let shown = lab.run(&launch("dev", &["--dry-run"]));
     assert_eq!(shown.code, 0, "{}", shown.err);
     assert!(!lab.tmp.path().join("bindings").exists());
@@ -223,7 +233,7 @@ async fn an_enrollment_does_not_replace_one_that_was_faster() {
 /// In another case, or with a space, it would look like the name of another Node.
 #[test]
 fn a_name_that_no_node_can_have_is_refused_before_anybody_is_asked() {
-    let lab = Lab::new(&[("list", nodes(&[])), planned()]);
+    let lab = lab(&[("list", nodes(&[])), planned()]);
     for name in ["Dev", "dev ", " dev", "", "dev_1", "-dev"] {
         let name = format!("--name={name}");
         let shown = lab.run(&["launch", "--enrollment", "fingerprint", &name]);

@@ -134,6 +134,10 @@ impl Lab {
         self.host.tmp.path().join("called").exists()
     }
 
+    fn has_launched(&self) -> bool {
+        self.host.tmp.path().join("launched").exists()
+    }
+
     fn state(&self) -> Option<HostBindingState> {
         let store = BindingStore::open_at(self.host.tmp.path().join("bindings")).unwrap();
         store.resolve("new").unwrap().map(|binding| binding.state)
@@ -202,7 +206,7 @@ async fn nothing_is_launched_before_the_operator_has_agreed() {
         let args = [&["--provider", "mock", "launch"], &job[..]].concat();
         let (mut asked, _serving) = lab.start(&args, &[]);
         asked.wait_for(QUESTION).await;
-        assert!(!lab.provider_called());
+        assert!(!lab.has_launched());
         if interrupted {
             asked.interrupt();
         } else {
@@ -215,11 +219,29 @@ async fn nothing_is_launched_before_the_operator_has_agreed() {
             screen.contains(place) && screen.contains("' for its job? "),
             "{screen}"
         );
-        assert!(!lab.provider_called());
+        assert!(!lab.has_launched());
         assert_eq!(lab.state(), None);
         lab.assert_nothing_sent(&screen);
     }
-    assert!(!lab.provider_called());
+    assert!(!lab.has_launched());
+}
+
+/// Somebody else launches a Node with the name while the operator thinks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_taken_during_the_question_launches_nothing() {
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+    let args = launch_args(&["--remote-job", &lab.job, "--preset", "npm"]);
+    let (mut asked, _serving) = lab.start(&args, &[]);
+    asked.wait_for(QUESTION).await;
+    fs::write(lab.host.tmp.path().join("taken"), "").unwrap();
+    asked.enter("y\n");
+    let (code, _, screen) = asked.end().await;
+    assert_eq!(code, 2, "{screen}");
+    let taken = "the name 'new' is taken at mock by other-1 (Running)";
+    assert!(screen.contains(taken), "{screen}");
+    assert!(!lab.has_launched());
+    assert_eq!(lab.state(), None);
+    lab.assert_nothing_sent(&screen);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -527,7 +549,7 @@ async fn a_node_that_is_enrolled_otherwise_while_it_starts_gets_no_approved_secr
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_launch_that_no_approval_covers_contacts_no_provider() {
+async fn a_launch_that_no_approval_covers_starts_nothing() {
     let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
     approve(&lab);
     lab.session(":");
@@ -538,6 +560,27 @@ async fn a_launch_that_no_approval_covers_contacts_no_provider() {
     let why = "gh was not sent to the new node 'new': it comes from external, which no approval \
                covers. Nothing was launched";
     assert!(stderr.contains(why), "{stderr}");
-    assert!(!lab.provider_called());
+    assert!(!lab.has_launched());
     lab.assert_nothing_sent(&stderr);
+}
+
+/// The plugin chooses how a Node is enrolled if the operator does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_asked_for_a_node_that_is_enrolled_by_fingerprint() {
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+    let plugin = lab.host.bin_dir.join("kleya-node-mock");
+    let script = fs::read_to_string(&plugin).unwrap();
+    let mode = |name| super::super::settling(name)[1].to_string();
+    assert!(script.contains(&mode("secret")), "{script}");
+    write_exec(
+        &plugin,
+        &script.replace(&mode("secret"), &mode("fingerprint")),
+    );
+    let args = launch_args(&["--remote-job", &lab.job, "--preset", "npm"]);
+    let (asked, _serving) = lab.start(&args, &[]);
+    let (code, _, screen) = asked.end().await;
+    assert_eq!(code, 2, "{screen}");
+    assert!(screen.contains("this launch starts neither"), "{screen}");
+    assert!(!screen.contains(QUESTION), "{screen}");
+    assert!(lab.provider_called() && !lab.has_launched());
 }

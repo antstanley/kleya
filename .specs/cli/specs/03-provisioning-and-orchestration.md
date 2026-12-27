@@ -1,6 +1,6 @@
 # 03 — Pluggable Provider Provisioning and Cross-Capability Orchestration
 
-**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** cli
 
 `kleya` orchestrates compute provisioning through out-of-process `node-provider/v1` plugins, Core host enrollment through `kleyad`, and cross-capability Space attachment through `kleya-spaced` in one transactional UX without coupling Spaces to compute providers.
 
@@ -10,7 +10,7 @@
 
 - **Single-pass Node + Space launch (`kleya launch [--provider <p>] --space <space> --ws <ws> [--shared-write] [--connect]`):**
   1. Resolves `<p>` from `--provider`, `KLEYA_PROVIDER`, or `Config.default_provider`, validates local inputs (the Library, `SpaceConfig`, `RemoteMachine`, `RemoteJob`, terminal requirement for `--connect`), unlocks `KeyEnvelope` once in `kleya` memory, and spawns trusted `kleya-node-<p>` (`node-provider/v1`) for the duration of the launch.
-  2. Calls `EnrollmentPreflight` (when `--enrollment secret`) and `Launch` + `WaitRunning` on `kleya-node-<p>`, passing `enabled_capabilities = ["nodes", "spaces"]` and `[providers.<p>]` config; on `--enrollment secret`, `kleya` passes `EnrollmentSeal` responses to `kleyad` to complete `kleya/core/1` post-quantum enrollment.
+  2. Calls `DescribeProvider`, `EnrollmentPreflight` and `Launch` + `WaitRunning` on `kleya-node-<p>`, and refuses a [backend](../../nodes/specs/05-compute-provider-plugins.md#backends) that cannot mount a Space before `Launch`, passing `enabled_capabilities = ["nodes", "spaces"]` and `[providers.<p>]` config; on `--enrollment secret`, `kleya` passes `EnrollmentSeal` responses to `kleyad` to complete `kleya/core/1` post-quantum enrollment.
   3. Ensures `kleya-noded` and `kleya-spaced` are installed and enabled on the Node via `CoreFrame::InstallCapability` / `EnableCapability`.
   4. Has the Node start the daemon of the Space (`CoreFrame::EnableCapability` with its name). Queries the remote `kleya-spaced`'s `(IrohEndpointId, HybridSigningPublicKey, mlkem768_encaps_key)` over `kleyad`'s paired `kleya/core/1` session (`CoreFrame::CapabilityControl` carrying `SpaceIpcRequest::EnrollInfo`), mints a bounded `SpaceGrant` + `ML-KEM-768`-encapsulated subkey bundle, delivers it via `CoreFrame::CapabilityControl` carrying `SpaceIpcRequest::AttachGrant` to mount `~/space/<space>` and attach `ws/<ws>`, and zeroizes root keys in `kleya` memory.
   5. Applies `RemoteMachine`, attaches the [Library](../../06-launch-and-connect.md#library-of-a-launch), runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly. The shell or harness is an ordinary `kleya/node/1` run of `kleya space exec --ws <ws> --no-watch <space> -- <program>` on the Node, with `kleya` from the `PATH` of programs, so it has the credentials and author of the Space. `kleya node harness --space` does the same. Neither `kleya-noded` nor its protocol knows about Spaces. `RemoteJob` runs outside of the workspace. Both get the secrets of [`--preset`](../../11-credentials-and-sso.md#secrets-for-programs).

@@ -72,6 +72,7 @@ region = "eu-west-1"                  # default: "eu-west-1"
 # profile = "sandbox"                 # optional AWS CLI profile; default: SDK default chain
 # account_id = "111122223333"         # optional; every command refuses another account
 # endpoint_url = "http://localhost:4566" # optional custom endpoint (e.g. Floci emulator)
+backend = "ec2"                       # how a Node runs; "ec2" is the only one
 instance_type = "m8g.xlarge"          # default: "m8g.xlarge"
 disk_gib = 100                        # root disk in GiB, 8-16384; default: 100
 market = "spot"                       # "spot" (default) or "on-demand"

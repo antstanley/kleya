@@ -106,7 +106,7 @@ Does the same as `kleya cap enable` for one capability, or for all in `capabilit
 Starts a machine at your provider, pairs with it and waits until it is ready. With options, it also opens a Space on it, applies machine settings, attaches a [Library](library.md#attach-it-at-launch), runs a job and opens a shell.
 
 ```text
-kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
+kleya launch [--backend <NAME>] [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
              [--market spot|on-demand] [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
              [--enrollment secret|fingerprint] [--machine <FILE>] [--library <LIBRARY> | --no-library]
              [--remote-job <FILE>] [--space <SPACE> [--ws <WS>] [--shared-write] [--lease-mode strict|optimistic]
@@ -115,6 +115,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 
 | Flag | Default | Description |
 |---|---|---|
+| `--backend <NAME>` | Provider default (`ec2` on AWS) | How the provider runs the Node. `kleya node provider list` names the backends of each plugin. `kleya-node-aws` has only `ec2`; any other name exits `2` and starts nothing |
 | `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`). It must be [free](#names-of-nodes) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
@@ -123,7 +124,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--wait-bootstrap` | Off | Has no effect: a launch waits until the Node is ready anyway, and with `--enrollment fingerprint` it never does. It cannot be combined with `--no-wait-bootstrap` |
 | `--no-wait-bootstrap` | Off | Return immediately after compute state reaches `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, `--library`, or `--remote-job`) |
 | `--dry-run` | Off | Print one launch plan summary line on stdout without provisioning |
-| `--enrollment <MODE>` | `secret` | `secret` (workload KMS/secret delivery) or `fingerprint` (out-of-band BLAKE3 fingerprint verification) |
+| `--enrollment <MODE>` | Backend default (`secret` on AWS) | `secret` (workload KMS/secret delivery) or `fingerprint` (out-of-band BLAKE3 fingerprint verification) |
 | `--machine <FILE>` | Unset | Apply a `RemoteMachine` JSON document (<= 1 MiB) after readiness |
 | `--library <LIBRARY>` | [`default_library`](configuration.md#full-annotated-configtoml) | Attach this [Library](library.md#attach-it-at-launch) after `--machine`. A name in `~/.config/kleya/libraries/`, or a path that contains a `/`. It is checked before anything is started |
 | `--no-library` | Off | Attach none, whatever `default_library` says |
@@ -133,7 +134,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
-| `--preset <NAME[=VARIABLE]>` | Unset (requires `--remote-job` or `--connect`) | Give the job and the shell a [secret](#secrets-for-the-program---preset). Repeatable. Asks before the provider is contacted, and not at all with `--dry-run`. Not with `--enrollment fingerprint` |
+| `--preset <NAME[=VARIABLE]>` | Unset (requires `--remote-job` or `--connect`) | Give the job and the shell a [secret](#secrets-for-the-program---preset). Repeatable. Asks once the provider has checked the launch and before anything is started, and not at all with `--dry-run`. Not with `--enrollment fingerprint` |
 
 #### Names of Nodes
 
@@ -141,6 +142,8 @@ A name has 1 to 63 lower-case letters, digits and hyphens, and does not begin wi
 
 - on this host, by a Node of any provider, account and region, by one that you revoked, or by one that you enrolled by hand
 - at the provider, in the account and region of the launch, by a Node that has not ended. Another host can have started it
+
+If a backend of the provider cannot be read, the launch goes on, and stderr says that a Node there can have the name too.
 
 Choose another name. If the Node on this host is gone, [`kleya terminate`](#kleya-terminate) removes its record, and the name is free again. A launch that failed after its Node was started keeps the name, because that Node can still run.
 
@@ -164,9 +167,11 @@ If you gave `--config`, `--profile` or `--region`, also by a variable, every com
 kleya list [--json]
 ```
 
-Lists Kleya-managed Nodes from the active compute provider plugin. With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `state`, `managed`, `summary`).
+Lists Kleya-managed Nodes from the active compute provider plugin, of all its backends. Each line has, separated by tabs: ID, name, state, backend, size, market, scope, start, and end if the provider ends the Node by itself. `-` stands for what is not known. A Node without a name at the provider is shown with its name on this host. If a backend could not be read, stderr names it and its Nodes are missing.
 
-If paired Nodes of that provider are missing from the answer, stderr names up to 10 of them. They are in another region or account, or were ended without `kleya`.
+With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `backend`, `node_kind`, `state`, `managed`, `instance_type`, `market`, `started_at`, `expires_at`, `summary`).
+
+If paired Nodes of that provider are missing from the answer, stderr names up to 10 of them. They are in another region or account, or were ended without `kleya`. This is left out if a backend could not be read.
 
 ### `kleya status`
 
@@ -237,7 +242,7 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. Then it names the [stored secrets](credentials.md#stored-secrets) that the Node had got, because these work on. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs. A Node that has ended has no name any more, although AWS shows it for about an hour. Its ID still finds it.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. Then it names the [stored secrets](credentials.md#stored-secrets) that the Node had got, because these work on. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs. If the provider could not read one of its backends, a name that only the provider knows exits [`70`](troubleshooting.md#not-certain-which-node-is-called-exit-70): use the ID. A Node that has ended has no name any more, although AWS shows it for about an hour. Its ID still finds it.
 
 stdout has one line, `terminated: id=<id> name=<name>`.
 
@@ -274,7 +279,7 @@ If a Space does not confirm within 35 seconds that its edits are stored, `kleya`
 | `4` | Several Nodes have this name. Use an ID from the message |
 | `9` | Kleya does not manage the machine |
 | `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |
-| `70` | The provider [did not answer](troubleshooting.md#a-handle-finds-no-node-exit-3-or-70) whether the handle is an ID, or refused something |
+| `70` | The provider [did not answer](troubleshooting.md#a-handle-finds-no-node-exit-3-or-70) whether the handle is an ID, [could not read a backend](troubleshooting.md#not-certain-which-node-is-called-exit-70) while it looked for a name, or refused something |
 | `130` | Interrupted later. The Node keeps running |
 
 After a no, let a long flush finish, or end the programs that use the mount on the Node, and repeat the command. `kleya space attach` attaches a Space again that was already unmounted. Add `--discard-unflushed` only if the edits may be lost.
@@ -296,7 +301,7 @@ kleya node provider disable <PROVIDER>
 kleya node provider update [<PROVIDER>]
 ```
 
-- `list --json` emits `JsonList<ProviderPluginStatus>` (`provider`, `binary_path`, `protocol`, `version`, `enrollment_modes`).
+- `list --json` emits `JsonList<ProviderPluginStatus>` (`provider`, `binary_path`, `protocol`, `version`, `enrollment_modes`, `backends`). A plugin that gives no valid answer is left out, and stderr says why.
 - `enable` treats `kleya-node-<provider>` as [`kleya cap enable`](#kleya-cap-enable) treats a local capability daemon, then calls `describe-provider`. Only `aws` is published by Kleya. Any other provider must be in `bin_dir` already, or the command exits `2`.
 - `disable` prints removal instructions without modifying cloud resources.
 - `update` brings `kleya-node-aws` to the version of `kleya`. Naming a third-party provider exits `2`. Without `<PROVIDER>`, third-party plugins are skipped with a note on stderr.

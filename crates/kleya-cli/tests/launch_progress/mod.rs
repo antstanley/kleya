@@ -10,8 +10,8 @@ use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
 use kleya_core::{Blake3Digest, IrohEndpointId, PluginName};
 use kleya_ipc::{
     read_frame, write_frame, BusErrorCode, BusHello, BusRequest, BusResponse, CoreFrame,
-    HostBindingState, PrivateUnixListener, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
-    KLEYAD_STREAMS_SOCKET_NAME,
+    HostBinding, HostBindingState, PrivateUnixListener, StreamClaimToken, StreamDirection,
+    KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use node_core::{NodeFrame, NodeRequest};
 use serde_json::json;
@@ -325,25 +325,33 @@ async fn launch(script: Script, flags: &[&str]) -> Launched {
     launch_with(script, flags, &[]).await
 }
 
-/// Let the compute provider launch the Node `new`, and leave a file `called` when it is started.
+/// Let the compute provider launch the Node `new`, and leave a file `called` when it is started, and
+/// `launched` when it is to launch something.
 /// The shell command `meanwhile` runs before a launch is answered.
 fn provide_new_node(host: &Host, meanwhile: &str) {
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
-        "state": "running", "managed": true,
+        "state": "running", "managed": true, "backend": "metal", "node_kind": "bare-metal",
     });
+    // Once there is a file `taken`, somebody else has launched a Node with that name.
+    let mut other = node.clone();
+    other["node_id"] = "other-1".into();
+    let taken = json!({"kind": "nodes", "id": 0, "nodes": [other], "unread": []});
+    let [info, secret] = super::settling("secret");
+    let [_, fingerprint] = super::settling("fingerprint");
     let script = format!(
         r#"cd '{}'; : > called
 while read -r line; do case "$line" in
-*'"kind":"list"'*) echo '{}' ;;
-*'"kind":"enrollment-preflight"'*) echo '{}' ;;
-*'"kind":"launch"'*) {meanwhile}
+*'"kind":"list"'*) [ ! -e taken ] || {{ echo '{taken}'; continue; }}; echo '{}' ;;
+*'"kind":"describe-provider"'*) echo '{info}' ;;
+*'"kind":"enrollment-preflight"'*'"enrollment":"fingerprint"'*) echo '{fingerprint}' ;;
+*'"kind":"enrollment-preflight"'*) echo '{secret}' ;;
+*'"kind":"launch"'*) : > launched; {meanwhile}
 echo '{}' ;;
 *) echo '{}' ;;
 esac; done"#,
         host.tmp.path().display(),
-        json!({"kind": "nodes", "id": 0, "nodes": []}),
-        json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+        json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []}),
         json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
         json!({"kind": "node", "id": 0, "node": node}),
     );
@@ -473,7 +481,7 @@ async fn a_failed_bootstrap_ends_a_launch_at_once_with_what_can_be_done() {
         [
             "see its log with: kleya node exec new --ignore-readiness -- \
              sudo tail -n 50 /var/log/cloud-init-output.log",
-            "end it with: kleya terminate new",
+            "end it with: kleya terminate new --provider mock",
         ]
     );
 }
@@ -515,7 +523,10 @@ async fn a_launch_ends_at_once_if_its_node_has_another_version() {
         }
         assert!(!run.stderr.contains("see its log"), "{}", run.stderr);
         let last = run.stderr.lines().last();
-        assert_eq!(last, Some("end it with: kleya terminate new"));
+        assert_eq!(
+            last,
+            Some("end it with: kleya terminate new --provider mock")
+        );
     }
 }
 
@@ -531,18 +542,24 @@ async fn a_ready_node_is_reported_although_its_setup_fails() {
     assert_eq!(stages(&run.stderr)[3], "applying machine settings");
 }
 
-/// Another launch on this host has asked for the same name, and its Node was there first.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_name_that_is_taken_while_the_node_starts_stays_with_the_other_node() {
-    let host = Host::new();
+/// Let another launch on `host` give the name `new` to its Node, whose record is returned, while
+/// the compute provider starts the next one.
+fn lose_the_name(host: &Host) -> HostBinding {
     // The host comes with a paired Node, which becomes that of the other launch.
     let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
     let mut other = store.resolve(UPDATED_NODE).unwrap().unwrap();
     other.host_id = "new-0".into();
     let theirs = BindingStore::open_at(host.tmp.path().join("theirs")).unwrap();
     assert!(theirs.save(&other, Some("new")).unwrap());
-    provide_new_node(&host, "cp theirs/*.json bindings/");
+    provide_new_node(host, "cp theirs/*.json bindings/");
+    other
+}
 
+/// Another launch on this host has asked for the same name, and its Node was there first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_taken_while_the_node_starts_stays_with_the_other_node() {
+    let host = Host::new();
+    let other = lose_the_name(&host);
     let script = Script::new([NodeFrame::ready()]);
     let run = launch_on(&host, script, &["--name", "new"], &[]).await;
     assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -552,6 +569,7 @@ async fn a_name_that_is_taken_while_the_node_starts_stays_with_the_other_node() 
                 only as new-1";
     assert_eq!(stages(&run.stderr)[1], told);
     assert_eq!(run.state, Some(HostBindingState::Paired));
+    let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
     assert_eq!(store.resolve("new").unwrap(), Some(other));
 }
 
@@ -740,9 +758,9 @@ fn list_with(lost: usize, flags: &[&str]) -> (String, String) {
     save("new".into(), HostBindingState::Pending, None);
     let node = json!({
         "provider": "mock", "scope": "1234/east", "node_id": "here-1", "name": "here",
-        "state": "running", "managed": true,
+        "state": "running", "managed": true, "backend": "metal", "node_kind": "bare-metal",
     });
-    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": [node]}).to_string());
+    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": [node], "unread": []}).to_string());
     let args = [&["--provider", "mock", "list"], flags].concat();
     let out = host.command(&args).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -771,8 +789,8 @@ fn a_list_names_paired_nodes_that_the_provider_does_not_show() {
         assert_eq!(list, complete);
         let expected = format!(
             "paired, but not in this answer: {}{others}. They are in another region or account, \
-             or were ended without kleya. 'kleya terminate NAME' with the --region and --profile \
-             of its launch removes the record of one that is gone, and asks before it ends one \
+             or were ended without kleya. 'kleya terminate NAME --provider mock' with the \
+             --region and --profile of its launch removes the record of one that is gone, and asks before it ends one \
              that is not\n",
             names(shown)
         );
@@ -789,7 +807,7 @@ fn a_list_names_paired_nodes_that_the_provider_does_not_show() {
 #[test]
 fn a_store_that_cannot_be_read_does_not_break_a_list() {
     let host = Host::new();
-    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": []}).to_string());
+    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []}).to_string());
     let bindings = host.tmp.path().join("bindings");
     fs::remove_dir_all(&bindings).unwrap();
     fs::write(&bindings, "a file").unwrap();

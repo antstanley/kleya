@@ -36,6 +36,19 @@ pub(crate) async fn give_way() {
     tokio::task::yield_now().await;
 }
 
+/// Fail if the user has interrupted. For the last moment before something that costs money: the
+/// signal can have come with the end of a wait, which [`wait_or_cancel`] does not call interrupted.
+pub(crate) async fn refuse_interrupted(node: &str, cancel: &CancellationToken) -> Result<()> {
+    // First the signal has to arrive, and then the task that passes it on has to run.
+    for _ in 0..2 {
+        give_way().await;
+    }
+    if cancel.is_cancelled() {
+        return Err(cancelled(node));
+    }
+    Ok(())
+}
+
 /// Run `work` until it ends or the user interrupts, which is [`Error::UserAborted`].
 ///
 /// For work on a runtime of its own, while the one thread of the runtime of `kleya` is blocked and

@@ -2,8 +2,9 @@
 //! `06-launch-and-connect.md` says why under "Names of Nodes".
 
 use crate::{
+    backend::some_of,
     bindings::{is_manual, BindingStore},
-    node::some_of,
+    output,
     plugin::NodeProviderClient,
 };
 use kleya_core::{util::shell_word, Error, PluginName, Result};
@@ -30,17 +31,23 @@ fn taken_here(name: &str, record: &HostBinding) -> Error {
     } else {
         format!(
             "the name '{name}' is taken on this host by {} ({}, {}). Choose another --name. If \
-             that Node is gone, 'kleya terminate {}' removes its record",
+             that Node is gone, 'kleya terminate {} --provider {}' with the --region and \
+             --profile of its launch removes its record",
             record.host_id,
             record.provider,
             record.scope,
-            shell_word(name)
+            shell_word(name),
+            record.provider
         )
     };
     Error::ConfigInvalid { reason }
 }
 
 /// Refuse `name` for a new Node if one at `provider` has it, which another host can have started.
+///
+/// A backend that could not be read does not stop the launch: who may not use it would otherwise
+/// never get a name. Two Nodes can then have this one, and stderr says so. No command ends the
+/// wrong one: this host keeps to its own, and others ask for an ID.
 pub(crate) async fn refuse_known_at(
     client: &mut NodeProviderClient,
     provider: &PluginName,
@@ -49,7 +56,18 @@ pub(crate) async fn refuse_known_at(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let listed = client.list(Some(name.to_owned()), pcfg.clone(), cancel);
-    taken_at(provider, name, listed.await?).map_or(Ok(()), Err)
+    let listed = listed.await?;
+    if let Some(taken) = taken_at(provider, name, listed.nodes) {
+        return Err(taken);
+    }
+    for unread in &listed.unread {
+        output::hint(format_args!(
+            "the backend '{}' could not be read, so a Node there can have the name '{name}' too: \
+             {}",
+            unread.backend, unread.reason
+        ));
+    }
+    Ok(())
 }
 
 /// Why `name` cannot be given to a new Node, by what the provider has answered to a request for
@@ -76,7 +94,7 @@ mod tests {
     fn node(id: usize, name: &str, state: &str) -> ProviderNode {
         serde_json::from_value(serde_json::json!({
             "provider": "mock", "scope": "lab/west", "node_id": format!("n-{id}"), "name": name,
-            "state": state, "managed": true,
+            "state": state, "managed": true, "backend": "vm", "node_kind": "container",
         }))
         .unwrap()
     }

@@ -114,6 +114,15 @@ impl Host {
         write_exec(&self.bin_dir.join("kleya-node-mock"), &script);
     }
 
+    /// Let `mock` settle a launch, and answer it with `reply`.
+    fn launch_ends_with(&self, reply: &str) {
+        let script = format!(
+            "{}read -r _; printf '%s\\n' '{reply}'",
+            super::settles("fingerprint")
+        );
+        write_exec(&self.bin_dir.join("kleya-node-mock"), &script);
+    }
+
     fn ask_provider(&self, args: &[&str]) -> Shown {
         let args = [&["--provider", "mock"], args].concat();
         shown(self.command(&args).output().unwrap())
@@ -180,10 +189,12 @@ fn the_nodes_of_a_provider_stay_in_their_rows_and_columns() {
         json!({
             "provider": "mock", "scope": text, "node_id": id, "name": "dév",
             "state": "running", "managed": true, "summary": text,
+            "backend": "metal", "node_kind": "bare-metal", "instance_type": "m1.large",
+            "market": "spot", "started_at": "2026-12-27T08:00:00Z",
         })
     };
     let nodes = json!([node("node-1"), node("node-2")]);
-    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": nodes}).to_string());
+    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": nodes, "unread": []}).to_string());
 
     let (code, list, err) = host.ask_provider(&["list"]);
     assert_eq!((code, err.as_str()), (0, ""));
@@ -191,9 +202,10 @@ fn the_nodes_of_a_provider_stay_in_their_rows_and_columns() {
     assert_eq!(list.lines().count(), 2, "{list}");
     for (row, id) in list.lines().zip(["node-1", "node-2"]) {
         let columns: Vec<_> = row.split('\t').collect();
-        assert_eq!(columns.len(), 5, "{row}");
-        assert_eq!(columns[..3], [id, "dév", "Running"]);
-        assert_eq!(columns[3], columns[4]);
+        assert_eq!(columns.len(), 9, "{row}");
+        let shown = [id, "dév", "Running", "metal", "m1.large", "spot"];
+        assert_eq!(columns[..6], shown);
+        assert_eq!(columns[7..], ["2026-12-27T08:00:00Z", "-"]);
     }
 
     let (code, document, _) = host.ask_provider(&["list", "--json"]);
@@ -211,9 +223,8 @@ fn the_nodes_of_a_provider_stay_in_their_rows_and_columns() {
 fn the_messages_of_a_provider_are_one_line_each() {
     let (host, text) = (Host::new(), hostile());
     let launch = ["launch", "--enrollment", "fingerprint", "--dry-run"];
-    host.provider(
-        &json!({"kind": "launched", "id": 0, "dry_run_summary": text, "node": null}).to_string(),
-    );
+    let launched = json!({"kind": "launched", "id": 0, "dry_run_summary": text, "node": null});
+    host.launch_ends_with(&launched.to_string());
     let (code, summary, err) = host.ask_provider(&launch);
     assert_eq!((code, summary.lines().count()), (0, 1), "{summary}{err}");
     assert_escaped(&summary);
@@ -243,12 +254,13 @@ fn a_malformed_reply_of_a_provider_is_an_io_error_that_does_not_quote_it() {
     let forged = json!({
         "provider": "mock", "scope": "forged", "node_id": "n", "name": "forged\n",
         "state": "running", "managed": true,
+        "backend": "metal", "node_kind": "bare-metal",
     });
     for reply in [
         "forged".to_owned(),
         json!({"kind": "forged", "id": 0}).to_string(),
         json!({"kind": "ok", "id": 0, "forged": 1}).to_string(),
-        json!({"kind": "nodes", "id": 0, "nodes": [forged]}).to_string(),
+        json!({"kind": "nodes", "id": 0, "nodes": [forged], "unread": []}).to_string(),
         "x".repeat(70_000),
     ] {
         host.provider(&reply);
@@ -265,9 +277,10 @@ fn a_state_or_field_of_a_later_plugin_names_the_update() {
     let host = Host::new();
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "n", "state": "resting", "managed": true,
+        "backend": "metal", "node_kind": "bare-metal",
     });
     for reply in [
-        json!({"kind": "nodes", "id": 0, "nodes": [node]}),
+        json!({"kind": "nodes", "id": 0, "nodes": [node], "unread": []}),
         json!({
             "kind": "error", "id": 0, "code": "not-found", "message": "none", "since": "today",
         }),
@@ -289,7 +302,7 @@ async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() 
     let launch = [&["--provider", "mock"], &launch[..]].concat();
     // No answer, one that is not JSON, and the answer to another question.
     for reply in ["exit 0", "echo forged", "echo '{\"kind\":\"ok\",\"id\":0}'"] {
-        let script = format!("read -r _; {reply}");
+        let script = format!("{}read -r _; {reply}", super::settles("fingerprint"));
         write_exec(&host.bin_dir.join("kleya-node-mock"), &script);
         let (code, out, err) = host.ask_kleyad(vec![info.clone()], &launch).await;
         assert_eq!((code, out.as_str()), (74, ""), "{err}");
@@ -298,7 +311,7 @@ async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() 
     }
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": UPDATED_NODE, "state": "running",
-        "managed": true,
+        "managed": true, "backend": "metal", "node_kind": "bare-metal",
     });
     let node = json!({"kind": "node", "id": 0, "node": node});
     write_exec(
@@ -312,10 +325,11 @@ async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() 
         "{err}"
     );
     // A dry run changes nothing, and a refusal says what happened.
+    host.launch_ends_with("forged");
     let (code, _, err) = host.ask_provider(&["launch", "--enrollment", "fingerprint", "--dry-run"]);
     assert_eq!(code, 74, "{err}");
     assert!(!err.contains("may have been launched"), "{err}");
-    host.provider(r#"{"kind":"error","id":0,"code":"provider","message":"no capacity"}"#);
+    host.launch_ends_with(r#"{"kind":"error","id":0,"code":"provider","message":"no capacity"}"#);
     let (code, _, err) = host.ask_kleyad(vec![info], &launch).await;
     assert_eq!(code, 70, "{err}");
     assert!(!err.contains("may have been launched"), "{err}");
@@ -674,7 +688,7 @@ fn with_a_closed_stream(mut command: Command, stdout: bool) -> (i32, String) {
 #[test]
 fn a_result_without_a_reader_ends_with_74() {
     let host = Host::new();
-    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": []}).to_string());
+    host.provider(&json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []}).to_string());
     for args in [
         &["config", "show"][..],
         &["config", "path"],
@@ -729,12 +743,13 @@ async fn a_launched_node_is_enrolled_although_nobody_reads_that_it_runs() {
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
         "state": "running", "managed": true,
+        "backend": "metal", "node_kind": "container",
     });
-    let preflight = json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"});
     let launched = json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node});
     let running = json!({"kind": "node", "id": 0, "node": node});
     let script = format!(
-        "read -r _; echo '{preflight}'; read -r _; echo '{launched}'; read -r _; echo '{running}'"
+        "{}read -r _; echo '{launched}'; read -r _; echo '{running}'",
+        super::settles("secret")
     );
     write_exec(&host.bin_dir.join("kleya-node-mock"), &script);
 
@@ -758,6 +773,7 @@ async fn a_launched_node_is_enrolled_although_nobody_reads_that_it_runs() {
         panic!("{asked:?}");
     };
     assert_eq!(binding.host_id, "new-1");
+    assert_eq!(binding.node_kind, kleya_ipc::NodeKind::Container);
 }
 
 /// The Node costs money from now on, so the last line has to name it.
@@ -766,15 +782,15 @@ async fn an_interrupted_launch_names_the_node_that_has_started() {
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
         "state": "running", "managed": true,
+        "backend": "metal", "node_kind": "container",
     });
-    let preflight = json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"});
     let launched = json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node});
     let running = json!({"kind": "node", "id": 0, "node": node});
     for is_running in [false, true] {
         let host = Host::new();
         let asked = host.run_dir.join("asked");
-        let begin =
-            format!("read -r _; echo '{preflight}'; read -r _; echo '{launched}'; read -r _");
+        let settles = super::settles("secret");
+        let begin = format!("{settles}read -r _; echo '{launched}'; read -r _");
         let then = if is_running {
             format!("echo '{running}'")
         } else {

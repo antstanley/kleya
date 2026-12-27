@@ -139,7 +139,7 @@ pub struct SetupSpec {
     pub delete_enrollment_key: bool,
 }
 
-fn repeats<T: PartialEq>(all: &[T]) -> bool {
+pub(crate) fn repeats<T: PartialEq>(all: &[T]) -> bool {
     all.iter()
         .enumerate()
         .any(|(index, item)| all[..index].contains(item))
@@ -271,7 +271,7 @@ pub struct SetupStep {
     pub detail: String,
 }
 
-fn has_chars(text: &str, min: usize, max: usize) -> bool {
+pub(crate) fn has_chars(text: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&text.chars().count())
 }
 

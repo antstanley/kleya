@@ -332,10 +332,9 @@ async fn nothing_is_launched_with_a_library_that_cannot_be_attached() {
 async fn a_dry_run_checks_the_library_and_promises_nothing() {
     let desk = Desk::new(takes_it).with_default();
     let summary = json!({"kind": "launched", "id": 0, "dry_run_summary": "a plan", "node": null});
-    let preflight = json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"});
-    let nodes = json!({"kind": "nodes", "id": 0, "nodes": []});
-    let answers = [nodes, preflight, summary].map(|it| format!("read -r _; echo '{it}'\n"));
-    let script = answers.concat();
+    let nodes = json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []});
+    let settles = crate::settles("secret");
+    let script = format!("read -r _; echo '{nodes}'\n{settles}read -r _; echo '{summary}'");
     write_exec(&desk.host.bin_dir.join("kleya-node-mock"), &script);
     let run = desk.launch(&["--dry-run"]).await;
     assert_eq!((run.code, run.stdout.as_str()), (Some(0), "a plan\n"));
@@ -440,6 +439,19 @@ async fn a_launch_that_does_not_wait_names_the_command() {
         .await;
     assert_eq!(run.code, Some(0), "{:?}", run.lines);
     Desk::assert_left_out(&run, &[desk.attach()]);
+}
+
+/// The name belongs to the Node of another launch, which would get the Library.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_lost_its_name_is_named_by_its_id() {
+    let desk = Desk::new(takes_it);
+    lose_the_name(&desk.host);
+    let flags = ["--library", "team", "--enrollment", "fingerprint"];
+    let run = desk.launch(&flags).await;
+    assert_eq!(run.code, Some(0), "{:?}", run.lines);
+    let by_id = desk.command("library attach team --node new-1");
+    Desk::assert_left_out(&run, &[by_id]);
+    assert!(!run.contains("--node new "), "{:?}", run.lines);
 }
 
 #[tokio::test(flavor = "multi_thread")]

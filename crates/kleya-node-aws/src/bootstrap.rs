@@ -478,6 +478,7 @@ mod tests {
             name: "devbox-1".into(),
             launch_nonce: "b".repeat(64),
             controller: "c".repeat(64),
+            backend: None,
             enrollment,
             delivery_key: (enrollment == Enrollment::Secret)
                 .then(|| "arn:aws:kms:eu-west-1:123456789012:key/1234".into()),

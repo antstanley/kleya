@@ -18,7 +18,7 @@ use node_core::{
     MemoryShortage, NodeFrame, NodeRequest, ShortageScope, StreamRole, Sum,
 };
 use rustix::process::{kill_process, Pid, Signal};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs,
     io::Read as _,
@@ -471,8 +471,12 @@ async fn end_serving(serving: tokio::task::JoinHandle<usize>) {
 }
 
 fn interrupt(child: &Child) {
+    signal(child, Signal::INT);
+}
+
+fn signal(child: &Child, signal: Signal) {
     let pid = i32::try_from(child.id().unwrap()).unwrap();
-    kill_process(Pid::from_raw(pid).unwrap(), Signal::INT).unwrap();
+    kill_process(Pid::from_raw(pid).unwrap(), signal).unwrap();
 }
 
 /// Run `kleya` with `args`, whose Node falls silent at the step `silent_at`, and interrupt it
@@ -528,16 +532,108 @@ async fn interrupt_everywhere(user: &User, args: &[&str], left: impl Fn(usize)) 
     unreachable!()
 }
 
+/// What the plugin answers before `kleya launch` starts anything.
+fn settling() -> [Value; 2] {
+    let backend = json!({
+        "name": "metal", "node_kind": "bare-metal", "enrollment_modes": ["secret"],
+        "markets": [], "spaces": "mount",
+    });
+    [
+        json!({"kind": "provider-info", "id": 0, "info": {
+            "provider": "mock", "protocol": "node-provider/v1", "version": "1",
+            "backends": [backend],
+        }}),
+        json!({
+            "kind": "preflight", "id": 0, "scope": "lab", "backend": "metal",
+            "enrollment": "secret", "delivery_key": "key",
+        }),
+    ]
+}
+
+/// The plugin looks for the name, describes itself, or settles the launch, and nobody answers.
+#[tokio::test]
+async fn an_interrupt_ends_a_launch_that_waits_for_the_plugin_to_settle_it() {
+    for answered in 0..3 {
+        let user = User::new();
+        // The name is free.
+        fs::remove_dir_all(user.path("bindings")).unwrap();
+        let nodes = json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []});
+        let answers = [nodes].into_iter().chain(settling()).take(answered);
+        let answers = answers.map(|answer| format!("read -r _; echo '{answer}'\n"));
+        let script = format!(
+            "#!/bin/sh\n{}read -r _; : > asked\nread -r line; echo \"$line\" > then\n",
+            answers.collect::<String>()
+        );
+        let provider = user.path("bin/kleya-node-mock");
+        fs::write(&provider, script).unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+        let args = ["--provider", "mock", "launch", "--name", NODE];
+        let child = user.kleya(&args).spawn().unwrap();
+        let asked = async {
+            while !user.path("asked").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(LIMIT, asked).await.unwrap();
+        interrupt(&child);
+        let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+        let ended = ended.expect("goes on").unwrap();
+        let said = String::from_utf8(ended.stderr).unwrap();
+        assert_eq!(ended.status.code(), Some(130), "{said}");
+        assert!(said.contains("cancelled: box-1"), "{said}");
+        // The plugin is told, and gets no request to launch.
+        let then = fs::read_to_string(user.path("then")).unwrap();
+        assert!(then.contains(r#""kind":"cancel""#), "{then}");
+    }
+}
+
+/// The answer of `kleyad`, the last one before the launch, and the interrupt arrive together.
+#[tokio::test]
+async fn an_interrupt_just_before_the_launch_starts_nothing() {
+    let user = User::new();
+    fs::remove_dir_all(user.path("bindings")).unwrap();
+    let nodes = json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []});
+    let answers = [nodes].into_iter().chain(settling());
+    let answers = answers.map(|answer| format!("read -r _; echo '{answer}'\n"));
+    let script = format!(
+        "#!/bin/sh\n{}read -r line; echo \"$line\" > then\n",
+        answers.collect::<String>()
+    );
+    let provider = user.path("bin/kleya-node-mock");
+    fs::write(&provider, script).unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let fake = Fake::new(&user, usize::MAX);
+    let args = ["--provider", "mock", "launch", "--name", NODE];
+    let child = user.kleya(&args).spawn().unwrap();
+    let mut bus = fake.bus.accept().await;
+    let _hello: BusHello = read_frame(&mut bus).await.unwrap();
+    let asked: BusRequest = read_frame(&mut bus).await.unwrap();
+    assert_eq!(asked, BusRequest::HostInfo);
+
+    signal(&child, Signal::STOP);
+    interrupt(&child);
+    write_frame(&mut bus, &own_host_info()).await.unwrap();
+    signal(&child, Signal::CONT);
+    let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+    let ended = ended.expect("goes on").unwrap();
+    let said = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(130), "{said}");
+    let then = fs::read_to_string(user.path("then")).unwrap_or_default();
+    assert!(!then.contains("launch"), "{then}");
+}
+
 /// Also while it pauses between two attempts, and while it waits for a Node that is not ready.
 #[tokio::test]
 async fn an_interrupt_ends_a_launch_wherever_it_waits() {
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": NODE, "name": "new", "state": "running",
-        "managed": true,
+        "managed": true, "backend": "metal", "node_kind": "bare-metal",
     });
+    let [info, ready] = settling();
     let answers = [
-        json!({"kind": "nodes", "id": 0, "nodes": []}),
-        json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+        json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []}),
+        info,
+        ready,
         json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
         json!({"kind": "node", "id": 0, "node": node}),
     ];
