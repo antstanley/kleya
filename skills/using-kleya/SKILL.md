@@ -349,7 +349,7 @@ kleya launch [--name <n>] [--instance-type <t>] [--disk <GiB>] [--market spot|on
              [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--shared-write] [--lease-mode strict|optimistic] [--site <l>]]
              [--machine <f>] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
 kleya list [--json]
-kleya connect <handle> [--ignore-readiness]
+kleya connect <handle> [--memory <size>] [--ignore-readiness]
 kleya terminate <handle> [--yes] [--discard-unflushed]
 kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
 kleya node revoke <handle> [--spaces] [--json]   # works when the Node is offline

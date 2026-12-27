@@ -1010,39 +1010,47 @@ async fn run_node_apply(
         script_stream.write_all(script).await?;
         script_stream.shutdown().await?;
     }
+    follow_job(&mut bus, &session_id, &mut ctrl).await
+}
 
+/// Show the steps of a job and their output until it ends, and close its session.
+async fn follow_job(
+    bus: &mut KleyadBus,
+    session_id: &str,
+    ctrl: &mut UnixStream,
+) -> Result<SessionEnd> {
     let mut within_line = false;
     loop {
-        let frame: NodeFrame = read_node_frame(&mut ctrl).await?;
+        let frame: NodeFrame = read_node_frame(ctrl).await?;
         match frame {
             NodeFrame::Step { step } => {
                 output::hint(format_args!("step {step}"));
                 let out_stream = bus
-                    .accept_uni_stream(&session_id, StreamRole::Output.as_u8())
+                    .accept_uni_stream(session_id, StreamRole::Output.as_u8())
                     .await?;
                 let err_stream = bus
-                    .accept_uni_stream(&session_id, StreamRole::Stderr.as_u8())
+                    .accept_uni_stream(session_id, StreamRole::Stderr.as_u8())
                     .await?;
                 // The Node ends both streams before it says that the step is done.
                 let ended = CancellationToken::new();
                 within_line = copy_output(out_stream, Some(err_stream), false, ended).await?;
             }
-            NodeFrame::StepDone => write_frame(&mut ctrl, &NodeFrame::Drained).await?,
+            NodeFrame::StepDone => write_frame(ctrl, &NodeFrame::Drained).await?,
             NodeFrame::Finished { status, memory } => {
                 let end = SessionEnd::new(status, memory);
                 let end = SessionEnd { within_line, ..end };
                 let mut unsaid = Unsaid::default();
                 unsaid.hold(end);
-                let _ = bus.close_session(&session_id).await;
+                let _ = bus.close_session(session_id).await;
                 unsaid.release();
                 return Ok(end);
             }
             NodeFrame::Invalid { reason } => {
-                let _ = bus.close_session(&session_id).await;
+                let _ = bus.close_session(session_id).await;
                 return Err(Error::ConfigInvalid { reason });
             }
             NodeFrame::Failed { reason } => {
-                let _ = bus.close_session(&session_id).await;
+                let _ = bus.close_session(session_id).await;
                 return Err(Error::Io(io::Error::other(reason)));
             }
             _ => {}

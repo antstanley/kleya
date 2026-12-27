@@ -279,6 +279,15 @@ async fn a_limit_is_sent_with_the_request_and_a_refusal_is_a_usage_error() {
         assert_eq!(code, 2, "{args:?}: {screen}");
         assert!(screen.contains(reason), "{args:?}: {screen}");
     }
+    // Somebody who examines a Node that is not ready can limit that too.
+    for args in [EXEC, CONNECT] {
+        let mut args = limited(args);
+        let at = args.iter().position(|arg| *arg == UPDATED_NODE).unwrap();
+        args.insert(at, "--ignore-readiness");
+        let (code, _, request) = controller.run(&args, &done).await;
+        let limit = Some("8GiB".parse().unwrap());
+        assert_eq!((code, sent(request)), (0, limit), "{args:?}");
+    }
 }
 
 #[test]
