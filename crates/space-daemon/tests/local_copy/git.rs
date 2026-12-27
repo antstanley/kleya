@@ -237,7 +237,8 @@ fn a_background_pass_beside_a_change_of_the_state_does_not_leave_it_to_the_next(
     copy.write(path, "0");
     copy.settled_pass();
     let mut looks = 0;
-    let mut texts = (0..).map(|number: u32| number.to_string());
+    // Each has another length, because two writes can get the same time.
+    let mut texts = (2..).map(|length| "x".repeat(length));
     for change_at in 1.. {
         copy.write(path, texts.next().unwrap());
         let (clock, look) = (slow_clock(), Arc::new(AtomicUsize::new(0)));
