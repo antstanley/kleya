@@ -46,7 +46,7 @@ Reading a small file over a slow connection no longer takes seconds while other 
 
 **`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
 
-**A checkout in a Space uses more processes.** `kleya-spaced` sets `checkout.workers = 16` in the `repo/.git/config` of each host, so `git worktree add` and `git switch` write 16 files at a time once there are at least 100. On a Mac, `git worktree add` of 703 files took 7.9 instead of 22.5 seconds. A value of your own there is replaced; a workspace on the disk outside the Space is not affected.
+**A checkout in a Space uses more processes.** `kleya-spaced` sets `checkout.workers = 16` in the `repo/.git/config` of each host, so `git worktree add` and `git switch` write 16 files at a time once there are at least 100. On a Mac, `git worktree add` of 703 files took 7.9 instead of 22.5 seconds. A value of your own there is replaced. The setting also holds for a worktree of this repository that you make outside the Space.
 
 ## v0.1.0-rc.8
 
