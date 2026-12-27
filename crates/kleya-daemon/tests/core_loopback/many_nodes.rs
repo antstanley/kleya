@@ -320,7 +320,7 @@ async fn machine_is_enrolled_under_another_handle_while_the_old_one_is_asked() -
         failed = &mut old => failed,
         ended = &mut enrolling => unreachable!("did not wait for the other handle: {ended:?}"),
     };
-    assert_eq!(failed.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(failed.unwrap_err().0, BusErrorCode::NoAnswer);
     drop(old);
     let enrolled = enrolling.await.unwrap().binding;
     assert_eq!(enrolled.host_id, "box-1-again");
@@ -353,7 +353,7 @@ async fn requests_under_two_handles_of_one_machine_take_turns() -> Result<()> {
     let _dials = DialsIn::start(&node, &lab, &ctrl);
     tokio::select! {
         biased;
-        failed = &mut old => assert_eq!(failed.unwrap_err().0, BusErrorCode::Io),
+        failed = &mut old => assert_eq!(failed.unwrap_err().0, BusErrorCode::NoAnswer),
         ended = &mut current => unreachable!("did not wait for the other handle: {ended:?}"),
     }
     drop(old);
@@ -529,7 +529,7 @@ async fn enrollment_ends_although_a_stranger_never_stops_dialing() -> Result<()>
         ended = tokio::time::timeout(ENDS_WITHIN, enrolling) => ended.expect("must end"),
         () = dialing => unreachable!("dials for ever"),
     };
-    assert_eq!(ended.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(ended.unwrap_err().0, BusErrorCode::NoAnswer);
     ctrl.is_asked(0, 0).await;
     close_endpoint(&endpoint).await;
     ctrl.stop().await;
@@ -560,7 +560,7 @@ async fn check_answers(requests: &mut Answers, gone: usize) {
         let (kind, answer) = requests.join_next().await.unwrap().unwrap();
         match kind {
             Asked::Gone => {
-                assert_eq!(answer.unwrap_err().0, BusErrorCode::Io);
+                assert_eq!(answer.unwrap_err().0, BusErrorCode::NoAnswer);
                 gone_before += 1;
                 continue;
             }
