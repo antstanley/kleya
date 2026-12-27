@@ -198,7 +198,7 @@ fn errors_change_nothing(kleya: Kleya<'_>, node: &Path) {
     let said = String::from_utf8(refused.stderr).unwrap();
     assert_eq!(refused.status.code(), Some(2), "{said}");
     assert!(
-        said.contains("CODEX_HOME") && said.contains("kleya library detach"),
+        said.contains("CODEX_HOME") && said.contains("detach it first"),
         "{said}"
     );
 

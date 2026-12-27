@@ -7,7 +7,7 @@
 use super::{
     contents::Contents,
     merge::Sides,
-    plan::directories_to,
+    plan::{directories_to, follow_names},
     record::{parse, ConfigRecord, FileRecord, Journal, Record, Seen, SeenFile, VERSION},
     tree::{Found, Tree},
     FILE_MODE,
@@ -165,10 +165,18 @@ impl Disk<'_> {
 
     /// Carry out or undo a change that was stopped.
     pub fn recover(&self) -> Result<()> {
-        let Some(Journal { next, seen, .. }) = self.journal()? else {
+        let Some(Journal {
+            mut next, mut seen, ..
+        }) = self.journal()?
+        else {
             return Ok(());
         };
-        let old = self.record()?;
+        let mut old = self.record()?;
+        // The user can have renamed a file before the change or since it stopped.
+        for record in old.iter_mut().chain(&mut next) {
+            follow_names(self.home, &mut record.configs)?;
+        }
+        follow_names(self.home, &mut seen.entries)?;
         for path in [RECORD, JOURNAL] {
             self.state.remove_leftover(path)?;
         }

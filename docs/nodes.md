@@ -298,7 +298,7 @@ Validation rules enforced strictly by `node-core` (`#[serde(deny_unknown_fields)
 
 ### Skills and MCP servers
 
-To give the coding harnesses on a Node the same skills and MCP servers as elsewhere, attach a [Library](library.md) with `kleya library attach`. Machine settings and the Library do not depend on each other, with one exception: settings that manage a file of the attached Library, or that set `HOME` or the directory of one of its harnesses (such as `CODEX_HOME`), are refused.
+To give the coding harnesses on a Node the same skills and MCP servers as elsewhere, attach a [Library](library.md) with `kleya library attach`. Machine settings and the Library do not depend on each other, with one exception: settings that manage a file of the attached Library, or that set `HOME` or the directory of one of its harnesses (such as `CODEX_HOME`), are refused. To use them, first remove the Library with `kleya library detach --node <handle>`.
 
 ---
 

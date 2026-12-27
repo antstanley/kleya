@@ -320,6 +320,11 @@ fn machine_settings_and_the_library_refuse_each_other() {
             r#"{"version":1,"files":{".config/opencode":"x"}}"#,
             ".config/opencode",
         ),
+        // The same file on a Mac.
+        (
+            r#"{"version":1,"files":{".config/OpenCode/opencode.JSON":"x"}}"#,
+            ".config/OpenCode/opencode.JSON",
+        ),
     ] {
         let mut node = Node::new();
         node.machine = document(machine);
@@ -347,6 +352,25 @@ fn machine_settings_and_the_library_refuse_each_other() {
         r#"{"version":1,"env":{"GROK_HOME":"/x"},"files":{".config/opencode/theme":"x"}}"#,
     );
     node.attach(&first());
+    node.with(|store| store.check_machine(&node.machine))
+        .unwrap();
+}
+
+#[test]
+fn machine_settings_are_refused_although_the_stored_contents_are_gone() {
+    let node = Node::new();
+    let library = first();
+    node.attach(&library);
+    let contents = node.state().join(format!("library/{}", library.digest()));
+    fs::remove_dir_all(contents).unwrap();
+    for name in ["HOME", "CODEX_HOME"] {
+        let text = json!({ "version": 1, "env": { name: "/x" } }).to_string();
+        let machine = RemoteMachine::parse(text.as_bytes()).unwrap();
+        let error = node
+            .with(|store| store.check_machine(&machine))
+            .unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+    }
     node.with(|store| store.check_machine(&node.machine))
         .unwrap();
 }

@@ -382,3 +382,56 @@ fn a_link_that_appears_after_a_stop_is_left_as_it_is() {
     assert_eq!(node.read("outside"), "private");
     assert_eq!(beside(), with_new - 1);
 }
+
+/// Where the user has moved the settings of `OpenCode`.
+const RENAMED: &str = ".config/opencode/opencode.json";
+
+fn rename(node: &Node) {
+    fs::rename(node.home(OPENCODE), node.home(RENAMED)).unwrap();
+}
+
+/// Stop `change` at every step of a Node with a Library, whose user gives a configuration file its
+/// other name before the change or after the stop.
+fn stop_with_another_name(change: fn(&Node) -> Result<LibraryReport>, is_before: bool) {
+    for at in 0.. {
+        let mut node = edited();
+        if is_before {
+            rename(&node);
+        }
+        let reached = end_at(&mut node, at, End::Stopped);
+        stop_quietly(|| drop(change(&node)));
+        node.hook = None;
+        if !reached.get() {
+            assert!(at > 20, "a change has more steps");
+            return;
+        }
+        if !is_before {
+            rename(&node);
+        }
+        let status = node.status();
+        let has_items: Vec<_> = states(&status)
+            .into_iter()
+            .filter(|(item, _)| item.contains("opencode"))
+            .collect();
+        assert_eq!(has_items, [], "{at}");
+        let has_entry = node.read(RENAMED).contains("example.com");
+        assert_eq!(has_entry, status.name.is_some(), "{at}: {status:?}");
+        node.detach(FORCE);
+        assert_eq!(node.read(RENAMED), OPENCODE_TEXT, "{at}");
+        assert!(!node.home(OPENCODE).exists(), "{at}");
+    }
+}
+
+#[test]
+fn a_stopped_update_follows_a_file_with_another_name() {
+    for is_before in [true, false] {
+        stop_with_another_name(|node| node.try_attach(&second(), FORCE), is_before);
+    }
+}
+
+#[test]
+fn a_stopped_detach_follows_a_file_with_another_name() {
+    for is_before in [true, false] {
+        stop_with_another_name(|node| node.with(|store| store.detach(FORCE)), is_before);
+    }
+}

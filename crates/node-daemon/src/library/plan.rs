@@ -15,7 +15,7 @@ use node_core::{
         config::{ConfigFile, Edited, Entry, Fields},
         harness::{config_names, rival_keys, ConfigTable, FileSource, Rendered},
         limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
-        Library, LibraryCause, LibraryServerName,
+        HarnessId, Library, LibraryCause, LibraryServerName,
     },
     RemoteMachine,
 };
@@ -66,16 +66,17 @@ pub fn entries(table: &ConfigTable) -> BTreeMap<LibraryServerName, Fields> {
     entries.collect()
 }
 
-/// Follow a configuration file that the user has given its other name.
-pub fn follow_names(home: &Tree, record: &mut Record) -> Result<()> {
-    for path in record.configs.keys().cloned().collect::<Vec<_>>() {
+/// Follow a configuration file that the user has given its other name. `configs` has something for
+/// each file by its path.
+pub fn follow_names<T>(home: &Tree, configs: &mut BTreeMap<String, T>) -> Result<()> {
+    for path in configs.keys().cloned().collect::<Vec<_>>() {
         if exists(home, &path)? {
             continue;
         }
         for other in config_names(&path).unwrap_or_default() {
-            if !record.configs.contains_key(*other) && exists(home, other)? {
-                if let Some(config) = record.configs.remove(&path) {
-                    record.configs.insert((*other).to_owned(), config);
+            if !configs.contains_key(*other) && exists(home, other)? {
+                if let Some(config) = configs.remove(&path) {
+                    configs.insert((*other).to_owned(), config);
                 }
                 break;
             }
@@ -307,13 +308,9 @@ impl Plan {
 
     /// Add what the machine settings of the Node keep from working.
     pub fn compare_machine(&mut self, library: &Library, next: &Record, machine: &RemoteMachine) {
-        let harnesses = library.index().harnesses.iter();
-        let variables = harnesses.filter_map(|harness| harness.directory_variable());
-        for variable in ["HOME"].into_iter().chain(variables) {
-            if machine.env.contains_key(variable) {
-                let conflict = Finding::Conflict(LibraryCause::Machine);
-                self.items.add(variable.to_owned(), conflict);
-            }
+        for variable in moved(&library.index().harnesses, machine) {
+            let conflict = Finding::Conflict(LibraryCause::Machine);
+            self.items.add(variable.to_owned(), conflict);
         }
         for path in managed(next.paths(), machine) {
             self.items
@@ -322,7 +319,20 @@ impl Plan {
     }
 }
 
-/// Files of the machine settings that are, or stand in the way of, one of `paths`.
+/// Variables of the machine settings that move the files of one of `harnesses`.
+pub fn moved<'a>(
+    harnesses: &'a [HarnessId],
+    machine: &'a RemoteMachine,
+) -> impl Iterator<Item = &'static str> + 'a {
+    let variables = harnesses
+        .iter()
+        .filter_map(|harness| harness.directory_variable());
+    let all = ["HOME"].into_iter().chain(variables);
+    all.filter(|name| machine.env.contains_key(*name))
+}
+
+/// Files of the machine settings that are, or stand in the way of, one of `paths`. Names that
+/// differ only by case are one file on most Macs, and count as one everywhere.
 pub fn managed<'a>(paths: impl Iterator<Item = &'a str>, machine: &RemoteMachine) -> Vec<String> {
     let mut names: BTreeSet<&str> = BTreeSet::new();
     for path in paths {
@@ -336,7 +346,7 @@ pub fn managed<'a>(paths: impl Iterator<Item = &'a str>, machine: &RemoteMachine
             .split('/')
             .filter(|part| !matches!(*part, "" | "."))
             .collect();
-        let file = file.join("/");
+        let file = file.join("/").to_ascii_lowercase();
         names.contains(file.as_str()) || ways.contains(file.as_str())
     });
     managed.cloned().collect()

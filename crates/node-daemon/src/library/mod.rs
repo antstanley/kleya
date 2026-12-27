@@ -23,7 +23,7 @@ use node_core::{
     library::{
         harness::{config_names, render, NodePaths, Rendered},
         limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
-        Library, LibraryOutcome, LibraryReport, LibraryVariable,
+        HarnessId, Library, LibraryOutcome, LibraryReport, LibraryVariable,
     },
     RemoteMachine,
 };
@@ -209,26 +209,24 @@ impl<'a> LibraryStore<'a> {
         // What a stopped change was going to write counts too.
         let next = disk.journal()?.and_then(|journal| journal.next);
         for record in disk.record()?.iter().chain(&next) {
-            if let Some(file) = plan::managed(record.paths(), machine).first() {
-                return Err(invalid(&format!(
-                    "'{file}' has servers of the attached Library '{}'; run: kleya library detach",
-                    record.name
-                )));
-            }
-            let Stored::Whole(library) = self.contents().load(&record.digest)? else {
-                continue;
+            // The Node does not know the name that the operator has for it, so no command is named.
+            let refused = |what: &str| {
+                let name = &record.name;
+                Err(invalid(&format!(
+                    "{what} the attached Library '{name}'; detach it first"
+                )))
             };
-            let harnesses = library.index().harnesses.iter();
-            let mut variables = harnesses.filter_map(|harness| harness.directory_variable());
-            let moved = ["HOME"].into_iter().chain(variables.by_ref());
-            if let Some(name) = moved
-                .into_iter()
-                .find(|name| machine.env.contains_key(*name))
-            {
-                return Err(invalid(&format!(
-                    "{name} moves files of the attached Library '{}'; run: kleya library detach",
-                    record.name
-                )));
+            if let Some(file) = plan::managed(record.paths(), machine).first() {
+                return refused(&format!("'{file}' has servers of"));
+            }
+            let harnesses = match self.contents().load(&record.digest)? {
+                Stored::Whole(library) => library.index().harnesses.clone(),
+                // Nothing says any more which they are.
+                Stored::Damaged | Stored::Missing => HarnessId::ALL.to_vec(),
+            };
+            let moved = plan::moved(&harnesses, machine).next();
+            if let Some(name) = moved {
+                return refused(&format!("{name} moves files of"));
             }
         }
         Ok(())
@@ -238,7 +236,7 @@ impl<'a> LibraryStore<'a> {
     fn attached(&self) -> Result<Option<Record>> {
         let mut record = self.disk().record()?;
         if let Some(record) = &mut record {
-            plan::follow_names(&self.home, record)?;
+            plan::follow_names(&self.home, &mut record.configs)?;
         }
         Ok(record)
     }
