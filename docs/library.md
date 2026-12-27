@@ -72,7 +72,7 @@ dev	missing-command	issues
 
 ### What happens to your own settings
 
-Harnesses keep MCP servers in the same file as your settings, for example `~/.codex/config.toml`. Kleya adds and removes only its own entries. Your values, comments and layout stay. It records what it wrote and never overwrites anything else:
+Harnesses keep MCP servers in the same file as your settings, for example `~/.codex/config.toml`. Kleya adds and removes only its own entries. Your values, comments and layout stay. Only a comment that you write inside an entry of Kleya goes when that entry goes. It records what it wrote and never overwrites anything else:
 
 - If a skill or server of the same name is already there, `attach` changes nothing on this Node and exits `2`. Rename or remove yours, or rename it in the Library. `--force` does not help here.
 - If you change something that Kleya wrote, `status` shows the Node as `drifted`. `attach` and `detach` then refuse until you add `--force`, which gives up your change.
