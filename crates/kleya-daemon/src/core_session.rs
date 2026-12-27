@@ -12,7 +12,7 @@ use crate::{
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{
-    limits::{CORE_SETUPS_MAX, REMOTE_REASON_CHARS_MAX},
+    limits::{CORE_SETUPS_MAX, NODES_ASKED_AT_ONCE, REMOTE_REASON_CHARS_MAX},
     remote::Enrollment,
     AlpnName, Blake3Digest, Error, IrohEndpointId, Result,
 };
@@ -60,6 +60,8 @@ const BINDING_PATH_CONTEXT: &str = "kleya 2026-12-21 host-binding path v1";
 
 const _: () = assert!(MAX_PARKED_SESSIONS == 16);
 const _: () = assert!(MAX_PARKED_SESSIONS < CORE_SETUPS_MAX);
+// A command that asks several Nodes finds the session of each again.
+const _: () = assert!(NODES_ASKED_AT_ONCE <= MAX_PARKED_SESSIONS);
 const _: () = assert!(PARK_PROBE_TIMEOUT.as_secs() == 3);
 const _: () = assert!(PARK_PROBE_TIMEOUT.as_secs() < CORE_RPC_TIMEOUT.as_secs());
 
