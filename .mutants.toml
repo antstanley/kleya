@@ -14,6 +14,7 @@ examine_globs = [
     "crates/kleya-cli/src/launch_wait.rs",
     "crates/kleya-cli/src/missing_nodes.rs",
     "crates/kleya-cli/src/library/files.rs",
+    "crates/kleya-cli/src/library/launch.rs",
     "crates/kleya-cli/src/library/mounts.rs",
     "crates/kleya-cli/src/memory.rs",
     "crates/kleya-cli/src/library/status.rs",
