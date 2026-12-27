@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Condvar, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter},
@@ -140,6 +140,16 @@ pub fn settle(limit: Duration) -> bool {
     *left == 0
 }
 
+/// Time that a program has to end after `SIGTERM`, before it gets `SIGKILL`.
+const END_GRACE: Duration = Duration::from_secs(5);
+/// Time between two looks whether a program that was told to end has done so.
+const END_POLL: Duration = Duration::from_millis(100);
+/// Time for which the output of such a program is still read. Longer than the program can live, and
+/// bounded, because a process that has left its group can keep the output open.
+const DISCARD_LIMIT: Duration = Duration::from_secs(6);
+const _: () = assert!(END_POLL.as_millis() * 10 < END_GRACE.as_millis());
+const _: () = assert!(END_GRACE.as_millis() < DISCARD_LIMIT.as_millis());
+
 /// Guard owning a child's Unix process group (`SIGTERM` -> 5s -> `SIGKILL` on drop).
 struct ProcessGroup(Option<Pid>);
 
@@ -164,13 +174,44 @@ impl Drop for ProcessGroup {
             let escalation = Escalation::begin();
             std::thread::spawn(move || {
                 let _escalation = escalation;
-                for _ in 0..50 {
+                let told = Instant::now();
+                while told.elapsed() < END_GRACE {
                     if killpg(group, None).is_err() {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(END_POLL);
                 }
                 let _ = killpg(group, Signal::SIGKILL);
+            });
+        }
+    }
+}
+
+/// The output of a child. If it is dropped before the child has closed it, what still comes is read
+/// and discarded for [`DISCARD_LIMIT`]. A program that is told to end and says so would otherwise
+/// be killed by `SIGPIPE` before it has cleaned up.
+struct ChildOutput<R: AsyncRead + Unpin + Send + 'static>(Option<R>);
+
+impl<R: AsyncRead + Unpin + Send + 'static> ChildOutput<R> {
+    /// Copy the output to `stream` until the child closes it.
+    async fn pump<W: AsyncWrite + Unpin + Send>(&mut self, stream: W, zstd: bool) -> Result<()> {
+        let reader = self.0.as_mut().ok_or_else(protocol)?;
+        pump_output(reader, stream, zstd).await?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl<R: AsyncRead + Unpin + Send + 'static> Drop for ChildOutput<R> {
+    fn drop(&mut self) {
+        let Some(mut reader) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let mut nobody = tokio::io::sink();
+                let discard = tokio::io::copy(&mut reader, &mut nobody);
+                let _ = tokio::time::timeout(DISCARD_LIMIT, discard).await;
             });
         }
     }
@@ -278,8 +319,9 @@ where
         }
     };
     let mut group = ProcessGroup::new(child.id())?;
-    let stdout = child.stdout.take().ok_or_else(protocol)?;
-    let stderr = child.stderr.take().ok_or_else(protocol)?;
+    // Dropped before the group, so that the output is still read when the program is told to end.
+    let mut stdout = ChildOutput(Some(child.stdout.take().ok_or_else(protocol)?));
+    let mut stderr = ChildOutput(Some(child.stderr.take().ok_or_else(protocol)?));
     let stdin = child.stdin.take();
 
     let feed = async {
@@ -292,8 +334,8 @@ where
     let wait = async {
         let (status, (), ()) = tokio::try_join!(
             async { Ok::<_, kleya_core::Error>(child.wait().await?) },
-            pump_output(stdout, out_stream, zstd),
-            pump_output(stderr, err_stream, zstd),
+            stdout.pump(out_stream, zstd),
+            stderr.pump(err_stream, zstd),
         )?;
         Ok::<_, kleya_core::Error>(
             status
@@ -497,6 +539,36 @@ where
 mod tests {
     use super::*;
     use std::{io::BufRead as _, os::unix::process::CommandExt as _};
+
+    /// A program writes for as long as it may live after it was told to end, and a bit less long
+    /// than its output is read.
+    #[tokio::test(start_paused = true)]
+    async fn output_that_nobody_wants_is_read_for_a_limited_time() {
+        for (after, is_read) in [
+            (END_GRACE, true),
+            (Duration::from_millis(5_999), true),
+            (Duration::from_millis(6_001), false),
+        ] {
+            let (mut program, output) = tokio::io::duplex(1);
+            drop(ChildOutput(Some(output)));
+            program.write_all(b"ending\n").await.unwrap();
+            tokio::time::sleep(after).await;
+            assert_eq!(program.write_all(b"ended\n").await.is_ok(), is_read);
+        }
+    }
+
+    #[tokio::test]
+    async fn output_is_let_go_once_the_program_has_closed_it() {
+        let (mut program, output) = tokio::io::duplex(16);
+        let mut output = ChildOutput(Some(output));
+        program.write_all(b"done\n").await.unwrap();
+        drop(program);
+        let mut shown = Vec::new();
+        output.pump(&mut shown, false).await.unwrap();
+        assert_eq!(shown, b"done\n");
+        assert!(output.0.is_none());
+        assert!(output.pump(&mut shown, false).await.is_err());
+    }
 
     #[test]
     fn programs_get_the_runtime_directory_unless_a_document_replaces_it() -> Result<()> {
