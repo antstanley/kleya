@@ -224,6 +224,43 @@ async fn cargo_builds_outside_and_leaves_what_was_asked_for_in_the_mount() {
     host.end().await;
 }
 
+/// A crate whose build script builds it once more, as some do to embed the result.
+const NESTED_CRATE: &str = r#"
+    mkdir src
+    printf '[package]\nname="p"\nversion="0.1.0"\nedition="2021"\n[features]\ninner=[]\n' \
+        > Cargo.toml
+    echo 'fn main() { println!("runs"); }' > src/main.rs
+    cat > build.rs <<'END'
+        use std::{env, process::Command};
+        fn main() {
+            if env::var_os("CARGO_FEATURE_INNER").is_some() { return; }
+            let out = env::var("OUT_DIR").unwrap();
+            let mut cargo = Command::new(env::var("CARGO").unwrap());
+            cargo.args(["build", "--offline", "--features", "inner", "--target-dir"]);
+            // more
+            assert!(cargo.arg(out + "/inner").status().unwrap().success());
+        }
+END"#;
+
+/// With one build directory for both, the inner Cargo would wait for the outer one for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_script_that_starts_cargo_comes_to_its_end() {
+    if !can_mount() {
+        return;
+    }
+    let host = Host::start(Some(author())).await;
+    with_cargo(&host, &["--no-host-files"], NESTED_CRATE).await;
+    let inside = with_cargo(&host, &[], BUILD).await;
+    assert_eq!(inside[1], 0, "{inside:?}");
+
+    let handle = "sed -i.old 's|// more|cargo.env_remove(\"CARGO_BUILD_BUILD_DIR\");|' build.rs
+        rm -r target";
+    with_cargo(&host, &[], handle).await;
+    let outside = with_cargo(&host, &[], BUILD).await;
+    assert!(outside[1] > 5 && outside[0] < inside[0], "{outside:?}");
+    host.end().await;
+}
+
 /// Directories with `pnpm`, `node` and `uv` for the test below, as in `PATH`.
 const TOOLS: &str = "KLEYA_TEST_TOOLS";
 

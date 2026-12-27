@@ -6,7 +6,7 @@ use super::{
     config_dir, config_dirs,
     installed::{self, Moves},
     settings::{self, Environment, Said},
-    Site, Variables, CONFIG_DIRS,
+    Site, Variables, CARGO_BUILD_DIR, CONFIG_DIRS,
 };
 use crate::library::mounts;
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
@@ -40,6 +40,8 @@ const LIST_BYTES_MAX: usize = 4 * HOST_FILES_PROJECT_FILES_MAX * 4096;
 /// packages. With more, the tool is left alone, because one that is not looked at can have a
 /// choice.
 const PLACES_MAX: usize = 2 * HOST_FILES_PROJECT_FILES_MAX;
+/// Build scripts that are read, with those in the start directory and above it.
+const CARGO_SCRIPTS_MAX: usize = PLACES_MAX;
 const VERSION_BYTES_MAX: usize = 1024;
 /// First uv that reads the feature from the file of the system.
 const UV_NEEDED: semver::Version = semver::Version::new(0, 11, 25);
@@ -56,6 +58,8 @@ const UV_LOCK: &str = "uv.lock";
 const CARGO_SETTINGS: [&str; 2] = [".cargo/config", ".cargo/config.toml"];
 /// In the root of a project of Cargo, however many `Cargo.toml` there are below it.
 const CARGO_LOCK: &str = "Cargo.lock";
+/// The name that a build script of Cargo has unless `Cargo.toml` says otherwise.
+const CARGO_SCRIPT: &str = "build.rs";
 /// Links that lead from one to another before a program, as Linux allows.
 const LINKS_MAX: usize = 40;
 /// Directory with the host files of all Spaces. A project decides what is installed there.
@@ -66,7 +70,7 @@ const HOST_FILES: &str = "kleya/workspaces";
 const NEUTRAL_DIR: &str = "/";
 /// Files that a project tracks and that matter here. The lock files show where it is installed or
 /// built.
-const TRACKED: [&str; 8] = [
+const TRACKED: [&str; 9] = [
     PNPM_SETTINGS,
     UV_SETTINGS,
     UV_PROJECT,
@@ -75,6 +79,7 @@ const TRACKED: [&str; 8] = [
     CARGO_LOCK,
     CARGO_SETTINGS[0],
     CARGO_SETTINGS[1],
+    CARGO_SCRIPT,
 ];
 
 /// Whether a tool can get settings. The greatest of several findings counts.
@@ -522,14 +527,52 @@ impl Look {
 
     fn judge_cargo(&self, tracked: &[PathBuf], host: &Path) -> Finding {
         let found = self.judge_files(HostFilesTool::Cargo, tracked, &mut Moves::default());
+        if found != Finding::Free {
+            return found;
+        }
         let host = host.to_string_lossy();
         if host.contains(['{', '}']) {
             // Cargo ends with an error at one that is not part of a name that it knows.
-            return found.max(Finding::Doubt(format!(
+            return Finding::Doubt(format!(
                 "'{host}' has a brace, which means something else to Cargo"
-            )));
+            ));
         }
-        found
+        self.judge_scripts(tracked)
+    }
+
+    /// Whether a build script speaks against a build directory outside the mount, because it would
+    /// wait for ever. Only the text tells: nothing is built or started for that.
+    fn judge_scripts(&self, tracked: &[PathBuf]) -> Finding {
+        let root = self.root();
+        let of_project = tracked.iter().filter(|file| file.ends_with(CARGO_SCRIPT));
+        let of_project = of_project.map(|file| root.join(file));
+        let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
+        let others = above.map(|dir| dir.join(CARGO_SCRIPT));
+        // Of these, only one that is there counts for the limit.
+        let others = others.filter(|file| std::fs::symlink_metadata(file).is_ok());
+        let scripts = of_project.chain(others);
+        let scripts: BTreeSet<PathBuf> = scripts.collect();
+        if scripts.len() > CARGO_SCRIPTS_MAX {
+            return Finding::Doubt(format!(
+                "the project has more than {CARGO_SCRIPTS_MAX} build scripts, and one of them may \
+                 start another Cargo"
+            ));
+        }
+        for script in scripts {
+            match self.read_settings(&script, false) {
+                Content::Text(text) if settings::builds_with_cargo(&text) => {
+                    let script = script.strip_prefix(&root).unwrap_or(&script).display();
+                    return Finding::Doubt(format!(
+                        "'{script}' seems to start another Cargo, which could wait for this one \
+                         for ever; if it removes {CARGO_BUILD_DIR} from the environment of that \
+                         one, both work outside the mount"
+                    ));
+                }
+                Content::Refused(why) => return Finding::Doubt(why),
+                Content::Text(_) | Content::Absent => {}
+            }
+        }
+        Finding::Free
     }
 
     /// The finding for uv, after that about its `versions`.
