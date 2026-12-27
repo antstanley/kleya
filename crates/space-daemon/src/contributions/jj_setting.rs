@@ -87,8 +87,8 @@ impl Reader<'_> {
     }
 }
 
-/// Whether a file of `bytes` can be one that `jj` has written. Another host may have put a large one
-/// there, and flushes wait for what is read here.
+/// Whether a file of `bytes` can be one that `jj` has written. Another host may have put a large
+/// one there, and flushes wait for what is read here.
 const fn is_pointer(bytes: u64) -> bool {
     bytes <= JJ_POINTER_BYTES_MAX
 }
