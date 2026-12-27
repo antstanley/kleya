@@ -116,7 +116,7 @@ kleya launch [--backend <NAME>] [--name <NAME>] [--instance-type <TYPE>] [--disk
 | Flag | Default | Description |
 |---|---|---|
 | `--backend <NAME>` | Provider default (`ec2` on AWS) | How the provider runs the Node. `kleya node provider list` names the backends of each plugin. `kleya-node-aws` has only `ec2`; any other name exits `2` and starts nothing |
-| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`) |
+| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
@@ -157,7 +157,7 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. If the provider could not read one of its backends, only the first two work, and a name exits [`70`](troubleshooting.md#not-certain-which-node-is-called-exit-70).
 
 | Flag | Default | Description |
 |---|---|---|

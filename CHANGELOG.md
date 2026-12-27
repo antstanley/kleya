@@ -8,6 +8,8 @@
 
 **`kleya launch --backend NAME` chooses how a compute provider runs a Node.** `kleya-node-aws` has one backend, `ec2`, and launches as before. `kleya list` now shows the backend, size, market, start and end of each Node, so scripts that read its columns have to be adjusted, or use `--json`.
 
+**`kleya terminate NAME` ends only a Node with exactly that name.** `*` and `?` no longer stand for other characters, and an ID that cannot be looked up is not taken for a name. `kleya launch` on AWS refuses a `--name` that looks like the ID of an instance.
+
 **Update `kleya-node-<provider>` together with `kleya`.** A provider plugin from before this change launches nothing, and exits with status 74. Authors of plugins find what to add in the [wire contract](docs/nodes.md#wire-contract).
 
 ## v0.1.0-rc.8

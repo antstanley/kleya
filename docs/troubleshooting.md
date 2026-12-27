@@ -203,6 +203,18 @@ The provider plugin is of another version than your `kleya`. Nothing was started
 
 The provider plugin is older or newer than your `kleya`. A launch finds this out before it starts anything. If the message says that a Node may have been launched all the same, follow it. Run `kleya node provider update aws`. Kleya does not publish plugins of others: get a version of yours that lists its `backends` ([wire contract](nodes.md#wire-contract)).
 
+### `not certain which Node is called` (exit `70`)
+
+The provider denied access to one of its backends, so a Node of the same name can be there. Nothing was done. Take the ID from `kleya list` and use it in place of the name, or get the missing permission. The lines above the message name the backend and the reason.
+
+### `started the Node ... on the backend` or `was asked for a plan only and started the Node` (exit `74`)
+
+The provider plugin did not do what it was asked for, and a Node runs and may cost money. End it with the command from the message, and tell the author of the plugin. `kleya-node-aws` does neither.
+
+### `has the form of the ID of a Node` (exit `2`)
+
+`--name` looks like the ID of an EC2 instance, such as `i-0abc`. Somebody who means that instance could end your Node instead. Choose another name. Nothing was started.
+
 ### `does not know the backend` (exit `2`)
 
 `--backend`, or `backend` in `[providers.aws]`, names a backend that the plugin does not have. The message lists those that it has, and nothing was started. `kleya-node-aws` has only `ec2`, so you can leave the setting out.
