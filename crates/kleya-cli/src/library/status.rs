@@ -237,6 +237,30 @@ impl LibraryNodeStatus {
         )
     }
 
+    /// Say on stderr what a launch, whose stdout is for scripts, has to tell about the Library.
+    pub fn tell_at_launch(&self) {
+        let Some(report) = &self.report else {
+            return;
+        };
+        if report.outcome == LibraryOutcome::Refused {
+            for item in &report.items {
+                let state = item_state(item.state);
+                let cause = item.cause.map(|cause| format!(": {}", cause.reason()));
+                let cause = cause.unwrap_or_default();
+                output::hint(format_args!("  {state}: {}{cause}", item.item));
+            }
+            if let Some(count) = left_out(report) {
+                output::hint(format_args!("  {count} more items"));
+            }
+        }
+        for server in &report.missing_commands {
+            output::hint(format_args!(
+                "the command of the server '{server}' is not on the Node, so no harness can start it"
+            ));
+        }
+        self.advise();
+    }
+
     /// Say on stderr what the operator can do about this Node.
     pub fn advise(&self) {
         let Some(report) = &self.report else {

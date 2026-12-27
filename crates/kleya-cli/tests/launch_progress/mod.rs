@@ -28,6 +28,7 @@ use tokio::{
     net::UnixStream,
 };
 
+mod library;
 // Not on macOS, where a secret would go to the Keychain of whoever runs the tests.
 #[cfg(not(target_os = "macos"))]
 mod secrets;
@@ -58,6 +59,12 @@ struct Script {
     /// What the control socket of `kleya-noded` was asked, and what it says to that.
     control: Vec<serde_json::Value>,
     control_says: fn(&serde_json::Value) -> Option<serde_json::Value>,
+    /// Whether machine settings are applied. Otherwise the stream is closed.
+    configures: bool,
+    /// What the Node says to a Library with this digest. `None` if it says nothing.
+    library_says: fn(&Blake3Digest) -> Option<NodeFrame>,
+    /// Everything that came on streams of its own.
+    received: Vec<Vec<u8>>,
 }
 
 impl Script {
@@ -72,6 +79,9 @@ impl Script {
             requests: Vec::new(),
             control: Vec::new(),
             control_says: |_| panic!("nobody has secrets to send"),
+            configures: false,
+            library_says: |_| panic!("nobody has a Library to attach"),
+            received: Vec::new(),
         }
     }
 
@@ -199,15 +209,44 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
         ..
     }) = read_frame(&mut stream).await
     {
-        let is_job = matches!(request, NodeRequest::Apply { .. });
+        let answer = answer_start(&request, script).await;
         {
             let mut script = script.lock().unwrap();
             script.started.push(ignore_readiness);
             script.requests.push(request);
         }
-        if is_job {
-            let _ = write_frame(&mut stream, &NodeFrame::finished(0)).await;
+        match answer {
+            Answer::Frame(frame) => drop(write_frame(&mut stream, &frame).await),
+            Answer::Close => {}
+            Answer::Silence => drop(stream.read_u8().await),
         }
+    }
+}
+
+enum Answer {
+    Frame(NodeFrame),
+    Close,
+    Silence,
+}
+
+/// What this Node says to `request`, once it has the whole Library that belongs to it.
+async fn answer_start(request: &NodeRequest, script: &Mutex<Script>) -> Answer {
+    match request {
+        NodeRequest::Apply { .. } => Answer::Frame(NodeFrame::finished(0)),
+        NodeRequest::Configure { .. } if script.lock().unwrap().configures => {
+            Answer::Frame(NodeFrame::finished(0))
+        }
+        NodeRequest::LibraryAttach { bundle, .. } => {
+            let is_whole = |bytes: &Vec<u8>| {
+                Blake3Digest::from_bytes(blake3::hash(bytes).as_bytes()) == bundle.blake3
+            };
+            while !script.lock().unwrap().received.iter().any(is_whole) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let says = script.lock().unwrap().library_says;
+            says(&bundle.blake3).map_or(Answer::Silence, Answer::Frame)
+        }
+        _ => Answer::Close,
     }
 }
 
@@ -241,11 +280,14 @@ async fn answer_client(
         };
         let mut claimed = streams.accept().await;
         if direction == StreamDirection::Uni {
-            // Accept what follows a `Start`, and drop it.
+            let script = Arc::clone(&script);
             checks.spawn(async move {
                 let _ = claimed.read_exact(&mut [0; 32]).await;
                 let _ = claimed.write_all(&[0]).await;
-                let _ = tokio::io::copy(&mut claimed, &mut tokio::io::sink()).await;
+                let mut bytes = Vec::new();
+                if claimed.read_to_end(&mut bytes).await.is_ok() {
+                    script.lock().unwrap().received.push(bytes);
+                }
             });
             continue;
         }

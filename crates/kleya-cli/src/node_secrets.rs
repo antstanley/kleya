@@ -126,8 +126,8 @@ impl<'a> LaunchSecrets<'a> {
     }
 }
 
-/// The commands that do what a launch has left out.
-fn commands_for_rest(args: &LaunchArgs, handle: &str, with_job: bool) -> Vec<String> {
+/// The commands that run the job, if this is `with_job`, and open the shell of a launch.
+pub(crate) fn commands_for_rest(args: &LaunchArgs, handle: &str, with_job: bool) -> Vec<String> {
     // A new Node can have any name, and the operator copies these into a shell.
     let handle = shell_word(handle);
     let mut presets = String::new();
