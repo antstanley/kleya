@@ -115,8 +115,9 @@ async fn nodes_that_never_answer_are_named_once_and_hide_nothing() {
     let expected = "\
         unknown\thalf\tspace 'b': the Node did not answer within 15 s\n\
         unknown\thalf\tspace 'c': the Node did not answer within 15 s\n\
-        unknown\tsilent\tdid not answer within 15 s. It may be starting, stopped or gone. Only if it \
-        is gone for good, forget it with 'kleya node revoke silent', which cannot be undone\n\
+        unknown\tsilent\tdid not answer within 15 s. It may be starting, stopped or gone. 'kleya \
+        terminate silent' with the --region and --profile of its launch removes the record if it \
+        is gone, and asks before it ends one that is not\n\
         host\tdev\tok\t-\t-\t-\t-\n\
         host\thalf\tunknown\t-\t-\t-\t-\n\
         host\tsilent\tunknown\t-\t-\t-\t-\n";

@@ -1,6 +1,8 @@
 //! Owner-only local `HostBinding` trust store (`~/.config/kleya/bindings/`).
 
-use kleya_core::{remote::FRAME_MAX, Error, PluginName, Result};
+use kleya_core::{
+    limits::NODE_RECORD_SETTLE_SECONDS, remote::FRAME_MAX, Error, PluginName, Result,
+};
 use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding, HostBindingState};
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
 use std::{
@@ -9,6 +11,7 @@ use std::{
     io::{ErrorKind, Read as _, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
 
@@ -22,7 +25,21 @@ const MANUAL_PROVIDER: &str = "manual";
 /// Whether an ID of `provider` can mean the Node of `binding`. An ID is unique only at its own
 /// provider, and a Node that was enrolled by hand names none.
 pub(crate) fn can_be_of(binding: &HostBinding, provider: &PluginName) -> bool {
-    binding.provider == *provider || binding.provider.as_str() == MANUAL_PROVIDER
+    binding.provider == *provider || is_manual(&binding.provider)
+}
+
+/// Whether `provider` stands for Nodes that were enrolled by hand, which none is known to have.
+pub(crate) fn is_manual(provider: &PluginName) -> bool {
+    provider.as_str() == MANUAL_PROVIDER
+}
+
+/// Whether a record that was written at `written` was old enough at `asked_at` for a provider that
+/// did not know the Node then to be right. A time in the future is no age.
+pub(crate) fn is_settled(written: SystemTime, asked_at: SystemTime) -> bool {
+    let settled = Duration::from_secs(NODE_RECORD_SETTLE_SECONDS);
+    asked_at
+        .duration_since(written)
+        .is_ok_and(|age| age >= settled)
 }
 
 /// Refuse a binding that this host has revoked.
@@ -263,13 +280,45 @@ impl BindingStore {
     /// Remove a [`HostBinding`] and any aliases pointing to it.
     pub fn remove(&self, host_id: &str) -> Result<bool> {
         let _lock = self.lock()?;
+        self.forget(host_id)
+    }
+
+    /// Remove `record` and its names, unless it has changed since it was read or was not
+    /// [settled](is_settled) at `asked_at`. Returns whether it is removed.
+    pub(crate) fn remove_settled(
+        &self,
+        record: &HostBinding,
+        asked_at: SystemTime,
+    ) -> Result<bool> {
+        let _lock = self.lock()?;
+        let id = &record.host_id;
+        let is_same = self.of_machine(id)?.as_ref() == Some(record);
+        let written = self.written_at(id)?;
+        if !is_same || !written.is_some_and(|written| is_settled(written, asked_at)) {
+            return Ok(false);
+        }
+        self.forget(id)
+    }
+
+    /// When the record of `host_id` was written last, if there is one.
+    pub(crate) fn written_at(&self, host_id: &str) -> Result<Option<SystemTime>> {
+        match fs::symlink_metadata(self.binding_path(host_id)?) {
+            Ok(found) => Ok(Some(found.modified()?)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Remove the record of `host_id` and its names. The caller holds the lock.
+    fn forget(&self, host_id: &str) -> Result<bool> {
+        // Names that cannot be read are found before anything is removed.
+        let mut aliases = self.load_aliases()?;
         // By the names as they are written: a file system that ignores case, as on macOS, would
         // also remove `dev.json` for `DEV`.
         let existed = self.host_ids()?.iter().any(|known| known == host_id);
         if existed {
             fs::remove_file(self.binding_path(host_id)?)?;
         }
-        let mut aliases = self.load_aliases()?;
         let before = aliases.len();
         aliases.retain(|_, v| v != host_id);
         if aliases.len() != before {
@@ -506,6 +555,48 @@ mod tests {
         fs::write(dir.join("broken.json"), b"{")?;
         assert!(store.revoke_machine(&paired("other", 'e')?).is_err());
         assert_eq!(state("other")?, Some(HostBindingState::Revoked));
+        Ok(())
+    }
+
+    /// It was read, and then somebody paired the Node or launched another one.
+    #[test]
+    fn a_record_that_has_changed_or_is_new_is_not_removed() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        let record = paired("one", 'b')?;
+        let asked_at = SystemTime::now();
+        let write = |record: &HostBinding, age: u64| -> Result<()> {
+            store.save(record, Some("dev"))?;
+            let file = File::options().write(true).open(dir.join("one.json"))?;
+            Ok(file.set_modified(asked_at - Duration::from_secs(age))?)
+        };
+        let mut other = record.clone();
+        other.nonce = Blake3Digest::new("2".repeat(64))?;
+        for (stored, age) in [(&other, 3_600), (&record, NODE_RECORD_SETTLE_SECONDS - 1)] {
+            write(stored, age)?;
+            let before = fs::read(dir.join("one.json"))?;
+            assert!(!store.remove_settled(&record, asked_at)?);
+            assert_eq!(fs::read(dir.join("one.json"))?, before);
+            assert!(store.resolve("dev")?.is_some());
+        }
+        write(&record, NODE_RECORD_SETTLE_SECONDS)?;
+        assert!(store.remove_settled(&record, asked_at)?);
+        assert!(store.resolve("dev")?.is_none() && store.resolve("one")?.is_none());
+        // Another command was faster.
+        assert!(!store.remove_settled(&record, asked_at)?);
+        Ok(())
+    }
+
+    #[test]
+    fn names_that_cannot_be_read_keep_the_record() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        store.save(&paired("one", 'b')?, None)?;
+        fs::write(dir.join(ALIASES_FILE), b"{")?;
+        assert!(store.remove("one").is_err());
+        assert!(store.read_by_id("one")?.is_some());
         Ok(())
     }
 

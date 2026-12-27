@@ -134,13 +134,15 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 - `access ends in ...`: edits written after that are not stored. Have the access renewed before a long run. On a Node, only the user's machine can do that, so ask the user. `kleya space attach` replaces the last grant: give the `--ws` or `--shared-write` that the Node should have, and do not choose more than the user agreed to.
 - `disk of ... free`: disk, memory and load are those of the machine that runs the command. To see your own on a Node, run it there. Delete only what you have made yourself, such as old build output.
 - `nothing complete from its bucket since ...`: on the user's machine, usually a login that has expired. Ask the user to log in again, for example with `aws sso login`.
-- `did not answer`: do not run `kleya node revoke` without asking. The Node may only be stopped.
+- `did not answer`: do not run `kleya terminate` or `kleya node revoke` without asking. The Node may only be stopped.
 
 `kleya list` shows one region of one account. If stderr says `paired, but not in this answer`, those Nodes can still run and cost money: tell the user, and list their region with `--region`.
 
 A handle is an ID or an exact name, never a pattern. The question shows the ID and the name of the Node: check that they are those the user means.
 
-**Never pass `--yes` to `kleya terminate` unless the user explicitly authorized non-interactive termination in this turn.** Termination is irreversible.
+**Never pass `--yes` to `kleya terminate` unless the user explicitly authorized non-interactive termination in this turn.** Termination is irreversible. **Never run `kleya terminate --yes` to find out whether a Node is gone**: it ends one that is not.
+
+stdout has `terminated: id=... name=...`, or `gone: id=... name=...` if the machine did not exist any more and only its record was removed. Exit `3` with a record that stays: stderr says why. If it names another account or region, the Node may still run there, so tell the user and repeat the command with the `--region` and `--profile` of the launch.
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
 

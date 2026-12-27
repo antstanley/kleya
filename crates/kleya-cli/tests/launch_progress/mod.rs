@@ -725,7 +725,9 @@ fn a_list_names_paired_nodes_that_the_provider_does_not_show() {
         assert_eq!(list, complete);
         let expected = format!(
             "paired, but not in this answer: {}{others}. They are in another region or account, \
-             or were ended without kleya. 'kleya node revoke NAME' forgets one that is gone\n",
+             or were ended without kleya. 'kleya terminate NAME' with the --region and --profile \
+             of its launch removes the record of one that is gone, and asks before it ends one \
+             that is not\n",
             names(shown)
         );
         assert_eq!(hint, expected);

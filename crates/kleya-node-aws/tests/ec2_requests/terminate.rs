@@ -277,7 +277,7 @@ async fn a_replacement_started_just_before_the_cancellation_is_found() {
         ]
     };
     let mut found = script(request("persistent", "cancelled", MANAGED, OTHER));
-    found.extend([terminated(), other("pending", "")]);
+    found.push(other("pending", ""));
     let (outcome, _) = terminate(found).await;
     let text = outcome.unwrap_err().sanitized_message();
     assert!(text.contains(OTHER), "{text}");
@@ -320,4 +320,59 @@ async fn a_termination_without_an_answer_says_that_the_node_may_run() {
         text.contains(NODE) && text.contains("may still run"),
         "{text}"
     );
+}
+
+/// EC2 takes the tags off an instance that has ended, and a policy that asks for the tag would
+/// refuse to terminate it.
+#[tokio::test]
+async fn an_instance_that_has_ended_leaves_no_request_and_is_not_terminated_again() {
+    for state in ["shutting-down", "terminated"] {
+        for tags in [MANAGED, ""] {
+            let (outcome, calls) = terminate(vec![
+                in_state(NODE, state, tags),
+                request("persistent", "active", MANAGED, NODE),
+                cancelled("cancelled"),
+                // It could have started another one at the last moment.
+                request("persistent", "cancelled", MANAGED, NODE),
+            ])
+            .await;
+            outcome.unwrap();
+            assert_eq!(calls, [&ALL[..3], &ALL[1..2]].concat(), "{state}");
+
+            let (outcome, _) = terminate(vec![
+                in_state(NODE, state, tags),
+                request("persistent", "cancelled", MANAGED, OTHER),
+                other("running", ""),
+            ])
+            .await;
+            let text = outcome.unwrap_err().sanitized_message();
+            assert!(text.contains(OTHER), "{text}");
+
+            // The request of somebody else stays, and that is said.
+            let (outcome, calls) = terminate(vec![
+                in_state(NODE, state, tags),
+                request("persistent", "active", "", NODE),
+            ])
+            .await;
+            let text = outcome.unwrap_err().sanitized_message();
+            assert!(text.contains("has ended, but"), "{text}");
+            assert!(!text.contains("was not terminated"), "{text}");
+            assert_eq!(calls, ALL[..2]);
+        }
+    }
+    // One that is only stopped can come back, so it is terminated, and only if it is kleya's.
+    for state in ["stopping", "stopped"] {
+        let (outcome, calls) = terminate(vec![in_state(NODE, state, "")]).await;
+        assert_eq!(outcome.unwrap_err().code(), ProviderErrorCode::Unmanaged);
+        assert_eq!(calls.len(), 1);
+        let (outcome, calls) = terminate(vec![
+            in_state(NODE, state, MANAGED),
+            request("persistent", "disabled", MANAGED, NODE),
+            cancelled("cancelled"),
+            terminated(),
+        ])
+        .await;
+        outcome.unwrap();
+        assert_eq!(calls, ALL, "{state}");
+    }
 }
