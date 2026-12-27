@@ -67,6 +67,17 @@ impl DiskState {
         self != now
     }
 
+    /// Whether a file that nobody could replace meanwhile has not been written to since it was as
+    /// `self` says. Its change time says nothing, because it was renamed.
+    #[must_use]
+    pub fn is_same_but_renamed(&self, now: &Self) -> bool {
+        let renamed = Self {
+            ctime: self.ctime,
+            ..*now
+        };
+        *self == renamed
+    }
+
     /// Whether a file that is somewhere else `now` can be this one after a rename. The number of a
     /// deleted file soon belongs to a new one, which has another time or size. A directory has no
     /// content but the names in it, which are looked at themselves.

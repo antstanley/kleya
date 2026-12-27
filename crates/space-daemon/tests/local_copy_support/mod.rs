@@ -9,6 +9,7 @@ use space_core::{
 use space_daemon::local_copy::{
     disk::Disk,
     end::{end_tree, end_worktree},
+    objects::missing_objects,
     pass::{self, PassContext, Report, Stop},
     place::{Placing, Progress, TreePlan},
     reading::{process_clock, Clock, Paces},
@@ -125,20 +126,8 @@ impl Copy {
     }
 
     pub fn place(&mut self, tree: &DiskTree) -> Result<()> {
-        self.place_for(tree, &[])
-    }
-
-    /// Place `tree` in a copy that also gets `others`.
-    pub fn place_for(&mut self, tree: &DiskTree, others: &[DiskTree]) -> Result<()> {
         self.lease(tree);
-        let mut trees = self.trees.clone();
-        trees.insert(tree.clone(), tree.path());
-        let mut held = pass::held(&trees);
-        held.extend(others.iter().filter_map(|tree| match tree {
-            DiskTree::Workspace(workspace) => Some(workspace.clone()),
-            DiskTree::Repository => None,
-        }));
-        let plan = TreePlan::new(&self.vfs, tree.clone(), &held)?;
+        let plan = TreePlan::new(&self.vfs, tree.clone())?;
         assert!(plan.count() < COPY_FILES_MAX);
         let (disk, progress) = (self.disk(), Progress::default());
         let placing = Placing {
@@ -152,17 +141,30 @@ impl Copy {
         if let (DiskTree::Workspace(workspace), true) =
             (tree, self.trees.contains_key(&DiskTree::Repository))
         {
-            let is_there = self
-                .at(&format!("repo/.git/worktrees/{workspace}"))
-                .exists();
-            let worktree = TreePlan::of_worktree(&self.vfs, workspace)?;
-            if let Some(worktree) = worktree.filter(|_| !is_there) {
-                placing.place_worktree(&worktree, workspace)?;
+            if let Some(worktree) = TreePlan::of_worktree(&self.vfs, workspace)? {
+                placing.bring_worktree(&worktree, workspace)?;
             }
         }
         placing.place(&plan)?;
-        self.trees = trees;
+        self.trees.insert(tree.clone(), tree.path());
         Ok(())
+    }
+
+    /// Write the objects that only the store has, and give them their names.
+    pub fn bring_objects(&self) -> Result<()> {
+        let plan = missing_objects(&self.vfs, 1_760_000_000_000_000_000)?;
+        let (disk, progress) = (self.disk(), Progress::default());
+        let placing = Placing {
+            vfs: &self.vfs,
+            disk: &disk,
+            tasks: self.runtime.handle(),
+            progress: &progress,
+            stop: &self.stop,
+            clock: &self.clock,
+        };
+        placing.write_objects(&plan)?;
+        placing.show_objects(&plan)?;
+        placing.clear_new()
     }
 
     pub fn try_pass(&mut self, purpose: PassPurpose) -> Result<(Report, PassOrder)> {

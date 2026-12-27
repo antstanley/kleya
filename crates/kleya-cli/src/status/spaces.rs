@@ -126,14 +126,11 @@ impl Judge<'_> {
     /// Add the Space to the report, with everything that needs attention.
     pub(super) fn judge(mut self, revision: Option<String>, facts: SpaceFacts) {
         if let Some(copy) = &facts.copy {
-            self.copy(copy);
+            self.copy(copy, facts.grant.is_some());
         }
-        // Until the files that a copy has left are gone, no other command here helps.
-        if !facts
-            .copy
-            .as_ref()
-            .is_some_and(|it| it.state == LocalCopyState::Left)
-        {
+        // Without access, one attach goes on with the files that are left and with the store.
+        let is_left = |copy: &CopyFacts| copy.state == LocalCopyState::Left;
+        if facts.grant.is_some() || !facts.copy.as_ref().is_some_and(is_left) {
             let has_access = self.access(&facts);
             self.mount(&facts, has_access);
             if let Some(durability) = &facts.durability {
@@ -229,7 +226,7 @@ impl Judge<'_> {
     }
 
     /// What only the files of a local copy have.
-    fn copy(&mut self, copy: &CopyFacts) {
+    fn copy(&mut self, copy: &CopyFacts, has_grant: bool) {
         let error = self.because(copy.last_error.as_deref());
         let look = self.look("status");
         let text = match copy.state {
@@ -239,17 +236,16 @@ impl Judge<'_> {
             LocalCopyState::Kept => {
                 format!("its local copy has ended, and files are left that are not stored{look}")
             }
-            LocalCopyState::Left => {
-                let discard = match self.place.space_command("unmount", self.space) {
-                    Some(command) => format!("'{command} --discard'"),
-                    None => "'kleya space unmount' and --discard on the Node".to_owned(),
-                };
-                format!(
-                    "files of a local copy that was not ended are left, and edits in them may be \
-                     stored nowhere else. Save what you need of them. Then delete them and the \
-                     local store with {discard}{look}"
-                )
+            // The daemon reads them.
+            LocalCopyState::Left if has_grant && copy.last_error.is_none() => return,
+            LocalCopyState::Left if has_grant => {
+                format!("files that its local copy had before were not read{error}{look}")
             }
+            LocalCopyState::Left => format!(
+                "files of a local copy that was not ended are left, and edits in them may be \
+                 stored nowhere else. To go on with them, {}",
+                self.renew()
+            ),
             _ if copy.lacks_workspace => {
                 format!("a workspace could not be copied in{error}{look}")
             }
@@ -560,7 +556,7 @@ mod tests {
             (LocalCopyState::Failing, Some("edits in its local copy are")),
             (LocalCopyState::Failed, Some("its local copy could not be")),
             (LocalCopyState::Kept, Some("its local copy has ended, and")),
-            (LocalCopyState::Left, Some("files of a local copy that was")),
+            (LocalCopyState::Left, None),
         ] {
             let host = report(copied(state));
             let texts: Vec<&str> = host.problems.iter().map(|it| it.text.as_str()).collect();
@@ -596,9 +592,9 @@ mod tests {
         }
     }
 
-    /// No attach is accepted before they are gone, so no other line may ask for one.
+    /// One attach with `--copy` goes on with them and with the store, so one line asks for it.
     #[test]
-    fn files_that_a_copy_has_left_come_before_the_access() {
+    fn files_that_a_copy_has_left_need_one_attach() {
         let facts = SpaceFacts {
             is_retained: true,
             is_flushed: Some(false),
@@ -606,23 +602,25 @@ mod tests {
             ..SpaceFacts::default()
         };
         for (node, is_configured, command) in [
-            (None, true, "'kleya space unmount work --discard'"),
+            (None, true, "run kleya space mount work with --copy"),
             (
                 Some("dev"),
                 true,
-                "'kleya node exec dev -- kleya space unmount work --discard'",
+                "run kleya space attach work --node dev with --copy",
             ),
-            (Some("dev"), false, "'kleya space unmount' and --discard"),
+            (Some("dev"), false, "ask its owner to run"),
         ] {
             let host = report_at(node, is_configured, facts.clone());
             assert_eq!(kinds(&host), [ProblemKind::Edits], "{host:?}");
             let text = &host.problems[0].text;
             assert!(text.contains(command), "{text}");
-            assert!(
-                !text.contains("space mount") && !text.contains("attach"),
-                "{text}"
-            );
         }
+        // A daemon with access reads them now, or says why it could not.
+        let mut facts = copied(LocalCopyState::Left);
+        assert_eq!(report(facts.clone()).state(), HostState::Ok);
+        facts.copy.as_mut().unwrap().last_error = Some("no permission".into());
+        let text = &report(facts).problems[0].text;
+        assert!(text.contains("were not read: no permission."), "{text}");
     }
 
     /// Whether the daemon runs, the Space is mounted, and a store is kept without access.

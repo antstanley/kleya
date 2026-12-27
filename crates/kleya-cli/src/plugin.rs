@@ -166,7 +166,11 @@ impl NodeProviderClient {
 
     fn invalid_response(&self) -> Error {
         let sender = format!("compute provider plugin kleya-node-{}", self.provider);
-        invalid_reply(&sender, "NodeProviderResponse")
+        // A later plugin can answer with a state or a field that this kleya does not know.
+        let what = "NodeProviderResponse, so it is probably of another version than this kleya. \
+                    Run: kleya update. If you built kleya yourself, build the plugin from the same \
+                    commit";
+        invalid_reply(&sender, what)
     }
 
     /// What a plugin says about a request that it could not read, and the likely cause.

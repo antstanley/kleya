@@ -85,7 +85,7 @@ mod unmount;
 pub(crate) use access::Change;
 use access::INTERRUPTED;
 use exec::Terminal;
-pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
+pub(crate) use grants::{attach_new_node, enter_on_node, Scope, DEFAULT_WORKSPACE};
 pub(crate) use local_copy::left_copy;
 use local_copy::{Asked, Followed};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};

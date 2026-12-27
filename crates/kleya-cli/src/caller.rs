@@ -31,11 +31,15 @@ pub(crate) fn options() -> Option<&'static str> {
 /// Keep the options with which `cfg` was made. `has_region` says whether its region is that of the
 /// provider: `kleya space init` has a `--region` of its own, for the bucket.
 pub(crate) fn remember(cfg: &ParsedConfig, has_region: bool) {
+    // One process runs one command.
+    let _ = OPTIONS.set(options_of(cfg, has_region));
+}
+
+/// The options with which `cfg` was made. See [`remember`].
+pub(crate) fn options_of(cfg: &ParsedConfig, has_region: bool) -> String {
     let given = &cfg.provider_overrides;
     let region = given.region.as_deref().filter(|_| has_region);
-    let options = spelled(unusual_file(cfg), given.profile.as_deref(), region);
-    // One process runs one command.
-    let _ = OPTIONS.set(options);
+    spelled(unusual_file(cfg), given.profile.as_deref(), region)
 }
 
 fn spelled(config: Option<&Path>, profile: Option<&str>, region: Option<&str>) -> String {

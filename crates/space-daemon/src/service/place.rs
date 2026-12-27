@@ -45,7 +45,7 @@ impl SpaceDaemon {
         }
         let Some(mounted_at) = mounted_at else {
             return match place {
-                Place::CopiedTo(path) => self.check_new_copy(&self.copy_path(path.as_deref())?),
+                Place::CopiedTo(path) => self.check_copy_place(path.as_deref()),
                 _ => self.check_no_left_copy(),
             };
         };
@@ -83,12 +83,14 @@ impl SpaceDaemon {
         })
     }
 
-    /// Where a copy is made.
+    /// Where a copy is made, or where the one is that was left.
     pub(super) fn copy_path(&self, path: Option<&Path>) -> Result<PathBuf> {
-        match path {
-            Some(path) => Ok(path.to_path_buf()),
-            None => self.default_path().ok_or_else(needs_a_path),
+        if let Some(path) = path {
+            return Ok(path.to_path_buf());
         }
+        let left = self.copy_record()?.map(|record| record.path);
+        left.or_else(|| self.default_path())
+            .ok_or_else(needs_a_path)
     }
 
     fn default_path(&self) -> Option<PathBuf> {

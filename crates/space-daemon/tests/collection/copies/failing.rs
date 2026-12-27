@@ -60,6 +60,7 @@ async fn copying_in_waits_for_a_bucket_that_does_not_answer() {
     let copied = Copied::idle(&lab, &["agent-1", "agent-2"]).await;
     assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
     copied.host.line.before_each(|_| async { Act::Fail });
+    copied.copy_repository().await;
     let daemon = Arc::clone(copied.host.daemon().daemon());
     let copying = tokio::spawn(async move { daemon.tend_local_copy().await });
     while copied.copy().await.last_error.is_none() {
@@ -98,6 +99,7 @@ async fn a_copy_that_fails_leaves_no_file_and_no_lease() {
     set_mode(&copied.path().join("ws"), 0o700);
     fs::create_dir(copied.file("agent-1")).unwrap();
     copied.write("agent-1/mine", b"mine");
+    copied.copy_repository().await;
     copied.tend().await;
     let status = copied.copy().await;
     assert!(status.last_error.is_some());
@@ -165,6 +167,7 @@ async fn a_copy_that_has_failed_begins_again_with_the_next_attach() {
     assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
     let packlet = lab.packlet_with(&content(7)).await;
     lab.delete(&packlet).await;
+    copied.copy_repository().await;
     copied.tend().await;
     let status = copied.copy().await;
     assert_eq!(status.state, LocalCopyState::Failed, "{status:?}");

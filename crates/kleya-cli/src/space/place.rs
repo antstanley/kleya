@@ -251,7 +251,7 @@ pub(super) async fn check_still_mounted(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
     Mounted,
-    /// A local copy, also one whose files could not be copied in.
+    /// A local copy, also one whose files could not be copied in, or were not read again yet.
     Copied,
     /// Attached, for example by the controller of a Node with `--no-mount`.
     WithoutMount {
@@ -289,8 +289,9 @@ impl Open {
         match copy.as_ref().map(|copy| copy.state) {
             // Only its files are there, and no store.
             Some(LocalCopyState::Left) if hydration.is_none() => return None,
-            Some(LocalCopyState::Left) | None => {}
+            // Also if the daemon still reads what an earlier one has left, or could not.
             Some(_) => return Some(Self::Copied),
+            None => {}
         }
         let grant_ends = grant.as_ref().map(|grant| grant.expires_at);
         Some(Self::WithoutMount { grant_ends })

@@ -51,7 +51,8 @@ kleya daemon <status | stop | fingerprint>
 kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
 kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
              [--market spot|on-demand] [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap]
-             [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
+             [--enrollment secret|fingerprint] [--machine FILE] [--library LIBRARY | --no-library]
+             [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
              [--lease-mode strict|optimistic] [--site LABEL]] [--connect] [--preset NAME[=VARIABLE]]...
 kleya list [--provider NAME] [--json]
 kleya status [HANDLE...] [--json]
@@ -110,6 +111,7 @@ kleya completions <shell>
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
 - `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
 
@@ -163,7 +165,7 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 
 `kleya space attach` and a request to a Node or a provider plugin that no other paragraph here names also exit `10`. Every other `kleya space` command exits `130` (`NodeWaitCancelled`) after SIGINT, except `kleya space exec` once its program runs, which has the exit status of that. This holds also while it waits for the first answer of a `kleya-spaced` that runs and does not answer, for the next daemon after an unmount, or for the user of a key store. `op` is then ended, and the modes of the terminal are restored. Nothing is left half done: before the daemon has a request that changes something, nothing was changed, and after that the daemon completes it as a whole, which stderr says. `kleya space store move` tells the daemon to give up the move, also one that still waits for an unmount, and waits at most `INTERRUPT_ANSWER_TIMEOUT` (2 s) for the answer. `kleya cap list --node` and `kleya cap disable --node` exit `130` too, and a Node that has the request to disable completes it.
 
-SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it.
+SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 
