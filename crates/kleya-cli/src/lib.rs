@@ -21,6 +21,7 @@ pub(crate) mod interrupt;
 mod launch_wait;
 pub mod library;
 pub mod logging;
+pub mod memory;
 mod missing_nodes;
 pub mod node;
 pub mod node_revoke;

@@ -16,6 +16,7 @@ use crate::{
     envelope::{print_json_list, ProviderPluginStatus},
     interrupt::{give_way, told_apart, wait_or_cancel},
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
+    memory::{SessionEnd, Unsaid},
     missing_nodes, node_revoke,
     node_session::{mismatch_allowed, open_session_to_run, open_verified_node_session},
     node_update::{self, UpdateFiles},
@@ -36,7 +37,7 @@ use async_compression::{
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use kleya_core::{
     model::{instance::InstanceId, market::MarketKind},
-    remote::{Enrollment, FILE_MAX, FRAME_MAX},
+    remote::{Enrollment, MemorySize, FILE_MAX, FRAME_MAX},
     Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
@@ -583,23 +584,24 @@ async fn set_up_node(
     }
     if let Some((job_bytes, script_bytes)) = setup.job {
         output::hint("running the job");
-        let apply = run_node_apply(cfg, binding, job_bytes, script_bytes.as_deref());
-        let status = wait_or_cancel(host_id, cancel, apply).await?;
+        let apply = run_node_apply(cfg, binding, job_bytes, script_bytes.as_deref(), None);
+        let status = wait_or_cancel(host_id, cancel, apply).await?.of_command()?;
         if status != 0 {
             return Ok(status);
         }
     }
     if args.connect {
         let Some(space) = args.space.as_deref() else {
-            return wait_or_cancel(host_id, cancel, run_node_shell(cfg, binding, false)).await;
+            let shell = run_node_shell(cfg, binding, None, false);
+            return Ok(wait_or_cancel(host_id, cancel, shell).await?.of_shell());
         };
         let shell = space::enter::remote_argv(space, args.ws.as_deref(), &[])?;
         let mode = RunMode {
             pty: true,
-            ignore_readiness: false,
+            ..RunMode::default()
         };
         let run = run_node_exec(cfg, binding, shell, mode);
-        return wait_or_cancel(host_id, cancel, run).await;
+        return Ok(wait_or_cancel(host_id, cancel, run).await?.of_shell());
     }
     Ok(0)
 }
@@ -624,8 +626,9 @@ pub async fn run_connect(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let binding = resolve_for_session(&args.handle, cli, cfg, cancel).await?;
-    let shell = run_node_shell(cfg, &binding, args.ignore_readiness);
-    wait_or_cancel(&args.handle, cancel, shell).await
+    let shell = run_node_shell(cfg, &binding, args.limit.memory, args.ignore_readiness);
+    let end = wait_or_cancel(&args.handle, cancel, shell).await?;
+    Ok(end.of_shell())
 }
 
 /// Dispatch `kleya node <subcommand>`.
@@ -663,14 +666,20 @@ pub async fn run_node(
             output::line(format_args!("configured {handle}"))?;
             Ok(0)
         }
-        NodeCommand::Apply { handle, file } => {
+        NodeCommand::Apply {
+            handle,
+            file,
+            limit,
+        } => {
             let (job_bytes, script_bytes) = load_job_bundle(&file)?;
             let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
-            let apply = run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref());
-            wait_or_cancel(&handle, cancel, apply).await
+            let script = script_bytes.as_deref();
+            let apply = run_node_apply(cfg, &binding, &job_bytes, script, limit.memory);
+            wait_or_cancel(&handle, cancel, apply).await?.of_command()
         }
         NodeCommand::Exec {
             handle,
+            limit,
             ignore_readiness,
             argv,
         } => {
@@ -678,14 +687,16 @@ pub async fn run_node(
             let binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
             let mode = RunMode {
                 ignore_readiness,
+                memory: limit.memory,
                 ..RunMode::default()
             };
             let run = run_node_exec(cfg, &binding, argv, mode);
-            wait_or_cancel(&handle, cancel, run).await
+            wait_or_cancel(&handle, cancel, run).await?.of_command()
         }
         NodeCommand::Harness {
             handle,
             pty,
+            limit,
             space: space_opt,
             ws,
             shared_write,
@@ -706,10 +717,11 @@ pub async fn run_node(
             }
             let mode = RunMode {
                 pty,
+                memory: limit.memory,
                 ..RunMode::default()
             };
             let run = run_node_exec(cfg, &binding, argv, mode);
-            wait_or_cancel(&handle, cancel, run).await
+            wait_or_cancel(&handle, cancel, run).await?.of_command()
         }
         NodeCommand::Terminal {
             handle,
@@ -879,15 +891,18 @@ fn zstd_writer<'a, W: AsyncWrite + Unpin + Send + 'a>(
 ///
 /// Once `ended` says that the process is over, the rest is on its way and has to arrive without a
 /// pause of [`STREAM_DRAIN_TIMEOUT`]. However slowly `sink` takes it, nothing is left out.
+///
+/// Returns whether it ended within a line.
 async fn copy_stream_to_std<W>(
     stream: UnixStream,
     mut sink: W,
     zstd: bool,
     ended: &CancellationToken,
-) -> Result<()>
+) -> Result<bool>
 where
     W: AsyncWrite + Unpin,
 {
+    let mut within_line = false;
     let mut reader = zstd_reader(stream, zstd);
     let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
     loop {
@@ -903,8 +918,9 @@ where
             ))),
         };
         if n == 0 {
-            return Ok(());
+            return Ok(within_line);
         }
+        within_line = buf[n - 1] != b'\n';
         let written = sink.write_all(&buf[..n]).await;
         written.map_err(|e| output::unwritable(&e))?;
         sink.flush().await.map_err(|e| output::unwritable(&e))?;
@@ -912,44 +928,48 @@ where
 }
 
 /// Pass on both streams of a process. A failure of one does not end the other.
+///
+/// Returns whether a message on stderr would continue a line of the process.
 async fn copy_output(
     stdout: UnixStream,
     stderr: Option<UnixStream>,
     zstd: bool,
     ended: CancellationToken,
-) -> Result<()> {
+) -> Result<bool> {
     let errors = async {
         match stderr {
             Some(stream) => {
                 copy_stream_to_std(stream, output::process_stderr(), zstd, &ended).await
             }
-            None => Ok(()),
+            None => Ok(false),
         }
     };
     let (stdout, stderr) = tokio::join!(
         copy_stream_to_std(stdout, output::process_stdout(), zstd, &ended),
         errors
     );
-    stdout.and(stderr)
+    let on_one_terminal = output::stdout_is_terminal() && output::stderr_is_terminal();
+    Ok((stdout? && on_one_terminal) | stderr?)
 }
 
-/// Wait for the rest of the output of a process that ended with `status`. If the session failed
-/// instead, only stop copying. Dropping this stops it too.
+/// Wait for the rest of the output of a process whose session had this `end`. If the session
+/// failed instead, only stop copying. Dropping this stops it too.
 ///
 /// Success is not reported if some of the output was lost.
 async fn finish_output(
-    copying: AbortOnDropHandle<Result<()>>,
+    copying: AbortOnDropHandle<Result<bool>>,
     ended: &CancellationToken,
-    status: Result<i32>,
-) -> Result<i32> {
-    let status = status?;
+    end: Result<SessionEnd>,
+) -> Result<SessionEnd> {
+    let mut end = end?;
     ended.cancel();
     let copied = copying.await;
-    let copied = copied.map_err(|e| Error::Io(io::Error::other(e)))?;
-    if status == 0 {
-        copied?;
+    match copied.map_err(|e| Error::Io(io::Error::other(e)))? {
+        Ok(within_line) => end.within_line = within_line,
+        Err(error) if end.status == 0 => return Err(error),
+        Err(_) => {}
     }
-    Ok(status)
+    Ok(end)
 }
 
 async fn run_node_configure(
@@ -980,7 +1000,7 @@ async fn run_node_configure(
     let reply: NodeFrame = read_node_frame(&mut ctrl).await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
-        NodeFrame::Finished { status: 0 } => Ok(()),
+        NodeFrame::Finished { status: 0, .. } => Ok(()),
         NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
         NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
         other => Err(Error::Io(io::Error::other(format!(
@@ -995,7 +1015,8 @@ async fn run_node_apply(
     binding: &HostBinding,
     job_bytes: &[u8],
     script_bytes: Option<&[u8]>,
-) -> Result<i32> {
+    memory: Option<MemorySize>,
+) -> Result<SessionEnd> {
     let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
     let op_id = random_digest()?;
     let script_payload = script_bytes.map(Payload::from_bytes).transpose()?;
@@ -1004,6 +1025,7 @@ async fn run_node_apply(
         request: NodeRequest::Apply {
             document: Payload::from_bytes(job_bytes)?,
             script: script_payload,
+            memory,
         },
         ignore_readiness: false,
     };
@@ -1030,33 +1052,47 @@ async fn run_node_apply(
         script_stream.write_all(script).await?;
         script_stream.shutdown().await?;
     }
+    follow_job(&mut bus, &session_id, &mut ctrl).await
+}
 
+/// Show the steps of a job and their output until it ends, and close its session.
+async fn follow_job(
+    bus: &mut KleyadBus,
+    session_id: &str,
+    ctrl: &mut UnixStream,
+) -> Result<SessionEnd> {
+    let mut within_line = false;
     loop {
-        let frame: NodeFrame = read_node_frame(&mut ctrl).await?;
+        let frame: NodeFrame = read_node_frame(ctrl).await?;
         match frame {
             NodeFrame::Step { step } => {
                 output::hint(format_args!("step {step}"));
                 let out_stream = bus
-                    .accept_uni_stream(&session_id, StreamRole::Output.as_u8())
+                    .accept_uni_stream(session_id, StreamRole::Output.as_u8())
                     .await?;
                 let err_stream = bus
-                    .accept_uni_stream(&session_id, StreamRole::Stderr.as_u8())
+                    .accept_uni_stream(session_id, StreamRole::Stderr.as_u8())
                     .await?;
                 // The Node ends both streams before it says that the step is done.
                 let ended = CancellationToken::new();
-                copy_output(out_stream, Some(err_stream), false, ended).await?;
+                within_line = copy_output(out_stream, Some(err_stream), false, ended).await?;
             }
-            NodeFrame::StepDone => write_frame(&mut ctrl, &NodeFrame::Drained).await?,
-            NodeFrame::Finished { status } => {
-                let _ = bus.close_session(&session_id).await;
-                return Ok(status);
+            NodeFrame::StepDone => write_frame(ctrl, &NodeFrame::Drained).await?,
+            NodeFrame::Finished { status, memory } => {
+                let end = SessionEnd::new(status, memory);
+                let end = SessionEnd { within_line, ..end };
+                let mut unsaid = Unsaid::default();
+                unsaid.hold(end);
+                let _ = bus.close_session(session_id).await;
+                unsaid.release();
+                return Ok(end);
             }
             NodeFrame::Invalid { reason } => {
-                let _ = bus.close_session(&session_id).await;
+                let _ = bus.close_session(session_id).await;
                 return Err(Error::ConfigInvalid { reason });
             }
             NodeFrame::Failed { reason } => {
-                let _ = bus.close_session(&session_id).await;
+                let _ = bus.close_session(session_id).await;
                 return Err(Error::Io(io::Error::other(reason)));
             }
             _ => {}
@@ -1067,8 +1103,9 @@ async fn run_node_apply(
 async fn run_node_shell(
     cfg: &ParsedConfig,
     binding: &HostBinding,
+    memory: Option<MemorySize>,
     ignore_readiness: bool,
-) -> Result<i32> {
+) -> Result<SessionEnd> {
     terminal_dimensions()?;
     let term = std::env::var("TERM").ok();
     let session = open_session_to_run(cfg, binding, ignore_readiness).await?;
@@ -1079,7 +1116,7 @@ async fn run_node_shell(
         &mut ctrl,
         &NodeFrame::Start {
             id: op_id.as_str().to_owned(),
-            request: NodeRequest::Shell { size, term },
+            request: NodeRequest::Shell { size, term, memory },
             ignore_readiness,
         },
     )
@@ -1094,6 +1131,8 @@ struct RunMode {
     pty: bool,
     /// Although the Node is not ready.
     ignore_readiness: bool,
+    /// With this limit in place of that of the machine settings.
+    memory: Option<MemorySize>,
 }
 
 async fn run_node_exec(
@@ -1101,10 +1140,11 @@ async fn run_node_exec(
     binding: &HostBinding,
     argv: RemoteArgv,
     mode: RunMode,
-) -> Result<i32> {
+) -> Result<SessionEnd> {
     let RunMode {
         pty,
         ignore_readiness,
+        memory,
     } = mode;
     let term = pty.then(|| std::env::var("TERM").ok()).flatten();
     if pty {
@@ -1124,6 +1164,7 @@ async fn run_node_exec(
                 pty: size,
                 term,
                 zstd,
+                memory,
             },
             ignore_readiness,
         },
@@ -1159,7 +1200,7 @@ async fn pump_interactive_session(
     ctrl: &mut UnixStream,
     pty: bool,
     zstd: bool,
-) -> Result<i32> {
+) -> Result<SessionEnd> {
     let (_, _, input_raw) = bus
         .open_and_claim_stream(
             session_id,
@@ -1186,6 +1227,7 @@ async fn pump_interactive_session(
             None => std::future::pending().await,
         }
     };
+    let mut unsaid = Unsaid::default();
     let _raw = pty.then(RawTerminal::enter).transpose()?;
     let stdin_task = spawn_stdin_pump(input_raw, zstd);
     let ended = CancellationToken::new();
@@ -1198,18 +1240,19 @@ async fn pump_interactive_session(
         None
     };
     let work = async {
-        let status = follow_process(ctrl, resized).await;
+        let end = follow_process(ctrl, resized).await;
         drop(stdin_task);
-        finish_output(copying, &ended, status).await
+        let end = end.inspect(|end| unsaid.hold(*end));
+        finish_output(copying, &ended, end).await
     };
-    let status = tokio::select! {
+    let end = tokio::select! {
         biased;
-        status = work => status,
+        end = work => end,
         // Returned like the status of a process, so that the terminal is restored on the way.
-        status = killed => return Ok(status),
+        status = killed => return Ok(SessionEnd::new(status, None)),
     };
     let _ = bus.close_session(session_id).await;
-    status
+    end.inspect(|_| unsaid.release())
 }
 
 /// Ends with the status `128 + signal` once SIGTERM or SIGHUP arrives, which from now on do not
@@ -1228,7 +1271,7 @@ fn told_to_end() -> Result<impl Future<Output = i32>> {
 }
 
 /// Wait for the end of a remote process, and pass on each new size of the terminal until then.
-async fn follow_process(ctrl: &mut UnixStream, mut resized: Option<Signal>) -> Result<i32> {
+async fn follow_process(ctrl: &mut UnixStream, mut resized: Option<Signal>) -> Result<SessionEnd> {
     // A new size drops the read below, which may have taken a part of a frame.
     let mut frames = FrameReader::default();
     loop {
@@ -1245,7 +1288,9 @@ async fn follow_process(ctrl: &mut UnixStream, mut resized: Option<Signal>) -> R
                 }
             }
             frame = read_next_node_frame(&mut frames, ctrl) => match frame? {
-                NodeFrame::Finished { status } => return Ok(status),
+                NodeFrame::Finished { status, memory } => {
+                    return Ok(SessionEnd::new(status, memory));
+                }
                 NodeFrame::Invalid { reason } => return Err(Error::ConfigInvalid { reason }),
                 NodeFrame::Failed { reason } => return Err(Error::Io(io::Error::other(reason))),
                 _ => {}
@@ -1718,7 +1763,7 @@ async fn upload_file(
     let reply = read_node_frame(&mut ctrl).await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
-        NodeFrame::Finished { status: 0 } => {
+        NodeFrame::Finished { status: 0, .. } => {
             output::line(format_args!(
                 "copied {} bytes blake3={}",
                 sum.size, sum.blake3
@@ -1953,6 +1998,14 @@ mod tests {
             (r#"{"kind":"created","reference":" "}"#, "'created' frame"),
             (r#"{"kind":"failed","reason":""}"#, "'failed' frame"),
             (long.as_str(), "'failed' frame"),
+            (
+                r#"{"kind":"finished","status":1,"memory":{"ended":0,"scope":"node"}}"#,
+                "'finished' frame",
+            ),
+            (
+                r#"{"kind":"finished","status":1,"memory":{"ended":1,"scope":"forged"}}"#,
+                "NodeFrame",
+            ),
             (r#"{"kind":"forged"}"#, "NodeFrame"),
             (r#"{"kind":"step","step":"forged"}"#, "NodeFrame"),
             ("forged", "NodeFrame"),
@@ -1972,7 +2025,7 @@ mod tests {
                 reason: reason.clone(),
             },
             NodeFrame::Failed { reason },
-            NodeFrame::Finished { status: 3 },
+            NodeFrame::finished(3),
         ] {
             let json = serde_json::to_string(&frame).unwrap();
             assert_eq!(answered(&json).await.unwrap(), frame);
@@ -1982,7 +2035,7 @@ mod tests {
     #[tokio::test]
     async fn a_resize_while_a_frame_arrives_does_not_break_the_session() {
         let kind = SignalKind::window_change();
-        let json = serde_json::to_vec(&NodeFrame::Finished { status: 3 }).unwrap();
+        let json = serde_json::to_vec(&NodeFrame::finished(3)).unwrap();
         let length = u32::try_from(json.len()).unwrap().to_be_bytes();
         let sent = [&length[..], &json].concat();
         for cut in 1..sent.len() {
@@ -2000,7 +2053,7 @@ mod tests {
             };
             let both = async { tokio::join!(follow, resize).0 };
             let status = tokio::time::timeout(Duration::from_secs(10), both).await;
-            assert_eq!(status.unwrap().unwrap(), 3, "{cut}");
+            assert_eq!(status.unwrap().unwrap().status, 3, "{cut}");
         }
     }
 
@@ -2029,8 +2082,8 @@ mod tests {
             }
         });
         let started = tokio::time::Instant::now();
-        let status = finish_output(copying, &ended, Ok(0)).await;
-        assert_eq!(status.unwrap(), 0);
+        let end = finish_output(copying, &ended, Ok(SessionEnd::new(0, None))).await;
+        assert_eq!(end.unwrap().status, 0);
         // Not before the reader has taken all but the last piece.
         assert!(started.elapsed() > 20 * STREAM_DRAIN_TIMEOUT);
         sending.await.unwrap();
@@ -2049,9 +2102,11 @@ mod tests {
             tokio::time::sleep(3 * STREAM_DRAIN_TIMEOUT).await;
             assert!(!copying.is_finished());
             let started = tokio::time::Instant::now();
-            let outcome = finish_output(copying, &ended, Ok(status)).await;
+            let end = Ok(SessionEnd::new(status, None));
+            let outcome = finish_output(copying, &ended, end).await;
             assert_eq!(started.elapsed(), STREAM_DRAIN_TIMEOUT);
-            assert_eq!(outcome.unwrap_or_else(|e| code_for(&e)), code);
+            let outcome = outcome.map_or_else(|e| code_for(&e), |end| end.status);
+            assert_eq!(outcome, code);
         }
     }
 
