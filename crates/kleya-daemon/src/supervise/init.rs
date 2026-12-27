@@ -7,7 +7,7 @@
 
 use super::{refuse, StopSignals};
 use kleya_core::Result;
-use rustix::process::{kill_process, waitpid, Pid, Signal, WaitOptions, WaitStatus};
+use rustix::process::{kill_process, wait, Pid, Signal, WaitOptions, WaitStatus};
 use std::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -42,10 +42,10 @@ pub async fn run_as_init() -> Result<u8> {
     }
 }
 
-/// Collect every process that has ended. Returns the status of `supervisor` if it is one of them.
+/// Collect every process that has ended, of any process group. Returns the status of `supervisor` if it is one of them.
 fn collect(supervisor: Pid) -> Option<WaitStatus> {
     let mut found = None;
-    while let Ok(Some((process, status))) = waitpid(None, WaitOptions::NOHANG) {
+    while let Ok(Some((process, status))) = wait(WaitOptions::NOHANG) {
         if process == supervisor {
             found = Some(status);
         }
