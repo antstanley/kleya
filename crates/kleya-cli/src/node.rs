@@ -15,7 +15,7 @@ use crate::{
     envelope::{print_json_list, ProviderPluginStatus},
     interrupt::{give_way, told_apart, wait_or_cancel},
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
-    memory::SessionEnd,
+    memory::{SessionEnd, Unsaid},
     missing_nodes, node_revoke,
     node_session::{mismatch_allowed, open_session_to_run, open_verified_node_session},
     node_update::{self, UpdateFiles},
@@ -913,7 +913,7 @@ async fn copy_output(
 /// Wait for the rest of the output of a process whose session had this `end`. If the session
 /// failed instead, only stop copying. Dropping this stops it too.
 ///
-/// Success is not reported if some of the output was lost, but a lack of memory is.
+/// Success is not reported if some of the output was lost.
 async fn finish_output(
     copying: AbortOnDropHandle<Result<bool>>,
     ended: &CancellationToken,
@@ -924,10 +924,7 @@ async fn finish_output(
     let copied = copying.await;
     match copied.map_err(|e| Error::Io(io::Error::other(e)))? {
         Ok(within_line) => end.within_line = within_line,
-        Err(error) if end.status == 0 => {
-            let _ = end.of_shell();
-            return Err(error);
-        }
+        Err(error) if end.status == 0 => return Err(error),
         Err(_) => {}
     }
     Ok(end)
@@ -1033,8 +1030,12 @@ async fn run_node_apply(
             NodeFrame::StepDone => write_frame(&mut ctrl, &NodeFrame::Drained).await?,
             NodeFrame::Finished { status, memory } => {
                 let end = SessionEnd::new(status, memory);
+                let end = SessionEnd { within_line, ..end };
+                let mut unsaid = Unsaid::default();
+                unsaid.hold(end);
                 let _ = bus.close_session(&session_id).await;
-                return Ok(SessionEnd { within_line, ..end });
+                unsaid.release();
+                return Ok(end);
             }
             NodeFrame::Invalid { reason } => {
                 let _ = bus.close_session(&session_id).await;
@@ -1176,6 +1177,7 @@ async fn pump_interactive_session(
             None => std::future::pending().await,
         }
     };
+    let mut unsaid = Unsaid::default();
     let _raw = pty.then(RawTerminal::enter).transpose()?;
     let stdin_task = spawn_stdin_pump(input_raw, zstd);
     let ended = CancellationToken::new();
@@ -1190,6 +1192,7 @@ async fn pump_interactive_session(
     let work = async {
         let end = follow_process(ctrl, resized).await;
         drop(stdin_task);
+        let end = end.inspect(|end| unsaid.hold(*end));
         finish_output(copying, &ended, end).await
     };
     let end = tokio::select! {
@@ -1199,7 +1202,7 @@ async fn pump_interactive_session(
         status = killed => return Ok(SessionEnd::new(status, None)),
     };
     let _ = bus.close_session(session_id).await;
-    end
+    end.inspect(|_| unsaid.release())
 }
 
 /// Ends with the status `128 + signal` once SIGTERM or SIGHUP arrives, which from now on do not

@@ -8,7 +8,11 @@ use crate::{
     failure,
     groups::{self, Groups, SessionGroup},
 };
-use kleya_core::{limits::SESSION_OOM_SCORE_ADJ, remote::MemorySize, Error, Result};
+use kleya_core::{
+    limits::{REMOTE_REASON_CHARS_MAX, SESSION_OOM_SCORE_ADJ},
+    remote::MemorySize,
+    Error, Result,
+};
 use node_core::{MemoryShortage, NodeFrame};
 use std::{
     ffi::{OsStr, OsString},
@@ -150,9 +154,10 @@ impl Session {
         };
         let ended = memory.ended;
         let processes = if ended == 1 { "process" } else { "processes" };
-        failure(&format!(
-            "{cause} (the kernel had ended {ended} {processes} of this session for lack of memory)"
-        ))
+        let loss = format!(
+            " (the kernel had ended {ended} {processes} of this session for lack of memory)"
+        );
+        failure(&with_loss(&cause, &loss))
     }
 
     fn shortage(&self) -> Option<MemoryShortage> {
@@ -250,6 +255,16 @@ impl Program {
     }
 }
 
+/// `cause` and `loss` in one reason for the controller, which is cut at its limit. The end of a
+/// long `cause` gives way, so that the loss is not cut off.
+fn with_loss(cause: &str, loss: &str) -> String {
+    let room = REMOTE_REASON_CHARS_MAX.saturating_sub(loss.chars().count());
+    debug_assert!(room > 0, "a loss is described in one sentence");
+    let mut reason: String = cause.chars().take(room).collect();
+    reason.push_str(loss);
+    reason
+}
+
 /// A limit is never ignored, so nothing is started without it.
 fn cannot_limit(reason: &str) -> Error {
     crate::invalid(&format!("this Node cannot limit memory: {reason}"))
@@ -344,6 +359,17 @@ mod tests {
         assert!(!dir.path().join("start-abc").exists());
         assert!(dir.path().join("machine.json").exists());
         Ok(())
+    }
+
+    #[test]
+    fn a_long_reason_does_not_cut_off_the_loss() {
+        let loss = " (lost)";
+        let room = REMOTE_REASON_CHARS_MAX - loss.len();
+        for (chars, kept) in [(room - 1, room - 1), (room, room), (room + 1, room)] {
+            let reason = with_loss(&"é".repeat(chars), loss);
+            assert_eq!(reason, format!("{}{loss}", "é".repeat(kept)), "{chars}");
+            assert!(reason.chars().count() <= REMOTE_REASON_CHARS_MAX);
+        }
     }
 
     #[test]

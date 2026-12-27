@@ -69,6 +69,34 @@ impl SessionEnd {
     }
 }
 
+/// The end of a session whose command still waits, for the rest of the output or for `kleyad`.
+///
+/// If that wait fails or is interrupted, dropping this says what the session has lost. Declared
+/// before a raw terminal, it does so on a restored one.
+#[derive(Debug, Default)]
+pub struct Unsaid(Option<SessionEnd>);
+
+impl Unsaid {
+    /// Keep `end` until its command takes over.
+    pub fn hold(&mut self, end: SessionEnd) {
+        debug_assert!(self.0.is_none(), "a session ends once");
+        self.0 = Some(end);
+    }
+
+    /// Say nothing, because the command itself will.
+    pub fn release(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unsaid {
+    fn drop(&mut self) {
+        if let Some(end) = self.0.take() {
+            let _ = end.of_shell();
+        }
+    }
+}
+
 fn exhausted(memory: &MemoryShortage, status: i32) -> Error {
     let ended = memory.ended;
     let processes = if ended == 1 { "process" } else { "processes" };
