@@ -224,7 +224,8 @@ fn low_disk(dir: &str, space: &SpaceName, free: u64, total: u64) -> Option<Strin
     (free < reserve).then(|| {
         format!(
             "the disk of '{dir}' has {} MiB free, less than the {} MiB that should be; to delete \
-             the packages and build files outside the mount: kleya space scratch clean {space} --host-files",
+             the packages and build files outside the mount: kleya space scratch clean {space} \
+             --host-files",
             free / MIB,
             reserve / MIB
         )

@@ -178,7 +178,7 @@ fn is_without_links(root: &Path, dir: &Path) -> bool {
 }
 
 /// Whether `file` is only another name for the settings of Cargo beside it. Cargo recommends such a
-/// link to who also uses a version before 1.39.
+/// link to whoever also uses a version before 1.39.
 fn is_other_name(file: &Path) -> bool {
     let names = ["config", "config.toml"].map(OsStr::new);
     let is_named = |name: &OsStr| names.contains(&name);

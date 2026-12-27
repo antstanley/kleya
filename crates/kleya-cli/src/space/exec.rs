@@ -257,8 +257,8 @@ impl Target {
         if is_old {
             output::hint(format_args!(
                 "packages and build files go into the mount, because the kleya-spaced that serves \
-                 space '{space}' is older than this kleya; to change that, run `kleya space unmount \
-                 {space}` and mount the space again",
+                 space '{space}' is older than this kleya; to change that, run \
+                 `kleya space unmount {space}` and mount the space again",
                 space = self.space
             ));
             answer = self.ask_exec_env(false).await?;
