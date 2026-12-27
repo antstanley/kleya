@@ -369,6 +369,11 @@ fn is_marked(root: &Path, what: &str) -> bool {
     root.join(format!("done-{what}")).exists()
 }
 
+/// Note that another test has killed a child at every step up to now.
+fn note_first_step(root: &Path) {
+    fs::write(root.join("first"), steps_taken().to_string()).unwrap();
+}
+
 fn assert_ok(answer: &SpaceIpcResponse) {
     assert_eq!(*answer, SpaceIpcResponse::Ok);
 }
@@ -557,6 +562,10 @@ async fn act(what: &str, root: &Path) {
         "share" => return share(root).await,
         #[cfg(target_os = "linux")]
         "work in a copy" => return copies::work(root).await,
+        #[cfg(target_os = "linux")]
+        "lose a copy" => return copies::lose(root).await,
+        #[cfg(target_os = "linux")]
+        "outlive the grant of a copy" => return copies::outlive_the_grant(root).await,
         _ => {}
     }
     let host = Machine::start(root, "a").await;
@@ -798,10 +807,11 @@ fn at_steps<F: Future<Output = ()>>(
     };
     let whole = copy();
     assert!(run_child(what, whole.path(), 0));
-    let steps = fs::read_to_string(whole.path().join("steps")).unwrap();
-    let steps: u64 = steps.parse().unwrap();
-    assert!(steps >= STEPS_MIN, "{steps} steps");
-    let next = AtomicU64::new(part);
+    let number_in = |name: &str| fs::read_to_string(whole.path().join(name)).ok();
+    let steps: u64 = number_in("steps").unwrap().parse().unwrap();
+    let first: u64 = number_in("first").map_or(0, |first| first.parse().unwrap());
+    assert!(steps >= first + STEPS_MIN, "{steps} steps from {first}");
+    let next = AtomicU64::new(first + part);
     std::thread::scope(|scope| {
         for _ in 0..CHILDREN {
             scope.spawn(|| loop {

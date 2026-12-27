@@ -87,15 +87,14 @@ fn on_disk(dir: &Path) -> Option<Files> {
     Some(found)
 }
 
-/// Work in a copy and end it. Marks say what must last from then on.
-pub(super) async fn work(root: &Path) {
-    let host = Machine::start(root, "a").await;
+/// Copy the workspace in and edit it. No pass has read the edits yet. Marks say what must last
+/// from then on.
+async fn edit_copy(host: &Machine, root: &Path) -> PathBuf {
     let path = place_of(root);
     assert_ok(&host.copy_to(&path).await);
-    let daemon = host.daemon.daemon();
     let there = path.join("ws/dev");
     while !there.exists() {
-        daemon.tend_local_copy().await;
+        host.daemon.daemon().tend_local_copy().await;
     }
     mark(root, "there");
     fs::write(there.join("a"), b"second").unwrap();
@@ -104,12 +103,48 @@ pub(super) async fn work(root: &Path) {
     fs::create_dir(there.join("sub")).unwrap();
     fs::rename(there.join("big"), there.join("sub/big")).unwrap();
     mark(root, "edited");
-    assert_ok(&host.flush_copy().await);
-    mark(root, "flushed");
+    there
+}
+
+fn write_late_to(there: &Path, root: &Path) {
     fs::write(there.join("late"), b"late").unwrap();
     mark(root, "late");
+}
+
+/// Work in a copy and end it.
+pub(super) async fn work(root: &Path) {
+    let host = Machine::start(root, "a").await;
+    let there = edit_copy(&host, root).await;
+    assert_ok(&host.flush_copy().await);
+    mark(root, "flushed");
+    write_late_to(&there, root);
     assert!(!is_retained(&host.unmount(false, false).await));
     mark(root, "released");
+}
+
+/// Lose the workspace of a copy to another host, with edits that no pass has read.
+pub(super) async fn lose(root: &Path) {
+    let host = Machine::start(root, "a").await;
+    let there = edit_copy(&host, root).await;
+    host.daemon.daemon().tend_local_copy().await;
+    note_first_step(root);
+    take_over(root).await;
+    write_late_to(&there, root);
+    host.clock.advance(LEASE_HEARTBEAT_SECONDS);
+    assert_eq!(host.daemon.daemon().heartbeat().await, 1);
+    assert!(!there.exists());
+}
+
+/// Let the grant end while a program has edits that no pass has read.
+pub(super) async fn outlive_the_grant(root: &Path) {
+    let host = Machine::start(root, "a").await;
+    let there = edit_copy(&host, root).await;
+    host.daemon.daemon().tend_local_copy().await;
+    note_first_step(root);
+    write_late_to(&there, root);
+    host.clock.advance(DAY);
+    host.daemon.daemon().evict_ended_grant_if_needed().await;
+    assert!(!place_of(root).exists());
 }
 
 /// Copy the workspace in, or go on with the copy, until its files are there.
@@ -174,6 +209,79 @@ async fn check(root: PathBuf) {
     assert!(!is_retained(&ended));
     host.stop().await;
     assert!(!path.exists(), "something of the copy is left");
+}
+
+/// Where the files of the workspace are on the disk, if they are at one of their two places.
+fn find_workspace(path: &Path) -> Option<PathBuf> {
+    let lost = fs::read_dir(path.join("ws/.quarantine")).into_iter();
+    let mut lost = lost.flatten().map(|entry| entry.unwrap().path());
+    let there = path.join("ws/dev");
+    if there.exists() {
+        assert!(lost.next().is_none(), "it is in two places");
+        return Some(there);
+    }
+    lost.next()
+}
+
+/// Every edit is in the bucket or still on the disk, and the files of the other host are copied in
+/// after it was asked for them.
+async fn check_lost(root: PathBuf) {
+    let path = place_of(&root);
+    let host = Machine::start(&root, "a").await;
+    let holder = host.stored_lease().await.unwrap().holder;
+    if holder == Some(host.kleyad.endpoint_id) {
+        host.stop().await;
+        return check(root).await;
+    }
+    let _leftovers = Leftovers(path.clone());
+    let mut wanted = edited();
+    wanted.extend(is_marked(&root, "late").then(|| ("late".to_owned(), b"late".to_vec())));
+    if let Some(there) = find_workspace(&path) {
+        fs::write(there.join("alone"), b"alone").unwrap();
+        wanted.insert("alone".into(), b"alone".to_vec());
+    }
+    let refused = host.copy_to(&path).await;
+    assert!(
+        matches!(refused, SpaceIpcResponse::Error { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(find_workspace(&path), None);
+    let stored = host.stored_quarantines().await;
+    let aside = on_disk(&path.join(".kleya/ended")).unwrap_or_default();
+    for (name, bytes) in &wanted {
+        let is_stored = stored.iter().any(|tree| tree.get(name) == Some(bytes));
+        let end = format!("/{name}");
+        let mut aside = aside.iter();
+        let is_aside = aside.any(|(path, it)| path.ends_with(&end) && it == bytes);
+        assert!(is_stored || is_aside, "'{name}' is lost: {:?}", aside);
+    }
+
+    assert_ok(&host.attach(true).await);
+    let there = path.join("ws/dev");
+    for _ in 0..TRIES_MAX {
+        if !there.exists() {
+            host.daemon.daemon().tend_local_copy().await;
+        }
+    }
+    let committed = host.committed().await;
+    assert_eq!(on_disk(&there), Some(committed.clone()));
+    // The other host may have been killed before it had stored anything.
+    assert!(!is_marked(&root, "late") || committed == taken());
+    assert_ok(&host.flush_copy().await);
+    assert_eq!(host.committed().await, committed);
+    assert!(!is_retained(&host.unmount(false, !aside.is_empty()).await));
+    host.stop().await;
+    assert!(!path.exists(), "something of the copy is left");
+}
+
+#[test]
+fn a_crash_while_a_copy_loses_its_workspace_loses_no_edit() {
+    at_every_step(&["seed"], "lose a copy", check_lost);
+}
+
+#[test]
+fn a_crash_while_the_grant_of_a_copy_ends_loses_no_edit() {
+    at_every_step(&["seed"], "outlive the grant of a copy", check);
 }
 
 /// All steps together take minutes, so they are in parts that run beside each other.
