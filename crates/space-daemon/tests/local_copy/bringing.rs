@@ -19,7 +19,7 @@ use space_daemon::{
 };
 use space_nfs::{SpaceVfs, Staged};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -134,8 +134,12 @@ impl Kept {
                     for file in fs::read_dir(dir.path()).unwrap() {
                         let file = file.unwrap();
                         let rest = file.file_name().into_string().unwrap();
+                        let path = format!("repo/.git/objects/{name}/{rest}");
+                        if change.exists(&path)? {
+                            continue;
+                        }
                         let content = Staged::local(0o444, fs::read(file.path()).unwrap());
-                        change.adopt(&format!("repo/.git/objects/{name}/{rest}"), content)?;
+                        change.adopt(&path, content)?;
                     }
                 }
                 Ok(Some(()))
@@ -176,7 +180,9 @@ impl Kept {
     }
 }
 
+/// The same as Git lists them, in the order of their names.
 fn shown(refs: &[(&str, &str)]) -> Vec<String> {
+    let refs: BTreeMap<_, _> = refs.iter().copied().collect();
     let refs = refs.iter();
     refs.map(|(name, oid)| format!("{name} {oid}")).collect()
 }
@@ -414,8 +420,13 @@ async fn a_pack_comes_with_its_index_last_and_an_unfinished_one_goes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn git_changes_refs_while_the_daemon_writes_its_own() {
     const ROUNDS: usize = 1_000;
+    // `git pack-refs` lists a ref first, and deletes its file later if that has the same value. A
+    // ref that has changed twice in between, and is what it was, is lost until the next look.
+    // So no value comes again soon.
+    const COMMITS: usize = 50;
     let kept = Kept::new().await;
-    let commits = [kept.commit("one"), kept.commit("two")];
+    let commits = (0..COMMITS).map(|number| kept.commit(&number.to_string()));
+    let commits: Vec<String> = commits.collect();
     kept.store_objects();
     kept.store_refs(&[("space/agent-1/main", &commits[0])]);
     kept.bring().await;
@@ -442,7 +453,7 @@ async fn git_changes_refs_while_the_daemon_writes_its_own() {
     };
     let mut put_off = 0;
     for round in 0..ROUNDS {
-        let commit = &commits[round % 2];
+        let commit = &commits[round % COMMITS];
         let refs = [
             ("space/agent-1/main", commit.as_str()),
             (

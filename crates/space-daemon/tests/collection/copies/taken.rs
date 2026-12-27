@@ -151,6 +151,7 @@ async fn the_next_workspace_is_copied_in_soon_after_one_was_taken_meanwhile() {
         }
         Act::Go
     });
+    copied.copy_repository().await;
     let daemon = Arc::clone(copied.host.daemon().daemon());
     let copying = tokio::spawn(async move { daemon.tend_local_copy().await });
     while copied.copy().await.last_error.is_none() {

@@ -218,8 +218,9 @@ async fn a_further_workspace_moves_no_branch_of_a_copy() {
     b.sh("cd ws/agent-1; echo here > here.txt; git add here.txt; git commit -qm here")
         .await;
     let here = b.sh("git -C ws/agent-1 rev-parse main").await;
+    let before = b.sh("git -C ws/agent-1 rev-parse topic").await;
 
-    // The other host goes on with `main` too, and with a branch that is new.
+    // The other host goes on with `main` too, and with its own branch.
     a.sh(
         "cd ws/agent-2; echo there > there.txt; git add there.txt; git commit -qm there
           git -C ../../repo/.git update-ref refs/heads/main HEAD",
@@ -232,13 +233,13 @@ async fn a_further_workspace_moves_no_branch_of_a_copy() {
     b.prints("git -C ws/agent-1 status --porcelain", "").await;
     b.prints(
         "git -C ws/agent-2 rev-parse HEAD topic",
-        &format!("{there}\n{there}"),
+        &format!("{there}\n{before}"),
     )
     .await;
     let copies = "git -C repo/.git for-each-ref --format='%(objectname)' \
                   refs/heads/space-diverged";
-    b.prints(copies, &there).await;
-    assert_eq!(b.shared().await.diverged_refs.len(), 1);
+    b.prints(copies, &format!("{there}\n{there}")).await;
+    assert_eq!(b.shared().await.diverged_refs.len(), 2);
     b.sh("git -C repo/.git fsck --connectivity-only").await;
     b.0.stop().await;
     a.stop().await;

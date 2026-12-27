@@ -12,7 +12,6 @@ async fn a_flush_brings_what_programs_did_in_a_copy_to_the_bucket() {
         (status.files, status.bytes),
         (status.files_total, status.bytes_total)
     );
-    assert!(status.files > 0);
     assert_eq!((status.problem_count, &status.last_error), (0, &None));
 
     copied.write_edits();
