@@ -12,6 +12,9 @@ use tokio_util::sync::CancellationToken;
 /// The capability that holds Spaces on a Node.
 const SPACES: &str = "spaces";
 
+/// Most Nodes that are named if a name fits several.
+const CHOICES_SHOWN_MAX: usize = 8;
+
 /// What the operator chose for a launch. The plugin settles the rest.
 pub(crate) struct Wanted<'a> {
     pub backend: Option<&'a BackendName>,
@@ -119,6 +122,22 @@ pub(crate) fn read_nodes(listed: Listed) -> Vec<ProviderNode> {
     listed.nodes
 }
 
+/// The IDs to choose from if several Nodes have the name that was given, also in two backends.
+pub(crate) fn choices(nodes: &[ProviderNode]) -> String {
+    assert!(nodes.len() > 1, "there is something to choose");
+    let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
+    let shown: Vec<_> = shown
+        .map(|node| format!("{} ({})", node.node_id, node.backend))
+        .collect();
+    let more = nodes.len() - shown.len();
+    let rest = if more == 0 {
+        String::new()
+    } else {
+        format!(" and {more} more in `kleya list`")
+    };
+    format!("name one by its ID: {}{rest}", shown.join(", "))
+}
+
 /// Give a Node that has no name at its provider the one that this host knows it by.
 pub(crate) fn add_local_names(nodes: &mut [ProviderNode]) {
     if nodes.iter().all(|node| node.name.is_some()) {
@@ -174,6 +193,27 @@ mod tests {
         let way_on = "backend 'box' cannot mount a Space, so none was launched: leave out \
                       --space, or choose --backend vm or --backend metal";
         assert!(text.ends_with(way_on), "{text}");
+    }
+
+    #[test]
+    fn at_most_eight_nodes_are_named_to_choose_from() {
+        let node = |n: usize| -> ProviderNode {
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock", "scope": "lab", "node_id": format!("n-{n}"),
+                "backend": "vm", "node_kind": "container", "state": "running", "managed": true,
+            }))
+            .unwrap()
+        };
+        for (count, end) in [
+            (2, "n-0 (vm), n-1 (vm)"),
+            (7, "n-6 (vm)"),
+            (8, "n-7 (vm)"),
+            (9, "n-7 (vm) and 1 more in `kleya list`"),
+        ] {
+            let nodes: Vec<_> = (0..count).map(node).collect();
+            let text = choices(&nodes);
+            assert!(text.ends_with(end), "{text}");
+        }
     }
 
     #[test]

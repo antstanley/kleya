@@ -2,7 +2,9 @@
 
 use super::{kleya_bin, setup_env_dir, write_exec};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf, process::Command};
+use std::{
+    fmt::Write as _, fs, os::unix::fs::PermissionsExt as _, path::PathBuf, process::Command,
+};
 
 struct Lab {
     tmp: tempfile::TempDir,
@@ -74,7 +76,7 @@ impl Lab {
         };
         let mut cases = String::new();
         for (kind, reply) in replies {
-            cases += &format!("*'\"kind\":\"{kind}\"'*) echo '{reply}' ;;\n");
+            writeln!(cases, "*'\"kind\":\"{kind}\"'*) echo '{reply}' ;;").unwrap();
         }
         let log = lab.tmp.path().join("requests").display().to_string();
         let script = format!(
@@ -176,13 +178,13 @@ fn a_launch_passes_the_choice_on_and_takes_what_the_plugin_settles() {
 
 #[test]
 fn a_backend_that_the_plugin_does_not_have_starts_nothing() {
-    let lab = launching(refusal(
-        "config-invalid",
-        "this plugin does not know the backend 'fargate', only 'vm', 'box'",
-    ));
+    let mut refused = refusal("config-invalid", "no backend fargate, only vm, box");
+    refused["id"] = 2.into();
+    let lab = launching(refused);
     let shown = lab.run(&["launch", "--backend", "fargate"]);
     assert_eq!((shown.code, shown.out.as_str()), (2, ""));
-    assert!(shown.err.contains("only 'vm', 'box'"), "{}", shown.err);
+    assert!(shown.err.contains("only vm, box"), "{}", shown.err);
+    assert!(!shown.err.contains("another version"), "{}", shown.err);
     assert_eq!(lab.asked("launch"), [] as [Value; 0]);
     // The local daemon was not needed for that.
     assert!(!lab.run_dir.exists());
@@ -320,7 +322,8 @@ fn a_name_in_two_backends_is_ambiguous_and_ends_nothing() {
     ]);
     let shown = lab.run(&["terminate", "dev", "--yes"]);
     assert_eq!(shown.code, 4, "{}", shown.err);
-    assert!(shown.err.contains("i-0a") && shown.err.contains("n-2"));
+    let choice = "name one by its ID: i-0a (vm), n-2 (box)";
+    assert!(shown.err.contains(choice), "{}", shown.err);
     assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
 
     // A backend that could not be read may have the Node, and that is said.

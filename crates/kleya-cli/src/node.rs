@@ -1963,6 +1963,7 @@ pub(crate) async fn resolve_provider_node_id(
             region: "provider".into(),
         }),
         many => {
+            output::hint(backend::choices(many));
             let aws_ids: Option<Vec<InstanceId>> = many
                 .iter()
                 .map(|n| InstanceId::new(n.node_id.as_str()).ok())
