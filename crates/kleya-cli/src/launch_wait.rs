@@ -301,12 +301,13 @@ fn program_in_s3(provider_config: &serde_json::Value) -> Option<&str> {
 }
 
 /// The Node cannot say this, because its `kleyad` is one of these programs. This host would need
-/// more rights to know it.
+/// more rights to know it. It does not know the architecture of the Node either, and `url` can be
+/// for the other one.
 fn unreadable_programs(url: &str) -> String {
     format!(
-        "the Node first downloads its programs, such as {url}. If the role of its instance \
-         profile may not read each of them (s3:GetObject), its bootstrap has failed. The console \
-         output of the instance shows the error"
+        "the configuration names programs in S3, such as {url}. If this Node needs one that the \
+         role of its instance profile may not read (s3:GetObject), its bootstrap has failed. The \
+         console output of the instance shows the error"
     )
 }
 
@@ -502,6 +503,7 @@ mod tests {
             let said = cause(pins(kleyad, kleya)).unwrap();
             assert!(said.contains(private), "{said}");
             assert!(said.contains("s3:GetObject") && said.contains("console output"));
+            assert!(said.contains("If this Node needs one"), "{said}");
         }
         for config in [
             pins(public, public),
