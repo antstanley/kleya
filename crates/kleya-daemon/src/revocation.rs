@@ -2,7 +2,7 @@
 //! notice to the Node, and the checks that keep a handshake from outliving a revocation.
 
 use crate::{
-    core_session::{CoreCall, DaemonCoreHandler, Greeted, ParkedSession},
+    core_session::{endpoint_of, CoreCall, DaemonCoreHandler, Greeted, ParkedSession},
     push::{self, failure, CoreRpcResult, CORE_RPC_TIMEOUT},
 };
 use kleya_core::{limits::REVOKE_NOTICE_TIMEOUT_SECONDS, Error, IrohEndpointId, Result};
@@ -148,7 +148,11 @@ impl DaemonCoreHandler {
         path: &Path,
         router: &Arc<BusRouter>,
     ) -> CoreRpcResult<RemoteCoreAnswer> {
-        let _turn = self.runtime.ctrl_lock.lock().await;
+        let turns = &self.runtime.turns;
+        let _wish = turns.wish(endpoint_of(call.binding.node_endpoint.as_ref())?);
+        let _handle_turn = turns.handle(&call.binding).await;
+        let pinned = self.revoked_record(&call.binding, path)?.node_endpoint;
+        let _endpoint_turn = turns.endpoint(endpoint_of(pinned.as_ref())?).await;
         // Another notice may have been answered during the wait.
         let mut record = self.revoked_record(&call.binding, path)?;
         if record.revoke_acknowledged {

@@ -192,6 +192,7 @@ impl Host {
             endpoint_id,
             member_public_key,
             mlkem768_encaps_key_b64,
+            ..
         } = self.ask(&enroll).await
         else {
             panic!("not enrolled");

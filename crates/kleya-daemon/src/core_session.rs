@@ -5,14 +5,16 @@
 use crate::{
     push::{self, failure, receive_binary, within, CoreRpcResult, PushSource, CORE_RPC_TIMEOUT},
     supervision::CapabilitySupervisor,
+    turns::RequestTurns,
     update::CoreUpdater,
     LOCAL_REVISION,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{
-    limits::REMOTE_REASON_CHARS_MAX, remote::Enrollment, AlpnName, Blake3Digest, Error,
-    IrohEndpointId, Result,
+    limits::{CORE_SETUPS_MAX, REMOTE_REASON_CHARS_MAX},
+    remote::Enrollment,
+    AlpnName, Blake3Digest, Error, IrohEndpointId, Result,
 };
 use kleya_ipc::{
     BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
@@ -56,6 +58,7 @@ const REJECTED_CLOSE_CODE: u32 = 4;
 const BINDING_PATH_CONTEXT: &str = "kleya 2026-12-21 host-binding path v1";
 
 const _: () = assert!(MAX_PARKED_SESSIONS == 16);
+const _: () = assert!(MAX_PARKED_SESSIONS < CORE_SETUPS_MAX);
 const _: () = assert!(PARK_PROBE_TIMEOUT.as_secs() == 3);
 const _: () = assert!(PARK_PROBE_TIMEOUT.as_secs() < CORE_RPC_TIMEOUT.as_secs());
 
@@ -435,7 +438,7 @@ pub(crate) struct ControllerRuntime {
     node_lock: tokio::sync::Mutex<()>,
     /// The connection from this host's controller that waits for `node_lock`.
     node_waiting: Mutex<Option<Connection>>,
-    pub(crate) ctrl_lock: tokio::sync::Mutex<()>,
+    pub(crate) turns: RequestTurns,
     held: Mutex<Held<Connection>>,
     held_notify: Notify,
     pub(crate) parked: tokio::sync::Mutex<VecDeque<ParkedSession>>,
@@ -446,7 +449,7 @@ impl Default for ControllerRuntime {
         Self {
             node_lock: tokio::sync::Mutex::new(()),
             node_waiting: Mutex::new(None),
-            ctrl_lock: tokio::sync::Mutex::new(()),
+            turns: RequestTurns::default(),
             held: Mutex::new(Held::new(WAITING_DIALS_MAX, STALE_DIAL_TIMEOUT)),
             held_notify: Notify::new(),
             parked: tokio::sync::Mutex::new(VecDeque::new()),
@@ -555,6 +558,18 @@ impl DaemonCoreHandler {
         let mut held = self.runtime.held();
         held.prune(Instant::now());
         held.dials.len()
+    }
+
+    /// Number of requests that set up a session now, at most [`CORE_SETUPS_MAX`].
+    #[must_use]
+    pub fn session_setup_count(&self) -> usize {
+        self.runtime.turns.setups()
+    }
+
+    /// Number of requests to Nodes that are under way or wait, without a push that has a session.
+    #[must_use]
+    pub fn request_count(&self) -> usize {
+        self.runtime.turns.requests()
     }
 
     /// Whether a new `kleyad` is installed and this one only waits for its restart.
@@ -697,13 +712,20 @@ impl DaemonCoreHandler {
         if call.frame == CoreFrame::Revoke {
             return self.notify_revoked(&call, &router).await;
         }
-        let setup = self.runtime.ctrl_lock.lock().await;
         let bpath = self.binding_path(&call.binding);
+        let named = call.binding.node_endpoint.as_ref().or(call.target_endpoint);
+        let wish = self.runtime.turns.wish(endpoint_of(named)?);
+        // See `turns` for the order. The record is read under the first turn, because the request
+        // before this one may have paired the Node, and again after the second, because the Node
+        // may have been revoked meanwhile.
+        let handle_turn = self.runtime.turns.handle(&call.binding).await;
+        let node = self.expected_node(&call, &bpath, &router)?;
+        let endpoint_turn = self.runtime.turns.endpoint(node).await;
         let mut session = self.controller_session(&call, &bpath, &router).await?;
 
         if let Some(binary) = call.binary.take() {
-            // A transfer can take minutes. Requests to other Nodes proceed meanwhile.
-            drop(setup);
+            // A transfer can take minutes. Other requests to this Node proceed meanwhile.
+            drop((endpoint_turn, handle_turn, wish));
             let body = push::send_body(session.conn.open_uni(), binary);
             let frame = push::push(&mut session.ch, &call.frame, body).await?;
             // A refused push can leave a stream open that the next push on this session would
@@ -717,6 +739,18 @@ impl DaemonCoreHandler {
             self.store_parked_session(session).await;
         }
         Ok(answer)
+    }
+
+    /// Endpoint of the Node that `call` is about, if the binding pins one or the request names it.
+    fn expected_node(
+        &self,
+        call: &CoreCall<'_>,
+        bpath: &Path,
+        router: &BusRouter,
+    ) -> CoreRpcResult<Option<EndpointId>> {
+        let enrolls = call.enrolls_at().is_some();
+        let binding = self.unrevoked_binding(&call.binding, bpath, enrolls, router)?;
+        endpoint_of(binding.node_endpoint.as_ref().or(call.target_endpoint))
     }
 
     /// Reuse the parked session for this binding or open a new one.
@@ -739,7 +773,8 @@ impl DaemonCoreHandler {
         self.admit_node(greeted, binding, bpath, router)
     }
 
-    /// Complete a handshake with the Node of `binding` on a new connection.
+    /// Complete a handshake with the Node of `binding` on a new connection. The caller has the
+    /// turns of the Node. The place, and the turn of an enrollment, end with this call.
     pub(crate) async fn acquire_fresh_controller_session(
         &self,
         binding: &mut HostBinding,
@@ -752,9 +787,18 @@ impl DaemonCoreHandler {
                 .map_err(|e| (BusErrorCode::Io, e.to_string()))?;
         }
 
+        let enrolls = binding.node_endpoint.is_none();
+        let setup = self.runtime.turns.setup(enrolls).await;
+        let _setup = setup.map_err(|e| (BusErrorCode::Io, e.to_string()))?;
+        if call.purpose() == AdmissionPurpose::Session {
+            // The Node may have been revoked during the wait. It is not even dialed then.
+            self.unrevoked_binding(&call.binding, bpath, enrolls, router)?;
+        }
+
         // 1. Greet matching held dials scheduled fairly via `Places` (`dials.rs`).
+        let deadline = Instant::now() + CORE_CONNECT_TIMEOUT;
         if let Some(session) = self
-            .try_greet_held_dials(binding, call, bpath, router)
+            .try_greet_held_dials(binding, call, bpath, router, deadline)
             .await?
         {
             return Ok(session);
@@ -771,47 +815,71 @@ impl DaemonCoreHandler {
         }
 
         // 3. Wait up to `CORE_CONNECT_TIMEOUT` for an incoming Node dial to arrive in `Held`.
+        self.await_held_dial(binding, call, bpath, router).await
+    }
+
+    /// Greet what is held and what arrives, until the Node is found or the time is over.
+    async fn await_held_dial(
+        &self,
+        binding: &mut HostBinding,
+        call: &CoreCall<'_>,
+        bpath: &Path,
+        router: &Arc<BusRouter>,
+    ) -> CoreRpcResult<Greeted> {
         let deadline = Instant::now() + CORE_CONNECT_TIMEOUT;
         while Instant::now() < deadline {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            let notified = self.runtime.held_notify.notified();
-            if tokio::time::timeout(wait, notified).await.is_err() {
-                break;
-            }
+            // Both begin before the look at what is held, so that nothing falls between the two.
+            let arrival = self.runtime.held_notify.notified();
+            let released = self.runtime.turns.endpoint_released();
             if let Some(session) = self
-                .try_greet_held_dials(binding, call, bpath, router)
+                .try_greet_held_dials(binding, call, bpath, router, deadline)
                 .await?
             {
                 return Ok(session);
             }
+            tokio::select! {
+                () = arrival => {}
+                // An enrollment may greet the connections of that endpoint now.
+                () = released, if binding.node_endpoint.is_none() => {}
+                () = tokio::time::sleep_until(deadline) => break,
+            }
         }
-
         Err((
             BusErrorCode::NoAnswer,
             "no connection with the Node was reached in time".into(),
         ))
     }
 
+    /// Greet the held connections that can be the Node of `binding`, one after another.
+    ///
+    /// A request that knows the endpoint takes no other connection. An enrollment takes every one
+    /// except those of Nodes that another request wants at this moment. No greeting begins after
+    /// `deadline`: a peer that is silent on one connection after another would keep the request,
+    /// and all that wait for it, for ever.
     async fn try_greet_held_dials(
         &self,
         binding: &mut HostBinding,
         call: &CoreCall<'_>,
         bpath: &Path,
         router: &Arc<BusRouter>,
+        deadline: Instant,
     ) -> CoreRpcResult<Option<Greeted>> {
-        let want_ep = binding
-            .node_endpoint
-            .as_ref()
-            .and_then(|id| parse_endpoint_id(id).ok());
+        let pinned = endpoint_of(binding.node_endpoint.as_ref())?;
+        // The endpoint whose turn this request has.
+        let own = endpoint_of(binding.node_endpoint.as_ref().or(call.target_endpoint))?;
+        let admits = |conn: &Connection| {
+            let peer = conn.remote_id();
+            own == Some(peer) || pinned.is_none() && !self.runtime.turns.wants(&peer)
+        };
         let mut places: Places<()> = Places::new(Instant::now());
 
-        loop {
+        while Instant::now() < deadline {
             let next_conn = {
                 let now = Instant::now();
                 let mut held = self.runtime.held();
                 held.prune(now);
                 places.retain(now, |()| false);
-                match places.plan(&held, want_ep.as_ref(), now) {
+                match places.plan(&held, pinned.as_ref(), admits, now) {
                     Plan::Start { dial, wanted, .. } => {
                         let entry = held.take(dial);
                         entry.map(|e| {
@@ -829,6 +897,7 @@ impl DaemonCoreHandler {
                 return Ok(Some(session));
             }
         }
+        Ok(None)
     }
 
     /// Run the controller side of the handshake on `conn`. `Ok(None)` means that the peer is not
@@ -948,6 +1017,11 @@ impl CoreCall<'_> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn endpoint_of(id: Option<&IrohEndpointId>) -> CoreRpcResult<Option<EndpointId>> {
+    let parsed = id.map(parse_endpoint_id).transpose();
+    parsed.map_err(|e| (BusErrorCode::Invalid, e.to_string()))
 }
 
 /// `unauthorized` if it is not the bound Node. With the other codes it cannot have acted on the
@@ -1123,6 +1197,20 @@ mod tests {
                 assert!(CoreFrame::Error { code, reason }.validate().is_ok());
             }
         }
+    }
+
+    /// Read as "no endpoint is known", such an identifier would let a request greet everybody.
+    #[test]
+    fn endpoint_that_is_no_key_is_refused_and_not_taken_for_none() -> Result<()> {
+        assert_eq!(endpoint_of(None), Ok(None));
+        let node = HostIdentity::generate_ephemeral()?;
+        let known = endpoint_of(Some(&node.endpoint_id()));
+        assert_eq!(known, Ok(Some(node.iroh_id())));
+        let mut texts = (0..=u8::MAX).map(|n| IrohEndpointId::from_bytes(&[n; 32]));
+        let no_key = texts.find(|id| parse_endpoint_id(id).is_err()).unwrap();
+        let (code, _) = endpoint_of(Some(&no_key)).unwrap_err();
+        assert_eq!(code, BusErrorCode::Invalid);
+        Ok(())
     }
 
     #[test]

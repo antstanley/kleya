@@ -370,6 +370,7 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         endpoint_id: member_endpoint,
         member_public_key: member_signer.public_key().clone(),
         mlkem768_encaps_key_b64: kem.encapsulation_key_b64(),
+        mount_support: None,
     };
     ipc_resp.validate().unwrap();
     let resp_roundtrip: SpaceIpcResponse =
