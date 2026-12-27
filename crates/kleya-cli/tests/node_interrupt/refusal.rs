@@ -244,11 +244,11 @@ impl Fake {
         let mut output = self.sent_by_node(&mut client.bus, StreamRole::Output).await;
         let _errors = self.sent_by_node(&mut client.bus, StreamRole::Stderr).await;
         // All but what `kleya` holds has left here once this is over.
-        output.write_all(&[b'x'; EARLIER_BYTES]).await.unwrap();
+        output.write_all(&vec![b'x'; EARLIER_BYTES]).await.unwrap();
         let control = self.control.lock().unwrap().take().unwrap();
         end.come(&control).await;
         // The streams stay open, as those of a Node whose network has gone.
-        std::future::pending().await
+        std::future::pending::<()>().await;
     }
 }
 
@@ -289,7 +289,7 @@ impl Fake {
         drop(self.opened(&mut client.bus).await);
         tokio::time::sleep(Duration::from_millis(500)).await;
         self.silent.notify_one();
-        std::future::pending().await
+        std::future::pending::<()>().await;
     }
 }
 

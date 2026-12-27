@@ -200,7 +200,8 @@ fn is_of_this_host(error: &Error) -> bool {
     let Error::Io(e) = error else {
         return false;
     };
-    let is_of_file = e.get_ref().is_some_and(|inner| inner.is::<OfFile>());
+    let inner = e.get_ref().and_then(|e| e.downcast_ref::<OfFile>());
+    let is_of_file = inner.is_some();
     let is_of_system = e.raw_os_error().is_some() && !is_hang_up(error);
     is_of_file || is_of_system || e.kind() == io::ErrorKind::TimedOut
 }
