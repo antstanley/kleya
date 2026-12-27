@@ -48,7 +48,7 @@ fn with_item(mut report: LibraryReport, state: LibraryItemState) -> LibraryRepor
 
 #[test]
 fn a_report_that_cannot_be_true_is_refused() {
-    use LibraryItemState::{Create, Missing};
+    use LibraryItemState::{Conflict, Create, Missing, Modified};
     use LibraryOutcome::{Changed, Planned, Refused, Status, Unchanged};
     let (ours, other) = (library("team"), library("other"));
     let attach = |dry_run| Asked::Attach {
@@ -95,6 +95,19 @@ fn a_report_that_cannot_be_true_is_refused() {
             "{asked:?} {report:?}"
         );
     }
+    // A change that was made, or can be, meets nothing that would have refused it.
+    for state in [Conflict, Missing, Modified] {
+        for (asked, report) in [
+            (attach(false), report(Changed, Some(&ours))),
+            (attach(true), report(Planned, None)),
+            (detach(false), report(Changed, None)),
+        ] {
+            assert!(
+                !asked.is_answered_by(&with_item(report, state)),
+                "{asked:?}"
+            );
+        }
+    }
     // Only what the Library has can be missing.
     let mut changed = report(Changed, Some(&ours));
     changed.missing_commands = vec![LibraryServerName::new("local").unwrap()];
@@ -104,6 +117,9 @@ fn a_report_that_cannot_be_true_is_refused() {
     let mut forged = changed.clone();
     forged.missing_commands = vec![LibraryServerName::new("run-this").unwrap()];
     assert!(!attach(false).is_answered_by(&forged));
+    // Nothing is missing for a Library that is gone.
+    (forged.name, forged.digest) = (None, None);
+    assert!(!detach(false).is_answered_by(&forged));
     changed.credentials_needed = vec![LibraryVariable::new("KLEYA_MCP_X__Y").unwrap()];
     assert!(!attach(false).is_answered_by(&changed));
 }

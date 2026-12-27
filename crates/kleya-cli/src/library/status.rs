@@ -66,18 +66,20 @@ impl Asked<'_> {
             Self::Status => return report.outcome == LibraryOutcome::Status,
             Self::Attach { dry_run, .. } | Self::Detach { dry_run } => dry_run,
         };
+        let has_problem = report.items.iter().any(|item| {
+            use LibraryItemState::{Conflict, Missing, Modified};
+            matches!(item.state, Conflict | Modified | Missing)
+        });
         match report.outcome {
             LibraryOutcome::Status => false,
-            LibraryOutcome::Refused => report.items.iter().any(|item| {
-                use LibraryItemState::{Conflict, Missing, Modified};
-                matches!(item.state, Conflict | Modified | Missing)
-            }),
+            LibraryOutcome::Refused => has_problem,
+            _ if has_problem => false,
             LibraryOutcome::Planned => dry_run,
             LibraryOutcome::Unchanged | LibraryOutcome::Changed if dry_run => false,
             LibraryOutcome::Unchanged if report.items_total > 0 => false,
             LibraryOutcome::Unchanged | LibraryOutcome::Changed => match self {
                 Self::Attach { library, .. } => is_in_force(library, report),
-                _ => report.digest.is_none(),
+                _ => report.digest.is_none() && !is_incomplete(report),
             },
         }
     }

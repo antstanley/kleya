@@ -283,7 +283,11 @@ pub(super) async fn status(
     if !nodes.nodes.is_empty() {
         // Once, or each request would start a daemon of its own.
         let paths = resolve_runtime_paths()?;
-        drop(KleyadBus::connect_or_start(cfg, &paths).await?);
+        tokio::select! {
+            biased;
+            bus = KleyadBus::connect_or_start(cfg, &paths) => drop(bus?),
+            () = cancel.cancelled() => return Ok(INTERRUPTED),
+        }
     }
     let answers = ask_all(cfg, nodes, cancel).await?;
     if cancel.is_cancelled() {

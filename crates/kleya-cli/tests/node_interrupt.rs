@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -580,6 +580,25 @@ async fn an_interrupt_ends_a_change_of_the_library() {
     assert_eq!(interrupt_everywhere(&user, &attach, |_| {}).await, 10);
     let detach = ["library", "detach", "--node", NODE];
     assert_eq!(interrupt_everywhere(&user, &detach, |_| {}).await, 8);
+}
+
+/// `kleya` waits for the `kleyad` that it has started before it asks the first Node.
+#[tokio::test]
+async fn an_interrupt_ends_the_wait_of_a_status_for_kleyad() {
+    let user = User::new();
+    let kleyad = user.path("bin/kleyad");
+    fs::write(&kleyad, "#!/bin/sh\n: > \"$HOME/started\"\nexec sleep 8\n").unwrap();
+    fs::set_permissions(&kleyad, fs::Permissions::from_mode(0o700)).unwrap();
+    let child = user.kleya(&["library", "status"]).spawn().unwrap();
+    while !user.path("started").exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = Instant::now();
+    interrupt(&child);
+    let output = child.wait_with_output().await.unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(130), "{said}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{said}");
 }
 
 fn names(dir: &Path) -> Vec<String> {
