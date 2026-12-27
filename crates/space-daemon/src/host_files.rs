@@ -8,7 +8,10 @@
 //! any other work on the directories of the Space. So a program never gets one that is about to go.
 //! Everything else can wait for a disk and runs on threads of its own.
 
-use crate::{limits::HOST_FILES_DELETE_ROUNDS_MAX, local_store::StoreDir};
+use crate::{
+    limits::{HOST_FILES_DELETE_ROUNDS_MAX, HOST_FILES_TURNS_MAX},
+    local_store::StoreDir,
+};
 use nix::fcntl::renameat;
 use space_core::{
     crypto::random_bytes,
@@ -22,8 +25,12 @@ use std::{
     fs::File,
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 mod config;
@@ -73,13 +80,34 @@ pub(crate) struct HostFiles {
     doomed: Mutex<BTreeMap<SpaceId, Doomed>>,
     /// Spaces whose old files this daemon has noted already.
     known: Mutex<BTreeSet<SpaceId>>,
-    /// The directory that programs of this host may use. Locked for every change of names in it,
-    /// and before `doomed`.
-    held: Mutex<Option<(SpaceId, SpaceDir)>>,
+    /// The directories that programs of this host may use. Locked for every change of names in
+    /// them, and before `doomed`.
+    held: Mutex<Held>,
     /// Held for a whole deletion. Comes before `held`.
     deleting: Mutex<()>,
+    /// Whether a thread waits for its turn to delete what is noted.
+    is_queued: AtomicBool,
+    /// One for each thread that may wait for the disk with a request. If the disk hangs, further
+    /// requests start no more of them.
+    pub(crate) turns: Arc<Semaphore>,
     /// What the last deletion could not remove.
     left: Mutex<BTreeMap<SpaceId, Left>>,
+}
+
+/// The locked directories of Spaces.
+#[derive(Default)]
+struct Held {
+    dirs: BTreeMap<SpaceId, SpaceDir>,
+    /// Whether they are for the next daemon. This one then locks them only to change names.
+    is_released: bool,
+}
+
+impl Held {
+    fn keep(&mut self, space: SpaceId, dir: SpaceDir) {
+        if !self.is_released {
+            self.dirs.insert(space, dir);
+        }
+    }
 }
 
 /// What a deletion could not remove.
@@ -156,6 +184,8 @@ impl HostFiles {
             known: Mutex::default(),
             held: Mutex::default(),
             deleting: Mutex::default(),
+            is_queued: AtomicBool::new(false),
+            turns: Arc::new(Semaphore::new(HOST_FILES_TURNS_MAX)),
             left: Mutex::default(),
         }
     }
@@ -167,6 +197,10 @@ impl HostFiles {
         let more = workspace.map_or(Doomed::All, |name| {
             Doomed::Workspaces([name.clone()].into())
         });
+        self.note(space, more);
+    }
+
+    fn note(&self, space: SpaceId, more: Doomed) {
         let mut doomed = locked(&self.doomed);
         let more = match doomed.remove(&space) {
             Some(before) => before.and(more),
@@ -178,6 +212,10 @@ impl HostFiles {
     /// Do the same, and begin to delete it in the background. Needs a Tokio runtime.
     pub(crate) fn give_up(self: &Arc<Self>, space: SpaceId, workspace: Option<&WorkspaceName>) {
         self.doom(space, workspace);
+        if self.is_queued.swap(true, Ordering::SeqCst) {
+            // The thread that waits finds it.
+            return;
+        }
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || this.delete());
     }
@@ -204,22 +242,31 @@ impl HostFiles {
 
     /// The same, with the Spaces that the state of this host names.
     pub(crate) fn doom_all(&self) {
-        locked(&self.known).extend(self.store_dir.known_spaces());
+        // Read before the lock, for which the end of a lease waits.
+        let named = self.store_dir.known_spaces();
+        locked(&self.known).extend(named);
         self.doom_known();
     }
 
-    /// Open the directory of `space`, or take the one that this daemon has open.
-    fn open(
-        &self,
-        held: &mut Option<(SpaceId, SpaceDir)>,
-        space: SpaceId,
-        create: bool,
-    ) -> io::Result<Option<SpaceDir>> {
-        if let Some((id, dir)) = held.take() {
-            if id == space && dir.is_current() {
-                return Ok(Some(dir));
-            }
+    /// Open the directory of `space`, or take the one that this daemon has open. Fails if the
+    /// local store is in it, which can have been moved there since.
+    fn open(&self, held: &mut Held, space: SpaceId, create: bool) -> io::Result<Option<SpaceDir>> {
+        let own = held.dirs.remove(&space).filter(SpaceDir::is_current);
+        let opened = match own {
+            Some(own) => Some(own),
+            None => self.open_path(space, create)?,
+        };
+        let Some(dir) = opened else { return Ok(None) };
+        if self.store_dir.is_below(dir.path()) {
+            // Stays locked, so that no other daemon deletes the store.
+            held.keep(space, dir);
+            let why = "the local store of the Space is in the directory for its host files";
+            return Err(io::Error::other(why));
         }
+        Ok(Some(dir))
+    }
+
+    fn open_path(&self, space: SpaceId, create: bool) -> io::Result<Option<SpaceDir>> {
         let Some(home) = &self.cache_home else {
             if create {
                 let why = "neither XDG_CACHE_HOME nor HOME of kleya-spaced is an absolute path";
@@ -227,15 +274,7 @@ impl HostFiles {
             }
             return Ok(None);
         };
-        let opened = SpaceDir::open(home, &space.to_hex(), create)?;
-        if let Some(opened) = &opened {
-            let store = self.store_dir.resolved_place();
-            if store.starts_with(opened.path()) {
-                let why = "the local store of the Space is in the directory for its host files";
-                return Err(io::Error::other(why));
-            }
-        }
-        Ok(opened)
+        SpaceDir::open(home, &space.to_hex(), create)
     }
 
     /// Rename what is to be deleted. What cannot be renamed stays noted.
@@ -244,18 +283,15 @@ impl HostFiles {
         space: SpaceId,
         dir: &SpaceDir,
     ) -> io::Result<Option<(String, io::Error)>> {
-        let Some(doomed) = locked(&self.doomed).get(&space).cloned() else {
+        // Taken out first, so that what is noted meanwhile is not taken for done.
+        let Some(doomed) = locked(&self.doomed).remove(&space) else {
             return Ok(None);
         };
-        let failed = set_aside(dir, &doomed)?;
-        if failed.is_none() {
-            let mut all = locked(&self.doomed);
-            // Another one may have been noted meanwhile.
-            if all.get(&space) == Some(&doomed) {
-                all.remove(&space);
-            }
+        let set = set_aside(dir, &doomed);
+        if !matches!(set, Ok(None)) {
+            self.note(space, doomed);
         }
-        Ok(failed)
+        set
     }
 
     /// Create the directory of `workspace`, or find it. Says whether it is new.
@@ -266,6 +302,9 @@ impl HostFiles {
     ) -> io::Result<(PathBuf, bool)> {
         locked(&self.known).insert(space);
         let mut held = locked(&self.held);
+        if held.is_released {
+            return Err(io::Error::other("the kleya-spaced of this Space ends"));
+        }
         let Some(dir) = self.open(&mut held, space, true)? else {
             return Err(io::Error::other(
                 "the directory for host files is gone again",
@@ -276,7 +315,7 @@ impl HostFiles {
             Ok(None) => dir.make(workspace.as_str()),
             Ok(Some((_, err))) | Err(err) => Err(err),
         };
-        *held = Some((space, dir));
+        held.keep(space, dir);
         made
     }
 
@@ -284,6 +323,7 @@ impl HostFiles {
     /// left now.
     pub(crate) fn delete(&self) -> Vec<Left> {
         let _alone = locked(&self.deleting);
+        self.is_queued.store(false, Ordering::SeqCst);
         let spaces = locked(&self.known).clone();
         for space in spaces {
             let left = match self.delete_of(space) {
@@ -323,13 +363,13 @@ impl HostFiles {
         // A descriptor without the lock, which others may take while this goes on.
         let top = tree::open_dir(dir.dir(), c".");
         let not_renamed = self.set_doomed_aside(space, &dir);
-        *held = Some((space, dir));
+        held.keep(space, dir);
         drop(held);
         let mut failed = delete_renamed(&top?)?;
         if let Some((name, err)) = not_renamed? {
             failed.entry(name).or_insert_with(|| err.to_string());
         }
-        self.leave_if_unused();
+        self.leave_if_unused(space);
         let why = failed.values().next().cloned();
         Ok(why.map(|why| Left {
             dir: path,
@@ -340,22 +380,25 @@ impl HostFiles {
     }
 
     /// Give up the directory of the Space if no workspace has one in it.
-    fn leave_if_unused(&self) {
+    fn leave_if_unused(&self, space: SpaceId) {
         let mut held = locked(&self.held);
-        let is_used = held.as_ref().is_some_and(|(_, dir)| {
-            let names = tree::names(dir.dir());
-            names.map_or(true, |names| names.iter().any(|name| !is_deleted(name)))
-        });
-        if !is_used {
-            if let Some((_, dir)) = held.take() {
-                dir.leave();
-            }
+        // Another daemon may have it by now.
+        let Ok(Some(dir)) = self.open(&mut held, space, false) else {
+            return;
+        };
+        let names = tree::names(dir.dir());
+        if names.map_or(true, |names| names.iter().any(|name| !is_deleted(name))) {
+            held.keep(space, dir);
+        } else {
+            dir.leave();
         }
     }
 
     /// Rename what is to be deleted, and let the next daemon use the directory of the Space.
+    /// Later deletions keep no lock either.
     pub(crate) fn release(&self) {
         let mut held = locked(&self.held);
+        held.is_released = true;
         let spaces = locked(&self.known).clone();
         for space in spaces {
             let renamed = self.open(&mut held, space, false).and_then(|dir| {
@@ -366,7 +409,7 @@ impl HostFiles {
                 warn!(error = %err, "host files are left for the next start");
             }
         }
-        *held = None;
+        held.dirs.clear();
     }
 
     /// What each workspace of `space` takes, and what could not be deleted. `go_on` says whether
@@ -392,7 +435,7 @@ impl HostFiles {
         }
         let (top, path) = {
             let held = locked(&self.held);
-            let Some((_, dir)) = held.as_ref().filter(|(id, _)| *id == space) else {
+            let Some(dir) = held.dirs.get(&space) else {
                 return Ok(shown);
             };
             (tree::open_dir(dir.dir(), c".")?, dir.path().to_path_buf())

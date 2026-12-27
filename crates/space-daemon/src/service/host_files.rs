@@ -4,8 +4,8 @@ use super::{state::AttachedSpace, SpaceDaemon};
 use crate::{
     host_files::{HostFiles, Left},
     limits::{
-        HOST_FILES_CREATE_TIMEOUT, HOST_FILES_ENV_ATTEMPTS_MAX, HOST_FILES_LAST_WAIT,
-        HOST_FILES_STATUS_SLACK, HOST_FILES_UNMOUNT_WAIT,
+        HOST_FILES_ANSWER_LIMIT, HOST_FILES_CREATE_TIMEOUT, HOST_FILES_ENV_ATTEMPTS_MAX,
+        HOST_FILES_LAST_WAIT, HOST_FILES_STATUS_SLACK, HOST_FILES_UNMOUNT_WAIT,
     },
 };
 use space_core::{
@@ -22,7 +22,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::time::timeout;
+use tokio::{sync::Semaphore, time::timeout};
 use tracing::warn;
 
 const COUNT_LIMIT: Duration = Duration::from_millis(HOST_FILES_COUNT_TIMEOUT_MS);
@@ -52,6 +52,35 @@ fn place(path: PathBuf, created: bool, tools: BTreeSet<HostFilesTool>) -> HostFi
 /// Whether there is time to go on with adding up sizes.
 fn may_count(elapsed: Duration) -> bool {
     elapsed < COUNT_LIMIT
+}
+
+/// How long the answer to an unmount that began `elapsed` ago waits for the deletion.
+fn unmount_wait(elapsed: Duration) -> Duration {
+    HOST_FILES_UNMOUNT_WAIT.min(HOST_FILES_ANSWER_LIMIT.saturating_sub(elapsed))
+}
+
+fn too_slow(limit: Duration) -> io::Error {
+    let why = format!("the disk has not answered within {} s", limit.as_secs());
+    io::Error::new(io::ErrorKind::TimedOut, why)
+}
+
+/// Run `work` on a thread of its own as soon as one of `turns` is free, which it then has until
+/// it ends. Waits for at most `limit` in all.
+async fn in_turn<T: Send + 'static>(
+    turns: Arc<Semaphore>,
+    limit: Duration,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let working = async {
+        let turn = turns.acquire_owned().await.map_err(io::Error::other)?;
+        let working = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work()
+        });
+        working.await.map_err(io::Error::other)?
+    };
+    let worked = timeout(limit, working).await;
+    worked.unwrap_or_else(|_| Err(too_slow(limit)))
 }
 
 /// The reason why no host files can be used, as short as an answer may have it.
@@ -91,7 +120,18 @@ impl AttachedSpace {
 }
 
 impl SpaceDaemon {
-    /// Run `work` on a thread that a volume may hold up.
+    /// Run `work` of a request on a thread that a volume may hold up.
+    async fn ask_host_files<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        work: impl FnOnce(&HostFiles) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let host_files = Arc::clone(&self.host_files);
+        let turns = Arc::clone(&host_files.turns);
+        in_turn(turns, limit, move || work(&host_files)).await
+    }
+
+    /// The same for what a daemon does once, which waits for no request.
     async fn on_host_files<T: Send + 'static>(
         &self,
         limit: Duration,
@@ -101,10 +141,7 @@ impl SpaceDaemon {
         let working = tokio::task::spawn_blocking(move || work(&host_files));
         match timeout(limit, working).await {
             Ok(worked) => worked.map_err(io::Error::other)?,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("the disk has not answered within {} s", limit.as_secs()),
-            )),
+            Err(_) => Err(too_slow(limit)),
         }
     }
 
@@ -123,7 +160,7 @@ impl SpaceDaemon {
         let mut is_new = false;
         for _ in 0..HOST_FILES_ENV_ATTEMPTS_MAX {
             let (space, name) = (holder.space, workspace.clone());
-            let creating = self.on_host_files(HOST_FILES_CREATE_TIMEOUT, move |host_files| {
+            let creating = self.ask_host_files(HOST_FILES_CREATE_TIMEOUT, move |host_files| {
                 host_files.create(space, &name)
             });
             let (path, created) = match creating.await {
@@ -177,7 +214,7 @@ impl SpaceDaemon {
         {
             let space = *space_id;
             let limit = COUNT_LIMIT + HOST_FILES_STATUS_SLACK;
-            let counting = self.on_host_files(limit, move |host_files| {
+            let counting = self.ask_host_files(limit, move |host_files| {
                 let since = Instant::now();
                 host_files.status(space, &mut || may_count(since.elapsed()))
             });
@@ -199,10 +236,11 @@ impl SpaceDaemon {
         });
     }
 
-    /// Delete the host files of a Space that has ended here. Returns the directory in which some
-    /// are left, if that is known in time. Otherwise the daemon goes on while it ends.
-    pub(super) async fn delete_after_unmount(&self) -> Option<String> {
-        let deleting = self.on_host_files(HOST_FILES_UNMOUNT_WAIT, |it| Ok(it.delete()));
+    /// Delete the host files of a Space that has ended here, by an unmount that began at `since`.
+    /// Returns the directory in which some are left, if that is known in time. Otherwise the
+    /// daemon goes on while it ends.
+    pub(super) async fn delete_after_unmount(&self, since: Instant) -> Option<String> {
+        let deleting = self.on_host_files(unmount_wait(since.elapsed()), |it| Ok(it.delete()));
         let left = deleting.await.ok()?;
         let left = left.into_iter().find(|left| !left.is_in_use)?;
         left.dir.into_os_string().into_string().ok()
@@ -232,6 +270,7 @@ impl SpaceDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::HOST_FILES_TURNS_MAX;
 
     #[test]
     fn sizes_are_added_up_until_the_limit() {
@@ -240,6 +279,52 @@ mod tests {
         assert!(at(limit - 1));
         assert!(!at(limit));
         assert!(!at(limit + 1));
+    }
+
+    #[test]
+    fn a_slow_unmount_waits_less_for_the_deletion() {
+        let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap();
+        let (wait, limit) = (ms(HOST_FILES_UNMOUNT_WAIT), ms(HOST_FILES_ANSWER_LIMIT));
+        for (elapsed, left) in [
+            (0, wait),
+            (limit - wait, wait),
+            (limit - wait + 1, wait - 1),
+            (limit - 1, 1),
+            (limit, 0),
+            (limit + 1, 0),
+        ] {
+            assert_eq!(ms(unmount_wait(Duration::from_millis(elapsed))), left);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_hangs_holds_up_only_so_many_threads() {
+        let turns = Arc::new(Semaphore::new(HOST_FILES_TURNS_MAX));
+        let limit = Duration::from_millis(50);
+        let ask = |work: Box<dyn FnOnce() + Send>| {
+            in_turn(Arc::clone(&turns), limit, move || {
+                work();
+                Ok(())
+            })
+        };
+        let (ended, hangs) = std::sync::mpsc::channel::<()>();
+        let hangs = Arc::new(std::sync::Mutex::new(hangs));
+        for asked in 1..=HOST_FILES_TURNS_MAX + 1 {
+            let (begun, has_begun) = std::sync::mpsc::channel();
+            let hangs = Arc::clone(&hangs);
+            let late = ask(Box::new(move || {
+                begun.send(()).unwrap();
+                let _ = hangs.lock().unwrap().recv();
+            }));
+            assert_eq!(late.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            // The work that got no turn is gone, and with it the sender.
+            let is_started = has_begun.recv_timeout(Duration::from_secs(20)).is_ok();
+            assert_eq!(is_started, asked <= HOST_FILES_TURNS_MAX, "{asked}");
+        }
+        drop(ended);
+        // Each thread gives its turn back.
+        let all = u32::try_from(HOST_FILES_TURNS_MAX).unwrap();
+        let _all = turns.acquire_many(all).await.unwrap();
     }
 
     #[test]

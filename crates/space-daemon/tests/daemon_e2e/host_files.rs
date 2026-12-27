@@ -220,6 +220,23 @@ async fn the_end_of_a_grant_deletes_the_host_files() {
     node.kleyad.stop().await;
 }
 
+/// The server refuses everything by then, so programs cannot use the files either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_grant_deletes_the_host_files_also_if_the_mount_stays() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0x51, &node).await;
+    let path = filled(&daemon).await;
+    node.mounts.set_busy(true);
+    node.mounts.refuse_force(true);
+    t.host.set(t.grant.1);
+    t.server.set(t.grant.1);
+    daemon.daemon().evict_ended_grant_if_needed().await;
+    wait_gone(&path).await;
+    node.mounts.refuse_force(false);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_release_deletes_the_files_of_that_workspace_only() {
     let node = Node::new().await;

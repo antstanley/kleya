@@ -45,7 +45,9 @@ pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 /// Time that an interrupted copy of an artifact has to remove its file, in seconds.
 pub const ARTIFACT_INTERRUPT_SECONDS_MAX: u64 = 20;
 /// Longest path of a chosen place for a local store, with the name of the Space, in bytes.
-pub const STORE_PATH_BYTES_MAX: usize = 1_024;
+///
+/// macOS allows 1,024 bytes for a whole path, and Kleya's own files lie below this one.
+pub const STORE_PATH_BYTES_MAX: usize = 768;
 /// Largest `store-location.json` or `place.json` a host will read, in bytes (32 KiB).
 pub const STORE_LOCATION_BYTES_MAX: usize = 32_768;
 /// Limit on looking at a chosen place, whose volume may not answer, in seconds.
@@ -80,6 +82,9 @@ pub const CORE_UPDATE_CONFIRM_SECONDS_MAX: u64 = 240;
 pub const CORE_UPDATE_POLL_SECONDS: u64 = 2;
 /// Controller: a revocation notice to a Node in all, with the wait for other requests.
 pub const REVOKE_NOTICE_TIMEOUT_SECONDS: u64 = 30;
+/// `kleyad`: requests to Nodes that set up a `kleya/core/1` session at the same time. Further ones
+/// wait.
+pub const CORE_SETUPS_MAX: usize = 32;
 /// `kleyad`: data that a peer may have in flight on one connection before it is authenticated.
 pub const UNAUTHENTICATED_RECEIVE_WINDOW_BYTES: u32 = 65_536;
 /// `kleyad`: bidirectional streams that a peer may have open before it is authenticated.
@@ -167,6 +172,7 @@ const _: () = assert!(
     CORE_UPDATE_POLL_SECONDS > 0 && CORE_UPDATE_POLL_SECONDS < CORE_UPDATE_CONFIRM_SECONDS_MAX
 );
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_WINDOW_BYTES == 65_536);
+const _: () = assert!(CORE_SETUPS_MAX > 0 && CORE_SETUPS_MAX < HANDSHAKING_DIALS_MAX);
 const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX > UNAUTHENTICATED_UNI_STREAMS_MAX);
 const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX < AUTHENTICATED_STREAMS_MAX);
 const _: () = assert!(UNAUTHENTICATED_SESSIONS_MAX > 0);

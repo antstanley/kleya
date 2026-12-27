@@ -87,8 +87,8 @@ struct Host {
     run: PathBuf,
     config: PathBuf,
     asked: Arc<Mutex<Asked>>,
-    /// Answer to a request to delete host files.
-    cleaned: Arc<Mutex<SpaceIpcResponse>>,
+    /// Answer to a request to delete host files. Without one, whoever asks waits.
+    cleaned: Arc<Mutex<Option<SpaceIpcResponse>>>,
 }
 
 impl Host {
@@ -100,7 +100,7 @@ impl Host {
             run,
             config,
             asked: Arc::default(),
-            cleaned: Arc::new(Mutex::new(SpaceIpcResponse::Ok)),
+            cleaned: Arc::new(Mutex::new(Some(SpaceIpcResponse::Ok))),
         }
     }
 
@@ -120,7 +120,14 @@ impl Host {
                 };
                 let answer = match request {
                     SpaceIpcRequest::Status { .. } => &status,
-                    SpaceIpcRequest::CleanHostFiles { .. } => &cleaned,
+                    SpaceIpcRequest::CleanHostFiles { .. } => {
+                        let Some(cleaned) = &cleaned else {
+                            asked.lock().unwrap().push((false, false, false));
+                            unanswered.push(stream);
+                            continue;
+                        };
+                        cleaned
+                    }
                     SpaceIpcRequest::WsRelease { .. } => &SpaceIpcResponse::Ok,
                     SpaceIpcRequest::WsFlush { workspace, .. } if workspace.as_str() == FLUSHED => {
                         &SpaceIpcResponse::Ok
@@ -449,7 +456,7 @@ async fn host_files_are_deleted_on_request_by_a_running_daemon() {
         (error(SpaceIpcErrorCode::Invalid, older), 2, "is older"),
     ] {
         let host = Host::new();
-        *host.cleaned.lock().unwrap() = answer;
+        *host.cleaned.lock().unwrap() = Some(answer);
         host.serve(status(false, None), unmounted(false, None));
         let (code, stdout, stderr) = host.run(&CLEAN).await;
         assert_eq!(code, expected, "{stderr}");
@@ -458,6 +465,32 @@ async fn host_files_are_deleted_on_request_by_a_running_daemon() {
         assert_eq!(stdout, if code == 0 { done } else { "" });
         assert_eq!(host.asked(), [], "the Space stays mounted");
     }
+}
+
+/// A deletion can take minutes, and goes on in the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_ends_the_wait_for_a_deletion() {
+    let host = Host::new();
+    *host.cleaned.lock().unwrap() = None;
+    host.serve(status(false, None), unmounted(false, None));
+    let child = host.space(&CLEAN).spawn().unwrap();
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    let since = Instant::now();
+    while host.asked().is_empty() {
+        assert!(since.elapsed() < PATIENCE, "never asked");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    let ended = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap());
+    let ended = tokio::time::timeout(PATIENCE, ended).await;
+    if ended.is_err() {
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+    }
+    let out = ended
+        .expect("the command goes on after an interrupt")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(10));
+    assert_eq!(out.stdout, b"");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

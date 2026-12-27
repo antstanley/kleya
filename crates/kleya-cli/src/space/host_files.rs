@@ -79,7 +79,11 @@ pub(super) async fn run_clean(
         });
     }
     let answer = if is_running {
-        send_local_space_ipc(name, &CLEAN).await
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::UserAborted),
+            answer = send_local_space_ipc(name, &CLEAN) => answer,
+        }
     } else {
         let answer = start_local_space(cfg, name, &CLEAN, cancel).await;
         end_unused(space).await;
