@@ -252,7 +252,9 @@ mod system {
         let mut system = sysinfo::System::new().ok()?;
         system.refresh_memory();
         let limit_bytes = Some(system.total_memory()).filter(|total| *total > 0)?;
-        let used_bytes = limit_bytes.checked_sub(system.available_memory())?;
+        // It stays 0 if the system does not say, and a machine that runs has never none.
+        let available = Some(system.available_memory()).filter(|bytes| *bytes > 0)?;
+        let used_bytes = limit_bytes.checked_sub(available)?;
         Some(MemoryUse {
             scope: MemoryScope::Machine,
             limit_bytes,
