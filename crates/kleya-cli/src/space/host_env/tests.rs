@@ -121,13 +121,6 @@ fn a_choice_is_silent_and_a_doubt_is_told() {
     let (set, notes) = decide(DIR, &both(), &variables(&[]), &found);
     assert_eq!(set.keys().copied().collect::<Vec<_>>(), [HOST_DIR]);
     assert_eq!(notes, ["uv keeps its files in the mount: why"]);
-
-    let free = seen(Finding::Free, Finding::Free);
-    let (set, notes) = decide("/a:b", &both(), &variables(&[]), &free);
-    assert!(!set.contains_key(CONFIG_DIRS));
-    assert!(set.contains_key(PNPM_STORE_DIR));
-    assert_eq!(notes.len(), 1);
-    assert!(notes[0].contains("colon"));
 }
 
 #[test]

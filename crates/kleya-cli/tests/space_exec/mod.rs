@@ -3,11 +3,18 @@
 use super::{kleya_bin, on_terminal::OnTerminal, setup_env_dir};
 use kleya_core::CapabilityName;
 use kleya_ipc::{capability_socket_path, read_frame, write_frame, PrivateUnixListener};
+use nix::{
+    sys::signal::{kill, Signal},
+    unistd::Pid,
+};
 use space_core::model::{
-    LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceLeaseState,
+    HostFilesPlace, HostFilesTool, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+    WorkspaceLeaseState,
 };
 use std::{
     collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt as _,
     path::PathBuf,
     process::{Output, Stdio},
     sync::{Arc, Mutex},
@@ -44,6 +51,8 @@ struct Host {
     refusal: Option<&'static str>,
     /// Whether the daemon is from before host files.
     is_before_host_files: bool,
+    /// Directory that it gives for host files.
+    host_files: Option<PathBuf>,
 }
 
 impl Host {
@@ -61,6 +70,7 @@ impl Host {
             modes: Arc::default(),
             refusal: None,
             is_before_host_files: false,
+            host_files: None,
         }
     }
 
@@ -76,6 +86,12 @@ impl Host {
         env.extend(self.synced.clone());
         let refusal = self.refusal;
         let is_before_host_files = self.is_before_host_files;
+        let host_files = self.host_files.as_ref().map(|path| HostFilesPlace {
+            path: Some(path.display().to_string()),
+            tools: [HostFilesTool::Pnpm, HostFilesTool::Uv].into(),
+            created: false,
+            error: None,
+        });
         tokio::spawn(async move {
             loop {
                 let mut stream = listener.accept().await;
@@ -95,7 +111,7 @@ impl Host {
                         None => SpaceIpcResponse::ExecEnv {
                             env: env.clone(),
                             mountpoint: mountpoint.clone(),
-                            host_files: None,
+                            host_files: host_files.clone(),
                         },
                         Some(reason) => SpaceIpcResponse::Error {
                             code: SpaceIpcErrorCode::Invalid,
@@ -302,6 +318,36 @@ async fn a_daemon_from_before_host_files_still_starts_programs() {
     ];
     let (code, _, stderr) = output(host.space(&args)).await;
     assert_eq!((code, &*stderr), (Some(0), ""));
+    daemon.abort();
+}
+
+/// An interrupt also ends the programs of the look, which must not count as an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_before_the_program_runs_starts_nothing() {
+    let mut host = Host::new(WorkspaceLeaseState::Held);
+    host.host_files = Some(host.tmp.path().join("files"));
+    let daemon = host.serve();
+    let (bin, asked) = (host.tmp.path().join("tools"), host.tmp.path().join("asked"));
+    fs::create_dir(&bin).unwrap();
+    let uv = format!("#!/bin/sh\ntouch '{}'\nexec sleep 9\n", asked.display());
+    fs::write(bin.join("uv"), uv).unwrap();
+    fs::set_permissions(bin.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = host.exec("echo runs");
+    let path = std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap();
+    let child = command.env("PATH", path).spawn().unwrap();
+    let until_asked = async {
+        while !asked.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(PATIENCE, until_asked).await.unwrap();
+    let begun = std::time::Instant::now();
+    let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+    kill(pid, Signal::SIGINT).unwrap();
+    let ended = timeout(PATIENCE, child.wait_with_output()).await.unwrap();
+    let ended = ended.unwrap();
+    assert_eq!((ended.status.code(), &*ended.stdout), (Some(10), &b""[..]));
+    assert!(begun.elapsed() < Duration::from_secs(8), "it did not wait");
     daemon.abort();
 }
 

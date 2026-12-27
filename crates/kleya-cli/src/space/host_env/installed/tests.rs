@@ -210,6 +210,41 @@ fn a_store_that_another_project_has_filled_again_does_not_hide_dead_links() {
     assert_eq!(state(), State::Dead);
 }
 
+/// The packages of a scope have a directory of their own.
+#[test]
+fn a_dead_link_is_also_found_in_a_scope() {
+    let project = Project::new();
+    let host = project.host.join("kleya/workspaces/ab/main");
+    let store = host.join("pnpm/v11");
+    fs::create_dir_all(&store).unwrap();
+    project.modules("", &format!(r#"{{"storeDir": "{}"}}"#, store.display()));
+    let scope = project.root.join("node_modules/@scope");
+    fs::create_dir(&scope).unwrap();
+    symlink(store.join("links/@scope/x"), scope.join("x")).unwrap();
+    assert_eq!(state_of_pnpm(&project.root, &host), State::Dead);
+    fs::create_dir_all(store.join("links/@scope/x")).unwrap();
+    assert_eq!(state_of_pnpm(&project.root, &host), State::Fine);
+}
+
+/// With `nodeLinker: hoisted` they are files in the mount, and work without the store.
+#[test]
+fn packages_that_are_no_links_are_not_gone_with_the_store() {
+    let project = Project::new();
+    let store = project.host.join("pnpm/v11");
+    let record = |linker: &str, store: &Path| {
+        let store = store.display();
+        let text = format!(
+            r#"{{"nodeLinker": "{linker}", "storeDir": "{store}",
+                "virtualStoreDir": "../../host/pnpm/v11/links"}}"#
+        );
+        project.modules("", &text);
+        state_of_pnpm(&project.root, &project.host)
+    };
+    assert_eq!(record("isolated", &store), State::Dead);
+    assert_eq!(record("hoisted", &store), State::Fine);
+    assert_eq!(record("hoisted", Path::new("/x")), State::InMount);
+}
+
 #[test]
 fn the_record_of_a_large_project_is_read() {
     let project = Project::new();

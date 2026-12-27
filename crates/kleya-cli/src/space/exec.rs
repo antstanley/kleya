@@ -25,6 +25,7 @@ use std::{
     process::ExitStatus, time::Duration,
 };
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 const LEASE_POLL: Duration = Duration::from_secs(EXEC_LEASE_POLL_SECONDS);
 const STOP_GRACE: Duration = Duration::from_secs(EXEC_STOP_GRACE_SECONDS);
@@ -111,16 +112,26 @@ pub(super) async fn run_space_exec(
     command: &[String],
     is_watched: bool,
     has_host_files: bool,
+    cancel: &CancellationToken,
 ) -> Result<i32> {
     let target = Target {
         space: parse_space_name(name)?,
         workspace: parse_ws_name(ws)?,
         has_host_files,
     };
-    let command = target.command(command).await?;
-    if let Some(lost) = target.lost().await {
-        return Err(target.refusal(lost, "not started"));
-    }
+    let ready = async {
+        let command = target.command(command).await?;
+        match target.lost().await {
+            Some(lost) => Err(target.refusal(lost, "not started")),
+            None => Ok(command),
+        }
+    };
+    // Once the program runs, an interrupt is a matter between it and the terminal.
+    let command = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        command = ready => command?,
+    };
     if is_watched {
         return target.watch(command).await;
     }

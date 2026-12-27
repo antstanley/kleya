@@ -6,7 +6,7 @@ use super::{
     config_dir, config_dirs,
     installed::{self, Moves},
     settings::{self, Environment, Said},
-    Site, Variables,
+    Site, Variables, CONFIG_DIRS,
 };
 use crate::library::mounts;
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
@@ -46,6 +46,10 @@ const UV_IN_CONFIG: &str = "uv/uv.toml";
 const PNPM_SETTINGS: &str = "pnpm-workspace.yaml";
 const UV_SETTINGS: &str = "uv.toml";
 const UV_PROJECT: &str = "pyproject.toml";
+/// Links that lead from one to another before a program, as Linux allows.
+const LINKS_MAX: usize = 40;
+/// Directory with the host files of all Spaces. A project decides what is installed there.
+const HOST_FILES: &str = "kleya/workspaces";
 /// Where programs are started for a look. One that chooses among several versions of a tool can
 /// take the choice, and even a path, from a file in the current directory, so that must not be in
 /// the project.
@@ -207,29 +211,51 @@ async fn in_time<T>(looking: impl Future<Output = T>, late: impl FnOnce() -> T) 
 struct Programs {
     /// Those that may be started, in their order.
     trusted: Vec<PathBuf>,
-    /// One that may not, because another host can have put it there.
+    /// One that may not, because another host or the project can have put it there.
     refused: Option<PathBuf>,
 }
 
 /// Find the programs called `name`. A relative directory of `path` is one below `current`, and
-/// `spaces` are where Spaces are mounted.
-fn programs(name: &str, path: &OsStr, current: &Path, spaces: &[PathBuf]) -> Programs {
+/// `places` are those from which nothing is started.
+fn programs(name: &str, path: &OsStr, current: &Path, places: &[PathBuf]) -> Programs {
     let mut found = Programs::default();
-    let in_space = |path: &Path| spaces.iter().any(|mount| mounts::is_below(path, mount));
     for dir in std::env::split_paths(path) {
         let program = current.join(&dir).join(name);
         if !is_program(&program) {
             continue;
         }
-        let real = std::fs::canonicalize(&program);
-        let is_trusted = dir.is_absolute() && real.is_ok_and(|real| !in_space(&real));
-        if is_trusted {
+        if dir.is_absolute() && is_apart(&program, places) {
             found.trusted.push(program);
         } else {
             found.refused = Some(program);
         }
     }
     found
+}
+
+/// Whether `program` is outside of `places`, and so is each link on the way to it: whoever can
+/// write one there chooses what is started.
+fn is_apart(program: &Path, places: &[PathBuf]) -> bool {
+    let is_in = |path: &Path| places.iter().any(|place| mounts::is_below(path, place));
+    let mut path = program.to_path_buf();
+    for _ in 0..LINKS_MAX {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let Ok(real_dir) = std::fs::canonicalize(dir) else {
+            return false;
+        };
+        let real = real_dir.join(name);
+        if is_in(&path) || is_in(&real) {
+            return false;
+        }
+        match std::fs::read_link(&real) {
+            Ok(target) => path = real_dir.join(target),
+            // It is no link.
+            Err(err) => return err.kind() == io::ErrorKind::InvalidInput,
+        }
+    }
+    false
 }
 
 fn is_program(path: &Path) -> bool {
@@ -303,11 +329,14 @@ impl Look {
         let this = Arc::new(self);
         let path = this.variable("PATH").cloned().unwrap_or_default();
         let (current, mountpoint) = (this.start.clone(), this.mountpoint.clone());
+        let mut above = host.ancestors();
+        let installed = above.find(|dir| dir.ends_with(HOST_FILES)).unwrap_or(&host);
+        let installed = installed.to_path_buf();
         let found = on_thread(move || {
             // Without a list of the mounts nothing is known to be safe.
-            let mut spaces = mounts::of_spaces().map_err(|err| err.to_string())?;
-            spaces.push(mountpoint);
-            let find = |name: &str| programs(name, &path, &current, &spaces);
+            let mut places = mounts::of_spaces().map_err(|err| err.to_string())?;
+            places.extend([mountpoint, installed]);
+            let find = |name: &str| programs(name, &path, &current, &places);
             Ok::<_, String>([find("git"), find("jj"), find("uv")])
         });
         let [git, jj, uv] = match found.await {
@@ -337,7 +366,7 @@ impl Look {
     async fn versions(&self, programs: Programs) -> Finding {
         if let Some(refused) = programs.refused {
             return Finding::Doubt(format!(
-                "PATH has '{}', which another host can have put there",
+                "PATH has '{}', which another host or the project can have put there",
                 refused.display()
             ));
         }
@@ -464,11 +493,17 @@ impl Look {
         if self.has_host_settings() || (versions != Finding::Free && !is_used) {
             return Finding::Choice;
         }
-        let own = config_dir(&host.to_string_lossy()).join(UV_IN_CONFIG);
+        let host = host.to_string_lossy();
+        let own = config_dir(&host).join(UV_IN_CONFIG);
         let mut found = versions.max(self.judge_files(HostFilesTool::Uv, tracked, moves));
         if !own.is_file() {
             // As with a daemon that does not write it yet.
             found = found.max(Finding::Doubt(format!("'{}' is missing", own.display())));
+        }
+        if host.contains(':') {
+            found = found.max(Finding::Doubt(format!(
+                "'{host}' has a colon, which cannot stand in {CONFIG_DIRS}"
+            )));
         }
         let is_on = |name: &str| self.variable(name).is_some_and(|value| is_yes(value));
         moves.keeps_all = self.variable("UV_PROJECT_ENVIRONMENT").is_some()
@@ -517,7 +552,7 @@ impl Look {
                 "the project has more than {HOST_FILES_PROJECT_FILES_MAX} settings files for it"
             ));
         }
-        let own = self.user_file(tool).map(|file| (file, true));
+        let own = self.user_files(tool).into_iter().map(|file| (file, true));
         let files = projects.into_iter().map(|file| (file, false)).chain(own);
         let mut worst = Finding::Free;
         for (file, is_own) in files {
@@ -526,10 +561,11 @@ impl Look {
                 Content::Refused(why) => Finding::Doubt(why),
                 Content::Text(text) => {
                     let said = settings::read(tool, &text, file.ends_with(UV_PROJECT));
+                    let found = finding_of(said.as_ref(), &file);
                     if let Some(said) = said.filter(|_| tool == HostFilesTool::Uv) {
                         note_uv(said, &file, is_own, moves);
                     }
-                    finding_of(said, &file)
+                    found
                 }
             };
             worst = worst.max(found);
@@ -546,24 +582,27 @@ impl Look {
         read(file, is_own)
     }
 
-    /// Where `tool` looks for the settings of the user.
-    fn user_file(&self, tool: HostFilesTool) -> Option<PathBuf> {
+    /// Where a version of `tool` looks for the settings of the user.
+    fn user_files(&self, tool: HostFilesTool) -> Vec<PathBuf> {
         let home = self.variable("HOME").map(PathBuf::from);
         let config = self.variable("XDG_CONFIG_HOME").map(PathBuf::from);
         if tool == HostFilesTool::Uv {
             let config = config.filter(|dir| dir.is_absolute());
-            let dir = config.or_else(|| Some(home?.join(".config")))?;
-            return Some(dir.join(UV_IN_CONFIG));
+            let dir = config.or_else(|| Some(home?.join(".config")));
+            return dir.map(|dir| dir.join(UV_IN_CONFIG)).into_iter().collect();
         }
         let of_system = if cfg!(target_os = "macos") {
             "Library/Preferences/pnpm"
         } else {
             ".config/pnpm"
         };
+        // pnpm 11 and 12.0 do not know this one, and read the other directory.
         let own = self.variable("PNPM_CONFIG_HOME").map(PathBuf::from);
-        let dir = own.or_else(|| config.map(|dir| dir.join("pnpm")));
-        let dir = dir.or_else(|| Some(home?.join(of_system)))?;
-        Some(self.start.join(dir).join("config.yaml"))
+        let dir = config.map(|dir| dir.join("pnpm"));
+        let dir = dir.or_else(|| Some(home?.join(of_system)));
+        let dirs = own.into_iter().chain(dir);
+        dirs.map(|dir| self.start.join(dir).join("config.yaml"))
+            .collect()
     }
 
     /// Whether the host has settings for uv, which would hide those of Kleya or be hidden by them.
@@ -589,6 +628,9 @@ fn note_uv(said: Said, file: &Path, is_own: bool, moves: &mut Moves) {
     if file.ends_with(UV_PROJECT) && !said.is_unmanaged {
         moves.projects.insert(dir.to_path_buf());
     }
+    if let Some(workspace) = said.workspace {
+        moves.workspaces.insert(dir.to_path_buf(), workspace);
+    }
     if let Some(environment) = said.uv {
         let of_dirs: &mut BTreeMap<PathBuf, Environment> = &mut moves.of_dirs;
         // Of both files in a directory, uv reads only `uv.toml`, which comes last.
@@ -597,7 +639,7 @@ fn note_uv(said: Said, file: &Path, is_own: bool, moves: &mut Moves) {
     }
 }
 
-fn finding_of(said: Option<Said>, file: &Path) -> Finding {
+fn finding_of(said: Option<&Said>, file: &Path) -> Finding {
     match said {
         Some(said) if said.is_choice => Finding::Choice,
         Some(_) => Finding::Free,

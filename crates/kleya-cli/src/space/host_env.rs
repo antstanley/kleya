@@ -175,13 +175,7 @@ fn decide(
     let mut set = Edits::new();
     let mut notes = Vec::new();
     for tool in wanted {
-        let mut finding = seen.of(*tool);
-        if *tool == HostFilesTool::Uv && dir.contains(':') {
-            finding = finding.max(look::Finding::Doubt(format!(
-                "'{dir}' has a colon, which cannot stand in {CONFIG_DIRS}"
-            )));
-        }
-        match finding {
+        match seen.of(*tool) {
             look::Finding::Free => {}
             look::Finding::Choice => continue,
             look::Finding::Doubt(why) => {

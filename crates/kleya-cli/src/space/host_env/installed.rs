@@ -3,7 +3,7 @@
 //! pnpm and uv delete what they have installed in another way before, and not every version says
 //! so. A user must hear of it before.
 
-use super::settings::Environment;
+use super::settings::{Environment, Workspace};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,8 +18,11 @@ const RECORD_BYTES_MAX: u64 = 16 * 1024 * 1024;
 /// Directories that a line names.
 const NAMED_MAX: usize = 3;
 
-/// Entries of `node_modules` in which a link to a package is looked for.
+/// Entries of `node_modules`, and of a scope in it, in which a link to a package is looked for.
 const LINKS_MAX: usize = 64;
+
+/// `nodeLinker` with which pnpm copies the packages into `node_modules`.
+const HOISTED: &str = "hoisted";
 
 /// Which tools will install outside the mount.
 #[derive(Debug, Default)]
@@ -28,6 +31,8 @@ pub(super) struct Moves {
     pub(super) uv: bool,
     /// Directories with a project that uv manages.
     pub(super) projects: BTreeSet<PathBuf>,
+    /// The roots of workspaces of uv.
+    pub(super) workspaces: BTreeMap<PathBuf, Workspace>,
     /// What the directories with settings for uv say about environments.
     pub(super) of_dirs: BTreeMap<PathBuf, Environment>,
     /// What the user says, where the project does not.
@@ -37,6 +42,19 @@ pub(super) struct Moves {
 }
 
 impl Moves {
+    /// Whether the project in `place` uses the environment of a root above it, so that uv leaves
+    /// its own alone.
+    fn is_member(&self, place: &Path) -> bool {
+        let mut roots = place.ancestors();
+        let root = roots.find_map(|dir| self.workspaces.get(dir).map(|found| (dir, found)));
+        root.is_some_and(|(dir, workspace)| {
+            // It is the root itself if nothing is left.
+            place
+                .strip_prefix(dir)
+                .is_ok_and(|below| workspace.has(below))
+        })
+    }
+
     /// Whether uv makes the environment of the project in `place` outside.
     fn moves_venv(&self, place: &Path) -> bool {
         // uv takes the settings of the nearest directory that has some, and no others.
@@ -48,6 +66,7 @@ impl Moves {
         self.uv
             && !self.keeps_all
             && self.projects.contains(place)
+            && !self.is_member(place)
             && is_outside.unwrap_or(true)
             && !is_without_cache.unwrap_or(false)
     }
@@ -71,6 +90,8 @@ struct Record {
     store_dir: PathBuf,
     /// Relative to `node_modules`, if on the same disk.
     virtual_store_dir: PathBuf,
+    /// `isolated` with links to the packages, or `hoisted` with the packages themselves.
+    node_linker: String,
 }
 
 /// What pnpm says about `modules`. `None` if it has not made it, or if the record cannot be read.
@@ -109,8 +130,20 @@ fn has_dead_link(modules: &Path, own: &Path) -> bool {
     let Some(end) = end.to_str().filter(|end| !end.is_empty()) else {
         return false;
     };
-    let entries = fs::read_dir(modules).into_iter().flatten().flatten();
-    let links = entries.take(LINKS_MAX).map(|entry| entry.path());
+    let below = |dir: &Path| {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.take(LINKS_MAX).map(|entry| entry.path())
+    };
+    let is_scope = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.as_encoded_bytes().starts_with(b"@")
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    };
+    // The packages of a scope have a directory of their own.
+    let links = below(modules).flat_map(|path| {
+        let in_scope = is_scope(&path).then(|| below(&path));
+        in_scope.into_iter().flatten().chain([path])
+    });
     let mut links = links.filter(|link| {
         let target = fs::read_link(link).ok();
         target.is_some_and(|target| target.to_string_lossy().contains(end))
@@ -128,6 +161,9 @@ fn state_of_pnpm(place: &Path, host: &Path) -> State {
     let is_in_modules = matches!(packages.components().next(), Some(Component::Normal(_)));
     if !is_plainly_below(&record.store_dir, &own) || is_in_modules {
         State::InMount
+    } else if record.node_linker == HOISTED {
+        // The packages themselves are in the mount, and need no store.
+        State::Fine
     } else if !record.store_dir.exists() || has_dead_link(&modules, &own) {
         State::Dead
     } else {

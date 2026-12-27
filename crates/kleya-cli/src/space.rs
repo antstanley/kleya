@@ -175,7 +175,7 @@ pub async fn run_space(
             no_watch,
             no_host_files,
             argv,
-        } => exec::run_space_exec(&name, &ws, &argv, !no_watch, !no_host_files).await,
+        } => exec::run_space_exec(&name, &ws, &argv, !no_watch, !no_host_files, cancel).await,
         SpaceCommand::Gc { name, dry_run } => {
             place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
             run_space_gc(cfg, &name, dry_run, cancel).await

@@ -153,8 +153,45 @@ async fn the_settings_of_the_user_count_where_the_tool_looks_for_them() {
     let own = host.home.join("own");
     host.look
         .variables
-        .insert("PNPM_CONFIG_HOME".into(), own.into());
+        .insert("PNPM_CONFIG_HOME".into(), own.clone().into());
+    // pnpm 11 and 12.0 still read the other one.
+    assert_eq!(host.both().await, (Finding::Choice, Finding::Free));
+    fs::remove_file(other.join("pnpm/config.yaml")).unwrap();
     assert_eq!(host.both().await, (Finding::Free, Finding::Free));
+    put(&own.join("config.yaml"), "storeDir: /x");
+    assert_eq!(host.both().await, (Finding::Choice, Finding::Free));
+}
+
+/// Then `exec` sets nothing for uv, which so deletes nothing.
+#[tokio::test]
+async fn a_directory_with_a_colon_is_a_doubt_and_no_deletion_is_told() {
+    let host = Host::new();
+    host.track("pyproject.toml", "[project]");
+    put(&host.root.join(".venv/pyvenv.cfg"), "");
+    assert_eq!(host.look().await.installed.len(), 1);
+    let cache = host.home.join("a:b");
+    put(&cache.join("config/uv/uv.toml"), "");
+    let look = host.look.clone();
+    let seen = look.start([HostFilesTool::Uv].into(), cache.to_str().unwrap());
+    let seen = seen.await;
+    assert!(is_doubt(&seen.uv, "has a colon"), "{seen:?}");
+    assert_eq!(seen.installed, [""; 0]);
+}
+
+#[tokio::test]
+async fn an_environment_of_a_member_is_not_told_as_uv_uses_that_of_the_root() {
+    let host = Host::new();
+    for dir in ["", "web/", "own/"] {
+        put(&host.root.join(dir).join(".venv/pyvenv.cfg"), "");
+    }
+    let root = "[tool.uv.workspace]\nmembers = ['web', 'own']";
+    host.track("pyproject.toml", root);
+    host.track("web/pyproject.toml", "[project]");
+    host.track("own/pyproject.toml", "[tool.uv.workspace]");
+    let told = host.look().await.installed;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let named = "'.venv', 'own/.venv' is in the mount";
+    assert!(told[0].starts_with(named), "{told:?}");
 }
 
 #[tokio::test]
@@ -299,6 +336,20 @@ fn no_program_comes_from_a_place_that_another_host_can_write() {
     fs::create_dir(&linked).unwrap();
     symlink(host.root.join("bin/uv"), linked.join("uv")).unwrap();
     assert_eq!(find(&[&linked]).refused, Some(linked.join("uv")));
+    // One that leads out again, which another host can lead elsewhere.
+    fs::remove_file(host.root.join("bin/uv")).unwrap();
+    symlink(bin.join("uv"), host.root.join("bin/uv")).unwrap();
+    for dir in [&host.root.join("bin"), &linked] {
+        let found = find(&[dir]);
+        assert_eq!(found.trusted, [""; 0].map(PathBuf::from), "{dir:?}");
+        assert_eq!(found.refused, Some(dir.join("uv")));
+    }
+    // Links of the host itself are as good as a program.
+    let chain = host.home.join("chain");
+    fs::create_dir(&chain).unwrap();
+    symlink("../bin/uv", chain.join("next")).unwrap();
+    symlink("next", chain.join("uv")).unwrap();
+    assert_eq!(find(&[&chain]), trusted(&chain));
     // What cannot be started is no program.
     put(&host.home.join("plain/uv"), "");
     assert_eq!(find(&[&host.home.join("plain")]), Programs::default());
@@ -322,9 +373,34 @@ async fn a_program_of_the_project_leaves_only_uv_alone() {
     let (pnpm, uv) = host.both().await;
     assert_eq!(pnpm, Finding::Free);
     assert!(
-        is_doubt(&uv, "which another host can have put there"),
+        is_doubt(&uv, "which another host or the project can have put there"),
         "{uv:?}"
     );
+}
+
+/// An environment that uv has made outside the mount has what the project names.
+#[tokio::test]
+async fn a_program_that_a_project_has_installed_outside_is_not_started() {
+    let mut host = Host::new();
+    host.track("pyproject.toml", "");
+    let files = host.home.join("kleya/workspaces/ab");
+    let started = host.home.join("started");
+    let bin = files.join("other/uv/environments-v2/x/bin");
+    let text = format!("touch '{}'; echo uv 0.14.0", started.display());
+    script(&bin.join("uv"), &text);
+    script(&bin.join("git"), &text);
+    let path = host.look.variables[OsStr::new("PATH")].clone();
+    let dirs = [bin].into_iter().chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(dirs).unwrap();
+    host.look.variables.insert("PATH".into(), path);
+    let own = files.join("main");
+    put(&own.join("config/uv/uv.toml"), "");
+    let wanted = [HostFilesTool::Pnpm, HostFilesTool::Uv];
+    let look = host.look.clone();
+    let seen = look.start(wanted.into(), own.to_str().unwrap()).await;
+    assert_eq!(seen.pnpm, Finding::Free);
+    assert!(is_doubt(&seen.uv, "or the project can have put there"));
+    assert!(!started.exists());
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! What a settings file of pnpm or uv says about where packages go.
 
 use space_core::model::HostFilesTool;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 /// Settings of pnpm that decide where packages go, without hyphens and in lower case.
 const PNPM_CHOICES: [&str; 6] = [
@@ -20,7 +20,7 @@ const UV_CACHE: &str = "cache-dir";
 pub(super) const UV_FEATURE: &str = "centralized-project-envs";
 
 /// What a file says.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Said {
     /// It decides where packages go, so Kleya must not.
     pub(super) is_choice: bool,
@@ -29,6 +29,77 @@ pub(super) struct Said {
     pub(super) uv: Option<Environment>,
     /// The project says that uv does not manage it.
     pub(super) is_unmanaged: bool,
+    /// The project is the root of a workspace of uv.
+    pub(super) workspace: Option<Workspace>,
+}
+
+/// The projects that share the environment of a root, as patterns for paths from there on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Workspace {
+    members: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl Workspace {
+    fn of(settings: &toml::Table) -> Option<Self> {
+        let workspace = settings.get("workspace")?;
+        let patterns = |name: &str| -> Vec<String> {
+            let list = workspace.get(name).and_then(toml::Value::as_array);
+            let list = list.into_iter().flatten().filter_map(toml::Value::as_str);
+            list.map(str::to_owned).collect()
+        };
+        Some(Self {
+            members: patterns("members"),
+            exclude: patterns("exclude"),
+        })
+    }
+
+    /// Whether the project in `dir`, a path from the root on, is surely a member.
+    ///
+    /// Versions of uv differ about `*` and a `/`. The narrow meaning counts for members and the
+    /// wide one for what is excluded, so that a deletion is rather told once too often.
+    pub(super) fn has(&self, dir: &Path) -> bool {
+        let Some(dir) = dir.to_str().filter(|dir| !dir.is_empty()) else {
+            return false;
+        };
+        let is_any = |patterns: &[String], is_wide| {
+            let mut patterns = patterns.iter();
+            patterns.any(|pattern| is_match(pattern, dir, is_wide))
+        };
+        is_any(&self.members, false) && !is_any(&self.exclude, true)
+    }
+}
+
+/// Whether `pattern` fits `path`. Its `*` stands for a `/` too if `is_wide`. Sets of characters
+/// are not known: a member is then none, and an excluded directory is one.
+fn is_match(pattern: &str, path: &str, is_wide: bool) -> bool {
+    if pattern.contains('[') {
+        return is_wide;
+    }
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    let pattern = pattern.trim_end_matches('/').as_bytes();
+    let path = path.as_bytes();
+    let (mut at, mut from) = (0, 0);
+    // Where to go on with one more byte for the last `*`.
+    let mut retry = None;
+    while from < path.len() {
+        match pattern.get(at) {
+            Some(b'*') => {
+                retry = Some((at + 1, from));
+                at += 1;
+            }
+            Some(b'?') if path[from] != b'/' => (at, from) = (at + 1, from + 1),
+            Some(byte) if *byte == path[from] => (at, from) = (at + 1, from + 1),
+            _ => match retry {
+                Some((after, taken)) if is_wide || path[taken] != b'/' => {
+                    retry = Some((after, taken + 1));
+                    (at, from) = (after, taken + 1);
+                }
+                _ => return false,
+            },
+        }
+    }
+    pattern[at..].iter().all(|byte| *byte == b'*')
 }
 
 /// Settings that decide where uv makes the environment. What one file leaves open, the next one
@@ -85,6 +156,7 @@ fn uv(text: &str, is_project: bool) -> Option<Said> {
         is_choice: settings.contains_key(UV_CACHE),
         uv: Some(environment),
         is_unmanaged: is_project && is("managed") == Some(false),
+        workspace: Workspace::of(settings).filter(|_| is_project),
     })
 }
 
@@ -206,5 +278,71 @@ mod tests {
         assert_eq!(cache("[tool.uv]\nno-cache = false"), Some(false));
         assert!(project("[tool.uv]\nmanaged = false").is_unmanaged);
         assert!(!project("[tool.uv]\nmanaged = true").is_unmanaged);
+    }
+
+    /// Each was tried with uv 0.11.25 and 0.14.0. They differ for `*` and `p/a`.
+    #[test]
+    fn a_member_of_a_workspace_is_one_as_uv_finds_them() {
+        let has = |members: &str, exclude: &str, dir: &str| {
+            let text =
+                format!("[tool.uv.workspace]\nmembers = ['{members}']\nexclude = ['{exclude}']");
+            let said = read(HostFilesTool::Uv, &text, true).unwrap();
+            said.workspace.unwrap().has(Path::new(dir))
+        };
+        for (members, dir) in [
+            ("a", "a"),
+            ("./a", "a"),
+            ("a/", "a"),
+            ("p/*", "p/a"),
+            ("p/*-x", "p/a-b-x"),
+            ("p/?", "p/a"),
+            ("*", ".a"),
+        ] {
+            assert!(has(members, "", dir), "{members} {dir}");
+        }
+        for (members, exclude, dir) in [
+            ("c*", "", "b"),
+            ("a", "", "ab"),
+            ("ab", "", "a"),
+            ("*", "", "p/a"),
+            ("p?a", "", "p/a"),
+            ("p/*", "p/a", "p/a"),
+            ("p/x/*", "p/*", "p/x/a"),
+            ("p/[ab]", "", "p/a"),
+            ("p/*", "p/[ab]", "p/a"),
+            ("*", "", ""),
+        ] {
+            assert!(!has(members, exclude, dir), "{members} {exclude} {dir}");
+        }
+        let none = read(HostFilesTool::Uv, "[tool.uv.workspace]", true).unwrap();
+        assert!(!none.workspace.unwrap().has(Path::new("a")));
+        // `uv.toml` cannot make a workspace.
+        let other = read(HostFilesTool::Uv, "workspace = {members = ['a']}", false);
+        assert_eq!(other.unwrap().workspace, None);
+    }
+
+    /// These files come from other hosts, and an overflow of the stack would end `kleya`.
+    #[test]
+    fn a_file_with_very_deep_values_is_refused_and_ends_nothing() {
+        let deep = space_core::limits::HOST_FILES_SETTINGS_BYTES_MAX / 4;
+        let keys = format!("{}a = 1", "a.".repeat(deep));
+        let header = format!("[{}a]", "a.".repeat(deep));
+        let list = format!("a = {}", "[".repeat(deep));
+        let closed = format!("a = {}{}", "[".repeat(deep), "]".repeat(deep));
+        let table = format!("a = {}", "{a=".repeat(deep));
+        for text in [&keys, &header, &list, &closed, &table] {
+            for is_project in [false, true] {
+                let _ = read(HostFilesTool::Uv, text, is_project);
+            }
+        }
+        for text in [
+            format!("a: {}", "[".repeat(deep)),
+            format!("a: {}{}", "[".repeat(deep), "]".repeat(deep)),
+            format!("a: {}", "{a: ".repeat(deep)),
+            format!("a:\n{}", " - ".repeat(deep)),
+            format!("a: {}", "- ".repeat(deep)),
+        ] {
+            let _ = read(HostFilesTool::Pnpm, &text, false);
+        }
     }
 }
