@@ -102,7 +102,7 @@ python_version = "3.12"               # Python version installed in bootstrap; d
 ### Runtime override precedence
 
 - **Compute provider:** `--provider <name>` → `KLEYA_PROVIDER` → `default_provider` in config.
-- **Region & profile:** `--region` / `KLEYA_REGION` and `--profile` / `KLEYA_PROFILE` override `region` and `profile` inside `[providers.<name>]` before forwarding `provider_config` to `kleya-node-<provider>`.
+- **Region & profile:** `--region` / `KLEYA_REGION` and `--profile` / `KLEYA_PROFILE` override `region` and `profile` inside `[providers.<name>]` before forwarding `provider_config` to `kleya-node-<provider>`. They also count for a command such as `kleya node exec` that has to pair a launched Node first.
 - **AWS custom endpoint:** `providers.aws.endpoint_url` takes precedence over `KLEYA_AWS_ENDPOINT_URL`.
 
 ## Per-Space configuration (`~/.config/kleya/spaces/<name>.json`)

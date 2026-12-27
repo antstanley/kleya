@@ -54,8 +54,7 @@ pub async fn run(
     let spec = SetupSpec::setup(pin, args.backends.clone());
     spec.validate()?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let (region, profile) = (cli.region.as_deref(), cli.profile.as_deref());
-    let pcfg = build_provider_config(cfg, &provider, region, profile);
+    let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let planned = client.setup_plan(spec, pcfg, cancel).await;
     let plan = planned.map_err(|err| interrupted(err, &provider))?;

@@ -210,12 +210,7 @@ pub async fn run_list(
 ) -> Result<i32> {
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(
-        cfg,
-        &provider,
-        cli.region.as_deref(),
-        cli.profile.as_deref(),
-    );
+    let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let nodes = client.list(None, pcfg, cancel).await?;
     let _ = client.shutdown().await;
@@ -276,12 +271,7 @@ pub async fn run_launch(
     validate_launch_flags(args)?;
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(
-        cfg,
-        &provider,
-        cli.region.as_deref(),
-        cli.profile.as_deref(),
-    );
+    let pcfg = build_provider_config(cfg, &provider);
 
     let machine_bytes = match &args.machine {
         Some(path) => {
@@ -1769,12 +1759,7 @@ async fn resolve_known_binding(
     }
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(
-        cfg,
-        &provider,
-        cli.region.as_deref(),
-        cli.profile.as_deref(),
-    );
+    let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider, &binary)?;
     let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
