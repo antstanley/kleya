@@ -1,7 +1,7 @@
 //! Unified CLI command dispatcher with zero-provider bypass guarantees.
 
 use clap::CommandFactory as _;
-use kleya_core::{Config, Error, ParsedConfig, Result};
+use kleya_core::{Config, Error, ParsedConfig, ProviderOverrides, Result};
 use nix::{
     errno::Errno,
     sys::{
@@ -112,7 +112,12 @@ fn config_for(cli: &Cli) -> Result<ParsedConfig> {
     {
         return Config::default().parse();
     }
-    config_loader::load(cli.config.as_deref())
+    let mut cfg = config_loader::load(cli.config.as_deref())?;
+    cfg.provider_overrides = ProviderOverrides {
+        region: cli.region.clone(),
+        profile: cli.profile.clone(),
+    };
+    Ok(cfg)
 }
 
 /// Ask `question`, which defaults to no.

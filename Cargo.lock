@@ -2780,11 +2780,13 @@ version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-ec2",
  "aws-sdk-iam",
  "aws-sdk-kms",
  "aws-sdk-ssm",
  "aws-sdk-sts",
+ "aws-smithy-async",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "aws-types",
