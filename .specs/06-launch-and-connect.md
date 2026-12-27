@@ -65,7 +65,7 @@ using the Library 'team', which is default_library in /home/me/.config/kleya/con
     kleya library attach team --node dev
   ```
 
-- **Commands to copy.** Each command that a launch names for a step that it left out can be pasted into a shell, whatever names and paths have in them. It has the `--config`, `--profile` and `--region` of the launch, because a Node that is not paired yet is paired with these. `--config` is left out for the file that `kleya` finds by itself. This also holds for the commands that go on [without the secrets](#launch--connect-chaining).
+- **Commands to copy.** Each command that a launch names for a step that it left out can be pasted into a shell, whatever names and paths have in them. It has the `--config`, `--profile` and `--region` of the launch, because a Node that is not paired yet is paired with these. Each of the commands does that first, also `kleya space attach`, which signs a grant only for the endpoint that was paired. `--config` is left out for the file that `kleya` finds by itself. This also holds for the commands that go on [without the secrets](#launch--connect-chaining).
 
 ---
 

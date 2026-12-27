@@ -4,7 +4,9 @@ use super::{revoke, Bench, Machine, Out, ROTATE};
 use crate::bench::{finish, Member, DAY};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_cli::bus::LOCAL_REVISION;
-use kleya_core::{Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint};
+use kleya_core::{
+    remote::Enrollment, Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint,
+};
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
     BusResponse, CoreErrorCode, CoreFrame, HostBindingState, PrivateUnixListener, StreamClaimToken,
@@ -17,7 +19,7 @@ use space_core::model::{
     SpaceIpcResponse, SpaceName, StorePlaceState, WorkspaceName,
 };
 use space_core::ports::Clock as _;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fs::Permissions, os::unix::fs::PermissionsExt as _, sync::Arc};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn refused() -> SpaceIpcResponse {
@@ -378,6 +380,8 @@ pub struct FakeNode {
     pub started: CoreFrame,
     /// Its answers when it is asked for the status, the last of them again and again.
     pub statuses: Vec<BusResponse>,
+    /// Whether it is no longer ready after its launch has once been told that it is.
+    pub gets_busy: bool,
 }
 
 /// What a [`FakeNode`] was asked, in order, and what it was given.
@@ -394,6 +398,7 @@ impl FakeNode {
         Self {
             started: CoreFrame::Ok,
             statuses: vec![status],
+            gets_busy: false,
         }
     }
 
@@ -469,6 +474,23 @@ impl FakeNode {
         self.serve(machine, member, Some(streams), &args).await
     }
 
+    /// Run `kleya <args>`, for which `box-2` was launched with `member` on it and nobody has
+    /// reached it yet.
+    async fn run_unpaired(self, bench: &Bench, member: &Member, args: &[&str]) -> (Out, Asked) {
+        let machine = &bench.machine;
+        machine.bind("box-2", member, HostBindingState::Paired);
+        let mut binding = machine.bindings().resolve("box-2").unwrap().unwrap();
+        binding.state = HostBindingState::Pending;
+        binding.enrollment = Enrollment::Secret;
+        binding.delivery_key = Some("key".into());
+        (binding.node_endpoint, binding.node_pqc) = (None, None);
+        binding.pairing_key = None;
+        machine.bindings().save(&binding, None).unwrap();
+        let streams = machine.path("run").join(KLEYAD_STREAMS_SOCKET_NAME);
+        let streams = PrivateUnixListener::bind(streams).unwrap();
+        self.serve(machine, member, Some(streams), args).await
+    }
+
     /// Be the local `kleyad` while `kleya <args>` runs. With `streams`, the Node is a new one.
     async fn serve(
         mut self,
@@ -479,6 +501,7 @@ impl FakeNode {
     ) -> (Out, Asked) {
         let listener = PrivateUnixListener::bind(machine.path("run").join(KLEYAD_SOCKET_NAME));
         let (listener, mut asked) = (listener.unwrap(), Asked::default());
+        let mut readiness = NodeFrame::ready();
         let kleyad = async {
             loop {
                 let mut stream = listener.accept().await;
@@ -488,7 +511,10 @@ impl FakeNode {
                         let answer = answer_launch(member, request);
                         write_frame(&mut stream, &answer).await.unwrap();
                         if matches!(answer, BusResponse::StreamReady { .. }) {
-                            say_ready(streams).await;
+                            say_readiness(streams, &readiness).await;
+                            if self.gets_busy {
+                                readiness = NodeFrame::not_ready("it is busy".into(), false);
+                            }
                         }
                         continue;
                     }
@@ -582,7 +608,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
 }
 
 /// Be the `kleya-noded` that is asked whether its Node is ready.
-async fn say_ready(streams: &PrivateUnixListener) {
+async fn say_readiness(streams: &PrivateUnixListener, answer: &NodeFrame) {
     let mut stream = streams.accept().await;
     let mut token = [0; 32];
     stream.read_exact(&mut token).await.unwrap();
@@ -597,8 +623,7 @@ async fn say_ready(streams: &PrivateUnixListener) {
     assert_eq!(revision, LOCAL_REVISION.as_bytes());
     let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
     assert!(matches!(asked, NodeFrame::Check));
-    let ready = NodeFrame::ready();
-    write_frame(&mut stream, &ready).await.unwrap();
+    write_frame(&mut stream, answer).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -646,4 +671,63 @@ async fn a_node_that_cannot_mount_is_attached_as_before() {
         .run(&bench, &alice, &args)
         .await;
     assert_eq!((out.exits(0).code, asked.grants.len()), (Some(0), 1));
+}
+
+/// A launch that was interrupted early names this command for a Node that is not paired yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_is_paired_before_it_gets_its_first_grant() {
+    let args = [
+        "space", "attach", "alpha", "--node", "box-2", "--ws", "main",
+    ];
+    let bench = Bench::new().await;
+    let alice = bench.member().await;
+    let node = FakeNode::new(not_attached());
+    let (out, asked) = node.run_unpaired(&bench, &alice, &args).await;
+    assert_eq!((out.exits(0).code, asked.grants.len()), (Some(0), 1));
+    // Before, each request paired anew, and nobody compared the endpoint that gets the grant.
+    let binding = bench.machine.bindings().resolve("box-2").unwrap().unwrap();
+    assert_eq!(binding.state, HostBindingState::Paired);
+    let endpoint = binding.node_endpoint.unwrap();
+    assert_eq!(endpoint.as_str(), alice.endpoint.to_hex());
+}
+
+/// The Space comes first. If it fails, all else is left out too, and if not, it is not named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_names_the_steps_after_the_last_one_that_was_done() {
+    let library = "version = 1\nname = \"team\"\n[mcp.docs]\nurl = \"https://example.com\"\n";
+    for has_space in [false, true] {
+        let bench = Bench::new().await;
+        let alice = bench.member().await;
+        let (team, machine) = (bench.machine.path("team"), bench.machine.path("m.json"));
+        std::fs::create_dir(&team).unwrap();
+        std::fs::write(team.join("library.toml"), library).unwrap();
+        for (path, mode) in [(team.clone(), 0o700), (team.join("library.toml"), 0o600)] {
+            std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        }
+        std::fs::write(&machine, r#"{"version":1}"#).unwrap();
+        let mut node = FakeNode::new(not_attached());
+        node.gets_busy = true;
+        if !has_space {
+            node.started = CoreFrame::Error {
+                code: CoreErrorCode::Io,
+                reason: "no unit".into(),
+            };
+        }
+        let (team, machine) = (team.to_str().unwrap(), machine.to_str().unwrap());
+        let space = ["--space", "alpha", "--ws", "agent-1"];
+        let flags = [&space[..], &["--machine", machine, "--library", team]].concat();
+        let (out, asked) = node.launch(&bench, &alice, &flags).await;
+        let out = out.exits(if has_space { 8 } else { 74 });
+        assert_eq!(asked.grants.len(), usize::from(has_space));
+        let config = bench.machine.path("config.toml");
+        let kleya = format!("  kleya --config {}", config.display());
+        let lines = out.stderr.lines();
+        let named: Vec<_> = lines.filter(|line| line.starts_with("  kleya")).collect();
+        let expected = [
+            format!("{kleya} space attach alpha --node box-2 --ws agent-1"),
+            format!("{kleya} node configure box-2 {machine}"),
+            format!("{kleya} library attach {team} --node box-2"),
+        ];
+        assert_eq!(named, expected[usize::from(has_space)..], "{out:?}");
+    }
 }
