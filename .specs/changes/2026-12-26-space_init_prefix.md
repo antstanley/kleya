@@ -68,7 +68,7 @@ The rest of that paragraph stays, and its advice applies wherever `init` does no
 > 1. **This host.** The check above, the `--key-store`, and a trusted `kleya-spaced`. Without one, `init` exits `2` and names `kleya cap enable spaces`.
 > 2. **The prefix.** A worker (`init-check`) says whether the prefix is [empty](../spaces/specs/03-sparse-storage-and-s3.md#s3-prefix-layout). If it is not, `init` exits `2`. If the bucket does not exist, cannot be reached or may not be listed, it exits `74`. A `kleya-spaced` that is too old to look also ends `init` with `2`, and the message names `kleya cap update spaces`.
 > 3. **The configuration, then the key**, each only if nothing has its name. Of two `init` on one host, one goes on and the other refuses.
-> 4. **The manifest**, with `If-None-Match: *`. If the store does not confirm the upload, whatever the reason, the worker reads `manifest.sealed` once. A manifest that this root key signed counts as stored, because a repeated request of its own is refused like that of another host. If it has another `--vcs`, another `init` for the same Space came first, and `init` exits `2` and says so. A manifest of another key is a refusal (`2`). Without a manifest, or if it cannot be read, `init` exits `74`. The upload may take `INIT_UPLOAD_SECONDS`, and the read after it `INIT_READ_BACK_SECONDS`.
+> 4. **The manifest**, with `If-None-Match: *`. If the store does not confirm the upload, whatever the reason, the worker reads `manifest.sealed` once. A manifest that this root key signed counts as stored, because a repeated request of its own is refused like that of another host. If it has another `--vcs`, another `init` for the same Space came first, and `init` exits `2` and says so. A manifest of another key is a refusal (`2`). Without a manifest, or if it cannot be read, `init` exits `74`. The upload may take `INIT_UPLOAD_SECONDS`, and the read after it `INIT_READ_BACK_SECONDS`. Before the upload, also on a repeat, `init` writes both files and their directory to the disk. If that fails, it exits `74`, uploads nothing and keeps both: another `init` on this host may already use the key.
 >
 > Nothing is written before step 3. Each of the two worker requests ends after `INIT_WORKER_SECONDS`, with exit `74`. stdout says `initialized space '<name>'` only after step 4, so exit `0` means that the manifest is stored.
 >
@@ -83,7 +83,7 @@ The rest of that paragraph stays, and its advice applies wherever `init` does no
 >
 > A printed command has every option that the user gave, also the global `--config`, each quoted for a POSIX shell, so that it works as printed. The one that follows a change of `prefix` in the file leaves out `--prefix`. The proposed prefix is the one that is in use, or the name of the Space if there is none, with the first eight digits of the new `space_id`. The name of the object found comes from `SPACE_LAYOUT_NAMES`, not from the bucket.
 >
-> **Finishing an `init`.** If the host has a valid `<name>.json`, its root key and no `<name>.access`, `init` does not refuse at once. It opens the key and looks at the prefix that the file names. It never makes another key.
+> **Finishing an `init`.** If the host has a valid `<name>.json`, its root key and no `<name>.access`, `init` does not refuse at once. It opens the key and looks at the prefix that the file names. It never makes another key. A `kleya-spaced` that does not know `is_repeat` ends it with `2`, and the message names `kleya cap update spaces`.
 >
 > | Prefix | `init` |
 > |---|---|
@@ -95,7 +95,7 @@ The rest of that paragraph stays, and its advice applies wherever `init` does no
 > | Anything else | Exits `2`, with the message for a prefix taken by another host |
 > | Cannot be looked at | Exits `74`, with nothing changed: `cannot tell what is in 's3://my-bucket/work/': <reason>`. This also needs `s3:GetObject` |
 >
-> An access record is `access.signed` or one under `access-held/`. Both say that the first keys are not the current ones, and a manifest sealed with them would keep every host out. For the records the worker opens up to `INIT_RECORDS_READ_MAX` objects under each of `roots/`, `leases/` and `peers/`. There must be at least one, and all of them must open.
+> An access record is `access.signed` or one under `access-held/`. Both say that the first keys are not the current ones, and a manifest sealed with them would keep every host out. For the records the worker opens up to `INIT_RECORDS_READ_MAX` objects under each of `roots/`, `leases/` and `peers/`. An object larger than `ACCESS_RECORD_BYTES_MAX` is not read and counts as one that does not open. There must be at least one, and all of them must open.
 >
 > An option that is given must agree with the file, and an option that is left out is taken from it. Otherwise `init` exits `2`, names the option and the file, and changes nothing. A region from `KLEYA_REGION` counts as given. `--vcs` is the exception: only the manifest has it, so it applies as given, and is `both` if it is left out. The messages above repeat it.
 >

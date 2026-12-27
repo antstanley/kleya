@@ -199,16 +199,47 @@ fn readable(dir: &Path) {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Another `init` on this host can use the key as soon as it has its name.
+#[test]
+fn a_key_that_has_its_name_is_not_removed_again() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let (config, envelope) = space("alpha");
+    unsynced(tmp.path());
+    let created = create_key(tmp.path(), &config, &envelope);
+    readable(tmp.path());
+    created.unwrap();
+    let key = fs::read(key_path(tmp.path(), &config.space_name)).unwrap();
+    let stored: KeyEnvelope = serde_json::from_slice(&key).unwrap();
+    assert_eq!(stored.space_id, config.space_id);
+}
+
+/// `kleya` recognizes the answer of an older `kleya-spaced` by its words.
+#[test]
+fn a_field_that_a_worker_does_not_know_is_refused_by_its_name() {
+    let (config, _) = space("alpha");
+    let root = HybridSigningKeyPair::generate().unwrap();
+    let request = WorkerRequest::InitCheck {
+        config: Box::new(config),
+        subkeys: Box::new(first_keys((&root, &[0x42; 32]))),
+        is_repeat: false,
+    };
+    let mut request = serde_json::to_value(&request).unwrap();
+    request["is_newer"] = true.into();
+    let refused = serde_json::from_value::<WorkerRequest>(request).unwrap_err();
+    assert!(
+        refused.to_string().contains("unknown field `is_newer`"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn files_that_may_not_be_on_the_disk_do_not_stay() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let (config, envelope) = space("alpha");
     unsynced(tmp.path());
     let whole = create_in(tmp.path(), &config, &envelope);
-    let key = create_key(tmp.path(), &config, &envelope);
     readable(tmp.path());
     assert_eq!(crate::exit_code::code_for(&whole.unwrap_err()), 74);
-    assert_eq!(crate::exit_code::code_for(&key.unwrap_err()), 74);
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     // The name is free again.
     create_in(tmp.path(), &config, &envelope).unwrap();

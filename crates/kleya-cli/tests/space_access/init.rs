@@ -532,6 +532,108 @@ async fn without_kleya_spaced_nothing_is_made() {
     assert!(out.stderr.contains("kleya cap update spaces"), "{out:#?}");
 }
 
+/// One that can look at the bucket, but not finish an `init`, does not know the field.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_needs_a_kleya_spaced_that_knows_repeats() {
+    let bench = Bench::new().await;
+    let machine = unfinished(&bench).await;
+    let bin = machine.path("other-bin");
+    fs::create_dir(&bin).unwrap();
+    let spaced = bin.join("kleya-spaced");
+    let old = r#"{"kind":"error","code":"io","reason":"serialization: invalid WorkerRequest JSON: unknown field `is_repeat`, expected `config` or `subkeys`"}"#;
+    let script = format!("#!/bin/sh\ncat > /dev/null\necho '{old}'\n");
+    fs::write(&spaced, script).unwrap();
+    for path in [&bin, &spaced] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let config = format!("[capabilities]\nbin_dir = \"{}\"\n", bin.display());
+    fs::write(machine.path("config.toml"), config).unwrap();
+    let out = ends_without_a_change(&bench, &machine, &AGAIN, 2).await;
+    assert!(out.stderr.contains("kleya cap update spaces"), "{out:#?}");
+}
+
+/// A machine with the configuration and the key of a Space of which nothing is in the bucket.
+async fn unfinished(bench: &Bench) -> Machine {
+    bench.delete(s3_keys::manifest()).await;
+    let machine = bench.new_host();
+    bench.once("init", Fate::Offline);
+    machine.run(&AGAIN).await.exits(74);
+    assert_eq!(files(&machine).len(), 2);
+    machine
+}
+
+/// Otherwise a crash of the host could leave a Space in the bucket whose key is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_uploaded_before_the_key_is_known_to_be_on_the_disk() {
+    let bench = Bench::new().await;
+    let machine = unfinished(&bench).await;
+    let kept = files(&machine);
+    let set = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(machine.path("spaces"), mode).unwrap();
+    };
+    // A directory that cannot be opened cannot be written to the disk.
+    set(0o300);
+    let out = machine.run(&AGAIN).await;
+    set(0o700);
+    let out = out.exits(74);
+    assert!(out.stderr.contains("on the disk"), "{out:#?}");
+    assert_eq!(out.stdout, "");
+    assert_eq!(bench.objects().await.len(), 0);
+    assert_eq!(files(&machine), kept);
+    run_printed(&machine, &out).await.exits(0);
+}
+
+/// Keep the key of `machine` in 1Password, for which `op` stands in with `script`.
+fn move_key_to_op(machine: &Machine, script: &str) {
+    let path = machine.path("spaces/alpha.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["key_store"] = "op".into();
+    config["key_selector"] = "op://vault/item/key".into();
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::rename(machine.path("spaces/alpha.key"), machine.path("in-op")).unwrap();
+    fs::create_dir(machine.path("tools")).unwrap();
+    let op = machine.path("tools/op");
+    fs::write(&op, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&op, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+async fn run_with_op(machine: &Machine, args: &[&str]) -> Out {
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", machine.path("tools").display());
+    let mut command = machine.command(args);
+    super::bench::finish(command.env("PATH", path).spawn().unwrap()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_in_1password_finishes_its_space() {
+    let bench = Bench::new().await;
+    let machine = unfinished(&bench).await;
+    let key = machine.path("in-op");
+    let is_asked_for = "[ \"$1 $2\" = 'read op://vault/item/key' ]";
+    let script = format!("{is_asked_for} && cat '{}'", key.display());
+    move_key_to_op(&machine, &script);
+    let kept = files(&machine);
+    let out = run_with_op(&machine, &AGAIN).await.exits(0);
+    assert!(out.stdout.starts_with("initialized space 'alpha'"));
+    let out = run_with_op(&machine, &AGAIN).await.exits(2);
+    assert!(out.stderr.contains("space 'alpha' is complete"), "{out:#?}");
+    assert_eq!(files(&machine), kept);
+}
+
+/// Ctrl-C reaches `op` too, which then ends without the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_while_1password_asks_is_no_failure_of_it() {
+    let bench = Bench::new().await;
+    let machine = unfinished(&bench).await;
+    move_key_to_op(&machine, "kill -INT $PPID; exit 1");
+    let before = files(&machine);
+    let out = run_with_op(&machine, &AGAIN).await.exits(130);
+    assert!(out.stderr.contains("nothing was changed"), "{out:#?}");
+    assert_eq!(files(&machine), before);
+    assert_eq!(bench.objects().await.len(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_look_leaves_nothing() {
     let bench = Bench::new().await;

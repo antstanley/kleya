@@ -7,7 +7,9 @@ use space_core::{
     authority::{LEASE_AAD, PEER_PRESENCE_AAD, SLICE_ROOT_AAD},
     crypto::{sign_space_manifest, AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys},
     fakes::{FakeClock, InMemoryObjectStore},
-    limits::{INIT_READ_BACK_SECONDS, INIT_RECORDS_READ_MAX, INIT_UPLOAD_SECONDS},
+    limits::{
+        ACCESS_RECORD_BYTES_MAX, INIT_READ_BACK_SECONDS, INIT_RECORDS_READ_MAX, INIT_UPLOAD_SECONDS,
+    },
     model::{
         worker::{WorkerRequest, WorkerResponse},
         InitState, KeyId, SpaceConfig, VcsMode,
@@ -233,6 +235,29 @@ async fn records_are_opened_up_to_the_limit() {
             assert!(refusal.to_string().contains(&said), "{refusal}");
         } else {
             assert_eq!(state.unwrap(), InitState::Unfinished);
+        }
+    }
+}
+
+/// Whoever may write to the bucket decides how large an object is.
+#[tokio::test]
+async fn an_object_that_is_too_large_for_a_record_is_not_read() {
+    let max = ACCESS_RECORD_BYTES_MAX;
+    for key in [
+        "leases/ws-1.sealed",
+        "access.signed",
+        "access-held/1.signed",
+    ] {
+        for (bytes, is_read) in [(max - 1, true), (max, true), (max + 1, false)] {
+            let (space, disk) = (Space::new(1), disk());
+            let any = PutCondition::Unconditional;
+            disk.put(key, vec![b'x'; bytes], any).await.unwrap();
+            // Every read fails.
+            let state = space.check(&disk, End::Failed).await;
+            assert_eq!(state.is_err(), is_read, "{key} {bytes}");
+            if !is_read {
+                assert_eq!(state.unwrap(), InitState::Occupied);
+            }
         }
     }
 }

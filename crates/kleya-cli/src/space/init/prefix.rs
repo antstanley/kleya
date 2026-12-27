@@ -16,8 +16,8 @@ use space_core::{
 use std::{io, path::Path};
 use tokio_util::sync::CancellationToken;
 
-/// What a `kleya-spaced` says that is older than this request.
-const UNKNOWN_REQUEST: &str = "unknown variant `init-check`";
+/// What a `kleya-spaced` says that is older than this request, or than its field for a repeat.
+const UNKNOWN_REQUEST: [&str; 2] = ["unknown variant `init-check`", "unknown field `is_repeat`"];
 
 /// Fail unless the prefix of `config` is known to have nothing of a Space.
 pub(super) async fn require_empty(
@@ -49,7 +49,9 @@ pub(super) async fn look(
     };
     match ask(spaced, &request, cancel).await {
         Ok(WorkerResponse::InitState { state, found }) if state.fits(found) => Ok((state, found)),
-        Ok(WorkerResponse::Error { reason, .. }) if reason.contains(UNKNOWN_REQUEST) => {
+        Ok(WorkerResponse::Error { reason, .. })
+            if UNKNOWN_REQUEST.iter().any(|said| reason.contains(said)) =>
+        {
             Err(Error::ConfigInvalid {
                 reason: "this kleya-spaced is older than kleya and cannot look at the bucket. \
                          Nothing was changed. Run: kleya cap update spaces"
@@ -121,6 +123,22 @@ pub(super) fn taken(args: &SpaceInitArgs, dir: &Path, config: &SpaceConfig) -> E
             command::with_prefix(args, None)
         ),
     }
+}
+
+/// Why nothing was uploaded: `path` is not known to be on the disk.
+pub(super) fn unsettled(
+    args: &SpaceInitArgs,
+    config: &SpaceConfig,
+    path: &Path,
+    failure: &io::Error,
+) -> String {
+    format!(
+        "'{}' is not known to be on the disk: {failure}. Nothing was stored in '{}'. The \
+         configuration and the root key stay. To finish, run: {}",
+        path.display(),
+        place(config),
+        command::with_prefix(args, args.prefix.as_deref())
+    )
 }
 
 /// What is left to do after an upload of which nobody knows whether it took effect.
