@@ -253,6 +253,26 @@ fn a_comment_above_an_entry_stays_when_the_entry_goes() {
         let text = format!("{before}{entry}{after}");
         assert_eq!(detach(&text, TOML, 0), format!("{before}{after}"));
     }
+    // An entry that somebody has written as a key goes with its line, and the comment stays too.
+    for (before, line, after) in [
+        (
+            "[mcp_servers]\n# USER1\n",
+            "ours = { a = 1 } # x\n",
+            "# USER2\nb.a = 1\n[z]\n",
+        ),
+        ("[mcp_servers]\n# USER1\n", "ours.a = 1\n", "b.a = 1\n"),
+        (
+            "[mcp_servers]\nb.a = 1\n# USER1\n",
+            "ours.a = 1\n",
+            "# USER2\n[z]\na = 1\n",
+        ),
+        ("[mcp_servers]\nb.a = 1\n\n# USER1\n", "ours.a = 1\n", ""),
+        ("a = 1\n# USER1\n", "mcp_servers.ours.a = 1\n", "b = 1\n"),
+        ("a = 1\n# USER1\n", "mcp_servers.ours.a = 1\n", "[z]\n"),
+    ] {
+        let text = format!("{before}{line}{after}");
+        assert_eq!(detach(&text, TOML, 1), format!("{before}{after}"));
+    }
     let nested = "# USER1\n[mcp_servers.ours.env]\nA = \"1\"\n[b]\n";
     assert_eq!(detach(nested, TOML, 0), "# USER1\n[b]\n");
 }

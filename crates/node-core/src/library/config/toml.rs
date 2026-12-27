@@ -95,9 +95,14 @@ impl Document for Toml {
     fn remove(&self, keys: &[&str], name: &str) -> Edited<Box<dyn Document>> {
         let mut copy = self.copy();
         let table = copy.table_at(keys).ok_or(LibraryCause::Shape)?;
+        let above_key = comment_above_key(table, name);
         let removed = table.remove(name).ok_or(LibraryCause::Shape)?;
         if let Some((position, comment)) = removed.as_table().and_then(comment_above) {
             copy.keep_comment(position, &comment);
+        } else if let Some(comment) = above_key {
+            if let Some(text) = with_comment(&self.text(), &copy.text(), &comment) {
+                return Ok(Box::new(Self::parse(&text)?));
+            }
         }
         Ok(copy)
     }
@@ -172,6 +177,31 @@ fn comment_above(table: &Table) -> Option<(isize, String)> {
         at_position(&mut table.clone(), position, &mut |table| read(table));
     }
     text.contains('#').then_some((position, text))
+}
+
+/// The comment lines before an entry that is written as a key or as dotted keys.
+fn comment_above_key(table: &dyn TableLike, name: &str) -> Option<String> {
+    let (mut key, mut item) = table.get_key_value(name)?;
+    // The first of the dotted keys has what stands above the entry.
+    while let Some(below) = item.as_table_like().filter(|_| !item.is_inline_table()) {
+        if !below.is_dotted() {
+            return None;
+        }
+        (key, item) = below.get_key_value(below.iter().next()?.0)?;
+    }
+    let above = key.leaf_decor().prefix()?.as_str()?;
+    above.contains('#').then(|| above.to_owned())
+}
+
+/// `after` with the `comment` that stood above the lines which `before` has more.
+fn with_comment(before: &str, after: &str, comment: &str) -> Option<String> {
+    let removed = before.len().checked_sub(after.len())?;
+    let mut places = before.match_indices(comment).map(|(at, _)| at);
+    let at = places.find(|at| {
+        let end = at + removed;
+        before.get(..*at) == after.get(..*at) && before.get(end..) == after.get(*at..)
+    })?;
+    Some(format!("{}{comment}{}", &after[..at], &after[at..]))
 }
 
 /// Call `visit` for each table directly below this one that has a place in the document.
