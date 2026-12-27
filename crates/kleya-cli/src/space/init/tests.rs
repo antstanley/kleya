@@ -42,7 +42,7 @@ fn each_file_alone_is_a_space_that_this_host_has() {
             } else {
                 fs::write(&path, b"").unwrap();
             }
-            let said = refusal(refuse_existing(tmp.path(), &name));
+            let said = refusal(refuse_existing(tmp.path(), &name, None));
             assert!(said.contains(&format!("'{}'", path.display())), "{said}");
         }
     }
@@ -55,7 +55,7 @@ fn files_of_other_spaces_do_not_count() {
         fs::write(tmp.path().join(file), b"").unwrap();
     }
     let name = SpaceName::new("alpha").unwrap();
-    refuse_existing(tmp.path(), &name).unwrap();
+    refuse_existing(tmp.path(), &name, None).unwrap();
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn a_name_that_cannot_be_looked_at_is_not_taken_for_free() {
     let not_a_dir = tmp.path().join("file");
     fs::write(&not_a_dir, b"").unwrap();
     let name = SpaceName::new("alpha").unwrap();
-    let failure = refuse_existing(&not_a_dir, &name).unwrap_err();
+    let failure = refuse_existing(&not_a_dir, &name, None).unwrap_err();
     assert_eq!(crate::exit_code::code_for(&failure), 74);
     assert!(failure.to_string().contains("alpha.json"), "{failure}");
 }
@@ -74,21 +74,25 @@ fn the_advice_fits_what_is_left_of_the_space() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let (config, envelope) = space("alpha");
     let name = &config.space_name;
-    create_in(tmp.path(), &config, &envelope).unwrap();
-    let whole = refusal(refuse_existing(tmp.path(), name));
-    for wanted in ["kleya space mount alpha", "alpha.json'", "another name"] {
+    create_in(tmp.path(), &config, &envelope, None).unwrap();
+    let whole = refusal(refuse_existing(tmp.path(), name, None));
+    for wanted in ["kleya space mount alpha.", "alpha.json'", "another name"] {
         assert!(whole.contains(wanted), "{whole}");
     }
+    // Its line for `store_dir` counts for the mount too.
+    let with_file = refusal(refuse_existing(tmp.path(), name, Some("my.toml")));
+    let mount = "run: kleya space mount alpha --config my.toml. ";
+    assert!(with_file.contains(mount), "{with_file}");
 
     let (path, key) = (config_path(tmp.path(), name), key_path(tmp.path(), name));
     fs::rename(&key, tmp.path().join("kept")).unwrap();
-    let keyless = refusal(refuse_existing(tmp.path(), name));
+    let keyless = refusal(refuse_existing(tmp.path(), name, None));
     assert!(keyless.contains("root key is not in '"), "{keyless}");
     assert!(keyless.contains("was interrupted"), "{keyless}");
 
     fs::rename(tmp.path().join("kept"), &key).unwrap();
     fs::remove_file(&path).unwrap();
-    let unconfigured = refusal(refuse_existing(tmp.path(), name));
+    let unconfigured = refusal(refuse_existing(tmp.path(), name, None));
     assert!(
         unconfigured.contains("do not delete a key"),
         "{unconfigured}"
@@ -103,7 +107,7 @@ fn a_config_whose_key_is_kept_elsewhere_does_not_lack_one() {
     config.key_selector = Some("op://vault/item/field".into());
     let bytes = serde_json::to_vec(&config).unwrap();
     fs::write(config_path(tmp.path(), &config.space_name), bytes).unwrap();
-    let said = refusal(refuse_existing(tmp.path(), &config.space_name));
+    let said = refusal(refuse_existing(tmp.path(), &config.space_name, None));
     assert!(said.contains("kleya space mount alpha"), "{said}");
     assert!(!said.contains("missing"), "{said}");
 }
@@ -113,14 +117,14 @@ fn a_config_whose_key_is_kept_elsewhere_does_not_lack_one() {
 fn the_second_of_two_that_saw_a_free_name_replaces_nothing() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let ((first, first_key), (second, second_key)) = (space("alpha"), space("alpha"));
-    create_in(tmp.path(), &first, &first_key).unwrap();
+    create_in(tmp.path(), &first, &first_key, None).unwrap();
     let read = |path: PathBuf| fs::read(path).unwrap();
     let name = &first.space_name;
     let before = [
         read(config_path(tmp.path(), name)),
         read(key_path(tmp.path(), name)),
     ];
-    let said = refusal(create_in(tmp.path(), &second, &second_key));
+    let said = refusal(create_in(tmp.path(), &second, &second_key, None));
     assert!(said.contains("already has a Space 'alpha'"), "{said}");
     let after = [
         read(config_path(tmp.path(), name)),
@@ -136,13 +140,13 @@ fn a_key_that_appears_in_between_is_kept_and_the_configuration_goes() {
     let (config, envelope) = space("alpha");
     let key = key_path(tmp.path(), &config.space_name);
     symlink(tmp.path().join("nowhere"), &key).unwrap();
-    let said = refusal(create_in(tmp.path(), &config, &envelope));
+    let said = refusal(create_in(tmp.path(), &config, &envelope, None));
     assert!(said.contains("alpha.key'"), "{said}");
     assert!(fs::symlink_metadata(&key).unwrap().is_symlink());
     fs::remove_file(&key).unwrap();
 
     fs::write(&key, b"the only key").unwrap();
-    refusal(create_in(tmp.path(), &config, &envelope));
+    refusal(create_in(tmp.path(), &config, &envelope, None));
     assert_eq!(fs::read(&key).unwrap(), b"the only key");
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 }
@@ -237,12 +241,12 @@ fn files_that_may_not_be_on_the_disk_do_not_stay() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let (config, envelope) = space("alpha");
     unsynced(tmp.path());
-    let whole = create_in(tmp.path(), &config, &envelope);
+    let whole = create_in(tmp.path(), &config, &envelope, None);
     readable(tmp.path());
     assert_eq!(crate::exit_code::code_for(&whole.unwrap_err()), 74);
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     // The name is free again.
-    create_in(tmp.path(), &config, &envelope).unwrap();
+    create_in(tmp.path(), &config, &envelope, None).unwrap();
 }
 
 #[test]
@@ -256,7 +260,7 @@ fn a_configuration_that_cannot_be_used_is_not_recommended() {
     for make in kinds {
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
         make(&config_path(tmp.path(), &name));
-        let said = refusal(refuse_existing(tmp.path(), &name));
+        let said = refusal(refuse_existing(tmp.path(), &name, None));
         assert!(said.contains("alpha.json' cannot be used"), "{said}");
         assert!(said.contains("do not delete a key"), "{said}");
         assert!(!said.contains("kleya space mount"), "{said}");
@@ -268,11 +272,11 @@ fn a_link_in_place_of_the_key_is_no_key() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let (config, envelope) = space("alpha");
     let name = &config.space_name;
-    create_in(tmp.path(), &config, &envelope).unwrap();
+    create_in(tmp.path(), &config, &envelope, None).unwrap();
     let key = key_path(tmp.path(), name);
     fs::remove_file(&key).unwrap();
     symlink("/nonexistent/alpha.key", &key).unwrap();
-    let said = refusal(refuse_existing(tmp.path(), name));
+    let said = refusal(refuse_existing(tmp.path(), name, None));
     assert!(said.contains("root key is not in '"), "{said}");
     assert!(!said.contains("kleya space mount"), "{said}");
 }
@@ -292,17 +296,17 @@ fn the_advice_knows_the_keychain() {
         keychain: None,
     };
     fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let keyless = advice(tmp.path(), name, &existing);
+    let keyless = advice(tmp.path(), name, &existing, None);
     assert!(keyless.contains(&service), "{keyless}");
     assert!(!keyless.contains("kleya space mount"), "{keyless}");
 
     existing.keychain = Some(service);
-    let whole = advice(tmp.path(), name, &existing);
+    let whole = advice(tmp.path(), name, &existing, None);
     assert!(whole.contains("kleya space mount alpha"), "{whole}");
 
     // An item cannot be moved to another directory, so its name stays in use.
     existing.config = None;
-    let unconfigured = advice(tmp.path(), name, &existing);
+    let unconfigured = advice(tmp.path(), name, &existing, None);
     assert!(
         unconfigured.contains("choose another name"),
         "{unconfigured}"
