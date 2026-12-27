@@ -4,7 +4,7 @@
 use crate::{
     clap_args::{Cli, SetupArgs},
     config_loader::{file_to_edit, unusual_file},
-    dispatch::{can_ask, confirm_or_cancel, discard_typed_ahead},
+    dispatch::{ask_person, Answer},
     envelope::{print_json_data, SetupReport, SetupResult},
     output::{self, Results},
     plugin::{build_provider_config, resolve_node_provider_binary, NodeProviderClient},
@@ -245,29 +245,22 @@ async fn consent(
     cancel: &CancellationToken,
 ) -> Result<()> {
     assert!(changes > 0, "there is nothing to ask about");
-    if !can_ask() {
-        return Err(refused(
-            "nothing was changed: without a terminal nobody can be asked. Look at the plan, and \
-             add --yes and --account ID",
-        ));
-    }
-    // An answer to something else is no consent to this.
-    discard_typed_ahead()?;
     let changes = counted(changes, "change");
     let question = format!("make {changes} in {scope} with provider '{provider}'?");
-    match confirm_or_cancel(question, cancel).await {
-        Ok(true) if !cancel.is_cancelled() => Ok(()),
-        Ok(false) => {
+    match ask_person(&question, cancel).await? {
+        Answer::Yes if !cancel.is_cancelled() => Ok(()),
+        Answer::Yes | Answer::Cancelled => {
+            report.result = SetupResult::Cancelled;
+            Err(interrupted(Error::UserAborted, provider))
+        }
+        Answer::No | Answer::Late => {
             report.result = SetupResult::Declined;
             Err(Error::UserAborted)
         }
-        Ok(true) | Err(Error::UserAborted) => {
-            report.result = SetupResult::Cancelled;
-            // The cursor is still behind the question.
-            output::hint("");
-            Err(interrupted(Error::UserAborted, provider))
-        }
-        Err(err) => Err(err),
+        Answer::NotAsked => Err(refused(
+            "nothing was changed: without a terminal nobody can be asked. Look at the plan, and \
+             add --yes and --account ID",
+        )),
     }
 }
 
