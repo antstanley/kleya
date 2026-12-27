@@ -577,8 +577,15 @@ impl SpaceCommand {
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
     /// Initialize a new encrypted Space and store its root KeyEnvelope
+    ///
+    /// To keep its local store on another disk, set `store_dir` under `[spaces]` in the
+    /// configuration before the first mount.
     Init(SpaceInitArgs),
     /// Mount a Space locally via kleya-spaced and loopback NFSv3
+    ///
+    /// The local store of the Space has its cache and the edits that are not in the bucket yet. It
+    /// is in ~/.config/kleya/spaces/ unless `store_dir` under `[spaces]` in the configuration
+    /// names a directory on another disk.
     Mount {
         /// Space handle
         name: String,
@@ -622,6 +629,11 @@ pub enum SpaceCommand {
         /// Print a versioned JSON envelope instead of text
         #[arg(long)]
         json: bool,
+    },
+    /// Move the local store of a Space on this host
+    Store {
+        #[command(subcommand)]
+        action: SpaceStoreCommand,
     },
     /// Manage Space workspaces and exclusive leases
     Ws {
@@ -927,6 +939,22 @@ pub enum SpaceQuarantineCommand {
         /// Delete those as well
         #[arg(long)]
         discard_commits: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceStoreCommand {
+    /// Move the local store to the place that the configuration names
+    ///
+    /// The place is `store_dir` under `[spaces]` or `[spaces.<name>]`. The Space must not be
+    /// mounted: `kleya space unmount <name> --offline` keeps every edit in the store. The old
+    /// store is deleted once the new one is complete, compared and in use.
+    Move {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
     },
 }
 

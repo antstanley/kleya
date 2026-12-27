@@ -421,6 +421,8 @@ kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|o
 
 Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
 
+The local store is where [`store_dir`](spaces.md#put-the-local-store-on-another-disk) in the configuration says. If a store exists elsewhere, or its disk is not there, the command exits `2` before it asks for a key, and changes nothing. If the Space is mounted already and the command only renews its grant, a store that is elsewhere is a warning. When it makes a new store, it says on stderr where. If edits of this host are in [quarantine](#kleya-space-quarantine) and not restored, it names them on stderr with the commands that bring them back.
+
 Exits with status 2 and signs no grant on a machine that [can never mount a Space](troubleshooting.md#this-machine-cannot-mount-a-space).
 
 | Flag | Default | Description |
@@ -440,7 +442,7 @@ kleya space unmount <NAME> [--force] [--offline] [--discard [--yes]]
 |---|---|---|
 | `--force` | Off | Unmount even if the mountpoint is busy or a flush fails |
 | `--offline` | Off | Skip the flush and the lease release |
-| `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete |
+| `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete. If the disk with the store is not there, gives the store up instead |
 | `--yes` | Off | Do not ask. Only with `--discard` |
 
 Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
@@ -452,6 +454,26 @@ kleya space status <NAME> [--json]
 ```
 
 Shows Space name, `space_id`, mount state, mountpoint, online peer count, leased workspaces, what the grant of this host allows (`grant=shared-write` or the names of workspaces) and when it ends, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept. A line of its own says if the Space [has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest).
+
+`store_dir=` is the directory that has the local store. If the [configuration](spaces.md#put-the-local-store-on-another-disk) names another one, `configured_store_dir=` shows it. `--json` always has both as `store_dir` and `configured_store_dir`. If the directory is not there, the command exits `2`.
+
+### `kleya space store move`
+
+```text
+kleya space store move <NAME> [--json]
+```
+
+Moves the [local store](spaces.md#put-the-local-store-on-another-disk) of the Space on this host to where `store_dir` in the configuration says, with every edit in it. The Space must not be mounted. The old store is deleted only after the new one was compared with it and is in use. Without a store, the command records the place for the next mount.
+
+The place goes to stdout, and progress to stderr. `--json` prints `space_name`, `store_dir`, `copied_bytes` and `leftover`, which is the path of an old store that could not be deleted, or `null`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | The store is where the configuration says |
+| `2` | The Space is mounted, the place of the store is not there, there are two stores, an earlier version of Kleya still uses one of the places, or the new place is not suitable. The old store counts |
+| `3` | This host does not know the Space |
+| `74` | Copying or comparing failed, there is too little room, or another move is under way. The old store counts, unless the message says that both were kept. Repeat the command |
+| `130` | Interrupted. The old store counts, and the copy is deleted |
 
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
@@ -479,7 +501,7 @@ If there is something to say about `repo/`, `artifacts/` and `shared/`, a line s
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
 
-`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant), `grant` (`role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` if the Space has no live grant), `stuck_mount` (what [a mount that was removed by force](troubleshooting.md#programs-or-sync-hang-after-a-space-was-unmounted-by-force) can still make wait, or `null`), and `lost_writes` (that [something was not saved](spaces.md#when-the-grant-expires) when the grant ended, or `null`). `manifest_missing` is `true` if the Space was attached without `manifest.sealed` and so has the default settings, `false` if it was not or is not attached now, and `null` if no daemon runs; see [there is nothing of the Space, or it has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest).
+`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant), `grant` (`role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` if the Space has no live grant), `stuck_mount` (what [a mount that was removed by force](troubleshooting.md#programs-or-sync-hang-after-a-space-was-unmounted-by-force) can still make wait, or `null`), and `lost_writes` (that [something was not saved](spaces.md#when-the-grant-expires) when the grant ended, or `null`). `manifest_missing` is `true` if the Space was attached without `manifest.sealed` and so has the default settings, `false` if it was not or is not attached now, and `null` if no daemon runs; see [there is nothing of the Space, or it has no manifest](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest). `quarantines` has the quarantines of this host that are not restored: up to 16 `names` and the `count` of all, or `null` if that is not known.
 
 ### `kleya space ws`
 
@@ -562,6 +584,7 @@ Works on edits that a host made to a workspace which another one had taken over.
 | `missing` | The content of the file is gone |
 
 - `--dry-run` prints the same and changes no file.
+- The host that made the edits reads them from its disk, another one from the bucket. If that takes longer than a second, progress is on stderr: how much is to be copied, `copied 100 of 300 MiB` every five seconds, and when the workspace is being stored.
 - Exits `74`, after printing the result, if a file is `missing`, if the restored files are not stored in the bucket yet, or if not all commits and artifacts are shown. Keep the quarantine until `kleya space ws flush` succeeds, or until another `restore` shows the commits.
 - Exits `3` if this host does not hold the workspace. Attach it first with `kleya space ws attach`.
 
@@ -883,7 +906,7 @@ kleya-spaced worker
 kleya-spaced revision
 ```
 
-- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
+- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`, or where `<state_dir>/<space>/store-location.json` says. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node.
 - `worker`: Executes one unmounted S3 operation (`init-check`, `init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 

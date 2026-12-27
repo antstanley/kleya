@@ -258,6 +258,33 @@
         }
       }
     },
+    "StoreDirSetting": {
+      "description": "Directory that has a directory for each Space. Absolute, or beginning with ~/. Without control characters.",
+      "anyOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^(/|~/)[^\\u0000-\\u001f\\u007f]*$" }
+      ],
+      "default": null
+    },
+    "SpaceStoreCfg": {
+      "description": "Settings of this host for one Space.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "store_dir": { "$ref": "#/$defs/StoreDirSetting" }
+      }
+    },
+    "SpacesCfg": {
+      "description": "Settings of this host for Spaces. Every property has an underscore, which the name of a Space cannot have.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "store_dir": { "$ref": "#/$defs/StoreDirSetting" }
+      },
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9-]{0,62}$": { "$ref": "#/$defs/SpaceStoreCfg" }
+      }
+    },
     "Config": {
       "type": "object",
       "description": "Top-level provider-neutral loaded configuration. Source format may be TOML, YAML, JSON, or JSONC.",
@@ -280,6 +307,7 @@
         "credentials": {
           "$ref": "#/$defs/SessionSources"
         },
+        "spaces": { "$ref": "#/$defs/SpacesCfg", "default": {} },
         "providers": {
           "type": "object",
           "description": "Opaque per-plugin configuration tables validated strictly by each kleya-node-<name> plugin.",

@@ -184,7 +184,7 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
         user_scope: !opts.system_node,
     });
     let supervisor = CapabilitySupervisor::new(bin_dir.clone(), units);
-    let supervisor = Arc::new(supervisor.with_spaces_dir(spaces_state_dir(opts.system_node)));
+    let supervisor = Arc::new(supervisor.with_spaces_dir(spaces_state_dir(opts.system_node)?));
     let updater = seat.map(|s| Arc::new(CoreUpdater::new(s, cancel.clone())));
     let mut handler = DaemonCoreHandler::new(state_dir.clone());
     handler.bin_dir = Some(bin_dir);

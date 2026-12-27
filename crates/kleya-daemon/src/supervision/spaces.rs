@@ -10,11 +10,14 @@ use kleya_core::{
     limits::{SPACE_START_SECONDS_MAX, UNIT_COMMAND_SECONDS_MAX, UNIT_STATE_SECONDS_MAX},
     CapabilityName, Result,
 };
-use kleya_ipc::{has_local_store, spaces_with_local_store, validate_instance_id};
+use kleya_ipc::{has_local_store, spaces_with_state, validate_instance_id};
 use kleya_net::router::BusRouter;
 use std::{path::PathBuf, time::Duration};
+use tokio::{task::JoinSet, time::Instant};
 
 const START_LIMIT: Duration = Duration::from_secs(SPACE_START_SECONDS_MAX);
+/// Pause between two looks at a unit that runs and is not registered.
+const ENDING_POLL: Duration = Duration::from_secs(1);
 
 // A controller still waits when a start has reached its limit, and one start fits into it.
 const _: () = assert!(SPACE_START_SECONDS_MAX < CORE_RPC_TIMEOUT.as_secs());
@@ -34,9 +37,15 @@ impl CapabilitySupervisor {
     }
 
     /// Whether this host may have edits of `space` that are stored nowhere else.
-    pub(crate) fn has_store_of(&self, space: &str) -> bool {
-        let dir = self.spaces_dir.as_deref();
-        dir.is_some_and(|dir| has_local_store(dir, space))
+    ///
+    /// The volume of a store may not answer for a while, so another thread looks.
+    pub(crate) async fn has_store_of(&self, space: &str) -> bool {
+        let Some(dir) = self.spaces_dir.clone() else {
+            return false;
+        };
+        let space = space.to_owned();
+        let looked = tokio::task::spawn_blocking(move || has_local_store(&dir, &space));
+        looked.await.unwrap_or(true)
     }
 
     /// Start the daemon of `space` unless it is registered, and wait until it is.
@@ -46,10 +55,7 @@ impl CapabilitySupervisor {
         if router.find_capability(&spaces, space).is_some() {
             return Ok(());
         }
-        let start = async {
-            self.run_unit_of(&spaces, space).await?;
-            registered(router, (&spaces, space), None, 0, self.probation).await
-        };
+        let start = self.run_until_registered(&spaces, space, router);
         let late = || {
             failure(format!(
                 "the daemon of space '{space}' did not start within {} s",
@@ -60,32 +66,77 @@ impl CapabilitySupervisor {
         started.map_err(|_| late())?
     }
 
+    /// Start the unit of `space` unless it runs, and wait until its daemon is registered.
+    ///
+    /// A unit that runs may be ending after an unmount. Nothing else starts it again then, so it
+    /// is looked at until the wait is over.
+    async fn run_until_registered(
+        &self,
+        spaces: &CapabilityName,
+        space: &str,
+        router: &BusRouter,
+    ) -> Result<()> {
+        let mut is_started = self.run_unit_of(spaces, space).await?;
+        let mut deadline = Instant::now() + self.probation;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let limit = self.probation.as_secs();
+                return Err(failure(format!(
+                    "capability {spaces}/{space} failed to register within {limit}s"
+                )));
+            }
+            let wait = if is_started {
+                left
+            } else {
+                left.min(ENDING_POLL)
+            };
+            if registered(router, (spaces, space), None, 0, wait)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if !is_started && self.run_unit_of(spaces, space).await? {
+                is_started = true;
+                deadline = Instant::now() + self.probation;
+            }
+        }
+    }
+
     /// Start the unit of a Space. One that runs is left alone, because it may have a mount.
-    async fn run_unit_of(&self, spaces: &CapabilityName, space: &str) -> Result<()> {
+    /// Returns whether it was started here.
+    async fn run_unit_of(&self, spaces: &CapabilityName, space: &str) -> Result<bool> {
         let _one = self.starting.lock().await;
         if self.units.is_running(spaces, space).await? {
-            return Ok(());
+            return Ok(false);
         }
         // A restart starts a stopped unit, and it is the one right that `kleyad` has.
-        self.units.restart(spaces, space).await
+        self.units.restart(spaces, space).await.map(|()| true)
     }
 
     /// Start the daemon of every Space that has left a local store here. Called once, when
-    /// `kleyad` starts.
+    /// `kleyad` starts. A volume that does not answer holds up only its own Space.
     pub(crate) async fn start_spaces_with_a_store(&self) {
         let Some(dir) = &self.spaces_dir else {
             return;
         };
-        let (kept, spaces) = match (spaces_with_local_store(dir), CapabilityName::new("spaces")) {
-            (Ok(kept), Ok(spaces)) => (kept, spaces),
+        let (known, spaces) = match (spaces_with_state(dir), CapabilityName::new("spaces")) {
+            (Ok(known), Ok(spaces)) => (known, spaces),
             (Err(err), _) | (_, Err(err)) => {
                 tracing::warn!(dir = %dir.display(), error = %err, "cannot look for local stores");
                 return;
             }
         };
-        for space in kept {
+        let mut looks = JoinSet::new();
+        for space in known {
+            let dir = dir.clone();
+            looks.spawn_blocking(move || has_local_store(&dir, &space).then_some(space));
+        }
+        while let Some(looked) = looks.join_next().await {
+            let Ok(Some(space)) = looked else { continue };
             match self.run_unit_of(&spaces, &space).await {
-                Ok(()) => tracing::info!(space, "the daemon of a Space with a local store runs"),
+                Ok(_) => tracing::info!(space, "the daemon of a Space with a local store runs"),
                 Err(err) => {
                     tracing::warn!(space, error = %err, "a Space with a local store has no daemon");
                 }
@@ -198,6 +249,32 @@ mod tests {
         assert!(invalid.is_err());
     }
 
+    /// An unmount has just been answered: the daemon has no registration any more, and its unit
+    /// runs until the process has ended.
+    #[tokio::test]
+    async fn a_unit_that_is_still_ending_is_started_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (supervisor, units) = lab(tmp.path()).await;
+        let supervisor = supervisor.with_probation(ENDING_POLL * 3);
+        units.running.lock().unwrap().insert("work".into());
+        let ending = async {
+            tokio::time::sleep(ENDING_POLL / 2).await;
+            units.running.lock().unwrap().remove("work");
+        };
+        let (started, ()) = tokio::join!(supervisor.start_space("work", &units.router), ending);
+        started.unwrap();
+        assert_eq!(*units.started.lock().unwrap(), ["work"]);
+
+        // One that does not end is not restarted, because it may have a mount.
+        units.running.lock().unwrap().insert("stays".into());
+        let stays = supervisor.start_space("stays", &units.router).await;
+        assert!(stays
+            .unwrap_err()
+            .to_string()
+            .contains("failed to register"));
+        assert_eq!(*units.started.lock().unwrap(), ["work"]);
+    }
+
     #[tokio::test]
     async fn every_space_with_a_store_is_started_with_the_node() {
         let tmp = tempfile::tempdir().unwrap();
@@ -210,10 +287,21 @@ mod tests {
             fs::write(store.join("store.json"), "{}").unwrap();
         }
         fs::create_dir_all(tmp.path().join("unmounted")).unwrap();
+        // Its disk is not connected, so it may have a store.
+        fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        let id = "0".repeat(64);
+        let place = format!(r#"{{"path":"/no-such-disk/elsewhere","place_id":"{id}"}}"#);
+        let record = format!(r#"{{"version":1,"current":{place}}}"#);
+        fs::write(tmp.path().join("elsewhere/store-location.json"), record).unwrap();
         units.running.lock().unwrap().insert("runs".into());
         supervisor.start_spaces_with_a_store().await;
         // That one cannot be started does not keep the others from it.
-        assert_eq!(*units.started.lock().unwrap(), ["absent", "docs", "work"]);
-        assert!(supervisor.has_store_of("work") && !supervisor.has_store_of("unmounted"));
+        let mut started = units.started.lock().unwrap().clone();
+        started.sort();
+        assert_eq!(started, ["absent", "docs", "elsewhere", "work"]);
+        for kept in ["work", "elsewhere"] {
+            assert!(supervisor.has_store_of(kept).await, "{kept}");
+        }
+        assert!(!supervisor.has_store_of("unmounted").await);
     }
 }
