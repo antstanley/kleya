@@ -88,7 +88,7 @@ An access record is `access.signed` or one under `access-held/`. Both say that t
 
 An option that is given must agree with the file, and an option that is left out is taken from it. Otherwise `init` exits `2`, names the option and the file, and changes nothing. A region from `KLEYA_REGION` counts as given. `--vcs` is the exception: only the manifest has it, so it applies as given, and is `both` if it is left out. The messages above repeat it.
 
-A configuration without a key, or a key without a configuration, is refused. If storing the key failed, `init` has removed the configuration again. If `init` was interrupted between the two, no key existed: move the configuration away and repeat `init`. `init` never deletes a key.
+A configuration without a key, or a key without a configuration, is refused. If storing the key failed, `init` has removed the configuration again. A key file that may not have reached the disk counts as not stored and is removed too. If `init` was interrupted between the two, no key existed: move the configuration away and repeat `init`. `init` never deletes a key.
 
 Several `init` on one host can finish the same Space at the same time, with the same key. Ctrl-C ends the worker and exits `130`: before step 3 nothing was written, and later the same command finishes the Space.
 

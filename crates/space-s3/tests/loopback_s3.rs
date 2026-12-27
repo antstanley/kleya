@@ -90,6 +90,8 @@ enum Listings {
     Stray,
     /// Every listing has this status and this code.
     Refused(&'static str, &'static str),
+    /// Every listing is answered with `200 OK` and this body.
+    Body(&'static str),
 }
 
 /// How the server treats `If-None-Match` in a `GET`.
@@ -411,6 +413,9 @@ fn dispatch_s3(
         if let Listings::Refused(status, code) = listings {
             return xml_error(status, code, "words of the store");
         }
+        if let Listings::Body(body) = listings {
+            return http_response("200 OK", &[], body.as_bytes());
+        }
         let skipped: usize = after
             .strip_prefix("skip-")
             .map_or(0, |n| n.parse().unwrap());
@@ -438,6 +443,8 @@ fn dispatch_s3(
         let paged = matches!(listings, Listings::Paged | Listings::CutOff);
         let page = &matching[..matching.len().min(if paged { 1 } else { max_keys })];
         let truncated = page.len() < matching.len();
+        let escaped = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+        let prefix = escaped(&prefix);
         let mut xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{bucket}</Name><Prefix>{prefix}</Prefix><IsTruncated>{truncated}</IsTruncated>"
         );
@@ -453,6 +460,7 @@ fn dispatch_s3(
                 Listings::NoSize => String::new(),
                 _ => format!("<Size>{}</Size>", obj.bytes.len()),
             };
+            let key_in_bucket = escaped(key_in_bucket);
             let _ = write!(
                 xml,
                 "<Contents><Key>{key_in_bucket}</Key>{modified}<ETag>{}</ETag>{size}</Contents>",
@@ -1099,6 +1107,49 @@ async fn the_first_objects_are_listed_with_one_small_request() {
     assert_eq!(server.logged_requests().len(), 4 + 4 + 2);
 }
 
+/// S3 may send fewer objects than `max-keys` on a page and say that there are more.
+#[tokio::test]
+async fn a_short_page_does_not_end_the_list_of_the_first_objects() {
+    let server = MockS3Server::start().await;
+    let store = server.store("b", "work").await;
+    let all = ["leases/a", "leases/b", "leases/c"];
+    for key in all {
+        let any = PutCondition::Unconditional;
+        store.put(key, b"x".to_vec(), any).await.unwrap();
+    }
+    *server.state.listings.write().unwrap() = Listings::Paged;
+    for (max, found, requests) in [(1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 3, 3)] {
+        let before = server.logged_requests().len();
+        let keys = first_keys(&store, "leases/", max).await.unwrap();
+        assert_eq!(keys, all[..found], "{max}");
+        assert_eq!(server.logged_requests().len() - before, requests, "{max}");
+    }
+    // The rest is known to exist, but cannot be asked for.
+    *server.state.listings.write().unwrap() = Listings::CutOff;
+    assert_eq!(first_keys(&store, "leases/", 1).await.unwrap(), all[..1]);
+    let said = first_keys(&store, "leases/", 2).await.unwrap_err();
+    assert!(said.contains("stops before its end"), "{said}");
+}
+
+#[tokio::test]
+async fn a_prefix_with_odd_characters_is_listed_where_its_objects_are() {
+    let server = MockS3Server::start().await;
+    let odd = "te am/a+b&c=<d>%2F'\u{e9}?#";
+    let store = server.store("b", odd).await;
+    let beside = server.store("b", &format!("{odd}-2")).await;
+    let above = server.store("b", "te am").await;
+    let key = "manifest.sealed";
+    for other in [&beside, &above] {
+        let any = PutCondition::Unconditional;
+        other.put(key, b"x".to_vec(), any).await.unwrap();
+    }
+    let nothing = first_keys(&store, key, 1).await.unwrap();
+    assert_eq!(nothing, Vec::<String>::new());
+    let any = PutCondition::Unconditional;
+    store.put(key, b"x".to_vec(), any).await.unwrap();
+    assert_eq!(first_keys(&store, key, 1).await.unwrap(), [key]);
+}
+
 #[tokio::test]
 async fn pages_without_an_object_do_not_hide_the_first_one() {
     let server = MockS3Server::start().await;
@@ -1156,6 +1207,13 @@ async fn a_listing_that_tells_nothing_is_an_error_with_its_reason() {
             "NoSuchBucket (HTTP status 404)",
         ),
         (Listings::Stray, "not asked for"),
+        // Something else than an object store answers at the endpoint.
+        (Listings::Body(""), "not one of an S3-compatible store"),
+        (
+            Listings::Body("<html>words of the store</html>"),
+            "not one of an S3-compatible store",
+        ),
+        (Listings::Body("{}"), "not one of an S3-compatible store"),
     ] {
         *server.state.listings.write().unwrap() = listings;
         let said = first_keys(&store, "leases/", 1).await.unwrap_err();

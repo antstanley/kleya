@@ -61,6 +61,16 @@ pub const CREATE_ATTEMPTS_MAX: usize = 8;
 pub const CONFLICT_NAMES_MAX: usize = 1_024;
 /// Directories that one transaction of the local store keeps decoded.
 pub const TX_LISTINGS_MAX: usize = 256;
+/// Names in a path through which it is followed. Deeper files are read-only on a mount, and are
+/// not taken over from a local copy.
+pub const PATH_DEPTH_MAX: usize = 128;
+/// Content of one file of a local copy that is held in memory until it is stored, in bytes (1 MiB).
+/// That of a larger file goes into extents that nobody can see yet.
+pub const TAKEN_MEMORY_BYTES_MAX: u64 = 1024 * 1024;
+/// Files of a local copy after which a transaction that can be split is full.
+pub const TAKEN_BATCH_FILES: usize = 256;
+/// Content in memory after which it is, in bytes (8 MiB).
+pub const TAKEN_BATCH_BYTES: u64 = 8 * 1024 * 1024;
 /// How long a file that a restore has replaced can still be written to by programs that have it
 /// open, in seconds. Linux sends what it has cached after 30 s, and a restore asks for it.
 pub const REPLACED_KEPT_SECONDS: u64 = 600;
@@ -129,6 +139,10 @@ const _: () = assert!(RECLAIM_BATCH_FILES < RECLAIM_SCAN_FILES_MAX);
 const _: () = assert!(CREATE_ATTEMPTS_MAX >= 2);
 const _: () = assert!(CONFLICT_NAMES_MAX >= 2);
 const _: () = assert!(TX_LISTINGS_MAX > 0);
+const _: () = assert!(TAKEN_BATCH_FILES > 0 && TAKEN_MEMORY_BYTES_MAX <= TAKEN_BATCH_BYTES);
+const _: () = assert!(TAKEN_MEMORY_BYTES_MAX <= space_core::limits::FILE_BYTES_MAX);
+// What a full batch writes fits into the space that writes to files leave free.
+const _: () = assert!(TAKEN_BATCH_BYTES + TAKEN_MEMORY_BYTES_MAX < STORE_RESERVE_BYTES);
 const _: () = assert!(REPLACED_KEPT_SECONDS > 2 * 30);
 const _: () = assert!(STORE_SYNC_THREADS > 0 && STORE_SYNC_THREADS <= STORE_SYNC_AT_EXTENTS);
 const _: () = assert!(STORE_SYNC_AHEAD_CHANGES < STORE_SYNC_AT_CHANGES);
