@@ -156,6 +156,43 @@ fn log_in(home: &Path, file: &str, token: &str, expires_at: &str) {
     std::fs::write(dir.join(format!("{file}.json")), login).unwrap();
 }
 
+/// What has nothing to do with the login of a profile is not named as that.
+async fn keys_and_buckets_are_no_login(aws: &Aws, url: &str) {
+    let expired = StoreBarrier::LoginExpired;
+    // The keys of a source profile win over the login that it names too. A bucket that is not
+    // there, or a wrong clock, has nothing to do with either.
+    std::env::set_var("AWS_PROFILE", "keys");
+    std::env::set_var("AWS_ENDPOINT_URL_STS", url);
+    for (answer, barrier) in [
+        ((403, "ExpiredToken"), Some(expired)),
+        ((403, "AccessDenied"), Some(StoreBarrier::Refused)),
+        ((403, "RequestExpired"), Some(StoreBarrier::WrongClock)),
+    ] {
+        *aws.sts.lock().unwrap() = Some(answer);
+        let text = said(&store(url, false).await).await;
+        assert_eq!(StoreBarrier::named_in(&text), barrier, "{text}");
+        assert!(!text.contains("aws sso login"), "{text}");
+        let names_profile = text.contains("AWS profile both");
+        assert_eq!(names_profile, barrier == Some(expired), "{text}");
+    }
+    let given = store(url, true).await;
+    *aws.store.lock().unwrap() = Some((404, "NoSuchBucket"));
+    let text = given.list("").await.unwrap_err().to_string();
+    assert_eq!(StoreBarrier::named_in(&text), None, "{text}");
+    assert!(text.contains("NoSuchBucket"), "{text}");
+
+    // One variable without the other is not used, and the profile counts.
+    std::env::set_var("AWS_PROFILE", "session");
+    std::env::set_var("AWS_ENDPOINT_URL_SSO", url);
+    std::env::set_var("AWS_ACCESS_KEY_ID", "example-id");
+    aws.good.lock().unwrap().clear();
+    assert_eq!(
+        said(&store(url, false).await).await,
+        format!("storage adapter s3: {expired}; run `aws sso login --sso-session corp`")
+    );
+    std::env::remove_var("AWS_ACCESS_KEY_ID");
+}
+
 /// Every case is in one test, because the SDK reads the environment of the process.
 #[tokio::test]
 async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
@@ -238,38 +275,7 @@ async fn a_store_without_good_credentials_says_what_is_wrong_and_what_helps() {
         assert_eq!(StoreBarrier::named_in(&text), unreachable, "{text}");
     }
 
-    // The keys of a source profile win over the login that it names too. A bucket that is not
-    // there, or a wrong clock, has nothing to do with either.
-    std::env::set_var("AWS_PROFILE", "keys");
-    std::env::set_var("AWS_ENDPOINT_URL_STS", &url);
-    for (answer, barrier) in [
-        ((403, "ExpiredToken"), Some(expired)),
-        ((403, "AccessDenied"), Some(StoreBarrier::Refused)),
-        ((403, "RequestExpired"), Some(StoreBarrier::WrongClock)),
-    ] {
-        *aws.sts.lock().unwrap() = Some(answer);
-        let text = said(&store(&url, false).await).await;
-        assert_eq!(StoreBarrier::named_in(&text), barrier, "{text}");
-        assert!(!text.contains("aws sso login"), "{text}");
-        let names_profile = text.contains("AWS profile both");
-        assert_eq!(names_profile, barrier == Some(expired), "{text}");
-    }
-    let given = store(&url, true).await;
-    *aws.store.lock().unwrap() = Some((404, "NoSuchBucket"));
-    let text = given.list("").await.unwrap_err().to_string();
-    assert_eq!(StoreBarrier::named_in(&text), None, "{text}");
-    assert!(text.contains("NoSuchBucket"), "{text}");
-
-    // One variable without the other is not used, and the profile counts.
-    std::env::set_var("AWS_PROFILE", "session");
-    std::env::set_var("AWS_ENDPOINT_URL_SSO", &url);
-    std::env::set_var("AWS_ACCESS_KEY_ID", "example-id");
-    aws.good.lock().unwrap().clear();
-    assert_eq!(
-        said(&store(&url, false).await).await,
-        named(expired, session)
-    );
-    std::env::remove_var("AWS_ACCESS_KEY_ID");
+    keys_and_buckets_are_no_login(&aws, &url).await;
 
     // The store itself answers to credentials that came with a grant.
     let given = store(&url, true).await;
