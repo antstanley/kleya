@@ -2,7 +2,7 @@
 
 A **Library** is one definition of the skills, MCP servers and plugins that your coding harnesses should have. Without it, you repeat the same setup for every harness on every machine, because each one has its own place and format for MCP servers.
 
-You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach`.
+You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them.
 
 ## Quick start
 
@@ -69,6 +69,26 @@ dev	missing-command	issues
 ```
 
 `missing-command` means that the Library is attached, but the program of this server is not on the Node. Kleya installs no programs. `missing-credential` names a value that this release cannot deliver yet. The server starts without it.
+
+### Attach it at launch
+
+```bash
+kleya launch --name dev --library team
+```
+
+`kleya` checks the Library before it starts anything. If it is not valid, or does not go together with the settings of `--machine`, the launch exits `2` and costs nothing. `--dry-run` checks it too. The Node gets the Library as it was at that moment, after the machine settings and before `--remote-job` and `--connect`.
+
+To use one for every launch, name it in `~/.config/kleya/config.toml`:
+
+```toml
+default_library = "team"
+```
+
+Each launch then says that it uses this Library and why. `--library` replaces it, and `--no-library` leaves it out. Nodes that you have already are not changed.
+
+- **A program or credential is missing.** That is a warning, and the launch goes on.
+- **The Node does not take the Library.** The launch stops before the job and the shell. The Node keeps running, and stderr names the commands that do the rest. Do not launch again.
+- **`--no-wait-bootstrap` and `--enrollment fingerprint`** end before the Node can take a Library, so stderr names the command for later. `--library` cannot be combined with `--no-wait-bootstrap`.
 
 ### What happens to your own settings
 
