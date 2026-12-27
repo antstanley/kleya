@@ -32,8 +32,14 @@ async fn an_interrupt_ends_the_first_question_to_a_daemon_that_does_not_answer()
         (&["mount", "alpha"][..], "cancelled: space 'alpha'"),
         (&["status", "alpha"], "cancelled: space 'alpha'"),
         (&["ws", "list", "alpha"], "cancelled: space 'alpha'"),
-        (&["ws", "attach", "alpha", "main"], "the workspace attach"),
-        (&["ws", "release", "alpha", "main"], "the workspace release"),
+        (
+            &["ws", "attach", "alpha", "main"],
+            "'main' of space 'alpha' is still being attached",
+        ),
+        (
+            &["ws", "release", "alpha", "main"],
+            "'main' of space 'alpha' is still being released",
+        ),
         (&["scratch", "path", "alpha"], "cancelled: space 'alpha'"),
         (&["artifact", "list", "alpha"], "cancelled: space 'alpha'"),
         (
@@ -42,11 +48,17 @@ async fn an_interrupt_ends_the_first_question_to_a_daemon_that_does_not_answer()
         ),
         (&["verify-commit", "alpha", "@"], "cancelled: space 'alpha'"),
         (&["daemon", "status", "alpha"], "cancelled: space 'alpha'"),
-        (&["daemon", "stop", "alpha"], "finish the unmount"),
-        (&["unmount", "alpha"], "finish the unmount"),
+        (
+            &["daemon", "stop", "alpha"],
+            "space 'alpha' is still being unmounted",
+        ),
+        (
+            &["unmount", "alpha"],
+            "space 'alpha' is still being unmounted",
+        ),
         (
             &["unmount", "alpha", "--discard", "--yes"],
-            "cancelled: space 'alpha'",
+            "cancelled: space 'alpha'\n",
         ),
         (&["store", "move", "alpha"], "does not answer"),
     ] {
@@ -61,15 +73,19 @@ async fn an_interrupt_ends_the_first_question_to_a_daemon_that_does_not_answer()
     }
 }
 
+/// Whether SIGINT is in the set `name` of a process, whose `/proc/<pid>/status` is given.
+#[cfg(target_os = "linux")]
+fn has_interrupt(status: &str, name: &str) -> bool {
+    let line = status.lines().find_map(|line| line.strip_prefix(name));
+    let signals = u64::from_str_radix(line.unwrap().trim(), 16).unwrap();
+    signals & (1 << (Signal::INT.as_raw() - 1)) != 0
+}
+
 /// Whether the process `pid` keeps SIGINT waiting, and whether it has a handler for it.
 #[cfg(target_os = "linux")]
 fn interrupt_is_held_or_caught(pid: u32) -> (bool, bool) {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    let has = |name: &str| {
-        let line = status.lines().find_map(|line| line.strip_prefix(name));
-        let signals = u64::from_str_radix(line.unwrap().trim(), 16).unwrap();
-        signals & (1 << (Signal::INT.as_raw() - 1)) != 0
-    };
+    let has = |name| has_interrupt(&status, name);
     (has("SigBlk:"), has("SigCgt:"))
 }
 
@@ -118,9 +134,11 @@ fn lock(machine: &Machine) -> String {
     fs::create_dir(&tools).unwrap();
     let noted = pid.with_extension("new");
     let script = format!(
-        "#!/bin/sh\necho $$ > '{0}'\nmv '{0}' '{1}'\nexec sleep 30\n",
+        "#!/bin/sh\ncat /proc/$$/status > '{2}' 2>/dev/null\necho $$ > '{0}'\nmv '{0}' '{1}'\n\
+         exec sleep 30\n",
         noted.display(),
-        pid.display()
+        pid.display(),
+        machine.path("op.status").display()
     );
     fs::write(tools.join("op"), script).unwrap();
     fs::set_permissions(tools.join("op"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -150,6 +168,14 @@ async fn an_interrupt_ends_the_wait_for_a_key_store() {
         while !noted.exists() {
             assert!(started.elapsed() < END_LIMIT, "{}", run.screen());
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A program inherits what `kleya` blocks, and could ignore Ctrl-C for ever.
+        #[cfg(target_os = "linux")]
+        {
+            let status = fs::read_to_string(machine.path("op.status")).unwrap();
+            for set in ["SigBlk:", "SigIgn:"] {
+                assert!(!has_interrupt(&status, set), "{args:?}: {status}");
+            }
         }
         let interrupted_at = Instant::now();
         // Only `kleya` itself: `op` can ignore it, as one with a window of its own would.
