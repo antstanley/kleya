@@ -494,6 +494,8 @@ fn a_teardown_removes_in_order_and_names_what_stays() {
     }
     assert_eq!(lab.asked(), ["setup-plan", "policy", "role"]);
     let spec = &lab.requests()[0]["spec"];
+    // Its lines on what to do next have nothing for that file.
+    assert!(!stderr.contains("the configuration file"), "{stderr}");
     assert_eq!(spec["direction"], "teardown");
     assert_eq!(spec["account"], PIN[1]);
     // --yes stands for neither.
