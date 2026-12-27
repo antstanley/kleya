@@ -536,6 +536,7 @@ async fn an_interrupt_ends_a_launch_wherever_it_waits() {
         "managed": true,
     });
     let answers = [
+        json!({"kind": "nodes", "id": 0, "nodes": []}),
         json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
         json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
         json!({"kind": "node", "id": 0, "node": node}),
@@ -580,7 +581,7 @@ async fn an_interrupt_ends_the_look_for_the_release_before_anything_is_launched(
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("https://{}", server.local_addr().unwrap());
-    let mut launch = user.kleya(&["--provider", "mock", "launch", "--name", NODE]);
+    let mut launch = user.kleya(&["--provider", "mock", "launch", "--name", "new"]);
     let child = launch.env("KLEYA_UPDATE_API_URL", api).spawn().unwrap();
     // The server says nothing.
     let asked = tokio::time::timeout(LIMIT, server.accept()).await;
@@ -590,7 +591,7 @@ async fn an_interrupt_ends_the_look_for_the_release_before_anything_is_launched(
     let ended = ended.expect("goes on").unwrap();
     let said = String::from_utf8(ended.stderr).unwrap();
     assert_eq!(ended.status.code(), Some(130), "{said}");
-    assert!(said.contains("cancelled: box-1"), "{said}");
+    assert!(said.contains("cancelled: new"), "{said}");
     assert!(!user.path("started").exists(), "the provider was started");
 }
 
@@ -629,6 +630,36 @@ async fn an_interrupt_ends_a_change_of_the_library() {
     assert_eq!(interrupt_everywhere(&user, &attach, |_| {}).await, 10);
     let detach = ["library", "detach", "--node", NODE];
     assert_eq!(interrupt_everywhere(&user, &detach, |_| {}).await, 8);
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_the_wait_for_a_node_that_lists_or_disables_a_capability() {
+    let user = User::new();
+    for (args, may_change) in [
+        (&["cap", "list", "--node", NODE][..], false),
+        (&["cap", "disable", "nodes", "--node", NODE], true),
+    ] {
+        let kleyad = PrivateUnixListener::bind(user.path("run").join(KLEYAD_SOCKET_NAME)).unwrap();
+        let child = user.kleya(args).spawn().unwrap();
+        let asked = async {
+            let mut bus = kleyad.accept().await;
+            let _hello: BusHello = read_frame(&mut bus).await.unwrap();
+            let request: BusRequest = read_frame(&mut bus).await.unwrap();
+            assert!(matches!(request, BusRequest::RemoteCoreRequest { .. }));
+            bus
+        };
+        let _unanswered = tokio::time::timeout(LIMIT, asked).await.unwrap();
+        interrupt(&child);
+        let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+        let ended = ended
+            .unwrap_or_else(|_| panic!("{args:?} goes on"))
+            .unwrap();
+        let said = String::from_utf8(ended.stderr).unwrap();
+        assert_eq!(ended.status.code(), Some(130), "{args:?}: {said}");
+        assert!(said.contains("cancelled: box-1"), "{said}");
+        let still = "if box-1 has the request, it still disables 'nodes'";
+        assert_eq!(said.contains(still), may_change, "{said}");
+    }
 }
 
 /// `kleya` waits for the `kleyad` that it has started before it asks the first Node.

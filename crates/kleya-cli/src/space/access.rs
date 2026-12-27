@@ -12,6 +12,7 @@ use super::{
 use crate::{
     bindings::BindingStore,
     bus::{is_invalid_reply, resolve_runtime_paths},
+    caller::Kleya,
     clap_args::SpacePublishArgs,
     creds,
     envelope::print_json_list,
@@ -101,7 +102,7 @@ pub(super) async fn run_members(
     json: bool,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     let nodes = Nodes::load()?;
     let query = Query {
         with_members: true,
@@ -161,15 +162,16 @@ fn print_member(member: &SpaceMember) -> Result<()> {
 fn report_undelivered(left: &UndeliveredMember, nodes: &Nodes) {
     let member = left.endpoint_id.as_ref();
     let member = member.map_or_else(|| "unknown member".to_owned(), |id| nodes.describe(id));
+    let look_for_record = format!(
+        "an access record is missing; repeat after two minutes, in which a host that has it puts \
+         it back. If no host and no other machine with the root key has it any more, run `{Kleya} \
+         space recover <SPACE> --lost-record`, which ends the access of every host"
+    );
     let advice = match left.reason {
         UndeliveredReason::Unreadable => {
             "attach that host again, or delete the object if no host uses it"
         }
-        UndeliveredReason::UnknownKey => {
-            "an access record is missing; repeat after two minutes, in which a host that has it \
-             puts it back. If no host and no other machine with the root key has it any more, run \
-             `kleya space recover <SPACE> --lost-record`, which ends the access of every host"
-        }
+        UndeliveredReason::UnknownKey => &look_for_record,
         UndeliveredReason::NoPresence => "attach that host again, or unmount the Space there",
         UndeliveredReason::OverLimit => "unmount the Space on hosts that no longer need it",
         UndeliveredReason::NotInRecord => "attach that host again",
@@ -232,7 +234,9 @@ pub(super) async fn run_revoke(
     options: PublishOptions,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let owner = Owner::open(cfg, name)?;
+    let Some(owner) = open_owner(cfg, name, cancel).await? else {
+        return Ok(interrupted());
+    };
     let member = target.resolve()?;
     let nodes = Nodes::load()?;
     let question = format!(
@@ -260,13 +264,28 @@ pub(super) async fn run_rotate_keys(
     options: PublishOptions,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let mut command = Command::new(cfg, Owner::open(cfg, name)?, Nodes::load()?, None);
+    let Some(owner) = open_owner(cfg, name, cancel).await? else {
+        return Ok(interrupted());
+    };
+    let mut command = Command::new(cfg, owner, Nodes::load()?, None);
     command.allow_undelivered = options.allow_undelivered;
     let question = format!("change the keys of Space '{name}'?");
     if !confirm(question, options, cancel).await? {
         return Ok(interrupted());
     }
     command.run(cancel).await?.exit_code()
+}
+
+/// [`Owner::open`]. Returns nothing if the operator interrupted.
+pub(super) async fn open_owner(
+    cfg: &ParsedConfig,
+    name: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<Owner>> {
+    match Owner::open(cfg, name, cancel).await {
+        Err(Error::UserAborted) => Ok(None),
+        opened => opened.map(Some),
+    }
 }
 
 /// Get the operator's yes. Returns whether to go on: `false` if the operator interrupted.
@@ -644,11 +663,11 @@ impl<'a> Command<'a> {
     }
 
     /// What finishes the steps that are left. A second recovery finds nothing to recover.
-    const fn again(&self) -> &'static str {
+    fn again(&self) -> String {
         if self.recovered.is_some() {
-            "run `kleya space rotate-keys`"
+            format!("run `{Kleya} space rotate-keys`")
         } else {
-            "repeat the command"
+            "repeat the command".to_owned()
         }
     }
 
@@ -695,7 +714,7 @@ impl<'a> Command<'a> {
         }
         let (name, again) = (self.owner.name().to_owned(), self.again());
         for lease in &report.unreleased {
-            self.remains(&describe_unreleased(lease, &name, again));
+            self.remains(&describe_unreleased(lease, &name, &again));
         }
         self.report_failing(&report.unreleased, &name);
         let Some(undelivered) = &report.undelivered else {
@@ -722,7 +741,7 @@ impl<'a> Command<'a> {
         for (workspace, reason) in failing.unwrap_or_default() {
             if reported.iter().all(|lease| lease.workspace != workspace) {
                 self.remains(&format!(
-                    "the lease of workspace '{workspace}' fails: {}; run: kleya space recover \
+                    "the lease of workspace '{workspace}' fails: {}; run: {Kleya} space recover \
                      {space} --ws {workspace}",
                     reason.as_str()
                 ));
@@ -734,9 +753,9 @@ impl<'a> Command<'a> {
     async fn look_for_conflict(&mut self) {
         match self.owner.read(Query::default(), None).await {
             Ok((heads, _)) if !heads.in_conflict() => {}
-            Ok(_) => self.remains(
-                "access records are still in conflict; run `kleya space rotate-keys` again",
-            ),
+            Ok(_) => self.remains(&format!(
+                "access records are still in conflict; run `{Kleya} space rotate-keys` again"
+            )),
             Err(err) => self.remains(&format!(
                 "whether access records are still in conflict could not be read: {err}"
             )),
@@ -825,7 +844,7 @@ impl<'a> Command<'a> {
             }
             Notice::Refused(reason) => self.remains(&format!(
                 "{host} does not follow the new access record: {reason}. If it has a record that \
-                 this machine had not seen, run `kleya space rotate-keys`"
+                 this machine had not seen, run `{Kleya} space rotate-keys`"
             )),
         }
     }
@@ -934,7 +953,7 @@ fn describe_unreleased(lease: &UnreleasedLease, space: &str, again: &str) -> Str
         "the lease of workspace '{workspace}' fails: {}",
         reason.as_str()
     );
-    let repair = format!("kleya space recover {space} --ws {workspace}");
+    let repair = format!("{Kleya} space recover {space} --ws {workspace}");
     if lease.marked {
         return format!("{why}; run: {repair}");
     }

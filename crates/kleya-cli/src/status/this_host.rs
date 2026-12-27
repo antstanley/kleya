@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     bus::{ask_space, is_invalid_reply, KleyadBus, RuntimePaths, LOCAL_REVISION},
+    caller::Kleya,
     space::{left_copy, retained_store, usual_mountpoint},
 };
 use kleya_core::{
@@ -51,11 +52,10 @@ impl Kleyad {
     pub(super) fn refusal(&self) -> Option<String> {
         match self {
             Self::Silent(why) => Some(why.clone()),
-            Self::Running { revision, .. } if revision != LOCAL_REVISION => Some(
-                "the kleyad of this host is of another build than this kleya. Run kleya daemon \
+            Self::Running { revision, .. } if revision != LOCAL_REVISION => Some(format!(
+                "the kleyad of this host is of another build than this kleya. Run {Kleya} daemon \
                  stop, and the next command starts the right one"
-                    .to_owned(),
-            ),
+            )),
             Self::Absent | Self::Running { .. } => None,
         }
     }
@@ -84,9 +84,9 @@ pub(super) async fn look_at_kleyad(
         })
     };
     let help = if is_system_runtime_dir(&paths.runtime_dir) {
-        "'systemctl status kleyad' shows why"
+        "'systemctl status kleyad' shows why".to_owned()
     } else {
-        "'kleya daemon stop' ends it, and the next command that needs it starts it again"
+        format!("'{Kleya} daemon stop' ends it, and the next command that needs it starts it again")
     };
     match timeout(ASKED, asked).await {
         Ok(Ok(kleyad)) => kleyad,
@@ -110,11 +110,10 @@ pub(super) async fn look(
     let is_overridden = std::env::var_os("KLEYA_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty());
     let may_miss = matches!(kleyad, Kleyad::Absent) && !is_node && !is_overridden;
     if may_miss && Path::new(NODE_SOCKET).exists() {
-        host.unknown(
+        host.unknown(format!(
             "this is a Node, and its daemons were not asked. Run KLEYA_RUNTIME_DIR=/run/kleya \
-             kleya status"
-                .to_owned(),
-        );
+             {Kleya} status"
+        ));
     }
     let (spaces, measured) = tokio::join!(ask_spaces(paths, kleyad), health::measure());
     match spaces {
@@ -160,7 +159,7 @@ fn judge_kleyad(host: &mut HostStatus, kleyad: &Kleyad, is_node: bool) {
     } else if revision != LOCAL_REVISION {
         let text = format!(
             "kleyad is of build {revision} and this kleya of {LOCAL_REVISION}, so that commands \
-             are refused. Run kleya daemon stop, and the next command starts the right one"
+             are refused. Run {Kleya} daemon stop, and the next command starts the right one"
         );
         host.problem(ProblemKind::Revision, text);
     }

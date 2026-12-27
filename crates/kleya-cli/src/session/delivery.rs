@@ -9,6 +9,7 @@ use super::{
 use crate::{
     bindings::BindingStore,
     bus::{resolve_bin_dir, KleyadBus},
+    caller::Kleya,
     cap::map_core_error,
     creds::{self, utc_minutes, SecretDelivery, SecretInfo, SecretStore},
     node_session::mismatch_allowed,
@@ -276,10 +277,10 @@ impl<'a> ForRun<'a> {
             let health = NodeControlRequest::Health {};
             let answer = ask_noded(bus, &self.binding, &health).await;
             if !matches!(answer, Ok(NodeControlReply::Health { .. })) {
-                return Err(io(
+                return Err(io(&format!(
                     "kleya-noded on this Node cannot take secrets for a program; nothing was \
-                     sent. Update it with kleya node update",
-                ));
+                     sent. Update it with {Kleya} node update"
+                )));
             }
         }
         let mut random = [0; 32];

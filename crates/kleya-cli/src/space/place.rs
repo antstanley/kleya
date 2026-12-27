@@ -3,12 +3,8 @@
 //! The daemon decides, because it holds the lock of the Space. What is here asks it, and explains
 //! the answer.
 
-use super::{map_space_ipc_error, send_local_space_ipc, start_local_space, utc};
-use crate::{
-    bus::{is_invalid_reply, resolve_runtime_paths},
-    config_loader::{self, unusual_file},
-    exit_code, output,
-};
+use super::{ask_local_space, map_space_ipc_error, start::ask_or_start, utc};
+use crate::{bus::resolve_runtime_paths, caller::Kleya, config_loader, exit_code, output};
 use kleya_core::{limits::STORE_PLACE_CHECK_TIMEOUT_SECONDS, Error, ParsedConfig, Result};
 use kleya_ipc::{
     has_local_store, is_system_runtime_dir, spaces_state_dir_beside,
@@ -58,8 +54,6 @@ pub(super) struct Setting {
     /// Name of the setting that says so.
     key: Option<String>,
     file: Option<PathBuf>,
-    /// Whether another command only sees it with `--config`.
-    needs_option: bool,
 }
 
 impl Setting {
@@ -69,7 +63,6 @@ impl Setting {
         Ok(Self {
             dir,
             key,
-            needs_option: unusual_file(cfg).is_some(),
             file: cfg.file.clone(),
         })
     }
@@ -83,23 +76,9 @@ impl Setting {
         }
     }
 
-    /// `kleya space <words>` with the same configuration.
-    pub(super) fn command(&self, words: &str) -> String {
-        match self.option() {
-            Some(option) => format!("kleya {option} space {words}"),
-            None => format!("kleya space {words}"),
-        }
-    }
-
     /// The file in which a line can be added.
     fn file_to_edit(&self) -> PathBuf {
         config_loader::file_to_edit(self.file.as_deref())
-    }
-
-    /// The option that another command needs to have the same configuration.
-    pub(super) fn option(&self) -> Option<String> {
-        let file = self.file.as_ref().filter(|_| self.needs_option);
-        file.map(|file| format!("--config {}", quoted(file)))
     }
 
     /// The directory as a request names it.
@@ -158,22 +137,7 @@ pub(super) async fn compare(
     cancel: &CancellationToken,
 ) -> Result<Compared> {
     let request = setting.request()?;
-    let asked = async {
-        match send_local_space_ipc(space.as_str(), &request).await {
-            Err(err) if !is_invalid_reply(&err) => {
-                // A wrong setting is found before a program is started for it.
-                request.validate().map_err(super::map_space_err)?;
-                start_local_space(cfg, space.as_str(), &request, cancel).await
-            }
-            answered => answered,
-        }
-    };
-    let answer = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        answer = asked => answer?,
-    };
-    match answer {
+    match ask_or_start(cfg, space.as_str(), &request, cancel).await? {
         SpaceIpcResponse::StorePlace {
             state: StorePlaceState::Ready,
             store_dir,
@@ -195,11 +159,14 @@ pub(super) async fn compare(
             ..
         } => {
             let places = (store_dir.as_str(), configured_store_dir.as_str());
-            Ok(stop_at_difference(space, setting, places).await)
+            stop_at_difference(space, setting, places, cancel).await
         }
         SpaceIpcResponse::Error { code, reason } => {
             if code == SpaceIpcErrorCode::Invalid && reason.starts_with(OLDER_REASON) {
-                let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+                let status = ask_local_space(space, &STATUS, cancel).await;
+                if matches!(status, Err(Error::UserAborted)) {
+                    return Err(Error::UserAborted);
+                }
                 let has_store = matches!(status, Ok(SpaceIpcResponse::Status { .. }));
                 return goes_on_with_older(space, has_store);
             }
@@ -211,10 +178,12 @@ pub(super) async fn compare(
     }
 }
 
-/// The exit code for a failure of the daemon, whose text can have several lines.
+/// The exit code for a failure of the daemon, whose text can have several lines. Some of them are
+/// commands for this host, and the daemon does not know the options that they need.
 pub(super) fn explain(code: SpaceIpcErrorCode, space: &SpaceName, reason: String) -> Result<i32> {
     if code == SpaceIpcErrorCode::Invalid && reason.contains('\n') {
-        return Ok(refuse(reason));
+        let commands = format!("\n  {Kleya} space ");
+        return Ok(refuse(reason.replace("\n  kleya space ", &commands)));
     }
     Err(map_space_ipc_error(code, space.as_str(), None, reason))
 }
@@ -225,7 +194,7 @@ fn goes_on_with_older(space: &SpaceName, has_store: bool) -> Result<Compared> {
     if !has_store {
         return Err(invalid(format!(
             "the running kleya-spaced of space '{space}' is of an earlier version and does not \
-             know where its local store should be; run `kleya space daemon stop {space}` and \
+             know where its local store should be; run `{Kleya} space daemon stop {space}` and \
              repeat the command"
         )));
     }
@@ -243,21 +212,31 @@ async fn stop_at_difference(
     space: &SpaceName,
     setting: &Setting,
     places: (&str, &str),
-) -> Compared {
-    let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+    cancel: &CancellationToken,
+) -> Result<Compared> {
+    let status = ask_local_space(space, &STATUS, cancel).await;
+    if matches!(status, Err(Error::UserAborted)) {
+        return Err(Error::UserAborted);
+    }
     let open = status.ok().as_ref().and_then(Open::of);
     let text = difference(space, setting, places, open);
     if open.is_some_and(Open::is_in_use) {
         text.lines().for_each(output::hint);
-        return Compared::OnlyRenews;
+        return Ok(Compared::OnlyRenews);
     }
-    Compared::Refused(refuse(text))
+    Ok(Compared::Refused(refuse(text)))
 }
 
 /// Fail unless the Space is still mounted or a local copy, before a grant that was only to be
 /// renewed is sent. Otherwise the attach would open a store that is not where the setting names it.
-pub(super) async fn check_still_mounted(space: &SpaceName) -> Result<()> {
-    let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+pub(super) async fn check_still_mounted(
+    space: &SpaceName,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let status = ask_local_space(space, &STATUS, cancel).await;
+    if matches!(status, Err(Error::UserAborted)) {
+        return Err(Error::UserAborted);
+    }
     let open = status.ok().as_ref().and_then(Open::of);
     if open.is_some_and(Open::is_in_use) {
         return Ok(());
@@ -327,7 +306,7 @@ fn difference(
 ) -> String {
     let current = Path::new(current);
     let above = current.parent().unwrap_or(current);
-    let move_store = setting.command(&format!("store move {space}"));
+    let move_store = format!("{Kleya} space store move {space}");
     let outcome = match open {
         Some(Open::Mounted) => "The Space stays mounted with it, and only its grant is renewed.",
         Some(Open::Copied) => "The local copy goes on with it, and only its grant is renewed.",
@@ -354,9 +333,8 @@ fn difference(
                 }
             }
             lines.push(format!(
-                "to move it there, run these and repeat the command:\n  {}\n  {move_store}",
-                setting.command(&format!("unmount {space} --offline"))
-            ));
+                "to move it there, run these and repeat the command:\n  {Kleya} space unmount {space} --offline\n  {move_store}"
+));
         }
     }
     lines.push(format!(
@@ -396,8 +374,8 @@ pub(super) fn report_attached(
                  without --offline, set spaces.{space}.store_dir to \
                  '<XDG_STATE_HOME>/kleya/spaces', and mount again. Edits there that the bucket \
                  does not have are then in quarantine, if their workspace has been attached with \
-                 another store since, as by this mount: `kleya space quarantine list {space}` \
-                 shows them, and `kleya space quarantine restore {space} <QUARANTINE>` brings \
+                 another store since, as by this mount: `{Kleya} space quarantine list {space}` \
+                 shows them, and `{Kleya} space quarantine restore {space} <QUARANTINE>` brings \
                  them back"
             ));
         }
@@ -580,9 +558,8 @@ fn check_below(
             "XDG_STATE_HOME names {}, which is not there, and an earlier version of Kleya may \
              have kept a local store of space '{space}' below it. Nothing was changed. If it is \
              on a disk, connect that and repeat the command. To go on without it, run `env -u \
-             XDG_STATE_HOME {}`",
-            quoted(base),
-            setting.command(words)
+             XDG_STATE_HOME {Kleya} space {words}`",
+            quoted(base)
         )));
     }
     let counts = recorded.map(|location| location.current.path(state_dir, space.as_str()));
@@ -652,9 +629,9 @@ pub(super) fn check_marks(cfg: &ParsedConfig, space: &SpaceName, words: &str) ->
     }
     Err(invalid(format!(
         "an earlier version of Kleya has kept lease marks of space '{space}' in {}, and this \
-         command needs them. Nothing was changed. Run `{}` first",
-        quoted(&marks),
-        setting.command(&format!("store move {space}"))
+         command needs them. Nothing was changed. Run `{Kleya} space store \
+         move {space}` first",
+        quoted(&marks)
     )))
 }
 

@@ -2,6 +2,8 @@
 
 #![allow(missing_docs, clippy::unwrap_used)]
 
+mod own_config;
+
 use kleya_cli::{bindings::BindingStore, envelope::NodeRevocation};
 use kleya_core::{
     remote::Enrollment, AlpnName, Blake3Digest, IrohEndpointId, JsonData, PluginName,
@@ -146,7 +148,7 @@ async fn revoke(user: &User, extra: &[&str], script: Vec<BusResponse>) -> Output
 }
 
 fn text(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).unwrap()
+    own_config::without_config(std::str::from_utf8(bytes).unwrap())
 }
 
 fn confirmed(binding: HostBinding) -> BusResponse {

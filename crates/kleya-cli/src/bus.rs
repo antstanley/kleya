@@ -2,7 +2,7 @@
 //!
 //! `kleya` links zero `iroh` crates and delegates all mesh transport to `kleyad`.
 
-use crate::{bindings::BindingStore, output, plugin::build_provider_config};
+use crate::{bindings::BindingStore, caller::Kleya, output, plugin::build_provider_config};
 use kleya_core::{
     limits::NODE_WAIT_HINT_SECONDS, remote::Enrollment, AlpnName, Blake3Digest, Error, IpcVersion,
     IrohEndpointId, ParsedConfig, Result,
@@ -448,7 +448,7 @@ impl KleyadBus {
         }
         Err(Error::Io(io::Error::other(format!(
             "the local kleyad runs revision {}, but this kleya is {LOCAL_REVISION}; \
-             run: kleya daemon stop",
+             run: {Kleya} daemon stop",
             info.revision
         ))))
     }
@@ -670,7 +670,7 @@ fn no_answer(node: &str, waited: Duration) -> String {
     let seconds = waited.as_secs();
     format!(
         "Node '{node}' did not answer within {seconds} s. It may be starting, stopped or without \
-         a network. 'kleya list' shows its state"
+         a network. '{Kleya} list' shows its state"
     )
 }
 

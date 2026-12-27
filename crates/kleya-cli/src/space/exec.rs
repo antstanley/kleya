@@ -2,8 +2,9 @@
 
 use super::{
     author, enter, host_env, map_space_ipc_error, parse_space_name, parse_ws_name,
-    send_local_space_ipc, sign_commit,
+    send_local_space_ipc, sign_commit, start::is_absent,
 };
+use crate::caller::Kleya;
 use crate::output;
 use kleya_core::{secrets::other_logins, Error, Result};
 use kleya_ipc::hide_memory;
@@ -82,11 +83,11 @@ impl Lost {
 }
 
 /// The terminal as it was before the command, which cannot restore it itself if it is killed.
-struct Terminal(Termios);
+pub(super) struct Terminal(Termios);
 
 impl Terminal {
     /// `None` without a terminal, or in the background of its shell, which then uses it itself.
-    fn read() -> Option<Self> {
+    pub(super) fn read() -> Option<Self> {
         let stdin = io::stdin();
         let modes = tcgetattr(&stdin).ok()?;
         // A terminal that does not control this session has no foreground.
@@ -94,7 +95,7 @@ impl Terminal {
         (!others).then_some(Self(modes))
     }
 
-    fn restore(&self) {
+    pub(super) fn restore(&self) {
         let stdin = io::stdin();
         // The command may have made another group the foreground, and changing a terminal from the
         // background stops the program that does it.
@@ -115,12 +116,10 @@ impl Terminal {
 /// `is_watched`, this process becomes the command. `own_variables` of this process win over those
 /// of the Space.
 pub(super) async fn run_space_exec(
-    name: &str,
-    ws: &str,
+    (name, ws): (&str, &str),
     own_variables: &[String],
     command: &[String],
-    is_watched: bool,
-    has_host_files: bool,
+    (is_watched, has_host_files): (bool, bool),
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let target = Target {
@@ -180,12 +179,6 @@ async fn stop(child: &mut Child) -> io::Result<()> {
         return Ok(());
     }
     child.kill().await
-}
-
-/// Whether nothing listens on a socket.
-fn is_absent(err: &io::Error) -> bool {
-    use io::ErrorKind::{ConnectionRefused, NotFound};
-    matches!(err.kind(), NotFound | ConnectionRefused)
 }
 
 impl Target {
@@ -281,7 +274,7 @@ impl Target {
             output::hint(format_args!(
                 "packages and build files go into the mount, because the kleya-spaced that serves \
                  space '{space}' is older than this kleya; to change that, run \
-                 `kleya space unmount {space}` and mount the space again",
+                 `{Kleya} space unmount {space}` and mount the space again",
                 space = self.space
             ));
             answer = self.ask_exec_env(false).await?;
@@ -333,7 +326,7 @@ impl Target {
         Error::ConfigInvalid {
             reason: format!(
                 "the kleya-spaced that serves space '{space}' is older than this kleya; run \
-                 `kleya space unmount {space}` and mount the space again"
+                 `{Kleya} space unmount {space}` and mount the space again"
             ),
         }
     }

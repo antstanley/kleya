@@ -4,6 +4,7 @@ use super::status::{code_of_error, combined, Asked, Here, LibraryNodeStatus, Sta
 use crate::{
     bindings::{refuse_revoked, BindingStore},
     bus::{resolve_runtime_paths, KleyadBus},
+    caller::Kleya,
     clap_args::{Cli, LibraryChangeArgs},
     envelope,
     interrupt::wait_or_cancel,
@@ -237,7 +238,7 @@ async fn change(
         if cancel.is_cancelled() && answer.is_err() {
             output::hint(format_args!(
                 "interrupted at node '{node}', which may still complete the change; \
-                 to see its state, run: kleya library status --node {node}"
+                 to see its state, run: {Kleya} library status --node {node}"
             ));
             // The Nodes before it are done, and nobody else says how that went.
             if json && !results.is_empty() {
