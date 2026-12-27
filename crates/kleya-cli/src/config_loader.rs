@@ -78,10 +78,11 @@ pub(crate) fn unusual_file(cfg: &ParsedConfig) -> Option<&Path> {
 
 /// The configuration file in which a line can be added: `file`, or the usual one if none was read.
 pub(crate) fn file_to_edit(file: Option<&Path>) -> PathBuf {
-    file.map(Path::to_path_buf).unwrap_or_else(|| {
+    let usual = || {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         home.unwrap_or_default().join(".config/kleya/config.toml")
-    })
+    };
+    file.map_or_else(usual, Path::to_path_buf)
 }
 
 #[cfg(test)]
