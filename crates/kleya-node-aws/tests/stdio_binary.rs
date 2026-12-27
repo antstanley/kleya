@@ -1,6 +1,6 @@
 //! End-to-end stdio JSON-RPC tests spawning the real `kleya-node-aws` binary.
 
-#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use kleya_core::remote::Enrollment;
 use node_core::{
