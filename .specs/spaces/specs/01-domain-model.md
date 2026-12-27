@@ -194,7 +194,7 @@
 | `STORE_BACKLOG_CHANGES_MAX` | `1_024` | Changes that are not synced from which on every write waits for a sync |
 | `STORE_BACKLOG_EXTENTS_MAX` | `512` | The same for new and replaced extents (32 MiB) |
 | `STORE_SYNC_THREADS` | `16` | Extents that are synced at the same time |
-| `STORE_PATH_BYTES_MAX` | `1_024` | Longest path of a chosen place, with the name of the Space |
+| `STORE_PATH_BYTES_MAX` | `768` | Longest path of a chosen place, with the name of the Space. macOS allows 1,024 bytes for a whole path, and the files of the store lie below it |
 | `STORE_LOCATION_BYTES_MAX` | `32_768` | Largest `store-location.json` or `place.json` a host will read (32 KiB) |
 | `STORE_PLACE_CHECK_TIMEOUT_SECONDS` | `5` | Limit on looking at a chosen place, whose volume may not answer |
 | `STORE_COPY_BUFFER_BYTES` | `1_048_576` | Read at once when a store is copied or compared (1 MiB) |

@@ -1414,7 +1414,7 @@
             "dir": {
               "type": ["string", "null"],
               "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
-              "maxLength": 1024,
+              "maxLength": 768,
               "description": "store_dir of the configuration for this Space, with ~/ expanded. null without a setting, which means the default place."
             }
           }
@@ -1430,7 +1430,7 @@
             "dir": {
               "type": ["string", "null"],
               "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
-              "maxLength": 1024,
+              "maxLength": 768,
               "description": "store_dir of the configuration for this Space, with ~/ expanded. null without a setting, which means the default place."
             },
             "cancel": { "type": "boolean", "default": false }
@@ -1472,8 +1472,8 @@
             "path": {
               "type": "string",
               "pattern": "^/[^\\u0000-\\u001f\\u007f]*$",
-              "maxLength": 1024,
-              "description": "Absolute path of <dir>/<space> in UTF-8, without symbolic links. At most 1024 bytes."
+              "maxLength": 768,
+              "description": "Absolute path of <dir>/<space> in UTF-8, without symbolic links. At most 768 bytes."
             },
             "place_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
           }
