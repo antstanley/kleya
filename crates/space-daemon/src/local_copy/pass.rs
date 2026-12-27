@@ -321,8 +321,11 @@ impl<'c> Pass<'c> {
                 .path
                 .match_indices('/')
                 .map(|(at, _)| &change.path[..at]);
-            // The store would refuse a file without its directory, and all that go with it.
-            if dirs.any(|dir| missing.contains(dir)) {
+            // The store would refuse a file without its directory, and all that go with it. A
+            // directory that has replaced a file may be something else again, and not stored.
+            let noted = &self.trees[tree].noted;
+            let is_no_dir = |dir: &str| noted.get(dir).is_some_and(|it| !it.state.kind.is_dir());
+            if dirs.any(|dir| missing.contains(dir) || is_no_dir(dir)) {
                 stored.unstored.push(change.clone());
                 continue;
             }

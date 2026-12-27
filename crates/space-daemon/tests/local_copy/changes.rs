@@ -414,6 +414,43 @@ fn a_file_that_is_renamed_during_a_pass_is_never_lost() {
     copy.assert_same();
 }
 
+/// The directory can be away when it is to be stored, and back when the file in it is.
+#[test]
+fn a_directory_that_comes_and_goes_in_the_place_of_a_file_fails_no_pass() {
+    let (_dir, mut copy) = copy_with(&[("d/a", "below")]);
+    let (name, dir) = (copy.at("ws/dev/c"), copy.at("ws/dev/d"));
+    for round in 0..150 {
+        fs::write(&name, "file").unwrap();
+        copy.pass();
+        fs::remove_file(&name).unwrap();
+        let is_done = Arc::new(AtomicBool::new(false));
+        let program = thread::spawn({
+            let (is_done, name, dir) = (Arc::clone(&is_done), name.clone(), dir.clone());
+            move || {
+                // A pause of the system would be longer than the time between two files.
+                let wait = |micros| {
+                    let begin = std::time::Instant::now();
+                    while begin.elapsed() < Duration::from_micros(micros) {
+                        std::hint::spin_loop();
+                    }
+                };
+                while !is_done.load(Ordering::SeqCst) {
+                    fs::rename(&dir, &name).unwrap();
+                    wait(80);
+                    fs::rename(&name, &dir).unwrap();
+                    wait(15);
+                }
+            }
+        });
+        let passed = copy.try_pass(PassPurpose::Awaited);
+        is_done.store(true, Ordering::SeqCst);
+        program.join().unwrap();
+        assert!(passed.is_ok(), "{round}: {passed:?}");
+        copy.settled_pass();
+    }
+    copy.assert_same();
+}
+
 /// A file that changes on every reading keeps its last version until it was unsteady for long
 /// enough, and is then stored as it was read.
 #[test]
