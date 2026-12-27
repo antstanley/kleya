@@ -183,7 +183,7 @@ impl SpaceVfs {
         source: &mut impl Read,
     ) -> Result<bool> {
         let full = checked_path(tree, &self.current_ignore(), path)?;
-        let there = self.stored_file(&full)?;
+        let there = self.stored_file(&self.stored_path(tree, full.clone())?)?;
         if size > TAKEN_MEMORY_BYTES_MAX {
             return Ok(self.is_stored(there.as_ref(), size, source));
         }
