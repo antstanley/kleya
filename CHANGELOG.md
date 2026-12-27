@@ -26,6 +26,8 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 `kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
 
+Reading a small file over a slow connection no longer takes seconds while other files of its directory are fetched ahead. When a source turned out to be slow, `kleya-spaced` asked it for fewer chunks at once, and a read then had to wait until several of the requests that were already running had ended.
+
 **Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there or shows its status. It also refuses a configuration that has `[spaces]`, so add that after the update.
 
 **`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
