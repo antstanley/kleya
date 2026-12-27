@@ -88,6 +88,8 @@ async fn put_sealed_snapshot(store: &dyn ObjectStore, sealed: SealedSnapshot) ->
 
 mod collection;
 mod crashes;
+#[cfg(target_os = "linux")]
+mod disk_support;
 mod kernel_claims;
 mod last_writes;
 mod mounts;
@@ -107,6 +109,8 @@ use nfs_client::RpcClient;
 mod artifacts;
 #[path = "daemon_e2e/connections.rs"]
 mod connections;
+#[path = "daemon_e2e/host_files.rs"]
+mod host_files;
 #[path = "daemon_e2e/hydration_rules.rs"]
 mod hydration_rules;
 #[path = "daemon_e2e/inbound_sessions.rs"]
@@ -192,6 +196,7 @@ impl SpaceAuthority {
                 AuthorIdentity::new("Agent {workspace}", "{workspace}@kleya.test").unwrap(),
             ),
             hydration: None,
+            host_files: None,
         };
         let access = first_access(&keys);
         Self {
@@ -274,6 +279,7 @@ impl SpaceAuthority {
             mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
             sealed_subkeys_b64: sealed.sealed_subkeys_b64,
             headless: mountpoint.is_none(),
+            copy: false,
             mountpoint,
             workspace: None,
             lease_mode: None,
@@ -296,6 +302,7 @@ fn spawn_daemon(
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
         home_dir: None,
+        cache_home: None,
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
@@ -780,6 +787,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
             ipc_version: IPC_VERSION_V1,
             workspace: ws.clone(),
             sign_program: "/opt/kleya/bin/kleya".into(),
+            host_files: false,
         },
     )
     .await
@@ -840,6 +848,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
             ipc_version: IPC_VERSION_V1,
             workspace: ws.clone(),
             sign_program: "/opt/kleya/bin/kleya".into(),
+            host_files: false,
         },
     )
     .await
@@ -1408,6 +1417,7 @@ fn daemon_options(
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
         home_dir: None,
+        cache_home: Some(state_dir.with_file_name("cache")),
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
@@ -1478,6 +1488,7 @@ fn build_attach_request_of(
         sealed_subkeys_b64: sealed.sealed_subkeys_b64,
         mountpoint: None,
         headless: true,
+        copy: false,
         workspace: None,
         lease_mode: None,
     }
@@ -2019,6 +2030,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
             ipc_version: IPC_VERSION_V1,
             workspace: ws,
             sign_program: "/opt/kleya/bin/kleya".into(),
+            host_files: false,
         },
     )
     .await
@@ -2090,6 +2102,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         run_dir: run_dir.clone(),
         state_dir: state_dir.clone(),
         home_dir: None,
+        cache_home: None,
         sockets: KleyadSockets::in_run_dir(&run_dir),
         object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
@@ -2271,6 +2284,7 @@ fn unmounted_clean() -> SpaceIpcResponse {
         durability: Some(published_clean()),
         stuck_mount: None,
         lost_writes: None,
+        host_files_left: None,
     }
 }
 
@@ -2851,6 +2865,7 @@ async fn a_commit_whose_attestation_missed_its_deadline_is_not_verified_by_its_o
         ipc_version: IPC_VERSION_V1,
         workspace: t.ws.clone(),
         sign_program: "/opt/kleya/bin/kleya".into(),
+        host_files: false,
     };
     for (past_expiry, verifies) in [(200, true), (301, false)] {
         t.server.set(T0 + 86_400 + past_expiry);

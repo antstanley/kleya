@@ -208,7 +208,7 @@ fn a_plugin_without_backends_launches_nothing_and_hides_no_other() {
     // A plugin that Kleya publishes has a command that updates it.
     write_exec(&lab.bin_dir.join("kleya-node-aws"), "read -r _; echo '{}'");
     let shown = lab.run(&["node", "provider", "list"]);
-    let update = "Run: kleya node provider update aws";
+    let update = "Run: kleya update. It replaces the plugin too";
     assert!(shown.err.contains(update), "{}", shown.err);
 }
 
@@ -367,13 +367,26 @@ fn a_name_is_not_settled_by_a_list_that_was_read_in_part() {
         assert_eq!(lab.ended(), [] as [&str; 0]);
     }
 
+    // One that has ended is not meant, and is no proof that there is no other.
+    let mut old = one[0].clone();
+    old["state"] = "terminated".into();
+    let list = ("list", nodes(&[old], &["box"]));
+    let lab = Lab::new(&[unknown.clone(), list, ended()]);
+    let shown = lab.run(&["terminate", "dev", "--yes"]);
+    assert_eq!(shown.code, 70, "{}", shown.err);
+    for told in ["n-1 had this name and has ended\n", "by its ID"] {
+        assert!(shown.err.contains(told), "{}", shown.err);
+    }
+    assert!(!shown.err.contains("It can be"), "{}", shown.err);
+    assert_eq!(lab.ended(), [] as [&str; 0]);
+
     // The ID needs no list, and a name on this host is settled.
     let known = described(&node("n-1", Some("dev"), "vm"));
     let lab = Lab::new(&[("describe", known), ("list", nodes(&[], &["box"])), ended()]);
     assert_eq!(lab.run(&["terminate", "n-1", "--yes"]).code, 0);
-    lab.bind("n-2", "sandbox", "mock");
+    lab.bind("n-1", "sandbox", "mock");
     assert_eq!(lab.run(&["terminate", "sandbox", "--yes"]).code, 0);
-    assert_eq!(lab.ended(), ["n-1", "n-2"]);
+    assert_eq!(lab.ended(), ["n-1", "n-1"]);
     assert_eq!(lab.asked("list"), [] as [Value; 0]);
 }
 

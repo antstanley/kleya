@@ -69,13 +69,13 @@ impl UnitController for NoUnits {
 }
 
 /// One `kleyad` that serves its bus until `cancel`.
-struct Kleyad {
+pub struct Kleyad {
     identity: Arc<HostIdentity>,
-    router: Arc<BusRouter>,
+    pub router: Arc<BusRouter>,
 }
 
 impl Kleyad {
-    async fn new(state: &Path) -> Self {
+    pub async fn new(state: &Path) -> Self {
         private_dir(state).unwrap();
         let identity = Arc::new(HostIdentity::load_or_create(state, true).unwrap());
         let alpn = AlpnName::core_v1().as_bytes().to_vec();
@@ -88,13 +88,13 @@ impl Kleyad {
         }
     }
 
-    fn serve(&self, run: &Path, handler: DaemonCoreHandler, cancel: &CancellationToken) {
+    pub fn serve(&self, run: &Path, handler: DaemonCoreHandler, cancel: &CancellationToken) {
         let router = Arc::clone(&self.router);
         let server = BusServer::bind(run, router, Some(Arc::new(handler))).unwrap();
         tokio::spawn(server.run(cancel.clone()));
     }
 
-    fn addresses(&self) -> String {
+    pub fn addresses(&self) -> String {
         let sockets = self.router.endpoint().bound_sockets();
         let local = sockets.into_iter().filter(SocketAddr::is_ipv4);
         let local = local.map(|socket| format!("127.0.0.1:{}", socket.port()));
@@ -103,8 +103,8 @@ impl Kleyad {
 }
 
 /// The Node `studio`, on which the Space `alpha` is not attached yet.
-struct Node {
-    tmp: tempfile::TempDir,
+pub struct Node {
+    pub tmp: tempfile::TempDir,
     kleyad: Kleyad,
     controller: Kleyad,
     space: RunningDaemon,
@@ -113,6 +113,11 @@ struct Node {
 
 impl Node {
     async fn start(bench: &Bench) -> Self {
+        Self::start_with(bench, |_| {}).await
+    }
+
+    /// The same with other options for the daemon of the Space.
+    pub async fn start_with(bench: &Bench, change: impl FnOnce(&mut DaemonOptions)) -> Self {
         // The path of a socket has to be short.
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let path = |name: &str| tmp.path().join(name);
@@ -143,7 +148,9 @@ impl Node {
             helper: None,
         };
         tokio::spawn(run_node_daemon(programs, cancel.clone()));
-        let space = start(space_options(bench, tmp.path()), CancellationToken::new());
+        let mut options = space_options(bench, tmp.path());
+        change(&mut options);
+        let space = start(options, CancellationToken::new());
         let node = Self {
             kleyad,
             controller,
@@ -171,7 +178,7 @@ impl Node {
     }
 
     /// `kleya <args>` on the machine of the owner.
-    fn command(&self, machine: &Machine, args: &[&str]) -> tokio::process::Command {
+    pub fn command(&self, machine: &Machine, args: &[&str]) -> tokio::process::Command {
         let mut command = machine.kleya(args);
         command
             .env("KLEYA_PEER_DIRECT_ADDRS", self.kleyad.addresses())
@@ -179,7 +186,7 @@ impl Node {
         command
     }
 
-    async fn kleya(&self, machine: &Machine, args: &[&str]) -> Out {
+    pub async fn kleya(&self, machine: &Machine, args: &[&str]) -> Out {
         super::bench::finish(self.command(machine, args).spawn().unwrap()).await
     }
 
@@ -210,7 +217,7 @@ impl Node {
         (ended.unwrap().unwrap().code(), shown.await.unwrap())
     }
 
-    async fn enroll(&self, machine: &Machine) {
+    pub async fn enroll(&self, machine: &Machine) {
         let fingerprint = self.kleyad.identity.fingerprint().to_string();
         let endpoint = self.kleyad.identity.endpoint_id().to_string();
         let args = ["node", "enroll", "studio", "--fingerprint", &fingerprint];
@@ -241,7 +248,7 @@ impl Node {
         assert_eq!(answer.unwrap(), SpaceIpcResponse::Ok);
     }
 
-    async fn end(self) {
+    pub async fn end(self) {
         self.space.shutdown().await.unwrap();
         self.cancel.cancel();
         close_endpoint(self.kleyad.router.endpoint()).await;
@@ -270,7 +277,7 @@ fn expect_controller(controller: &Kleyad, state: &Path) {
     save_host_binding(&binding, &state.join("binding.json")).unwrap();
 }
 
-fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
+pub fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
     DaemonOptions {
         space: bench.config.space_name.clone(),
         sockets: KleyadSockets::in_run_dir(&node.join("run")),
@@ -285,6 +292,7 @@ fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
         heartbeats_on_request: false,
         flushes_in_background: false,
         follows_contributions: false,
+        cache_home: None,
     }
 }
 

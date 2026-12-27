@@ -8,8 +8,10 @@ use super::{
 };
 use crate::{
     access::{AccessSource, Followed},
+    host_files::HostFiles,
     keep::Keeper,
     lease_marks::LeaseMarksFile,
+    local_copy::keeper::LocalCopy,
     local_store::LocalStore,
     snapshot_build::Subject,
 };
@@ -58,6 +60,17 @@ pub(super) enum SpaceState {
     Suspended(Box<SuspendedSpace>),
 }
 
+impl SpaceState {
+    /// The local copy of the Space. It outlives the grant.
+    pub(super) fn copy(&self) -> Option<&Arc<LocalCopy>> {
+        match self {
+            Self::Attached(space) => space.copy.as_ref(),
+            Self::Suspended(space) => space.copy.as_ref(),
+            Self::Detached => None,
+        }
+    }
+}
+
 impl DaemonState {
     /// The attached Space, or why requests that need one are refused.
     pub(super) fn attached_mut(
@@ -88,6 +101,8 @@ pub(super) fn not_attached(space: &SpaceName) -> SpaceError {
 }
 
 pub(super) struct AttachedSpace {
+    /// Files of its workspaces outside the mount.
+    pub(super) host_files: Arc<HostFiles>,
     pub(super) config: SpaceConfig,
     pub(super) grant: SpaceGrant,
     /// The grant that is about to replace the one above. Programs edit only what both permit.
@@ -114,6 +129,8 @@ pub(super) struct AttachedSpace {
     pub(super) host_endpoint: IrohEndpointId,
     /// Server of the current mount. `None` while the Space is not mounted.
     pub(super) nfs: Option<NfsServerHandle>,
+    /// The local copy that takes the place of a mount, also one that has failed or ended.
+    pub(super) copy: Option<Arc<LocalCopy>>,
     pub(super) vfs: Arc<SpaceVfs>,
     pub(super) local: LocalStore,
     /// Tells heartbeats and writes about `leases`.
@@ -173,6 +190,8 @@ pub(super) struct SuspendedSpace {
     pub(super) nfs: Option<NfsServerHandle>,
     /// Whether forcing the unmount failed as well.
     pub(super) still_mounted: bool,
+    /// The local copy, also once its files are deleted or kept.
+    pub(super) copy: Option<Arc<LocalCopy>>,
     /// Workspaces of which the bucket had everything and that the last grant did not permit.
     pub(super) settled: BTreeSet<WorkspaceName>,
     /// Until when the kernel may send what programs have written.
@@ -331,7 +350,8 @@ impl AttachedSpace {
         self.mountpoint.clone().filter(|_| self.nfs.is_some())
     }
 
-    /// Whether the Space is where it was asked to be. One without a mountpoint always is.
+    /// Whether the Space is where it was asked to be. One without a mountpoint always is, also one
+    /// that this host has as a local copy.
     pub(super) const fn is_mounted(&self) -> bool {
         self.nfs.is_some() || self.mountpoint.is_none()
     }

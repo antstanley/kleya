@@ -9,7 +9,7 @@ use node_core::{
 };
 use serde_json::{json, Value};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 #[tokio::test]
@@ -303,4 +303,78 @@ async fn no_node_is_found_by_a_name_that_has_the_form_of_an_id() {
     }
     let shortest = answer(named("i-01234567")).await;
     assert!(matches!(shortest, NodeProviderResponse::Nodes { nodes, .. } if nodes.is_empty()));
+}
+
+/// An emulator on this host that names an account and knows no instance. It answers `calls` calls.
+async fn emulator(calls: usize) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        for _ in 0..calls {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            while !request.contains("Action=") {
+                let mut part = [0; 4096];
+                let read = stream.read(&mut part).await.unwrap();
+                assert_ne!(read, 0, "no action in {request}");
+                request.push_str(std::str::from_utf8(&part[..read]).unwrap());
+            }
+            let (status, body) = if request.contains("Action=GetCallerIdentity") {
+                let body = "<GetCallerIdentityResponse><GetCallerIdentityResult>\
+                    <Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>u</UserId>\
+                    <Account>123456789012</Account></GetCallerIdentityResult>\
+                    </GetCallerIdentityResponse>";
+                ("200 OK", body)
+            } else {
+                assert!(request.contains("Action=DescribeInstances"), "{request}");
+                let body = "<Response><Errors><Error><Code>InvalidInstanceID.NotFound</Code>\
+                    <Message>none</Message></Error></Errors><RequestID>r</RequestID></Response>";
+                ("400 Bad Request", body)
+            };
+            let length = body.len();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    (url, served)
+}
+
+/// `kleya terminate` would remove the record of a Node that still runs at AWS.
+#[tokio::test]
+async fn an_emulator_that_knows_no_instance_names_no_scope() {
+    let (url, served) = emulator(4).await;
+    let mut request = json!({
+        "id": 1, "protocol": NODE_PROVIDER_PROTOCOL, "kind": "describe",
+        "node_id": "i-0123456789abcdef0", "provider_config": {},
+    });
+    let credentials = [
+        ("AWS_ACCESS_KEY_ID", "test"),
+        ("AWS_SECRET_ACCESS_KEY", "test"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+    ];
+    let mut each = credentials.to_vec();
+    each.extend([
+        ("AWS_ENDPOINT_URL_EC2", url.as_str()),
+        ("AWS_ENDPOINT_URL_STS", &url),
+    ]);
+    let by_environment = exchange(&[request.clone()], &each).await;
+    request["provider_config"]["endpoint_url"] = url.clone().into();
+    let by_configuration = exchange(&[request], &credentials).await;
+    for replies in [by_environment, by_configuration] {
+        let [NodeProviderResponse::Error {
+            code,
+            message,
+            scope,
+            ..
+        }] = &replies[..]
+        else {
+            panic!("not refused: {replies:?}");
+        };
+        assert_eq!(*code, ProviderErrorCode::NotFound, "{message}");
+        assert_eq!(*scope, None);
+        assert!(message.contains("in place of AWS"), "{message}");
+    }
+    served.await.unwrap();
 }

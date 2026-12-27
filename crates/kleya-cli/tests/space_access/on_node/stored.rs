@@ -103,6 +103,7 @@ impl Setting {
             ipc_version: IPC_VERSION_V1,
             workspace: space_core::model::WorkspaceName::new("agent-1").unwrap(),
             sign_program: "/bin/false".into(),
+            host_files: false,
         };
         let answer = ipc_request(self.node.space.control_socket(), &ask).await;
         let SpaceIpcResponse::ExecEnv { env, .. } = answer.unwrap() else {

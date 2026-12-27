@@ -56,8 +56,8 @@ impl Lost {
                  on this host, and it can be written to again once the bucket is reached"
             }
             Self::Fenced => {
-                "another host has taken it; edits that are not in the bucket go to \
-                 ws/.quarantine/ of the mount"
+                "another host has taken it; edits that are not in the bucket go to quarantine, or \
+                 stay in the files of a local copy"
             }
         }
     }
@@ -222,6 +222,7 @@ impl Target {
             ipc_version: IPC_VERSION_V1,
             workspace: self.workspace.clone(),
             sign_program: sign_commit::program()?,
+            host_files: false,
         };
         let not_mounted = || enter::not_mounted(&self.space, &self.workspace);
         let answer = match send_local_space_ipc(self.space.as_str(), &request).await {
@@ -230,9 +231,9 @@ impl Target {
             answer => answer?,
         };
         match answer {
-            SpaceIpcResponse::ExecEnv { env, mountpoint } => {
-                Ok((env, mountpoint.map(PathBuf::from)))
-            }
+            SpaceIpcResponse::ExecEnv {
+                env, mountpoint, ..
+            } => Ok((env, mountpoint.map(PathBuf::from))),
             // The daemon runs, and has not been given the Space.
             SpaceIpcResponse::Error {
                 code: SpaceIpcErrorCode::NotFound,

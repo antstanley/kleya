@@ -2,7 +2,9 @@
 
 use super::{kleya_bin, setup_env_dir, write_exec};
 use serde_json::{json, Value};
-use std::{fmt::Write as _, fs, path::PathBuf, process::Command};
+use std::{collections::BTreeMap, fmt::Write as _, fs, path::PathBuf, process::Command};
+
+mod gone;
 
 /// `kleya` with a scripted provider plugin called `mock`.
 pub struct Lab {
@@ -42,16 +44,38 @@ pub fn ended() -> (&'static str, Value) {
 }
 
 impl Lab {
-    /// A plugin that answers a request of each `kind` with the reply beside it.
+    /// A plugin that answers a request of each `kind` with the reply beside it, in which
+    /// `"id":0` stands for the ID of the request.
     pub fn new(replies: &[(&str, Value)]) -> Self {
+        Self::doing(replies, "")
+    }
+
+    /// The same, and the shell command `before` runs after a request and before its answer.
+    fn doing(replies: &[(&str, Value)], before: &str) -> Self {
+        let to_request = |reply: &Value| reply.to_string().replace(r#""id":0"#, r#""id":'$id'"#);
+        Self::with_script(replies, to_request, before)
+    }
+
+    /// A plugin that answers no request in particular.
+    fn unaddressed(replies: &[(&str, Value)]) -> Self {
+        Self::with_script(replies, Value::to_string, "")
+    }
+
+    fn with_script(
+        replies: &[(&str, Value)],
+        shown: impl Fn(&Value) -> String,
+        before: &str,
+    ) -> Self {
         let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
         let mut cases = String::new();
         for (kind, reply) in replies {
+            let reply = shown(reply);
             writeln!(cases, "*'\"kind\":\"{kind}\"'*) echo '{reply}' ;;").unwrap();
         }
-        let log = tmp.path().join("requests").display().to_string();
+        let dir = tmp.path().display().to_string();
         let script = format!(
-            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{log}'\n\
+            "cd '{dir}'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> requests\n\
+             id=${{line#*'\"id\":'}}; id=${{id%%[!0-9]*}}\n{before}\n\
              case \"$line\" in\n{cases}esac\ndone"
         );
         write_exec(&bin_dir.join("kleya-node-mock"), &script);
@@ -65,14 +89,8 @@ impl Lab {
 
     /// Run `kleya` without anything on stdin, so that no question is answered with yes.
     pub fn run(&self, args: &[&str]) -> Shown {
-        let out = Command::new(kleya_bin())
-            .env("HOME", self.tmp.path())
-            .env("KLEYA_RUNTIME_DIR", &self.run_dir)
-            .env("KLEYA_BINDINGS_DIR", self.tmp.path().join("bindings"))
-            .env("KLEYA_SPACES_DIR", self.tmp.path().join("spaces"))
-            .args(["--config", self.cfg_path.to_str().unwrap()])
-            .args(["--provider", "mock"])
-            .args(args)
+        let out = self
+            .command(args)
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
@@ -81,6 +99,19 @@ impl Lab {
             out: String::from_utf8(out.stdout).unwrap(),
             err: String::from_utf8(out.stderr).unwrap(),
         }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(kleya_bin());
+        command
+            .env("HOME", self.tmp.path())
+            .env("KLEYA_RUNTIME_DIR", &self.run_dir)
+            .env("KLEYA_BINDINGS_DIR", self.tmp.path().join("bindings"))
+            .env("KLEYA_SPACES_DIR", self.tmp.path().join("spaces"))
+            .args(["--config", self.cfg_path.to_str().unwrap()])
+            .args(["--provider", "mock"])
+            .args(args);
+        command
     }
 
     /// The requests of one kind that the plugin got.
@@ -108,6 +139,15 @@ impl Lab {
         binding.host_id = id.into();
         binding.provider = kleya_core::PluginName::new(provider).unwrap();
         store.save(&binding, Some(name)).unwrap();
+    }
+}
+
+impl Lab {
+    /// Each file of the store with its content.
+    fn records(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let files = fs::read_dir(self.tmp.path().join("bindings")).unwrap();
+        let read = |path: PathBuf| (path.clone(), fs::read(path).unwrap());
+        files.map(|file| read(file.unwrap().path())).collect()
     }
 }
 
@@ -182,6 +222,65 @@ fn a_name_of_two_nodes_ends_neither() {
     assert_eq!(lab.ended(), [] as [&str; 0]);
 }
 
+fn in_state(id: &str, name: &str, state: &str) -> Value {
+    let mut node = node(id, Some(name));
+    node["state"] = state.into();
+    node
+}
+
+/// EC2 shows a terminated instance for about an hour, with its name.
+#[test]
+fn a_node_that_has_ended_has_given_up_its_name() {
+    let unknown = ("describe", refusal("not-found", "none"));
+    for end in ["terminating", "terminated"] {
+        // The new one is meant, whatever the order.
+        for old_first in [true, false] {
+            let mut both = [
+                in_state("n-1", "dev", end),
+                in_state("n-2", "dev", "running"),
+            ];
+            if !old_first {
+                both.reverse();
+            }
+            let lab = Lab::new(&[unknown.clone(), ("list", nodes(&both)), ended()]);
+            let shown = lab.run(&["terminate", "dev", "--yes"]);
+            assert_eq!(shown.code, 0, "{}", shown.err);
+            assert_eq!(lab.ended(), ["n-2"]);
+        }
+
+        let gone = [in_state("n-1", "dev", end)];
+        let lab = Lab::new(&[unknown.clone(), ("list", nodes(&gone)), ended()]);
+        lab.bind("n-1", "elsewhere", "mock");
+        for args in COMMANDS {
+            let shown = lab.run(args);
+            assert_eq!(shown.code, 3, "{args:?}: {}", shown.err);
+            let said = "n-1 had this name and has ended\n";
+            assert!(shown.err.contains(said), "{}", shown.err);
+        }
+        assert_eq!(lab.ended(), [] as [&str; 0]);
+    }
+    // Only the end counts: each of these can run again, or nobody knows.
+    for state in ["pending", "stopping", "stopped", "unknown"] {
+        let both = [
+            in_state("n-1", "dev", state),
+            in_state("n-2", "dev", "running"),
+        ];
+        let lab = Lab::new(&[unknown.clone(), ("list", nodes(&both)), ended()]);
+        let shown = lab.run(&["terminate", "dev", "--yes"]);
+        assert_eq!(shown.code, 4, "{state}: {}", shown.err);
+        assert_eq!(lab.ended(), [] as [&str; 0]);
+    }
+}
+
+#[test]
+fn an_id_finds_a_node_that_has_ended() {
+    let gone = described(&in_state("n-1", "dev", "terminated"));
+    let lab = Lab::new(&[("describe", gone), ended()]);
+    let shown = lab.run(&["terminate", "n-1", "--yes"]);
+    assert_eq!(shown.code, 0, "{}", shown.err);
+    assert_eq!(lab.ended(), ["n-1"]);
+}
+
 /// Otherwise a Node whose name looks like the ID would be taken for the one that was meant.
 #[test]
 fn an_id_that_could_not_be_looked_up_is_not_taken_for_a_name() {
@@ -248,7 +347,7 @@ fn the_question_names_the_id_and_the_name() {
     }
 }
 
-/// The machine is gone, or nobody can say what it is.
+/// Nobody can say what it is, or whether it is gone. That holds with `--yes` too.
 #[test]
 fn a_known_node_that_cannot_be_shown_is_not_asked_about() {
     let another = described(&node("n-2", Some("box")));
@@ -261,11 +360,20 @@ fn a_known_node_that_cannot_be_shown_is_not_asked_about() {
         let named = nodes(&[node("n-2", Some("box"))]);
         let lab = Lab::new(&[("describe", reply), ("list", named), ended()]);
         lab.bind("n-1", "box", "mock");
-        let shown = lab.run(&["terminate", "box"]);
-        assert_eq!(shown.code, code, "{}", shown.err);
-        assert!(!shown.err.contains("[y/N]"), "{}", shown.err);
+        let before = lab.records();
+        for args in [&["terminate", "box"][..], &["terminate", "box", "--yes"]] {
+            let shown = lab.run(args);
+            assert_eq!(
+                (shown.code, shown.out.as_str()),
+                (code, ""),
+                "{}",
+                shown.err
+            );
+            assert!(!shown.err.contains("[y/N]"), "{}", shown.err);
+        }
         assert_eq!(lab.asked("list"), [] as [Value; 0]);
         assert_eq!(lab.ended(), [] as [&str; 0]);
+        assert_eq!(lab.records(), before);
     }
 }
 
@@ -283,7 +391,9 @@ fn a_node_of_another_provider_is_not_ended_by_its_id() {
 
     // One that was enrolled by hand names no provider.
     lab.bind("7", "box", "manual");
-    assert_eq!(lab.run(&["terminate", "box", "--yes"]).code, 0);
+    let shown = lab.run(&["terminate", "box", "--yes"]);
+    let told = (shown.code, shown.out.as_str());
+    assert_eq!(told, (0, "terminated: id=7 name=box\n"), "{}", shown.err);
     assert_eq!(lab.ended(), ["7"]);
 }
 
@@ -343,21 +453,11 @@ fn a_node_whose_id_is_no_file_name_is_ended_without_an_error() {
     ]);
     let shown = lab.run(&["terminate", "dev", "--yes"]);
     let told = (shown.code, shown.out.as_str());
-    assert_eq!(told, (0, "terminated zone/7\n"), "{}", shown.err);
+    assert_eq!(
+        told,
+        (0, "terminated: id=zone/7 name=dev\n"),
+        "{}",
+        shown.err
+    );
     assert_eq!(lab.ended(), ["zone/7"]);
-}
-
-/// A provider can accept the end of a machine that is gone. That is how its record goes.
-#[test]
-fn the_record_of_a_machine_that_is_gone_can_be_removed() {
-    let lab = Lab::new(&[("describe", refusal("not-found", "none")), ended()]);
-    lab.bind("n-1", "box", "mock");
-    let shown = lab.run(&["terminate", "box", "--yes"]);
-    assert_eq!(shown.code, 0, "{}", shown.err);
-    assert_eq!(lab.ended(), ["n-1"]);
-    let store = kleya_cli::bindings::BindingStore::open_at(lab.tmp.path().join("bindings"));
-    let store = store.unwrap();
-    for handle in ["box", "n-1"] {
-        assert_eq!(store.resolve(handle).unwrap(), None);
-    }
 }

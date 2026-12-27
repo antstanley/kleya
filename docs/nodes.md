@@ -175,8 +175,9 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 1. Enroll and verify `kleya-noded` readiness (`cloud-init` ended without errors, and SSH masked/closed).
 2. Attach a Space and mount it at `~/space/<SPACE>` if `--space <SPACE>` is given (default workspace `main`, which is then the only one that the Node [may change](spaces.md#what-a-node-may-change), default `--lease-mode strict`, 24-hour grant TTL).
 3. Apply persistent machine config if `--machine <FILE>` is given.
-4. Run a job snapshot if `--remote-job <FILE>` is given.
-5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 4 runs in its own directory.
+4. Attach the [Library](library.md#attach-it-at-launch) of `--library <LIBRARY>`, or else of `default_library` in the configuration. It is checked before anything is started.
+5. Run a job snapshot if `--remote-job <FILE>` is given.
+6. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 5 runs in its own directory.
 
 `--preset NAME` gives the job and the shell a [secret](credentials.md#secrets-for-one-program). It asks before anything is launched.
 
@@ -203,7 +204,7 @@ stdout gets `ready: id=<id> name=<name>` as soon as the Node is ready, before st
 
 A failed bootstrap ends the launch at once with exit `8`, and so does a Node of another version with exit `74`. The Node keeps running in both cases. See [A Node that is not ready](#a-node-that-is-not-ready).
 
-Use `--no-wait-bootstrap` only when you want `launch` to return immediately after EC2 reports `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`).
+Use `--no-wait-bootstrap` only when you want `launch` to return immediately after EC2 reports `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, `--library`, or `--remote-job`).
 
 ### See how all Nodes are
 
@@ -215,7 +216,7 @@ This asks your own machine and every Node that you have paired, at the same time
 
 ```text
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
-unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. Only if it is gone for good, forget it with 'kleya node revoke dev-3', which cannot be undone
+unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	ok	disk 61%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
 host	dev-3	unknown	-	-	-	-
@@ -318,7 +319,7 @@ Validation rules enforced strictly by `node-core` (`#[serde(deny_unknown_fields)
 
 ### Skills and MCP servers
 
-To give the coding harnesses on a Node the same skills and MCP servers as elsewhere, attach a [Library](library.md) with `kleya library attach`. Machine settings and the Library do not depend on each other, with one exception: settings that manage a file of the attached Library, or that set `HOME` or the directory of one of its harnesses (such as `CODEX_HOME`), are refused. To use them, first remove the Library with `kleya library detach --node <handle>`.
+To give the coding harnesses on a Node the same skills and MCP servers as elsewhere, attach a [Library](library.md) with `kleya library attach`, or with `--library` when you launch it. Machine settings and the Library do not depend on each other, with one exception: settings that manage a file of the attached Library, or that set `HOME` or the directory of one of its harnesses (such as `CODEX_HOME`), are refused. To use them, first remove the Library with `kleya library detach --node <handle>`.
 
 ---
 
@@ -511,6 +512,8 @@ kleya terminate dev
 kleya terminate dev --yes
 ```
 
+If the machine is already gone, for example because AWS took a spot instance back, `kleya terminate` [removes its record](cli-reference.md#kleya-terminate) from this host, so that the name is free again.
+
 `kleya terminate` ends by naming the [stored secrets](credentials.md#stored-secrets) that the Node had got. They work on until you end them at their issuers.
 
 Commits in a Space are stored too, but stashes [stay on the Node](spaces.md#what-stays-on-a-host) and are lost, and so are tags if the Node is limited to workspaces. If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
@@ -590,10 +593,10 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `enrollment-preflight` (`backend`, `enrollment`, `provider_config`) → reply `preflight` (`scope`, `backend`, `enrollment`, and `delivery_key` for `secret` only). It comes before every launch and dry run. `backend` and `enrollment` are missing if the operator did not choose: use your defaults. Refuse a backend or mode that you do not have with `config-invalid`, and never answer with another one.
   - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`). `spec` has the `backend` and `enrollment` of your preflight, and the Node in the reply must have that `backend`. Never start anything if `dry_run` is `true`. It has `disk_gib` only with `--disk`. Refuse a size that you cannot give with `config-invalid`.
   - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node` with the same `node_id`.
-  - `list` (`name`, `provider_config`) → reply `nodes` (`nodes`, `unread`). `unread` is `[]`, or names each backend to which access was denied: `{"backend": "vm", "reason": "…"}`. If anything else goes wrong, answer with an error, so that nobody takes a missing Node for a terminated one. With `name`, answer with the Nodes that have exactly this name: `kleya` ignores others, also those without a name. While `unread` is not empty, `kleya` accepts IDs only.
-  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
+  - `list` (`name`, `provider_config`) → reply `nodes` (`nodes`, `unread`). `unread` is `[]`, or names each backend to which access was denied: `{"backend": "vm", "reason": "…"}`. If anything else goes wrong, answer with an error, so that nobody takes a missing Node for a terminated one. With `name`, answer with the Nodes that have exactly this name: `kleya` ignores others, also those without a name. While `unread` is not empty, `kleya` accepts IDs only. The `state` of a Node is `pending`, `running`, `stopping`, `stopped`, `terminating`, `terminated` or `unknown`. Use `terminating` and `terminated` only for a machine that will never run again: `kleya` then gives its name to another Node.
+  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. With `not-found` you can send `scope`, the account and region in which you looked, as in `node`. `kleya terminate` then removes the record of the Node with its key, so send it only if you have verified both and are sure that no machine there has the ID. If you could not read the backend that the ID belongs to, answer with an error or leave `scope` out. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
   - `find-by-nonce` (`launch_nonce`, `provider_config`) → reply `nodes`, as for `list`.
-  - `terminate` (`node_id`, `provider_config`) → reply `ok`.
+  - `terminate` (`node_id`, `provider_config`) → reply `ok`. It is also sent for a Node that has ended, so that you can settle what it leaves behind.
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
 - **A Node** (`ProviderNode`) has `provider`, `scope`, `node_id`, `backend`, `node_kind`, `state` and `managed`, and if you know them `name`, `instance_type` (your name for its size), `market`, `started_at`, `expires_at` (both RFC 3339) and `summary`. `node_kind` is `bare-metal`, `macos` or `container`.

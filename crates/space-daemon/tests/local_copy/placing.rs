@@ -8,12 +8,12 @@ use space_core::{
 };
 use space_daemon::local_copy::{
     disk::Disk,
+    end::end_tree,
     pass::Stop,
     place::{check_room, Placing, Progress, TreePlan},
 };
 use space_nfs::{DiskTree, VolumeSpace};
 use std::{
-    collections::BTreeSet,
     fs,
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     sync::atomic::Ordering,
@@ -91,16 +91,94 @@ fn what_was_copied_in_is_no_edit_and_is_not_read_again() {
     for tree in &trees {
         assert_eq!(copy.end(tree), [""; 0]);
     }
-    copy.place_for(&DiskTree::Repository, &[dev()]).unwrap();
+    copy.place(&DiskTree::Repository).unwrap();
     copy.place(&dev()).unwrap();
     for tree in &trees {
         let noted = copy.vfs.noted_files(tree).unwrap();
         assert!(noted.len() > 4 && noted.values().all(|noted| noted.is_settled));
     }
     let report = copy.settled_pass();
-    assert_eq!((report.edits, report.first_edit), (0, None));
+    assert_eq!((report.edits, report.edited.len()), (0, 0));
     // The worktree came back with it.
     assert_eq!(copy.git("ws/dev", &["branch", "--show-current"]), "dev");
+}
+
+/// A copy with nothing on the disk, whose store has two workspaces with a worktree each.
+fn two_worktrees(dir: &std::path::Path) -> Copy {
+    let mut copy = Copy::with_repository(dir);
+    copy.place(&other()).unwrap();
+    copy.git(
+        "repo",
+        &["worktree", "add", "-q", "../ws/other", "-b", "other"],
+    );
+    copy.write("ws/other/a", "a");
+    copy.git("ws/other", &["add", "a"]);
+    copy.settled_pass();
+    for tree in [dev(), other(), DiskTree::Repository] {
+        assert_eq!(copy.end(&tree), [""; 0]);
+    }
+    copy
+}
+
+fn other() -> DiskTree {
+    super::local_copy_support::workspace("other")
+}
+
+/// Copying in stops at any place, and another workspace is the next one.
+#[test]
+fn each_workspace_brings_its_worktree_whichever_comes_first() {
+    for first in [dev(), other()] {
+        let dir = disk_dir();
+        let mut copy = two_worktrees(dir.path());
+        copy.place(&DiskTree::Repository).unwrap();
+        assert!(!copy.at("repo/.git/worktrees/dev").exists());
+        for tree in [first, dev(), other()] {
+            if !copy.trees.contains_key(&tree) {
+                copy.place(&tree).unwrap();
+            }
+        }
+        for (path, name) in [("ws/dev", "dev"), ("ws/other", "other")] {
+            assert_eq!(copy.git(path, &["branch", "--show-current"]), name);
+        }
+        assert_eq!(copy.git("ws/other", &["status", "--short"]), "A  a");
+        copy.settled_pass();
+        copy.assert_same();
+    }
+}
+
+#[test]
+fn a_worktree_that_is_there_already_is_used_unless_it_would_lose_something() {
+    let dir = disk_dir();
+    let mut copy = two_worktrees(dir.path());
+    copy.place(&DiskTree::Repository).unwrap();
+    copy.place(&other()).unwrap();
+    // As after a stop between the worktree and its workspace.
+    let hide = |copy: &mut Copy| {
+        copy.trees.remove(&other());
+        let place = "ws/other";
+        copy.runtime.block_on(copy.vfs.store().synced()).unwrap();
+        let ended = end_tree(&copy.vfs, &copy.disk(), &other(), place);
+        assert_eq!(ended.unwrap(), []);
+    };
+    hide(&mut copy);
+    let index = copy.at("repo/.git/worktrees/other/index");
+    let before = fs::metadata(&index).unwrap().ino();
+    copy.place(&other()).unwrap();
+    assert_eq!(fs::metadata(&index).unwrap().ino(), before);
+
+    // A part of it is gone, and nothing of it is new.
+    hide(&mut copy);
+    fs::remove_file(&index).unwrap();
+    copy.place(&other()).unwrap();
+    assert_eq!(copy.git("ws/other", &["status", "--short"]), "A  a");
+
+    hide(&mut copy);
+    fs::write(&index, "newer").unwrap();
+    let refused = copy.place(&other()).unwrap_err();
+    assert!(matches!(refused, SpaceError::Validation { .. }));
+    assert!(refused.to_string().contains("worktrees/other/index"));
+    assert_eq!(fs::read(&index).unwrap(), b"newer");
+    assert!(!copy.at("ws/other").exists());
 }
 
 #[test]
@@ -218,9 +296,8 @@ fn a_copy_needs_room_beside_the_reserve() {
         .seed_remote_file("ws/other/a", 0o644, 1, payload, None, false)
         .unwrap();
     let tree = super::local_copy_support::workspace("other");
-    let held = BTreeSet::from([WorkspaceName::new("other").unwrap()]);
-    let plans = [TreePlan::new(&copy.vfs, tree, &held).unwrap()];
-    assert_eq!((plans[0].count(), plans[0].bytes()), (2, 1));
+    let plan = TreePlan::new(&copy.vfs, tree).unwrap();
+    assert_eq!((plan.count(), plan.bytes()), (2, 1));
     let reserve = space(0, 0).cache_reserve();
     assert!(reserve > 0);
     for (bytes, files, fits) in [
@@ -231,7 +308,7 @@ fn a_copy_needs_room_beside_the_reserve() {
         (reserve + 1, 2, true),
         (reserve + 1, 3, true),
     ] {
-        let checked = check_room(&plans, &space(bytes, files));
+        let checked = check_room(&[&plan], &space(bytes, files));
         assert_eq!(checked.is_ok(), fits, "{bytes} {files}");
         if let Err(err) = checked {
             assert!(matches!(err, SpaceError::Validation { .. }));
@@ -242,7 +319,7 @@ fn a_copy_needs_room_beside_the_reserve() {
         total_files: 0,
         ..space(reserve + 1, 0)
     };
-    check_room(&plans, &uncounted).unwrap();
+    check_room(&[&plan], &uncounted).unwrap();
 }
 
 #[test]
@@ -366,7 +443,7 @@ fn a_worktree_that_could_not_be_noted_does_not_stay() {
             stop: &copy.stop,
             clock: &copy.clock,
         };
-        placing.place_worktree(plan, &other)
+        placing.bring_worktree(plan, &other)
     };
     let failed = place(&copy, &plan).unwrap_err();
     assert!(matches!(failed, SpaceError::Conflict { .. }), "{failed}");

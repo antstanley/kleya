@@ -357,6 +357,13 @@ pub struct LaunchArgs {
     /// Apply persistent machine settings from a JSON document
     #[arg(long)]
     pub machine: Option<PathBuf>,
+    /// Attach this Library: a name below ~/.config/kleya/libraries, or a path that contains a '/'
+    /// [default: default_library in the configuration]
+    #[arg(long, value_name = "LIBRARY", conflicts_with = "no_library")]
+    pub library: Option<String>,
+    /// Attach no Library, whatever the configuration has as default_library
+    #[arg(long)]
+    pub no_library: bool,
     /// Run a local job document after machine configuration
     #[arg(long)]
     pub remote_job: Option<PathBuf>,
@@ -802,9 +809,14 @@ pub enum SpaceCommand {
         /// Optional workspace to attach immediately on mount
         #[arg(long)]
         ws: Option<String>,
-        /// What happens to workspaces while this host cannot check their leases
-        #[arg(long, value_enum, default_value_t = LeaseModeArg::Optimistic)]
-        lease_mode: LeaseModeArg,
+        /// Copy the workspace in `--ws` to the directory instead of mounting the Space. The files
+        /// there are not encrypted
+        #[arg(long, requires = "ws", hide = true)]
+        copy: bool,
+        /// What happens to workspaces while this host cannot check their leases [default:
+        /// optimistic]
+        #[arg(long, value_enum)]
+        lease_mode: Option<LeaseModeArg>,
         /// Network location of this host, instead of hydration.local_site in the configuration
         #[arg(long, value_name = "LABEL", value_parser = SiteLabel::from_str)]
         site: Option<SiteLabel>,
@@ -871,6 +883,10 @@ pub enum SpaceCommand {
         /// Attach the Space without mounting it
         #[arg(long, conflicts_with = "mountpoint")]
         no_mount: bool,
+        /// Copy the workspaces to the directory instead of mounting the Space. The files there are
+        /// not encrypted
+        #[arg(long, conflicts_with_all = ["no_mount", "shared_write"], hide = true)]
+        copy: bool,
         /// What happens to workspaces while the Node cannot check their leases
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
         lease_mode: LeaseModeArg,
@@ -1179,6 +1195,9 @@ pub enum SpaceScratchCommand {
     Clean {
         /// Space handle
         name: String,
+        /// Delete what tools keep outside the mount instead, for every workspace on this host
+        #[arg(long)]
+        host_files: bool,
     },
 }
 

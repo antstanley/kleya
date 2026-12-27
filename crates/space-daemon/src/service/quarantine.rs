@@ -37,7 +37,7 @@ use space_core::{
     ports::ObjectStore,
     Result, SpaceError,
 };
-use space_nfs::{beside_tasks, crash_point, SharedChange, SpaceVfs, QUARANTINE_PATH};
+use space_nfs::{beside_tasks, crash_point, DiskTree, SharedChange, SpaceVfs, QUARANTINE_PATH};
 use std::{
     collections::BTreeSet,
     ops::Bound,
@@ -217,7 +217,7 @@ impl AttachedSpace {
             store: Arc::clone(&self.store),
             vfs: Arc::clone(&self.vfs),
             host_endpoint: self.host_endpoint,
-            applier: self.mounted_at().map(|_| applier()),
+            applier: self.repository_at().map(|_| applier()),
         }
     }
 
@@ -399,6 +399,7 @@ impl SpaceDaemon {
         &self,
         request: &RestoreRequest,
     ) -> Result<SpaceIpcResponse> {
+        self.check_not_copied("restoring a quarantine").await?;
         let workspace = &request.workspace;
         let running = self.restores.begin(&request.id, workspace);
         let mounted_at = {
@@ -606,6 +607,7 @@ impl SpaceDaemon {
         }
         // Nothing is put into quarantine for this workspace meanwhile.
         let _turn = self.flushes.turn(&id.name.workspace).await;
+        self.clear_quarantined(id).await?;
         let (keys, stop) = self.flushes.keys().await;
         let deleted = async {
             let job = {
@@ -632,6 +634,25 @@ impl SpaceDaemon {
         crash_point();
         info!(quarantine = %id, "deleted a quarantine");
         Ok(SpaceIpcResponse::Ok)
+    }
+}
+
+impl SpaceDaemon {
+    /// Delete the files that a local copy has of the quarantine `id`. Only its tree in the store
+    /// says which of them are stored. Those that are not are kept.
+    async fn clear_quarantined(&self, id: &QuarantineId) -> Result<()> {
+        let is_shown = {
+            let attached = self.lock_attached().await?;
+            attached.check_may_delete(id)?;
+            let tree = DiskTree::Workspace(id.name.workspace.clone());
+            let shown = attached.vfs.quarantined_at(&tree)?;
+            let is_own = id.host == attached.host_endpoint;
+            is_own && shown.is_some_and(|at| at == format!("{QUARANTINE_PATH}/{}", id.name))
+        };
+        if is_shown {
+            self.clear_of_copy(&id.name.workspace).await?;
+        }
+        Ok(())
     }
 }
 

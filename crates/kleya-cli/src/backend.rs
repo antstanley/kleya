@@ -141,38 +141,50 @@ pub(crate) fn terminate_command(id: &ProviderNodeId, provider: &str) -> String {
     format!("kleya terminate {id} --provider {provider}")
 }
 
-/// The only Node called `handle`, by what the provider answered to a request for that name.
+/// The only Node called `handle` that has not ended, by what the provider answered to a request
+/// for that name.
 ///
 /// A plugin can ignore the name or take it for a pattern, so each Node is compared. One match
 /// settles nothing if a backend was not read: that can have a Node of the same name.
-pub(crate) fn only_named(listed: Listed, handle: &str, provider: &str) -> Result<ProviderNodeId> {
+pub(crate) fn only_named(listed: Listed, handle: &str, provider: &str) -> Result<ProviderNode> {
     let whole = listed.unread.is_empty();
-    let mut nodes = read_nodes(listed);
-    nodes.retain(|node| node.name.as_deref() == Some(handle));
+    let (ended, nodes) = called(read_nodes(listed), handle);
+    if nodes.is_empty() && !ended.is_empty() {
+        output::hint(former_owners(&ended));
+    }
     match nodes.as_slice() {
         many @ [_, _, ..] => {
             output::hint(choices(many));
             Err(ambiguous(handle, many))
         }
-        [one] if whole => refuse_unmanaged(one).map(|()| one.node_id.clone()),
+        [one] if whole => refuse_unmanaged(one).map(|()| one.clone()),
         [] if whole => Err(Error::InstanceNotFound {
             name: handle.to_owned(),
             region: "provider".into(),
         }),
-        found => {
-            let found = found
-                .iter()
-                .map(|node| format!(" It can be {} ({}).", node.node_id, node.backend));
-            Err(Error::PluginFailed {
-                plugin: provider.to_owned(),
-                code: "provider".into(),
-                message: format!(
-                    "not every backend could be read, so it is not certain which Node is called \
-                     '{handle}'.{} Name the Node by its ID",
-                    found.collect::<String>()
-                ),
-            })
-        }
+        found => Err(uncertain(found, handle, provider)),
+    }
+}
+
+/// The Nodes with exactly this name: those that have ended, and the others.
+fn called(mut nodes: Vec<ProviderNode>, name: &str) -> (Vec<ProviderNode>, Vec<ProviderNode>) {
+    nodes.retain(|node| node.name.as_deref() == Some(name));
+    nodes.into_iter().partition(|node| node.state.has_ended())
+}
+
+/// Not every backend was read, so `found` can lack the Node that is meant.
+fn uncertain(found: &[ProviderNode], handle: &str, provider: &str) -> Error {
+    let found = found
+        .iter()
+        .map(|node| format!(" It can be {} ({}).", node.node_id, node.backend));
+    Error::PluginFailed {
+        plugin: provider.to_owned(),
+        code: "provider".into(),
+        message: format!(
+            "not every backend could be read, so it is not certain which Node is called \
+             '{handle}'.{} Name the Node by its ID",
+            found.collect::<String>()
+        ),
     }
 }
 
@@ -199,21 +211,33 @@ pub(crate) fn read_nodes(listed: Listed) -> Vec<ProviderNode> {
     listed.nodes
 }
 
-/// The IDs to choose from if several Nodes have the name that was given, also in two backends. The
-/// states tell a Node that has just been ended from one that took its name.
+/// The IDs to choose from if several Nodes have the name that was given, also in two backends.
 fn choices(nodes: &[ProviderNode]) -> String {
     assert!(nodes.len() > 1, "there is something to choose");
-    let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
-    let shown: Vec<_> = shown
-        .map(|node| format!("{} ({}, {:?})", node.node_id, node.backend, node.state))
-        .collect();
+    let shown = some_of(nodes, |node| {
+        format!("{} ({}, {:?})", node.node_id, node.backend, node.state)
+    });
+    format!("name one by its ID: {shown}")
+}
+
+/// Which Nodes had the name that was given until they ended.
+fn former_owners(ended: &[ProviderNode]) -> String {
+    assert!(ended.iter().all(|node| node.state.has_ended()));
+    let shown = some_of(ended, |node| node.node_id.to_string());
+    let have = if ended.len() == 1 { "has" } else { "have" };
+    format!("{shown} had this name and {have} ended")
+}
+
+/// The first [`CHOICES_SHOWN_MAX`] of `nodes`, each as `show` writes it, and how many more.
+fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> String) -> String {
+    let shown: Vec<_> = nodes.iter().take(CHOICES_SHOWN_MAX).map(show).collect();
     let more = nodes.len() - shown.len();
     let rest = if more == 0 {
         String::new()
     } else {
         format!(" and {more} more in `kleya list`")
     };
-    format!("name one by its ID: {}{rest}", shown.join(", "))
+    format!("{}{rest}", shown.join(", "))
 }
 
 /// Give a Node that has no name at its provider the one that this host knows it by.
@@ -295,6 +319,23 @@ mod tests {
             let text = choices(&nodes);
             assert!(text.ends_with(end), "{text}");
         }
+    }
+
+    #[test]
+    fn nodes_that_had_a_name_are_named_by_their_ids() {
+        let node = |n: usize| -> ProviderNode {
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock", "scope": "lab", "node_id": format!("n-{n}"),
+                "backend": "vm", "node_kind": "container", "state": "terminated", "managed": true,
+            }))
+            .unwrap()
+        };
+        let text = |count: usize| former_owners(&(0..count).map(node).collect::<Vec<_>>());
+        assert_eq!(text(1), "n-0 had this name and has ended");
+        assert_eq!(text(2), "n-0, n-1 had this name and have ended");
+        let most = text(CHOICES_SHOWN_MAX + 1);
+        let end = "n-7 and 1 more in `kleya list` had this name and have ended";
+        assert!(most.ends_with(end), "{most}");
     }
 
     #[test]

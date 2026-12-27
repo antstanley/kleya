@@ -8,7 +8,7 @@ This page describes the runtime orchestration that turns `kleya launch`, `kleya 
 
 ## Responsibilities
 
-Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init waiting, and `execvp ssh` are removed. `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`) to create a cloud Node, waits for `Running` within `LAUNCH_WAIT_SECONDS_MAX` against the shared `CancellationToken`, enrolls over `kleya/core/1` via local `kleyad`, attaches any requested Space, applies `RemoteMachine`, runs `RemoteJob`, and opens a `kleya/node/1` interactive shell when `--connect` is passed. `kleya connect` opens a `kleya/node/1` PTY login shell directly via `kleyad`.
+Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init waiting, and `execvp ssh` are removed. `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`) to create a cloud Node, waits for `Running` within `LAUNCH_WAIT_SECONDS_MAX` against the shared `CancellationToken`, enrolls over `kleya/core/1` via local `kleyad`, attaches any requested Space, applies `RemoteMachine`, attaches the Library, runs `RemoteJob`, and opens a `kleya/node/1` interactive shell when `--connect` is passed. `kleya connect` opens a `kleya/node/1` PTY login shell directly via `kleyad`.
 
 ---
 
@@ -27,11 +27,45 @@ Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `mark
 
 `kleya launch` does **not** auto-attach by default.
 
-Validate local inputs (`RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. Before that, also with `--dry-run`, `kleya` reads the [backends](nodes/specs/05-compute-provider-plugins.md#backends) of the plugin and lets its enrollment preflight settle backend and enrollment mode. On a real launch, `kleya` generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, refuses a reply with another backend than the settled one, and reports its progress as described in [Progress of a launch](#progress-of-a-launch).
+Validate local inputs (the Library, `RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. Before that, also with `--dry-run`, `kleya` reads the [backends](nodes/specs/05-compute-provider-plugins.md#backends) of the plugin and lets its enrollment preflight settle backend and enrollment mode. On a real launch, `kleya` generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, refuses a reply with another backend than the settled one, and reports its progress as described in [Progress of a launch](#progress-of-a-launch).
 
-Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
+Machine settings, `--library`, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, attach the [Library](#library-of-a-launch), run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
 
 `--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source, and asks once for both. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
+
+---
+
+## Library of a launch
+
+`--library LIBRARY` attaches a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) to the new Node. Without it, `default_library` of the configuration does, and stderr begins with the reason:
+
+```text
+using the Library 'team', which is default_library in /home/me/.config/kleya/config.toml; --no-library leaves it out
+```
+
+`--no-library` attaches none. Both options together are refused (`2`).
+
+- **Checked first.** The Library is read, checked and packed before `kleya` asks for `--preset` or contacts the provider, also with `--dry-run`. An invalid or missing one ends the launch with `2`, and nothing is started. For `default_library`, the error also names the file with the setting and `--no-library`, because it can have been set long ago. Settings of `--machine` with which the Node would refuse the Library end the launch in the same way (see [Conflicts](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page)). The Node gets what was checked, also if the files change while it starts.
+- **Launches that do not wait.** `--library` counts as one of the options that `--no-wait-bootstrap` excludes. `--enrollment fingerprint` returns before the Node is paired and attaches none. A launch that attaches none does not read `default_library`, so a mistake in it does not stop the launch, and stderr begins with `this launch does not attach the Library 'team', which is default_library in <file>, because it does not wait for its Node`. A Library that `--library` names is checked.
+- **What the servers lack.** A missing command or credential of an MCP server is a warning on stderr and does not change the exit code.
+- **A failure.** If the Node refuses the Library, for example because of a conflict, the launch stops like at any failed stage and exits with `2`. If it does not answer or cannot write, that is `74`. The Node stays paired and keeps running. stderr names the items, and then the commands that attach the Library, run the job and open the shell:
+
+  ```text
+  the Node keeps running, and nothing after this step was done. To go on, run again:
+    kleya library attach team --node dev
+    kleya node apply dev job.json
+  ```
+
+- **Any other end.** If a launch has started a Node and ends without an attempt to attach the Library, because it does not wait, failed earlier or was interrupted, stderr names every step that is not done, in the order of the launch:
+
+  ```text
+  the Node does not have the Library 'team'. Once it is paired and ready, run:
+    kleya space attach work --node dev --ws main
+    kleya node configure dev machine.json
+    kleya library attach team --node dev
+  ```
+
+- **Commands to copy.** Each command that a launch names for a step that it left out can be pasted into a shell, whatever names and paths have in them. It has the `--config`, `--profile` and `--region` of the launch, because a Node that is not paired yet is paired with these. Each of the commands does that first, also `kleya space attach`, which signs a grant only for the endpoint that was paired. `--config` is left out for the file that `kleya` finds by itself. This also holds for the commands that go on [without the secrets](#launch--connect-chaining).
 
 ---
 
@@ -47,9 +81,9 @@ waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
 waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
 ```
 
-A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
+A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine`, a Library or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings`, `attaching the Library '<name>'` or `running the job` says so.
 
-stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings or a job, whose failure does not make the Node less ready:
+stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings, a Library or a job, whose failure does not make the Node less ready:
 
 | Launch | stdout |
 |---|---|
@@ -87,11 +121,13 @@ Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (
 
 - Paired local `HostBinding`s allow `kleya connect` and `kleya node ...` against bare-metal, macOS, and container Nodes with zero cloud provider plugin invocation.
 - A handle is the ID of a Node or its exact name, and never a pattern. A name or ID on this host comes first.
-- For cloud Nodes, `kleya` queries the active `kleya-node-<provider>` plugin. It asks `describe` for the handle as an ID first. Only if the answer is `not-found`, `config-invalid` or another Node does it ask `list` for the handle as a name. Any other failure ends the command, because a Node whose name looks like that ID would be the wrong one. From the answer to `list` it takes only Nodes with exactly that name:
+- For cloud Nodes, `kleya` queries the active `kleya-node-<provider>` plugin. It asks `describe` for the handle as an ID first. Only if the answer is `not-found`, `config-invalid` or another Node does it ask `list` for the handle as a name. Any other failure ends the command, because a Node whose name looks like that ID would be the wrong one. From the answer to `list` it takes only Nodes with exactly that name that have not ended. A Node has ended if its state is `terminating` or `terminated`, from which none returns:
   - 0 matches → `Error::InstanceNotFound` (3)
   - 1 match → verify `managed == true` (else `Error::UnmanagedInstance` or `Error::UnmanagedNode`, 9), also for a Node found by its ID, and match the local `HostBinding` with that `host_id`. A binding whose name on this host is that ID, or one of another provider, is of another Node
-  - >1 matches → `Error::AmbiguousHandle` or `Error::AmbiguousNodeHandle` (4). stderr names up to 8 of them by ID, backend and state, because two backends can each have a Node of that name, and the provider can still list a terminated Node beside a new one of the same name
+  - >1 matches → `Error::AmbiguousHandle` or `Error::AmbiguousNodeHandle` (4). stderr names up to 8 of them by ID, backend and state, because two backends can each have a Node of that name
   - 0 or 1 matches and a backend in `unread` → `Error::PluginFailed` (70). A backend that was not read can have a Node of that name, so only an ID settles which one is meant
+
+  If every Node with the name has ended, the answer is `InstanceNotFound` (3) as well, or `PluginFailed` (70) with a backend in `unread`, and stderr adds `i-0123456789abcdef0 had this name and has ended`. An ID finds a Node in any state.
 - A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke`, `kleya terminate` and `kleya space revoke --node` still accept it. `kleya node revoke` also offers to end the Node's access to Spaces (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
 ---
@@ -117,7 +153,7 @@ SIGINT → main cancels shared CancellationToken
        → NodeWaitCancelled / Cancelled → exit 130
 ```
 
-Cancellation does not roll back provisioning already accepted by the cloud provider. This holds for every step after the Node was started, including the machine settings, the job and the shell of `--connect`. The terminal becomes raw only once the shell runs. In raw PTY mode, Ctrl-C transmits to the remote child while external SIGINT cancels the invocation.
+Cancellation does not roll back provisioning already accepted by the cloud provider. This holds for every step after the Node was started, including the machine settings, the Library, the job and the shell of `--connect`. A Node that has received the whole Library completes the change. The terminal becomes raw only once the shell runs. In raw PTY mode, Ctrl-C transmits to the remote child while external SIGINT cancels the invocation.
 
 ---
 
@@ -125,7 +161,7 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
 
 `kleya terminate <handle> [--provider NAME] [--yes] [--discard-unflushed]` ends a cloud Node in four steps:
 
-1. **Confirm the Node.** A handle without a local `HostBinding` is resolved by the provider, and the binding of the Node that it names is then used. A binding of another provider than the active one is refused with `ConfigInvalid` (2), because an ID is unique only at its own provider. A Node that was enrolled by hand belongs to none. Unless `--yes` is given, `kleya` then asks `describe` for the Node and shows its ID and its name at the provider on stderr:
+1. **Confirm the Node.** A handle without a local `HostBinding` is resolved by the provider, and the binding of the Node that it names is then used. A binding of another provider than the active one is refused with `ConfigInvalid` (2), because an ID is unique only at its own provider. A Node that was enrolled by hand belongs to none. `kleya` then asks `describe` for the Node, also with `--yes`, unless the lookup has just described it. `--expected-account` must be the scope of the record or, without a record, the scope in that description; otherwise the command fails with `ConfigInvalid` (2). Unless `--yes` is given, `kleya` shows the ID and the name at the provider on stderr:
 
    ```text
    terminate 'dev' (i-0123456789abcdef0)? [y/N]
@@ -133,7 +169,14 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
    terminate i-0123456789abcdef0, which has no name? [y/N]
    ```
 
-   What was typed at the terminal before the question does not answer it. If the Node cannot be described, for example because it is gone, or is not managed by Kleya, nothing is asked and the command fails with that error. The binding stays. With `--yes` the provider is told to end the Node of the binding all the same, and if it confirms that, the binding goes. After the answer the binding is read again, because the Node can have been paired in the meantime. SIGINT at this question declines it (`10`).
+   What was typed at the terminal before the question does not answer it. For a Node that has ended, the question ends with that, and a name that the provider no longer has is left out:
+
+   ```text
+   terminate 'dev' (i-0123456789abcdef0), which has already ended? [y/N]
+   terminate i-0123456789abcdef0, given as 'dev', which has already ended? [y/N]
+   ```
+
+   Steps 2 and 3 are then left out, because nothing can be unmounted there. Step 4 still runs, so that the plugin can settle what a machine leaves behind, such as a spot request that would start another one. It also runs if this host has a record of the Node from its provider and the provider does not show it as managed any more, because EC2 takes the tags off a terminated instance before it forgets it. If the Node does not exist any more, [A machine that is gone](#a-machine-that-is-gone) says what follows. If it cannot be described for another reason, or is not managed by Kleya and has not ended or has no such record here, nothing is asked and the command fails with that error, also with `--yes`. The binding stays. After the answer the binding is read again, because the Node can have been paired in the meantime. SIGINT at this question declines it (`10`).
 2. **Unmount its Spaces.** If the `HostBinding` is `paired`, `kleya` asks each Space configured on this host to unmount on the Node, through `kleyad` and without `--force`, and waits up to `TERMINATE_UNMOUNT_TIMEOUT_SECONDS` (35) for each. A Space that is not attached there, which the `kleyad` of the Node says with `not-found`, has nothing to confirm. That is asked twice, `TERMINATE_RECHECK_SECONDS` (3) apart, because a Space is unknown there while its daemon registers again, for example after a restart of `kleyad`. A completed unmount confirms that the Space's edits are stored and, if its grant was live, its leases released. A Space without a live grant that may hold unflushed edits, for example after a crash or a restart of the Node, refuses this unmount and is unconfirmed until it is attached again and flushed. If its daemon does not run although it has left a local store, `kleyad` answers `io` and not `not-found`, and the Space is unconfirmed too. The same holds for a contribution that a held workspace could not store, and for a pending shared change. What the Node cannot publish, such as a stash or a tag of a host with a limited grant, does not keep the Space from being confirmed. `kleya` names that data on stderr before it goes on, since it is lost with the Node. A store with edits in quarantine leaves the Space unconfirmed, because only that store can show them. If the daemon has no key and cannot list it, `kleya` says that there may be some. Any other answer, or none, leaves the Space **unconfirmed**. Once the Node cannot be reached, the Spaces not yet asked are unconfirmed as well. A `revoked` Node is not contacted, so every Space configured on this host is unconfirmed. A Node that was never paired holds no Space from this host. If the configured Spaces cannot be listed, the command fails, unless `--discard-unflushed` is given.
 3. **Ask about unconfirmed Spaces.** `kleya` prints each one with the reason and asks on stderr:
 
@@ -154,7 +197,39 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
 | stdin or stderr is not a terminal | Not terminated; the question is not asked and the command ends at once | `10` |
 | SIGINT | Not terminated | `130` (`NodeWaitCancelled`) |
 
-The command has no `--json` output; stdout carries only `terminated <id>`. After that line, stderr names the [stored secrets](11-credentials-and-sso.md#stored-secrets) that the Node had got, because each works until its issuer ends it. When the Node is not terminated, stderr says `node 'dev' was not terminated`, gives the reason, and names both ways on: repeat the command once the Spaces can unmount, or add `--discard-unflushed`. A Space that confirmed stays unmounted with its leases released, and `kleya space attach` attaches it again. An unconfirmed Space is as its failed unmount left it (see [Teardown and grant expiry](spaces/specs/05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry)): still mounted and writable if the mountpoint was busy, or attached but not mounted, with its edits, if the flush failed. A flush that takes longer than the limit goes on after a no, and repeating the command once it has finished finds nothing left to confirm.
+The command has no `--json` output. stdout has one line, `terminated: id=<id> name=<name>`, with the name on this host, or else the one at the provider, or `-`. After that line, stderr names the [stored secrets](11-credentials-and-sso.md#stored-secrets) that the Node had got, because each works until its issuer ends it. When the Node is not terminated, stderr says `node 'dev' was not terminated`, gives the reason, and names both ways on: repeat the command once the Spaces can unmount, or add `--discard-unflushed`. A Space that confirmed stays unmounted with its leases released, and `kleya space attach` attaches it again. An unconfirmed Space is as its failed unmount left it (see [Teardown and grant expiry](spaces/specs/05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry)): still mounted and writable if the mountpoint was busy, or attached but not mounted, with its edits, if the flush failed. A flush that takes longer than the limit goes on after a no, and repeating the command once it has finished finds nothing left to confirm.
+
+## A machine that is gone
+
+A provider forgets a machine some time after its end, EC2 after about an hour. If this host still has a record of it, `kleya terminate` removes the record in place of steps 2 to 4. Without a record, there is nothing to do, and the command exits `3`:
+
+```text
+$ kleya terminate dev
+i-0123456789abcdef0 does not exist any more in 123456789012/eu-west-1. Remove the record of 'dev' from this host? [y/N] y
+gone: id=i-0123456789abcdef0 name=dev
+```
+
+`--yes` answers the question. The exit code is `0`, so a script can end a Node without knowing whether the provider was faster. The name is free again afterwards.
+
+The record holds the pairing key, without which this host cannot reach the Node again, and it is often the only trace of a machine in another region. So a machine counts as gone only if all of this holds:
+
+- `describe` for the ID in the record answers `not-found`, with the scope in which the plugin looked.
+- That scope is the one in the record.
+- The record was last written at least `NODE_RECORD_SETTLE_SECONDS` (600) before `describe` was sent. An answer that takes long says nothing about a record that was written meanwhile.
+
+The record is read again after the question. If another command has changed or removed it, the command exits `3` and changes nothing.
+
+In every other case the record stays, nothing is asked, and stderr says why:
+
+| Situation | What stderr adds | Exit |
+|---|---|---|
+| The scopes differ: another account, region or profile | `the record of 'dev' is for 123456789012/us-west-1, and the provider looked in 123456789012/eu-west-1: repeat the command with the --region and --profile of the launch` | `3` |
+| The plugin does not say where it looked | `the provider did not say in which account it looked, so the record of 'dev' stays. If its plugin is older than this kleya, run: kleya node provider update aws` | `3` |
+| The record is too new, or its time is in the future | `the record of 'dev' was written less than 10 min ago, and a provider can take minutes to show a new Node: repeat the command later` | `3` |
+| The login has expired, the network is down, or the provider refuses to answer | The error of the provider | As for every command: `70`, or `74` if the plugin gave no answer |
+| The Node was enrolled by hand, and the provider does not know it | `'mac' was enrolled by hand, so no provider can end it or say that it is gone. 'kleya node revoke mac' ends the trust of this host in it, which cannot be undone` | `2` or `3` |
+
+A machine that is stopped exists, keeps its record and its name, and can come back. One that has ended cannot. `kleyad` keeps its own copy of the pairing, as it does after every termination.
 
 ---
 
@@ -163,18 +238,25 @@ The command has no `--json` output; stdout carries only `terminated <id>`. After
 **Assumptions**
 
 - Cloud Nodes do not require public DNS or inbound firewall ports; outbound UDP/HTTPS reachability to `iroh` relays and release endpoints suffices.
+- A provider that says `not-found` for the ID of a machine that has existed for ten minutes, and names the account and region in which it looked, is right about that place. AWS documents wrong answers of this kind only for a machine that was started moments ago.
 
 **Decisions**
 
 - *Provider lookup authoritative for cloud Nodes, `HostBinding` authoritative for trust.* **Never adopt an unknown Node by name alone.**
 - *Exact handles.* **`kleya` and the plugin each compare the whole name.** Termination cannot be undone, and either of the two can be of an older version. `kleya` does not trust a plugin to compare names.
 - *A failed lookup is no answer.* **Only an answer that the handle is no ID leads to a search by name.** Throttling or a lost connection says nothing about the ID.
+- *Names in the lookup of ended Nodes.* **Left out, not sorted last.** A rule such as "the newest wins" would guess. A Node that has ended is no candidate for any command.
 - *15-minute readiness budget.* **Allow 900 seconds after `Running` for `cloud-init`, `kleya/core/1` enrollment, and `kleya-noded` readiness.**
 - *Unmount Spaces before termination.* **Unmount each Space without force first, and ask if one does not confirm.** A forced unmount would cut off programs that use the mount before the operator has decided. The first attempt also avoids `--takeover` quarantines for a healthy Node.
 - *A separate flag for losing edits.* **`--discard-unflushed`, not `--yes`.** `--yes` says that the right Node was named, and scripts pass it by habit. That edits would be lost is known only after the Spaces have answered.
 - *Silence means no.* **After 60 seconds the Node is kept.** An unattended terminal must not hold the command for ever, and a Node that runs a little longer can still be terminated, while lost edits cannot be recovered.
-
+- *The provider speaks for a gone machine.* **`kleya terminate` removes the record, and there is no command to forget one by hand.** With such a command an operator, or an agent with `--yes`, could throw away the key of a Node that is only stopped, or in a region that was not asked. Whoever wants a Node gone types `terminate` in any case, and the command asks before it ends one that is still there.
+- *What proves that a machine is gone.* **The ID, the place and the age.** Each stands against one way in which `not-found` can be wrong: a name that somebody has reused, another account or region, and a provider that does not show a new machine yet.
+- *No cleaning up unasked.* **`kleya list` names records without a Node and removes none.** It asks about one region of one account.
+- *A Node that has ended is still terminated.* **`kleya` sends `terminate`, and does not only remove the record.** AWS answers the end of a `persistent` spot instance with another one, which lacks kleya's tags and is in no list. Only the plugin can stop that, and only while EC2 still shows the first instance.
+- *The name in the result.* **On stdout, next to the ID.** With `--yes` nobody sees the question, and the line is what remains in a log.
 - *A failed bootstrap ends the wait.* **Yes, for `cloud-init` errors only.** The other findings can end by themselves, for example when `kleya-check-ssh` succeeds on the next try.
+- *A Library that differs from the machine settings.* **Compared on the operator's machine too.** The rules are the same functions on both sides, and a conflict that is certain must not cost a Node.
 - *Provisional results.* **stdout has `ready:` only for a ready Node.** Scripts read it.
 
 **Open questions**

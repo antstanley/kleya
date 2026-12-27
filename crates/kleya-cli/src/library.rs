@@ -1,6 +1,7 @@
 //! `kleya library ...`: a set of skills, MCP servers and plugins for coding harnesses.
 
 mod files;
+mod launch;
 mod mounts;
 mod nodes;
 mod show;
@@ -12,6 +13,7 @@ use crate::{
 };
 use files::LibraryDir;
 use kleya_core::{Error, LibraryName, ParsedConfig, Result};
+pub(crate) use launch::LaunchLibrary;
 use node_core::library::{
     assemble, limits::LIBRARY_MANIFEST_BYTES_MAX, Library, LibraryManifest, LibrarySources, Note,
 };
@@ -43,7 +45,7 @@ async fn execute(
     match action {
         LibraryCommand::Check { library, json } => {
             let (library, notes) = load(library)?;
-            let check = show::LibraryCheck::new(&library, notes);
+            let check = show::LibraryCheck::new(&library, notes)?;
             if *json {
                 envelope::print_json_data(&check)?;
             } else {

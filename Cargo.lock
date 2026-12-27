@@ -3210,8 +3210,8 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tempfile",
- "toml_edit",
  "time",
+ "toml_edit",
 ]
 
 [[package]]

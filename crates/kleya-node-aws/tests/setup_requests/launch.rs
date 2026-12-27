@@ -183,12 +183,15 @@ async fn a_backend_verifies_only_what_the_enrollment_mode_needs() {
         expected
     );
     fake.with(|world| assert_eq!(world.calls.len(), 1, "{:?}", world.calls));
-    // Nor that AWS says which account this is.
-    let denied = Some(Fault::Refused("AccessDenied"));
-    fake.with(|world| world.faults.insert("GetCallerIdentity", [denied].into()));
-    let nameless = backend.preflight(Enrollment::Fingerprint).await.unwrap();
-    assert_eq!(nameless.scope, REGION);
-    assert!(backend.preflight(Enrollment::Secret).await.is_err());
+    // But the record of the Node has to say in which account it is.
+    for enrollment in [Enrollment::Fingerprint, Enrollment::Secret] {
+        let denied = Some(Fault::Refused("AccessDenied"));
+        fake.with(|world| world.faults.insert("GetCallerIdentity", [denied].into()));
+        let err = backend.preflight(enrollment).await.unwrap_err();
+        assert_eq!(err.code(), ProviderErrorCode::Provider, "{err}");
+        let told = err.to_string().contains("nothing was started");
+        assert_eq!(told, enrollment == Enrollment::Fingerprint, "{err}");
+    }
 
     // It keeps the pin.
     let pinned = AwsProviderConfig {

@@ -401,6 +401,7 @@ async fn write_response<W: AsyncWrite + Unpin>(
             id: response.id(),
             code: ProviderErrorCode::Provider,
             message: "response exceeded FRAME_MAX".into(),
+            scope: None,
         };
         encode_rpc_line(&fallback).unwrap_or_else(|_| {
             r#"{"id":0,"kind":"error","code":"provider","message":"encoding error"}"#.into()
@@ -416,6 +417,18 @@ fn error_response(id: u64, err: &AwsPluginError) -> NodeProviderResponse {
         id,
         code: err.code(),
         message: err.sanitized_message(),
+        scope: None,
+    }
+}
+
+/// The answer to `describe` for a Node that could not be shown. No other one says where the plugin
+/// has looked.
+fn not_shown(id: u64, err: &AwsPluginError) -> NodeProviderResponse {
+    NodeProviderResponse::Error {
+        id,
+        code: err.code(),
+        message: err.sanitized_message(),
+        scope: err.verified_absence().map(str::to_owned),
     }
 }
 
@@ -562,7 +575,7 @@ async fn execute_request(
             ..
         } => match backend.describe(&node_id, &provider_config).await {
             Ok(node) => NodeProviderResponse::Node { id, node },
-            Err(err) => error_response(id, &err),
+            Err(err) => not_shown(id, &err),
         },
         NodeProviderRequest::FindByNonce {
             launch_nonce,
@@ -672,6 +685,7 @@ async fn write_frame_error<W: AsyncWrite + Unpin>(
             id: 0,
             code: ProviderErrorCode::ConfigInvalid,
             message: message.into(),
+            scope: None,
         },
     )
     .await
@@ -812,6 +826,7 @@ fn parse_and_check_request(
             id: 0,
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
+            scope: None,
         })
     })?;
     if let Err(e) = req.validate() {
@@ -819,6 +834,7 @@ fn parse_and_check_request(
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
+            scope: None,
         }));
     }
     if req.id() <= *last_id {
@@ -826,6 +842,7 @@ fn parse_and_check_request(
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: "request id must be strictly monotonic".into(),
+            scope: None,
         }));
     }
     *last_id = req.id();
@@ -1149,6 +1166,32 @@ mod tests {
             &responses[11],
             NodeProviderResponse::SetupStep { id: 12, outcome } if outcome.id == "node-role"
         ));
+    }
+
+    /// `kleya` removes the record of a Node for this scope.
+    #[test]
+    fn only_a_node_that_was_asked_for_by_its_id_is_absent_from_a_scope() {
+        let absent = |scope: Option<&str>| AwsPluginError::NoInstance {
+            instance: "i-0123456789abcdef0".into(),
+            region: "eu-west-1".into(),
+            scope: scope.map(str::to_owned),
+        };
+        let scope_of = |answer: NodeProviderResponse| match answer {
+            NodeProviderResponse::Error { id, scope, .. } => {
+                assert_eq!(id, 7);
+                scope
+            }
+            other => panic!("no error: {other:?}"),
+        };
+        let here = "123456789012/eu-west-1";
+        assert_eq!(
+            scope_of(not_shown(7, &absent(Some(here)))).as_deref(),
+            Some(here)
+        );
+        assert_eq!(scope_of(not_shown(7, &absent(None))), None);
+        assert_eq!(scope_of(error_response(7, &absent(Some(here)))), None);
+        let other = AwsPluginError::NotFound("no such image".into());
+        assert_eq!(scope_of(not_shown(7, &other)), None);
     }
 
     #[tokio::test]

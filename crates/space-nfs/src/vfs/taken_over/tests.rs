@@ -7,7 +7,7 @@ use crate::{
         disk::power::{Dice, Recording},
         EditLedger, EncryptedLocalStore,
     },
-    vfs::Staged,
+    vfs::{Staged, QUARANTINE_PATH},
 };
 use space_core::{
     limits::{CHUNK_MAX_BYTES, FILE_BYTES_MAX, FILE_NAME_BYTES_MAX, LOCAL_EXTENT_BYTES},
@@ -509,6 +509,106 @@ fn a_name_goes_only_if_the_disk_had_it() {
         remove(&vfs, main(), &["d", "d/x"]).unwrap(),
         TakenOver::default()
     );
+}
+
+/// Git deletes `refs/remotes` with the last ref in it. That is no order to delete the refs that the
+/// daemon has put into the store since.
+#[test]
+fn a_directory_that_has_only_refs_of_the_daemon_stays() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let dirs = || [".git", ".git/refs", ".git/refs/remotes"].map(dir);
+    store(&vfs, repository.clone(), dirs()).unwrap();
+    let put = |name: &str| {
+        let path = format!("repo/.git/refs/remotes/{name}");
+        let change = |change: &mut SharedChange<'_>| {
+            change.put(&path, Staged::local(0o644, b"1".to_vec()))?;
+            Ok(Some(()))
+        };
+        vfs.change_shared(change).unwrap();
+    };
+    put("space/a/main");
+    put("space-shared/main");
+    let remove = || remove(&vfs, repository.clone(), &[".git/refs/remotes"]);
+    remove().unwrap();
+    let there = inode(&vfs, "repo/.git/refs/remotes").unwrap();
+    // It is not on the disk any more, so no pass misses it there.
+    assert_eq!(there.on_disk, None);
+    assert!(inode(&vfs, "repo/.git/refs/remotes/space/a/main").is_some());
+    assert!(is_invalid(remove()));
+
+    // With something else in it, the store and the disk differ.
+    store(&vfs, repository.clone(), dirs()).unwrap();
+    put("origin/main");
+    assert!(is_invalid(remove()));
+}
+
+/// `git gc` deletes a directory of objects once it has packed them. One from elsewhere can be in the
+/// store by then that is not on the disk yet.
+#[test]
+fn a_directory_stays_for_the_object_that_was_not_on_the_disk_yet() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let ab = ".git/objects/ab";
+    let object = |end: &str| format!("{ab}/{}", end.repeat(38));
+    let dirs = || [".git", ".git/objects", ab].map(dir);
+    store(&vfs, repository.clone(), dirs()).unwrap();
+    let packed = file(&vfs, &repository, &object("1"), b"packed", 1);
+    store(&vfs, repository.clone(), [packed]).unwrap();
+    let waiting = format!("repo/{}", object("2"));
+    vfs.change_shared(|change| {
+        change.put(&waiting, Staged::local(0o444, b"waits".to_vec()))?;
+        Ok(Some(()))
+    })
+    .unwrap();
+    // The packed one was on the disk and is not deleted there.
+    assert!(is_invalid(remove(&vfs, repository.clone(), &[ab])));
+    let packed = object("1");
+    let removed = remove(&vfs, repository.clone(), &[&packed, ab]).unwrap();
+    assert_eq!(removed.edited, [packed]);
+    let there = inode(&vfs, &format!("repo/{ab}")).unwrap();
+    assert_eq!(there.on_disk, None);
+    assert!(inode(&vfs, &waiting).is_some());
+    let missing = vfs.objects_not_on_disk().unwrap();
+    let missing: Vec<_> = missing.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(missing, [ab, &object("2")]);
+}
+
+#[test]
+fn a_pack_that_git_got_from_the_daemon_is_that_of_another_host() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let dirs = [".git", ".git/objects", ".git/objects/pack"].map(dir);
+    store(&vfs, repository.clone(), dirs).unwrap();
+    let (theirs, own) = ("1".repeat(40), "2".repeat(40));
+    vfs.expect_pack(&theirs);
+    for (id, expected) in [(theirs, Some(Contributed::Unneeded)), (own, None)] {
+        let path = format!(".git/objects/pack/pack-{id}.pack");
+        let pack = file(&vfs, &repository, &path, b"pack", 1);
+        store(&vfs, repository.clone(), [pack]).unwrap();
+        let stored = inode(&vfs, &format!("repo/{path}")).unwrap();
+        assert_eq!(stored.contributed, expected);
+    }
+}
+
+/// Git renews the time of an object that it would have written again.
+#[test]
+fn another_time_of_an_object_is_no_edit() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let dirs = [".git", ".git/objects", ".git/objects/11", ".git/refs"].map(dir);
+    store(&vfs, repository.clone(), dirs).unwrap();
+    let object = format!(".git/objects/11/{}", "1".repeat(38));
+    for (path, is_edit) in [(object.as_str(), false), (".git/refs/x", true)] {
+        let again = |time| file(&vfs, &repository, path, b"content", time);
+        let first = store(&vfs, repository.clone(), [again(1)]).unwrap();
+        assert_eq!(first.edited, [path]);
+        let edited = store(&vfs, repository.clone(), [again(2)]).unwrap().edited;
+        assert_eq!(!edited.is_empty(), is_edit, "{path}");
+        let stored = inode(&vfs, &format!("repo/{path}")).unwrap();
+        assert_eq!(stored.mtime_ns, 2_000_000_005);
+        assert_eq!(stored.on_disk.unwrap().noted.state.mtime.seconds, 2);
+    }
 }
 
 #[test]
@@ -1148,4 +1248,59 @@ fn a_power_failure_after_any_transaction_leaves_whole_transactions() {
         lost.filter(|has_lost| *has_lost).count()
     });
     assert!(lost > 0, "no failure has undone anything");
+}
+
+fn quarantine(vfs: &SpaceVfs, name: &str) {
+    vfs.set_disk_tree(&main(), Some(TreeState::Lost)).unwrap();
+    vfs.quarantine_workspace(&main_ws(), name, None, |_| Ok(()))
+        .unwrap();
+}
+
+#[test]
+fn what_is_noted_of_a_lost_workspace_is_found_in_quarantine() {
+    let (_dir, vfs) = placed();
+    put(&vfs, "a", b"ours", 1);
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), None);
+    let noted = vfs.noted_files(&main()).unwrap();
+    assert_eq!(noted.len(), 1);
+
+    quarantine(&vfs, "main@epoch-3");
+    let place = format!("{QUARANTINE_PATH}/main@epoch-3");
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), Some(place));
+    assert_eq!(vfs.noted_files(&main()).unwrap(), noted);
+    let has = |data: &[u8]| {
+        let size = data.len() as u64;
+        vfs.has_content(&main(), "a", size, &mut Cursor::new(data))
+            .unwrap()
+    };
+    assert!(has(b"ours") && !has(b"them"));
+    assert_eq!(
+        vfs.quarantined_at(&DiskTree::Repository).unwrap(),
+        None,
+        "a repository is never lost"
+    );
+}
+
+#[test]
+fn a_quarantine_of_an_earlier_time_is_not_that_of_a_lost_workspace() {
+    let (_dir, vfs) = placed();
+    put(&vfs, "a", b"first", 1);
+    quarantine(&vfs, "main@epoch-3");
+    for state in [Some(TreeState::Ended), None] {
+        vfs.set_disk_tree(&main(), state).unwrap();
+    }
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), None);
+
+    vfs.activate_workspace_lease(&main_ws()).unwrap();
+    place(&vfs, &main());
+    put(&vfs, "b", b"second", 1);
+    vfs.set_disk_tree(&main(), Some(TreeState::Lost)).unwrap();
+    // It is lost, but its content is still at its path.
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), None);
+    vfs.quarantine_workspace(&main_ws(), "main@epoch-5", None, |_| Ok(()))
+        .unwrap();
+    let place = format!("{QUARANTINE_PATH}/main@epoch-5");
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), Some(place));
+    let noted = vfs.noted_files(&main()).unwrap();
+    assert_eq!(noted.keys().collect::<Vec<_>>(), ["b"]);
 }

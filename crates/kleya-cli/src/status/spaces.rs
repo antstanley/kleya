@@ -1,7 +1,7 @@
 //! What of a Space on a host needs attention.
 
 use super::{
-    advice::Place,
+    advice::{Form, Place},
     list_names,
     report::{cut, HostStatus, ProblemKind, SpaceReport},
     show::duration,
@@ -14,8 +14,8 @@ use kleya_core::limits::{
 use space_core::{
     limits::RECORD_TIME_SKEW_SECONDS,
     model::{
-        DurabilityStatus, SharedPublicationState, SharedPublicationStatus, SpaceIpcResponse,
-        SpaceName, WorkspaceFlushState,
+        DurabilityStatus, LocalCopyState, SharedPublicationState, SharedPublicationStatus,
+        SpaceIpcResponse, SpaceName, WorkspaceFlushState,
     },
 };
 
@@ -38,9 +38,39 @@ pub(super) struct SpaceFacts {
     pub(super) lost_writes: Option<String>,
     /// Whether edits are in quarantine that no restore has brought back.
     pub(super) has_quarantine: bool,
+    pub(super) copy: Option<CopyFacts>,
+}
+
+/// What is looked at of a local copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CopyFacts {
+    pub(super) state: LocalCopyState,
+    /// Whether a workspace could not be copied in.
+    pub(super) lacks_workspace: bool,
+    pub(super) last_error: Option<String>,
+}
+
+impl CopyFacts {
+    /// Files that no daemon keeps in step with the store.
+    pub(super) const LEFT: Self = Self {
+        state: LocalCopyState::Left,
+        lacks_workspace: false,
+        last_error: None,
+    };
 }
 
 impl SpaceFacts {
+    pub(super) fn form(&self) -> Form {
+        if self.copy.is_some() {
+            Form::Copied
+        } else if self.grant.is_some() && self.mountpoint.is_none() {
+            // A daemon with a grant knows where it mounts.
+            Form::Headless
+        } else {
+            Form::Mounted
+        }
+    }
+
     /// Read the answer about `space`. An answer about another one says nothing about it.
     pub(super) fn read(space: &SpaceName, answer: SpaceIpcResponse) -> Result<Self, &'static str> {
         let has_quarantine = has_unrestored(&answer);
@@ -53,6 +83,7 @@ impl SpaceFacts {
             grant,
             stuck_mount,
             lost_writes,
+            copy,
             ..
         } = answer
         else {
@@ -72,6 +103,11 @@ impl SpaceFacts {
             stuck_mount,
             lost_writes,
             has_quarantine,
+            copy: copy.map(|copy| CopyFacts {
+                state: copy.state,
+                lacks_workspace: !copy.failed.is_empty(),
+                last_error: copy.last_error,
+            }),
         })
     }
 }
@@ -88,16 +124,24 @@ pub(super) struct Judge<'a> {
 impl Judge<'_> {
     /// Add the Space to the report, with everything that needs attention.
     pub(super) fn judge(mut self, revision: Option<String>, facts: SpaceFacts) {
-        let has_access = self.access(&facts);
-        self.mount(&facts, has_access);
-        if let Some(durability) = &facts.durability {
-            self.edits(durability);
-            if let Some((issued_at, _)) = facts.grant {
-                self.bucket(&durability.shared, issued_at);
+        if let Some(copy) = &facts.copy {
+            self.copy(copy, facts.grant.is_some());
+        }
+        // Without access, one attach goes on with the files that are left and with the store.
+        let is_left = |copy: &CopyFacts| copy.state == LocalCopyState::Left;
+        if facts.grant.is_some() || !facts.copy.as_ref().is_some_and(is_left) {
+            let has_access = self.access(&facts);
+            self.mount(&facts, has_access);
+            if let Some(durability) = &facts.durability {
+                self.edits(durability);
+                if let Some((issued_at, _)) = facts.grant {
+                    self.bucket(&durability.shared, issued_at);
+                }
             }
+            self.kept_store(&facts);
         }
         self.quarantine(&facts);
-        self.kept_store(&facts);
+        self.lost_writes(&facts);
         self.host.spaces.push(SpaceReport {
             running: Some(facts.is_running),
             mounted: Some(facts.is_mounted),
@@ -178,6 +222,36 @@ impl Judge<'_> {
             );
             self.problem(ProblemKind::Edits, &text);
         }
+    }
+
+    /// What only the files of a local copy have.
+    fn copy(&mut self, copy: &CopyFacts, has_grant: bool) {
+        let error = because(copy.last_error.as_deref());
+        let look = self.look("status");
+        let text = match copy.state {
+            LocalCopyState::Failing => format!(
+                "edits in its local copy are not stored{error}. kleya tries again by itself{look}"
+            ),
+            LocalCopyState::Kept => {
+                format!("its local copy has ended, and files are left that are not stored{look}")
+            }
+            // The daemon reads them.
+            LocalCopyState::Left if has_grant && copy.last_error.is_none() => return,
+            LocalCopyState::Left if has_grant => {
+                format!("files that its local copy had before were not read{error}{look}")
+            }
+            LocalCopyState::Left => format!(
+                "files of a local copy that was not ended are left, and edits in them may be \
+                 stored nowhere else. To go on with them, {}",
+                self.renew()
+            ),
+            _ if copy.lacks_workspace => {
+                format!("a workspace could not be copied in{error}{look}")
+            }
+            LocalCopyState::Copying | LocalCopyState::Ready | LocalCopyState::Ending => return,
+            LocalCopyState::Failed => format!("its local copy could not be made{error}{look}"),
+        };
+        self.problem(ProblemKind::Edits, &text);
     }
 
     fn quarantine(&mut self, facts: &SpaceFacts) {
@@ -275,8 +349,7 @@ impl Judge<'_> {
         self.problem(ProblemKind::Bucket, &text);
     }
 
-    /// What a store has that no daemon can store at the moment.
-    fn kept_store(&mut self, facts: &SpaceFacts) {
+    fn lost_writes(&mut self, facts: &SpaceFacts) {
         if let Some(lost) = &facts.lost_writes {
             let text = format!(
                 "edits may be lost: {}. Check the files that were written last",
@@ -284,6 +357,10 @@ impl Judge<'_> {
             );
             self.problem(ProblemKind::Edits, &text);
         }
+    }
+
+    /// What a store has that no daemon can store at the moment.
+    fn kept_store(&mut self, facts: &SpaceFacts) {
         // With a key, the daemon has listed the edits themselves.
         let may_have_edits = facts.is_flushed != Some(true);
         if facts.is_retained && facts.durability.is_none() && may_have_edits {
@@ -369,7 +446,7 @@ mod tests {
                 node,
                 is_configured,
                 mountpoint: None,
-                is_headless: false,
+                form: facts.form(),
             },
             now: NOW,
         };
@@ -425,6 +502,94 @@ mod tests {
         );
         let without = text(None);
         assert!(without.starts_with(&format!("{what}. kleya")), "{without}");
+    }
+
+    fn copied(state: LocalCopyState) -> SpaceFacts {
+        SpaceFacts {
+            is_mounted: false,
+            mountpoint: None,
+            copy: Some(CopyFacts {
+                state,
+                ..CopyFacts::LEFT
+            }),
+            ..well()
+        }
+    }
+
+    #[test]
+    fn a_local_copy_is_a_problem_if_only_its_files_have_the_edits() {
+        for (state, text) in [
+            (LocalCopyState::Copying, None),
+            (LocalCopyState::Ready, None),
+            (LocalCopyState::Ending, None),
+            (LocalCopyState::Failing, Some("edits in its local copy are")),
+            (LocalCopyState::Failed, Some("its local copy could not be")),
+            (LocalCopyState::Kept, Some("its local copy has ended, and")),
+            (LocalCopyState::Left, None),
+        ] {
+            let host = report(copied(state));
+            let texts: Vec<&str> = host.problems.iter().map(|it| it.text.as_str()).collect();
+            assert_eq!(texts.len(), usize::from(text.is_some()), "{texts:?}");
+            for (shown, text) in texts.iter().zip(text) {
+                assert!(
+                    shown.starts_with(&format!("space 'work': {text}")),
+                    "{shown}"
+                );
+            }
+        }
+        // Another workspace is there, and is well.
+        let mut facts = copied(LocalCopyState::Ready);
+        let copy = facts.copy.as_mut().unwrap();
+        (copy.lacks_workspace, copy.last_error) = (true, Some("the disk is full".into()));
+        let text = &report(facts).problems[0].text;
+        let expected = "space 'work': a workspace could not be copied in: the disk is full.";
+        assert!(text.starts_with(expected), "{text}");
+    }
+
+    #[test]
+    fn the_access_of_a_local_copy_ends_like_that_of_a_mount() {
+        let mut facts = copied(LocalCopyState::Ready);
+        facts.grant = Some((NOW - DAY, NOW + 60));
+        for (node, command) in [(None, "space mount work"), (Some("dev"), "--node dev")] {
+            let host = report_at(node, true, facts.clone());
+            assert_eq!(kinds(&host), [ProblemKind::AccessEnds]);
+            let text = &host.problems[0].text;
+            assert!(
+                text.contains(command) && text.contains("with --copy"),
+                "{text}"
+            );
+        }
+    }
+
+    /// One attach with `--copy` goes on with them and with the store, so one line asks for it.
+    #[test]
+    fn files_that_a_copy_has_left_need_one_attach() {
+        let facts = SpaceFacts {
+            is_retained: true,
+            is_flushed: Some(false),
+            copy: Some(CopyFacts::LEFT),
+            ..SpaceFacts::default()
+        };
+        for (node, is_configured, command) in [
+            (None, true, "run kleya space mount work with --copy"),
+            (
+                Some("dev"),
+                true,
+                "run kleya space attach work --node dev with --copy",
+            ),
+            (Some("dev"), false, "ask its owner to run"),
+        ] {
+            let host = report_at(node, is_configured, facts.clone());
+            assert_eq!(kinds(&host), [ProblemKind::Edits], "{host:?}");
+            let text = &host.problems[0].text;
+            assert!(text.contains(command), "{text}");
+        }
+        // A daemon with access reads them now, or says why it could not.
+        let mut facts = copied(LocalCopyState::Left);
+        assert_eq!(report(facts.clone()).state(), HostState::Ok);
+        facts.copy.as_mut().unwrap().last_error = Some("no permission".into());
+        let text = &report(facts).problems[0].text;
+        assert!(text.contains("were not read: no permission."), "{text}");
     }
 
     /// Whether the daemon runs, the Space is mounted, and a store is kept without access.
@@ -710,8 +875,10 @@ mod tests {
             grant: None,
             stuck_mount: None,
             lost_writes: None,
+            copy: None,
             store_dir: None,
             quarantines: None,
+            host_files: Vec::new(),
             manifest_missing: false,
         }
     }

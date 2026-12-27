@@ -1,6 +1,9 @@
 //! An EC2 endpoint in memory that answers a fixed list of calls and refuses every other one.
 
-use aws_sdk_ec2::config::{retry::RetryConfig, BehaviorVersion, Credentials, Region};
+use aws_config::SdkConfig;
+use aws_sdk_ec2::config::{
+    retry::RetryConfig, BehaviorVersion, Credentials, Region, SharedCredentialsProvider,
+};
 use aws_smithy_runtime_api::{
     client::{
         http::{
@@ -13,11 +16,30 @@ use aws_smithy_runtime_api::{
     http::StatusCode,
 };
 use aws_smithy_types::body::SdkBody;
-use kleya_node_aws::ec2::AwsEc2Provider;
+use aws_types::service_config::{LoadServiceConfig, ServiceConfigKey};
+use kleya_node_aws::{
+    backend::ComputeBackend,
+    config::AwsProviderConfig,
+    ec2::{AwsEc2Provider, Ec2Backend},
+    identity::Identity,
+    setup::{Place, Setup},
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
 };
+
+const ACCOUNT: &str = "000000000000";
+const REGION: &str = "eu-west-1";
+/// Where [`FakeEc2::provider`] works.
+pub const SCOPE: &str = "000000000000/eu-west-1";
+
+fn config() -> AwsProviderConfig {
+    AwsProviderConfig {
+        region: REGION.into(),
+        ..AwsProviderConfig::default()
+    }
+}
 
 /// The parameters of one request.
 pub type Call = BTreeMap<String, String>;
@@ -52,31 +74,70 @@ impl FakeEc2 {
         Self(Arc::new(Mutex::new(state)))
     }
 
-    pub fn provider(&self) -> AwsEc2Provider {
+    fn sdk(&self) -> SdkConfig {
         let connector = SharedHttpConnector::new(self.clone());
         let http: SharedHttpClient = http_client_fn(move |_, _| connector.clone());
-        let region = Region::new("eu-west-1");
         let keys = Credentials::new("test", "test", None, None, "test");
-        let ec2 = aws_sdk_ec2::Config::builder()
+        SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
-            .region(region.clone())
-            .credentials_provider(keys.clone())
+            .region(Region::new(REGION))
+            .credentials_provider(SharedCredentialsProvider::new(keys))
             .retry_config(RetryConfig::disabled())
-            .http_client(http.clone())
-            .build();
-        let ssm = aws_sdk_ssm::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(region)
-            .credentials_provider(keys)
             .http_client(http)
-            .build();
+            .build()
+    }
+
+    /// The provider after AWS has named the account.
+    pub fn provider(&self) -> AwsEc2Provider {
+        let sdk = self.sdk();
+        let identity = Identity {
+            account: ACCOUNT.into(),
+            partition: "aws".into(),
+            arn: String::new(),
+        };
+        let place = Place::of(&identity, REGION, None);
         AwsEc2Provider {
-            ec2: aws_sdk_ec2::Client::from_conf(ec2),
-            ssm: aws_sdk_ssm::Client::from_conf(ssm),
-            region: "eu-west-1".into(),
-            scope: "000000000000/eu-west-1".into(),
-            setup: None,
+            ec2: aws_sdk_ec2::Client::new(&sdk),
+            ssm: aws_sdk_ssm::Client::new(&sdk),
+            region: REGION.into(),
+            scope: place.scope(),
+            setup: Some(Setup::new(&sdk, place)),
+            is_aws: true,
         }
+    }
+
+    /// The provider as a command of `kleya` gets it, which asks AWS for the account first.
+    pub async fn connected(&self) -> AwsEc2Provider {
+        Self::connect(self.sdk()).await
+    }
+
+    /// The backend behind its trait, as the plugin uses it.
+    pub fn backend(&self) -> Box<dyn ComputeBackend> {
+        Box::new(Ec2Backend::new(self.sdk(), config()))
+    }
+
+    /// The same if the endpoint of `service` alone, or of all with `None`, is not that of AWS.
+    pub async fn redirected(&self, service: Option<&'static str>) -> AwsEc2Provider {
+        Self::connect(self.redirected_sdk(service)).await
+    }
+
+    /// [`Self::backend`] with the endpoint of [`Self::redirected`].
+    pub fn redirected_backend(&self, service: Option<&'static str>) -> Box<dyn ComputeBackend> {
+        Box::new(Ec2Backend::new(self.redirected_sdk(service), config()))
+    }
+
+    fn redirected_sdk(&self, service: Option<&'static str>) -> SdkConfig {
+        const EMULATOR: &str = "http://localhost:4566";
+        let sdk = self.sdk().into_builder();
+        let sdk = match service {
+            Some(service) => sdk.service_config(Redirected(service, EMULATOR)),
+            None => sdk.endpoint_url(EMULATOR),
+        };
+        sdk.build()
+    }
+
+    async fn connect(sdk: SdkConfig) -> AwsEc2Provider {
+        AwsEc2Provider::connect(&sdk, &config()).await.unwrap()
     }
 
     /// The calls that were made. Fails if one was not expected, or an expected one is missing.
@@ -113,6 +174,26 @@ impl FakeEc2 {
         };
         (action, answer)
     }
+}
+
+/// A profile or an environment with an endpoint for one service.
+#[derive(Debug)]
+struct Redirected(&'static str, &'static str);
+
+impl LoadServiceConfig for Redirected {
+    fn load_config(&self, key: ServiceConfigKey<'_>) -> Option<String> {
+        let is_asked = key.service_id() == self.0 && key.env() == "AWS_ENDPOINT_URL";
+        is_asked.then(|| self.1.to_owned())
+    }
+}
+
+/// The answer of STS that the credentials belong to [`ACCOUNT`].
+pub fn account() -> (&'static str, Answer) {
+    let body = format!(
+        "<GetCallerIdentityResult><Arn>arn:aws:iam::{ACCOUNT}:user/test</Arn><UserId>u</UserId>\
+         <Account>{ACCOUNT}</Account></GetCallerIdentityResult>"
+    );
+    ("GetCallerIdentity", Answer::Reply(body))
 }
 
 fn refusal(code: &str, message: &str) -> String {

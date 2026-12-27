@@ -6,11 +6,16 @@
 //!
 //! All of it blocks, so it runs beside the tasks of the daemon.
 
+pub mod close;
 pub mod disk;
 pub mod end;
+pub mod keeper;
 pub mod listing;
+pub mod objects;
 pub mod pass;
 pub mod place;
 pub mod reading;
 pub mod record;
+pub mod recover;
+pub mod refs;
 pub mod settle;

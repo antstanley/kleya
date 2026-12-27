@@ -1,6 +1,8 @@
 //! What is at the place that the setting names.
 
 use super::volume::{accepted, is_accepted, volume_of};
+use crate::host_files::is_among_host_files;
+use crate::local_copy::record::copy_around;
 use kleya_core::{
     limits::{STORE_PATH_BYTES_MAX, STORE_PLACE_CHECK_TIMEOUT_SECONDS},
     Blake3Digest,
@@ -99,6 +101,13 @@ fn look(state_dir: &Path, space: &str, dir: &Path) -> Result<Target, String> {
         .any(|dir| matches!(read_marker(dir), Ok(Some(_))))
     {
         return Err("it is in the place of a local store".into());
+    }
+    if is_among_host_files(&resolved) {
+        return Err("it is among the host files of a Space, which are deleted with it".into());
+    }
+    // Its passes would take the files of the store for those of programs, and upload them.
+    if let Some(copy) = copy_around(&resolved) {
+        return Err(format!("it is in the local copy at {}", quoted(copy)));
     }
     let place = resolved.join(space);
     let path = checked_path(&place)?;

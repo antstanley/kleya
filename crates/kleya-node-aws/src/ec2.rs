@@ -7,6 +7,7 @@
 use crate::{
     backend::{Backend, ComputeBackend, LaunchOutcome, Verified},
     bootstrap::render_encoded_user_data,
+    client::asks_aws_itself,
     config::{check_disk_gib, AwsProviderConfig},
     enrollment::{self, SealRequest},
     identity,
@@ -56,6 +57,8 @@ pub struct AwsEc2Provider {
     /// The resources that a setup made in this account and region. `None` if AWS does not say
     /// which account that is.
     pub setup: Option<Setup>,
+    /// Whether AWS itself is asked, and not an endpoint in its place.
+    pub is_aws: bool,
 }
 
 /// Where an instance starts.
@@ -114,7 +117,7 @@ fn is_not_found_error(err: &AwsPluginError) -> bool {
         aws_sdk_ec2::operation::describe_instances::DescribeInstancesError,
     >;
     match err {
-        AwsPluginError::NotFound(_) => true,
+        AwsPluginError::NotFound(_) | AwsPluginError::NoInstance { .. } => true,
         AwsPluginError::Sdk(inner) => inner
             .downcast_ref::<DescribeErr>()
             .is_some_and(|e| e.code() == Some("InvalidInstanceID.NotFound")),
@@ -272,28 +275,8 @@ impl Ec2Backend {
         Self::new(cfg.sdk().await, cfg)
     }
 
-    /// If the account is pinned, nothing but it is asked for before it is known to be the right
-    /// one.
     async fn provider(&self) -> Result<AwsEc2Provider> {
-        let (sdk, cfg) = (&self.sdk, &self.cfg);
-        let setup = match identity::resolve(sdk, cfg.account_id.as_deref()).await {
-            Ok(identity) => {
-                let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
-                Some(Setup::new(sdk, place))
-            }
-            Err(err) if cfg.account_id.is_some() => return Err(err),
-            Err(_) => None,
-        };
-        let scope = setup
-            .as_ref()
-            .map_or_else(|| cfg.region.clone(), |setup| setup.place().scope());
-        Ok(AwsEc2Provider {
-            ec2: Ec2Client::new(sdk),
-            ssm: SsmClient::new(sdk),
-            region: cfg.region.clone(),
-            scope,
-            setup,
-        })
+        AwsEc2Provider::connect(&self.sdk, &self.cfg).await
     }
 }
 
@@ -305,8 +288,11 @@ impl ComputeBackend for Ec2Backend {
                 let (scope, key) = enrollment::preflight(&self.sdk, &self.cfg).await?;
                 (scope, Some(key))
             }
-            // It needs nothing but EC2, so an account that is not shown is no obstacle.
-            Enrollment::Fingerprint => (self.provider().await?.scope, None),
+            // It needs no setup, but the record of the Node has to say in which account it is.
+            Enrollment::Fingerprint => {
+                let provider = self.provider().await?;
+                (provider.known_scope()?.to_owned(), None)
+            }
         };
         Ok(Verified {
             scope,
@@ -365,6 +351,68 @@ impl ComputeBackend for Ec2Backend {
 }
 
 impl AwsEc2Provider {
+    /// The provider for `cfg` with the credentials of `sdk`. If the account is pinned, nothing but
+    /// it is asked for before it is known to be the right one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the account is pinned, and is another one or not shown.
+    pub async fn connect(sdk: &SdkConfig, cfg: &AwsProviderConfig) -> Result<Self> {
+        let setup = match identity::resolve(sdk, cfg.account_id.as_deref()).await {
+            Ok(identity) => {
+                let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
+                Some(Setup::new(sdk, place))
+            }
+            Err(err) if cfg.account_id.is_some() => return Err(err),
+            Err(_) => None,
+        };
+        let scope = setup
+            .as_ref()
+            .map_or_else(|| cfg.region.clone(), |setup| setup.place().scope());
+        Ok(Self {
+            ec2: Ec2Client::new(sdk),
+            ssm: SsmClient::new(sdk),
+            region: cfg.region.clone(),
+            scope,
+            setup,
+            is_aws: asks_aws_itself(sdk),
+        })
+    }
+
+    /// The account and region, if AWS has named the account. Otherwise [`Self::scope`] has only
+    /// the region.
+    fn verified_scope(&self) -> Option<&str> {
+        self.setup.as_ref().map(|_| self.scope.as_str())
+    }
+
+    /// The same for a launch, which is refused without an account.
+    fn known_scope(&self) -> Result<&str> {
+        self.verified_scope().ok_or_else(|| {
+            AwsPluginError::MissingField("sts.account").leaving(
+                "nothing was started, because AWS did not say to which account these credentials \
+                 belong, and the record of the Node would not say where it is. See what \
+                 `aws sts get-caller-identity` says, and launch again"
+                    .into(),
+            )
+        })
+    }
+
+    /// That EC2 does not know `node_id`. Only AWS itself can say so about a scope: an emulator knows
+    /// no instance of the account whose ID it repeats.
+    fn no_instance(&self, node_id: &ProviderNodeId) -> AwsPluginError {
+        let scope = self.verified_scope().filter(|_| self.is_aws);
+        let place = if self.is_aws {
+            ""
+        } else {
+            " at the endpoint that is configured in place of AWS"
+        };
+        AwsPluginError::NoInstance {
+            instance: node_id.to_string(),
+            region: format!("{}{place}", self.region),
+            scope: scope.map(str::to_owned),
+        }
+    }
+
     /// Resolve an AMI ID from explicit `ami_id` or SSM parameter alias.
     ///
     /// # Errors
@@ -591,6 +639,7 @@ impl AwsEc2Provider {
         let purchase = Purchase::resolve(spec.market, cfg)?;
         let disk_gib = check_disk_gib(spec.disk_gib.unwrap_or(cfg.disk_gib))?;
         let user_data_b64 = render_encoded_user_data(spec, cfg)?;
+        self.known_scope()?;
         let ami_id = self.resolve_ami(cfg).await?;
         let root_mapping = self
             .resolve_encrypted_root_mapping(&ami_id, disk_gib)
@@ -715,9 +764,9 @@ impl AwsEc2Provider {
             .send()
             .await
             .map_err(|err| {
-                if has_code(&err, "InvalidInstanceID.NotFound")
-                    || has_code(&err, "InvalidInstanceID.Malformed")
-                {
+                if has_code(&err, "InvalidInstanceID.NotFound") {
+                    self.no_instance(node_id)
+                } else if has_code(&err, "InvalidInstanceID.Malformed") {
                     AwsPluginError::NotFound(format!(
                         "instance {node_id} not found in {}",
                         self.region
@@ -805,12 +854,7 @@ impl AwsEc2Provider {
             attempts = attempts.saturating_add(1);
             match self.describe(node_id).await {
                 Ok(node) if node.state == ProviderNodeState::Running => return Ok(node),
-                Ok(node)
-                    if matches!(
-                        node.state,
-                        ProviderNodeState::Terminated | ProviderNodeState::Stopped
-                    ) =>
-                {
+                Ok(node) if node.state.has_ended() || node.state == ProviderNodeState::Stopped => {
                     return Err(AwsPluginError::ConfigInvalid(format!(
                         "instance {node_id} entered terminal state {:?}",
                         node.state
@@ -845,41 +889,54 @@ impl AwsEc2Provider {
     ///
     /// # Errors
     ///
-    /// Returns [`AwsPluginError::NotFound`] if the instance does not exist,
-    /// [`AwsPluginError::Unmanaged`] if it lacks `kleya:managed=true`, or SDK errors. Each says
-    /// what still runs.
+    /// Returns [`AwsPluginError::NoInstance`] if the instance does not exist,
+    /// [`AwsPluginError::Unmanaged`] if it has not ended and lacks `kleya:managed=true`, or SDK
+    /// errors. Each says what still runs.
     pub async fn terminate(&self, node_id: &ProviderNodeId) -> Result<()> {
         let instance = self.describe_instance(node_id).await?;
-        if !map_instance(&instance, &self.scope)?.managed {
+        // EC2 takes the tags off an instance that has ended while it still shows it. Its request
+        // has tags of its own.
+        let was_ended = has_ended(&instance);
+        if !was_ended && !map_instance(&instance, &self.scope)?.managed {
             return Err(AwsPluginError::Unmanaged(format!(
                 "instance {node_id} is not managed by kleya"
             )));
         }
         let ended = self.end_spot_request(&instance).await.map_err(|err| {
             let request = instance.spot_instance_request_id().unwrap_or("unknown");
+            let state = if was_ended {
+                "has ended, but"
+            } else {
+                "was not terminated, because"
+            };
             err.leaving(format!(
-                "{node_id} was not terminated, because it is not certain that its spot request \
-                 {request} starts no other instance"
+                "{node_id} {state} it is not certain that its spot request {request} starts no \
+                 other instance"
             ))
         })?;
-        let answer = self
-            .ec2
-            .terminate_instances()
-            .instance_ids(node_id.as_str())
-            .send()
-            .await;
-        if let Err(err) = answer {
-            let cancelled = ended.cancelled.map_or_else(String::new, |request| {
-                format!("the spot request {request} is cancelled, but ")
-            });
-            return Err(AwsPluginError::sdk(err).leaving(format!(
-                "{cancelled}{node_id} may still run: repeat the command"
-            )));
+        if !was_ended {
+            self.end_instance(node_id, ended.cancelled.as_deref())
+                .await?;
         }
         match ended.replacement {
             Some(other) => self.check_replacement(node_id, &other).await,
             None => Ok(()),
         }
+    }
+
+    /// Terminate an instance whose spot request, `cancelled`, has just been cancelled, if it had
+    /// one.
+    async fn end_instance(&self, node_id: &ProviderNodeId, cancelled: Option<&str>) -> Result<()> {
+        let request = self.ec2.terminate_instances();
+        let answer = request.instance_ids(node_id.as_str()).send().await;
+        answer.map(|_| ()).map_err(|err| {
+            let cancelled = cancelled.map_or_else(String::new, |request| {
+                format!("the spot request {request} is cancelled, but ")
+            });
+            AwsPluginError::sdk(err).leaving(format!(
+                "{cancelled}{node_id} may still run: repeat the command"
+            ))
+        })
     }
 
     /// Name the instance that a spot request had started in place of `ended`, unless it has

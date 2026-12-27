@@ -15,7 +15,9 @@ use crate::{
     },
     envelope::{print_json_list, ProviderPluginStatus},
     interrupt::{give_way, told_apart, wait_or_cancel},
+    launch_rest::Step,
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
+    library::LaunchLibrary,
     memory::{SessionEnd, Unsaid},
     missing_nodes,
     node_control::{of_file, Control},
@@ -28,7 +30,7 @@ use crate::{
     output,
     plugin::{
         build_provider_config, discover_node_providers, resolve_active_provider,
-        resolve_node_provider_binary, NodeProviderClient,
+        resolve_node_provider_binary, Described, NodeProviderClient,
     },
     session::{ForRun, Named},
     setup::{self, Asked},
@@ -301,11 +303,12 @@ fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
             || args.connect
             || args.space.is_some()
             || args.machine.is_some()
+            || args.library.is_some()
             || args.remote_job.is_some())
     {
         return Err(Error::ConfigInvalid {
             reason: "--no-wait-bootstrap cannot be combined with --wait-bootstrap, --connect, \
-                     --space, --machine, or --remote-job"
+                     --space, --machine, --library, or --remote-job"
                 .into(),
         });
     }
@@ -331,7 +334,6 @@ fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
 }
 
 /// Dispatch `kleya launch ...` including optional single-pass `--space` attachment.
-#[allow(clippy::too_many_lines)]
 pub async fn run_launch(
     args: &LaunchArgs,
     cli: &Cli,
@@ -340,6 +342,24 @@ pub async fn run_launch(
 ) -> Result<i32> {
     let started = Instant::now();
     validate_launch_flags(args)?;
+    let library = LaunchLibrary::choose(args, cfg)?;
+    let ended = launch_and_set_up(args, cli, cfg, library.as_ref(), started, cancel).await;
+    if let Some(library) = &library {
+        library.say_if_left_out(args, cfg);
+    }
+    ended
+}
+
+/// Start a Node, and set it up as `args` say.
+#[allow(clippy::too_many_lines)]
+async fn launch_and_set_up(
+    args: &LaunchArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    library: Option<&LaunchLibrary>,
+    started: Instant,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
@@ -347,7 +367,10 @@ pub async fn run_launch(
     let machine_bytes = match &args.machine {
         Some(path) => {
             let data = read_bounded_file(path, FILE_MAX)?;
-            let _ = RemoteMachine::parse(&data)?;
+            let machine = RemoteMachine::parse(&data)?;
+            if let Some(library) = library {
+                library.check_machine(&machine)?;
+            }
             Some(data)
         }
         None => None,
@@ -432,6 +455,9 @@ pub async fn run_launch(
         launched.provider,
         launched.scope
     ));
+    if let Some(library) = library {
+        library.node_started(launched.name.as_deref().unwrap_or(&name));
+    }
 
     let pending = HostBinding {
         node_kind: launched.node_kind,
@@ -481,9 +507,11 @@ pub async fn run_launch(
     }
     let setup = Setup {
         machine: machine_bytes.as_deref(),
+        library,
         job: job_bundle.as_ref(),
         secrets: LaunchSecrets {
             args,
+            cfg,
             handle: started.handle,
             consented: consented.as_ref(),
         },
@@ -554,6 +582,7 @@ impl Started<'_> {
 /// What a new Node gets when it is ready, apart from a Space.
 struct Setup<'a> {
     machine: Option<&'a [u8]>,
+    library: Option<&'a LaunchLibrary>,
     job: Option<&'a (Vec<u8>, Option<Vec<u8>>)>,
     secrets: LaunchSecrets<'a>,
 }
@@ -600,8 +629,8 @@ async fn finish_launch_bootstrap(
     Ok(0)
 }
 
-/// Attach the Space, apply the machine settings, run the job and open the shell that `args` ask
-/// for, and return the exit code.
+/// Attach the Space, apply the machine settings, attach the Library, run the job and open the
+/// shell that `args` ask for, and return the exit code.
 async fn set_up_node(
     args: &LaunchArgs,
     cfg: &ParsedConfig,
@@ -619,10 +648,18 @@ async fn set_up_node(
         options.lease_mode = Some(mode);
         space::attach_new_node(cfg, space_name, binding, &options, cancel).await?;
     }
+    if let Some(library) = setup.library {
+        library.reached(Step::Machine);
+    }
     if let Some(bytes) = setup.machine {
         output::hint("applying machine settings");
         let configure = run_node_configure(cfg, binding, bytes);
         wait_or_cancel(host_id, cancel, configure).await?;
+    }
+    if let Some(library) = setup.library {
+        library.reached(Step::Library);
+        let node = (setup.secrets.handle, binding);
+        library.attach(args, cfg, node, cancel).await?;
     }
     if let Some((job_bytes, script_bytes)) = setup.job {
         output::hint("running the job");
@@ -1994,10 +2031,10 @@ async fn resolve_known_binding(
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
+    let node = resolve_provider_node(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
     let binding = store
-        .of_machine(node_id.as_str())?
+        .of_machine(node.node_id.as_str())?
         .filter(|binding| can_be_of(binding, &provider))
         .ok_or_else(|| Error::InstanceNotFound {
             name: handle.to_owned(),
@@ -2007,17 +2044,20 @@ async fn resolve_known_binding(
     Ok(binding)
 }
 
-pub(crate) async fn resolve_provider_node_id(
+/// The Node that the provider knows by `handle`, which is its ID or its exact name.
+pub(crate) async fn resolve_provider_node(
     client: &mut NodeProviderClient,
     handle: &str,
     pcfg: &serde_json::Value,
     cancel: &CancellationToken,
-) -> Result<ProviderNodeId> {
+) -> Result<ProviderNode> {
     if let Ok(id) = ProviderNodeId::new(handle) {
         match client.describe(id.clone(), pcfg.clone(), cancel).await {
-            Ok(node) if node.node_id == id => return refuse_unmanaged(&node).map(|()| id),
+            Ok(Described::Node(node)) if node.node_id == id => {
+                return refuse_unmanaged(&node).map(|()| node);
+            }
             // It is not the ID of a Node, so it can be a name.
-            Ok(_) | Err(Error::InstanceNotFound { .. } | Error::ConfigInvalid { .. }) => {}
+            Ok(_) | Err(Error::ConfigInvalid { .. }) => {}
             // It can be one. A Node with that text as its name would be the wrong one.
             Err(err) => return Err(err),
         }
@@ -2289,6 +2329,8 @@ mod tests {
             dry_run: true,
             enrollment: None,
             machine: None,
+            library: None,
+            no_library: false,
             remote_job: None,
             space: None,
             ws: None,
@@ -2319,6 +2361,10 @@ mod tests {
         base.connect = true;
         assert!(validate_launch_flags(&base).is_err());
         base.connect = false;
+
+        base.library = Some("team".into());
+        assert!(validate_launch_flags(&base).is_err());
+        base.library = None;
 
         base.space = Some("demo".into());
         assert!(validate_launch_flags(&base).is_err());

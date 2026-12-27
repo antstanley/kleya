@@ -169,7 +169,7 @@ pub async fn run_cap(
                 disable_remote_capability(cfg, handle, &cap).await?;
                 output::line(format_args!("disabled capability '{cap}' on {handle}"))?;
             } else {
-                disable_local_capability(&cap, force).await?;
+                disable_local_capability(&cap, force, cancel).await?;
                 output::line(format_args!("disabled capability '{cap}' locally"))?;
             }
             Ok(0)
@@ -497,7 +497,11 @@ async fn remote_change(
     }
 }
 
-async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<()> {
+async fn disable_local_capability(
+    cap: &CapabilityName,
+    force: bool,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let paths = resolve_runtime_paths()?;
     let Some(mut bus) = KleyadBus::connect_existing(&paths).await? else {
         return Ok(());
@@ -507,7 +511,7 @@ async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<(
         if cap.as_str() == "spaces" {
             // A Space that is still mounted has to stay registered.
             let socket = Path::new(&desc.control_socket);
-            crate::space::unmount_at(socket, &desc.instance, force).await?;
+            crate::space::unmount_at(socket, &desc.instance, force, cancel).await?;
         }
         let _ = bus
             .request(&kleya_ipc::BusRequest::UnregisterCapability {

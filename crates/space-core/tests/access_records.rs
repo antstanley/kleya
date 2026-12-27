@@ -664,6 +664,7 @@ fn space_config(root: &HybridSigningKeyPair) -> SpaceConfig {
         credential_sources: kleya_core::sources::SessionSources::default(),
         author_template: None,
         hydration: Some(largest_policy()),
+        host_files: None,
     }
 }
 
@@ -695,6 +696,7 @@ fn assert_messages_fit(
         sealed_subkeys_b64: sealed.sealed_subkeys_b64,
         mountpoint: Some("m".repeat(4_096)),
         headless: false,
+        copy: false,
         workspace: Some(WorkspaceName::new("w".repeat(63)).unwrap()),
         lease_mode: None,
     };

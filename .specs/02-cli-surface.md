@@ -51,7 +51,8 @@ kleya daemon <status | stop | fingerprint>
 kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
 kleya launch [--provider NAME] [--backend NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
              [--market spot|on-demand] [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap]
-             [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
+             [--enrollment secret|fingerprint] [--machine FILE] [--library LIBRARY | --no-library]
+             [--remote-job FILE] [--space SPACE [--ws WS] [--shared-write]
              [--lease-mode strict|optimistic] [--site LABEL]] [--connect] [--preset NAME[=VARIABLE]]...
 kleya list [--provider NAME] [--json]
 kleya status [HANDLE...] [--json]
@@ -83,11 +84,11 @@ kleya completions <shell>
 - `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`), waits for `Running`, enrolls over `kleya/core/1` via `kleyad`, optionally attaches a Space (`--space SPACE`), applies `--machine`, runs `--remote-job`, and opens a `kleya/node/1` shell on `--connect`. `--backend` names a [backend of the provider](nodes/specs/05-compute-provider-plugins.md#backends); without it the plugin uses its configured one. One that the plugin does not have is `ConfigInvalid` (2), and nothing is started. `kleya-node-aws` has only `ec2`. `--enrollment` defaults to the first mode of the backend, `secret` on EC2; `--enrollment fingerprint` avoids cloud secret delivery setup. Without `--shared-write`, the grant is limited to `--ws`, which defaults to `main`. `--shared-write` without `--space` is a usage error. `kleya node harness --space` takes the same `[--ws WS] [--shared-write]` with the same default, and [keeps a live grant](spaces/specs/04-mesh-and-credentials.md#what-a-grant-for-a-node-allows) that covers it. See [`06-launch-and-connect.md`](06-launch-and-connect.md) and [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md).
 - `kleya list [--provider NAME] [--json]` lists managed `ProviderNode` records of all backends from the selected compute plugin: ID, name, state, backend, size, market, scope, start and, if the provider ends the Node by itself, its end, with `-` for what is not known. `summary` is only in `--json`. A Node without a name at the provider gets the one of its local `HostBinding`. stderr names each backend that could not be read.
 - Every `HANDLE` is an ID or an exact name, and never a pattern. See [Handle resolution](06-launch-and-connect.md#handle-resolution-connect-node-terminate).
-- `kleya list` compares its answer with the paired `HostBinding` records of the same provider. For those that the answer lacks, stderr gets one line, with at most `LIST_MISSING_NODES_MAX` (10) names and the number of the others: `paired, but not in this answer: dev (123456789012/us-west-1). They are in another region or account, or were ended without kleya. 'kleya node revoke NAME' forgets one that is gone`. A `pending` or `revoked` record is never named. The line is left out if a backend could not be read, because a Node of that backend is not gone. stdout, `--json` and the exit code do not change.
+- `kleya list` compares its answer with the paired `HostBinding` records of the same provider. For those that the answer lacks, stderr gets one line, with at most `LIST_MISSING_NODES_MAX` (10) names and the number of the others: `paired, but not in this answer: dev (123456789012/us-west-1). They are in another region or account, or were ended without kleya. 'kleya terminate NAME' with the --region and --profile of its launch removes the record of one that is gone, and asks before it ends one that is not`. A `pending` or `revoked` record is never named. The line is left out if a backend could not be read, because a Node of that backend is not gone. stdout, `--json` and the exit code do not change.
 - `kleya status [HANDLE...] [--json]` shows this host and all paired Nodes, with or without a provider: what needs attention, then disk, memory and load of this host, and on every host the Spaces and when access ends. It exits `0`, `1` for a problem, and `74` if there is none but something could not be asked. See [Status of all hosts](cli/specs/01-command-tree.md#status-of-all-hosts).
 - `kleya connect HANDLE` opens an interactive `kleya/node/1` PTY login shell via `kleyad` (requires a local terminal).
 - `kleya node exec` and `kleya connect` accept `--ignore-readiness` to examine a Node whose bootstrap has failed or is still running. See [Commands on a Node that is not ready](06-launch-and-connect.md#commands-on-a-node-that-is-not-ready).
-- `kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]` asks with the ID and the name of the Node, unmounts the Node's Spaces, then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If a Space does not confirm that its edits are stored, it asks once more, for at most 60 seconds, before it terminates the Node. `--yes` skips the first question and `--discard-unflushed` the second. Refusal exits with `UserAborted` (10). See [Terminate](06-launch-and-connect.md#terminate).
+- `kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]` asks with the ID and the name of the Node, unmounts the Node's Spaces, then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If the machine is [gone](06-launch-and-connect.md#a-machine-that-is-gone), it only removes the `HostBinding`. stdout has `terminated: id=<id> name=<name>` or `gone: id=<id> name=<name>`. If a Space does not confirm that its edits are stored, it asks once more, for at most 60 seconds, before it terminates the Node. `--yes` skips the first question and `--discard-unflushed` the second. Refusal exits with `UserAborted` (10). See [Terminate](06-launch-and-connect.md#terminate).
 
 ### `kleya node` and `kleya space`
 
@@ -112,6 +113,7 @@ kleya completions <shell>
   kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
   ```
 - `kleya library` checks a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) of skills, MCP servers and plugins, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
+- `kleya launch` attaches the Library of `--library`, or else `default_library`. `--no-library` attaches none. See [Library of a launch](06-launch-and-connect.md#library-of-a-launch).
 
 ### `kleya update` (alias `upgrade`)
 
@@ -163,9 +165,11 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 
 `kleya creds store`, `kleya creds remove` and `kleya space creds <sync|revoke>` exit `10` after SIGINT, wherever they wait: for a value or an answer, for another command that changes the stored secrets, for the key store of the root key, for a provider program, which ends with all that it has started, for macOS to ask whether `kleya` may read a value, for the worker or for `kleya-spaced`. A change in the Keychain that has begun is completed first. Once `sync` has begun to send, the receiver can have got the credentials. stderr then says so and names the command that wipes them there, and the entry in the [list of deliveries](11-credentials-and-sso.md#deliveries-of-stored-secrets) stays.
 
-SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it.
+SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
+
+SIGINT while `kleya space mount`, `space unmount`, `space daemon stop`, `space ws attach`, `space ws flush`, `space ws release` or `cap disable spaces` waits for `kleya-spaced` ends only the wait, with `130`. For `mount` this holds once the attach was sent. The daemon goes on, and stderr says with what. `cap disable` then leaves the Space registered.
 
 `kleya space revoke`, `kleya space rotate-keys` and `kleya space recover --lost-record` wait for `kleya-spaced worker` once it has been asked to write the access record. If the record was stored, they save the local copy, skip telling the hosts and exit `1`. If it is not known whether the record is or will be in force, they exit `74` and say so. Otherwise they exit `130` with nothing changed.
 

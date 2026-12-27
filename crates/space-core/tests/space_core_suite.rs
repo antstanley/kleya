@@ -83,6 +83,7 @@ fn identifier_and_config_bounds() {
         credential_sources: BTreeMap::new(),
         author_template: Some(AuthorIdentity::new("Kleya Agent", "agent@example.com").unwrap()),
         hydration: None,
+        host_files: None,
     };
     assert!(cfg.validate().is_err(), "op requires key_selector");
     cfg.key_selector = Some("acct/vault/item".into());
@@ -352,12 +353,14 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
             credential_sources: BTreeMap::new(),
             author_template: None,
             hydration: None,
+            host_files: None,
         }),
         grant: Box::new(writer_grant),
         mlkem768_ciphertext_b64: bundle.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: bundle.sealed_subkeys_b64,
         mountpoint: Some("/tmp/mnt".into()),
         headless: false,
+        copy: false,
         workspace: Some(ws_a),
         lease_mode: Some(LeaseMode::Optimistic),
     };

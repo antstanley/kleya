@@ -42,6 +42,7 @@ fn suspended(bench: &Bench) -> BusResponse {
     said(&SpaceIpcResponse::Status {
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         manifest_missing: false,
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
@@ -52,6 +53,7 @@ fn suspended(bench: &Bench) -> BusResponse {
         store_retained: true,
         durability: None,
         hydration: None,
+        host_files: Vec::new(),
         grant: None,
         store_dir: None,
         quarantines: None,
@@ -90,6 +92,7 @@ fn space_status(
     SpaceIpcResponse::Status {
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         manifest_missing: false,
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
@@ -112,6 +115,7 @@ fn space_status(
             },
         }),
         hydration: None,
+        host_files: Vec::new(),
         grant: grant.map(Box::new),
         store_dir: None,
         quarantines: None,
@@ -375,6 +379,7 @@ async fn a_harness_does_not_go_by_a_grant_that_gives_nothing() {
     let mut unmounted = SpaceIpcResponse::Status {
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         manifest_missing: false,
         space_name: SpaceName::new("alpha").unwrap(),
         space_id: bench.config.space_id,
@@ -385,6 +390,7 @@ async fn a_harness_does_not_go_by_a_grant_that_gives_nothing() {
         store_retained: false,
         durability: None,
         hydration: None,
+        host_files: Vec::new(),
         grant: Some(Box::new(good)),
         store_dir: None,
         quarantines: None,

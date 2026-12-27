@@ -163,7 +163,8 @@ pub enum LaunchOutcome {
 /// [`Backend::connect`]. A method that only some backends have gets a default that refuses it.
 #[async_trait]
 pub trait ComputeBackend: Send + Sync {
-    /// Verify what a launch with this enrollment mode needs. Changes nothing.
+    /// Verify what a launch with this enrollment mode needs, and refuse it if AWS does not name the
+    /// account. Changes nothing.
     async fn preflight(&self, enrollment: Enrollment) -> Result<Verified>;
 
     /// Launch a Node, or only plan it. Every value of `spec` that the backend does not take is
@@ -187,6 +188,11 @@ pub trait ComputeBackend: Send + Sync {
     async fn list(&self, name: Option<&str>) -> Result<Vec<ProviderNode>>;
 
     /// One Node, also one that has ended if the provider still shows it.
+    ///
+    /// `kleya` can delete the record of a Node, with its key, if this fails with a
+    /// [`verified_absence`](AwsPluginError::verified_absence). So a backend sets that scope only if
+    /// AWS itself has named the account and has said that nothing there has this ID. A call that
+    /// was denied, a cluster that is missing or an endpoint in place of AWS proves nothing.
     async fn describe(&self, node_id: &ProviderNodeId) -> Result<ProviderNode>;
 
     /// The Nodes of the launch with this nonce. Empty if the backend cannot find them that way.

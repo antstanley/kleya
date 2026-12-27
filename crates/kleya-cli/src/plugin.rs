@@ -140,6 +140,35 @@ pub struct Listed {
     pub unread: Vec<UnreadBackend>,
 }
 
+/// What a provider says about the ID of a Node.
+#[derive(Debug)]
+pub enum Described {
+    /// The Node, or another one: the caller compares the ID.
+    Node(ProviderNode),
+    /// There is none with this ID, as far as the provider can tell.
+    Absent(Absence),
+}
+
+/// The answer that no Node has an ID.
+#[derive(Debug)]
+pub struct Absence {
+    pub(crate) message: String,
+    /// Name of the provider.
+    pub(crate) region: String,
+    /// The account and region that the provider has verified and asked, if it names them.
+    pub(crate) scope: Option<String>,
+}
+
+impl Absence {
+    /// The error of a command that needs the Node.
+    pub(crate) fn into_error(self) -> Error {
+        Error::InstanceNotFound {
+            name: self.message,
+            region: self.region,
+        }
+    }
+}
+
 /// Long-lived per-invocation stdio JSON-RPC client for one `kleya-node-<provider>` plugin.
 pub struct NodeProviderClient {
     provider: PluginName,
@@ -192,7 +221,7 @@ impl NodeProviderClient {
     fn invalid_response(&self) -> Error {
         let sender = format!("compute provider plugin kleya-node-{}", self.provider);
         let what = "NodeProviderResponse, so it is probably of another version than this kleya";
-        invalid_reply(&sender, &format!("{what}. {}", self.matching_version()))
+        invalid_reply(&sender, &format!("{what}. {}", self.fitting_versions()))
     }
 
     /// The plugin settled for something else than it was asked for, or than it says it has.
@@ -214,10 +243,27 @@ impl NodeProviderClient {
         )))
     }
 
-    /// How to get a plugin that fits this kleya.
+    /// Whether `kleya update` also replaces this plugin.
+    fn is_published(&self) -> bool {
+        update::release::published(&format!("kleya-node-{}", self.provider)).is_some()
+    }
+
+    /// What to do if a reply cannot be read. The plugin can be older, and not know backends, or
+    /// later, with a state or a field that this kleya does not know.
+    fn fitting_versions(&self) -> &'static str {
+        if self.is_published() {
+            "Run: kleya update. It replaces the plugin too. If you built kleya yourself, build the \
+             plugin from the same commit"
+        } else {
+            "Run: kleya update. Kleya does not publish this plugin: if that does not help, get a \
+             version of it that lists its backends in node-provider/v1"
+        }
+    }
+
+    /// How to get a plugin that can read the requests of this kleya.
     fn matching_version(&self) -> String {
         let provider = &self.provider;
-        if update::release::published(&format!("kleya-node-{provider}")).is_none() {
+        if !self.is_published() {
             return "Kleya does not publish this plugin: get a version of it that lists its \
                     backends in node-provider/v1"
                 .into();
@@ -256,6 +302,36 @@ impl NodeProviderClient {
         req: &NodeProviderRequest,
         cancel: &CancellationToken,
     ) -> Result<NodeProviderResponse> {
+        match self.exchange(req, cancel).await? {
+            NodeProviderResponse::Error {
+                id, code, message, ..
+            } => Err(self.refusal(req, id, code, message)),
+            answer => Ok(answer),
+        }
+    }
+
+    /// The error of a command whose request the plugin has refused in its answer `id`.
+    fn refusal(
+        &self,
+        req: &NodeProviderRequest,
+        id: u64,
+        code: ProviderErrorCode,
+        message: String,
+    ) -> Error {
+        let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
+            self.unread_request(req, &message)
+        } else {
+            message
+        };
+        map_provider_error(self.provider.as_str(), code, message)
+    }
+
+    /// [`Self::call`] that also returns the error of the plugin as it is.
+    async fn exchange(
+        &mut self,
+        req: &NodeProviderRequest,
+        cancel: &CancellationToken,
+    ) -> Result<NodeProviderResponse> {
         req.validate()?;
         let line = encode_rpc_line(req)?;
         let expected_id = req.id();
@@ -290,14 +366,6 @@ impl NodeProviderClient {
                 self.provider,
                 resp.id()
             ))));
-        }
-        if let NodeProviderResponse::Error { id, code, message } = resp {
-            let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
-                self.unread_request(req, &message)
-            } else {
-                message
-            };
-            return Err(map_provider_error(self.provider.as_str(), code, message));
         }
         Ok(resp)
     }
@@ -497,21 +565,36 @@ impl NodeProviderClient {
         }
     }
 
+    /// Ask for the Node with an ID. That there is none is an answer and no error.
     pub async fn describe(
         &mut self,
         node_id: ProviderNodeId,
         provider_config: serde_json::Value,
         cancel: &CancellationToken,
-    ) -> Result<ProviderNode> {
-        let id = self.alloc_id();
+    ) -> Result<Described> {
+        let asked = self.alloc_id();
         let req = NodeProviderRequest::Describe {
-            id,
+            id: asked,
             protocol: NODE_PROVIDER_PROTOCOL.into(),
             node_id,
             provider_config,
         };
-        match self.call(&req, cancel).await? {
-            NodeProviderResponse::Node { node, .. } => Ok(node),
+        match self.exchange(&req, cancel).await? {
+            NodeProviderResponse::Node { node, .. } => Ok(Described::Node(node)),
+            NodeProviderResponse::Error {
+                id,
+                code: ProviderErrorCode::NotFound,
+                message,
+                scope,
+            } => Ok(Described::Absent(Absence {
+                message,
+                region: self.provider.as_str().to_owned(),
+                // An answer to no request in particular proves nothing about this one.
+                scope: scope.filter(|_| id == asked),
+            })),
+            NodeProviderResponse::Error {
+                id, code, message, ..
+            } => Err(self.refusal(&req, id, code, message)),
             _ => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to describe",
             ))),

@@ -5,6 +5,8 @@
 //! and what is in the bucket must be complete.
 
 mod bucket;
+#[cfg(target_os = "linux")]
+mod copies;
 mod quarantines;
 
 use super::{
@@ -540,6 +542,25 @@ async fn reclaim_all(host: &Machine) -> usize {
     vfs.reclaim_quiet(now_ns, || false).unwrap().files
 }
 
+/// The directory of the workspace outside the mount.
+async fn host_files_of(host: &Machine) -> PathBuf {
+    let request = SpaceIpcRequest::ExecEnv {
+        ipc_version: IPC_VERSION_V1,
+        workspace: workspace(),
+        sign_program: "/opt/kleya/kleya".into(),
+        host_files: true,
+    };
+    let answer = host.ask(request).await;
+    let SpaceIpcResponse::ExecEnv {
+        host_files: Some(place),
+        ..
+    } = answer
+    else {
+        panic!("no host files: {answer:?}");
+    };
+    place.path.unwrap().into()
+}
+
 /// Move a file to where no snapshot contains it.
 async fn hide(host: &Machine) {
     let vfs = host.daemon.daemon().vfs().await.unwrap();
@@ -557,6 +578,16 @@ async fn act(what: &str, root: &Path) {
         "seed" => return seed(root).await,
         "contribute" => return contribute(root).await,
         "share" => return share(root).await,
+        #[cfg(target_os = "linux")]
+        "work in a copy" => return copies::work(root).await,
+        #[cfg(target_os = "linux")]
+        "commit in a copy" => return copies::commit(root).await,
+        #[cfg(target_os = "linux")]
+        "go on with commits" => return copies::go_on_with_commits(root).await,
+        #[cfg(target_os = "linux")]
+        "lose a copy" => return copies::lose(root).await,
+        #[cfg(target_os = "linux")]
+        "outlive the grant of a copy" => return copies::outlive_the_grant(root).await,
         _ => {}
     }
     let host = Machine::start(root, "a").await;
@@ -590,6 +621,13 @@ async fn act(what: &str, root: &Path) {
             assert_eq!(ended, super::unmounted_clean());
             mark(root, "late");
             mark(root, "released");
+        }
+        "delete host files" => {
+            let path = host_files_of(&host).await;
+            fs::create_dir_all(path.join("pnpm/v11")).unwrap();
+            fs::write(path.join("pnpm/v11/file"), "x").unwrap();
+            assert!(is_retained(&host.unmount(true, false).await));
+            assert!(!path.exists());
         }
         "unmount offline" => {
             host.mounts.leave_dirty("dev", "late", b"late");
@@ -772,6 +810,18 @@ fn at_every_step<F: Future<Output = ()>>(
     what: &str,
     check: impl Fn(PathBuf) -> F + Sync,
 ) {
+    at_steps(before, what, (0, 1), check);
+}
+
+/// The same for the steps of one part of several, which can run beside each other. All together
+/// have every step.
+fn at_steps<F: Future<Output = ()>>(
+    before: &[&str],
+    what: &str,
+    (part, parts): (u64, u64),
+    check: impl Fn(PathBuf) -> F + Sync,
+) {
+    assert!(part < parts);
     let prepared = short_tmp();
     for work in before {
         assert!(run_child(work, prepared.path(), 0));
@@ -786,14 +836,15 @@ fn at_every_step<F: Future<Output = ()>>(
     };
     let whole = copy();
     assert!(run_child(what, whole.path(), 0));
-    let steps = fs::read_to_string(whole.path().join("steps")).unwrap();
-    let steps: u64 = steps.parse().unwrap();
-    assert!(steps >= STEPS_MIN, "{steps} steps");
-    let next = AtomicU64::new(0);
+    let number_in = |name: &str| fs::read_to_string(whole.path().join(name)).ok();
+    let steps: u64 = number_in("steps").unwrap().parse().unwrap();
+    let first: u64 = number_in("first").map_or(0, |first| first.parse().unwrap());
+    assert!(steps >= first + STEPS_MIN, "{steps} steps from {first}");
+    let next = AtomicU64::new(first + part);
     std::thread::scope(|scope| {
         for _ in 0..CHILDREN {
             scope.spawn(|| loop {
-                let step = next.fetch_add(1, Ordering::SeqCst);
+                let step = next.fetch_add(parts, Ordering::SeqCst);
                 if step > steps {
                     return;
                 }
@@ -912,6 +963,23 @@ fn a_crash_when_the_grant_expires_loses_nothing() {
     at_every_step(&["edit"], "expire", |root| async move {
         fs::write(root.join("clock"), (T0 + DAY).to_string()).unwrap();
         check_kept(root).await;
+    });
+}
+
+/// Whatever the step, the next daemon gives a program an empty directory, and nothing is left
+/// after it.
+#[test]
+fn a_crash_while_host_files_are_made_or_deleted_leaves_none_of_them() {
+    at_every_step(&["edit"], "delete host files", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        assert_ok(&host.mount().await);
+        assert_ok(&host.attach(false).await);
+        let path = host_files_of(&host).await;
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert!(is_retained(&host.unmount(true, false).await));
+        host.stop().await;
+        let spaces = fs::read_dir(root.join("a/cache/kleya/workspaces"));
+        assert_eq!(spaces.unwrap().count(), 0);
     });
 }
 

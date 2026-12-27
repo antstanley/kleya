@@ -1,7 +1,7 @@
 //! From the disk to the store: the repository, while Git works in it.
 
 use super::{
-    changes::Mapped,
+    disk_support::Mapped,
     local_copy_support::{dev, disk_dir, git_in, problems, slow_clock, Copy, Stored},
 };
 use space_core::local_copy::{CopyProblemReason, PassPurpose};
@@ -69,7 +69,7 @@ fn commits_branches_stashes_and_submodules_are_stored() {
     for tree in [dev(), REPOSITORY] {
         assert_eq!(copy.end(&tree), [""; 0]);
     }
-    copy.place_for(&REPOSITORY, &[dev()]).unwrap();
+    copy.place(&REPOSITORY).unwrap();
     copy.place(&dev()).unwrap();
     assert_eq!(copy.git("ws/dev", &["stash", "list"]).lines().count(), 2);
     assert_eq!(copy.git("ws/dev", &["tag"]), "v1");

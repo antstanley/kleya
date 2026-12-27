@@ -11,9 +11,10 @@ use kleya_ipc::{
     PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
 use space_core::model::{
-    DurabilityStatus, LocalStoreRecord, SharedPublicationState, SharedPublicationStatus, SpaceId,
-    SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
-    WorkspaceDurability, WorkspaceFlushState, WorkspaceName, LOCAL_STORE_RECORD_FILE,
+    DurabilityStatus, HostFilesStatus, HostFilesTool, LocalStoreRecord, SharedPublicationState,
+    SharedPublicationStatus, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+    SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
+    LOCAL_STORE_RECORD_FILE,
 };
 use std::{
     fs,
@@ -55,9 +56,11 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         store_retained,
         durability,
         hydration: None,
+        host_files: Vec::new(),
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines: None,
         manifest_missing: false,
@@ -70,6 +73,7 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
         durability,
         stuck_mount: None,
         lost_writes: None,
+        host_files_left: None,
     }
 }
 
@@ -85,6 +89,8 @@ struct Host {
     run: PathBuf,
     config: PathBuf,
     asked: Arc<Mutex<Asked>>,
+    /// Answer to a request to delete host files. Without one, whoever asks waits.
+    cleaned: Arc<Mutex<Option<SpaceIpcResponse>>>,
 }
 
 impl Host {
@@ -96,6 +102,7 @@ impl Host {
             run,
             config,
             asked: Arc::default(),
+            cleaned: Arc::new(Mutex::new(Some(SpaceIpcResponse::Ok))),
         }
     }
 
@@ -105,6 +112,7 @@ impl Host {
         let socket = capability_socket_path(&self.run, &spaces, "demo").unwrap();
         let listener = PrivateUnixListener::bind(socket).unwrap();
         let asked = Arc::clone(&self.asked);
+        let cleaned = self.cleaned.lock().unwrap().clone();
         tokio::spawn(async move {
             let mut unanswered = Vec::new();
             loop {
@@ -114,6 +122,14 @@ impl Host {
                 };
                 let answer = match request {
                     SpaceIpcRequest::Status { .. } => &status,
+                    SpaceIpcRequest::CleanHostFiles { .. } => {
+                        let Some(cleaned) = &cleaned else {
+                            asked.lock().unwrap().push((false, false, false));
+                            unanswered.push(stream);
+                            continue;
+                        };
+                        cleaned
+                    }
                     SpaceIpcRequest::WsRelease { .. } => &SpaceIpcResponse::Ok,
                     SpaceIpcRequest::WsFlush { workspace, .. } if workspace.as_str() == FLUSHED => {
                         &SpaceIpcResponse::Ok
@@ -381,6 +397,133 @@ async fn discard_starts_the_daemon_for_a_store_of_an_earlier_run() {
     assert_eq!(args, format!("serve --space demo --run-dir {run}\n"));
 }
 
+const CLEAN: [&str; 4] = ["scratch", "clean", "demo", "--host-files"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_files_are_shown_and_what_is_left_of_them_is_named() {
+    let host = Host::new();
+    let of = |left, complete, bytes: &[(HostFilesTool, u64)]| HostFilesStatus {
+        workspace: WorkspaceName::new("main").unwrap(),
+        path: "/c/kleya/workspaces/ab/main".into(),
+        left,
+        bytes: bytes.iter().copied().collect(),
+        complete,
+    };
+    let mut shown = status(false, None);
+    if let SpaceIpcResponse::Status { host_files, .. } = &mut shown {
+        *host_files = vec![
+            of(false, false, &[(HostFilesTool::Uv, 9)]),
+            of(true, false, &[]),
+        ];
+    }
+    let mut last = unmounted(false, None);
+    if let SpaceIpcResponse::Unmounted {
+        host_files_left, ..
+    } = &mut last
+    {
+        *host_files_left = Some("/c/kleya/workspaces/ab".into());
+    }
+    host.serve(shown, last);
+    let (code, stdout, _) = host.run(&["status", "demo"]).await;
+    assert_eq!(code, 0);
+    let lines: Vec<&str> = stdout.lines().skip(1).collect();
+    let path = "path=/c/kleya/workspaces/ab/main";
+    let sizes = format!("host-files ws=main pnpm=0 uv=>9 cargo=0 {path}");
+    assert_eq!(lines, [sizes, format!("host-files left {path}")]);
+    let (_, stdout, _) = host.run(&["status", "demo", "--json"]).await;
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["data"]["host_files"][0]["bytes"]["uv"], 9);
+    assert_eq!(json["data"]["host_files"][1]["left"], true);
+    let (code, _, stderr) = host.run(&["unmount", "demo"]).await;
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("host files in '/c/kleya/workspaces/ab' could not be deleted"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_files_are_deleted_on_request_by_a_running_daemon() {
+    let error = |code, reason: &str| SpaceIpcResponse::Error {
+        code,
+        reason: reason.into(),
+    };
+    let older = "invalid SpaceIpcRequest JSON: unknown variant `clean-host-files`";
+    for (answer, expected, says) in [
+        (SpaceIpcResponse::Ok, 0, ""),
+        (
+            error(SpaceIpcErrorCode::Io, "host files are left in '/c'"),
+            74,
+            "left in '/c'",
+        ),
+        (error(SpaceIpcErrorCode::Invalid, older), 2, "is older"),
+    ] {
+        let host = Host::new();
+        *host.cleaned.lock().unwrap() = Some(answer);
+        host.serve(status(false, None), unmounted(false, None));
+        let (code, stdout, stderr) = host.run(&CLEAN).await;
+        assert_eq!(code, expected, "{stderr}");
+        assert!(stderr.contains(says), "{stderr}");
+        let done = "deleted the host files of space 'demo'\n";
+        assert_eq!(stdout, if code == 0 { done } else { "" });
+        assert_eq!(host.asked(), [], "the Space stays mounted");
+    }
+}
+
+/// A deletion can take minutes, and goes on in the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_ends_the_wait_for_a_deletion() {
+    let host = Host::new();
+    *host.cleaned.lock().unwrap() = None;
+    host.serve(status(false, None), unmounted(false, None));
+    let child = host.space(&CLEAN).spawn().unwrap();
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    let since = Instant::now();
+    while host.asked().is_empty() {
+        assert!(since.elapsed() < PATIENCE, "never asked");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    let ended = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap());
+    let ended = tokio::time::timeout(PATIENCE, ended).await;
+    if ended.is_err() {
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+    }
+    let out = ended
+        .expect("the command goes on after an interrupt")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(10));
+    assert_eq!(out.stdout, b"");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_files_of_an_ended_daemon_are_deleted_by_one_that_is_ended_again() {
+    let host = Host::new();
+    let started = host.tmp.path().join("started");
+    // It runs until its socket is there. One that has ended is not waited for.
+    let script = format!("echo \"$@\" > '{}'; exec sleep 5", started.display());
+    write_exec(&host.bin.join("kleya-spaced"), &script);
+    serve_kleyad(&host.run);
+    let (code, _, stderr) = host.run(&CLEAN).await;
+    assert_eq!(code, 3, "{stderr}");
+    assert!(!started.exists(), "this host does not know the Space");
+
+    host.leave_store(false);
+    let wait_and_serve = async {
+        let since = Instant::now();
+        while !started.exists() {
+            assert!(since.elapsed() < PATIENCE, "the daemon was not started");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        host.serve(status(true, None), unmounted(true, None));
+    };
+    let ((code, stdout, stderr), ()) = tokio::join!(host.run(&CLEAN), wait_and_serve);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "deleted the host files of space 'demo'\n");
+    // Offline, which keeps the store.
+    assert_eq!(host.asked(), [(false, true, false)]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_tells_what_exists_here_only() {
     let host = Host::new();
@@ -475,6 +618,49 @@ async fn a_release_warns_of_commits_that_stay_here() {
         host.serve(status(false, Some(named)), unmounted(false, None));
         let (_, _, stderr) = host.run(&["ws", "release", "demo", "main"]).await;
         assert_eq!(stderr.contains("will not have them: refs/stash"), warns);
+    }
+}
+
+/// The passes of a local copy and the last flush can take minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_ends_only_the_wait_for_an_unmount_an_attach_and_a_release() {
+    let unmounted = "space 'demo' is still being unmounted";
+    for (args, says) in [
+        (&["unmount", "demo"][..], unmounted),
+        (&["unmount", "demo", "--discard", "--yes"], unmounted),
+        (&["daemon", "stop", "demo"], unmounted),
+        (
+            &["ws", "attach", "demo", "main"],
+            "workspace 'main' of space 'demo' is still being attached",
+        ),
+        (
+            &["ws", "release", "demo", "main"],
+            "workspace 'main' of space 'demo' is still being released",
+        ),
+    ] {
+        let host = Host::new();
+        let spaces = CapabilityName::new("spaces").unwrap();
+        let socket = capability_socket_path(&host.run, &spaces, "demo").unwrap();
+        let listener = PrivateUnixListener::bind(socket).unwrap();
+        let command = OnTerminal::start(host.space(args), "");
+        let asked = async {
+            loop {
+                let mut stream = listener.accept().await;
+                let request = read_frame::<_, SpaceIpcRequest>(&mut stream).await;
+                if !matches!(request, Ok(SpaceIpcRequest::Status { .. })) {
+                    break stream;
+                }
+                write_frame(&mut stream, &status(false, None))
+                    .await
+                    .unwrap();
+            }
+        };
+        let unanswered = tokio::time::timeout(PATIENCE, asked).await.unwrap();
+        command.interrupt();
+        let (code, stdout, screen) = command.end().await;
+        assert_eq!((code, stdout.as_str()), (130, ""), "{args:?}: {screen}");
+        assert!(screen.contains(says), "{screen}");
+        drop(unanswered);
     }
 }
 

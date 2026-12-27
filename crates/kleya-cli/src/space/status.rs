@@ -2,7 +2,9 @@
 
 use super::{
     grants::describe_access,
-    load_space_config, map_space_ipc_error,
+    host_files, load_space_config,
+    local_copy::{self, left_copy},
+    map_space_ipc_error,
     owner::access_copy_path,
     place::{both_places, Setting},
     quarantine::Unrestored,
@@ -20,9 +22,9 @@ use kleya_ipc::{spaces_state_dir_beside, store_place};
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, HydrationStatus, KeyId, LocalStoreRecord, SharedPublicationStatus,
-        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
-        WorkspaceDurability, WorkspaceName,
+        DurabilityStatus, HydrationStatus, KeyId, LocalCopyRecord, LocalCopyStatus,
+        LocalStoreRecord, SharedPublicationStatus, SpaceGrant, SpaceId, SpaceIpcRequest,
+        SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceName,
     },
 };
 use std::io;
@@ -103,9 +105,13 @@ pub(super) async fn run_status(cfg: &ParsedConfig, space: &SpaceName, json: bool
         }
         Err(err) if is_invalid_reply(&err) => Err(err),
         Err(err) => {
-            let record = retained_store(space)?.ok_or(err)?;
+            let kept = KeptHere {
+                store: retained_store(space)?,
+                copy: left_copy(space)?,
+            };
+            let space_id = kept.space_id().ok_or(err)?;
             let places = Places::find(cfg, space, None)?;
-            print_store(space, &record, &places, json)?;
+            print_kept(space, space_id, &kept, &places, json)?;
             places.hint_move(cfg, space).map(|()| 0)
         }
     }
@@ -120,23 +126,39 @@ const fn unflushed_edits(flushed: bool) -> &'static str {
     }
 }
 
-fn print_store(
+/// What a Space has on this host while no daemon runs.
+struct KeptHere {
+    store: Option<LocalStoreRecord>,
+    copy: Option<LocalCopyRecord>,
+}
+
+impl KeptHere {
+    fn space_id(&self) -> Option<SpaceId> {
+        let of_store = self.store.as_ref().map(|store| store.space_id);
+        of_store.or_else(|| self.copy.as_ref().map(|copy| copy.space_id))
+    }
+}
+
+fn print_kept(
     space: &SpaceName,
-    record: &LocalStoreRecord,
+    space_id: SpaceId,
+    kept: &KeptHere,
     places: &Places,
     json: bool,
 ) -> Result<()> {
+    let flushed = kept.store.as_ref().map(|store| store.flushed);
+    let copy = kept.copy.as_ref().map(LocalCopyStatus::of_left);
     if json {
         print_json_data(&serde_json::json!({
             "space_name": space,
-            "space_id": record.space_id,
+            "space_id": space_id,
             "daemon_running": false,
             "mounted": false,
             "mountpoint": null,
             "leased_workspaces": [],
             "online_peers": 0,
-            "store_retained": true,
-            "store_flushed": record.flushed,
+            "store_retained": flushed.is_some(),
+            "store_flushed": flushed,
             "store_dir": places.store_dir,
             "configured_store_dir": places.configured,
             "durability": null,
@@ -144,18 +166,21 @@ fn print_store(
             "grant": null,
             "stuck_mount": null,
             "lost_writes": null,
+            "copy": copy,
             "quarantines": null,
             "manifest_missing": null,
-        }))
-    } else {
-        output::line(format_args!(
-            "space={space} id={} mounted=false mountpoint=- peers=0 leased=0 store=retained \
-             unflushed_edits={}{}",
-            record.space_id,
-            unflushed_edits(record.flushed),
-            places.shown()
-        ))
+        }))?;
+        return Ok(());
     }
+    let store = store_field(flushed.is_some(), flushed);
+    output::line(format_args!(
+        "space={space} id={space_id} mounted=false mountpoint=- peers=0 leased=0{store}{}",
+        places.shown()
+    ))?;
+    for line in copy.iter().flat_map(local_copy::lines) {
+        output::line(line)?;
+    }
+    Ok(())
 }
 
 /// What the operator can use of a grant, without its keys and signature.
@@ -198,8 +223,10 @@ fn print_status(
         grant,
         stuck_mount,
         lost_writes,
+        copy,
         store_dir: _,
         quarantines,
+        host_files: outside,
         manifest_missing,
     } = status
     else {
@@ -232,7 +259,9 @@ fn print_status(
             "grant": grant.as_deref().map(grant_json),
             "stuck_mount": stuck_mount,
             "lost_writes": lost_writes,
+            "copy": copy,
             "quarantines": quarantines,
+            "host_files": outside,
             "manifest_missing": manifest_missing,
         }))?;
         return Ok(());
@@ -251,11 +280,17 @@ fn print_status(
     if let Some(grant) = grant {
         output::line(grant_line(&grant))?;
     }
+    for line in copy.iter().flat_map(|copy| local_copy::lines(copy)) {
+        output::line(line)?;
+    }
     if let Some(durability) = durability {
         print_durability(&durability)?;
     }
     if let Some(hydration) = hydration {
         print_hydration(&hydration)?;
+    }
+    for status in &outside {
+        output::line(host_files::line(status))?;
     }
     hint_each([stuck_mount, lost_writes]);
     Ok(())
