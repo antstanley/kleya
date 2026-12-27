@@ -178,6 +178,7 @@ pub const NODES_ASKED_AT_ONCE: usize = 16;
 pub const NODES_ASKED_SECONDS: u64 = 15;
 /// Time in which a host measures its volumes. What is not there by then is not known.
 pub const HEALTH_MEASURE_SECONDS: u64 = 3;
+
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
 const _: () = assert!(AWS_RETRY_BACKOFF_BASE_MS <= AWS_RETRY_BACKOFF_CAP_MS);

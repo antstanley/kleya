@@ -229,7 +229,7 @@ space	dev	work	1h 40m left	api pending 3 files, web clean
 
 Below that is a line for each host, and one for each Space on it with the time until its access ends and its workspaces. The command exits `0` if all is well, `1` if something needs attention, and `74` if nothing does but something could not be asked. A Node that does not answer holds up none of the others, and the command takes about 15 seconds then.
 
-- **Disk, memory and load** are those of the machine on which you run the command. For those of a Node, run it there: `kleya node exec dev -- kleya status`. This needs a `kleya` on the Node.
+- **Disk, memory and load** are those of the machine on which you run the command. For those of a Node, run it there: `kleya node exec dev -- kleya status`. This needs a `kleya` on the Node. Only the disks of the home directory and of `/tmp` are measured, and not another one on which you [keep the local store of a Space](spaces.md#put-the-local-store-on-another-disk).
 - **Some Nodes only:** `kleya status dev dev-2`.
 - **More than 16 Nodes** are asked in turns, so it can take 15 seconds for each 16 that do not answer.
 - **Do not take it as proof.** A Node reports about itself. Before you delete something, look at the Node or let `kleya terminate` unmount its Spaces.

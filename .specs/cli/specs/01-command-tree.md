@@ -43,7 +43,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 
 ```text
 $ kleya status
-problem	this-host	disk of /home/me: 3.9 GiB of 100.0 GiB free. Delete what is not needed, for example the output of old builds
+problem	this-host	disk of /home/me: 3.9 GiB of 100 GiB free. Delete what is not needed, for example the output of old builds
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
 unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. Only if it is gone for good, forget it with 'kleya node revoke dev-3', which cannot be undone
 host	this-host	problem	disk 97%	memory 48%	load 2.1/10	-
@@ -70,14 +70,14 @@ The fourth column of a `space` line is the time for which the host still has acc
 | `memory` | On Linux, less than `STATUS_MEMORY_FREE_PERCENT_MIN` (10) percent is free |
 | `access-ends` | The grant of a Space ends in less than `STATUS_END_SECONDS` (7,200), or has ended while the daemon still holds a local store |
 | `bucket` | A Space with access has heard nothing complete from its bucket for `STATUS_BUCKET_SILENT_SECONDS` (300) or longer, and its daemon names an error |
-| `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine; a retained store may have edits that are not stored; or `lost_writes` is set |
+| `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine that are not restored; a retained store may have edits that are not stored; or `lost_writes` is set |
 | `mount` | A Space with access has a mountpoint and is not mounted, or `stuck_mount` is set |
 | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused |
 | `nodes-stopped` | On a Node, `kleya-noded` is not registered |
 
 The text of each names the command that helps, if there is one. Only a Node that did not answer may be gone, so only then the line names `kleya node revoke`, and says that it cannot be undone. An access that a daemon no longer has may also have been revoked on purpose, and the line says so. For a Space that a Node has without a mount, the command to renew the access has `--no-mount`. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../../core/specs/04-supervision-and-updates.md). So is a `kleyad` of another build that `kleya status` finds on the Node that it runs on, because the commands there are not refused.
 
-**A bucket that is silent.** `kleya-spaced` looks at its bucket every `SHARED_POLL_SECONDS` (30), with or without a mount and also if there is nothing to store. `last_applied_at` of the shared data is the time at which it last succeeded, or the begin of the grant if it never did. While an expired login or a broken network stops this, `state` stays `clean` until there is something to store. That is why the age of `last_applied_at` decides, and not `state`. Without an error the reason is not known, for example just after a laptop has woken up, and the line is an `unknown` one. A pass that is `publishing` is given its time, but after `STATUS_PUBLISHING_SECONDS_MAX` (3,600) the line is an `unknown` one, because a bucket that takes a request and never answers looks the same.
+**A bucket that is silent.** `kleya-spaced` looks at its bucket every `SHARED_POLL_SECONDS` (30), with or without a mount and also if there is nothing to store. `last_applied_at` of the shared data is the time at which it last succeeded, or the begin of the grant if it never did. On a host with a mount that may only contribute, it is [the earlier of two times](../../spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping), so that a failure of one half shows. While an expired login or a broken network stops this, `state` stays `clean` until there is something to store. That is why the age of `last_applied_at` decides, and not `state`. Without an error the reason is not known, for example just after a laptop has woken up, and the line is an `unknown` one. A pass that is `publishing` is given its time, but after `STATUS_PUBLISHING_SECONDS_MAX` (3,600) the line is an `unknown` one, because a bucket that takes a request and never answers looks the same.
 
 **A clock that is wrong.** The time left is counted by the clock of this host, which has signed the grants that it gave. A grant or a contact with the bucket that begins more than `RECORD_TIME_SKEW_SECONDS` (300) in the future is an `unknown` line that names the clock, and not a Space that is well.
 
@@ -93,7 +93,7 @@ A fact that a host should have given and did not, such as the status of one Spac
 
 This works on a Node that is not ready, starts no program, and does not wait for a session of `kleya/node/1`.
 
-**This host** is measured by `kleya` itself, within `HEALTH_MEASURE_SECONDS` (3): the volumes of the home directory and `/tmp`, the memory and the load (see [`node_core::health`](../../../crates/node-core/src/health.rs)). Its Spaces are those that are registered with `kleyad`, have a control socket or have left a local store, at most `STATUS_SPACES_MAX`. If no daemon runs, `kleya` reads `store.json`, as `kleya space status` does. `kleyad` is asked if it runs, and started only if there is a Node to ask. If it is of another build than `kleya`, the line says `kleya daemon stop`, after which the next command starts the new one, and no Node is asked. A shell on a Node that lacks `KLEYA_RUNTIME_DIR` finds no daemons; an `unknown` line then says how to set it.
+**This host** is measured by `kleya` itself, within `HEALTH_MEASURE_SECONDS` (3): the volumes of the home directory and `/tmp`, the memory and the load (see [`node_core::health`](../../../crates/node-core/src/health.rs)). Its Spaces are those that are registered with `kleyad`, have a control socket or have left a local store, at most `STATUS_SPACES_MAX`. If no daemon runs, `kleya` reads `store.json`, as `kleya space status` does. The store is where this host [has recorded it](../../spaces/specs/05-loopback-nfs-and-recovery.md#place-of-the-local-store). If that place is missing, for example because its disk is not connected, the Space has an `unknown` line that says what to do. The disk of a store at another place is not measured. `kleyad` is asked if it runs, and started only if there is a Node to ask. If it is of another build than `kleya`, the line says `kleya daemon stop`, after which the next command starts the new one, and no Node is asked. A shell on a Node that lacks `KLEYA_RUNTIME_DIR` finds no daemons; an `unknown` line then says how to set it.
 
 ### Exit code
 
