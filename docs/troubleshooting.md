@@ -302,6 +302,7 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 - **On your own machine**, the usual cause is a login that has expired. The error is then often no more than `dispatch failure`. With AWS IAM Identity Center, run `aws sso login` with the profile of the Space. `kleya-spaced` tries again by itself within a minute.
 - **Otherwise** check the network, and whether the bucket and its access keys still exist.
 - **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
+- **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.
 
 If the line begins with `unknown` and says that no reason is known, the machine has probably just woken up. Run `kleya status` again after a minute.
 
