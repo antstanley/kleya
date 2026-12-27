@@ -325,7 +325,7 @@ kleya space ws list work
 
 In `~/space/work/` you find:
 
-- **`ws/main/`**, your workspace. Work in it as in any folder, with `git` or `jj`. Only one machine at a time can change a workspace, so give each machine and each agent one of its own. Files that `.spaceignore` matches, such as `target/`, `node_modules/` and `.env.local`, stay on this machine and are never uploaded.
+- **`ws/main/`**, your workspace. Work in it as in any folder, with `git` or `jj`. Only one machine at a time can change a workspace, so give each machine and each agent one of its own. Build folders such as `target/` and `node_modules/`, and files such as `.env.local`, stay on this machine and are never uploaded.
 - **`artifacts/`**, for finished files. Put one there with `kleya space artifact publish`. Nobody can change it afterwards.
 - **`shared/`**, for files that are the same on every machine. In `shared/claims/`, agents can [claim tasks](spaces.md#claiming-tasks-in-sharedclaims), so that no two do the same one.
 
