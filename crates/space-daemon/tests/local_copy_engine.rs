@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::missing_panics_doc, missing_docs)]
 
+mod disk_support;
 mod local_copy_support;
 
 #[path = "local_copy/changes.rs"]

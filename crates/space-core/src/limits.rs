@@ -122,6 +122,9 @@ pub const COPY_PROBLEMS_BYTES_MAX: usize = 8_192;
 pub const COPY_FILES_MAX: u64 = 1_000_000;
 /// Local copy: chunks that are asked for ahead of the file that is being written.
 pub const COPY_FETCHES_MAX: usize = 64;
+/// Local copy: pause before a chunk that the bucket has not given is asked for again, in
+/// milliseconds.
+pub const COPY_FETCH_RETRY_MS: u64 = 1_000;
 /// Local copy: how long to wait for the clock of the file system to move, in milliseconds. Its
 /// ticks are 1 to 10 ms long.
 pub const COPY_CLOCK_WAIT_MS: u64 = 1_000;
@@ -583,6 +586,7 @@ const _: () = assert!(COPY_PASS_GAP_MIN_SECONDS < COPY_PASS_GAP_MAX_SECONDS);
 const _: () = assert!(COPY_PASS_GAP_MAX_SECONDS <= FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(COPY_PASS_GAP_FACTOR > 0 && COPY_READ_ATTEMPTS_MAX > 0);
 const _: () = assert!(COPY_FILES_MAX > 0 && COPY_FETCHES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(COPY_FETCH_RETRY_MS > 0 && COPY_FETCH_RETRY_MS <= 1_000);
 const _: () = assert!(COPY_CLOCK_WAIT_MS < COPY_PASS_GAP_MIN_SECONDS * 1_000);
 const _: () = assert!(COPY_LAST_PASS_TIMEOUT_SECONDS < COPY_FLUSH_PASS_TIMEOUT_SECONDS);
 const _: () =

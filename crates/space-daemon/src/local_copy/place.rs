@@ -13,7 +13,7 @@ use super::{
     settle::write_back,
 };
 use space_core::{
-    limits::{COPY_FETCHES_MAX, COPY_FILES_MAX},
+    limits::{COPY_ERROR_CHARS_MAX, COPY_FETCHES_MAX, COPY_FETCH_RETRY_MS, COPY_FILES_MAX},
     local_copy::{DiskKind, Noted, TreeState},
     model::{Blake3Digest, WorkspaceName},
     Result, SpaceError,
@@ -24,7 +24,11 @@ use space_nfs::{
 use std::{
     collections::{BTreeSet, VecDeque},
     io::Write,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, PoisonError,
+    },
+    time::Duration,
 };
 use tokio::runtime::Handle;
 
@@ -46,6 +50,8 @@ pub struct Progress {
     pub files_total: AtomicU64,
     /// Bytes in all.
     pub bytes_total: AtomicU64,
+    /// Why a file is not there yet, while the bucket does not give it.
+    waits_for: Mutex<Option<String>>,
 }
 
 impl Progress {
@@ -58,6 +64,24 @@ impl Progress {
         self.bytes.store(0, Ordering::Relaxed);
         self.files_total.store(files, Ordering::Relaxed);
         self.bytes_total.store(bytes, Ordering::Relaxed);
+        self.set_waits_for(None);
+    }
+
+    fn set_waits_for(&self, why: Option<String>) {
+        let mut waits_for = self
+            .waits_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *waits_for = why;
+    }
+
+    /// Why a file is not there yet, while the bucket does not give it.
+    pub fn waits_for(&self) -> Option<String> {
+        let waits_for = self
+            .waits_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        waits_for.clone()
     }
 }
 
@@ -342,15 +366,27 @@ impl Placing<'_> {
     /// Read a part of a stored file. A bucket that does not answer is asked again until the copy
     /// is not wanted any more.
     fn read(&self, file: &StoredFile, offset: u64) -> Result<Vec<u8>> {
-        loop {
+        let mut has_failed = false;
+        let read = loop {
             match self.tasks.block_on(self.vfs.read_for_disk(file, offset)) {
                 Err(err @ SpaceError::Storage { .. }) => {
+                    if !has_failed {
+                        tracing::warn!(error = %err, path = %file.path, "not copied in yet");
+                    }
+                    has_failed = true;
+                    let why = err.to_string().chars().take(COPY_ERROR_CHARS_MAX).collect();
+                    self.progress.set_waits_for(Some(why));
                     self.stop.check((self.clock)())?;
-                    tracing::warn!(error = %err, "a file is not copied in yet");
+                    std::thread::sleep(Duration::from_millis(COPY_FETCH_RETRY_MS));
+                    self.stop.check((self.clock)())?;
                 }
-                read => return read,
+                read => break read,
             }
+        };
+        if has_failed {
+            self.progress.set_waits_for(None);
         }
+        read
     }
 
     /// Note every file as it is on the disk. The kernel has written all of them back after that,

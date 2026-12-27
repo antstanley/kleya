@@ -97,7 +97,7 @@ struct Shown {
 pub enum Placed {
     /// It is there.
     Yes(WorkspaceName),
-    /// It is tried again later, because the bucket does not answer or somebody wanted it to stop.
+    /// It is tried again later, because somebody wanted it to stop.
     Later,
     /// It is not there and will not be. So are the others that were waiting for the repository.
     No(BTreeSet<WorkspaceName>),
@@ -239,6 +239,8 @@ impl LocalCopy {
             problems.add(problem.clone());
         }
         let unnamed = shown.problems.count() - shown.problems.named().len() as u64;
+        let is_copying = !shown.waiting.is_empty();
+        let waits_for = is_copying.then(|| self.progress.waits_for()).flatten();
         let read = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
         Some(LocalCopyStatus {
             path: self.record.path.display().to_string(),
@@ -252,7 +254,7 @@ impl LocalCopy {
             last_pass_ms: shown.last_pass_ms,
             problem_count: problems.count() + unnamed,
             problems: problems.named().to_vec(),
-            last_error: shown.last_error.clone(),
+            last_error: shown.last_error.clone().or(waits_for),
         })
     }
 
@@ -462,9 +464,6 @@ impl LocalCopy {
             Err(err) => {
                 warn!(%workspace, error = %err, "a workspace was not copied in");
                 self.shown().last_error = Some(first_chars(&err.to_string()));
-                if matches!(err, SpaceError::Storage { .. }) {
-                    return Some(Placed::Later);
-                }
                 Some(Placed::No(self.give_up(&workspace).await))
             }
         }
