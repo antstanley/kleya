@@ -161,6 +161,7 @@ impl Copied {
             ipc_version: IPC_VERSION_V1,
             workspace: name("agent-1"),
             sign_program: "/usr/bin/kleya".into(),
+            host_files: false,
         };
         self.host.ipc(request).await
     }
