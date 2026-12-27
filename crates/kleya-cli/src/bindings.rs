@@ -733,6 +733,12 @@ mod tests {
         assert!(!store.save_enrolled(&other, "dev")?);
         assert_eq!(store.resolve("n-2")?, Some(other));
         assert_eq!(store.resolve("dev")?, Some(launched));
+
+        // Somebody has deleted the file of the Node that had the name.
+        fs::remove_file(tmp.path().join("bindings/n-1.json"))?;
+        let third = paired("dev", 'e')?;
+        assert!(store.save_enrolled(&third, "dev")?);
+        assert_eq!(store.resolve("dev")?, Some(third));
         Ok(())
     }
 
