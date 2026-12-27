@@ -188,7 +188,7 @@ fn a_restore_says_how_far_it_is_after_five_seconds_and_not_before() {
             15_200,
             Storing,
             300,
-            Some("storing the workspace in the bucket"),
+            Some("still storing the workspace, for 5 s"),
         ),
     ];
     for (ms, state, done, line) in steps {
