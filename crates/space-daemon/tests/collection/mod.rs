@@ -57,6 +57,8 @@ mod attribute_files;
 mod background;
 mod beside;
 mod claims;
+#[cfg(target_os = "linux")]
+mod copies;
 mod costs;
 mod endings;
 mod flush;

@@ -30,11 +30,14 @@ impl SpaceDaemon {
     }
 
     async fn release_by_turn(&self, turn: &mut FlushTurn, workspace: &WorkspaceName) -> Result<()> {
-        let mounted_at = {
+        let (mounted_at, copy) = {
             let attached = self.lock_attached().await?;
             attached.active_lease(workspace)?;
-            attached.mounted_at()
+            (attached.mounted_at(), attached.live_copy().cloned())
         };
+        if let Some(copy) = copy {
+            return Box::pin(self.release_copied(&copy, workspace, &mut turn.progress)).await;
+        }
         self.write_back_mounted(mounted_at.as_deref()).await?;
         // The next attach replaces the tree, so no edit may be made that the flush has missed.
         self.lock_attached()

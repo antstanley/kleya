@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::missing_panics_doc, missing_docs)]
 
+mod disk_support;
 mod local_copy_support;
 
 #[path = "local_copy/any_order.rs"]
@@ -19,7 +20,11 @@ mod ending;
 mod git;
 #[path = "local_copy/large.rs"]
 mod large;
+#[path = "local_copy/losing.rs"]
+mod losing;
 #[path = "local_copy/placing.rs"]
 mod placing;
+#[path = "local_copy/recovering.rs"]
+mod recovering;
 #[path = "local_copy/volumes.rs"]
 mod volumes;

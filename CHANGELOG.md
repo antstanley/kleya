@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**A Node that refuses a command says so at once.** If a program could not start on a Node, for example because the `cwd` of its machine settings was gone, `kleya` waited 30 seconds and then reported a stream that did not open. It now ends at once with the reason of the Node. The same holds for `node apply`, `node configure` and `node copy`: a copy that fails half way on the Node now gives the reason of the Node and not a broken stream. If the connection to the Node ends while a program runs, the message says that instead of `early eof`, and the output that has arrived by then is still shown.
+
 **A file that you put into a directory of `shared/` or `artifacts/` is no longer lost if another host replaces that directory with a file at the same moment.** It is now kept in a conflict copy.
 
 **The files `._<name>` that macOS makes on a mount stay on the Mac.** macOS keeps extended attributes such as `com.apple.provenance` in them, and on some Macs it makes one for almost every file. `kleya space status` and `kleya space unmount` no longer report them as work that is not stored, other hosts no longer get them, and `git fsck` and `jj` no longer find them in `repo/`, or in the `.git` and `.jj` of a clone in a workspace. `cp -R` into a Space no longer copies everything and then fails with `unable to copy extended attributes`, once the Space is mounted again. A Mac also no longer waits for the disk for each of them, which makes creating files faster. Finder tags and other attributes therefore no longer move with a workspace or through `shared/`. A file of your own with such a name is shared as before, also an empty one, unless it has the same format (AppleDouble). They are also deleted when the Space is unmounted. Files that are already stored disappear from other hosts [with the next flush](docs/spaces.md) of their workspace. From `shared/` and `artifacts/` the first updated host with access to the whole Space removes them, also on hosts that still have an earlier version.
@@ -25,6 +27,8 @@
 If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again. Edits in it that were not in the bucket are then in quarantine, because the first mount has taken their workspace over. The mount names them, and `kleya space quarantine restore` brings them back.
 
 **A mount right after an unmount works.** `kleya space mount` failed with `did not start within 5s` if the `kleya-spaced` of the unmounted Space had not quite ended. It now waits for that one. If `kleya-spaced` cannot start, the command says why at once.
+
+**Ctrl-C ends `kleya space mount`, `unmount`, `daemon stop`, `ws attach`, `ws release` and `kleya cap disable spaces` while they wait.** They ignored it until `kleya-spaced` had answered. They now exit with status 130 and say what `kleya-spaced` still completes.
 
 **Edits in quarantine are named.** If edits of a host are in `ws/.quarantine/` and not restored, `kleya space mount`, `ws attach`, `attach --node`, `node harness --space` and `status` now say so on stderr, with the commands that [bring them back](docs/spaces.md#getting-edits-back-from-a-quarantine). `status --json` has them as `quarantines`. Only `unmount` mentioned a quarantine until now.
 

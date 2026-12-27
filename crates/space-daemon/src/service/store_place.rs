@@ -2,19 +2,22 @@
 
 use super::attach::daemon_is_stopping;
 use super::place::Place;
-use super::{Setting, SpaceDaemon, SpaceState, StoreDir, Wish};
+use super::{ActiveLease, Setting, SpaceDaemon, SpaceState, StoreDir, Wish};
 use crate::{local_store::Settled, store_move::Move};
 use kleya_ipc::{is_system_runtime_dir, store_place::quoted};
 use space_core::{
-    model::{LeaseMode, SiteLabel, SpaceIpcResponse, StorePlaceState},
+    model::{LeaseMode, SiteLabel, SpaceIpcResponse, StorePlaceState, WorkspaceName},
     Result, SpaceError,
 };
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
 };
 use tracing::warn;
+
+type Leases = BTreeMap<WorkspaceName, ActiveLease>;
 
 impl SpaceDaemon {
     /// Run `work` on the local store's directory, on a thread that a volume may hold up.
@@ -103,6 +106,22 @@ impl SpaceDaemon {
         }
         let (how, mountpoint, lease_mode, site) = match &state.space {
             SpaceState::Detached => return Ok(None),
+            SpaceState::Attached(space) if space.copied_to().is_some() => {
+                let site = space.grant.site.as_ref();
+                let options = mount_options(space.copied_to().as_deref(), space.lease_mode, site);
+                return Ok(Some(self.why_copy_is_open(
+                    "a local copy",
+                    &space.leases,
+                    &options,
+                )));
+            }
+            // Only a local copy can go on with files that are left. They stay where they are.
+            SpaceState::Suspended(space) if self.has_copy_files() => {
+                let copied_to = self.copy_record()?.map(|record| record.path);
+                let options = mount_options(copied_to.as_deref(), space.lease_mode, None);
+                let how = "suspended, and files of its local copy are left";
+                return Ok(Some(self.why_copy_is_open(how, &space.leases, &options)));
+            }
             SpaceState::Attached(space) => (
                 if space.mountpoint.is_some() {
                     "mounted"
@@ -120,7 +139,6 @@ impl SpaceDaemon {
                 None,
             ),
         };
-        let space = &self.options.space;
         // Only an attach from another machine goes without a mount.
         let again = if is_system_runtime_dir(&self.options.run_dir) || mountpoint.is_none() {
             let headless = if mountpoint.is_none() {
@@ -128,19 +146,42 @@ impl SpaceDaemon {
             } else {
                 ""
             };
-            format!(
-                "and on the machine that controls this Node, repeat the `kleya space attach \
-                 {space}{headless}` command with the options that it had"
-            )
+            self.attach_again(headless)
         } else {
             let options = mount_options(mountpoint, lease_mode, site);
-            format!("  kleya space mount {space}{options}")
+            format!("  kleya space mount {}{options}", self.options.space)
         };
-        Ok(Some(format!(
+        Ok(Some(self.how_to_move(how, &again)))
+    }
+
+    /// The same for a Space that is a local copy, or was one. `options` are those of its last mount.
+    fn why_copy_is_open(&self, how: &str, leases: &Leases, options: &str) -> String {
+        // Whoever has a copy by `kleya space mount` holds the workspace that it names.
+        let again = match leases.keys().next() {
+            Some(workspace) if !is_system_runtime_dir(&self.options.run_dir) => {
+                let space = &self.options.space;
+                format!("  kleya space mount {space} --copy --ws {workspace}{options}")
+            }
+            _ => self.attach_again(" --copy"),
+        };
+        self.how_to_move(how, &again)
+    }
+
+    fn attach_again(&self, option: &str) -> String {
+        format!(
+            "and on the machine that controls this Node, repeat the `kleya space attach \
+             {}{option}` command with the options that it had",
+            self.options.space
+        )
+    }
+
+    fn how_to_move(&self, how: &str, again: &str) -> String {
+        let space = &self.options.space;
+        format!(
             "space '{space}' is {how}. Its local store can be moved once it is unmounted. No edit \
              is lost by that:\n  kleya space unmount {space} --offline\n  kleya space store move \
              {space}\n{again}"
-        )))
+        )
     }
 
     /// Get the place ready for an attach, which goes by the record alone, and refuse a mount that
@@ -158,22 +199,27 @@ impl SpaceDaemon {
         }
         match wanted {
             Place::At(mountpoint) => self.check_mountpoint(mountpoint),
-            // The mount itself checks the directory that it chooses.
-            Place::Usual | Place::Nowhere => Ok(()),
+            // The mount itself checks the directory that it chooses, and so does a copy.
+            Place::Usual | Place::Nowhere | Place::CopiedTo(_) => Ok(()),
         }
     }
 
     /// Fail if a mount at `mountpoint` would hide the store, or would be inside its place.
     pub(super) fn check_mountpoint(&self, mountpoint: &Path) -> Result<()> {
+        self.check_apart(mountpoint, "be the mountpoint")
+    }
+
+    /// Fail if `dir`, which is to play `role`, has the place of the store or is inside it.
+    pub(super) fn check_apart(&self, dir: &Path, role: &str) -> Result<()> {
         let place = self.store_dir.place();
-        let hides = |place: &Path| mountpoint.starts_with(place) || place.starts_with(mountpoint);
+        let hides = |place: &Path| dir.starts_with(place) || place.starts_with(dir);
         if !hides(&place) && !hides(&self.store_dir.resolved_place()) {
             return Ok(());
         }
         Err(SpaceError::Validation {
             reason: format!(
-                "'{}' cannot be the mountpoint, because the local store of the Space is at '{}'",
-                mountpoint.display(),
+                "'{}' cannot {role}, because the local store of the Space is at '{}'",
+                dir.display(),
                 place.display()
             ),
         })

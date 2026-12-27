@@ -7,7 +7,7 @@ use crate::{
         disk::power::{Dice, Recording},
         EditLedger, EncryptedLocalStore,
     },
-    vfs::Staged,
+    vfs::{Staged, QUARANTINE_PATH},
 };
 use space_core::{
     limits::{CHUNK_MAX_BYTES, FILE_BYTES_MAX, FILE_NAME_BYTES_MAX, LOCAL_EXTENT_BYTES},
@@ -1158,4 +1158,59 @@ fn a_power_failure_after_any_transaction_leaves_whole_transactions() {
         lost.filter(|has_lost| *has_lost).count()
     });
     assert!(lost > 0, "no failure has undone anything");
+}
+
+fn quarantine(vfs: &SpaceVfs, name: &str) {
+    vfs.set_disk_tree(&main(), Some(TreeState::Lost)).unwrap();
+    vfs.quarantine_workspace(&main_ws(), name, None, |_| Ok(()))
+        .unwrap();
+}
+
+#[test]
+fn what_is_noted_of_a_lost_workspace_is_found_in_quarantine() {
+    let (_dir, vfs) = placed();
+    put(&vfs, "a", b"ours", 1);
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), None);
+    let noted = vfs.noted_files(&main()).unwrap();
+    assert_eq!(noted.len(), 1);
+
+    quarantine(&vfs, "main@epoch-3");
+    let place = format!("{QUARANTINE_PATH}/main@epoch-3");
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), Some(place));
+    assert_eq!(vfs.noted_files(&main()).unwrap(), noted);
+    let has = |data: &[u8]| {
+        let size = data.len() as u64;
+        vfs.has_content(&main(), "a", size, &mut Cursor::new(data))
+            .unwrap()
+    };
+    assert!(has(b"ours") && !has(b"them"));
+    assert_eq!(
+        vfs.quarantined_at(&DiskTree::Repository).unwrap(),
+        None,
+        "a repository is never lost"
+    );
+}
+
+#[test]
+fn a_quarantine_of_an_earlier_time_is_not_that_of_a_lost_workspace() {
+    let (_dir, vfs) = placed();
+    put(&vfs, "a", b"first", 1);
+    quarantine(&vfs, "main@epoch-3");
+    for state in [Some(TreeState::Ended), None] {
+        vfs.set_disk_tree(&main(), state).unwrap();
+    }
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), None);
+
+    vfs.activate_workspace_lease(&main_ws()).unwrap();
+    place(&vfs, &main());
+    put(&vfs, "b", b"second", 1);
+    vfs.set_disk_tree(&main(), Some(TreeState::Lost)).unwrap();
+    // It is lost, but its content is still at its path.
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), None);
+    vfs.quarantine_workspace(&main_ws(), "main@epoch-5", None, |_| Ok(()))
+        .unwrap();
+    let place = format!("{QUARANTINE_PATH}/main@epoch-5");
+    assert_eq!(vfs.quarantined_at(&main()).unwrap(), Some(place));
+    let noted = vfs.noted_files(&main()).unwrap();
+    assert_eq!(noted.keys().collect::<Vec<_>>(), ["b"]);
 }

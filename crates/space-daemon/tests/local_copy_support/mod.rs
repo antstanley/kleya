@@ -3,7 +3,7 @@
 use space_core::{
     limits::COPY_FILES_MAX,
     local_copy::{CopyProblemReason, FlushGate, PassOrder, PassPurpose, TreeState},
-    model::{Blake3Digest, SpaceName, WorkspaceName},
+    model::{Blake3Digest, LocalCopyRecord, SpaceName, WorkspaceName},
     Result,
 };
 use space_daemon::local_copy::{
@@ -12,7 +12,7 @@ use space_daemon::local_copy::{
     pass::{self, PassContext, Report, Stop},
     place::{Placing, Progress, TreePlan},
     reading::{process_clock, Clock, Paces},
-    record::{create_root, LocalCopyRecord},
+    record::{create_root, new_record, write_record},
 };
 use space_nfs::{
     proto::FType3, ColdReadPolicy, DiskTree, EncryptedLocalStore, OfflineChunkHydrator, SpaceVfs,
@@ -22,7 +22,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -30,6 +29,8 @@ use std::{
     time::Duration,
 };
 use tokio::runtime::Runtime;
+
+pub use super::disk_support::{disk_dir, git_in, DiskDir};
 
 pub const KEY: [u8; 32] = [7; 32];
 
@@ -39,34 +40,6 @@ pub fn dev() -> DiskTree {
 
 pub fn workspace(name: &str) -> DiskTree {
     DiskTree::Workspace(WorkspaceName::new(name).unwrap())
-}
-
-/// Deletes itself, also with directories in it that nobody may write to, as those of a copy.
-pub struct DiskDir(tempfile::TempDir);
-
-impl DiskDir {
-    pub fn path(&self) -> &Path {
-        self.0.path()
-    }
-}
-
-impl Drop for DiskDir {
-    fn drop(&mut self) {
-        let chmod = Command::new("chmod")
-            .args(["-R", "u+rwx"])
-            .arg(self.path())
-            .status();
-        // A test may have failed already, so nothing here may panic.
-        drop(chmod);
-    }
-}
-
-/// A directory on a disk, because `/tmp` can be in memory, where no copy is made.
-/// `KLEYA_COPY_TEST_DIR` names one on another file system.
-pub fn disk_dir() -> DiskDir {
-    let other = std::env::var_os("KLEYA_COPY_TEST_DIR").map(PathBuf::from);
-    let dir = other.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
-    DiskDir(tempfile::tempdir_in(dir).unwrap())
 }
 
 pub struct Copy {
@@ -95,8 +68,8 @@ fn space_id() -> space_core::model::SpaceId {
 impl Copy {
     /// Open the store in `dir`, and make an empty copy in `dir/copy`.
     pub fn new(dir: &Path) -> Self {
-        let record = LocalCopyRecord::new(space_id(), dir.join("copy")).unwrap();
-        record.write(dir).unwrap();
+        let record = new_record(space_id(), dir.join("copy")).unwrap();
+        write_record(dir, &record).unwrap();
         create_root(&record).unwrap();
         Self::open(dir, &[])
     }
@@ -152,20 +125,8 @@ impl Copy {
     }
 
     pub fn place(&mut self, tree: &DiskTree) -> Result<()> {
-        self.place_for(tree, &[])
-    }
-
-    /// Place `tree` in a copy that also gets `others`.
-    pub fn place_for(&mut self, tree: &DiskTree, others: &[DiskTree]) -> Result<()> {
         self.lease(tree);
-        let mut trees = self.trees.clone();
-        trees.insert(tree.clone(), tree.path());
-        let mut held = pass::held(&trees);
-        held.extend(others.iter().filter_map(|tree| match tree {
-            DiskTree::Workspace(workspace) => Some(workspace.clone()),
-            DiskTree::Repository => None,
-        }));
-        let plan = TreePlan::new(&self.vfs, tree.clone(), &held)?;
+        let plan = TreePlan::new(&self.vfs, tree.clone())?;
         assert!(plan.count() < COPY_FILES_MAX);
         let (disk, progress) = (self.disk(), Progress::default());
         let placing = Placing {
@@ -179,16 +140,12 @@ impl Copy {
         if let (DiskTree::Workspace(workspace), true) =
             (tree, self.trees.contains_key(&DiskTree::Repository))
         {
-            let is_there = self
-                .at(&format!("repo/.git/worktrees/{workspace}"))
-                .exists();
-            let worktree = TreePlan::of_worktree(&self.vfs, workspace)?;
-            if let Some(worktree) = worktree.filter(|_| !is_there) {
-                placing.place_worktree(&worktree, workspace)?;
+            if let Some(worktree) = TreePlan::of_worktree(&self.vfs, workspace)? {
+                placing.bring_worktree(&worktree, workspace)?;
             }
         }
         placing.place(&plan)?;
-        self.trees = trees;
+        self.trees.insert(tree.clone(), tree.path());
         Ok(())
     }
 
@@ -402,24 +359,6 @@ impl Stored {
     pub fn text(text: &str) -> Self {
         Self::File(text.as_bytes().to_vec())
     }
-}
-
-/// Git without the configuration of whoever runs the test.
-pub fn git_in(dir: &Path, args: &[&str]) -> Output {
-    let identity = [
-        ("GIT_AUTHOR_NAME", "Test"),
-        ("GIT_AUTHOR_EMAIL", "test@example.com"),
-        ("GIT_COMMITTER_NAME", "Test"),
-        ("GIT_COMMITTER_EMAIL", "test@example.com"),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-    ];
-    Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .envs(identity)
-        .output()
-        .unwrap()
 }
 
 /// The reasons and paths of all problems.

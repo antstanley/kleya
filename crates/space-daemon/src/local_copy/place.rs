@@ -6,14 +6,14 @@
 
 use super::{
     disk::{at, set_mode, set_time, state_of, Disk, Seen, OWN_DIR},
-    end::delete_all,
+    end::{delete_all, end_worktree},
     listing::other_worktree,
     pass::Stop,
     reading::Clock,
     settle::write_back,
 };
 use space_core::{
-    limits::{COPY_FETCHES_MAX, COPY_FETCH_RETRY_MS, COPY_FILES_MAX},
+    limits::{COPY_ERROR_CHARS_MAX, COPY_FETCHES_MAX, COPY_FETCH_RETRY_MS, COPY_FILES_MAX},
     local_copy::{DiskKind, Noted, TreeState},
     model::{Blake3Digest, WorkspaceName},
     Result, SpaceError,
@@ -24,15 +24,18 @@ use space_nfs::{
 use std::{
     collections::{BTreeSet, VecDeque},
     io::Write,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, PoisonError,
+    },
     time::Duration,
 };
 use tokio::runtime::Handle;
 
 /// Mode of `repo/` and `ws/`, in which nobody but the daemon creates names.
-const CLOSED_DIR_MODE: u32 = 0o555;
+pub(super) const CLOSED_DIR_MODE: u32 = 0o555;
 /// The same for the root of the copy, which is for its owner only.
-const CLOSED_ROOT_MODE: u32 = 0o500;
+pub(super) const CLOSED_ROOT_MODE: u32 = 0o500;
 /// What a directory gets in addition while the daemon creates names in it.
 const OWNER_WRITES: u32 = 0o200;
 /// What a directory needs to be moved, because `..` changes, and to be emptied.
@@ -49,6 +52,39 @@ pub struct Progress {
     pub files_total: AtomicU64,
     /// Bytes in all.
     pub bytes_total: AtomicU64,
+    /// Why a file is not there yet, while the bucket does not give it.
+    waits_for: Mutex<Option<String>>,
+}
+
+impl Progress {
+    /// Begin to count anew, for `plans`.
+    pub fn begin(&self, plans: &[&TreePlan]) {
+        let files = plans.iter().map(|plan| plan.count()).sum();
+        let bytes = plans.iter().map(|plan| plan.bytes());
+        let bytes = bytes.fold(0_u64, u64::saturating_add);
+        self.files.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+        self.files_total.store(files, Ordering::Relaxed);
+        self.bytes_total.store(bytes, Ordering::Relaxed);
+        self.set_waits_for(None);
+    }
+
+    fn set_waits_for(&self, why: Option<String>) {
+        let mut waits_for = self
+            .waits_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *waits_for = why;
+    }
+
+    /// Why a file is not there yet, while the bucket does not give it.
+    pub fn waits_for(&self) -> Option<String> {
+        let waits_for = self
+            .waits_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        waits_for.clone()
+    }
 }
 
 /// What has to be written for one tree.
@@ -60,19 +96,19 @@ pub struct TreePlan {
 }
 
 impl TreePlan {
-    /// List what the store has of `tree`. `held` are the workspaces of the copy: the repository
-    /// also has worktrees of others, which stay in the store.
-    pub fn new(vfs: &SpaceVfs, tree: DiskTree, held: &BTreeSet<WorkspaceName>) -> Result<Self> {
+    /// List what the store has of `tree`. The repository comes without any worktree: that of a
+    /// workspace comes [with it](Self::of_worktree), and those of others stay in the store.
+    pub fn new(vfs: &SpaceVfs, tree: DiskTree) -> Result<Self> {
         let mut files = vfs.files_for_disk(&tree)?;
         if tree == DiskTree::Repository {
-            files.retain(|file| other_worktree(held, &file.path).is_none());
+            files.retain(|file| other_worktree(&BTreeSet::new(), &file.path).is_none());
         }
         let sizes = files.iter().filter(|file| file.inode.ftype == FType3::Reg);
         let bytes = sizes.fold(0_u64, |sum, file| sum.saturating_add(file.inode.size));
         Ok(Self { tree, files, bytes })
     }
 
-    /// List the worktree of a further workspace, for a repository that is on the disk already.
+    /// List the worktree of a workspace, for a repository that is on the disk already.
     /// `None` if the store has none.
     pub fn of_worktree(vfs: &SpaceVfs, workspace: &WorkspaceName) -> Result<Option<Self>> {
         let tree = DiskTree::Repository;
@@ -119,10 +155,10 @@ fn check_count(files: u64) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to copy more than fits. The volume keeps the reserve of the local store, which is on it
-/// as well.
-pub fn check_room(plans: &[TreePlan], space: &VolumeSpace) -> Result<()> {
-    let files: u64 = plans.iter().map(TreePlan::count).sum();
+/// Refuse to copy more than fits. The volume of the copy keeps the reserve of a local store, which
+/// can be on it as well.
+pub fn check_room(plans: &[&TreePlan], space: &VolumeSpace) -> Result<()> {
+    let files: u64 = plans.iter().map(|plan| plan.count()).sum();
     check_count(files)?;
     let bytes = plans
         .iter()
@@ -169,7 +205,7 @@ pub(super) fn worktree_path(workspace: &WorkspaceName) -> String {
 }
 
 /// Where the tree is while it is written.
-fn new_place(tree: &DiskTree) -> String {
+pub(super) fn new_place(tree: &DiskTree) -> String {
     format!("{OWN_DIR}/new/{}", tree.path())
 }
 
@@ -244,10 +280,58 @@ impl Placing<'_> {
         delete_all(self.disk, &format!("{OWN_DIR}/new"))
     }
 
-    /// Write the worktree of a further workspace, in the repository that programs use. Its files
+    /// Have the worktree of a workspace in the repository on the disk, as `plan` says. An earlier
+    /// try can have ended after it was there and before its workspace was. It stays if it is what
+    /// the store has. If not, it is written again, unless the disk has something of it that the
+    /// store lacks.
+    pub fn bring_worktree(&self, plan: &TreePlan, workspace: &WorkspaceName) -> Result<()> {
+        let place = format!("{}/{}", plan.tree.path(), worktree_path(workspace));
+        if self.look_at(&place)?.is_some() {
+            if self.is_there(plan)? {
+                return Ok(());
+            }
+            let kept = end_worktree(self.vfs, self.disk, &plan.tree.path(), workspace)?;
+            if let Some(kept) = kept.first() {
+                return Err(SpaceError::Validation {
+                    reason: format!("the local copy already has '{}'", kept.path),
+                });
+            }
+        }
+        self.place_worktree(plan, workspace)
+    }
+
+    /// Whether every file of `plan` is on the disk with the content that the store has.
+    fn is_there(&self, plan: &TreePlan) -> Result<bool> {
+        for file in &plan.files {
+            let path = format!("{}/{}", plan.tree.path(), file.path);
+            let seen = self.look_at(&path)?;
+            let Some(seen) = seen.filter(|seen| seen.state.kind == kind_of(file)) else {
+                return Ok(false);
+            };
+            let is_same = match seen.state.kind {
+                DiskKind::Dir => true,
+                DiskKind::File => {
+                    let opened = self.disk.open_file(&path);
+                    let compared = opened.map(|mut opened| {
+                        let size = seen.state.size;
+                        self.vfs
+                            .has_content(&plan.tree, &file.path, size, &mut opened)
+                    });
+                    compared.map_err(|err| at("read", &path, &err))??
+                }
+                DiskKind::Symlink | DiskKind::Special => false,
+            };
+            if !is_same {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Write the worktree of a workspace, in the repository that programs use. Its files
     /// are there at once, like a tree. If the daemon ends before they are noted, the next pass
     /// finds them with the content that the store has.
-    pub fn place_worktree(&self, plan: &TreePlan, workspace: &WorkspaceName) -> Result<()> {
+    fn place_worktree(&self, plan: &TreePlan, workspace: &WorkspaceName) -> Result<()> {
         debug_assert_eq!(plan.tree, DiskTree::Repository);
         let worktree = worktree_path(workspace);
         let to = format!("{}/{worktree}", plan.tree.path());
@@ -362,19 +446,26 @@ impl Placing<'_> {
     /// is not wanted any more.
     fn read(&self, file: &StoredFile, offset: u64) -> Result<Vec<u8>> {
         let mut has_failed = false;
-        loop {
+        let read = loop {
             match self.tasks.block_on(self.vfs.read_for_disk(file, offset)) {
                 Err(err @ SpaceError::Storage { .. }) => {
-                    self.stop.check((self.clock)())?;
                     if !has_failed {
                         tracing::warn!(error = %err, path = %file.path, "not copied in yet");
                     }
                     has_failed = true;
+                    let why = err.to_string().chars().take(COPY_ERROR_CHARS_MAX).collect();
+                    self.progress.set_waits_for(Some(why));
+                    self.stop.check((self.clock)())?;
                     std::thread::sleep(Duration::from_millis(COPY_FETCH_RETRY_MS));
+                    self.stop.check((self.clock)())?;
                 }
-                read => return read,
+                read => break read,
             }
+        };
+        if has_failed {
+            self.progress.set_waits_for(None);
         }
+        read
     }
 
     /// Give the directories their modes and times, and note every file as it is on the disk. The
@@ -555,6 +646,7 @@ mod tests {
 
     /// The last steps of copying in can fail when the tree is at its path already.
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "there are no local copies here")]
     fn a_tree_that_is_not_to_be_there_after_all_leaves_its_path() {
         let dir = tempfile::tempdir().unwrap();
         let vfs = open_store(dir.path());
@@ -604,7 +696,7 @@ mod tests {
                 .unwrap();
         }
         let tree = DiskTree::Workspace(WorkspaceName::new("dev").unwrap());
-        let plan = TreePlan::new(&vfs, tree, &BTreeSet::new()).unwrap();
+        let plan = TreePlan::new(&vfs, tree).unwrap();
         let mut parts = Vec::new();
         for (number, file) in plan.files.iter().enumerate() {
             parts.extend(file.chunks().into_iter().map(|(at, it)| (number, at, it)));

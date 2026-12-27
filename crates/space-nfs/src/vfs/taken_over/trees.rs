@@ -4,10 +4,12 @@ use super::{checked_path, file_type, invalid, rules, SpaceVfs};
 use crate::{
     limits::TAKEN_BATCH_FILES,
     proto::FType3,
-    storage::{DiskTree, OnDisk, Room},
+    storage::{DiskTree, OnDisk, Room, TreeRecord},
+    vfs::QUARANTINE_PATH,
 };
 use space_core::{
     local_copy::{Noted, NotedFiles, Part, TreeState},
+    model::QuarantineName,
     Result, SpaceError,
 };
 use std::collections::BTreeMap;
@@ -43,13 +45,63 @@ impl SpaceVfs {
         tx.commit()
     }
 
+    /// Where the store has what was in `tree` when another host took the workspace: in the
+    /// quarantine directory. `None` if it is still at its path, or if nothing of it is noted.
+    pub fn quarantined_at(&self, tree: &DiskTree) -> Result<Option<String>> {
+        let _guard = self.lock_metadata();
+        match self.store.tree_record(tree)? {
+            Some(record) => self.quarantine_of(tree, record),
+            None => Ok(None),
+        }
+    }
+
+    /// The same, for a tree with this `record`. The number of its placement tells it from trees
+    /// of the workspace that were lost earlier.
+    fn quarantine_of(&self, tree: &DiskTree, record: TreeRecord) -> Result<Option<String>> {
+        let DiskTree::Workspace(workspace) = tree else {
+            return Ok(None);
+        };
+        if !matches!(record.state, TreeState::Lost | TreeState::Ended) {
+            return Ok(None);
+        }
+        let Some(dir) = self.lookup_rel_path(QUARANTINE_PATH)? else {
+            return Ok(None);
+        };
+        let view = self.store.view()?;
+        for (name, root) in view.dirents(dir)? {
+            let parsed = name.parse::<QuarantineName>();
+            if !parsed.is_ok_and(|name| name.workspace == *workspace) {
+                continue;
+            }
+            for (_, ino) in view.dirents(root)? {
+                let on_disk = view.named_inode(ino)?.on_disk;
+                if on_disk.is_some_and(|it| it.placement == record.placement) {
+                    return Ok(Some(format!("{QUARANTINE_PATH}/{name}")));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where the store has the file `full` of `tree`, which is a path below that of the tree.
+    pub(super) fn stored_path(&self, tree: &DiskTree, full: String) -> Result<String> {
+        let Some(root) = self.quarantined_at(tree)? else {
+            return Ok(full);
+        };
+        let rest = full.strip_prefix(&tree.path()).unwrap_or(&full);
+        Ok(format!("{root}{rest}"))
+    }
+
     /// Everything that is noted about the files of `tree`, as it is at one moment. Nothing is, if
     /// the tree has no state.
     pub fn noted_files(&self, tree: &DiskTree) -> Result<NotedFiles> {
         let (record, root, view) = {
             let _guard = self.lock_metadata();
-            let root = self.lookup_rel_path(&tree.path())?;
-            (self.store.tree_record(tree)?, root, self.store.view()?)
+            let record = self.store.tree_record(tree)?;
+            let moved = record.map(|record| self.quarantine_of(tree, record));
+            let path = moved.transpose()?.flatten();
+            let root = self.lookup_rel_path(&path.unwrap_or_else(|| tree.path()))?;
+            (record, root, self.store.view()?)
         };
         let mut noted = NotedFiles::new();
         let (Some(record), Some(root)) = (record, root) else {

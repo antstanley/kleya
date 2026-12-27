@@ -39,6 +39,7 @@ use space_core::{
 };
 use std::{
     fs,
+    future::Future,
     io::{self, IsTerminal as _},
     path::{Path, PathBuf},
     process::Stdio,
@@ -60,6 +61,7 @@ pub(crate) mod enter;
 mod exec;
 mod grants;
 mod init;
+mod local_copy;
 mod lost_record;
 mod mount;
 mod node_access;
@@ -75,7 +77,9 @@ mod unmount;
 
 pub(crate) use access::Change;
 use access::INTERRUPTED;
-pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
+pub(crate) use grants::{attach_new_node, enter_on_node, Scope, DEFAULT_WORKSPACE};
+pub(crate) use local_copy::left_copy;
+use local_copy::{Asked, Followed};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub(crate) use place::size;
@@ -109,13 +113,15 @@ pub async fn run_space(
             name,
             mountpoint,
             ws,
+            copy,
             lease_mode,
             site,
         } => {
             let options = mount::Options {
                 mountpoint,
                 workspace: ws.as_deref().map(parse_ws_name).transpose()?,
-                lease_mode: map_lease_mode(lease_mode),
+                copy,
+                lease_mode: lease_mode.map(map_lease_mode),
                 site,
             };
             mount::run(cfg, &name, options, cancel).await
@@ -132,7 +138,7 @@ pub async fn run_space(
             if discard {
                 unmount::run_discard(cfg, &space, options, yes, cancel).await
             } else {
-                unmount::run_unmount(&space, options).await
+                unmount::run_unmount(&space, options, cancel).await
             }
         }
         SpaceCommand::Status { name, json } => {
@@ -141,7 +147,7 @@ pub async fn run_space(
         SpaceCommand::Store {
             action: SpaceStoreCommand::Move { name, json },
         } => store::run_move(cfg, &parse_space_name(&name)?, json, cancel).await,
-        SpaceCommand::Ws { action } => run_space_ws(action, cancel).await,
+        SpaceCommand::Ws { action } => run_space_ws(cfg, action, cancel).await,
         SpaceCommand::Attach {
             name,
             node,
@@ -149,6 +155,7 @@ pub async fn run_space(
             shared_write,
             mountpoint,
             no_mount,
+            copy,
             lease_mode,
             grant_ttl_hours,
             site,
@@ -156,6 +163,7 @@ pub async fn run_space(
             let options = |scope| AttachOptions {
                 mountpoint,
                 headless: no_mount,
+                copy,
                 scope,
                 lease_mode: Some(map_lease_mode(lease_mode)),
                 grant_ttl_hours,
@@ -257,7 +265,7 @@ pub async fn run_space(
                 let space_name = parse_space_name(&name)?;
                 let offline = false;
                 let options = unmount::Options { force, offline };
-                unmount::unmount(&space_name, options).await?;
+                unmount::unmount(&space_name, options, cancel).await?;
                 output::line(format_args!("stopped kleya-spaced for '{space_name}'"))?;
                 Ok(0)
             }
@@ -413,7 +421,11 @@ fn mint_worker_authority(
     Ok(authority)
 }
 
-async fn run_space_ws(action: SpaceWsCommand, cancel: &CancellationToken) -> Result<i32> {
+async fn run_space_ws(
+    cfg: &ParsedConfig,
+    action: SpaceWsCommand,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     match action {
         SpaceWsCommand::Attach {
             name,
@@ -423,17 +435,26 @@ async fn run_space_ws(action: SpaceWsCommand, cancel: &CancellationToken) -> Res
         } => {
             let space_name = parse_space_name(&name)?;
             let ws_name = parse_ws_name(&ws)?;
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::WsAttach {
-                    ipc_version: IPC_VERSION_V1,
-                    workspace: ws_name.clone(),
-                    mode: lease_mode.map(map_lease_mode),
-                    takeover,
-                },
-            )
-            .await?;
+            let request = SpaceIpcRequest::WsAttach {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws_name.clone(),
+                mode: lease_mode.map(map_lease_mode),
+                takeover,
+            };
+            let answer = send_local_space_ipc(space_name.as_str(), &request);
+            let goes_on =
+                format!("workspace '{ws_name}' of space '{space_name}' is still being attached");
+            let resp = unless_interrupted(answer, goes_on, cancel).await?;
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
+            let asked = Asked {
+                cfg,
+                host: AttachHost::HERE,
+                space: &space_name,
+                cancel,
+            };
+            if asked.follow_if_copied(&ws_name).await? == Followed::Interrupted {
+                return Ok(INTERRUPTED);
+            }
             output::line(format_args!(
                 "attached workspace '{ws_name}' in space '{space_name}'"
             ))?;
@@ -446,14 +467,14 @@ async fn run_space_ws(action: SpaceWsCommand, cancel: &CancellationToken) -> Res
         SpaceWsCommand::Release { name, ws } => {
             let space_name = parse_space_name(&name)?;
             let ws_name = parse_ws_name(&ws)?;
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::WsRelease {
-                    ipc_version: IPC_VERSION_V1,
-                    workspace: ws_name.clone(),
-                },
-            )
-            .await?;
+            let request = SpaceIpcRequest::WsRelease {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws_name.clone(),
+            };
+            let answer = send_local_space_ipc(space_name.as_str(), &request);
+            let goes_on =
+                format!("workspace '{ws_name}' of space '{space_name}' is still being released");
+            let resp = unless_interrupted(answer, goes_on, cancel).await?;
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
             output::line(format_args!(
                 "released workspace '{ws_name}' in space '{space_name}'"
@@ -535,12 +556,19 @@ enum AttachHost<'a> {
     Node(&'a HostBinding),
 }
 
+impl AttachHost<'_> {
+    /// This host, for a Space that may have to be opened.
+    const HERE: Self = Self::Local { only_renews: false };
+}
+
 /// What the operator wants to be attached there.
 pub(crate) struct AttachOptions {
     /// `None` leaves the choice to the daemon.
     pub(crate) mountpoint: Option<String>,
     /// Attach without a mount.
     pub(crate) headless: bool,
+    /// Copy workspaces to the host instead of mounting the Space.
+    pub(crate) copy: bool,
     /// What the grant allows, and the workspace to attach.
     pub(crate) scope: Scope,
     /// `None` leaves a held workspace in its mode, and attaches another as `strict`.
@@ -556,6 +584,7 @@ impl AttachOptions {
         Self {
             mountpoint: None,
             headless: false,
+            copy: false,
             scope,
             lease_mode: None,
             grant_ttl_hours: GRANT_TTL_HOURS,
@@ -606,8 +635,10 @@ async fn attach_space(
             AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
         };
         check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
-        if matches!(host, AttachHost::Local { .. }) {
-            check_can_mount_here(&name, &enrolled)?;
+        match host {
+            _ if options.copy => check_can_copy(&name, host, &enrolled)?,
+            AttachHost::Local { .. } => check_can_mount_here(&name, &enrolled)?,
+            AttachHost::Node(_) => {}
         }
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
@@ -654,7 +685,9 @@ async fn deliver(
                 // refuses this request if the Space is unmounted or suspended from here on.
                 place::check_still_mounted(space).await?;
             }
-            send_local_space_ipc(space.as_str(), request).await
+            let answer = send_local_space_ipc(space.as_str(), request);
+            let goes_on = format!("space '{space}' is still being attached");
+            unless_interrupted(answer, goes_on, cancel).await
         }
         AttachHost::Node(binding) => {
             send_remote_space_ipc(cfg, binding, space.as_str(), request, cancel).await
@@ -748,6 +781,35 @@ fn check_can_mount_here(space: &SpaceName, enrolled: &SpaceIpcResponse) -> Resul
     })
 }
 
+/// Refuse to sign a grant for a local copy that the daemon of `host` does not know how to make. It
+/// says whether it can mount since the version that can.
+fn check_can_copy(
+    space: &SpaceName,
+    host: AttachHost<'_>,
+    enrolled: &SpaceIpcResponse,
+) -> Result<()> {
+    let is_old = matches!(
+        enrolled,
+        SpaceIpcResponse::EnrollInfo {
+            mount_support: None,
+            ..
+        }
+    );
+    if !is_old {
+        return Ok(());
+    }
+    let update = match host {
+        AttachHost::Local { .. } => format!("`kleya update` and `kleya space unmount {space}`"),
+        AttachHost::Node(binding) => format!("`kleya node update {}`", binding.host_id),
+    };
+    Err(Error::ConfigInvalid {
+        reason: format!(
+            "the kleya-spaced that serves space '{space}' is older than this kleya and makes no \
+             local copies; run {update}, and repeat the command"
+        ),
+    })
+}
+
 /// Ask the local daemon of a Space for its keys, and start it if it does not answer.
 async fn enroll_local_space(
     cfg: &ParsedConfig,
@@ -810,6 +872,7 @@ fn build_attach_grant_request(
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
         mountpoint: options.mountpoint.clone(),
         headless: options.headless,
+        copy: options.copy,
         workspace: options.scope.attached().cloned(),
         lease_mode: options.lease_mode,
     };
@@ -1080,6 +1143,20 @@ async fn invoke_spaced_worker(
         .map_err(|_| invalid_reply("kleya-spaced worker", "WorkerResponse"))
 }
 
+/// Wait for `answer` of a daemon. An interrupt ends only the wait, because the daemon carries out
+/// what it was asked for. `goes_on` says what that is.
+async fn unless_interrupted<T>(
+    answer: impl Future<Output = Result<T>>,
+    goes_on: String,
+    cancel: &CancellationToken,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        answer = answer => answer,
+        () = cancel.cancelled() => Err(Error::NodeWaitCancelled { node: goes_on }),
+    }
+}
+
 /// Have the daemon store every edit of a workspace. An interrupt ends only the wait for that.
 async fn flush_workspace(
     space: &SpaceName,
@@ -1099,6 +1176,7 @@ async fn flush_workspace(
         }
     };
     expect_space_ok(space.as_str(), Some(workspace.as_str()), answer)?;
+    local_copy::warn_of_left_out(space, workspace).await;
     output::line(format_args!(
         "flushed workspace '{workspace}' in space '{space}'"
     ))?;
@@ -1157,6 +1235,14 @@ async fn mounted_space_root(name: &str) -> Result<PathBuf> {
             mountpoint: Some(mp),
             ..
         } => Ok(PathBuf::from(mp)),
+        SpaceIpcResponse::Status {
+            copy: Some(copy), ..
+        } if copy.state.is_in_use() => Err(Error::ConfigInvalid {
+            reason: format!(
+                "this command needs a host that mounts space '{space_name}', and this one has a \
+                 local copy of it"
+            ),
+        }),
         SpaceIpcResponse::Status { .. } => Err(Error::ConfigInvalid {
             reason: format!(
                 "space '{space_name}' is not mounted; run: kleya space mount {space_name}"
@@ -1167,6 +1253,24 @@ async fn mounted_space_root(name: &str) -> Result<PathBuf> {
         }
         _ => Err(Error::Io(io::Error::other("unexpected status reply"))),
     }
+}
+
+/// Fail unless this host mounts the Space or has a local copy of it.
+async fn check_has_files(name: &str) -> Result<()> {
+    let space = parse_space_name(name)?;
+    let request = SpaceIpcRequest::Status {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let answer = send_local_space_ipc(space.as_str(), &request).await;
+    if let Ok(SpaceIpcResponse::Status {
+        copy: Some(copy), ..
+    }) = answer
+    {
+        if copy.state.is_in_use() {
+            return Ok(());
+        }
+    }
+    mounted_space_root(name).await.map(drop)
 }
 
 fn find_trusted_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
@@ -1613,6 +1717,7 @@ mod tests {
         let options = AttachOptions {
             mountpoint: Some("/home/dev/space/demo".into()),
             headless: false,
+            copy: false,
             scope: Scope::to_enter(None, false)?,
             lease_mode: Some(LeaseMode::Strict),
             grant_ttl_hours: 12,

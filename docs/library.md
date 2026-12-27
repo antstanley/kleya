@@ -2,7 +2,7 @@
 
 A **Library** is one definition of the skills, MCP servers and plugins that your coding harnesses should have. Without it, you repeat the same setup for every harness on every machine, because each one has its own place and format for MCP servers.
 
-This release can write and check a Library with `kleya library check`. It cannot install one on a Node yet.
+You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them.
 
 ## Quick start
 
@@ -47,6 +47,73 @@ The argument is a name, which means `~/.config/kleya/libraries/<name>/` and must
 - **notes** about what is accepted but deserves a look, such as a skill that runs a command when it is loaded.
 
 Read the commands and the notes before you use a Library that someone else wrote. An MCP server runs with all rights of your user. `check` applies the rules below, but it cannot tell whether a program is harmless.
+
+## Put it on Nodes
+
+```bash
+kleya library attach team --node dev --node ci --dry-run   # what would change
+kleya library attach team --node dev --node ci
+kleya library status                                       # every paired Node
+kleya library detach --node dev
+```
+
+A Node has at most one Library. Attaching another one replaces it, and attaching the same one again does nothing. The skills and servers are installed for your user on the Node, and also for harnesses that you install later. Restart a harness that is running, because most read a changed Library only when they start.
+
+`attach` prints one row for the Node and one for each item:
+
+```text
+dev	changed	team	4f1c…
+dev	create	.agents/skills/review
+dev	create	.codex/config.toml#mcp_servers.issues
+dev	missing-command	issues
+```
+
+`missing-command` means that the Library is attached, but the program of this server is not on the Node. Kleya installs no programs. `missing-credential` names a value that this release cannot deliver yet. The server starts without it.
+
+### Attach it at launch
+
+```bash
+kleya launch --name dev --library team
+```
+
+`kleya` checks the Library before it starts anything. If it is not valid, or does not go together with the settings of `--machine`, the launch exits `2` and costs nothing. `--dry-run` checks it too. The Node gets the Library as it was at that moment, after the machine settings and before `--remote-job` and `--connect`.
+
+To use one for every launch, name it in `~/.config/kleya/config.toml`:
+
+```toml
+default_library = "team"
+```
+
+Each launch then says that it uses this Library and why. If the Library is missing or not valid, the launch exits `2`, and the error names the file with the setting. `--library` replaces it, and `--no-library` leaves it out. Nodes that you have already are not changed.
+
+- **A program or credential is missing.** That is a warning, and the launch goes on.
+- **The Node does not take the Library.** The launch stops before the job and the shell. The Node keeps running, and stderr names the commands that do the rest. Do not launch again.
+- **The launch fails or is interrupted earlier.** stderr names the commands for the Library and for every other step that is not done, in their order.
+- **`--no-wait-bootstrap` and `--enrollment fingerprint`** end before the Node can take a Library, so stderr names the command for later. They do not check `default_library`. `--library` cannot be combined with `--no-wait-bootstrap`.
+
+### What happens to your own settings
+
+Harnesses keep MCP servers in the same file as your settings, for example `~/.codex/config.toml`. Kleya adds and removes only its own entries. Your values, comments and layout stay. Only a comment that you write inside an entry of Kleya goes when that entry goes. It records what it wrote and never overwrites anything else:
+
+- If a skill or server of the same name is already there, `attach` changes nothing on this Node and exits `2`. Rename or remove yours, or rename it in the Library. `--force` does not help here.
+- If you change something that Kleya wrote, `status` shows the Node as `drifted`. `attach` and `detach` then refuse until you add `--force`, which gives up your change.
+- What a harness adds to an entry, such as an approval of a tool, is kept by an update and is no drift. It goes with the entry.
+- Kleya follows no symlinks. If `~/.codex` or `~/.agents` is a link, for example into a repository with your dotfiles, `attach` refuses it.
+
+If the Node stops in the middle of a change, the next request to it completes the change or undoes it.
+
+### `status`
+
+| State | Meaning |
+|---|---|
+| `current` | The Node has this Library, and every item is as written |
+| `outdated` | It has another version or another Library, or a newer `kleya-noded` would write it differently. Run `attach` |
+| `drifted` | Something was changed or removed on the Node |
+| `unknown` | This machine does not have the Library that the Node names, or the copy here is not valid |
+| `none` | No Library is attached |
+| `unreachable` | The Node did not answer within 10 seconds, or gave no usable answer |
+
+`status` compares with the Library in `~/.config/kleya/libraries/` that has the name the Node reports. Name one, as in `kleya library status ./team`, to compare with that.
 
 ## `library.toml`
 
@@ -101,7 +168,7 @@ Never write a secret into a Library. Write `{ credential = "NAME" }` instead, wh
 | `aws`, `azure` | One value of this session preset. It needs a `variable`, such as `{ credential = "aws", variable = "AWS_SESSION_TOKEN" }` |
 | Any other name, such as `docs` | A secret that you store on your own machine under this name. Lower-case letters, digits and `-`, a letter first, at most 32 |
 
-`variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. You can [store](credentials.md#stored-secrets) such a secret with `kleya creds store`, but this release has no command that delivers one to a server. `check` accepts the names, and does not look whether a secret exists.
+`variable` is an error for every name except `aws` and `azure`, because the others stand for one value. The presets `agent` and `git` are refused. You can [store](credentials.md#stored-secrets) such a secret with `kleya creds store`, but this release has no command that delivers one to a server. `check` accepts the names, and does not look whether a secret exists. `attach` installs the server and names what is missing.
 
 A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
 

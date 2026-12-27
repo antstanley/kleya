@@ -1,6 +1,9 @@
-//! The endpoints of KMS, IAM and STS over a [`World`], and turns for two runs at once.
+//! The endpoints of KMS, IAM, S3 and STS over a [`World`], and turns for two runs at once.
 
-use crate::world::{is_write, Fault, Reply, World};
+use crate::{
+    buckets,
+    world::{is_write, Fault, Reply, World},
+};
 use aws_config::{retry::RetryConfig, BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::{provider::SharedCredentialsProvider, Credentials};
 use aws_smithy_async::rt::sleep::{SharedAsyncSleep, TokioSleep};
@@ -129,16 +132,34 @@ impl FakeAws {
     }
 
     pub async fn prepare(&self, region: &str) -> Result<(Prepared, SetupPlan), AwsPluginError> {
+        self.prepare_for(region, &SetupSpec::setup(None, Vec::new()))
+            .await
+    }
+
+    pub async fn prepare_for(
+        &self,
+        region: &str,
+        spec: &SetupSpec,
+    ) -> Result<(Prepared, SetupPlan), AwsPluginError> {
         let cfg = AwsProviderConfig {
             region: region.into(),
             ..AwsProviderConfig::default()
         };
-        setup::prepare(&self.sdk(region), &SetupSpec::setup(None, Vec::new()), &cfg).await
+        setup::prepare(&self.sdk(region), spec, &cfg).await
     }
 
     /// Plan, and carry out every step that changes something.
     pub async fn setup(&self, region: &str) -> Result<SetupPlan, AwsPluginError> {
-        let (prepared, plan) = self.prepare(region).await?;
+        self.setup_for(region, &SetupSpec::setup(None, Vec::new()))
+            .await
+    }
+
+    pub async fn setup_for(
+        &self,
+        region: &str,
+        spec: &SetupSpec,
+    ) -> Result<SetupPlan, AwsPluginError> {
+        let (prepared, plan) = self.prepare_for(region, spec).await?;
         for step in plan.steps.iter().filter(|step| step.action.changes()) {
             prepared.step(&step.id, &CancellationToken::new()).await?;
         }
@@ -150,6 +171,11 @@ impl FakeAws {
         self.turns.wait(self.who, is_write(&call.action)).await;
         let answered = self.with(|world| world.answer(&call.action, &call.region, &call.params));
         match answered {
+            Ok(reply) if call.wire == Wire::Rest => {
+                let name = call.params["Bucket"].as_str().unwrap_or_default();
+                let lies = self.with(|world| world.buckets.region_of(name));
+                Ok(buckets::response(&call.action, &reply, lies.as_deref()))
+            }
             Ok(reply) => Ok(call.response(&reply)),
             Err(Fault::Lost | Fault::Refused(_)) => {
                 Err(ConnectorError::io("connection reset".into()))
@@ -164,15 +190,32 @@ impl HttpConnector for FakeAws {
     }
 }
 
+/// How a service writes its requests and answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Json,
+    Query,
+    Rest,
+}
+
 struct Call {
     action: String,
     region: String,
     params: Value,
-    json: bool,
+    wire: Wire,
 }
 
 impl Call {
     fn of(request: &HttpRequest) -> Self {
+        if let Some((action, region, params)) = buckets::request(request) {
+            let wire = Wire::Rest;
+            return Self {
+                action,
+                region,
+                params,
+                wire,
+            };
+        }
         let body = request.body().bytes().unwrap_or_default();
         // https://kms.eu-west-1.amazonaws.com
         let region = request
@@ -184,12 +227,12 @@ impl Call {
         if let Some(target) = request.headers().get("x-amz-target") {
             let action = target.trim_start_matches("TrentService.").to_owned();
             let params = serde_json::from_slice(body).unwrap();
-            let json = true;
+            let wire = Wire::Json;
             return Self {
                 action,
                 region,
                 params,
-                json,
+                wire,
             };
         }
         let form = form_urlencoded::parse(body).into_owned();
@@ -201,19 +244,19 @@ impl Call {
             action: action.expect("an action of the query protocol").to_owned(),
             region,
             params: params.into(),
-            json: false,
+            wire: Wire::Query,
         }
     }
 
     fn response(&self, reply: &Reply) -> HttpResponse {
-        let action = &self.action;
-        if let (Ok(Value::String(raw)), false) = (reply, self.json) {
+        let (action, json) = (&self.action, self.wire == Wire::Json);
+        if let (Ok(Value::String(raw)), false) = (reply, json) {
             // EC2 has no element around its result, and its lists have items.
             let body = SdkBody::from(format!("<{action}Response>{raw}</{action}Response>"));
             return HttpResponse::new(StatusCode::try_from(200).unwrap(), body);
         }
         let status = if reply.is_ok() { 200 } else { 400 };
-        let body = match (reply, self.json) {
+        let body = match (reply, json) {
             (Ok(value), true) => value.to_string(),
             (Err(code), true) => {
                 format!(r#"{{"__type":"{code}","message":"refused by the test"}}"#)

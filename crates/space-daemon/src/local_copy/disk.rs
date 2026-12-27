@@ -8,6 +8,7 @@ use nix::{
     dir::Dir,
     errno::Errno,
     fcntl::{openat, readlinkat, renameat, AtFlags, OFlag},
+    libc::dev_t,
     sys::{
         stat::{
             fchmod, fstat, fstatat, futimens, mkdirat, utimensat, FileStat, Mode, UtimensatFlags,
@@ -46,8 +47,8 @@ pub const COPY_ID_FILE: &str = ".kleya/copy-id";
 pub struct Seen {
     /// What is compared with the store.
     pub state: DiskState,
-    /// File system that it is on.
-    pub device: u64,
+    /// File system that it is on, in the type of the system. It is only compared.
+    pub device: dev_t,
 }
 
 // The types of the fields differ between systems.
@@ -64,9 +65,6 @@ fn seen(stat: &FileStat) -> Seen {
         seconds,
         nanos: u32::try_from(nanos).unwrap_or(0),
     };
-    // On macOS it is an `i32`. It is only compared, so the sign does not matter.
-    #[allow(clippy::cast_sign_loss)]
-    let device = stat.st_dev as u64;
     Seen {
         state: DiskState {
             ino: stat.st_ino as u64,
@@ -76,7 +74,7 @@ fn seen(stat: &FileStat) -> Seen {
             mtime: time(i64::from(stat.st_mtime), i64::from(stat.st_mtime_nsec)),
             ctime: time(i64::from(stat.st_ctime), i64::from(stat.st_ctime_nsec)),
         },
-        device,
+        device: stat.st_dev,
     }
 }
 
@@ -132,9 +130,9 @@ pub fn at(what: &str, path: &str, err: &io::Error) -> SpaceError {
 pub struct Disk {
     root: OwnedFd,
     /// Device of its directories.
-    dirs: u64,
+    dirs: dev_t,
     /// Device of its files, which differs from that on some overlay file systems.
-    files: u64,
+    files: dev_t,
 }
 
 impl Disk {
@@ -329,6 +327,40 @@ impl Disk {
         )?)
     }
 
+    /// Take hold of the file `name` in `dir`, whatever it is, without opening it. While the result
+    /// is there, no other file gets its inode number. `None` if there is none.
+    #[cfg(target_os = "linux")]
+    pub fn pin_at(&self, dir: impl AsFd, name: &std::ffi::CStr) -> io::Result<Option<OwnedFd>> {
+        let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        match openat(dir, name, flags, Mode::empty()) {
+            Ok(file) => Ok(Some(file)),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Copies are made on Linux only.
+    #[cfg(not(target_os = "linux"))]
+    pub fn pin_at(&self, _: impl AsFd, _: &std::ffi::CStr) -> io::Result<Option<OwnedFd>> {
+        Err(Errno::ENOSYS.into())
+    }
+
+    /// Names in the directory `path`, or none if there is no such directory.
+    pub fn names(&self, path: &str) -> io::Result<Vec<String>> {
+        let dir = match self.dir(path) {
+            Err(err) if is_replaced(&err) => return Ok(Vec::new()),
+            dir => dir?,
+        };
+        let mut names = Vec::new();
+        for entry in entries(dir)?.iter() {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !matches!(name.as_str(), "." | "..") {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     /// Delete the file `path`, or a link itself.
     pub fn delete_file(&self, path: &str) -> io::Result<()> {
         let (dir, name, _) = self.place(path)?;
@@ -357,6 +389,27 @@ pub fn c_name(name: &str) -> io::Result<CString> {
         return Err(Errno::EINVAL.into());
     }
     CString::new(name).map_err(|_| Errno::EINVAL.into())
+}
+
+/// Rename `from` to `to`, each a directory and a name in it. Fails with `AlreadyExists` if there is
+/// a file at `to`, which stays.
+#[cfg(target_os = "linux")]
+pub fn rename_new(
+    (from_dir, from): (impl AsFd, &std::ffi::CStr),
+    (to_dir, to): (impl AsFd, &std::ffi::CStr),
+) -> io::Result<()> {
+    use nix::fcntl::{renameat2, RenameFlags};
+    let flags = RenameFlags::RENAME_NOREPLACE;
+    Ok(renameat2(from_dir, from, to_dir, to, flags)?)
+}
+
+/// Copies are made on Linux only.
+#[cfg(not(target_os = "linux"))]
+pub fn rename_new(
+    _: (impl AsFd, &std::ffi::CStr),
+    _: (impl AsFd, &std::ffi::CStr),
+) -> io::Result<()> {
+    Err(Errno::ENOSYS.into())
 }
 
 /// Set the mode of an open file, whatever the `umask` is.
