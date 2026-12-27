@@ -311,6 +311,8 @@ pub struct LaunchArgs {
         value_parser = SiteLabel::from_str
     )]
     pub site: Option<SiteLabel>,
+    #[command(flatten)]
+    pub secrets: ProgramSecrets,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -381,6 +383,15 @@ pub struct SessionLimit {
     pub memory: Option<MemorySize>,
 }
 
+/// Secrets for the programs that a command starts on a Node.
+#[derive(Args, Debug, Default)]
+pub struct ProgramSecrets {
+    /// Secret for the program as an environment variable, sent after a question: a preset (aws,
+    /// github, agent, gcp, azure, cloudflare, git) or a name stored with kleya creds; repeatable
+    #[arg(long = "preset", value_name = "NAME[=VARIABLE]")]
+    pub presets: Vec<String>,
+}
+
 fn parse_memory(text: &str) -> Result<MemorySize, String> {
     text.parse().map_err(|error| match error {
         Error::ConfigInvalid { reason } => reason,
@@ -394,6 +405,8 @@ pub struct ConnectArgs {
     pub handle: String,
     #[command(flatten)]
     pub limit: SessionLimit,
+    #[command(flatten)]
+    pub secrets: ProgramSecrets,
     /// Open the shell although the Node is not ready, to examine a failed or unfinished bootstrap
     #[arg(long)]
     pub ignore_readiness: bool,
@@ -433,6 +446,8 @@ pub enum NodeCommand {
         file: PathBuf,
         #[command(flatten)]
         limit: SessionLimit,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
     },
     /// Run one program on a Node with separate stdin, stdout, and stderr
     Exec {
@@ -440,6 +455,8 @@ pub enum NodeCommand {
         handle: String,
         #[command(flatten)]
         limit: SessionLimit,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
         /// Run it although the Node is not ready, to examine a failed or unfinished bootstrap
         #[arg(long)]
         ignore_readiness: bool,
@@ -456,6 +473,8 @@ pub enum NodeCommand {
         pty: bool,
         #[command(flatten)]
         limit: SessionLimit,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
         /// Optional Space name to enter before starting the harness
         #[arg(long)]
         space: Option<String>,
@@ -485,6 +504,8 @@ pub enum NodeCommand {
         /// Launch in a local terminal using this adapter JSON file
         #[arg(long)]
         local_adapter: Option<PathBuf>,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -797,6 +818,9 @@ pub enum SpaceCommand {
         /// Let the program go on if this host loses the workspace. Its writes then fail
         #[arg(long)]
         no_watch: bool,
+        /// Keep this variable of the caller, also if the Space has one of that name; repeatable
+        #[arg(long = "own-variable", value_name = "VARIABLE", hide = true)]
+        own_variables: Vec<String>,
         /// Executable and literal arguments [default: your login shell]
         #[arg(last = true)]
         argv: Vec<String>,

@@ -42,6 +42,8 @@ Reading a small file over a slow connection no longer takes seconds while other 
 
 **Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there or shows its status. It also refuses a configuration that has `[spaces]`, so add that after the update.
 
+**`--preset NAME` gives one program on a Node a secret that you keep on your own machine**, for example `kleya node harness dev --pty --preset agent -- claude`. `kleya node exec`, `terminal` and `apply`, `kleya connect` and `kleya launch` have it too. `kleya creds store` keeps the secret, `kleya` asks before it sends it, and `kleya creds status` lists the Nodes that got it. See [Secrets for one program](docs/credentials.md#secrets-for-one-program), also for what a Node can do with it. With `--space`, a Node that an earlier release launched refuses it and has to be launched again.
+
 **`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
 
 ## v0.1.0-rc.8
