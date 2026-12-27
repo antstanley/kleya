@@ -798,6 +798,10 @@ pub enum NodeProviderResponse {
         code: ProviderErrorCode,
         /// Operator-facing diagnostic message.
         message: String,
+        /// Only with `not-found` for `describe`: the verified scope in which no machine has the
+        /// ID. `kleya` may then remove the record of the Node with its key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
     },
 }
 
@@ -871,9 +875,12 @@ impl NodeProviderResponse {
             }
             Self::SetupPlan { plan, .. } => plan.validate(),
             Self::SetupStep { outcome, .. } => outcome.validate_reply(),
-            Self::Error { message, .. } => {
+            Self::Error { message, scope, .. } => {
                 if message.is_empty() {
                     return Err(config_invalid("error message must be nonempty"));
+                }
+                if scope.as_deref().is_some_and(str::is_empty) {
+                    return Err(config_invalid("error scope must be nonempty when set"));
                 }
                 Ok(())
             }
@@ -1225,6 +1232,26 @@ mod tests {
         assert!(line.contains(r#""dry_run_summary":null"#));
         let decoded: NodeProviderResponse = decode_rpc_line(&line).unwrap();
         assert_eq!(decoded, launched);
+    }
+
+    #[test]
+    fn an_error_names_a_scope_only_if_it_has_one() {
+        let error = |scope: Option<&str>| NodeProviderResponse::Error {
+            id: 2,
+            code: ProviderErrorCode::NotFound,
+            message: "none".into(),
+            scope: scope.map(str::to_owned),
+        };
+        // A `kleya` from before this field reads every other error.
+        let line = encode_rpc_line(&error(None)).unwrap();
+        assert!(!line.contains("scope"), "{line}");
+        for sent in [error(None), error(Some("123456789012/eu-west-1"))] {
+            sent.validate().unwrap();
+            let line = encode_rpc_line(&sent).unwrap();
+            let read: NodeProviderResponse = decode_rpc_line(&line).unwrap();
+            assert_eq!(read, sent);
+        }
+        assert!(error(Some("")).validate().is_err());
     }
 
     #[test]

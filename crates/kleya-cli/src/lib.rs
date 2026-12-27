@@ -16,6 +16,7 @@ pub mod creds;
 pub mod dispatch;
 pub mod envelope;
 pub mod exit_code;
+mod gone;
 pub(crate) mod interrupt;
 mod launch_wait;
 pub mod library;

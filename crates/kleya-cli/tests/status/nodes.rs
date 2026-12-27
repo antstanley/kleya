@@ -423,5 +423,5 @@ async fn a_command_never_names_another_node() {
     let hosts: Vec<_> = items[1..].iter().map(|it| &it["host"]).collect();
     assert_eq!(hosts, ["box", "i-1"]);
     let text = items[2]["unknown"][0].as_str().unwrap();
-    assert!(text.contains("'kleya node revoke i-1'"), "{text}");
+    assert!(text.contains("'kleya terminate i-1' with"), "{text}");
 }

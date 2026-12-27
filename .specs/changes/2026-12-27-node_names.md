@@ -110,7 +110,7 @@ Becomes:
 > terminate i-0123456789abcdef0, given as 'dev', which has already ended? [y/N]
 > ```
 >
-> Steps 2 and 3 are then left out, because nothing can be unmounted there. Step 4 still runs, so that the plugin can settle what a machine leaves behind, such as a spot request that would start another one. It also runs if this host has a record of the Node and the provider does not show it as managed any more, because EC2 takes the tags off a terminated instance before it forgets it. If the Node does not exist any more, [A machine that is gone](#a-machine-that-is-gone) says what follows. If it cannot be described for another reason, or is not managed by Kleya and has not ended or has no record here, nothing is asked and the command fails with that error, also with `--yes`. The binding stays. After the answer
+> Steps 2 and 3 are then left out, because nothing can be unmounted there. Step 4 still runs, so that the plugin can settle what a machine leaves behind, such as a spot request that would start another one. It also runs if this host has a record of the Node from its provider and the provider does not show it as managed any more, because EC2 takes the tags off a terminated instance before it forgets it. If the Node does not exist any more, [A machine that is gone](#a-machine-that-is-gone) says what follows. If it cannot be described for another reason, or is not managed by Kleya and has not ended or has no such record here, nothing is asked and the command fails with that error, also with `--yes`. The binding stays. After the answer
 
 Current text:
 
@@ -140,7 +140,9 @@ A new section after "Terminate":
 >
 > - `describe` for the ID in the record answers `not-found`, with the scope in which the plugin looked.
 > - That scope is the one in the record.
-> - The record was last written at least `NODE_RECORD_SETTLE_SECONDS` (600) ago.
+> - The record was last written at least `NODE_RECORD_SETTLE_SECONDS` (600) before `describe` was sent. An answer that takes long says nothing about a record that was written meanwhile.
+>
+> The record is read again after the question. If another command has changed or removed it, the command exits `3` and changes nothing.
 >
 > In every other case the record stays, nothing is asked, and stderr says why:
 >
@@ -251,7 +253,7 @@ Becomes:
 
 > After any other error it does not. An answer about another Node to `wait-running` is `Io` (74).
 >
-> **The end of a Node.** `terminating` and `terminated` mean that a machine will never run again, and `kleya` gives its name to the next one. A machine that is only being stopped is `stopping`. A `not-found` answer to `describe` can carry `scope`, in the form that `ProviderNode` has. It says that this account and region were asked, that they were verified, and that no machine there has this ID. `kleya` may then [remove the record](../06-launch-and-connect.md) of the Node with its key. A plugin that is not sure leaves `scope` out. `kleya` ignores it with any other code or request. An ID names one machine in all scopes of a provider and is never used again; where the provider's own IDs do not have this property, the plugin puts the place into the ID. `terminate` for a Node that has ended settles what it leaves behind and answers `ok`, also if the Node is not shown as managed any more.
+> **The end of a Node.** `terminating` and `terminated` mean that a machine will never run again, and `kleya` gives its name to the next one. A machine that is only being stopped is `stopping`. A `not-found` answer to `describe` can carry `scope`, in the form that `ProviderNode` has. It says that this account and region were asked, that they were verified, and that no machine there has this ID. `kleya` may then [remove the record](../06-launch-and-connect.md) of the Node with its key. A plugin that is not sure leaves `scope` out. `kleya` ignores it with any other code or request, and in an answer with `id` 0. An ID names one machine in all scopes of a provider and is never used again; where the provider's own IDs do not have this property, the plugin puts the place into the ID. `terminate` for a Node that has ended settles what it leaves behind and answers `ok`, also if the Node is not shown as managed any more.
 
 ### `.specs/nodes/specs/05-compute-provider-plugins.md` → Reference AWS provider (`kleya-node-aws`) (Modify)
 
@@ -303,7 +305,7 @@ Becomes:
           "properties": {
             "id": { "type": "integer", "minimum": 1 },
             "kind": { "const": "error" },
-            "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled", "capacity", "quota"] },
+            "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled", "capacity", "quota", "conflict"] },
             "message": { "type": "string", "minLength": 1 },
             "scope": { "type": "string", "minLength": 1, "description": "Only with not-found for describe: the verified scope in which no machine has the ID." }
           }
@@ -332,7 +334,7 @@ Each is useful alone. The third comes last, because a refused name needs a way t
    - Whether the Node has ended is checked before whether it is managed, if there is a record. `terminate` in `ec2.rs` does the same, with `has_ended` of [`spot.rs`](../../crates/kleya-node-aws/src/spot.rs), and then leaves out `TerminateInstances`, which a policy that asks for the tag would refuse.
    - `launch` in [`rpc.rs`](../../crates/kleya-node-aws/src/rpc.rs) fails if `build_ec2` has no account.
    - The age is the time since the last modification of the record's file. `NODE_RECORD_SETTLE_SECONDS` goes into `limits.rs` of `kleya-core`.
-   - The record is read again after the question, and removed only if its `nonce` is unchanged and it is still old enough, all under one lock of the store. A Node that was paired meanwhile has a new time.
+   - The record is read again after the question, and removed only if nothing in it has changed and it is still old enough, all under one lock of the store. A Node that was paired meanwhile has a new time.
    - The output line, and the hint in [`missing_nodes.rs`](../../crates/kleya-cli/src/missing_nodes.rs).
 3. **A taken name is refused.**
    - One function in `node.rs` for both places, called in `run_launch` before `enrollment_preflight`, and with `--dry-run`. The look at this host comes before `launch_controller`, which can start `kleyad`. The provider is asked only if `--name` is given.

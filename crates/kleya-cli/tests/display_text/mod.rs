@@ -274,9 +274,14 @@ async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() 
         assert!(err.contains("may have been launched"), "{err}");
         assert!(!err.contains("forged"), "{err}");
     }
+    let node = json!({
+        "provider": "mock", "scope": "lab", "node_id": UPDATED_NODE, "state": "running",
+        "managed": true,
+    });
+    let node = json!({"kind": "node", "id": 0, "node": node});
     write_exec(
         &host.bin_dir.join("kleya-node-mock"),
-        "read -r _; echo forged",
+        &format!("read -r _; echo '{node}'; read -r _; echo forged"),
     );
     let (code, _, err) = host.ask_provider(&["terminate", UPDATED_NODE, "--yes"]);
     assert_eq!(code, 74, "{err}");

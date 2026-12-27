@@ -145,6 +145,9 @@ pub const TERMINATE_UNMOUNT_TIMEOUT_SECONDS: u64 = 35;
 /// CLI: pause before a Space that a Node does not know is asked for again. It is unknown for up
 /// to 2 s while its daemon registers once more.
 pub const TERMINATE_RECHECK_SECONDS: u64 = 3;
+/// CLI: age of the record of a Node from which a provider that does not know the Node is right. A
+/// provider can take minutes to show a new one.
+pub const NODE_RECORD_SETTLE_SECONDS: u64 = 600;
 /// Node: time that systemd gives a Space's daemon to unmount and flush before it kills it.
 pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
 /// Node: part of the memory that `kleya-noded` and all programs that it starts may use together.
@@ -246,6 +249,8 @@ const _: () = assert!(SESSION_MEMORY_PERCENT >= 50 && SESSION_MEMORY_PERCENT <= 
 const _: () = assert!(SESSION_MEMORY_BYTES_MIN < SESSION_MEMORY_BYTES_MAX);
 const _: () = assert!(SESSION_OOM_SCORE_ADJ >= 1 && SESSION_OOM_SCORE_ADJ <= 1_000);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
+// AWS asks for "a few minutes".
+const _: () = assert!(NODE_RECORD_SETTLE_SECONDS >= 300);
 const _: () = assert!(REVOKE_SPACE_CHECK_TIMEOUT_SECONDS > 0);
 const _: () = assert!(REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS > 0);
 // A change reads what the search has read, and more.

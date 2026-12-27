@@ -77,15 +77,6 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
     };
     let sdk = load_sdk_config("eu-west-1", Some(&endpoint), None).await;
     let ec2 = aws_sdk_ec2::Client::new(&sdk);
-    let ssm = aws_sdk_ssm::Client::new(&sdk);
-
-    let provider = AwsEc2Provider {
-        ec2: ec2.clone(),
-        ssm,
-        region: "eu-west-1".into(),
-        scope: "000000000000/eu-west-1".into(),
-        setup: None,
-    };
 
     let cfg = AwsProviderConfig {
         region: "eu-west-1".into(),
@@ -100,6 +91,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         },
         ..AwsProviderConfig::default()
     };
+    let provider = AwsEc2Provider::connect(&sdk, &cfg).await.expect("connect");
 
     let nonce = "1".repeat(64);
     let spec = NodeLaunchSpec {

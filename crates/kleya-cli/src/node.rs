@@ -25,7 +25,7 @@ use crate::{
     output,
     plugin::{
         build_provider_config, discover_node_providers, resolve_active_provider,
-        resolve_node_provider_binary, NodeProviderClient,
+        resolve_node_provider_binary, Described, NodeProviderClient,
     },
     session::{ForRun, Named},
     space::{self, AttachOptions, Scope},
@@ -1960,10 +1960,10 @@ async fn resolve_known_binding(
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
+    let node = resolve_provider_node(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
     let binding = store
-        .of_machine(node_id.as_str())?
+        .of_machine(node.node_id.as_str())?
         .filter(|binding| can_be_of(binding, &provider))
         .ok_or_else(|| Error::InstanceNotFound {
             name: handle.to_owned(),
@@ -1973,17 +1973,20 @@ async fn resolve_known_binding(
     Ok(binding)
 }
 
-pub(crate) async fn resolve_provider_node_id(
+/// The Node that the provider knows by `handle`, which is its ID or its exact name.
+pub(crate) async fn resolve_provider_node(
     client: &mut NodeProviderClient,
     handle: &str,
     pcfg: &serde_json::Value,
     cancel: &CancellationToken,
-) -> Result<ProviderNodeId> {
+) -> Result<ProviderNode> {
     if let Ok(id) = ProviderNodeId::new(handle) {
         match client.describe(id.clone(), pcfg.clone(), cancel).await {
-            Ok(node) if node.node_id == id => return refuse_unmanaged(&node).map(|()| id),
+            Ok(Described::Node(node)) if node.node_id == id => {
+                return refuse_unmanaged(&node).map(|()| node);
+            }
             // It is not the ID of a Node, so it can be a name.
-            Ok(_) | Err(Error::InstanceNotFound { .. } | Error::ConfigInvalid { .. }) => {}
+            Ok(_) | Err(Error::ConfigInvalid { .. }) => {}
             // It can be one. A Node with that text as its name would be the wrong one.
             Err(err) => return Err(err),
         }
@@ -2009,12 +2012,12 @@ pub(crate) fn refuse_unmanaged(node: &ProviderNode) -> Result<()> {
 /// for that name.
 ///
 /// A plugin can ignore the name or take it for a pattern, so each Node is compared.
-fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNodeId> {
+fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNode> {
     nodes.retain(|node| node.name.as_deref() == Some(handle));
     let (ended, nodes): (Vec<_>, Vec<_>) =
         nodes.into_iter().partition(|node| node.state.has_ended());
     match nodes.as_slice() {
-        [one] => refuse_unmanaged(one).map(|()| one.node_id.clone()),
+        [one] => refuse_unmanaged(one).map(|()| one.clone()),
         [] => {
             if !ended.is_empty() {
                 output::hint(former_owners(&ended));

@@ -1,5 +1,6 @@
 //! Which command helps. It has only names that this host knows itself, never one that a Node says.
 
+use crate::bindings::is_manual;
 use kleya_core::{util::shell_word, PluginName};
 use space_core::model::SpaceName;
 use std::fmt::Write as _;
@@ -58,12 +59,25 @@ impl Place<'_> {
 }
 
 /// What to do about a Node that does not answer. `provider` is given if its plugin can list Nodes.
-pub(super) fn about_absent(node: &str, provider: Option<&PluginName>) -> String {
-    let state = provider.map_or_else(String::new, |it| format!("{}. ", state_at(it)));
+///
+/// `is_listed` says whether `kleya list` can ask its provider.
+pub(super) fn about_absent(node: &str, provider: &PluginName, is_listed: bool) -> String {
+    let node = shell_word(node);
+    if is_manual(provider) {
+        return format!(
+            "It may be starting, stopped or gone. Only if it is gone for good, forget it with \
+             'kleya node revoke {node}', which cannot be undone"
+        );
+    }
+    let state = if is_listed {
+        format!("{}. ", state_at(provider))
+    } else {
+        String::new()
+    };
     format!(
-        "It may be starting, stopped or gone. {state}Only if it is gone for good, forget it with \
-         'kleya node revoke {}', which cannot be undone",
-        shell_word(node)
+        "It may be starting, stopped or gone. {state}'kleya terminate {node}' with the --region \
+         and --profile of its launch removes the record if it is gone, and asks before it ends \
+         one that is not"
     )
 }
 
@@ -124,16 +138,22 @@ mod tests {
     #[test]
     fn a_provider_without_its_plugin_is_not_named() {
         let provider = PluginName::new("hetzner").unwrap();
-        let listed = about_absent("dev", Some(&provider));
+        let listed = about_absent("dev", &provider, true);
         assert!(
             listed.contains("'kleya list --provider hetzner'"),
             "{listed}"
         );
-        let other = about_absent("dev", None);
-        assert!(!other.contains("kleya list"), "{other}");
+        for text in [listed, about_absent("dev", &provider, false)] {
+            assert!(text.contains("'kleya terminate dev' with"), "{text}");
+            assert!(!text.contains("revoke"), "{text}");
+        }
+        // No provider can say that a Node is gone that was enrolled by hand.
+        let manual = PluginName::new("manual").unwrap();
+        let by_hand = about_absent("dev", &manual, false);
         assert!(
-            other.contains("'kleya node revoke dev', which cannot"),
-            "{other}"
+            by_hand.contains("'kleya node revoke dev', which cannot"),
+            "{by_hand}"
         );
+        assert!(!by_hand.contains("terminate"), "{by_hand}");
     }
 }

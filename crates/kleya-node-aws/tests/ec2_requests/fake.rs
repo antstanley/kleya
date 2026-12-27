@@ -1,6 +1,9 @@
 //! An EC2 endpoint in memory that answers a fixed list of calls and refuses every other one.
 
-use aws_sdk_ec2::config::{retry::RetryConfig, BehaviorVersion, Credentials, Region};
+use aws_config::SdkConfig;
+use aws_sdk_ec2::config::{
+    retry::RetryConfig, BehaviorVersion, Credentials, Region, SharedCredentialsProvider,
+};
 use aws_smithy_runtime_api::{
     client::{
         http::{
@@ -13,11 +16,21 @@ use aws_smithy_runtime_api::{
     http::StatusCode,
 };
 use aws_smithy_types::body::SdkBody;
-use kleya_node_aws::ec2::AwsEc2Provider;
+use kleya_node_aws::{
+    config::AwsProviderConfig,
+    ec2::AwsEc2Provider,
+    identity::Identity,
+    setup::{Place, Setup},
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
 };
+
+const ACCOUNT: &str = "000000000000";
+const REGION: &str = "eu-west-1";
+/// Where [`FakeEc2::provider`] works.
+pub const SCOPE: &str = "000000000000/eu-west-1";
 
 /// The parameters of one request.
 pub type Call = BTreeMap<String, String>;
@@ -52,31 +65,44 @@ impl FakeEc2 {
         Self(Arc::new(Mutex::new(state)))
     }
 
-    pub fn provider(&self) -> AwsEc2Provider {
+    fn sdk(&self) -> SdkConfig {
         let connector = SharedHttpConnector::new(self.clone());
         let http: SharedHttpClient = http_client_fn(move |_, _| connector.clone());
-        let region = Region::new("eu-west-1");
         let keys = Credentials::new("test", "test", None, None, "test");
-        let ec2 = aws_sdk_ec2::Config::builder()
+        SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
-            .region(region.clone())
-            .credentials_provider(keys.clone())
+            .region(Region::new(REGION))
+            .credentials_provider(SharedCredentialsProvider::new(keys))
             .retry_config(RetryConfig::disabled())
-            .http_client(http.clone())
-            .build();
-        let ssm = aws_sdk_ssm::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(region)
-            .credentials_provider(keys)
             .http_client(http)
-            .build();
+            .build()
+    }
+
+    /// The provider after AWS has named the account.
+    pub fn provider(&self) -> AwsEc2Provider {
+        let sdk = self.sdk();
+        let identity = Identity {
+            account: ACCOUNT.into(),
+            partition: "aws".into(),
+            arn: String::new(),
+        };
+        let place = Place::of(&identity, REGION, None);
         AwsEc2Provider {
-            ec2: aws_sdk_ec2::Client::from_conf(ec2),
-            ssm: aws_sdk_ssm::Client::from_conf(ssm),
-            region: "eu-west-1".into(),
-            scope: "000000000000/eu-west-1".into(),
-            setup: None,
+            ec2: aws_sdk_ec2::Client::new(&sdk),
+            ssm: aws_sdk_ssm::Client::new(&sdk),
+            region: REGION.into(),
+            scope: place.scope(),
+            setup: Some(Setup::new(&sdk, place)),
         }
+    }
+
+    /// The provider as a command of `kleya` gets it, which asks AWS for the account first.
+    pub async fn connected(&self) -> AwsEc2Provider {
+        let cfg = AwsProviderConfig {
+            region: REGION.into(),
+            ..AwsProviderConfig::default()
+        };
+        AwsEc2Provider::connect(&self.sdk(), &cfg).await.unwrap()
     }
 
     /// The calls that were made. Fails if one was not expected, or an expected one is missing.
@@ -113,6 +139,15 @@ impl FakeEc2 {
         };
         (action, answer)
     }
+}
+
+/// The answer of STS that the credentials belong to [`ACCOUNT`].
+pub fn account() -> (&'static str, Answer) {
+    let body = format!(
+        "<GetCallerIdentityResult><Arn>arn:aws:iam::{ACCOUNT}:user/test</Arn><UserId>u</UserId>\
+         <Account>{ACCOUNT}</Account></GetCallerIdentityResult>"
+    );
+    ("GetCallerIdentity", Answer::Reply(body))
 }
 
 fn refusal(code: &str, message: &str) -> String {

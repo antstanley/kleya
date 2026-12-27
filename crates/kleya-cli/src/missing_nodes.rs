@@ -47,7 +47,8 @@ fn describe(missing: &[String]) -> Option<String> {
     };
     Some(format!(
         "paired, but not in this answer: {}{others}. They are in another region or account, or \
-         were ended without kleya. 'kleya node revoke NAME' forgets one that is gone",
+         were ended without kleya. 'kleya terminate NAME' with the --region and --profile of its \
+         launch removes the record of one that is gone, and asks before it ends one that is not",
         named.join(", ")
     ))
 }
