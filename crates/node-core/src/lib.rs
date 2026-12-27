@@ -9,6 +9,7 @@
 
 pub mod control;
 pub mod document;
+pub mod health;
 pub mod library;
 pub mod provider;
 pub mod replay;
