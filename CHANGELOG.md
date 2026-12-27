@@ -24,7 +24,7 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 1. Run `kleya update` on your own machine. It replaces all programs of Kleya there. If you install them by hand, replace `kleya` before `kleya-spaced`, and `kleya` together with `kleya-node-aws`. Versions that do not fit together fail with exit `74`, or refuse a launch.
 2. Update **all hosts of a Space together**, and unmount the Space and mount it again on each. Each host protects only itself from the faults that this release corrects.
-3. Run `kleya node update <name>` for each Node. This does not replace `kleya` on the Node, so launch a Node again if you want to use `--preset` together with `--space` on it.
+3. Run `kleya node update <name>` for each Node. If it has Spaces, also run `kleya cap update spaces --node <name>`, and then close and attach each Space there. From a Mac to a Node with Linux, `cap update` is refused: launch the Node again. [Update Kleya](docs/getting-started.md#6-update-kleya) shows the commands. Neither command replaces `kleya` on the Node, so launch a Node again if you want to use `--preset` together with `--space` on it.
 
 ### Breaking changes
 
@@ -54,7 +54,7 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 - **`kleya status` shows how your machine and all Nodes are.** Problems come first, each with what helps. It needs no cloud login. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
 - **A launch says what it waits for**, and ends at once with the reason if the first boot fails (exit `8`). `--ignore-readiness` lets you look at such a Node. See [A Node that is not ready](docs/nodes.md#a-node-that-is-not-ready).
-- **Choose the size of the disk** with `--disk`, or `disk_gib` in the configuration. The default is 100 GiB. See [Disk size](docs/nodes.md#disk-size).
+- **Choose the size of the disk** with `--disk`, or `disk_gib` in the configuration. The default is now 100 GiB. Before, the disk was as large as the AMI, which is usually much smaller, so the disk of a new Node now costs more. See [Disk size](docs/nodes.md#disk-size).
 - **A session that needs too much memory no longer takes the others down.** On newly launched Nodes each session has a limit, and `--memory` sets another. [Older Nodes](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it. See [Memory](docs/nodes.md#memory).
 - **`kleya terminate` finishes a Node that is gone**, for example a spot instance that AWS took back. It removes the record on your machine, and the name is free again. See [`kleya terminate`](docs/cli-reference.md#kleya-terminate).
 - **New Nodes have Codex** beside Claude Code. If a program is missing on a Node, the error names it and where Kleya looked.

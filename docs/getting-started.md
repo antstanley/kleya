@@ -216,8 +216,12 @@ You need no cloud account for this. Install `kleya`, `kleyad` and `kleya-noded` 
 
 ```bash
 kleyad serve &
-kleya-noded serve --readiness immediate &
+kleya-noded serve --readiness immediate --state-dir ~/.config/kleya/nodes &
+```
 
+`--state-dir` is where `kleya-noded` keeps its own files. Without it, it uses `/var/lib/kleya/nodes`, which only root can make. When both programs run, ask for the two values that you need to pair:
+
+```bash
 kleya daemon status         # prints endpoint=<64-HEX-ENDPOINT-ID>
 kleya daemon fingerprint    # prints the fingerprint
 ```
@@ -295,15 +299,14 @@ The [Library Guide](library.md) shows how to add skills, plugins and credentials
 ### End the Node
 
 ```bash
-kleya space unmount work    # closes the Space on this machine
-kleya terminate dev         # ends the Node and deletes its disk
+kleya terminate dev    # ends the Node and deletes its disk
 ```
 
 If a Space is open on the Node, `kleya terminate` closes it first, so that the edits and commits in its workspaces are stored. Two things are lost: stashes, which [stay on the Node](spaces.md#what-stays-on-a-host), and tags, unless you attached the Space with `--shared-write`. If it is not certain that all edits are stored, the command keeps the Node and asks you, also with `--yes`.
 
 ## 5. Create and mount your first Space
 
-You need a bucket. To let `kleya` make one in AWS that your Nodes can use as well, run `kleya node provider setup aws --space work`. It prints the `kleya space init` command that fits. See [Storage for Spaces](aws-setup.md#storage-for-spaces).
+You need a bucket. To let `kleya` make one in AWS that your Nodes can use as well, run `kleya node provider setup aws --space work`. It prints the `kleya space init` command that fits. See [Storage for Spaces](aws-setup.md#storage-for-spaces). **If the bucket is new, wait 15 minutes** before you run `init`: S3 can need that long until it keeps old versions of files everywhere.
 
 ```bash
 # Make the Space. The name and email address are for the commits made in it
@@ -337,12 +340,14 @@ Launch a Node with the Space, and open a shell in a workspace of its own:
 kleya launch --name worker --space work --ws agent-1 --connect
 ```
 
-Or open the Space on a Node that you have. The Node needs `kleya-spaced`, which the first command brings if your machine has the same operating system and processor type as the Node:
+Or open the Space on a Node in AWS that runs already. The Node needs `kleya-spaced`, which the first command brings if your machine has the same operating system and processor type as the Node:
 
 ```bash
-kleya cap enable spaces --node studio
-kleya space attach work --node studio --ws agent-1
+kleya cap enable spaces --node dev
+kleya space attach work --node dev --ws agent-1
 ```
+
+On a machine of your own, `attach` cannot start `kleya-spaced`. [Start it there first](nodes.md#a-space-on-your-own-machine).
 
 The Node can read the whole Space, but change only the workspaces that you name with `--ws`. The Space is at `~/space/work` there. After 24 hours the Node loses access, unless you attach it again. `--grant-ttl-hours` sets another time.
 
@@ -375,10 +380,12 @@ kleya node update dev --core-binary ./kleyad --binary ./kleya-noded
 
 The command waits up to four minutes for the Node to come back. If the new `kleyad` does not work, the Node [goes back to the previous one](nodes.md#updating-revoking-and-terminating-nodes).
 
-If the Node has Spaces, update `kleya-spaced` there too. This again sends the program from your machine:
+If the Node has Spaces, update `kleya-spaced` there too. This again sends the program from your machine, so it fails from a Mac to a Node with Linux. Launch such a Node again instead. An open Space goes on with the old program until you close it on the Node and attach it again, with the same options as before:
 
 ```bash
 kleya cap update spaces --node dev
+kleya node exec dev -- kleya space unmount work
+kleya space attach work --node dev --ws agent-1
 ```
 
 ## Next steps

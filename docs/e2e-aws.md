@@ -272,7 +272,7 @@ s3() { aws --profile admin --region $other s3api "$@"; }
    ```bash
    kleya --region eu-west-1 launch --name e2e-smoke --enrollment fingerprint --dry-run
    ```
-3. Launch a Node, run a command and copy a file. The Node needs [a setup](aws-setup.md) in this region.:
+3. Launch a Node, run a command and copy a file. The Node needs [a setup](aws-setup.md) in this region.
    ```bash
    kleya launch --name e2e-smoke --wait-bootstrap
    kleya list

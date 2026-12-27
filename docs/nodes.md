@@ -239,8 +239,12 @@ On the machine that is to be the Node:
 ```bash
 # Start both programs
 kleyad serve &
-kleya-noded serve --readiness immediate &
+kleya-noded serve --readiness immediate --state-dir ~/.config/kleya/nodes &
+```
 
+`--state-dir` is where `kleya-noded` keeps its own files. Without it, it uses `/var/lib/kleya/nodes`, which only root can make. When both programs run, ask for the two values that you need to pair:
+
+```bash
 kleya daemon status         # prints endpoint=<64-HEX-ENDPOINT-ID>
 kleya daemon fingerprint    # prints the fingerprint
 ```
@@ -256,9 +260,25 @@ kleya node enroll my-mac \
   --node-kind macos
 ```
 
-`--node-kind` is `macos`, `container` or `bare-metal`, which is the default and right for any other Linux machine. (`aws-ec2` is for instances that `kleya launch` starts.) From then on `kleya connect my-mac`, `kleya node exec my-mac`, `kleya space attach work --node my-mac` and the other commands for Nodes work.
+`--node-kind` is `macos`, `container` or `bare-metal`, which is the default and right for any other Linux machine. (`aws-ec2` is for instances that `kleya launch` starts.) From then on `kleya connect my-mac`, `kleya node exec my-mac` and the other commands for Nodes work.
 
-**When the Node is ready.** `kleya-noded` does no work before its machine is ready. `--readiness` says how it finds out: `immediate` means at once, and `cloud-init` waits for the end of the first boot and checks that SSH is off. For a check of your own, use a file with `--config /etc/kleya/noded.json`:
+### A Space on your own machine
+
+`kleya space attach` can start `kleya-spaced` only on a Linux Node that has the systemd unit `kleya-spaced@<space>.service`, as Nodes in AWS do. On any other machine, install `kleya-spaced` (`--with nodes,spaces`) and start it there yourself, once for each Space:
+
+```bash
+kleya-spaced serve --space work &
+```
+
+Then attach the Space from your own machine:
+
+```bash
+kleya space attach work --node my-mac --ws agent-1
+```
+
+### When the Node is ready
+
+`kleya-noded` does no work before its machine is ready. `--readiness` says how it finds out: `immediate` means at once, and `cloud-init` waits for the end of the first boot and checks that SSH is off. For a check of your own, use a file with `--config /etc/kleya/noded.json`:
 
 ```json
 {

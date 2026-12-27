@@ -181,7 +181,7 @@ site=home policy_blocked_reads=0 cache_used_bytes=27262976 cache_limit_bytes=214
 
 `policy_blocked_reads` counts reads that failed while a rule with `never` excluded a connected source.
 
-## Namespace layout & four consistency slices
+## What is in a Space
 
 A Space has these folders. They differ in who can change them and in where the files go:
 
@@ -486,6 +486,8 @@ kleya space attach work --node dev --ws agent-1               # one workspace
 kleya space attach work --node dev --ws agent-1 --ws agent-2  # two; the first one is attached
 kleya space attach work --node dev --shared-write             # the whole Space
 ```
+
+On a machine of your own, [start `kleya-spaced` there first](nodes.md#a-space-on-your-own-machine).
 
 With `--shared-write`, the Node is not limited: everything that uses the Space there can change any workspace, and the [branches, tags, artifacts and `shared/`](#branches-that-all-hosts-share) of all hosts. A branch or file that is deleted there is deleted on every host. Give it only to a Node that needs it. Without it, the Node can read shared data but not change it, except for [claims](#claiming-tasks-in-sharedclaims). `kleya launch --space` and `kleya node harness --space` take one `--ws`, by default `main`, and `--shared-write`. `kleya space members work` shows what each host may change. Your own machine can always change everything: it has the root key.
 

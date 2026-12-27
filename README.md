@@ -106,7 +106,7 @@ kleya space mount work --ws main
 kleya --provider aws --region eu-west-1 launch --name worker --space work --ws agent-1
 ```
 
-**Give your agents the same tools.** Write a [Library](docs/library.md#quick-start) once, check it, and put it on the Node:
+**Give your agents the same tools.** Write a [Library](docs/library.md#quick-start) once, check it, and put it on a Node that runs:
 
 ```bash
 kleya library check team
