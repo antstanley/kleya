@@ -7,6 +7,7 @@ mod claude_code;
 mod codex;
 mod grok;
 mod launcher;
+mod omp;
 mod opencode;
 
 use super::{
@@ -14,6 +15,7 @@ use super::{
     literal::{self, Placeholders},
     names::{HarnessId, LibraryLabel, LibraryServerName},
     server::{split_plugin_cwd, Transport},
+    Note,
 };
 use crate::config_invalid;
 use kleya_core::{model::primitives::LIBRARY_RESERVED_NAME, Blake3Digest, Result};
@@ -108,6 +110,9 @@ pub struct ConfigTable {
     pub files: &'static [&'static str],
     /// Syntax.
     pub format: ConfigFormat,
+    /// Whether the harness ignores the whole file for a comment or a trailing comma. This is no
+    /// format of its own, because the record of a Node stores the format.
+    pub is_strict_json: bool,
     /// Keys that lead to the table.
     pub keys: &'static [&'static str],
     /// Entry of each server.
@@ -129,7 +134,9 @@ impl HarnessId {
     pub const fn skills_directory(self) -> &'static str {
         match self {
             Self::ClaudeCode => claude_code::SKILLS,
-            Self::Antigravity | Self::Codex | Self::Grok | Self::Opencode => SHARED_SKILLS,
+            Self::Antigravity | Self::Codex | Self::Grok | Self::Omp | Self::Opencode => {
+                SHARED_SKILLS
+            }
         }
     }
 
@@ -141,19 +148,21 @@ impl HarnessId {
             Self::ClaudeCode => claude_code::MCP_FILE,
             Self::Codex => codex::FILES[0],
             Self::Grok => grok::FILES[0],
+            Self::Omp => omp::FILES[0],
             Self::Opencode => opencode::FILES[0],
         }
     }
 
-    /// The environment variable that moves the user configuration of the harness.
+    /// The environment variables that move the user configuration of the harness.
     #[must_use]
-    pub const fn directory_variable(self) -> Option<&'static str> {
+    pub const fn directory_variables(self) -> &'static [&'static str] {
         match self {
-            Self::Antigravity => None,
-            Self::ClaudeCode => Some("CLAUDE_CONFIG_DIR"),
-            Self::Codex => Some("CODEX_HOME"),
-            Self::Grok => Some("GROK_HOME"),
-            Self::Opencode => Some("XDG_CONFIG_HOME"),
+            Self::Antigravity => &[],
+            Self::ClaudeCode => &["CLAUDE_CONFIG_DIR"],
+            Self::Codex => &["CODEX_HOME"],
+            Self::Grok => &["GROK_HOME"],
+            Self::Omp => omp::DIRECTORY_VARIABLES,
+            Self::Opencode => &["XDG_CONFIG_HOME"],
         }
     }
 }
@@ -165,6 +174,7 @@ pub fn config_names(path: &str) -> Option<&'static [&'static str]> {
         antigravity::FILES,
         codex::FILES,
         grok::FILES,
+        omp::FILES,
         opencode::FILES,
     ];
     all.into_iter().find(|files| files.contains(&path))
@@ -199,14 +209,7 @@ pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
     let mut rendered = Rendered::default();
     copy_skills(library, SHARED_SKILLS, &mut rendered);
     for harness in &index.harnesses {
-        let mut servers = BTreeMap::new();
-        for (name, entry) in &index.servers {
-            let harnesses = entry.server.harnesses.as_deref().unwrap_or_default();
-            if harnesses.contains(harness) {
-                let resolved = launcher::resolve(name, entry, library.digest(), paths)?;
-                servers.insert(name.clone(), resolved);
-            }
-        }
+        let servers = servers_of(library, *harness, paths)?;
         if *harness == HarnessId::ClaudeCode {
             copy_skills(library, claude_code::SKILLS, &mut rendered);
         }
@@ -218,11 +221,42 @@ pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
             HarnessId::ClaudeCode => claude_code::plugin(&servers, &mut rendered.files),
             HarnessId::Codex => rendered.tables.push(codex::table(&servers)),
             HarnessId::Grok => rendered.tables.push(grok::table(&servers)),
+            HarnessId::Omp => rendered.tables.push(omp::table(&servers)?),
             HarnessId::Opencode => rendered.tables.push(opencode::table(&servers)),
         }
     }
     debug_assert!(rendered.tables.len() <= index.harnesses.len());
     Ok(rendered)
+}
+
+/// The servers that `harness` gets.
+fn servers_of(
+    library: &Library,
+    harness: HarnessId,
+    paths: &NodePaths,
+) -> Result<BTreeMap<LibraryServerName, Resolved>> {
+    let mut servers = BTreeMap::new();
+    for (name, entry) in &library.index().servers {
+        let harnesses = entry.server.harnesses.as_deref().unwrap_or_default();
+        if harnesses.contains(&harness) {
+            let resolved = launcher::resolve(harness, name, entry, library.digest(), paths)?;
+            servers.insert(name.clone(), resolved);
+        }
+    }
+    debug_assert!(servers.len() <= library.index().servers.len());
+    Ok(servers)
+}
+
+/// What a harness may do with the servers of a Library that the operator does not expect.
+///
+/// # Errors
+///
+/// Returns [`kleya_core::Error::ConfigInvalid`] if a server cannot be expressed.
+pub fn notes(library: &Library) -> Result<Vec<Note>> {
+    // The directories of the Node are not known here. OMP looks at arguments with paths too.
+    let paths = NodePaths::new("/home/user", "/home/user/.local/state/kleya/nodes")?;
+    let servers = servers_of(library, HarnessId::Omp, &paths)?;
+    Ok(omp::notes(&omp::table(&servers)?))
 }
 
 /// Directories that the plugins of a Library need below the one for plugin data: one for each

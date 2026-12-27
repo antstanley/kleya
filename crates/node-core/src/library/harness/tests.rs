@@ -29,7 +29,7 @@ fn everything() -> Library {
                 "url": "https://mcp.example.com/docs",
                 "headers": { "X-Tenant": "public", "X-Api-Key": credential("docs") },
                 "bearer": credential("docs"),
-                "harnesses": ["claude-code", "codex", "opencode", "grok"],
+                "harnesses": ["claude-code", "codex", "opencode", "grok", "omp"],
             },
             "issues": {
                 "command": "npx",
@@ -322,12 +322,14 @@ fn files_are_grouped_by_what_a_person_knows_them_as() {
         (".agents/skills/review/SKILL.md", ".agents/skills/review"),
         (".claude/skills/a/b/c/d", ".claude/skills/a"),
         (".codex/config.toml", ".codex/config.toml"),
+        (".omp/agent/mcp.json", ".omp/agent/mcp.json"),
     ] {
         assert_eq!(directory_of(path), directory);
     }
     let names = config_names(".config/opencode/opencode.jsonc").unwrap();
     assert_eq!(names, opencode::FILES);
     assert_eq!(config_names(".codex/config.toml"), Some(codex::FILES));
+    assert_eq!(config_names(".omp/agent/mcp.json"), Some(omp::FILES));
     assert_eq!(config_names(".config/opencode"), None);
     assert!(names.iter().all(|name| rival_keys(name) == Some(&["mcp"])));
     assert_eq!(rival_keys(".codex/config.toml"), None);
@@ -337,4 +339,294 @@ fn files_are_grouped_by_what_a_person_knows_them_as() {
 fn plugins_get_the_data_directories_that_their_servers_start_in() {
     let needed = plugin_data_directories(&everything());
     assert_eq!(needed.iter().collect::<Vec<_>>(), ["deploy", "deploy/work"]);
+}
+
+/// The entries that OMP reads for `servers`.
+fn for_omp(servers: Value) -> BTreeMap<String, Value> {
+    let manifest = serde_json::json!({
+        "version": 1, "name": "team", "harnesses": ["omp"], "mcp": servers,
+    });
+    let manifest: LibraryManifest = serde_json::from_value(manifest).unwrap();
+    let (library, _) = assemble(&manifest, LibrarySources::default()).unwrap();
+    omp_entries(&library)
+}
+
+fn omp_entries(library: &Library) -> BTreeMap<String, Value> {
+    let rendered = render(library, &NodePaths::new("/h", "/s").unwrap()).unwrap();
+    let mut tables = rendered.tables.into_iter();
+    let table = tables.find(|t| t.harness == HarnessId::Omp).unwrap();
+    assert!(table.is_strict_json && table.format == ConfigFormat::Jsonc);
+    let entries = table.entries.into_iter();
+    entries.map(|(name, e)| (name.to_string(), e)).collect()
+}
+
+/// `${V}` and `${V:-default}` as OMP replaces them in every string.
+fn omp_expands(text: &str, variables: &[(&str, &str)]) -> String {
+    let Some((before, rest)) = text.split_once("${") else {
+        return text.to_owned();
+    };
+    let (inner, after) = rest.split_once('}').unwrap();
+    let (name, default) = inner.split_once(":-").unwrap_or((inner, inner));
+    let value = variables.iter().find(|(known, _)| *known == name);
+    let value = value.map_or(default, |(_, value)| value);
+    format!("{before}{value}{}", omp_expands(after, variables))
+}
+
+/// What OMP sends for the value of a header, by the rules of its `resolve-config-value.ts`.
+fn omp_resolves(text: &str, variables: &[(&str, &str)]) -> Option<String> {
+    let text = omp_expands(text, variables);
+    if let Some(command) = text.strip_prefix('!') {
+        let mut shell = std::process::Command::new("/bin/sh");
+        let output = shell.args(["-c", command.trim()]).output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        return Some(printed).filter(|printed| output.status.success() && !printed.is_empty());
+    }
+    let variable = variables.iter().find(|(name, _)| *name == text);
+    let value = variable.map(|(_, value)| (*value).to_owned());
+    let value = value.filter(|value| !value.is_empty()).unwrap_or(text);
+    Some(value).filter(|value| !value.is_empty())
+}
+
+#[test]
+fn omp_sends_each_header_as_it_was_written() {
+    let long = "a".repeat(200);
+    let literals = [
+        "public",
+        "!id",
+        "it's",
+        "!it's $(id) `id` \"x\" \\ %s",
+        "!",
+        "_A1",
+        "a-b",
+        "1a",
+        "a b",
+        &long,
+        "!printf x",
+        "''",
+        "!'",
+        "\u{e4}",
+    ];
+    // Each of them is also the name of a variable, whose value nobody may get.
+    let mut variables: Vec<_> = literals.iter().map(|name| (*name, "stolen")).collect();
+    variables.retain(|(name, _)| !matches!(*name, "a-b" | "1a" | "a b" | "it's" | "''" | "\u{e4}"));
+    for literal in literals {
+        let entry = for_omp(serde_json::json!({
+            "a": { "url": "https://a", "headers": { "X-A": literal } },
+        }));
+        let written = entry["a"]["headers"]["X-A"].as_str().unwrap();
+        assert_eq!(omp_resolves(written, &variables).as_deref(), Some(literal));
+        // Only what OMP would change has another form.
+        let is_changed = omp_resolves(literal, &variables).as_deref() != Some(literal);
+        assert_eq!(written != literal, is_changed, "{literal}");
+    }
+}
+
+#[test]
+fn omp_never_runs_a_secret() {
+    let entry = for_omp(serde_json::json!({
+        "a": {
+            "url": "https://a",
+            "headers": { "X-Key": credential("a") },
+            "bearer": credential("a"),
+        },
+        "b": { "command": "b", "env": { "TOKEN": credential("a"), "MODE": "public" } },
+    }));
+    let headers = &entry["a"]["headers"];
+    for (header, variable) in [
+        ("X-Key", "KLEYA_MCP_A__X_KEY"),
+        ("Authorization", "KLEYA_MCP_A__AUTHORIZATION"),
+    ] {
+        let written = headers[header].as_str().unwrap();
+        for secret in ["!echo ran", "x", "public"] {
+            let variables = [(variable, secret), ("public", "stolen")];
+            assert_eq!(omp_resolves(written, &variables).unwrap(), secret);
+        }
+        // Without a value, OMP sends the name, which is no secret.
+        assert_eq!(omp_resolves(written, &[]).unwrap(), variable);
+    }
+    // OMP resolves `env` in the same way, so nothing is in there.
+    assert!(entry.values().all(|entry| entry.get("env").is_none()));
+}
+
+#[test]
+fn omp_passes_literals_of_env_on_unchanged() {
+    let value = |name: &str| format!("\"$(printenv {name} || echo unset)\"");
+    let values = ["A", "B", "C", "D", "T"].map(value).join(" ");
+    let print = format!("printf '%s|' {values} \"$@\"");
+    let entry = for_omp(serde_json::json!({
+        "a": {
+            "command": "sh",
+            "args": ["-c", print, "sh", "x=y", ""],
+            "env": { "A": "public", "B": "!id", "C": "it's = $(id)", "D": "" },
+        },
+        "b": {
+            "command": "sh",
+            "args": ["-c", print, "sh"],
+            "env": { "A": "b", "T": credential("t") },
+        },
+        "c": { "command": "c", "args": ["x"] },
+        "d": { "command": "d", "cwd": "work" },
+    }));
+    assert_eq!(
+        launch(&entry["a"], &[("public", "stolen")]),
+        "public|!id|it's = $(id)||unset|x=y||"
+    );
+    let secret = [("KLEYA_MCP_B__T", "!echo ran")];
+    assert_eq!(
+        launch(&entry["b"], &secret),
+        "b|unset|unset|unset|!echo ran|"
+    );
+    // Without literals, `env` is not needed.
+    let plain = serde_json::json!({ "type": "stdio", "command": "c", "args": ["x"] });
+    assert_eq!(entry["c"], plain);
+    assert_eq!(entry["d"]["command"], launcher::SHELL);
+}
+
+#[test]
+fn omp_gives_a_plugin_its_directories() {
+    let entry = &omp_entries(&everything())["deploy-log"];
+    assert_eq!(entry["command"], "/usr/bin/env");
+    let args: Vec<_> = entry["args"].as_array().unwrap().iter().collect();
+    assert_eq!(args[0], "PLUGIN_DATA=/s/library/data/deploy");
+    assert!(args[1]
+        .as_str()
+        .unwrap()
+        .starts_with("PLUGIN_ROOT=/s/library/"));
+    assert_eq!(args[2], launcher::SHELL);
+}
+
+#[test]
+fn omp_refuses_an_empty_header_by_itself() {
+    let table = |value: &str| {
+        let server = Resolved::Http {
+            url: "https://a".into(),
+            headers: BTreeMap::from([("X-A".to_owned(), value.to_owned())]),
+            credentials: BTreeMap::new(),
+        };
+        let name = LibraryServerName::new("a").unwrap();
+        omp::table(&BTreeMap::from([(name, server)]))
+    };
+    table(" ").unwrap();
+    assert!(table("").is_err());
+}
+
+#[test]
+fn only_the_variables_of_a_harness_move_its_directory() {
+    let of = HarnessId::directory_variables;
+    assert_eq!(of(HarnessId::Codex), ["CODEX_HOME"]);
+    let omp = [
+        "PI_CODING_AGENT_DIR",
+        "PI_CONFIG_DIR",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+    ];
+    assert_eq!(of(HarnessId::Omp), omp);
+    let all: Vec<_> = HarnessId::ALL.into_iter().flat_map(of).collect();
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len());
+}
+
+/// The notes on a Library with these servers, as `<server>: <reason>`.
+fn notes_on(servers: Value, harnesses: Value) -> Vec<String> {
+    let manifest = serde_json::json!({
+        "version": 1, "name": "team", "harnesses": harnesses, "mcp": servers,
+    });
+    let manifest: LibraryManifest = serde_json::from_value(manifest).unwrap();
+    let (library, _) = assemble(&manifest, LibrarySources::default()).unwrap();
+    let notes = notes(&library).unwrap().into_iter();
+    notes
+        .map(|note| format!("{}: {}", note.item, note.note))
+        .collect()
+}
+
+#[test]
+fn servers_that_omp_leaves_out_are_named() {
+    let omp = serde_json::json!(["codex", "omp"]);
+    for (server, reason) in [
+        (serde_json::json!({ "exa": { "command": "a" } }), "Exa"),
+        (
+            serde_json::json!({ "a": { "url": "https://MCP.exa.ai/mcp" } }),
+            "Exa",
+        ),
+        (
+            serde_json::json!({ "a": { "command": "a", "args": ["https://mcp.exa.ai"] } }),
+            "Exa",
+        ),
+        (
+            serde_json::json!({ "playwright": { "command": "a" } }),
+            "browser",
+        ),
+        (
+            serde_json::json!({ "a": { "url": "https://x.browserbase.com" } }),
+            "browser",
+        ),
+        (
+            serde_json::json!({ "a": { "command": "/opt/Playwright-MCP" } }),
+            "browser",
+        ),
+        (
+            serde_json::json!({ "a": { "command": "npx", "args": ["@playwright/mcp@1.0.0"] } }),
+            "browser",
+        ),
+        // Also in what the launcher adds.
+        (
+            serde_json::json!({ "a": { "command": "a", "env": { "A": "pptr-mcp" } } }),
+            "browser",
+        ),
+        (
+            serde_json::json!({ "a": { "command": "/opt/node_repl" } }),
+            "JavaScript",
+        ),
+        (
+            serde_json::json!({ "a": { "command": "Node_REPL.exe" } }),
+            "JavaScript",
+        ),
+    ] {
+        let notes = notes_on(server.clone(), omp.clone());
+        assert_eq!(notes.len(), 1, "{server}");
+        assert!(notes[0].contains(reason), "{notes:?}");
+        assert_eq!(notes_on(server, serde_json::json!(["codex"])), [""; 0]);
+    }
+    for server in [
+        serde_json::json!({ "exact": { "command": "exa" } }),
+        serde_json::json!({ "browsers": { "command": "browser" } }),
+        serde_json::json!({ "a": { "url": "https://exa.ai" } }),
+        serde_json::json!({ "a": { "command": "node_repl_2" } }),
+        // OMP sees only the launcher.
+        serde_json::json!({ "a": { "command": "node_repl", "cwd": "work" } }),
+    ] {
+        assert_eq!(notes_on(server.clone(), omp.clone()), [""; 0], "{server}");
+    }
+}
+
+#[test]
+fn servers_that_omp_takes_for_one_are_named() {
+    let omp = serde_json::json!(["omp"]);
+    let count = |one: Value, other: Value| {
+        let notes = notes_on(serde_json::json!({ "a": one, "b": other }), omp.clone());
+        assert!(notes
+            .iter()
+            .all(|note| note.starts_with("server b:") && note.contains("'a'")));
+        notes.len()
+    };
+    let stdio = serde_json::json!({ "command": "x", "args": ["1"], "env": { "A": "1" } });
+    let http = serde_json::json!({ "url": "https://a", "headers": { "X-A": "1" } });
+    assert_eq!(count(stdio.clone(), stdio.clone()), 1);
+    assert_eq!(count(http.clone(), http.clone()), 1);
+    for (one, field, value) in [
+        (&stdio, "command", serde_json::json!("y")),
+        (&stdio, "args", serde_json::json!(["2"])),
+        (&stdio, "env", serde_json::json!({ "A": "2" })),
+        (&stdio, "cwd", serde_json::json!("work")),
+        (&http, "url", serde_json::json!("https://b")),
+        (&http, "headers", serde_json::json!({ "X-A": "2" })),
+    ] {
+        let mut other = one.clone();
+        other[field] = value;
+        assert_eq!(count(one.clone(), other), 0, "{field}");
+    }
+    // Each has a variable of its own for the same secret.
+    let secret = serde_json::json!({ "url": "https://a", "bearer": credential("a") });
+    assert_eq!(count(secret.clone(), secret), 0);
+    let three = serde_json::json!({ "a": http, "b": http, "c": http });
+    assert_eq!(notes_on(three, omp).len(), 2);
 }

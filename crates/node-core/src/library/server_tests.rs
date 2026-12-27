@@ -272,6 +272,25 @@ fn antigravity_gets_no_credential_in_a_header() {
 }
 
 #[test]
+fn omp_gets_no_empty_header() {
+    let mut server = json!({ "url": "https://a", "headers": { "X-A": "1", "X-B": "" } });
+    let refused = own(server.clone()).unwrap_err().to_string();
+    assert!(
+        refused.contains("omp leaves out the header 'X-B'"),
+        "{refused}"
+    );
+    server["harnesses"] = json!(["omp"]);
+    assert!(own(server.clone()).is_err());
+    assert!(of_plugin(server.clone()).is_err());
+    server["harnesses"] = json!(["codex", "antigravity"]);
+    own(server.clone()).unwrap();
+    server["harnesses"] = json!(["omp"]);
+    server["headers"] = json!({ "X-A": " ", "X-B": token() });
+    own(server).unwrap();
+    own(json!({ "command": "a", "env": { "A": "" } })).unwrap();
+}
+
+#[test]
 fn a_program_is_pinned_or_floating() {
     let mut server = json!({ "command": "npx", "args": ["-y", "a"] });
     assert!(own(server.clone()).is_err());

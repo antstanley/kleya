@@ -1,0 +1,193 @@
+//! Rules that hold for one harness only, and hosts with different releases of Kleya.
+
+use super::*;
+
+/// Harnesses that the release before OMP knew.
+const BEFORE: [&str; 5] = ["antigravity", "claude-code", "codex", "grok", "opencode"];
+const TEXT: &str =
+    "{\n  \"theme\": 1,\n  \"mcpServers\": { \"mine\": { \"command\": \"a\" } }\n}\n";
+const ENTRY: &str = ".omp/agent/mcp.json#mcpServers.docs";
+
+#[allow(clippy::needless_pass_by_value)] // Called with `json!`.
+fn docs_for(harnesses: Value) -> Library {
+    let servers = json!({ "docs": { "url": "https://example.com/1" } });
+    library_for(harnesses, "team", &[("review", "one")], servers)
+}
+
+fn every() -> Library {
+    docs_for(json!(HarnessId::ALL))
+}
+
+fn omp() -> Library {
+    docs_for(json!(["omp"]))
+}
+
+fn is_strict(node: &Node, path: &str) -> bool {
+    serde_json::from_str::<Value>(&node.read(path)).is_ok()
+}
+
+#[test]
+fn a_file_that_omp_would_ignore_is_refused_for_an_attach() {
+    for text in [
+        "{\n  // mine\n  \"mcpServers\": {}\n}\n",
+        "{ \"mcpServers\": {}, }",
+        "{ \"mcpServers\": { \"mine\": { \"args\": [1,] } } }",
+        "// mine\n",
+        "\u{feff}{}",
+    ] {
+        for options in [Options::default(), FORCE, DRY_RUN] {
+            let node = Node::new();
+            node.write(OMP, text);
+            let report = checked(node.try_attach(&omp(), options).unwrap());
+            assert_eq!(report.outcome, LibraryOutcome::Refused, "{text}");
+            assert_eq!(states(&report)[0], (OMP, State::Conflict));
+            assert_eq!(report.items[0].cause, Some(LibraryCause::Syntax));
+            assert_eq!(node.read(OMP), text);
+        }
+        // It does not matter for a Library without OMP.
+        let node = Node::new();
+        node.write(OMP, text);
+        let changed = node.attach(&docs_for(json!(["codex"])));
+        assert_eq!(changed.outcome, LibraryOutcome::Changed);
+    }
+}
+
+#[test]
+fn what_omp_reads_stays_strict() {
+    for text in [
+        TEXT,
+        "",
+        " \n",
+        "{}",
+        "{\"mcpServers\":{\"mine\":{\"url\":\"u\"}}}",
+        "{ }\r\n",
+    ] {
+        let node = Node::new();
+        node.write(OMP, text);
+        node.attach(&omp());
+        assert!(is_strict(&node, OMP), "{}", node.read(OMP));
+        assert_eq!(node.status().items, []);
+        node.detach(Options::default());
+        assert!(text.trim().is_empty() || is_strict(&node, OMP), "{text}");
+    }
+    let node = Node::new();
+    node.write(OMP, TEXT);
+    node.attach(&omp());
+    node.detach(Options::default());
+    let value = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    assert_eq!(value(&node.read(OMP)), value(TEXT));
+}
+
+#[test]
+fn a_comment_that_comes_later_stops_only_an_attach() {
+    let node = Node::new();
+    node.write(OMP, TEXT);
+    node.attach(&omp());
+    let text = node.read(OMP);
+    node.write(OMP, &text.replacen('{', "{ // mine", 1));
+    let status = node.status();
+    assert_eq!((status.items.len(), status.stale), (0, false));
+    for library in [omp(), every()] {
+        let report = checked(node.try_attach(&library, FORCE).unwrap());
+        assert_eq!(report.items[0].cause, Some(LibraryCause::Syntax));
+    }
+    // A Library that leaves OMP out takes the entry away.
+    node.attach(&docs_for(json!(["codex"])));
+    let text = node.read(OMP);
+    assert!(
+        text.contains("// mine") && !text.contains("example.com"),
+        "{text}"
+    );
+
+    let node = Node::new();
+    node.attach(&omp());
+    let text = node.read(OMP);
+    node.write(OMP, &format!("// mine\n{text}"));
+    let removed = node.detach(Options::default());
+    assert_eq!(removed.outcome, LibraryOutcome::Changed);
+    assert!(node.read(OMP).starts_with("// mine"));
+    assert!(!node.read(OMP).contains("example.com"));
+}
+
+#[test]
+fn each_variable_conflicts_only_with_its_harness() {
+    let mut count = 0;
+    for harness in HarnessId::ALL {
+        for name in harness.directory_variables() {
+            count += 1;
+            let text = json!({ "version": 1, "env": { *name: "x" } }).to_string();
+            let machine = RemoteMachine::parse(text.as_bytes()).unwrap();
+            let mut node = Node::new();
+            node.machine = machine.clone();
+            let others: Vec<_> = HarnessId::ALL
+                .into_iter()
+                .filter(|h| *h != harness)
+                .collect();
+            let without = docs_for(json!(others));
+            assert_eq!(node.attach(&without).outcome, LibraryOutcome::Changed);
+            node.with(|store| store.check_machine(&machine)).unwrap();
+
+            let report = node.attach(&docs_for(json!([harness])));
+            assert_eq!(report.outcome, LibraryOutcome::Refused, "{name}");
+            assert_eq!(states(&report)[0].0, *name);
+            assert_eq!(report.items[0].cause, Some(LibraryCause::Machine));
+            node.machine = RemoteMachine::parse(b"{\"version\":1}").unwrap();
+            node.attach(&docs_for(json!([harness])));
+            let refused = node.with(|store| store.check_machine(&machine));
+            assert!(refused.unwrap_err().to_string().contains(name), "{name}");
+        }
+    }
+    assert!(count >= 8, "{count}");
+}
+
+#[test]
+fn a_library_of_an_earlier_release_stays_until_the_next_attach() {
+    // The index names every harness, so both releases pack the same directory differently.
+    let (before, now) = (docs_for(json!(BEFORE)), every());
+    assert_ne!(before.digest(), now.digest());
+    let node = Node::with_settings();
+    let settings = node.snapshot();
+    node.attach(&before);
+    let attached = node.snapshot();
+    let status = node.status();
+    // The digest alone tells the operator that it is outdated. The Node finds nothing wrong.
+    assert_eq!(
+        (status.digest.as_ref(), status.stale),
+        (Some(before.digest()), false)
+    );
+    assert_eq!((status.items.len(), node.snapshot()), (0, attached.clone()));
+
+    let updated = node.attach(&now);
+    let added = states(&updated);
+    assert!(added.contains(&(ENTRY, State::Create)), "{added:?}");
+    assert!(
+        added.iter().all(|(_, state)| *state == State::Create),
+        "{added:?}"
+    );
+    assert_eq!(node.status().digest.as_ref(), Some(now.digest()));
+
+    // A machine with the earlier release takes the new files away and nothing else.
+    let reverted = node.attach(&before);
+    let removed = states(&reverted);
+    assert!(removed.contains(&(ENTRY, State::Remove)), "{removed:?}");
+    assert!(
+        removed.iter().all(|(_, state)| *state == State::Remove),
+        "{removed:?}"
+    );
+    assert_eq!(node.snapshot(), attached);
+    node.detach(Options::default());
+    assert_eq!(node.snapshot(), settings);
+}
+
+#[test]
+fn the_record_keeps_a_form_that_an_earlier_release_reads() {
+    let node = Node::new();
+    node.attach(&every());
+    let text = fs::read_to_string(node.state().join("library.json")).unwrap();
+    let record: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(record["version"], 1);
+    let config = record["configs"][OMP].as_object().unwrap();
+    let fields: Vec<_> = config.keys().map(String::as_str).collect();
+    assert_eq!(fields, ["created", "entries", "format", "kept", "keys"]);
+    assert_eq!(config["format"], "jsonc");
+}

@@ -12,7 +12,7 @@ use super::{
 use kleya_core::{Error, Result};
 use node_core::{
     library::{
-        config::{ConfigFile, Edited, Entry, Fields},
+        config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
         harness::{config_names, rival_keys, ConfigTable, FileSource, Rendered},
         limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
         HarnessId, Library, LibraryCause, LibraryServerName,
@@ -164,6 +164,10 @@ fn config_record(
         Ok(depth) => depth,
         Err(cause) => return Ok(Err(cause)),
     };
+    // Only here, so that a comment that somebody adds later stops neither `status` nor `detach`.
+    if table.is_strict_json && !bytes.as_deref().is_none_or(is_strict_json) {
+        return Ok(Err(LibraryCause::Syntax));
+    }
     Ok(Ok(ConfigRecord {
         format: table.format,
         keys: table.keys.iter().map(|key| (*key).to_owned()).collect(),
@@ -326,7 +330,7 @@ pub fn moved<'a>(
 ) -> impl Iterator<Item = &'static str> + 'a {
     let variables = harnesses
         .iter()
-        .filter_map(|harness| harness.directory_variable());
+        .flat_map(|harness| harness.directory_variables().iter().copied());
     let all = ["HOME"].into_iter().chain(variables);
     all.filter(|name| machine.env.contains_key(*name))
 }

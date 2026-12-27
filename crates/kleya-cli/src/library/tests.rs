@@ -250,7 +250,7 @@ fn the_json_says_what_a_library_contains() {
                   bearer = { credential = \"docs\" }\n";
     write(root.path(), "library.toml", &format!("{MANIFEST}{server}"));
     let (library, notes) = check(root.path()).unwrap();
-    let data = serde_json::to_value(show::LibraryCheck::new(&library, notes)).unwrap();
+    let data = serde_json::to_value(show::LibraryCheck::new(&library, notes).unwrap()).unwrap();
     assert_eq!(data["name"], "team");
     assert_eq!(data["digest"], library.digest().as_str());
     assert_eq!(data["size"], library.bundle().len());
