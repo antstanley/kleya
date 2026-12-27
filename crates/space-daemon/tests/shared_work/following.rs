@@ -117,7 +117,7 @@ async fn contributions_that_cannot_be_applied_are_not_hidden_by_the_shared_data(
     a.attach("agent-1", false).await;
     a.sh(GIT_REPOSITORY).await;
     a.publish("agent-1").await;
-    let look = || async {
+    let after_a_pass = || async {
         Box::pin(b.daemon.daemon().apply_contributions()).await;
         Box::pin(b.daemon.daemon().publish_shared()).await.unwrap();
         b.shared().await
@@ -128,7 +128,7 @@ async fn contributions_that_cannot_be_applied_are_not_hidden_by_the_shared_data(
         None,
         "one of two is there"
     );
-    assert_eq!(look().await.last_applied_at, Some(T0));
+    assert_eq!(after_a_pass().await.last_applied_at, Some(T0));
 
     let lock = "repo/.git/refs/remotes/space/agent-1/main.lock";
     b.sh(&format!("mkdir -p $(dirname {lock}); : > {lock}"))
@@ -136,14 +136,14 @@ async fn contributions_that_cannot_be_applied_are_not_hidden_by_the_shared_data(
     a.sh(COMMIT_TWO).await;
     a.publish("agent-1").await;
     lab.clock.advance(400);
-    let shared = look().await;
+    let shared = after_a_pass().await;
     assert!(shared.last_error.is_some(), "{shared:?}");
     assert_eq!(shared.last_applied_at, Some(T0), "{shared:?}");
 
     b.sh(&format!("rm {lock}")).await;
     a.sh("git -C repo/.git branch side main").await;
     a.publish("agent-1").await;
-    let shared = look().await;
+    let shared = after_a_pass().await;
     assert_eq!(shared.last_error, None);
     assert_eq!(shared.last_applied_at, Some(T0 + 400));
     a.stop().await;

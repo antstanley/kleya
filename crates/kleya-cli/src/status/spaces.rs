@@ -21,6 +21,8 @@ use space_core::{
 
 /// The parts of a daemon's `Status` that are looked at.
 #[derive(Debug, Clone, Default)]
+// Each is a fact of its own, and they occur in every combination.
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct SpaceFacts {
     /// Whether the daemon runs. Without it there is only a store that was kept.
     pub(super) is_running: bool,
