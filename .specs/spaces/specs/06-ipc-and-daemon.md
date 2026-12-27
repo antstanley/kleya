@@ -15,7 +15,8 @@ kleya space init <name> --bucket <bucket> [--prefix <prefix>] [--endpoint-url <u
                  [--key-store macos-keychain|windows-credential-manager|op|file] [--key-selector <sel>]
                  [--vcs git|jj|both] [--cache-max-gib <n>] [--no-commit-signing]
                  [--author-name <name> --author-email <email>]
-kleya space mount <name> [--mountpoint <path>] [--ws <ws>] [--lease-mode strict|optimistic] [--site <label>]
+kleya space mount <name> [--mountpoint <path>] [--ws <ws>] [--copy] [--lease-mode strict|optimistic]
+                  [--site <label>]
 kleya space unmount <name> [--force] [--offline] [--discard [--yes]]
 kleya space status <name> [--json]
 kleya space ws attach <name> <ws> [--lease-mode strict|optimistic] [--takeover]
@@ -23,7 +24,7 @@ kleya space ws flush <name> <ws>
 kleya space ws release <name> <ws>
 kleya space ws list <name> [--json]
 kleya space attach <name> --node <handle> (--ws <ws>... | --shared-write [--ws <ws>])
-                   [--mountpoint <path> | --no-mount] [--lease-mode strict|optimistic]
+                   [--mountpoint <path> | --no-mount] [--copy] [--lease-mode strict|optimistic]
                    [--grant-ttl-hours <hours>] [--site <label>]
 kleya space store move <name> [--json]
 kleya space scratch <path|clean> <name>
@@ -102,7 +103,7 @@ Without `--author-name` and `--author-email`, `init` takes `user.name` and `user
 
 A manifest that is there but cannot be read or does not verify fails the attach.
 
-**Default lease mode.** `kleya space mount` defaults to `optimistic`: it runs on an operator's own machine, which may sleep or lose its network, and it keeps its workspace writable while offline. `kleya space attach --node` and `kleya launch --space` default to `strict`, because a Node that loses its network is usually about to be replaced. `kleya node harness --space` has no `--lease-mode`: it leaves a workspace that the Node holds in its mode, and attaches any other as `strict`. `kleya space ws attach` without `--lease-mode` uses the mode with which the Space was last mounted or attached on that host, and `strict` if there was none. `--lease-mode` overrides each default, for example `optimistic` for a Node with an unreliable connection. The daemon applies a new mode at once, and the next flush records it in the lease. What the modes mean is in [Lease heartbeats and offline limits](05-loopback-nfs-and-recovery.md#lease-heartbeats-and-offline-limits).
+**Default lease mode.** `kleya space mount` defaults to `optimistic`, or with `--copy` to `strict`: it runs on an operator's own machine, which may sleep or lose its network, and it keeps its workspace writable while offline. `kleya space attach --node` and `kleya launch --space` default to `strict`, because a Node that loses its network is usually about to be replaced. `kleya node harness --space` has no `--lease-mode`: it leaves a workspace that the Node holds in its mode, and attaches any other as `strict`. `kleya space ws attach` without `--lease-mode` uses the mode with which the Space was last mounted or attached on that host, and `strict` if there was none. `--lease-mode` overrides each default, for example `optimistic` for a Node with an unreliable connection. The daemon applies a new mode at once, and the next flush records it in the lease. What the modes mean is in [Lease heartbeats and offline limits](05-loopback-nfs-and-recovery.md#lease-heartbeats-and-offline-limits).
 
 **`--shared-write`** signs a grant for the whole Space, which includes the [shared slices](02-namespace-and-vcs.md#shared-slices): branches, tags, `jj` operations, `artifacts/` and `shared/`. Without it, the grant is limited to the workspaces named with `--ws` ([What a grant for a Node allows](04-mesh-and-credentials.md#what-a-grant-for-a-node-allows)). `kleya space members` shows `shared-write` for a member with an unlimited writer grant, and `kleya space status` shows it for this host.
 
@@ -131,7 +132,7 @@ to move it there:      kleya space store move work
 to leave it there:     set spaces.work.store_dir to '/Users/me/.config/kleya/spaces'
 ```
 
-The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is attached without a mount or suspended, the message says so, and gives the commands to [unmount it first](05-loopback-nfs-and-recovery.md#moving-the-local-store). If it is mounted, `mount` only renews the grant: it says `The Space stays mounted with it, and only its grant is renewed.` in place of the second sentence, gives the same commands, and goes on. `unmount` compares nothing, so a Space can always be unmounted.
+The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is attached without a mount or suspended, the message says so, and gives the commands to [unmount it first](05-loopback-nfs-and-recovery.md#moving-the-local-store). If it is mounted, `mount` only renews the grant: it says `The Space stays mounted with it, and only its grant is renewed.` in place of the second sentence, gives the same commands, and goes on. For `mount --copy` of a [local copy](#local-copies) it says `The local copy goes on with it, and only its grant is renewed.` `unmount` compares nothing, so a Space can always be unmounted.
 
 **A new store.** If there was no store before the attach, `mount` says on stderr where it was made once the Space is mounted, with the volume, so that a mistyped path or a disk that is not connected is noticed. It asks nothing. The second line is printed only if no place was recorded for the Space on this host before:
 
@@ -188,7 +189,7 @@ Repeating the command after any of these is safe. After an interruption the copy
 
 `kleya space attach --node` and `kleya launch --space` go by the record of the Node. If its configuration was changed and nothing was moved, they go on with the store that counts, and only `kleya space status` on the Node shows the difference. What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket. The place is then missing, and `kleya space unmount <name> --discard` on the Node gives it up.
 
-**`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
+**`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. The same holds for `mount` once the attach was sent, `ws attach`, `ws release`, `unmount` and `daemon stop`, which can wait for a flush, and on a [local copy](#local-copies) for passes: the daemon carries out what it was asked for, and stderr says so. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
 
 **`ws release`** stores the workspace with its [contribution](02-namespace-and-vcs.md#contributions) first, and fails if it cannot. It then warns if `repo/` is still unpublished, and names what the next host will not have, such as a stash.
 
@@ -285,6 +286,30 @@ A quarantine counts as restored once a restore on the same host, to any workspac
 
 ---
 
+## Local copies
+
+What a [local copy](08-local-copy.md) changes for each command. The help does not show `--copy`, and a copy is for tests [so far](08-local-copy.md#assumptions-and-open-questions):
+
+| Command | On a copy |
+|---|---|
+| `mount --copy` | Needs `--ws`, and signs a grant for that workspace only. It shows the progress on stderr and prints `copied space '<name>' to <path>` when the files are there. An interrupt ends only the wait, with exit `130`. If copying fails, it exits `74` with the reason |
+| `attach --node --copy` | The same, with a grant for the workspaces in `--ws`. `--mountpoint` names the directory. `--shared-write` and `--no-mount` are refused (`2`) |
+| `mount`, `attach` without `--copy` | Refused with exit `2` while the Space is a copy |
+| `status` | A line `copy path=<path> state=<state> copying=<workspaces> failed=<workspaces> files=<n> bytes=<n> last_pass=<time> pass_ms=<n> problems=<n> last_error=<error>`, and one line `copy-problem reason=<reason> path=<path>` for each that is named. Without a daemon, `state=left` and the path come from `copy.json`. `--json` has them as `copy` ([`LocalCopyStatus`](canonical-types.schema.json)). `mounted` is false |
+| `ws attach` | Copies one more workspace in, and ends when it is there. The workspace must be one of the grant |
+| `ws flush` | Runs a pass and flushes, with [this promise](08-local-copy.md#what-ws-flush-promises) |
+| `ws release`, `unmount`, `daemon stop` | [End the copy](08-local-copy.md#the-end), or that of the workspace, and delete its files |
+| `store move` | Refused with exit `2` while the Space is a copy, with the [commands](08-local-copy.md#restarts) that move the store |
+| `unmount --discard` | Deletes the files too. The question says so and names the directory |
+| `ws list`, `verify-commit`, `sign-commit`, `creds`, `artifact list`, `quarantine list`, `quarantine delete` | The same |
+| `exec` | Is watched in the same way |
+| `artifact publish`, `artifact get`, `quarantine restore`, `scratch` | Exit `2` and say that they need a host with a mount |
+| `gc`, `recover`, `members`, `revoke`, `rotate-keys` | Do not use a mount |
+
+`kleya` sends `copy` in `attach-grant` only if it is true, and only to a daemon whose `EnrollInfo` has `mount_support`. An earlier one does not know the field, so `--copy` then fails with `ConfigInvalid` and names the command that updates it.
+
+---
+
 ## Daemon lifecycle and unmounted worker mode
 
 - **Mounted per-Space daemon (`kleya-spaced`):** `kleya space mount` starts one per-Space `kleya-spaced` process (`kleya-spaced serve --space <name>`, or `kleya-spaced@<space>.service` on Linux Nodes, which [`kleyad` starts](../../core/specs/04-supervision-and-updates.md#rights-to-control-units)) acquiring a non-blocking exclusive `0600` flock on `<state_dir>/<space>/lock` (`<state_dir>` is `~/.config/kleya/spaces`, and without `HOME` an error; `/var/lib/kleya/spaces` with `--system-node`, or `--state-dir`, which is for tests; the [place of the store](05-loopback-nfs-and-recovery.md#place-of-the-local-store) is recorded in it) before opening the owner-only NFSv3 endpoint described in [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md#mount-access-control) when a mountpoint is requested, and `<run>/caps/spaces/<space>.sock` (`0600`, bounded to 64 concurrent IPC connections), and registering `capability = "spaces"`, `instance = <space>`, `alpn = "kleya/space/1"`, `route_key = blake3::derive_key("kleya/space-route/1", space_id.as_bytes())`, and `auth_policy = "capability-e2e"` with local `kleyad`. Initial key and grant delivery completes via `SpaceIpcRequest::EnrollInfo` and `SpaceIpcRequest::AttachGrant` (either locally from `kleya space mount` or forwarded through `kleyad`'s `CoreFrame::CapabilityControl` from `kleya space attach --node`), while a background expiry watcher immediately zeroizes `AttachSubkeys`, active credentials, commit-signing keys, and the ML-KEM-768 key pair (which it replaces) when `SpaceGrant.expires_at` passes, then unmounts and suspends the Space as described in [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry). The grant gives the key for the encrypted [local store](05-loopback-nfs-and-recovery.md#retained-local-store) (`redb` database, NVMe cache and upper store), which the daemon then opens if it was retained and creates otherwise. Running `kleya space mount` (or `kleya space attach --node`) again resumes a suspended Space with its unflushed edits, also in a new daemon. `Status` reports `mounted = false` while a Space that has a mountpoint is not mounted, and `store_retained = true` while the Space is not attached. `durability` is missing only if the daemon has not had a key for the store since it started. The watcher also reads the access record every `ACCESS_POLL_SECONDS` and suspends the Space in the same way when it ends the grant.
@@ -292,23 +317,6 @@ A quarantine counts as restored once a restore on the same host, to any workspac
 - **Memory on Linux.** glibc keeps freed memory in up to 8 arenas for each processor. So the unit of a Node and `kleya space mount` start `kleya-spaced` with `MALLOC_ARENA_MAX=4` (`SPACE_MALLOC_ARENAS_MAX`), unless the user of `mount` has set the variable. Measured on 2026-12-25 with 32 processors, ten hosts and a full checkout of 100,000 files on each: the largest daemon had 1.2 to 1.4 GB, instead of 5 to 6 GB without the limit, and flushes took as long.
 - **Short-lived unmounted S3 worker mode (`kleya-spaced worker`):** `kleya space init`, `kleya space gc`, unmounted `kleya space verify-commit`, `kleya space recover`, `kleya space members`, `kleya space revoke`, and `kleya space rotate-keys` spawn `kleya-spaced worker` (closing inherited descriptors above stderr), write one `WorkerRequest` JSON document (`<= 1 MiB`, read into `Zeroizing` memory; non-dry-run `gc` carries a root-signed `WorkerLockAuthority`, valid for `GC_GRANT_TTL_SECONDS`, with which the worker holds and renews `refs/git_lock.sealed` from before the scan until after the last deletion) to stdin, and read one `WorkerResponse` JSON document from stdout so `kleya` CLI never links `aws-sdk-s3` or `redb`. `init` sends two requests: `init-check`, which changes nothing and answers `init-state`, and `init`, which stores the manifest. `gc`, `verify-commit` and `recover` first read and verify `manifest.sealed`, because its `store_copies` decide how storage times are judged. Before that they read `access.signed`, and answer `access-changed` if the keys in the request are not of that record (see [Revoking access and rotating keys](#revoking-access-and-rotating-keys)). If they later meet an object with a `key_id` that this record neither has nor replaces, they read the record again. If a newer one is there and the worker has changed nothing yet, it gives the same answer. If it has already stored or deleted something, it stops with the error of its command. Without a newer record, the object fails like any that cannot be opened. A repair that starts again asks its question again. Without a manifest there are no copy windows, and `recover` without `--ws` exits `2`. `recover` passes a manifest already signed by the root key, or a `WorkerLockAuthority` whose grant is limited to the one workspace. The root key never reaches the worker. The worker finds `lease-marks.json` in the default state directory for the current user, so it does not see the marks of a daemon started with `--state-dir` or `--system-node`. The `gc-report` response lists the unreferenced objects older than `GC_RETENTION_SECONDS`, the number deleted, and in `retained_recent` the number of newer snapshots and packlets, which this run did not consider. `expired_claims` is the number of claim records that no longer count and are older than `CLAIM_RETENTION_SECONDS`. A `gc` that stops early returns an error that states how many objects it had deleted.
 - **Clean unmount and stage-without-kill upgrades:** `kleya space unmount` (and `kleya space daemon stop`) runs the steps of [Teardown and grant expiry](05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry) in order: write back and unmount the OS mountpoint, close the NFSv3 endpoint, flush dirty snapshots and packlets to S3 in causal `.spack` -> `.snap` -> `WorkspaceLease` order, release active workspace leases and delete `peers/<endpoint_mac>.sealed`, zeroize in-memory keys, and delete the local store or retain it if anything in it exists on this host only. It then sends `BusRequest::UnregisterCapability` to `kleyad` and stops `kleya-spaced`. `--offline` skips the flush and the release. The answer is `Unmounted`, with `store_retained` and the `durability` of what was left. `kleya terminate` sends the same request, without `--force`, to each Space on the Node, and asks before it goes on if one does not confirm it (see [Terminate](../../06-launch-and-connect.md#terminate)). `kleya cap disable spaces` sends it to each local Space and stops with the error of the first one that fails, which stays registered. If a flush cannot be confirmed, unmount fails with `FlushIncomplete` and the Space stays attached with its leases and local data, unless `--force` is given. Upgrading `kleya-spaced` on disk never kills active mounts (`stage-only`); operators adopt a newly staged binary by running `kleya space unmount` (or `kleya space daemon stop`) followed by `kleya space mount`.
-
-### Whether the host can mount
-
-For `EnrollInfo` the daemon finds out whether this host can mount. The first line that applies decides:
-
-| Test | `mount_support` |
-|---|---|
-| The bounding set of the daemon (`CapBnd` in `/proc/self/status`) lacks `CAP_SYS_ADMIN`. No program that it starts can mount, `sudo` included | `impossible` |
-| The daemon is not root and has `NoNewPrivs: 1`. It can never become root | `impossible` |
-| A trial ends with `Connection refused`. The host got as far as the server | `yes` |
-| A trial ends with `Protocol not supported`. The kernel has no NFSv3 client | `impossible` |
-| A trial ends with `Operation not permitted` or `permission denied` from `mount.nfs`, as in a user namespace | `impossible` |
-| Anything else: `mount.nfs` or `sudo` missing, a password wanted, no answer in time | `failed`, with the message |
-
-A **trial** is the [mount command](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) of the daemon with `retry=0` in the C locale, for a loopback port on which nothing listens, for at most `COPY_PROBE_TIMEOUT_SECONDS`. `yes` and `impossible` are kept for the life of the daemon. After `failed`, the next `EnrollInfo` tries again. macOS answers `yes` without a trial. The keys in the answer are read after the trial, because a grant that ends meanwhile replaces them.
-
-If the answer is `impossible`, `kleya space mount` signs nothing and returns `ConfigInvalid` (2) with the reason. The daemon goes on running with its answer, so the message names `kleya space daemon stop`, after which a repaired host is tried again. After `failed`, and without an answer from an earlier daemon, it goes on, and the mount itself says what is wrong. `kleya space attach --node` does not look at the answer yet.
 
 ---
 

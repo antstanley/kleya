@@ -41,6 +41,9 @@ fn a_difference_says_what_a_store_that_is_open_needs_first() {
     let mounted = say(Some(Open::Mounted));
     assert!(mounted.contains(" stays mounted with it, and only its grant is renewed.\n"));
     assert!(!mounted.contains("Nothing was"));
+    let copied = say(Some(Open::Copied));
+    assert!(copied.contains(" The local copy goes on with it, and only its grant is renewed.\n"));
+    assert!(!copied.contains("without a mount") && !copied.contains("Nothing was"));
     let without_mount = say(Some(Open::WithoutMount {
         grant_ends: Some(1_760_000_000),
     }));
@@ -50,7 +53,7 @@ fn a_difference_says_what_a_store_that_is_open_needs_first() {
     let suspended = say(Some(Open::Suspended));
     assert!(suspended.contains(" Nothing was mounted or changed.\n"));
     assert!(suspended.contains("the Space is suspended\n"));
-    for open in [mounted, without_mount, suspended] {
+    for open in [mounted, copied, without_mount, suspended] {
         let steps = "  kleya space unmount work --offline\n  kleya space store move work\n";
         assert!(open.contains(steps), "{open}");
     }
@@ -90,6 +93,23 @@ fn a_status_says_how_the_store_is_open() {
     for mounted in [false, true] {
         assert_eq!(status(suspended(mounted)), Some(Open::Suspended));
     }
+    let with_copy = |state: &str, is_attached: bool| {
+        let copy = serde_json::json!({
+            "path": "/work", "state": state, "copying": [], "failed": [], "files": 0, "bytes": 0,
+            "files_total": 0, "bytes_total": 0, "problem_count": 0, "problems": [],
+        });
+        let mut changes = serde_json::json!({ "copy": copy });
+        if is_attached {
+            changes["hydration"] = hydration.clone();
+        }
+        status(changes)
+    };
+    for state in ["copying", "ready", "failing", "failed", "ending", "kept"] {
+        assert_eq!(with_copy(state, true), Some(Open::Copied), "{state}");
+    }
+    assert_eq!(with_copy("left", true), Some(without_mount));
+    // Files of a copy whose daemon has ended, and no store.
+    assert_eq!(with_copy("left", false), None);
     // Only found on the disk.
     assert_eq!(status(serde_json::json!({"store_retained": true})), None);
     let failed = SpaceIpcResponse::Error {

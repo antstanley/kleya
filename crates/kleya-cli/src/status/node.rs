@@ -346,8 +346,7 @@ fn report_space(
         node: Some(&paired.name),
         is_configured: asker.configured.contains(space),
         mountpoint: None,
-        // A daemon with a grant knows where it mounts.
-        is_headless: facts.grant.is_some() && facts.mountpoint.is_none(),
+        form: facts.form(),
     };
     Judge {
         host,

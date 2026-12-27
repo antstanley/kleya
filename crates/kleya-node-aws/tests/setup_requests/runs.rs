@@ -8,9 +8,7 @@ use kleya_node_aws::{
     setup::{self, Prepared},
     AwsPluginError,
 };
-use node_core::{
-    ProviderErrorCode, SetupAction, SetupDirection, SetupPlan, SetupSpec, SpaceAccess,
-};
+use node_core::{ProviderErrorCode, SetupAction, SetupDirection, SetupPlan, SetupSpec};
 use serde_json::Value;
 use std::fmt::Write as _;
 use tokio::time::Instant;
@@ -380,18 +378,9 @@ async fn what_this_version_cannot_set_up_makes_no_call() {
     let plain = SetupSpec::setup(None, Vec::new());
     let mut teardown = plain.clone();
     teardown.direction = SetupDirection::Teardown;
-    let mut space = plain.clone();
-    space.spaces = vec!["work".into()];
-    let mut access = plain.clone();
-    access.space_access = vec![SpaceAccess {
-        bucket: "bucket".into(),
-        prefix: "work".into(),
-    }];
-    let mut region = plain.clone();
-    region.space_region = Some(REGION.into());
     let mut backend = plain.clone();
     backend.backends = vec!["ec2".into(), "ecs".into()];
-    for spec in [teardown, space, access, region, backend] {
+    for spec in [teardown, backend] {
         let (_, calls) = refused(&spec, &AwsProviderConfig::default()).await;
         assert_eq!(calls, [] as [String; 0], "{spec:?}");
     }

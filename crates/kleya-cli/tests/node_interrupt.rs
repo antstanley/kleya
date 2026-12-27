@@ -23,8 +23,11 @@ use std::{
     fs,
     io::Read as _,
     os::{
-        fd::OwnedFd,
-        unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+        fd::{AsFd as _, OwnedFd},
+        unix::{
+            fs::{OpenOptionsExt as _, PermissionsExt as _},
+            net::UnixStream as ControlStream,
+        },
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -38,6 +41,8 @@ use tokio::{
     sync::Notify,
 };
 
+#[path = "node_interrupt/refusal.rs"]
+mod refusal;
 #[path = "on_terminal/settings.rs"]
 mod settings;
 use settings::settings;
@@ -143,6 +148,8 @@ struct Fake {
     tokens: u8,
     /// The end of what the client asked for.
     last: NodeFrame,
+    /// The control stream of the last session, on which a test speaks for the Node.
+    control: Arc<std::sync::Mutex<Option<ControlStream>>>,
 }
 
 /// The connections of one client. They stay open while the Node is silent.
@@ -162,6 +169,7 @@ impl Fake {
             silent: Arc::new(Notify::new()),
             tokens: 0,
             last: NodeFrame::finished(0),
+            control: Arc::default(),
         }
     }
 
@@ -241,6 +249,8 @@ impl Fake {
         };
         self.answer(&mut bus, opened).await;
         let mut control = self.opened(&mut bus).await;
+        let shared = control.as_fd().try_clone_to_owned().unwrap();
+        *self.control.lock().unwrap() = Some(shared.into());
         let mut revision = vec![0; usize::from(control.read_u8().await.unwrap())];
         self.step().await;
         let length = u8::try_from(LOCAL_REVISION.len()).unwrap();

@@ -92,7 +92,10 @@ impl Peers {
         let _hello: BusHello = read_frame(&mut self.bus).await.unwrap();
         let (mut control, mut started, mut inbound) = (None, None, Vec::new());
         loop {
-            let request: BusRequest = read_frame(&mut self.bus).await.unwrap();
+            // A command whose request was refused leaves, and `kleyad` closes its session.
+            let Ok(request) = read_frame(&mut self.bus).await else {
+                return started.unwrap();
+            };
             match request {
                 BusRequest::RemoteCoreRequest { .. } => {
                     self.answer(&node_answers(CoreFrame::Parked, "rev1")).await;

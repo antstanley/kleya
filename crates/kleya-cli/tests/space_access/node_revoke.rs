@@ -669,7 +669,10 @@ impl Scene {
             .process_group(0);
         let std = kleya.as_std();
         for (name, value) in std.get_envs() {
-            command.env(name, value.unwrap());
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
         }
         let args = std.get_args().map(|arg| arg.to_str().unwrap());
         let args: Vec<&str> = ["kleya"].into_iter().chain(args).collect();

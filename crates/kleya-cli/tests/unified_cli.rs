@@ -285,6 +285,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 grant: None,
                 stuck_mount: None,
                 lost_writes: None,
+                copy: None,
                 store_dir: None,
                 quarantines: None,
                 manifest_missing: false,
@@ -951,6 +952,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     let node_ep_hex = node_id.endpoint_id().to_string();
     let work_dir = tmp.path().join("work");
     fs::create_dir_all(&work_dir).unwrap();
+    let routers = [Arc::clone(&ctrl_router), Arc::clone(&node_router)];
 
     tokio::task::spawn_blocking(move || {
         let run_cli = |extra_env: &[(&str, &str)], args: &[&str], stdin_data: Option<&[u8]>| {
@@ -1153,6 +1155,34 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
             .iter()
             .find(|item| item["capability"] == "nodes");
         assert_eq!(nodes.unwrap()["running"], true, "{listed}");
+
+        // 7c. A program that the Node refuses before it opens any stream ends the command at once.
+        let configure = |document: &str| {
+            fs::write(&machine_path, document).unwrap();
+            let file = machine_path.to_str().unwrap();
+            let done = run_cli(&[], &["node", "configure", "studio", file], None);
+            assert!(done.status.success(), "{done:?}");
+        };
+        let gone = node_home.join("gone");
+        fs::create_dir(&gone).unwrap();
+        configure(r#"{"version":1,"cwd":"gone"}"#);
+        fs::remove_dir(&gone).unwrap();
+        let asked = std::time::Instant::now();
+        let refused = run_cli(&[], &["node", "exec", "studio", "--", "/bin/true"], None);
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{said}");
+        assert!(said.contains("working directory is missing"), "{said}");
+        // Without the reason, it would wait 30 seconds for the streams.
+        assert!(asked.elapsed() < Duration::from_secs(15), "{said}");
+        // `kleya` has only left, and that ends the session on both hosts.
+        for router in &routers {
+            let left = std::time::Instant::now();
+            while router.active_session_count() > 0 {
+                assert!(left.elapsed() < Duration::from_secs(10), "a session is left");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        configure(r#"{"version":1,"env":{"MESH_TAG":"pqc-verified"}}"#);
 
         // 8. `kleya node apply` executes script + commands, draining step stdout/stderr before Drained.
         let script_path = work_dir.join("setup.sh");

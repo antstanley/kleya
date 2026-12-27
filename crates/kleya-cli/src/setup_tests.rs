@@ -195,12 +195,17 @@ fn the_command_is_repeated_as_a_shell_reads_it() {
         "aws",
         "--backend=my ec2's",
         "--backend=-odd",
+        "--space=work",
+        "--space=play",
+        "--space-region=us-east-1",
+        "--space-access=my-bucket/team/work",
         "--account=111122223333",
         "--yes",
         "--json",
     ]);
-    let expected = r"kleya node provider setup aws --backend 'my ec2'\''s' --backend=-odd "
-        .to_owned()
-        + "--account 111122223333 --yes --json";
+    let expected = r"kleya node provider setup aws --backend 'my ec2'\''s' --backend=-odd \
+        --space work --space play --space-region us-east-1 --space-access my-bucket/team/work \
+        --account 111122223333 --yes --json";
+    let expected = expected.replace("\\\n        ", "");
     assert_eq!(repeated(&args), expected);
 }

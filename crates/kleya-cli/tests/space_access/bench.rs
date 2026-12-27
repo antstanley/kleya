@@ -346,6 +346,7 @@ impl Machine {
     pub fn kleya(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kleya"));
         command
+            .env_remove("XDG_STATE_HOME")
             .env("HOME", self.home.path())
             .env("KLEYA_RUNTIME_DIR", self.path("run"))
             .env("KLEYA_BINDINGS_DIR", self.path("bindings"))

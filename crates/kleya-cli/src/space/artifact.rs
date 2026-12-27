@@ -3,7 +3,7 @@
 mod inside;
 
 use super::{
-    access::INTERRUPTED, map_space_err, map_space_ipc_error, mounted_space_root,
+    access::INTERRUPTED, check_has_files, map_space_err, map_space_ipc_error, mounted_space_root,
     send_local_space_ipc,
 };
 use crate::{caller::Kleya, clap_args::SpaceArtifactCommand, envelope::print_json_list, output};
@@ -52,7 +52,7 @@ pub(super) async fn run(action: SpaceArtifactCommand, cancel: &CancellationToken
             .await
         }
         SpaceArtifactCommand::List { name, json } => {
-            mounted_space_root(&name, cancel).await?;
+            check_has_files(&name, cancel).await?;
             let files = tokio::select! {
                 files = list(&name) => files?,
                 () = cancel.cancelled() => return Ok(INTERRUPTED),

@@ -17,7 +17,7 @@ use kleya_core::{
 };
 use kleya_ipc::store_place::quoted;
 use node_core::{
-    SetupDirection, SetupPlan, SetupSpec, SetupStep, SetupStepOutcome, SetupStepState,
+    SetupDirection, SetupPlan, SetupSpec, SetupStep, SetupStepOutcome, SetupStepState, SpaceAccess,
 };
 use std::time::Duration;
 use tokio::time::Instant;
@@ -54,8 +54,7 @@ pub async fn run(
              add --account ID, or set account_id in [providers.{provider}]"
         )));
     }
-    let spec = SetupSpec::setup(pin, args.backends.clone());
-    spec.validate()?;
+    let spec = new_spec(args, pin)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
@@ -80,6 +79,17 @@ pub async fn run(
         Ok(())
     };
     ended.and(printed).map(|()| 0)
+}
+
+/// What the options ask for. Every name is checked before the provider starts.
+fn new_spec(args: &SetupArgs, account: Option<String>) -> Result<SetupSpec> {
+    let mut spec = SetupSpec::setup(account, args.backends.clone());
+    spec.spaces.clone_from(&args.spaces);
+    spec.space_region.clone_from(&args.space_region);
+    let access = args.space_access.iter().map(|text| text.parse());
+    spec.space_access = access.collect::<Result<Vec<SpaceAccess>>>()?;
+    spec.validate()?;
+    Ok(spec)
 }
 
 /// The only account in which anything may happen, by the option or the configuration.
@@ -372,6 +382,13 @@ fn repeated(args: &SetupArgs) -> String {
     add("node provider setup", Some(&args.provider));
     for backend in &args.backends {
         add("--backend", Some(backend));
+    }
+    for space in &args.spaces {
+        add("--space", Some(space));
+    }
+    add("--space-region", args.space_region.as_ref());
+    for access in &args.space_access {
+        add("--space-access", Some(access));
     }
     add("--account", args.account.as_ref());
     for (flag, given) in [("--yes", args.yes), ("--json", args.json)] {

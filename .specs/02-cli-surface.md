@@ -58,7 +58,8 @@ kleya status [HANDLE...] [--json]
 kleya connect HANDLE [--provider NAME] [--memory SIZE] [--ignore-readiness] [--preset NAME[=VARIABLE]]...
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
-kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
+kleya node provider setup <provider> [--backend NAME]... [--space NAME]... [--space-region R]
+             [--space-access BUCKET/PREFIX]... [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
 kleya library <check|attach|detach|status> ...
@@ -165,6 +166,8 @@ SIGINT does not interrupt the local step of `kleya node revoke`. During the noti
 SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
+
+SIGINT while `kleya space mount`, `space unmount`, `space daemon stop`, `space ws attach`, `space ws flush`, `space ws release` or `cap disable spaces` waits for `kleya-spaced` ends only the wait, with `130`. For `mount` this holds once the attach was sent. The daemon goes on, and stderr says with what. `cap disable` then leaves the Space registered.
 
 `kleya space revoke`, `kleya space rotate-keys` and `kleya space recover --lost-record` wait for `kleya-spaced worker` once it has been asked to write the access record. If the record was stored, they save the local copy, skip telling the hosts and exit `1`. If it is not known whether the record is or will be in force, they exit `74` and say so. Otherwise they exit `130` with nothing changed.
 

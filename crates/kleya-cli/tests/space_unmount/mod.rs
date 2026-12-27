@@ -58,6 +58,7 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines: None,
         manifest_missing: false,
@@ -510,6 +511,49 @@ async fn a_release_warns_of_commits_that_stay_here() {
         host.serve(status(false, Some(named)), unmounted(false, None));
         let (_, _, stderr) = host.run(&["ws", "release", "demo", "main"]).await;
         assert_eq!(stderr.contains("will not have them: refs/stash"), warns);
+    }
+}
+
+/// The passes of a local copy and the last flush can take minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_ends_only_the_wait_for_an_unmount_an_attach_and_a_release() {
+    let unmounted = "space 'demo' is still being unmounted";
+    for (args, says) in [
+        (&["unmount", "demo"][..], unmounted),
+        (&["unmount", "demo", "--discard", "--yes"], unmounted),
+        (&["daemon", "stop", "demo"], unmounted),
+        (
+            &["ws", "attach", "demo", "main"],
+            "workspace 'main' of space 'demo' is still being attached",
+        ),
+        (
+            &["ws", "release", "demo", "main"],
+            "workspace 'main' of space 'demo' is still being released",
+        ),
+    ] {
+        let host = Host::new();
+        let spaces = CapabilityName::new("spaces").unwrap();
+        let socket = capability_socket_path(&host.run, &spaces, "demo").unwrap();
+        let listener = PrivateUnixListener::bind(socket).unwrap();
+        let command = OnTerminal::start(host.space(args), "");
+        let asked = async {
+            loop {
+                let mut stream = listener.accept().await;
+                let request = read_frame::<_, SpaceIpcRequest>(&mut stream).await;
+                if !matches!(request, Ok(SpaceIpcRequest::Status { .. })) {
+                    break stream;
+                }
+                write_frame(&mut stream, &status(false, None))
+                    .await
+                    .unwrap();
+            }
+        };
+        let unanswered = tokio::time::timeout(PATIENCE, asked).await.unwrap();
+        command.interrupt();
+        let (code, stdout, screen) = command.end().await;
+        assert_eq!((code, stdout.as_str()), (130, ""), "{args:?}: {screen}");
+        assert!(screen.contains(says), "{screen}");
+        drop(unanswered);
     }
 }
 

@@ -1,9 +1,13 @@
 //! `kleya space unmount`, and what an unmounted Space has left on its host.
 
 use super::{
-    ask_local_space, change_local_space, confirm_on_terminal, map_space_ipc_error,
+    ask_local_space, confirm_on_terminal,
+    local_copy::left_copy,
+    map_space_ipc_error,
     place::{explain, hint_counting, may_have_store, missing_place},
+    send_local_space_ipc,
     start::start_local_space,
+    unless_interrupted,
 };
 use crate::{
     bus::{ask_space, is_invalid_reply},
@@ -15,8 +19,8 @@ use kleya_ipc::store_place::quoted;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
-        WorkspaceDurability,
+        DurabilityStatus, LocalCopyRecord, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        UnpublishedArea, WorkspaceDurability,
     },
 };
 use std::{fmt, io, path::Path};
@@ -146,8 +150,28 @@ pub(super) fn hint_each(notes: [Option<String>; 2]) {
     }
 }
 
-/// Say that the local store is kept, which is no failure.
+/// Say that files of a local copy are left. An unmount that is forced, or that stores nothing, does
+/// not touch those of an earlier daemon or an earlier grant.
+fn hint_left_copy(space: &SpaceName, copy: &LocalCopyRecord) {
+    output::hint(format_args!(
+        "files of the local copy at '{}' are left. They are not encrypted, and edits in them may \
+         be stored nowhere else",
+        copy.path.display()
+    ));
+    output::hint(format_args!(
+        "save what you need of them, and delete them and the local store with `kleya space \
+         unmount {space} --discard`"
+    ));
+}
+
+/// Say what is kept on this host, which is no failure.
 fn hint_kept(space: &str, kept: Option<&Kept>) {
+    let name = SpaceName::new(space).ok();
+    let copy = name.and_then(|name| Some((left_copy(&name).ok().flatten()?, name)));
+    if let Some((copy, name)) = &copy {
+        // The Space cannot be mounted again before they are gone.
+        return hint_left_copy(name, copy);
+    }
     if let Some(kept) = kept {
         output::hint(format_args!(
             "the local store of space '{space}' is kept: {kept}"
@@ -172,9 +196,23 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
     }
 }
 
+/// What an interrupted unmount says. The last flush, and the passes of a local copy before it, can
+/// take minutes.
+fn goes_on(space: &str) -> String {
+    format!("space '{space}' is still being unmounted")
+}
+
+/// Have the daemon of this host unmount the Space.
+async fn ask(
+    space: &SpaceName,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    let answer = send_local_space_ipc(space.as_str(), request);
+    unless_interrupted(answer, goes_on(space.as_str()), cancel).await
+}
+
 /// Unmount a Space that is served at `socket`.
-///
-/// An interrupt ends only the wait for that.
 pub(crate) async fn unmount_at(
     socket: &Path,
     space: &str,
@@ -186,16 +224,7 @@ pub(crate) async fn unmount_at(
         offline: false,
     };
     let request = options.request(false);
-    let answer = tokio::select! {
-        biased;
-        answer = ask_space(socket, &request) => answer?,
-        () = cancel.cancelled() => {
-            output::hint(format_args!(
-                "interrupted; kleya-spaced can still finish the unmount of space '{space}'"
-            ));
-            return Err(Error::UserAborted);
-        }
-    };
+    let answer = unless_interrupted(ask_space(socket, &request), goes_on(space), cancel).await?;
     let kept = read_answer(space, answer)?;
     hint_kept(space, kept.as_ref());
     Ok(())
@@ -207,8 +236,7 @@ pub(super) async fn unmount(
     options: Options,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let request = options.request(false);
-    let answer = change_local_space(space, &request, "unmount", cancel).await?;
+    let answer = ask(space, &options.request(false), cancel).await?;
     let kept = read_answer(space.as_str(), answer)?;
     hint_kept(space.as_str(), kept.as_ref());
     Ok(())
@@ -242,7 +270,7 @@ pub(super) async fn run_discard(
         Err(Error::UserAborted) => return Err(Error::UserAborted),
         Err(err) => is_invalid_reply(err),
     };
-    if !is_running && !may_have_store(space)? {
+    if !is_running && !may_have_left(space)? {
         return Err(Error::InstanceNotFound {
             name: format!("local store of space '{space}'"),
             region: "this host".into(),
@@ -262,6 +290,7 @@ pub(super) async fn run_discard(
             ),
             None => discard_question(space, status.ok().as_ref(), options),
         };
+        let question = question + &what_goes_with_a_copy(space);
         confirm_on_terminal(question, cancel).await?;
         // The disk can have come or gone meanwhile. Then the answer was to another question.
         if missing_place(space)? != looked {
@@ -276,8 +305,7 @@ pub(super) async fn run_discard(
     if !is_running {
         start_local_space(cfg, space.as_str(), &STATUS, cancel).await?;
     }
-    let request = options.request(true);
-    let answer = change_local_space(space, &request, "unmount", cancel).await?;
+    let answer = ask(space, &options.request(true), cancel).await?;
     if let SpaceIpcResponse::Error { code, reason } = answer {
         return explain(code, space, reason);
     }
@@ -299,6 +327,25 @@ pub(super) async fn run_discard(
         "unmounted space '{space}' and deleted its local store"
     ))?;
     Ok(0)
+}
+
+/// Whether this host can have a local store or files of a local copy. A record of a copy that
+/// cannot be read is one.
+fn may_have_left(space: &SpaceName) -> Result<bool> {
+    let has_copy = !matches!(left_copy(space), Ok(None));
+    Ok(has_copy || may_have_store(space)?)
+}
+
+/// What the question says of files that this host has from a copy.
+fn what_goes_with_a_copy(space: &SpaceName) -> String {
+    let copy = left_copy(space).ok().flatten();
+    copy.map_or_else(String::new, |copy| {
+        format!(
+            " The files of the local copy at '{}' are deleted too, also those that are stored \
+             nowhere else.",
+            copy.path.display()
+        )
+    })
 }
 
 /// Ask for consent, naming what would be lost.
@@ -422,6 +469,7 @@ mod tests {
             grant: None,
             stuck_mount: None,
             lost_writes: None,
+            copy: None,
             store_dir: None,
             quarantines: None,
             manifest_missing: false,

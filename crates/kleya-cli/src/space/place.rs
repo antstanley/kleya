@@ -16,8 +16,8 @@ use kleya_ipc::{
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, StorePlaceState,
-        StoreVolume,
+        LocalCopyState, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        StorePlaceState, StoreVolume,
     },
 };
 use std::{
@@ -122,7 +122,8 @@ pub(super) enum Compared {
     Ready(Place),
     /// The mount goes on with the store that a daemon of an earlier version has.
     KeepsStore,
-    /// The setting names another place. The mount goes on as long as the Space is mounted.
+    /// The setting names another place. The mount goes on as long as the Space is mounted or a
+    /// local copy.
     OnlyRenews,
     /// The mount stops with this exit code, and the user has been told why.
     Refused(i32),
@@ -204,9 +205,9 @@ fn goes_on_with_older(space: &SpaceName, has_store: bool) -> Result<Compared> {
     Ok(Compared::KeepsStore)
 }
 
-/// Say that the store is not where the setting names it. That stops a mount, unless the Space is
-/// mounted and only its grant is renewed: the store that counts is open then, and a grant that
-/// ends would unmount the Space while programs use it.
+/// Say that the store is not where the setting names it. That stops a mount, unless programs use
+/// the Space and only its grant is renewed: the store that counts is open then, and a grant that
+/// ends would unmount the Space, or leave the files of a local copy to themselves.
 async fn stop_at_difference(
     space: &SpaceName,
     setting: &Setting,
@@ -219,15 +220,15 @@ async fn stop_at_difference(
     }
     let open = status.ok().as_ref().and_then(Open::of);
     let text = difference(space, setting, places, open);
-    if open == Some(Open::Mounted) {
+    if open.is_some_and(Open::is_in_use) {
         text.lines().for_each(output::hint);
         return Ok(Compared::OnlyRenews);
     }
     Ok(Compared::Refused(refuse(text)))
 }
 
-/// Fail unless the Space is still mounted, before a grant that was only to be renewed is sent.
-/// Otherwise the attach would open a store that is not where the setting names it.
+/// Fail unless the Space is still mounted or a local copy, before a grant that was only to be
+/// renewed is sent. Otherwise the attach would open a store that is not where the setting names it.
 pub(super) async fn check_still_mounted(
     space: &SpaceName,
     cancel: &CancellationToken,
@@ -236,7 +237,8 @@ pub(super) async fn check_still_mounted(
     if matches!(status, Err(Error::UserAborted)) {
         return Err(Error::UserAborted);
     }
-    if status.ok().as_ref().and_then(Open::of) == Some(Open::Mounted) {
+    let open = status.ok().as_ref().and_then(Open::of);
+    if open.is_some_and(Open::is_in_use) {
         return Ok(());
     }
     Err(invalid(format!(
@@ -249,6 +251,8 @@ pub(super) async fn check_still_mounted(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
     Mounted,
+    /// A local copy, also one whose files could not be copied in.
+    Copied,
     /// Attached, for example by the controller of a Node with `--no-mount`.
     WithoutMount {
         grant_ends: Option<u64>,
@@ -257,6 +261,11 @@ enum Open {
 }
 
 impl Open {
+    /// Whether programs have the files of the Space, so that a mount only renews its grant.
+    const fn is_in_use(self) -> bool {
+        matches!(self, Self::Mounted | Self::Copied)
+    }
+
     /// `None` if no store is open.
     fn of(status: &SpaceIpcResponse) -> Option<Self> {
         let SpaceIpcResponse::Status {
@@ -264,6 +273,7 @@ impl Open {
             mounted,
             grant,
             hydration,
+            copy,
             ..
         } = status
         else {
@@ -275,6 +285,12 @@ impl Open {
         }
         if *mounted {
             return Some(Self::Mounted);
+        }
+        match copy.as_ref().map(|copy| copy.state) {
+            // Only its files are there, and no store.
+            Some(LocalCopyState::Left) if hydration.is_none() => return None,
+            Some(LocalCopyState::Left) | None => {}
+            Some(_) => return Some(Self::Copied),
         }
         let grant_ends = grant.as_ref().map(|grant| grant.expires_at);
         Some(Self::WithoutMount { grant_ends })
@@ -290,10 +306,10 @@ fn difference(
     let current = Path::new(current);
     let above = current.parent().unwrap_or(current);
     let move_store = format!("{Kleya} space store move {space}");
-    let outcome = if open == Some(Open::Mounted) {
-        "The Space stays mounted with it, and only its grant is renewed."
-    } else {
-        "Nothing was mounted or changed."
+    let outcome = match open {
+        Some(Open::Mounted) => "The Space stays mounted with it, and only its grant is renewed.",
+        Some(Open::Copied) => "The local copy goes on with it, and only its grant is renewed.",
+        _ => "Nothing was mounted or changed.",
     };
     let mut lines = vec![format!(
         "the local store of space '{space}' is not where the configuration says. {outcome}\n  \
@@ -306,7 +322,7 @@ fn difference(
         None => lines.push(format!("to move it there:      {move_store}")),
         Some(open) => {
             match open {
-                Open::Mounted => {}
+                Open::Mounted | Open::Copied => {}
                 Open::Suspended => lines.push("the Space is suspended".into()),
                 Open::WithoutMount { grant_ends } => {
                     let until = grant_ends.map(utc);

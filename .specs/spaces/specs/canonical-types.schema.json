@@ -67,6 +67,162 @@
       "if": { "properties": { "result": { "const": "yes" } } },
       "else": { "required": ["reason"] }
     },
+    "LocalCopyRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "space_id",
+        "path",
+        "copy_id",
+        "boot_id"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "space_id": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "maxLength": 4096
+        },
+        "copy_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "boot_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+          "description": "/proc/sys/kernel/random/boot_id when the copy was made."
+        }
+      }
+    },
+    "CopyProblem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "reason"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Below the root of the copy. Bytes that are not UTF-8 are replaced."
+        },
+        "reason": {
+          "enum": [
+            "no-content",
+            "unsupported-name",
+            "too-large",
+            "unreadable",
+            "other-mount",
+            "jj",
+            "changing",
+            "not-stored-here",
+            "kept"
+          ]
+        }
+      }
+    },
+    "LocalCopyStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "state",
+        "copying",
+        "files",
+        "bytes",
+        "files_total",
+        "bytes_total",
+        "problem_count",
+        "problems"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "maxLength": 4096
+        },
+        "state": {
+          "enum": [
+            "copying",
+            "ready",
+            "failing",
+            "failed",
+            "ending",
+            "kept",
+            "left"
+          ]
+        },
+        "copying": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkspaceName"
+          }
+        },
+        "failed": {
+          "type": "array",
+          "description": "Workspaces that could not be copied in. last_error says why.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceName"
+          }
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_pass_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "last_pass_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "problem_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "problems": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/CopyProblem"
+          }
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1024
+        }
+      }
+    },
     "VcsMode": {
       "type": "string",
       "enum": ["jj", "git", "both"]
@@ -1395,6 +1551,7 @@
             "sealed_subkeys_b64": { "type": "string", "minLength": 1 },
             "mountpoint": { "type": ["string", "null"], "minLength": 1, "description": "Without it and without headless, the Space is mounted where it was before on this host, or else at ~/space/<name> of the user who runs the daemon." },
             "headless": { "type": "boolean", "default": false, "description": "Attach without a mount. True together with a mountpoint is invalid." },
+            "copy": { "type": "boolean", "default": false, "description": "Keep the Space as a local copy at mountpoint. Needs a workspace, and a grant that is limited to workspaces. True together with headless is invalid." },
             "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
             "lease_mode": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/LeaseMode" }] }
           }
@@ -1657,6 +1814,10 @@
             "grant": {
               "$ref": "#/$defs/SpaceGrant",
               "description": "The grant that the Space is attached under. Absent if it has ended."
+            },
+            "copy": {
+              "$ref": "#/$defs/LocalCopyStatus",
+              "description": "Absent if the Space is not a local copy on this host and no files of one are left."
             },
             "stuck_mount": {
               "type": "string",

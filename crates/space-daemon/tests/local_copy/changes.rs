@@ -75,7 +75,7 @@ fn every_kind_of_change_is_in_the_store_after_a_pass() {
     copy.write("ws/dev/target/ignored", "x");
 
     let report = copy.settled_pass();
-    assert!(report.edits > 10 && report.first_edit.is_some());
+    assert!(report.edits > 10 && report.edited.contains_key(&dev()));
     fs::remove_dir_all(copy.at("ws/dev/target")).unwrap();
     copy.assert_same();
     assert_eq!(copy.settled_pass().edits, 0);
