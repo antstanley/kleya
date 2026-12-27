@@ -125,6 +125,62 @@ async fn a_choice_counts_wherever_the_tool_or_the_project_has_it() {
     assert_eq!(host.both().await.0, Finding::Free);
 }
 
+/// Settings beside a lock file count although Git does not know them, so none may be left out
+/// without a word.
+#[tokio::test]
+async fn more_projects_than_are_looked_at_are_a_reason_to_leave_a_tool_alone() {
+    for (lock, settings, choice) in [
+        (PNPM_LOCK, PNPM_SETTINGS, "storeDir: /x"),
+        (UV_LOCK, UV_SETTINGS, "cache-dir = '/x'"),
+    ] {
+        let host = Host::new();
+        let add = |number: usize| put(&host.root.join(format!("p{number:04}/{lock}")), "");
+        let found = || async {
+            git(&host.root, &["add", "."]);
+            let (pnpm, uv) = host.both().await;
+            let (own, other) = if lock == PNPM_LOCK {
+                (pnpm, uv)
+            } else {
+                (uv, pnpm)
+            };
+            // The other tool has no part in it.
+            assert_eq!(other, Finding::Free);
+            own
+        };
+        (1..PLACES_MAX).for_each(add);
+        assert_eq!(found().await, Finding::Free);
+        add(PLACES_MAX);
+        assert_eq!(found().await, Finding::Free);
+        // The last one is looked at too.
+        let last = host.root.join(format!("p{PLACES_MAX:04}/{settings}"));
+        put(&last, choice);
+        assert_eq!(found().await, Finding::Choice);
+        fs::remove_file(last).unwrap();
+        add(PLACES_MAX + 1);
+        let found = found().await;
+        assert!(is_doubt(&found, "more than 512 directories"), "{found:?}");
+    }
+}
+
+#[tokio::test]
+async fn projects_of_one_tool_do_not_hide_those_of_another() {
+    let host = Host::new();
+    for number in 0..=PLACES_MAX {
+        put(&host.root.join(format!("p{number:04}/uv.lock")), "");
+    }
+    put(&host.root.join("web/pnpm-lock.yaml"), "");
+    git(&host.root, &["add", "."]);
+    let record = "web/node_modules/.modules.yaml";
+    put(&host.root.join(record), r#"{"storeDir": "/x"}"#);
+    let seen = host.look().await;
+    assert!(is_doubt(&seen.uv, "more than 512 directories"), "{seen:?}");
+    assert_eq!(seen.pnpm, Finding::Free);
+    assert_eq!(seen.installed.len(), 1, "{seen:?}");
+    assert!(seen.installed[0].contains("'web/node_modules'"));
+    put(&host.root.join("web/pnpm-workspace.yaml"), "storeDir: /x");
+    assert_eq!(host.both().await.0, Finding::Choice);
+}
+
 #[tokio::test]
 async fn the_settings_of_the_user_count_where_the_tool_looks_for_them() {
     let of_system = if cfg!(target_os = "macos") {
