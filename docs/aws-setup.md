@@ -56,7 +56,7 @@ region = "eu-west-1"
 account_id = "111122223333"
 ```
 
-`--account 111122223333` does the same for one setup.
+At its end, a setup prints these lines and names the configuration file that `kleya` uses, also if that comes from `--config` or `KLEYA_CONFIG`. `--account 111122223333` pins the account for one setup.
 
 ## In a script
 

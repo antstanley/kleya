@@ -164,6 +164,64 @@ fn a_pinned_setup_applies_the_plan_in_order_without_asking() {
 }
 
 #[test]
+fn the_end_names_the_configuration_file_that_is_used() {
+    let lab = three();
+    let apply = [&PIN[..], &["--yes"]].concat();
+    let named = |stderr: &str| {
+        let line = stderr
+            .lines()
+            .find(|l| l.contains("the configuration file"));
+        line.unwrap_or_else(|| panic!("{stderr}")).to_owned()
+    };
+    let used = |file: &str| format!("the configuration file of kleya is '{file}'");
+
+    // By the option, in a place that no other command looks at by itself.
+    let config = lab.config.to_str().unwrap();
+    let elsewhere = format!(
+        "{}, which other commands read only with --config '{config}' or KLEYA_CONFIG",
+        used(config)
+    );
+    let (code, _, stderr) = lab.run(&apply);
+    assert_eq!((code, named(&stderr)), (0, elsewhere.clone()));
+    let at = |part| stderr.find(part).unwrap();
+    assert!(at("the configuration file") < at("then run:"), "{stderr}");
+
+    // By the environment, and then in the usual place.
+    let setup = |file: Option<&str>| {
+        let mut command = Command::new(kleya_bin());
+        command.env("HOME", lab.dir.path());
+        command.env("KLEYA_RUNTIME_DIR", &lab.run_dir);
+        command.env_remove("KLEYA_CONFIG");
+        command.envs(file.map(|file| ("KLEYA_CONFIG", file)));
+        command
+            .args(["node", "provider", "setup", "mock"])
+            .args(&apply);
+        let out = command.stdin(Stdio::null()).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        named(&stderr)
+    };
+    assert_eq!(setup(Some(config)), elsewhere);
+    let usual = lab.dir.path().join(".config/kleya/config.yaml");
+    fs::create_dir_all(usual.parent().unwrap()).unwrap();
+    let bin_dir = lab.dir.path().join("bin");
+    let yaml = format!("capabilities: {{bin_dir: {}}}\n", bin_dir.display());
+    fs::write(&usual, yaml).unwrap();
+    assert_eq!(setup(None), used(usual.to_str().unwrap()));
+}
+
+#[test]
+fn a_plan_that_stops_does_not_name_the_configuration_file() {
+    let lab = three();
+    lab.fail("key", "provider", "access denied");
+    let apply = [&PIN[..], &["--yes"]].concat();
+    for args in [&apply[..], &["--dry-run"]] {
+        let (_, _, stderr) = lab.run(args);
+        assert!(!stderr.contains("the configuration file"), "{stderr}");
+    }
+}
+
+#[test]
 fn a_dry_run_shows_the_plan_on_stdout_and_changes_nothing() {
     let lab = three();
     // --yes says nothing here, so it needs no account.

@@ -3,6 +3,7 @@
 
 use crate::{
     clap_args::{Cli, SetupArgs},
+    config_loader::{file_to_edit, unusual_file},
     dispatch::{can_ask, confirm_or_cancel, discard_typed_ahead},
     envelope::{print_json_data, SetupReport, SetupResult},
     output::{self, Results},
@@ -13,6 +14,7 @@ use kleya_core::{
     util::{shell_word, wait_or_cancel},
     Error, ParsedConfig, PluginName, Result,
 };
+use kleya_ipc::store_place::quoted;
 use node_core::{
     SetupDirection, SetupPlan, SetupSpec, SetupStep, SetupStepOutcome, SetupStepState,
 };
@@ -62,6 +64,11 @@ pub async fn run(
 
     let mut report = new_report(args, plan);
     let ended = proceed(args, &provider, &mut client, &mut report, cancel).await;
+    if report.result == SetupResult::Done {
+        for line in what_next(cfg, &report.plan.next) {
+            output::hint(line);
+        }
+    }
     let _ = client.shutdown().await;
     if let (Err(_), SetupResult::Failed | SetupResult::Cancelled) = (&ended, report.result) {
         output::hint(way_on(args, cli, &report));
@@ -195,13 +202,23 @@ async fn proceed(
         0 => "everything was in place, nothing was changed".to_owned(),
         _ => format!("{} made", counted(changes, "change")),
     };
-    let done = Results::beside(args.json).line(format_args!(
+    Results::beside(args.json).line(format_args!(
         "provider '{provider}' is set up in {scope}: {made}"
-    ));
-    for line in &report.plan.next {
-        output::hint(line);
+    ))
+}
+
+/// What the provider says about the time after the setup, and first the file that it calls the
+/// configuration file of kleya. Only this program knows which one that is.
+fn what_next(cfg: &ParsedConfig, next: &[String]) -> Vec<String> {
+    if next.is_empty() {
+        return Vec::new();
     }
-    done
+    let file = quoted(&file_to_edit(cfg.file.as_deref()));
+    let option = unusual_file(cfg).map_or_else(String::new, |_| {
+        format!(", which other commands read only with --config {file} or KLEYA_CONFIG")
+    });
+    let named = format!("the configuration file of kleya is {file}{option}");
+    std::iter::once(named).chain(next.iter().cloned()).collect()
 }
 
 fn counted(count: usize, what: &str) -> String {
