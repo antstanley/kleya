@@ -122,6 +122,24 @@ jobs:
           KLEYA_DIST_MANIFEST: ${{ runner.temp }}/dist-manifest.json
       - run: cargo deny check
 
+  # Installs and starts a Node in a container of Amazon Linux 2023 without systemd, with the
+  # scripts that kleya-node-aws renders. ubuntu-22.04, because the binaries must run with the
+  # older glibc of that image, as in release.yml.
+  container:
+    needs: passed
+    if: ${{ !cancelled() && !contains(fromJSON(needs.passed.outputs.jobs || '[]'), 'container') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with: { toolchain: 1.100.1 }
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo build --locked --bin kleya --bin kleyad --bin kleya-noded --bin kleya-spaced
+      - run: crates/kleya-daemon/tests/container/run.sh target/debug
+
   # Apple's NFS client and terminals differ from those of Linux, so what depends
   # on them runs on every supported macOS release that has an arm64 image, but on
   # a pull request only on macOS 26, to keep its run short. A fault that only macOS

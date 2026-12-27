@@ -334,7 +334,7 @@ mod tests {
         })
     }
 
-    fn parse(units: Vec<Value>) -> Result<SuperviseConfig> {
+    fn parse(units: &[Value]) -> Result<SuperviseConfig> {
         let config = json!({"version": 1, "user": "ec2-user", "units": units});
         SuperviseConfig::parse(config.to_string().as_bytes())
     }
@@ -343,7 +343,7 @@ mod tests {
     fn changed(change: impl Fn(&mut Value)) -> Result<SuperviseConfig> {
         let mut value = unit("kleyad", 10);
         change(&mut value);
-        parse(vec![value])
+        parse(&[value])
     }
 
     #[test]
@@ -369,15 +369,15 @@ mod tests {
     #[test]
     fn stop_times_have_a_limit_for_one_and_for_all() {
         for (one, valid) in [(0, true), (89, true), (90, true), (91, false)] {
-            assert_eq!(parse(vec![unit("kleyad", one)]).is_ok(), valid, "{one}");
+            assert_eq!(parse(&[unit("kleyad", one)]).is_ok(), valid, "{one}");
         }
         for (last, valid) in [(9, true), (10, true), (11, false)] {
-            let units = vec![
+            let units = [
                 unit("kleyad", 10),
                 unit("kleya-spaced", 90),
                 unit("kleya-noded", last),
             ];
-            let parsed = parse(units);
+            let parsed = parse(&units);
             assert_eq!(parsed.is_ok(), valid, "{last}: {parsed:?}");
         }
     }
@@ -385,10 +385,10 @@ mod tests {
     #[test]
     fn units_have_a_number_and_names_of_their_own() {
         for (count, valid) in [(0, false), (1, true), (15, true), (16, true), (17, false)] {
-            let units = (0..count).map(|n| unit(&format!("kleya-{n}"), 1)).collect();
-            assert_eq!(parse(units).is_ok(), valid, "{count}");
+            let units: Vec<_> = (0..count).map(|n| unit(&format!("kleya-{n}"), 1)).collect();
+            assert_eq!(parse(&units).is_ok(), valid, "{count}");
         }
-        let twice = parse(vec![unit("kleyad", 1), unit("kleyad", 1)]).unwrap_err();
+        let twice = parse(&[unit("kleyad", 1), unit("kleyad", 1)]).unwrap_err();
         assert!(twice.to_string().contains("kleyad is there twice"));
     }
 

@@ -1014,12 +1014,15 @@ Each of these answers the single argument `--version` with its name and version,
 
 ```text
 kleyad [-v|--verbose] [--json-logs] serve [--state-dir <DIR>] [--run-dir <DIR>]
-       [--bin-dir <DIR>] [--system-node] [--loopback-only]
+       [--bin-dir <DIR>] [--system-node] [--loopback-only] [--supervisor[=<SOCKET>]]
+kleyad [-v|--verbose] [--json-logs] supervise --config <FILE> [--socket-dir <DIR>]
+       [--run-dir <DIR>] [--log-dir <DIR>]
 kleyad [-v|--verbose] [--json-logs] fingerprint [--state-dir <DIR>] [--system-node]
 kleyad revision
 ```
 
-- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds `iroh` to `127.0.0.1` only, without a relay, for offline testing: no other host can connect, and `kleyad` can connect to none.
+- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds `iroh` to `127.0.0.1` only, without a relay, for offline testing: no other host can connect, and `kleyad` can connect to none. `--supervisor` restarts services through `kleyad supervise` instead of systemd, by default at `/run/kleya-supervise/supervise.sock`.
+- `supervise`: Runs the daemons of a Linux host [without systemd](nodes.md#a-container-without-systemd), such as a container, and stops them on `SIGTERM`. Defaults: `--socket-dir /run/kleya-supervise`, `--run-dir /run/kleya`, `--log-dir /var/log/kleya`. Exits `0` after it has stopped all of them.
 - `fingerprint`: Prints the durable 64-hex composite BLAKE3 host fingerprint without creating missing keys.
 - `revision`: Prints the build revision string.
 

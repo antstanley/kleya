@@ -287,6 +287,54 @@ To run `kleya-noded` with a custom readiness probe on a non-EC2 host, pass `--co
 
 With `cloud-init`, start `kleya-noded` only after the last stage of `cloud-init`: put `After=cloud-final.service` in its systemd unit, or in the unit of `kleyad` with `After=kleyad.service` in that of `kleya-noded`. Otherwise the Node can report that it is ready while a reboot is still in progress, because the record of the earlier boot can still be there. Nodes that `kleya launch` creates have this order.
 
+### A container without systemd
+
+`kleyad supervise` starts `kleyad`, `kleya-noded` and the daemon of each Space in a Linux container, restarts them after a failure, and stops them in order. `kleya node update` and its rollback need such a supervisor. `kleya launch` does not make containers yet, so you write the image yourself. No command writes the `binding.json` that such a Node needs in `/var/lib/kleya` before you can enroll it, so for now this is of use only if you already make that file for your Nodes.
+
+1. Install `kleyad`, `kleya-noded`, `kleya` and, for Spaces, `kleya-spaced` in `/opt/kleya/bin`. The directory and the files belong to the account that your programs run as, `ec2-user` in this example, because an update replaces them. Make `/var/lib/kleya` for the same account, with mode `0700`.
+2. Install a second copy of `kleyad` as `/usr/local/libexec/kleya/kleyad`, owned by root. Only this one runs as root.
+3. Write `/etc/kleya/supervise.json`, owned by root and writable by nobody else:
+
+   ```json
+   {
+     "version": 1,
+     "user": "ec2-user",
+     "units": [
+       {
+         "name": "kleyad",
+         "argv": ["/opt/kleya/bin/kleyad", "serve", "--system-node", "--supervisor"],
+         "restart": "on-failure",
+         "stop_seconds": 10,
+         "output": "log"
+       },
+       {
+         "name": "kleya-spaced",
+         "argv": ["/opt/kleya/bin/kleya-spaced", "serve", "--system-node", "--space", "%i"],
+         "restart": "on-failure",
+         "stop_seconds": 90,
+         "output": "log"
+       },
+       {
+         "name": "kleya-noded",
+         "argv": ["/opt/kleya/bin/kleya-noded", "serve", "--system-node", "--readiness", "immediate"],
+         "restart": "on-failure",
+         "stop_seconds": 10,
+         "output": "log"
+       }
+     ]
+   }
+   ```
+
+4. Let the container run `/usr/local/libexec/kleya/kleyad supervise --config /etc/kleya/supervise.json` as root. It may be process 1.
+
+Units start in this order and stop in the opposite one. `%i` stands for the name of a Space, whose daemon starts when it is needed. Put no secret in this file: every program in the container can read it.
+
+- **Stopping.** The last edits of a Space can take 90 seconds to store. Stop the container with `docker stop -t 120`, because Docker otherwise ends it after 10 seconds.
+- **Logs.** The log of the container says which daemon has started, failed or stopped. What a daemon prints is in `/var/log/kleya/` in the container, at most 20 MiB for each.
+- **Rights.** The container needs no additional capability and works with `no-new-privileges`. It has no limit on the [memory](#memory) of a single session.
+- **Restarts.** Every program of the account can ask the supervisor to restart these daemons, and for nothing else. `kleya cap disable --node` is refused.
+- **Updates.** A new `kleyad` that its controller does not reach is rolled back. One that stops by itself before that is not, as with [hand-started daemons](#updating-revoking-and-terminating-nodes).
+
 ## Persistent machine settings (`RemoteMachine`)
 
 Apply a full atomic replacement of persistent machine settings with `kleya node configure HANDLE machine.json` (or `kleya launch --machine machine.json`). Document limit: **1 MiB** (`FILE_MAX`).

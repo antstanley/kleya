@@ -17,7 +17,7 @@ use kleya_net::{
     transport::{bind_endpoint, close_endpoint},
 };
 use serde_json::json;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 const RETURN_LIMIT: Duration = Duration::from_secs(40);
@@ -33,7 +33,7 @@ struct Pair {
     cancel: CancellationToken,
 }
 
-async fn on_the_bus(socket: &PathBuf, request: &BusRequest) -> Result<BusResponse> {
+async fn on_the_bus(socket: &Path, request: &BusRequest) -> Result<BusResponse> {
     let hello = BusHello {
         ipc_version: IpcVersion::V1,
         client_kind: BusClientKind::Cli,

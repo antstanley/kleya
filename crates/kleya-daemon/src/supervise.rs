@@ -170,23 +170,25 @@ impl Supervisor {
         }
     }
 
+    /// Tell every instance of `unit` to stop. The tasks end when the instances have.
+    fn stop_instances(&self, unit: &SuperviseUnit) -> JoinSet<()> {
+        let mut stopping = JoinSet::new();
+        for (id, handle) in &mut self.units().known {
+            if id.name == unit.name {
+                if let Some(ended) = handle.stop() {
+                    stopping.spawn(ended);
+                }
+            }
+        }
+        stopping
+    }
+
     /// Stop the units in the opposite order of their start. Instances of one template stop at the
     /// same time, so the limits of the configuration hold however many there are.
     async fn stop_all(&self) {
         self.units().is_closing = true;
         for unit in self.config.units.iter().rev() {
-            let mut stopping = JoinSet::new();
-            let mut units = self.units();
-            let of_unit = units
-                .known
-                .iter_mut()
-                .filter(|(id, _)| id.name == unit.name);
-            for (_, handle) in of_unit {
-                if let Some(ended) = handle.stop() {
-                    stopping.spawn(ended);
-                }
-            }
-            drop(units);
+            let mut stopping = self.stop_instances(unit);
             while stopping.join_next().await.is_some() {}
         }
     }

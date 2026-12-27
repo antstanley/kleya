@@ -185,6 +185,10 @@ fn append_configs(out: &mut String, backend: ContainerBackend) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AwsPluginError::ConfigInvalid`] if a binary is missing or its URL is no HTTPS URL.
+///
+/// # Panics
+///
+/// If an asset for containers uses systemd or changes the settings of the SSH server.
 pub fn render_container_install(
     setup: &ContainerSetup<'_>,
     cfg: &AwsProviderConfig,
