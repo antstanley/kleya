@@ -15,6 +15,7 @@ pub mod config_loader;
 pub mod dispatch;
 pub mod envelope;
 pub mod exit_code;
+pub(crate) mod interrupt;
 pub mod library;
 pub mod logging;
 pub mod node;
