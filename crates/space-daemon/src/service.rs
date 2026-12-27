@@ -137,6 +137,7 @@ mod announced;
 mod attach;
 mod author;
 mod contribute;
+mod copy;
 mod durable;
 mod flush;
 mod flusher;
@@ -194,8 +195,9 @@ pub struct DaemonOptions {
     /// Check leases only when [`SpaceDaemon::heartbeat`] is called (used by integration tests that
     /// decide on the order of all requests).
     pub heartbeats_on_request: bool,
-    /// Whether workspaces are flushed without being asked to. A test that decides about each flush
-    /// itself turns this off.
+    /// Whether workspaces are flushed, and a local copy is copied in and kept in step, without
+    /// being asked to. A test that decides about each flush itself turns this off, and calls
+    /// [`SpaceDaemon::tend_local_copy`].
     pub flushes_in_background: bool,
     /// Whether shared data and contributions of other hosts are looked for without being asked to,
     /// and shared data is published. A test that decides about each look calls
@@ -370,6 +372,8 @@ pub struct SpaceDaemon {
     is_tidying: AtomicBool,
     /// Flushes under way. Their turns come before `state`.
     flushes: Flushes,
+    /// Notified when the local copy has something to do at once.
+    copy_wanted: tokio::sync::Notify,
     /// Held for a whole teardown, which locks `state` only at times.
     teardown: Mutex<()>,
     /// Held from when a new grant is about to replace the last one until it has. Comes before
@@ -444,6 +448,7 @@ impl SpaceDaemon {
             contributions: Contributions::default(),
             publications: Publications::default(),
             flushes: Flushes::default(),
+            copy_wanted: tokio::sync::Notify::new(),
             teardown: Mutex::new(()),
             attaching: Mutex::new(()),
             suspending: Mutex::new(()),
@@ -630,9 +635,14 @@ impl SpaceDaemon {
         self.moves.end().await
     }
 
+    /// What comes before every request is answered, or refused.
+    async fn prepare_for(&self, request: &SpaceIpcRequest) -> Result<()> {
+        self.end_grant_before(request).await;
+        self.check_not_moving(request)
+    }
+
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
-        self.end_grant_before(&req).await;
-        self.check_not_moving(&req)?;
+        self.prepare_for(&req).await?;
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -642,6 +652,7 @@ impl SpaceDaemon {
                 sealed_subkeys_b64,
                 mountpoint,
                 headless,
+                copy,
                 workspace,
                 lease_mode,
                 ..
@@ -651,7 +662,7 @@ impl SpaceDaemon {
                     grant: *grant,
                     mlkem768_ciphertext_b64,
                     sealed_subkeys_b64,
-                    place: Place::asked_for(mountpoint, headless),
+                    place: Place::asked_for(mountpoint, headless, copy),
                     workspace,
                     lease_mode,
                 }))
@@ -906,10 +917,14 @@ impl SpaceDaemon {
         let online_peers = self.mesh.online_peer_count().await;
         let (site, sources, blocked) = self.hydrator.status().await;
         let state = self.state.lock().await;
+        let copy = match &state.space {
+            SpaceState::Attached(space) => space.copy.as_ref().and_then(|copy| copy.status()),
+            _ => None,
+        };
         let (config, mounted, mountpoint, leases) = match &state.space {
             SpaceState::Attached(space) => (
                 &space.config,
-                space.is_mounted(),
+                space.is_mounted() && copy.is_none(),
                 &space.mountpoint,
                 &space.leases,
             ),
@@ -972,6 +987,7 @@ impl SpaceDaemon {
             grant,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            copy: copy.map(Box::new).or_else(|| self.left_copy_status()),
             store_dir: Some(self.shown_place()),
             quarantines,
             host_files: Vec::new(),
@@ -983,21 +999,27 @@ impl SpaceDaemon {
     async fn retained_status(&self) -> Result<SpaceIpcResponse> {
         let space = &self.options.space;
         let record = self.beside(StoreDir::record).await?;
-        let record = record.ok_or_else(|| not_attached(space))?;
+        let copy = self.copy_record()?;
+        let space_id = match (&record, &copy) {
+            (Some(store), _) => store.space_id,
+            (None, Some(copy)) => copy.space_id,
+            (None, None) => return Err(not_attached(space)),
+        };
         Ok(SpaceIpcResponse::Status {
             space_name: space.clone(),
-            space_id: record.space_id,
+            space_id,
             mounted: false,
             mountpoint: None,
             leased_workspaces: Vec::new(),
             online_peers: 0,
-            store_retained: true,
+            store_retained: record.is_some(),
             durability: None,
             hydration: None,
             host_files: Vec::new(),
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            copy: self.left_copy_status(),
             store_dir: Some(self.shown_place()),
             quarantines: None,
             manifest_missing: false,
@@ -1037,9 +1059,15 @@ impl SpaceDaemon {
         mode: Option<LeaseMode>,
         takeover: bool,
     ) -> Result<SpaceIpcResponse> {
-        let of_space = self.lock_attached().await?.lease_mode;
-        let attached = self.attach_workspace(workspace, mode.or(of_space), takeover);
-        let mut attached = attached.await?;
+        let (of_space, copied_to) = {
+            let attached = self.lock_attached().await?;
+            (attached.lease_mode, attached.copied_to())
+        };
+        let mode = mode.or(of_space);
+        let mut attached = match copied_to {
+            Some(path) => self.attach_copied(workspace, mode, takeover, &path).await?,
+            None => self.attach_workspace(workspace, mode, takeover).await?,
+        };
         self.publish_peer_presence(&mut attached).await;
         drop(attached);
         self.await_restored().await;
@@ -1055,8 +1083,7 @@ impl SpaceDaemon {
             attached.mounted_at()
         };
         self.write_back_mounted(mounted_at.as_deref()).await?;
-        self.flush_workspace(workspace).await?;
-        Ok(SpaceIpcResponse::Ok)
+        self.flush_for_user(workspace).await
     }
 
     /// Create the workspace if the bucket has none, else attach to its stored lease.
@@ -1256,7 +1283,11 @@ impl SpaceDaemon {
         env.insert("KLEYA_SPACE".into(), space);
         env.insert("KLEYA_SPACE_WS".into(), workspace.as_str().to_owned());
         env.extend(git_signing_env(attached, workspace, sign_program)?);
-        let mountpoint = attached.mounted_at();
+        let copy = attached.live_copy();
+        if let Some(copy) = copy.filter(|copy| !copy.has(workspace)) {
+            return Err(copy::not_there(copy, workspace));
+        }
+        let mountpoint = attached.files_at();
         let mountpoint = mountpoint.map(|path| path.display().to_string());
         drop(guard);
         let host_files = if host_files {
@@ -1340,13 +1371,9 @@ impl SpaceDaemon {
         let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
         self.refresh_access_if_reachable(attached).await?;
         let subkeys = attached.require_live_subkeys(now)?;
-        let mountpoint = attached
-            .mountpoint
-            .as_ref()
-            .filter(|_| attached.is_mounted())
-            .ok_or_else(|| SpaceError::Validation {
-                reason: "VerifyCommit over IPC requires a mounted Space".into(),
-            })?;
+        let mountpoint = attached.files_at().ok_or_else(|| SpaceError::Validation {
+            reason: "VerifyCommit over IPC requires a mounted Space".into(),
+        })?;
         let raw = read_commit_object(&mountpoint.join("repo"), rev).await?;
         let attestations = attached.attestations_by_payload.lock();
         let attestations = attestations.unwrap_or_else(PoisonError::into_inner).clone();
@@ -1483,7 +1510,7 @@ fn git_signing_env(
         ("user.signingkey", format!("key::{public_key}")),
         ("gpg.ssh.program", sign_program),
     ];
-    if let Some(mountpoint) = &attached.mountpoint {
+    if let Some(mountpoint) = attached.files_at().or_else(|| attached.mountpoint.clone()) {
         let signers = mountpoint.join("repo/.git/kleya-space/allowed_signers");
         settings.push(("gpg.ssh.allowedSignersFile", signers.display().to_string()));
     }

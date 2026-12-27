@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
 
-Every host mounts a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
+Every host that can mount shows a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
 
 ---
 
@@ -51,6 +51,8 @@ Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns 
 Nothing can be created in the mount root and in `ws/` either (`NFS3ERR_ROFS`). The mode and the times of these directories, `repo/`, `repo/.git/`, `repo/.git/worktrees/`, `repo/.jj/` and `repo/.jj/repo/` can be set all the same, because `cp` sets those of the directory that it copies into and fails if it cannot. They stay on the host and decide nothing.
 
 `repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any. Its `info/exclude` has the patterns `._*` and `.venv`. The second one is for `uv`, which can make `.venv` a link, and a `.gitignore` with `.venv/` covers only a directory. A mount adds it to a repository whose `info/exclude` is still the one that an earlier version of Kleya wrote. A file that somebody has changed stays as it is.
+
+**Without a mount.** A host with a [local copy](08-local-copy.md) has `repo/.git/` and its leased workspaces as ordinary files, and nothing else of the Space. So programs there can neither take nor see claims.
 
 **Extended attributes of macOS.** NFSv3 has none, so the macOS client keeps those of `<name>` in a file `._<name>` beside it, and renames and removes that with the file. For the server it is a file like any other. In a workspace it is stored and moves with it, so the attributes do too. In `artifacts/` it is published when it is renamed with its file. In `shared/` hosts with an unlimited grant share it like every other file, and if it and its file both get a conflict copy, the names of the copies belong together as well. In `repo/` it stays on the host, except in the directory of a worktree. Git and `jj` do not add it by themselves because of `info/exclude`, which stays on each host. The mount root, `ws/`, `repo/` and `shared/claims/` cannot hold such files, so attributes cannot be set on what is directly in them, such as `ws/<ws>/` itself.
 

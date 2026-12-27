@@ -117,6 +117,9 @@ impl SpaceDaemon {
         let used = async {
             // One that was before this one may have mounted the Space.
             self.check_place(&place).await?;
+            if matches!(place, Place::CopiedTo(_)) {
+                self.check_grant_of_copy(&access.grant).await?;
+            }
             self.store_left_out(&access.grant).await?;
             Box::pin(self.use_access(access, place, workspace, lease_mode)).await
         }
@@ -171,9 +174,14 @@ impl SpaceDaemon {
             self.settle_workspace(&workspace, left).await;
         }
         self.finish_attach(&place).await?;
-        let mut attached = match workspace {
-            Some(workspace) => self.attach_workspace(workspace, lease_mode, false).await?,
-            None => self.lock_attached().await?,
+        let mut attached = match (workspace, &place) {
+            (Some(workspace), Place::CopiedTo(path)) => {
+                let path = self.copy_path(path.as_deref())?;
+                self.attach_copied(workspace, lease_mode, false, &path)
+                    .await?
+            }
+            (Some(workspace), _) => self.attach_workspace(workspace, lease_mode, false).await?,
+            (None, _) => self.lock_attached().await?,
         };
         self.publish_peer_presence(&mut attached).await;
         drop(attached);
@@ -243,6 +251,22 @@ impl SpaceDaemon {
             // This finds the other host as well, fences the workspace and fails.
             self.flush_workspace(&workspace).await?;
         }
+    }
+
+    /// The same for a host with a local copy, which gets the files of the workspace afterwards.
+    pub(super) async fn attach_copied(
+        &self,
+        workspace: WorkspaceName,
+        mode: Option<LeaseMode>,
+        takeover: bool,
+        path: &Path,
+    ) -> Result<MappedMutexGuard<'_, AttachedSpace>> {
+        let is_new = !self.lock_open().await?.leases.contains_key(&workspace);
+        let attached = self.attach_workspace(workspace.clone(), mode, takeover);
+        let mut attached = attached.await?;
+        self.copy_in(&mut attached, &workspace, path, is_new)
+            .await?;
+        Ok(attached)
     }
 
     /// Check a request and open what it is sealed around.
@@ -691,7 +715,11 @@ impl SpaceDaemon {
 
     /// Serve the attached Space and mount it. On failure it stays unmounted.
     async fn mount_attached(&self, attached: &mut AttachedSpace, mountpoint: &Path) -> Result<()> {
-        assert!(attached.nfs.is_none());
+        assert!(attached.nfs.is_none() && attached.live_copy().is_none());
+        if !attached.vfs.disk_trees()?.is_empty() {
+            // Nothing would say any more which files of the copy the store has.
+            return Err(self.lost_copy());
+        }
         attached.use_scope()?;
         let os_mounts = &self.options.os_mounts;
         let mountpoint = &os_mounts.prepare(&self.options.space, mountpoint).await?;
@@ -812,6 +840,7 @@ impl SpaceDaemon {
                 ),
             });
         }
+        attached.check_no_old_files(workspace)?;
         let mode = mode.unwrap_or(LeaseMode::Strict);
         let asked = self.options.clock.moment();
         let lease = self.take_lease(attached, workspace, mode, takeover).await?;
@@ -1059,6 +1088,7 @@ impl SpaceDaemon {
             store: access.store,
             host_endpoint: access.host_endpoint,
             nfs: None,
+            copy: None,
             watching: Watching::new(&self.leases),
             vfs,
             local,

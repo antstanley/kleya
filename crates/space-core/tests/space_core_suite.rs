@@ -360,6 +360,7 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         sealed_subkeys_b64: bundle.sealed_subkeys_b64,
         mountpoint: Some("/tmp/mnt".into()),
         headless: false,
+        copy: false,
         workspace: Some(ws_a),
         lease_mode: Some(LeaseMode::Optimistic),
     };

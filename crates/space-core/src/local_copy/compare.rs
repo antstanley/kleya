@@ -179,9 +179,7 @@ pub fn compare(
                 continue;
             }
             (Part::Foreign(reason), _) => {
-                // What is below a foreign directory is not named beside it.
-                let above = ancestors(path).find(|dir| found.contains_key(*dir));
-                if above.is_none_or(|dir| !matches!(rules.part(dir), Part::Foreign(_))) {
+                if !is_below_foreign(rules, found, path) {
                     result.add_problem(path, reason);
                 }
                 result.add_elsewhere(entry);
@@ -219,6 +217,12 @@ pub fn compare(
         noted.is_some_and(|noted| !result.seen.contains(&noted.state.ino))
     });
     Ok(result)
+}
+
+/// Whether the directory of `path` is foreign and in the listing. Then only that is named.
+fn is_below_foreign(rules: TreeRules<'_>, found: &Listing, path: &str) -> bool {
+    let above = ancestors(path).find(|dir| found.contains_key(*dir));
+    above.is_some_and(|dir| matches!(rules.part(dir), Part::Foreign(_)))
 }
 
 /// The noted names that the listing lacks and this comparison is responsible for.

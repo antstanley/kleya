@@ -1,4 +1,5 @@
-//! `OpenCode` 1 and 2: `mcp.servers.<name>` in its user configuration.
+//! `OpenCode` 1 and 2: `mcp.servers.<name>` in its user configuration. Both also read servers that
+//! are directly under `mcp`.
 
 use super::{entries, launcher::Resolved, ConfigFormat, ConfigTable};
 use crate::library::names::{HarnessId, LibraryServerName};
@@ -9,6 +10,9 @@ pub(super) const FILES: &[&str] = &[
     ".config/opencode/opencode.json",
     ".config/opencode/opencode.jsonc",
 ];
+
+/// Where servers are too.
+pub(super) const RIVAL_KEYS: &[&str] = &["mcp"];
 
 pub(super) fn table(servers: &BTreeMap<LibraryServerName, Resolved>) -> ConfigTable {
     ConfigTable {

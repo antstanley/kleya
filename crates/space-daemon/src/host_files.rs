@@ -24,7 +24,7 @@ use std::{
     fmt::Write as _,
     fs::File,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
@@ -39,7 +39,19 @@ mod tree;
 use place::SpaceDir;
 
 /// Where the directories of all Spaces are in the one for caches.
-pub(crate) const BELOW_CACHES: &str = "kleya/workspaces";
+const BELOW_CACHES: &str = "kleya/workspaces";
+
+/// Whether `dir`, a path without links, is in what some Space keeps outside its mount. The daemon
+/// of that Space deletes everything there, and knows only its own store. It can have been started
+/// with another directory for caches, so only the end of the path counts.
+pub(crate) fn is_among_host_files(dir: &Path) -> bool {
+    dir.ancestors().any(|dir| {
+        let is_space = |name: &str| SpaceId::from_hex(name).is_ok();
+        let name = dir.file_name().and_then(|name| name.to_str());
+        name.is_some_and(is_space) && dir.parent().is_some_and(|dir| dir.ends_with(BELOW_CACHES))
+    })
+}
+
 /// Begin of the name of a directory that is being deleted. No workspace can have such a name.
 const DELETED: &str = ".deleted-";
 const RANDOM_BYTES: usize = 8;

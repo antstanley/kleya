@@ -1,10 +1,9 @@
 use super::*;
-use crate::limits::HOST_FILES_OPEN_DIRS_MAX;
+use crate::{limits::HOST_FILES_OPEN_DIRS_MAX, local_copy::disk::COPY_ID_FILE};
 use space_core::model::SpaceName;
 use std::{
     fs,
     os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _},
-    path::Path,
 };
 
 fn id(seed: u8) -> SpaceId {
@@ -169,6 +168,22 @@ fn a_file_or_an_unsafe_directory_for_caches_is_refused() {
         files.doom(id(1), None);
         assert_eq!(files.delete(), vec![]);
     }
+}
+
+/// Its passes would store the packages for everybody who reads that Space.
+#[test]
+fn a_directory_for_caches_in_a_local_copy_is_refused() {
+    let host = Host::new();
+    let copy = host.dir.path().canonicalize().unwrap();
+    let mark = copy.join(COPY_ID_FILE);
+    fs::create_dir(mark.parent().unwrap()).unwrap();
+    fs::write(&mark, "1").unwrap();
+    let created = host.files().create(id(1), &ws("main"));
+    let refused = created.unwrap_err().to_string();
+    assert!(refused.contains("inside the local copy"), "{refused}");
+    assert_eq!(host.names(id(1)), Vec::<String>::new());
+    fs::remove_file(&mark).unwrap();
+    host.files().create(id(1), &ws("main")).unwrap();
 }
 
 #[test]

@@ -29,6 +29,7 @@ pub struct RunningDaemon {
     access_task: JoinHandle<()>,
     heartbeat_task: JoinHandle<()>,
     flush_task: Option<JoinHandle<()>>,
+    copy_task: Option<JoinHandle<()>>,
     follow_task: Option<JoinHandle<()>>,
     share_task: Option<JoinHandle<()>>,
     announced_task: JoinHandle<()>,
@@ -78,6 +79,9 @@ impl RunningDaemon {
         let _ = self.access_task.await;
         if let Some(flush_task) = self.flush_task {
             let _ = flush_task.await;
+        }
+        if let Some(copy_task) = self.copy_task {
+            let _ = copy_task.await;
         }
         if let Some(follow_task) = self.follow_task {
             let _ = follow_task.await;
@@ -235,6 +239,9 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let flushing = flushes_in_background.then(|| Arc::clone(&daemon));
     let flushing = flushing.map(|daemon| daemon.flush_in_background(shutdown.clone()));
     let flush_task = flushing.map(tokio::spawn);
+    let copying = flushes_in_background.then(|| Arc::clone(&daemon));
+    let copying = copying.map(|daemon| daemon.follow_local_copy(shutdown.clone()));
+    let copy_task = copying.map(tokio::spawn);
     let following = follows_contributions.then(|| Arc::clone(&daemon));
     let following = following.map(|daemon| daemon.follow_contributions(shutdown.clone()));
     let follow_task = following.map(tokio::spawn);
@@ -257,6 +264,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         access_task,
         heartbeat_task,
         flush_task,
+        copy_task,
         follow_task,
         share_task,
         announced_task,
