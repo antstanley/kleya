@@ -87,7 +87,8 @@
             "script": {
               "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/Payload" }]
             },
-            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] }
+            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] },
+            "credentials": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RunCredentialsId" }] }
           }
         },
         {
@@ -100,7 +101,8 @@
             "pty": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/TerminalSize" }] },
             "term": { "type": ["string", "null"] },
             "zstd": { "type": "boolean" },
-            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] }
+            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] },
+            "credentials": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RunCredentialsId" }] }
           }
         },
         {
@@ -111,7 +113,8 @@
             "kind": { "const": "shell" },
             "size": { "$ref": "#/$defs/TerminalSize" },
             "term": { "type": ["string", "null"] },
-            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] }
+            "memory": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/MemorySize" }] },
+            "credentials": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RunCredentialsId" }] }
           }
         },
         {
@@ -120,7 +123,8 @@
           "required": ["kind", "argv"],
           "properties": {
             "kind": { "const": "terminal" },
-            "argv": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteArgv" }
+            "argv": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteArgv" },
+            "credentials": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RunCredentialsId" }] }
           }
         },
         {
@@ -169,6 +173,63 @@
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "library-status" } } }
+      ]
+    },
+    "RunCredentialsId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Names a packet that was stored with run-credentials."
+    },
+    "NodeControlRequest": {
+      "description": "JSON payload of CoreFrame::CapabilityControl for the capability nodes. The packet is at most RUN_CREDENTIALS_BYTES_MAX bytes.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "health" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id", "packet"],
+          "properties": {
+            "kind": { "const": "run-credentials" },
+            "id": { "$ref": "#/$defs/RunCredentialsId" },
+            "packet": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionPacket" }
+          }
+        }
+      ]
+    },
+    "NodeControlReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capability", "instance", "revision", "status"],
+          "properties": {
+            "kind": { "const": "health" },
+            "capability": { "const": "nodes" },
+            "instance": { "const": "default" },
+            "revision": { "type": "string" },
+            "status": { "const": "ok" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "ok" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "reason"],
+          "properties": {
+            "kind": { "const": "invalid" },
+            "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" }
+          }
+        }
       ]
     },
     "NodeFrame": {

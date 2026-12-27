@@ -157,6 +157,8 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 4. Run a job snapshot if `--remote-job <FILE>` is given.
 5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 4 runs in its own directory.
 
+`--preset NAME` gives the job and the shell a [secret](credentials.md#secrets-for-one-program). It asks before anything is launched.
+
 ```bash
 kleya launch --name worker \
   --instance-type c7g.4xlarge --disk 200 \
@@ -322,6 +324,7 @@ Run a versioned, snapshotted job with `kleya node apply HANDLE job.json` (or `kl
 - `script` is a relative path resolved next to the local `job.json` on your workstation and snapshotted before upload. It runs with `bash -e`.
 - Each entry in `commands` is a literal argv array (`1..=256` NUL-free strings, executable first — no shell interpolation).
 - Each step streams stdout and stderr separately and stops on first failure.
+- Never write a secret into a job. `kleya node apply dev job.json --preset npm` gives every step a [stored secret](credentials.md#secrets-for-one-program), after a question.
 
 ## Interactive `exec`, `harness`, and `connect`
 
@@ -338,12 +341,15 @@ kleya node harness dev --pty -- claude
 # Attach and mount a Space, and start the harness in its workspace
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 
+# Give the program a secret that you have stored with `kleya creds store`. It asks first
+kleya node harness dev --pty --preset agent -- claude
+
 # Interactive login shell over PTY
 kleya connect dev
 ```
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly. `node exec` and `node harness` return `77` instead if the program failed after its session [ran out of memory](#memory).
-- A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
+- A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`, and the [secrets](credentials.md#secrets-for-one-program) of `--preset`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
 - If the program does not exist on the Node, the error names it and the directories that were searched: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
@@ -423,7 +429,7 @@ Then start a persistent session on the Node:
 kleya node terminal dev -- claude
 ```
 
-`kleya` prints the session reference (extracted from `{"session_id": "..."}` for `"rex-json"`, or a single line for `"line"`).
+`kleya` prints the session reference (extracted from `{"session_id": "..."}` for `"rex-json"`, or a single line for `"line"`). With `--preset`, the adapter gets the [secrets](credentials.md#secrets-for-one-program) in its environment. A terminal server that it starts keeps them for all later sessions, and one that runs already may not pass them on.
 
 ### Local terminal adapter (`--local-adapter`)
 
@@ -443,7 +449,7 @@ Run:
 kleya node terminal dev --local-adapter desktop.json -- claude
 ```
 
-`kleya` invokes your wrapper with `KLEYA_EXPECTED_ACCOUNT=<scope>` and appends `<kleya-exe> [--provider <p>] --expected-account <scope> node harness --pty <host_id> -- <argv...>`. The wrapper must print one non-empty reference (or `rex-json` payload) on stdout within 30 seconds.
+`kleya` invokes your wrapper with `KLEYA_EXPECTED_ACCOUNT=<scope>` and appends `<kleya-exe> [--provider <p>] --expected-account <scope> node harness --pty [--preset <name[=variable]>]... <host_id> -- <argv...>`. The wrapper must print one non-empty reference (or `rex-json` payload) on stdout within 30 seconds.
 
 ## Resumable BLAKE3 file copy (`kleya node copy`)
 
@@ -483,6 +489,8 @@ kleya node revoke dev
 kleya terminate dev
 kleya terminate dev --yes
 ```
+
+`kleya terminate` ends by naming the [stored secrets](credentials.md#stored-secrets) that the Node had got. They work on until you end them at their issuers.
 
 Commits in a Space are stored too, but stashes [stay on the Node](spaces.md#what-stays-on-a-host) and are lost, and so are tags if the Node is limited to workspaces. If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
 

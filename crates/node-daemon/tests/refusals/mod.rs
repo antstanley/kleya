@@ -129,6 +129,7 @@ fn run(script: &str) -> NodeRequest {
         term: None,
         zstd: false,
         memory: None,
+        credentials: None,
     }
 }
 
@@ -155,15 +156,12 @@ async fn start_refused(
     (conn, tx, rx)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_that_is_not_ready_only_runs_what_ignores_that() {
-    let probe = NodeReadinessProbe::Command {
-        argv: argv(&["/bin/sh", "-c", "exit 4"]),
-    };
-    let lab = Lab::start(probe).await;
+/// One request of each kind that a Node refuses while it is not ready, and whether it asks to
+/// ignore that.
+fn refused_requests() -> Vec<(NodeRequest, bool)> {
     let document = || Payload::from_bytes(br#"{"version":1}"#).unwrap();
     let (path, name) = ("x".to_owned(), "x".to_owned());
-    for (id, (request, ignored)) in [
+    vec![
         (run("exit 0"), false),
         (
             NodeRequest::Configure {
@@ -176,10 +174,17 @@ async fn a_node_that_is_not_ready_only_runs_what_ignores_that() {
                 document: document(),
                 script: None,
                 memory: None,
+                credentials: None,
             },
             true,
         ),
-        (NodeRequest::Terminal { argv: argv(&["x"]) }, true),
+        (
+            NodeRequest::Terminal {
+                argv: argv(&["x"]),
+                credentials: None,
+            },
+            true,
+        ),
         (
             NodeRequest::Fetch {
                 path: path.clone(),
@@ -199,9 +204,15 @@ async fn a_node_that_is_not_ready_only_runs_what_ignores_that() {
             true,
         ),
     ]
-    .into_iter()
-    .enumerate()
-    {
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_is_not_ready_only_runs_what_ignores_that() {
+    let probe = NodeReadinessProbe::Command {
+        argv: argv(&["/bin/sh", "-c", "exit 4"]),
+    };
+    let lab = Lab::start(probe).await;
+    for (id, (request, ignored)) in refused_requests().into_iter().enumerate() {
         let what = format!("{request:?}");
         let (conn, _tx, mut rx) = start_refused(&lab, request, ignored, id as u64).await;
         let answer = soon(read_frame::<_, NodeFrame>(&mut rx)).await;

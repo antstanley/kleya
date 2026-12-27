@@ -110,7 +110,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
              [--market spot|on-demand] [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
              [--enrollment secret|fingerprint] [--machine <FILE>] [--remote-job <FILE>]
              [--space <SPACE> [--ws <WS>] [--shared-write] [--lease-mode strict|optimistic]
-             [--site <LABEL>]]
+             [--site <LABEL>]] [--preset <NAME[=VARIABLE]>]...
 ```
 
 | Flag | Default | Description |
@@ -131,6 +131,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
+| `--preset <NAME[=VARIABLE]>` | Unset (requires `--remote-job` or `--connect`) | Give the job and the shell a [secret](#secrets-for-the-program---preset). Repeatable. Asks before the provider is contacted, and not at all with `--dry-run`. Not with `--enrollment fingerprint` |
 
 stderr has one line for each stage and says at least once a minute what the launch waits for. stdout has the result:
 
@@ -198,12 +199,22 @@ With `--json`, emits `JsonList<HostStatus>`, also with `1` and `74`. Each item h
 ### `kleya connect`
 
 ```text
-kleya connect <HANDLE> [--memory <SIZE>] [--ignore-readiness]
+kleya connect <HANDLE> [--memory <SIZE>] [--ignore-readiness] [--preset <NAME[=VARIABLE]>]...
 ```
 
 Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleyad` (requires a local TTY). Returns the remote shell's exit code. Resolves local paired bindings first (no compute plugin required for bare-metal/macOS Nodes). `--ignore-readiness` opens the shell also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
 
 `--memory <SIZE>` limits the memory of this session, for example `8GiB` or `512MiB` (from `64MiB` to `16384GiB`), in place of [the usual part](nodes.md#memory). `node apply`, `node exec` and `node harness` have it too. A Node that cannot limit memory refuses it with exit code `2` and starts nothing.
+
+#### Secrets for the program (`--preset`)
+
+`--preset <NAME[=VARIABLE]>` gives the shell a [stored secret or session preset](credentials.md#secrets-for-one-program) as an environment variable. `node apply`, `node exec`, `node harness`, `node terminal` and `launch` have it too. Repeat it for each secret, up to 16. `NAME=VARIABLE` uses another variable, not for `aws`, `azure` and `git`. `kleya` asks on the terminal before it sends anything.
+
+| Exit | When |
+|---|---|
+| `2` | A secret is missing or not allowed, two of them set the same variable or are both the login of an agent, or they are larger than 32 KiB together. Nothing was sent |
+| `10` | You declined or interrupted the question, or there is no terminal to ask on. Nothing was sent |
+| `74` | The Node has another version, or did not take the secrets, or they waited there for more than a minute. No program was started |
 
 ### `kleya terminate`
 
@@ -211,7 +222,7 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. Then it names the [stored secrets](credentials.md#stored-secrets) that the Node had got, because these work on. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs.
 
 The question shows the ID and the name of the Node as the provider knows it:
 
@@ -296,24 +307,24 @@ Atomically replaces the Node's persistent `RemoteMachine` JSON configuration (`<
 ### `kleya node apply`
 
 ```text
-kleya node apply <HANDLE> <FILE> [--memory <SIZE>]
+kleya node apply <HANDLE> <FILE> [--memory <SIZE>] [--preset <NAME[=VARIABLE]>]...
 ```
 
-Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optional sibling Bash script (`<= 1 MiB`), streaming each step's stdout and stderr separately. Returns the job's exit status. All steps share the limit of `--memory`.
+Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optional sibling Bash script (`<= 1 MiB`), streaming each step's stdout and stderr separately. Returns the job's exit status. All steps share the limit of `--memory`, and each gets the [secrets](#secrets-for-the-program---preset) of `--preset`.
 
 ### `kleya node exec`
 
 ```text
-kleya node exec <HANDLE> [--memory <SIZE>] [--ignore-readiness] -- <ARGV>...
+kleya node exec <HANDLE> [--memory <SIZE>] [--ignore-readiness] [--preset <NAME[=VARIABLE]>]... -- <ARGV>...
 ```
 
-Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code. `--ignore-readiness` runs it also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
+Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code. `--preset` gives the program a [secret](#secrets-for-the-program---preset). `--ignore-readiness` runs it also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
 
 ### `kleya node harness`
 
 ```text
 kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>] [--shared-write] [--site <LABEL>]]
-                   [--memory <SIZE>] -- <ARGV>...
+                   [--memory <SIZE>] [--preset <NAME[=VARIABLE]>]... -- <ARGV>...
 ```
 
 Supervises a coding harness on a Node until it exits or disconnects. Returns the child's exit code.
@@ -322,6 +333,7 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 |---|---|---|
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
 | `--memory <SIZE>` | [Usual part](nodes.md#memory) | Memory that the harness may use with everything it starts, for example `8GiB` |
+| `--preset <NAME[=VARIABLE]>` | Unset | Give the harness a [secret](#secrets-for-the-program---preset), whatever the Space has for that variable. Repeatable |
 | `--space <SPACE>` | Unset | Attach and mount `<SPACE>`, and start the harness [in the workspace](spaces.md#programs-in-a-workspace). If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. A new grant lets the Node change no other |
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
@@ -330,10 +342,10 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 ### `kleya node terminal`
 
 ```text
-kleya node terminal <HANDLE> [--local-adapter <FILE>] -- <ARGV>...
+kleya node terminal <HANDLE> [--local-adapter <FILE>] [--preset <NAME[=VARIABLE]>]... -- <ARGV>...
 ```
 
-Launches a remote terminal session using the `TerminalAdapter` configured in `RemoteMachine`, or launches a local desktop terminal via `--local-adapter <FILE>` (`<= 64 KiB`), printing the created session reference on stdout.
+Launches a remote terminal session using the `TerminalAdapter` configured in `RemoteMachine`, or launches a local desktop terminal via `--local-adapter <FILE>` (`<= 64 KiB`), printing the created session reference on stdout. `--preset` gives the adapter on the Node a [secret](#secrets-for-the-program---preset), and [it depends on the adapter](nodes.md#remote-terminal-adapter-configured-in-remotemachine) whether the program gets it. With `--local-adapter`, the command in the new terminal asks and sends.
 
 ### `kleya node enroll`
 
@@ -852,7 +864,7 @@ kleya creds status [<NAME>] [--json]
 
 - `store`: asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. Replaces a secret of the same name. `--variable` is the environment variable that programs get. Only `agent` has a default, `CLAUDE_CODE_OAUTH_TOKEN`. Prints the name, the variable and the fingerprint. Refused on a Node.
 - `remove`: deletes the secret from this machine, and succeeds if there is none. Nodes that got it keep it.
-- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked`, `copy until ...`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
+- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
 
 | Exit | Meaning |
 |---|---|

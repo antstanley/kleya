@@ -23,6 +23,7 @@ A program starts with these variables and no others from the daemon. Later rows 
 |---|---|
 | `kleya-noded` | `HOME`, `USER`, `LANG`, `PATH`, `TERM` with a PTY, and `KLEYA_RUNTIME_DIR` with the runtime directory of the daemon, so that `kleya` on the Node reaches the same daemons |
 | `RemoteMachine.env`, then `RemoteJob.env` | As configured |
+| Secrets of the command | Those of [`--preset`](../../11-credentials-and-sso.md#secrets-for-programs), for a program, a shell, a terminal adapter or every step of a job. If they have a variable of the `agent` preset, the other variables of that preset are removed, so that a program never has two logins |
 
 If a program is not found, the reason names it and the `PATH`: `program 'codex' not found in /home/ec2-user/.local/bin:…`. A program that was named with a `/` is not sought there, and the reason has no `PATH`. Pipes, a PTY, the steps of a job and a remote `TerminalAdapter` give the same reason. A reason has at most 200 characters: of a program name with more than 100 the end is kept, and a reason that was cut ends in `…`.
 

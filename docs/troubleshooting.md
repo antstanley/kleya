@@ -129,7 +129,19 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 ### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
 
-`kleya space creds sync` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+A command with `--preset` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+
+### `credentials of this run are gone` (exit `74`)
+
+The Node wipes secrets that no program has taken within a minute, for example after a break in the connection. No program was started. Repeat the command.
+
+### `kleya-noded on this Node cannot take secrets for a program` (exit `74`)
+
+You have allowed another version with `KLEYA_ALLOW_REVISION_MISMATCH=1`, and the one on the Node is too old for `--preset`. Nothing was sent. Run `kleya node update HANDLE`.
+
+### A program does not have the secret of `--preset`
+
+A start file of the shell on the Node, such as `~/.zshrc`, may set the same variable. With `kleya node terminal`, a terminal server that ran already keeps its old environment: end it on the Node, or use `kleya node harness --pty`.
 
 ### A file below `creds/` `is not used` (exit `2`)
 

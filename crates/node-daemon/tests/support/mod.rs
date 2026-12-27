@@ -5,10 +5,13 @@ use kleya_ipc::{read_frame, write_frame};
 use kleya_net::{
     identity::HostIdentity,
     peers::{CoreRegistration, PeerRole},
-    router::{BusRouter, BusServer},
+    router::{forward_capability_control, BusRouter, BusServer},
     transport::{bind_endpoint, dial_alpn},
 };
-use node_core::{NodeFrame, NodeRequest, Payload, RemoteArgv, StreamRole, TerminalSize};
+use node_core::{
+    NodeControlReply, NodeFrame, NodeRequest, Payload, RemoteArgv, RunCredentialsId, StreamRole,
+    TerminalSize,
+};
 use node_daemon::LOCAL_REVISION;
 use std::{
     path::{Path, PathBuf},
@@ -250,6 +253,16 @@ impl Host {
         self.begin_run(argv).await
     }
 
+    /// Send `request` with the operation ID of the last one, and return the answer, if any.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn repeat(&self, request: NodeRequest) -> kleya_core::Result<NodeFrame> {
+        self.operations.fetch_sub(1, Ordering::Relaxed);
+        let (_connection, mut tx, mut rx) = self.session().await;
+        write_frame(&mut tx, &self.start_frame(request)).await?;
+        let answer = tokio::time::timeout(STEP_LIMIT, read_frame(&mut rx)).await;
+        answer.expect("the session goes on")
+    }
+
     pub async fn begin_run(&self, argv: &[&str]) -> Running {
         self.begin(run_request(argv)).await
     }
@@ -259,6 +272,7 @@ impl Host {
     }
 
     /// Run `script` in Bash with a limit of its own.
+    #[allow(dead_code)] // Not every test file does.
     pub async fn limited(&self, script: &str, limit: &str) -> Ended {
         let mut request = run_request(&["/bin/bash", "-c", script]);
         let NodeRequest::Run { memory, .. } = &mut request else {
@@ -268,6 +282,8 @@ impl Host {
         self.begin(request).await.ended().await
     }
 
+    /// Run a shell script to its end.
+    #[allow(dead_code)] // Not every test file does.
     pub async fn sh(&self, script: &str) -> Ended {
         self.run(&["/bin/sh", "-c", script]).await
     }
@@ -289,30 +305,49 @@ impl Host {
     /// Run a job with these commands, no script and this limit, and return its last frame.
     #[allow(dead_code)] // Not every test file does.
     pub async fn apply(&self, commands: &[&[&str]], memory: Option<&str>) -> NodeFrame {
-        let (connection, mut tx, mut rx) = self.session().await;
         let job = serde_json::json!({"version": 1, "commands": commands}).to_string();
-        let start = self.start_frame(NodeRequest::Apply {
+        let request = NodeRequest::Apply {
             document: Payload::from_bytes(job.as_bytes()).unwrap(),
             script: None,
             memory: memory.map(|size| size.parse().unwrap()),
-        });
+            credentials: None,
+        };
+        self.job(request, &job, None).await.0
+    }
+
+    /// Run a job, and return its last frame and all its output.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn job(
+        &self,
+        request: NodeRequest,
+        job: &str,
+        script: Option<&str>,
+    ) -> (NodeFrame, String) {
+        let (connection, mut tx, mut rx) = self.session().await;
+        let start = self.start_frame(request);
         write_frame(&mut tx, &start).await.unwrap();
-        let mut stream = connection.open_uni().await.unwrap();
-        stream.write_u8(StreamRole::Job.as_u8()).await.unwrap();
-        stream.write_all(job.as_bytes()).await.unwrap();
-        stream.finish().unwrap();
+        for (role, text) in [(StreamRole::Job, Some(job)), (StreamRole::Script, script)] {
+            let Some(text) = text else { continue };
+            let mut stream = connection.open_uni().await.unwrap();
+            stream.write_u8(role.as_u8()).await.unwrap();
+            stream.write_all(text.as_bytes()).await.unwrap();
+            stream.finish().unwrap();
+        }
+        let mut shown = String::new();
         loop {
             match read_frame(&mut rx).await.unwrap() {
                 NodeFrame::Step { .. } => {
                     for _ in 0..2 {
                         let mut output = connection.accept_uni().await.unwrap();
-                        output.read_to_end(OUTPUT_BYTES_MAX).await.unwrap();
+                        // The first byte is the role.
+                        let bytes = output.read_to_end(OUTPUT_BYTES_MAX).await.unwrap();
+                        shown.push_str(std::str::from_utf8(&bytes[1..]).unwrap());
                     }
                 }
                 NodeFrame::StepDone => {
                     write_frame(&mut tx, &NodeFrame::Drained).await.unwrap();
                 }
-                last => return last,
+                last => return (last, shown),
             }
         }
     }
@@ -320,14 +355,35 @@ impl Host {
     /// Start `argv` through the configured terminal adapter, and return the answer.
     #[allow(dead_code)] // Not every test file does.
     pub async fn terminal(&self, argv: &[&str]) -> NodeFrame {
+        self.terminal_with(argv, None).await
+    }
+
+    /// The same, with the secrets that `credentials` names.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn terminal_with(
+        &self,
+        argv: &[&str],
+        credentials: Option<RunCredentialsId>,
+    ) -> NodeFrame {
         let (_connection, mut tx, mut rx) = self.session().await;
         let request = NodeRequest::Terminal {
             argv: arguments(argv),
+            credentials,
         };
         write_frame(&mut tx, &self.start_frame(request))
             .await
             .unwrap();
         read_frame(&mut rx).await.unwrap()
+    }
+
+    /// Send `payload` to the control socket, as `kleyad` does it for a controller.
+    #[allow(dead_code)] // Not every test file does.
+    pub async fn control(&self, payload: &[u8]) -> NodeControlReply {
+        let nodes = CapabilityName::new("nodes").unwrap();
+        let found = self.router.find_capability(&nodes, "default").unwrap();
+        let socket = Path::new(&found.control_socket);
+        let reply = forward_capability_control(socket, payload).await.unwrap();
+        serde_json::from_slice(&reply).unwrap()
     }
 }
 
@@ -342,6 +398,7 @@ pub fn run_request(argv: &[&str]) -> NodeRequest {
         term: None,
         zstd: false,
         memory: None,
+        credentials: None,
     }
 }
 
@@ -353,6 +410,7 @@ pub fn terminal_request(argv: &[&str], size: TerminalSize) -> NodeRequest {
         term: None,
         zstd: false,
         memory: None,
+        credentials: None,
     }
 }
 
