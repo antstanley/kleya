@@ -1,0 +1,742 @@
+# Change: Use a Library on the operator's own machine and in one project
+
+**Status:** Proposed · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Target:** cli, nodes, architecture
+
+`kleya library use NAME` will give the harnesses on the operator's own machine the skills, MCP servers and plugins of a Library, and `kleya library use --none` will take them away and bring back what was there before. With `--project`, the same will hold for one project only, so that two projects that are open at once have different sets. Neither will need a Node, a Space, `kleyad` or a cloud account. The code that applies a Library on a Node will move to a crate that `kleya` and `kleya-noded` share, so that both follow the same rules.
+
+---
+
+## Motivation
+
+A Library describes the tools of a coding agent once for seven harnesses, but Kleya installs it on Nodes only. On the machine where the operator wrote it, every harness still has to be set up by hand, in its own place and format. Whoever has no Node gets nothing from a Library at all.
+
+Work on several projects makes this worse. One project needs the issue tracker of a team, another a database server that has no business in the first one, and every server that a harness loads takes room in its context. Operators want to change the set in one step, and to have a different one in each project, without a risk for the settings that they already have.
+
+---
+
+## Affected spec pages
+
+The change starts from the branch `feat/library-kiro` (commit `11ddbac`), which will be in `main` soon and has all seven harnesses. Quotes and line numbers are from there. Of that branch, `main` has the attach to Nodes and the launch with a Library, and does not have OMP and Kiro yet.
+
+The page `06-library.md` does not exist yet. Its text is a block of [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md), changed by [Serve OMP and Kiro from a Library](2026-12-27-library_harnesses.md). Both are merged before this one.
+
+| Canonical page | Nature of change |
+|---|---|
+| `.specs/cli/specs/04-local-library.md` | New page: use, status, projects, credentials and `run` on this machine |
+| `.specs/nodes/specs/06-library.md` | Project files are now written on request; refers to the new page |
+| [`cli/README.md`](../cli/README.md) | Row for the new page |
+| [`cli/specs/00-overview.md`](../cli/specs/00-overview.md) | Goal 5 names the Library |
+| [`cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) | `use`, `run`, `status --here`, their requirements and exit codes |
+| [`02-cli-surface.md`](../02-cli-surface.md) | Subcommands, output, SIGINT |
+| [`03-configuration.md`](../03-configuration.md) | `default_library` has no effect on this machine |
+| [`07-error-model.md`](../07-error-model.md) | `kleya library run` passes on the status of the harness |
+| [`08-testing.md`](../08-testing.md) | Coverage |
+| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | A stored secret for an MCP server on this machine |
+| [`architecture-principles.md`](../architecture-principles.md) | New crate `library-store` |
+| [`cli/specs/canonical-types.schema.json`](../cli/specs/canonical-types.schema.json) | `LibraryNodeStatus` also describes this machine and a project |
+| [`nodes/specs/canonical-types.schema.json`](../nodes/specs/canonical-types.schema.json) | Two causes in `LibraryItem` |
+
+---
+
+## Proposed changes
+
+### `.specs/cli/specs/04-local-library.md` (Add, new page)
+
+> # 04 — Library on This Machine
+>
+> **Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** cli
+>
+> **Read first:** [`../../nodes/specs/06-library.md`](../../nodes/specs/06-library.md) for the manifest, the adapters, ownership, conflicts and interrupted changes. They hold here too, except where this page says otherwise.
+>
+> `kleya library use` installs a [Library](../../nodes/specs/06-library.md) for the harnesses on the machine where it runs: for the whole user, or for one project. It needs only `kleya` and the Library. It reads no cloud setting, asks for no login and starts no daemon.
+>
+> ---
+>
+> ## Commands
+>
+> ```text
+> kleya library use <LIBRARY> [--project [DIR]] [--harness NAME]... [--follow-links]
+>                   [--dry-run] [--force] [--json]
+> kleya library use --none [--project [DIR]] [--dry-run] [--force] [--json]
+> kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
+> kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
+> ```
+>
+> `<LIBRARY>` is a name or a path as for `kleya library check`, and is checked in the same way. `--harness` limits the change to some harnesses of the Library. The next `use` without it covers all of them again. The Library must not lie in a mounted Space.
+>
+> A **set** is what one `use` installed. The user has at most one, and each project has at most one. A second `use` replaces the set of the same place, `use --none` removes it, and `use --none` without a set is a success. The set of a project is added to that of the user.
+>
+> `use` prints one row for the outcome and one for each item that changes or is in conflict, like `attach`. After a change, stderr says for each harness whether a running one notices, and what remains to be done.
+>
+> ## What `use` never does
+>
+> - **Overwrite something of the user.** A skill, a server or a file of the same name that Kleya did not write is the conflict `exists`, also if it is equal and also with `--force`. A directory with the name of a skill of the Library is one too, even if it holds no `SKILL.md`. The whole `use` is then refused, and the message names the item, its path and `--harness`.
+> - **Act on a default.** `default_library` is for `kleya launch`. `use` always needs a name.
+> - **Approve something in a harness.** Where a harness asks whether it may trust a folder or start a server, the operator answers. stderr says which harness will ask.
+> - **Install a harness, a runtime or a server,** or start one.
+> - **Touch a plugin manager or marketplace of a harness.** Plugins that the user installed there stay. A plugin of the user called `kleya-library` or `kleya-project` is the conflict `exists`.
+>
+> ## State
+>
+> | Path | Contents |
+> |---|---|
+> | `~/.config/kleya/in-use/user/` | Set of the user |
+> | `~/.config/kleya/in-use/projects/<id>/` | Set of a project. `<id>` is the first 32 hexadecimal digits of the BLAKE3 digest of its real path |
+> | `~/.config/kleya/in-use/run/` | What `kleya library run` gives to a harness |
+>
+> Each set has the ownership record, the journal and the stored contents of the [Library page](../../nodes/specs/06-library.md#attach), and `originals/`. The record also has the path from which the Library was read, the harnesses, and the real directory of each harness. Directories have mode `0700` and files `0600`, or `0700` for programs. The places are the same on Linux and macOS.
+>
+> **Lock.** Every command that reads or changes a set holds an exclusive `flock` on the home directory itself, and for a project also on its root, in this order. The lock leaves no file and ends with the process. `kleya-noded` takes the lock of its home directory after its own, so a Node and an operator who share an account exclude each other. A command waits up to `LIBRARY_LOCK_WAIT_SECONDS` and then exits `74` without a change.
+>
+> **Interruption.** The rules for [interrupted changes](../../nodes/specs/06-library.md#interrupted-changes) hold. The next `use` or `status` of the same place completes the change or undoes it. SIGINT before the first write changes nothing. After it, the change is completed first. A full disk leads back to the state before.
+>
+> ## Bringing back what was there
+>
+> Merging an entry into a file can change its layout, for example when a JSON object was on one line. A Node accepts that. Here, Kleya keeps more:
+>
+> 1. Before the first change of a configuration file that exists, `use` copies its bytes to `originals/`, and records the digest of what it writes.
+> 2. If the file still has that digest at the next `use`, the new set is merged into the original. At `use --none`, the original bytes are written back.
+> 3. If somebody else has changed the file since, the original is out of date and is deleted. Kleya then changes only its own entries, as on a Node. All values and comments of others stay, the layout can differ from the first one, and stderr says so.
+>
+> An original can hold a secret that the user keeps in the configuration of a harness. It has mode `0600`, is never printed, and is deleted with the set.
+>
+> The new file gets the mode, group, extended attributes and access list of the one that it replaces. A file with a second hard link is the conflict `path`, because a replacement would cut the link.
+>
+> After the last write, `use` reads every configuration file again. If a running harness has written back an old copy, `use` merges again, at most `LIBRARY_MERGE_ATTEMPTS_MAX` times in all. If a harness does so later, `status` reports `drifted`, and the same `use` with `--force` puts the entries back.
+>
+> `use --none` refuses to remove an item of Kleya that was edited, unless `--force` is given. It removes the data directories of plugins, which a change to another Library keeps. `--dry-run` names them.
+>
+> ## Links and moved directories
+>
+> **Links.** Many operators keep `~/.claude`, `~/.codex` or `~/.agents` in a repository and link to it. A link on the way to an item is the conflict `path`, as on a Node, and the message shows where it leads. With `--follow-links`, Kleya resolves the links once, prints each real directory, and records it. Later commands use the record and need no option. The files then appear in that repository, and stderr says so. A target that belongs to another user, cannot be written, or lies in a mounted Space stays a conflict.
+>
+> **Variables.** `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIRO_HOME`, `XDG_CONFIG_HOME` (for `opencode`) and `PI_CODING_AGENT_DIR` move the directory of a harness. `use` follows the value in its own environment, prints it, and records it. `PI_CONFIG_DIR`, `OMP_PROFILE` and `PI_PROFILE` are the conflict `machine`.
+>
+> If a variable or a link leads elsewhere at a later command, `status` reports `drifted` and names both directories. The next `use` removes the items from the recorded directory and installs them in the new one. `use --none` works on the recorded one.
+>
+> ## A machine that is also a Node
+>
+> `kleya-noded` can serve another operator, or the same one, under the same account. Its Library and the set of the user then meet in the same directories. Neither overwrites the other: an item with the same name is the conflict `exists` for the second one, and different names stand side by side. `use --none` never removes what a controller attached, and `detach` never removes what `use` installed.
+>
+> ## Projects
+>
+> The root of a project is the nearest directory at or above `DIR` that has `.jj` or `.git`, or else `DIR` itself. `DIR` is the current directory if it is not given. A Git worktree and a workspace of `jj` are projects of their own, so each can have its own set. The home directory, a directory above it, and `/` are refused. So is a project in a mounted Space or in a [local copy](../../spaces/specs/08-local-copy.md) of one, where the files would reach other hosts that do not have what they refer to. The message names `kleya library run`.
+>
+> `kleya` finds the set of a project again after the project was moved, by the identity of its directory and the recorded items. `status --here` shows a set whose project is gone, and `use --none --project DIR` with the old path removes its state.
+>
+> ### Files
+>
+> | Harness | Skills | MCP servers | Asks for trust | Started in a subdirectory |
+> |---|---|---|---|---|
+> | `claude-code` | `.claude/skills/<name>/` | Plugin directory `.claude/skills/kleya-project/` | Yes, for the folder and for each server | Finds the skills, not the servers |
+> | `codex` | `.agents/skills/<name>/` | `.codex/config.toml` | Yes, for the folder | Finds both if the root has `.git` |
+> | `opencode` | `.agents/skills/<name>/` | `.opencode/opencode.json` | No | Finds both |
+> | `grok` | `.agents/skills/<name>/` | `.grok/config.toml` | Yes, for the folder | Finds both |
+> | `omp` | `.agents/skills/<name>/` | `.omp/mcp.json` | No | Finds the skills, not the servers |
+> | `antigravity` | `.agents/skills/<name>/` | `.agents/mcp_config.json` | Not known | Finds both, by its documentation |
+> | `kiro` | `.kiro/skills/<name>/` | `.kiro/settings/mcp.json` | Yes, for the folder | Not known |
+>
+> stderr names each harness that asks, and each that has to be started in the root. The rows of `antigravity` and `kiro` follow the documentation, because both do nothing before a login.
+>
+> ### Never in a commit
+>
+> The files of a set belong to one operator and one machine. Kleya keeps them out of the repository:
+>
+> - **It only creates files.** A configuration file that exists in the project is the conflict `exists`, whoever wrote it. Merging would put a change into a file that the team shares. The one exception is a `.gitignore`, below.
+> - **It refuses what the repository knows.** Before it writes, Kleya looks for the paths of the set in the index and in every commit of the repository, also those that `jj` keeps. One that was ever tracked is the conflict `tracked`. The search needs `git`. If it does not end within `LIBRARY_HISTORY_SEARCH_SECONDS`, or if there is no `git`, the `use` is refused. A directory without a repository needs no search.
+> - **Every file is ignored from the start.** The directory of each skill and of the plugin gets a `.gitignore` with `*`. Any other directory gets one that names the files of Kleya in it, its temporary file and itself, and nothing else, so that a file that the user adds there later is not hidden. The `.gitignore` is written before every other file and removed after them. `.git/info/exclude`, the ignore file of the user and the `.gitignore` files of the team stay as they are.
+> - **It holds for `jj` as for Git.** `jj` reads the same `.gitignore` files, in every workspace, without a colocated Git repository and with any `snapshot.auto-track`.
+>
+> OpenCode writes `node_modules`, `package.json` and lock files into `.opencode/`, and a `.gitignore` that hides them and itself, unless there is one. The `.gitignore` of Kleya in `.opencode/` therefore names them too, and stays after `use --none` if one of them exists. If a `.gitignore` that is not tracked and hides itself is there already, Kleya adds its lines between two comments, and takes them out again. Any other `.gitignore` in such a directory is the conflict `exists`.
+>
+> **What remains.** A commit that is fetched later can have a file at a path of Kleya. Git then replaces the ignored file without a word. `jj` keeps the file of Kleya and shows it as a change of the tracked one, so the next commit would contain it. `use` and `status` report such a path as `tracked`, and `use --none --project` removes the file. `git add --force` also adds an ignored file. No file of Kleya holds a secret. Whoever needs a guarantee uses [`kleya library run`](#starting-a-harness-without-files).
+>
+> `git clean -x` deletes ignored files. `status` then reports `drifted`, and `use` with `--force` puts them back.
+>
+> ### The same name twice
+>
+> | Situation | Result |
+> |---|---|
+> | A server of the project has the name of a server of the user | That of the project counts in `codex`, `opencode`, `grok` and `omp`, and by their documentation in `antigravity` and `kiro`. Claude Code loads both, because each belongs to its plugin |
+> | A skill of the project has the name of a skill of the user with other contents, and the set covers `claude-code` | Conflict `hidden`: Claude Code would use the one of the user |
+> | The same in another harness | Allowed. Codex offers both |
+> | Another project file of a harness has a server of the same name, such as `opencode.json` in the root | Conflict `exists` |
+>
+> A skill that is added to the user later can hide one of a project. `status` in the project reports it as `hidden`.
+>
+> ## Starting a harness without files
+>
+> `kleya library run <LIBRARY> -- <HARNESS> [ARG]...` starts a harness in the current directory with the Library, for this one process. It writes nothing into the project or the configuration of the harness, and needs no repository, so it also fits where a file of the team is in the way, and in a Space. The set is added to those of the user and the project.
+>
+> | Program | How it gets the Library | Skills |
+> |---|---|---|
+> | `claude` | `--plugin-dir` | Yes, as `kleya-library-run:<name>` |
+> | `opencode` 1 | `OPENCODE_CONFIG_DIR`. Refused if it is set already | Yes |
+> | `codex` | `-c mcp_servers.<name>=…` | No |
+> | `opencode` 2, `grok`, `omp`, `agy`, `kiro-cli` | Refused (`2`) | |
+>
+> A Library with skills is refused for `codex`, unless `--without-skills` says that this is intended. OpenCode 2 runs the servers in one background service for all projects, so a set for one process is not possible there. Each other program is added when a check has shown that it reads servers and skills from outside the project.
+>
+> `kleya` stays beside the harness, passes signals on, reserves stdout for it and returns its status. What it made for the harness stays as long as one of these processes runs, and the next `use` or `run` removes it.
+>
+> ## Credentials for MCP servers
+>
+> A server of the Library can name a [stored secret](../../11-credentials-and-sso.md). Files hold no secret here either.
+>
+> **A program that the harness starts.** Its entry starts `kleya library start-server <SET> <SERVER>` in place of the command. `kleya` looks up the permission in the ownership record, reads the secret at every start, sets it as the variable that the server's `env` names, for this process only, and replaces itself with the command. No launcher and no variable `KLEYA_MCP_…` is involved, so neither the harness nor its other servers get the value from their environment. `start-server` writes nothing to stdout, which belongs to the server, and never asks. If the secret is missing or the Keychain would have to ask, it ends with a message on stderr, and the harness shows a server that did not start.
+>
+> **The question.** `use` asks once for all secrets, before it changes anything:
+>
+> ```text
+> These programs on this machine can read and keep these secrets whenever a harness starts them, and each works until its issuer ends it:
+>   docs    9c04e7a15d2b8f36  for docs (npx -y @example/docs-mcp@2.1.0)
+>   deploy  51be07d3c9a8f264  for deployment-api (./bin/deployment-api)
+> Allow this for user library 'team' until it is changed or removed? [y/N]
+> ```
+>
+> A refusal, or a missing terminal, changes nothing and exits `10`. The permission belongs to one set. It has the name of the secret and the same digest of the server's whole definition as [an approval](../../nodes/specs/06-library.md#credentials-for-mcp-servers), so `use` asks again only for a server that is new or was changed. A new value under the same name needs no question. `kleya creds remove` ends the use of the secret at the next start. A server that runs keeps the value.
+>
+> **What gets no secret from `use`.** A header of an HTTP server, because the harness itself would have to hold the value, and a preset that is issued anew, such as `github` or `aws`, because it needs a person at each start. `use` leaves these servers out, names them, lists their variables in `credentials_needed`, and exits `1`. Everything else is installed. For `claude` and `opencode` 1, `kleya library run` asks and gives both kinds to the harness in the variables that a Node uses.
+>
+> **What this protects against.** A secret does not get into a file of a harness, an argument, a log or a repository, and a changed entry does not get it without a question. It is no protection from other programs of the same user. They can start the server, change the ownership record, or on Linux read the stored secret itself.
+>
+> ## Changing the set while a harness runs
+>
+> A server that runs is not stopped. The stored contents of the set before are kept until the next change, so its files stay. stderr gives this advice for each harness of the set:
+>
+> | Harness | Skills | MCP servers |
+> |---|---|---|
+> | `claude-code` | At once | `/reload-plugins` |
+> | `codex` | At once | Restart |
+> | `opencode` | Restart | Restart. For version 2, `opencode reload` |
+> | `grok` | Restart | Those of a project at once. Otherwise `/mcps`, then `r` |
+> | `antigravity` | Restart | Reload in the `/mcp` panel |
+> | `kiro` | Restart | Between two turns |
+> | `omp` | Restart | `/mcp reload` |
+>
+> The table follows the documentation of the harnesses. Restart stands where it says nothing, and is right for all of them.
+>
+> ## Status
+>
+> `kleya library status` prints this machine first, then the project of the current directory if it has a set, then the paired Nodes. `--here` leaves the Nodes out and lists the sets of all projects. With `--node`, only the named Nodes are shown. If no Node is paired, or with `--here`, `kleyad` is not started.
+>
+> The [states](../../nodes/specs/06-library.md#status-and-drift) are those of a Node. The digest is compared with the Library at the recorded path. A project without its directory is `unreachable`. `none` for this machine counts as a problem for the exit code only with `--here`.
+>
+> ## Compared with a Node
+>
+> | | Node | This machine |
+> |---|---|---|
+> | Digest, adapters, ownership, journal | Same | Same |
+> | `--dry-run`, `--json`, exit codes | Same | Same, and `10` for a refused question |
+> | `--force` | Only for what Kleya wrote | Same |
+> | Links, moved directories | Refused | Followed with `--follow-links`, or as the variables say |
+> | Bytes of a configuration file after removal | Layout can differ | As before, if nobody else changed the file |
+> | Credentials | In memory of `kleya-noded`, until an end | Read at each start, as long as the set is in use |
+> | Projects | No | Yes |
+> | `default_library` | At a launch | No effect |
+>
+> ## Outside the scope
+>
+> - Hooks, commands, subagents, rules and every other setting of a harness.
+> - Fetching a Library from Git or a registry.
+> - Installing or updating harnesses, runtimes and servers.
+> - Configuration of `root`, of a managed device or of an organisation, which can overrule a Library.
+> - Answers to questions of a harness about trust and tools.
+> - Project sets on Nodes, more than one set in one place, and Windows outside WSL.
+> - Choosing a set by a file in the project, or on entering a directory.
+>
+> ## Limits
+>
+> The [limits of a Library](../../nodes/specs/06-library.md#limits) hold, and these in addition:
+>
+> | Constant | Value | Purpose |
+> |---|---|---|
+> | `LIBRARY_LOCK_WAIT_SECONDS` | `10` | Longest wait for another command that changes a set |
+> | `LIBRARY_HISTORY_SEARCH_SECONDS` | `60` | Longest search of a repository for tracked paths |
+> | `LIBRARY_GITIGNORE_BYTES_MAX` | `65_536` | Existing `.gitignore` to which Kleya adds lines |
+> | `LIBRARY_PROJECTS_MAX` | `256` | Projects with a set. One more is refused (`2`), and the message names `status --here` |
+>
+> Compile-time assertions: `LIBRARY_LOCK_WAIT_SECONDS < LIBRARY_CHANGE_TIMEOUT_SECONDS` and `LIBRARY_GITIGNORE_BYTES_MAX < LIBRARY_CONFIG_BYTES_MAX`.
+>
+> ---
+>
+> ## Assumptions and open questions
+>
+> **Assumptions**
+>
+> - The file system of the home directory and of the project supports `flock` on a directory and an atomic rename.
+> - A harness reads the same places on macOS as on Linux.
+>
+> **Decisions**
+>
+> - *Files in the project.* **Written there and hidden, not only given at the start.** Most harnesses are started without `kleya`, also by an editor, and four of seven have no checked way from outside. `run` covers the cases where a file must not be written.
+> - *An ignore file beside each file.* **Not `.git/info/exclude`.** That file belongs to the user, is shared by all worktrees of a repository, and lies in different places for a worktree and for a workspace of `jj`.
+> - *No merge into a project file.* **Conflict instead.** A change in a tracked file is what the operator must never commit by accident.
+> - *Trust stays with the operator.* **Kleya does not write a trust setting.** A harness asks because a folder can hold servers of somebody else, and these would be trusted too.
+> - *Originals.* **A copy of the bytes, used only while the file is as Kleya left it.** Restoring it in any other case would undo a change of the user.
+> - *Follow variables, but not links.* **A variable is a setting of the harness, a link can lead anywhere.** With the option, the operator sees the target once.
+> - *Leave out a server without its secret.* **Install the rest and exit `1`.** A Node also takes a Library whose credentials are missing.
+> - *A secret at each start.* **Not in the environment of the harness.** The harness is started without `kleya`, and this way only the one server gets the value.
+> - *All harnesses by default.* **Also those that are not installed.** As on a Node, one that is installed later finds the Library.
+> - *`use`, not `attach --here`.* **A verb of its own.** `attach` names Nodes and contacts them, and a missing `--node` must not change this machine.
+>
+> **Open questions**
+>
+> - (None at this stage.)
+
+### `.specs/nodes/specs/06-library.md` → Supported harnesses (Modify)
+
+Current text:
+
+> Only the user-level configuration is written. A project's own configuration is never touched, and where a harness lets a project override the user level, it still does.
+
+Becomes:
+
+> On a Node, only the user-level configuration is written. A project's own configuration is never touched, and where a harness lets a project override the user level, it still does. The adapters also know the places in a project, which only [`kleya library use --project`](../../cli/specs/04-local-library.md#projects) uses.
+
+### `.specs/nodes/specs/06-library.md` → Conflicts (Add)
+
+After the sentence on `cause`:
+
+> `tracked` and `hidden` occur only for a [project on the operator's machine](../../cli/specs/04-local-library.md#projects). A Node never reports them.
+
+### `.specs/nodes/specs/06-library.md` → Attach (Modify)
+
+Current text:
+
+> Then it takes the lock that also protects the machine settings:
+
+Becomes:
+
+> Then it takes the lock that also protects the machine settings, and after it the [lock of the home directory](../../cli/specs/04-local-library.md#state), which `kleya library use` takes too:
+
+### `.specs/nodes/specs/06-library.md` → Outside the scope (Modify)
+
+Current text:
+
+> - Project-level configuration, and configuration that belongs to `root`.
+
+Becomes:
+
+> - Project-level configuration on a Node, and configuration that belongs to `root`. On the operator's machine, a [project can have a Library](../../cli/specs/04-local-library.md#projects).
+
+### `.specs/cli/README.md` → page table (Add)
+
+After the row of `03-provisioning-and-orchestration.md`:
+
+> | [`specs/04-local-library.md`](specs/04-local-library.md) | A Library on the operator's own machine and in one project, without a Node |
+
+### `.specs/cli/specs/00-overview.md` → Goals (Modify)
+
+Current text:
+
+> 5. Support provider-free workflows (`kleya space ...`, `kleya daemon ...`, `kleya cap ...`, bare-metal/macOS Nodes) without installing any `kleya-node-<provider>` plugin or cloud configuration.
+
+Becomes:
+
+> 5. Support provider-free workflows (`kleya space ...`, `kleya daemon ...`, `kleya cap ...`, bare-metal/macOS Nodes) without installing any `kleya-node-<provider>` plugin or cloud configuration, and a [Library on this machine](04-local-library.md) without a daemon or a Node either.
+
+### `.specs/cli/specs/01-command-tree.md` → Subcommand groups and dependency requirements (Modify)
+
+Current text:
+
+> | **Library (local)** | `kleya library check` | No | None |
+> | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
+
+Becomes:
+
+> | **Library (local)** | `kleya library check\|use\|run`, `kleya library status --here` | No | None |
+> | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded`. `status` needs none of them if no Node is paired |
+
+### `.specs/cli/specs/01-command-tree.md` → Library (Modify)
+
+Current text:
+
+> kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
+
+Becomes, inside the same block:
+
+> kleya library use (<LIBRARY> | --none) [--project [DIR]] [--harness NAME]... [--follow-links]
+>                   [--dry-run] [--force] [--json]
+> kleya library run <LIBRARY> [--without-skills] -- <HARNESS> [ARG]...
+> kleya library status [<LIBRARY>] [--here] [--node HANDLE...] [--json]
+
+Current text:
+
+> | `status` | State of each named Node, or of every paired one |
+
+Becomes:
+
+> | `use` | Install, replace or remove a Library [on this machine](04-local-library.md), for the user or for one project |
+> | `run` | Start a harness with a Library that applies to this process only |
+> | `status` | State of this machine, of the project of the current directory, and of every paired Node, or of each named Node only |
+
+Current text:
+
+> | `attach`: the Library is in force, but a command is missing or a credential has no value | `1` |
+> | `status`: a Node is neither `current` nor `unreachable`, or has a missing command or credential. A Node in the state `none` counts only if it was named | `1` |
+
+Becomes:
+
+> | `attach`, `use`: the Library is in force, but a command is missing, a credential has no value, or a server was left out for lack of one | `1` |
+> | `status`: a Node, this machine or a project is neither `current` nor `unreachable`, or has a missing command or credential. `none` counts only for a Node that was named, and for this machine with `--here` | `1` |
+
+After the last row of the same table:
+
+> | `use`: the question about secrets was declined or could not be asked. Nothing is changed | `10` |
+> | `use`: another command changes the set, or a write failed and the earlier state is back | `74` |
+
+The paragraph after the table gets this at its end:
+
+> `kleya library run` returns the status of the harness.
+
+### `.specs/02-cli-surface.md` → Subcommands (Modify)
+
+Current text:
+
+> kleya library <check|attach|detach|status> ...
+
+Becomes:
+
+> kleya library <check|use|run|attach|detach|status> ...
+
+Current text:
+
+> attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
+
+Becomes:
+
+> uses it [on this machine](cli/specs/04-local-library.md) or in one project, attaches it to paired Nodes, compares and removes it. See [Library](cli/specs/01-command-tree.md#library).
+
+### `.specs/02-cli-surface.md` → Output conventions (Modify)
+
+Current text:
+
+> and `kleya library attach --json`, `detach --json` and `status --json` emit `CliEnvelope` list items;
+
+Becomes:
+
+> and `kleya library attach --json`, `detach --json`, `use --json` and `status --json` emit `CliEnvelope` list items;
+
+Current text:
+
+> - Foreground `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout for child bytes
+
+Becomes:
+
+> - Foreground `kleya node exec`, `kleya node harness`, `kleya library run`, and `kleya space exec` reserve stdout for child bytes
+
+### `.specs/02-cli-surface.md` → SIGINT handling (Add)
+
+After the paragraph on `kleya library attach`:
+
+> SIGINT during `kleya library use` changes nothing if no file was written yet. Otherwise the change is completed first. Both exit `130`.
+
+### `.specs/03-configuration.md` → Built-in defaults (Modify)
+
+Current text:
+
+> | `default_library` | `None` | Optional Library for `kleya launch`. Existing Nodes are not changed by it |
+
+Becomes:
+
+> | `default_library` | `None` | Optional Library for `kleya launch`. Existing Nodes and this machine are not changed by it |
+
+### `.specs/07-error-model.md` → Exit-code mapping (Modify)
+
+Current text:
+
+> Foreground `kleya node exec`, `kleya node harness`, `kleya connect`, and `kleya space exec` pass through child exit status
+
+Becomes:
+
+> Foreground `kleya node exec`, `kleya node harness`, `kleya connect`, `kleya library run`, and `kleya space exec` pass through child exit status
+
+### `.specs/11-credentials-and-sso.md` → Stored secrets (Modify)
+
+Current text:
+
+> **Where it may go.** Only into the memory of one host for each consent: to the programs of one command, or to the `kleya-spaced` of the host that `kleya space creds sync` names.
+
+Becomes:
+
+> **Where it may go.** Only into the memory of one host for each consent: to the programs of one command, to the `kleya-spaced` of the host that `kleya space creds sync` names, or to [MCP servers on this machine](#secrets-for-mcp-servers-on-this-machine).
+
+### `.specs/11-credentials-and-sso.md` → Secrets for MCP servers on this machine (Add)
+
+A new section after "Deliveries of stored secrets":
+
+> ## Secrets for MCP servers on this machine
+>
+> `kleya library use` can allow the servers of a Library to get stored secrets whenever a harness on this machine starts them. [Library on This Machine](cli/specs/04-local-library.md#credentials-for-mcp-servers) has the question, the permission and what gets no secret.
+>
+> This permission is no [approval in advance](#approval-in-advance): it allows no delivery to another host, is kept with the set and not below `creds/`, and has no end in time. It ends when the set is removed or the server is changed. It is the only consent that covers more than one start of a program. No daemon holds the value, so there is no copy to wipe, and `kleya creds status` lists no delivery. It names the sets that may use the secret.
+>
+> `kleya library start-server` forbids its core dumps before it reads a value. On macOS it never lets the Keychain ask. After an update of `kleya`, `kleya library status` on a terminal finds this out and lets macOS ask there.
+
+### `.specs/architecture-principles.md` → Workspace layout (Modify)
+
+Current text:
+
+> │   ├── node-daemon/                 # `kleya-noded` binary: remote Node machine/job/PTY/copy capability daemon
+
+Becomes:
+
+> │   ├── library-store/               # applies a Library to a home directory or a project: ownership, merge, journal, lock
+> │   ├── node-daemon/                 # `kleya-noded` binary: remote Node machine/job/PTY/copy capability daemon
+
+Current text:
+
+> │       ├── src/library.rs           # library check / attach / detach / status flows
+
+Becomes:
+
+> │       ├── src/library.rs           # library check / use / run / attach / detach / status flows
+
+Current text:
+
+> │   ├── library.md                   # skills, MCP servers and plugins on Nodes
+
+Becomes:
+
+> │   ├── library.md                   # skills, MCP servers and plugins on this machine, in projects and on Nodes
+
+### `.specs/architecture-principles.md` → Dependency graph (Modify)
+
+Current text:
+
+> node-daemon (kleya-noded)    -> node-core, kleya-ipc, kleya-core
+
+Becomes:
+
+> library-store                -> node-core, kleya-core                        (local files only)
+> node-daemon (kleya-noded)    -> library-store, node-core, kleya-ipc, kleya-core
+
+Current text:
+
+> kleya-cli (kleya)            -> kleya-core, kleya-ipc, kleya-auth-aws, node-core, space-core
+
+Becomes:
+
+> kleya-cli (kleya)            -> kleya-core, kleya-ipc, kleya-auth-aws, library-store, node-core, space-core
+
+After workspace dependency rule 5:
+
+> 6. `library-store` is the only crate that writes a Library into a home directory or a project. The adapters in `node-core` stay pure. It imports no network, cloud or OS-mount crate, starts no program, and does not know `RemoteMachine`: `kleya-noded` passes in the variables and paths that its machine settings manage.
+
+### `.specs/architecture-principles.md` → Hexagonal layering (Modify)
+
+Current text:
+
+> - **Adapter crates** (`kleya-net`, `kleya-auth-aws`, `space-s3`, `space-nfs`) isolate networking, session auth, S3 HTTP, and ONC-RPC/NFSv3 I/O behind typed ports.
+
+Becomes:
+
+> - **Adapter crates** (`kleya-net`, `kleya-auth-aws`, `library-store`, `space-s3`, `space-nfs`) isolate networking, session auth, the files of harnesses, S3 HTTP, and ONC-RPC/NFSv3 I/O behind typed ports.
+
+### `.specs/08-testing.md` → Regression coverage (Add)
+
+After the bullets on a Library:
+
+> - Verify `kleya library use`, a change to another Library and `--none` for a user and a project on homes that have settings of every harness. After `--none`, all files have the bytes, mode, extended attributes and names from before. Cover a file without a last newline, JSON on one line, a byte order mark, and a file that a harness changed in between, whose new values stay.
+> - Verify that `use` starts no `kleyad`, reads no cloud setting and ignores `default_library`, in a home directory without any file of Kleya.
+> - Let every step of `use` and of `--none` fail as on a full disk, and end the process at every step, as for a Node. Run two `use` at once, and one beside a `kleya-noded` with the same home directory. The result is one of the two sets and no loss.
+> - Verify links to a directory and to a file with and without `--follow-links`, each variable that moves a directory, and a variable or link that leads elsewhere at the next command. Verify a second hard link, and on macOS an access list and names that differ only by case.
+> - Verify that no file of a project set appears in `git status` or `jj status` at any step, in a Git worktree, a colocated `jj` repository, one without colocation, and a secondary workspace of each. Cover a `.gitignore` of the team that includes the path, `snapshot.auto-track = "all()"`, and a `.gitignore` of OpenCode that exists before `use` or files of OpenCode that exist at `--none`.
+> - Verify the conflict `tracked` for a path in the index, in a commit of another branch, in one that only `jj` keeps, and in one fetched after `use`. A search that ends too late, or without `git`, refuses the `use`.
+> - Verify that two projects and the user have different sets at once, that a moved project keeps its set, and that a home directory, a mounted Space and a local copy are refused as a project.
+> - Verify that a secret is in no file, argument, log or output, and that a server gets it at each start only as the permission says. A changed command, argument, variable or plugin file gets none before a new answer. Without a terminal `use` changes nothing.
+> - Check project files, `run` and `start-server` with the real harnesses in `tools/library-harness-check`.
+
+---
+
+## Type changes
+
+`LibraryNodeStatus` keeps its name and gets two required fields, and `node` can be `null`. A reader of the JSON that expects a Node in every item has to look at `place`. `LibraryItem` gets the causes `tracked` and `hidden`; `HarnessId` has the seven values of the base.
+
+For the schema of the CLI:
+
+```json
+{
+  "$comment": "Folds into .specs/cli/specs/canonical-types.schema.json. Changed: LibraryNodeStatus gains place and path, and node can be null.",
+  "$defs": {
+    "LibraryNodeStatus": {
+      "description": "items of kleya library status, use, attach and detach --json. place says what the item describes. node is the handle of a Node and otherwise null. path is the home directory of this machine or the root of a project, and null for a Node. report is null and reason is set if there is no report. state is null for a change that was not made.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["place", "node", "path", "state", "report", "reason"],
+      "properties": {
+        "place": {"enum": ["machine", "project", "node"]},
+        "node": {"type": ["string", "null"]},
+        "path": {"type": ["string", "null"]},
+        "state": {"enum": ["current", "outdated", "drifted", "unknown", "none", "unreachable", null]},
+        "report": {
+          "anyOf": [
+            {"type": "null"},
+            {"$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/LibraryReport"}
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {"type": "null"},
+            {"$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason"}
+          ]
+        }
+      },
+      "if": {"properties": {"place": {"const": "node"}}},
+      "then": {"properties": {"node": {"type": "string"}, "path": {"type": "null"}}},
+      "else": {"properties": {"node": {"type": "null"}, "path": {"type": "string"}}}
+    }
+  }
+}
+```
+
+For the schema of the Nodes:
+
+```json
+{
+  "$comment": "Folds into .specs/nodes/specs/canonical-types.schema.json. Changed: LibraryItem gains the causes tracked and hidden, and its description covers this machine.",
+  "$defs": {
+    "LibraryItem": {
+      "description": "item is the directory of a skill or the configuration file, below the home directory or the root of a project, or absolute if it lies outside, and for an entry also # and its key. It can also be a variable of the machine settings or of the environment, or the stored contents. cause says why it is in conflict. A Node never sends tracked or hidden.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "state"],
+      "properties": {
+        "item": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[ -~]+$"},
+        "state": {"enum": ["create", "update", "remove", "modified", "missing", "conflict"]},
+        "cause": {"enum": ["exists", "path", "owner", "syntax", "layout", "shape", "size", "ambiguous", "machine", "tracked", "hidden"]}
+      },
+      "if": {"properties": {"state": {"const": "conflict"}}},
+      "then": {"required": ["cause"]},
+      "else": {"not": {"required": ["cause"]}}
+    }
+  }
+}
+```
+
+The ownership record of a set gets fields for the source path, the harnesses, the real directories, the digests of originals and the permissions. It is a private file like that of a Node and has no schema. Records of Nodes keep their form.
+
+---
+
+## Implementation notes
+
+### What the user does
+
+```bash
+kleya library check team               # as today
+kleya library use team --dry-run       # what would change, and what is in the way
+kleya library use team                 # for every harness of this user
+kleya library use data --project       # in addition, in this project only
+kleya library status --here
+kleya library use --none --project
+kleya library use --none               # as it was before
+```
+
+The [quick start of the Library guide](../../docs/library.md) will begin with this, before any Node. An operator needs `kleya` and one directory with a `library.toml` for it.
+
+### Order of work
+
+Each pull request is complete by itself and has its tests, user documentation and packaged skill.
+
+1. **Move the store.** `crates/node-daemon/src/library/` moves to the new crate `crates/library-store`, with the lock of the home directory and without any other change of behaviour. The tests move along.
+2. **The user** (step 1 of the request): `use`, `use --none` and `status` for this machine. Servers with a credential are left out with exit `1`.
+3. **Projects** (step 2 of the request): `--project`.
+4. **`kleya library run`,** for servers without a credential.
+5. **Credentials.** `start-server`, the question, and credentials in `run`.
+
+Pull request 5 needs the digest of a server's definition and the list of servers in a consent. Both come with pull request 5 of [`node_library`](2026-12-26-node_library.md#order-of-work), which builds on its pull request 4. It does not need the store in the memory of `kleya-noded` from pull request 4. Until then, a Library with such servers can be used here for everything else.
+
+### Code
+
+References are to `feat/library-kiro` at `11ddbac`.
+
+- **Store.** `LibraryStore::open`, `attach`, `detach` and `status` in `crates/node-daemon/src/library/mod.rs:49-208` already take a home and a state directory. What ties them to the daemon is `crate::{invalid, failure}`, `storage::private_dir`, and `RemoteMachine` in `attach` and `check_machine`. `private_dir` moves along. In place of `RemoteMachine`, the store gets what `node-core::library::machine` reads from it, and `check_machine` stays in `node-daemon`.
+- **Lock.** `crates/node-daemon/src/session.rs:560-585` holds `machine.lock` around every use of the store. The home lock goes into `library-store`, on a descriptor of the directory that `Tree::open` (`tree.rs:108`) opens. A `kleya-noded` from before pull request 1 does not take it; `use` on such a machine is protected only by the second look before each rename.
+- **Places.** `HarnessId::skills_directory`, `servers_file` and `directory_variables` (`crates/node-core/src/library/harness/mod.rs:135-172`) get a scope, user or project. The places stay pure data. `library-store` opens one `Tree` for each real directory, so that following a link once does not weaken the rule against links below it.
+- **Skill directories.** Today the store looks at files only: a directory of the user with the name of a skill and without `SKILL.md` receives the files of the Library, and keeps them apart correctly at removal. The conflict `exists` for such a directory is new, and holds only for `use`, so that attached Nodes do not change.
+- **Attributes.** `Tree::write` (`tree.rs:187`) replaces a file by a new one. On Linux, `fgetxattr` and `fsetxattr` of `rustix` copy the attributes. On macOS, `fclonefileat` makes a copy with attributes and access list, whose contents are then replaced.
+- **`.gitignore`.** It is created with `O_EXCL` and one `write`, not through the temporary file, because nothing hides that yet. Lines are appended to an existing one with one `write` and removed through the temporary file, which the lines name.
+- **Tracked paths.** `git ls-files` for the index, then `git --git-dir <store> rev-list --all -1 -- <paths>`. The store is what `git rev-parse --git-common-dir` or, without `.git`, `jj git root` prints. `refs/jj/keep/` covers the commits that only `jj` keeps. `kleya-cli` runs the programs and passes the result to `library-store`.
+- **Refusal in a Space.** `crates/kleya-cli/src/library/mounts.rs` finds mounted Spaces. A local copy is found by its `.kleya/copy-id`.
+- **Status.** `crates/kleya-cli/src/library/status.rs` and `nodes.rs` ask Nodes only. The local part runs first and needs no bus.
+- **Repository pages.** `AGENTS.md` (crate map, invariants), `ONBOARDING.md` and `CONTRIBUTING.md` say 15 crates and change to 16 with pull request 1. So do `.mutants.toml`, whose paths name `crates/node-daemon/src/library`, and the release check of crate versions. The six programs stay six.
+
+### What was measured
+
+On Linux (arm64) with Claude Code 2.1.358, Codex 0.180.0, OpenCode 1.19.6 and 2.6.7, Grok Build 1.0.116, Antigravity CLI 1.6.4, OMP 19.8.14, `jj` 0.48.0 and Git 2.50.1, in temporary home directories, without a login:
+
+| Question | Result with the code of today |
+|---|---|
+| Change between two Libraries of 16 skills and 2 servers for all harnesses | 0.9 to 1.2 seconds with a debug build. Removal: under 0.1 seconds |
+| Configuration files after removal | All values intact. Four of six differ in bytes: a last newline was added, or JSON on one line was spread |
+| Attributes | Mode kept. Extended attribute lost, hard link cut |
+| `~/.codex` or `config.toml` as a link | Refused, nothing changed |
+| Full disk | Error, and the home directory is as before |
+| Two stores with one home directory | The second is refused with `exists` |
+| Files with the `.gitignore` files described above | Not in `git status` or `jj st` in any of the repository forms listed under testing. `git add` and `jj file track` refuse them. Claude Code, Codex, OpenCode 1 and 2, Grok and OMP still find what was checked in each: skills for Codex, servers for OpenCode 2 |
+| `jj new` onto a commit that tracks a path of the set | `jj` shows the file of Kleya as modified |
+| `git switch` to such a branch | The file is replaced by that of the branch, and is gone after switching back |
+| Search for tracked paths in this repository (1,168 commits) | 0.26 seconds |
+| `flock` on a directory | A second process is refused until the first closes it |
+
+Project servers were started from the places in the table of projects for Claude Code, Codex, OpenCode 1 and 2, Grok and OMP, with a server of the same name in the user configuration. Claude Code needs another plugin name for the project than for the user, or the plugin of the user counts. Codex does not find the root of a `jj` repository without `.git`.
+
+**Not measured.**
+
+- Nothing was run on macOS: `fclonefileat`, access lists, `flock` on a directory, the Keychain at the start of a server.
+- Kiro was not run. Antigravity started no project server without a login.
+- With `PI_CODING_AGENT_DIR` set, OMP found the user's skills in the new directory, but its list did not show the user's servers there. Pull request 2 has to explain this or make the variable a conflict.
+- The precedence of equal skill names outside Claude Code and Codex, and `.agents/skills/` in OMP from a subdirectory, come from documentation.
+- What a running harness notices comes from documentation.
+- Grok's `--plugin-dir` needs a login to check, and OMP's did not start a server in the one session that was tried. `run` leaves both out.
+
+### Sources for harness behaviour
+
+- Claude Code: `code.claude.com/docs/en/` pages `mcp`, `skills`, `plugins/loading`, `cli-reference`
+- Codex: `learn.chatgpt.com/docs/` pages `config-file/config-basic`, `config-file/config-reference`, `build-skills`, `extend/mcp`
+- OpenCode: `opencode.ai/docs/config`, `opencode.ai/docs/skills`
+- Grok Build: `docs.grok.com/build/features/` pages `mcp-servers`, `skills-plugins-marketplaces`, and `docs.grok.com/build/settings/reference`
+- Antigravity: `antigravity.google/docs/customization-discovery`, `antigravity.google/docs/mcp`
+- Kiro: `kiro.dev/docs/` pages `mcp/configuration`, `skills`, `configuration`
+- OMP: `mcp-config.md`, `skills.md` and `environment-variables.md` in the documentation of version 19.8.14
+- `jj`: `docs.jj-vcs.dev/latest/working-copy`
+
+---
+
+## Merge plan
+
+1. Merge [`node_library`](2026-12-26-node_library.md) and [`library_harnesses`](2026-12-27-library_harnesses.md) first, which create `06-library.md` and complete its harnesses.
+2. Add `.specs/cli/specs/04-local-library.md` from its block, with the date of the merge.
+3. Apply the other blocks. Pull requests before the merge apply the parts that they implement, as the pull requests of `node_library` do. Until `06-library.md` exists, the pages link to its block.
+4. Fold both schema fragments in, and check every `$ref`.
+5. Set the status here to `Merged`, move the file to `merged/`, and move its line in [`.specs/README.md`](../README.md).
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- `feat/library-kiro` is in `main` before pull request 1 starts.
+- Pull request 5 of `node_library` keeps the digest of a server's whole definition.
+
+**Decisions**
+
+- *A crate of its own for the store.* **`library-store`, used by `kleya` and `kleya-noded`.** `node-core` has to stay free of side effects, and `kleya` must not depend on a daemon. A second implementation would drift from the first in the rules that protect the user's files.
+- *Move first.* **Pull request 1 changes no behaviour apart from the additional lock.** A review can then compare the moved code with the old one.
+- *Credentials last.* **The first four pull requests refuse nothing but the servers concerned.** Skills and servers without a secret are useful at once.
+- *One change spec for the user and for projects.* **Both use the same store, record and commands.** The state of the first step has to leave room for the second.
+
+**Open questions**
+
+Each has a recommendation, which the blocks above follow.
+
+- *Files in the project, or only `kleya library run`?* With `jj`, a commit that is fetched later can still make a file of Kleya part of a change, and only `run` excludes that. But `run` serves two harnesses completely and one in part. **Recommendation:** files, with `run` beside them.
+- *Follow links without an option?* It would save a step for everyone whose settings are in a repository. **Recommendation:** no. `--follow-links` is needed once for each set, and shows the operator which repository changes.
+- *Set aside an item of the user that has the same name, and bring it back at `--none`?* **Recommendation:** no, refuse. An item that is set aside looks lost, and is lost if the state directory is deleted.
+- *Keep a copy of configuration files that can hold secrets of the user?* Without it, `--none` keeps all values but not always the bytes. **Recommendation:** yes, with mode `0600` and only while the set is in use.
+- *A permission for secrets without an end in time?* Approvals for Nodes end after hours. **Recommendation:** yes, until the set or the server changes. The programs run on the machine that has the secret anyway, and a question on every day would be answered without reading.
+- *Install a Library without the servers that lack a credential, or refuse it?* **Recommendation:** install, name them, and exit `1`.
+- *Write for harnesses that are not installed?* This creates directories such as `~/.grok` on a machine without Grok. **Recommendation:** yes, as on a Node, with `--harness` for those who do not want it.
+- *Project sets in a mounted Space?* The files would name programs of one host and reach every other. **Recommendation:** refuse, and use `run` there.
