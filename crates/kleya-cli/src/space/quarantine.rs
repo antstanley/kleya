@@ -403,6 +403,8 @@ struct Reporter {
     /// The quarantine and the workspace, for the first line.
     what: String,
     last_state: RestoreState,
+    /// When that state began, as far as the answers show.
+    state_since: Instant,
     last_line: Instant,
 }
 
@@ -411,6 +413,7 @@ impl Reporter {
         Self {
             what: format!("quarantine {id} to workspace '{workspace}'"),
             last_state: RestoreState::Reading,
+            state_since: now,
             last_line: now,
         }
     }
@@ -426,6 +429,9 @@ impl Reporter {
         if !is_new && now.saturating_duration_since(self.last_line) < PROGRESS {
             return None;
         }
+        if is_new {
+            self.state_since = now;
+        }
         self.last_line = now;
         Some(match state {
             RestoreState::Reading => "looking for what the workspace needs".into(),
@@ -433,7 +439,11 @@ impl Reporter {
                 format!("copying {} of {}", place::size(total), self.what)
             }
             RestoreState::Copying => format!("copied {}", place::part(done, total)),
-            RestoreState::Storing => "storing the workspace in the bucket".into(),
+            RestoreState::Storing if is_new => "storing the workspace in the bucket".into(),
+            RestoreState::Storing => {
+                let seconds = now.saturating_duration_since(self.state_since).as_secs();
+                format!("still storing the workspace, for {seconds} s")
+            }
         })
     }
 }
