@@ -87,11 +87,15 @@ fn parent(process: u32) -> Option<u32> {
     parent.trim().parse().ok()
 }
 
-/// Whether `process` has a file below `dir` open.
+/// Whether `process` has a file below `dir` open. The directory for caches may be a link, and the
+/// kernel names what it leads to.
 fn uses(process: u32, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
     let files = fs::read_dir(format!("/proc/{process}/fd"));
     let mut files = files.into_iter().flatten().flatten();
-    files.any(|file| fs::read_link(file.path()).is_ok_and(|path| path.starts_with(dir)))
+    files.any(|file| fs::read_link(file.path()).is_ok_and(|path| path.starts_with(&dir)))
 }
 
 impl Watch {
@@ -192,6 +196,25 @@ broken
         assert!(!is_nested(100, 120, 77));
         assert!(!is_nested(6, 5, 10));
         assert!(!is_nested(100, 99, 10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_open_files_of_a_process_count_also_behind_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let own = std::process::id();
+        assert!(!uses(own, &link));
+        let file = File::create(real.join("lock")).unwrap();
+        assert!(uses(own, &link) && uses(own, &real));
+        assert!(!uses(own, &dir.path().join("none")));
+        drop(file);
+        assert!(!uses(own, &real));
+        let shell = std::os::unix::process::parent_id();
+        assert_eq!(parent(own), Some(shell));
+        assert_eq!(parent(u32::MAX), None);
     }
 
     #[test]

@@ -48,8 +48,9 @@ fn a_manifest_names_its_build_scripts_as_cargo_reads_them() {
     ] {
         assert_eq!(scripts(usual), ["build.rs"], "{usual}");
     }
-    assert!(scripts("[package]\nbuild = false").is_empty());
-    assert!(scripts("[package]\nbuild = []").is_empty());
+    let none: [&str; 0] = [];
+    assert_eq!(scripts("[package]\nbuild = false"), none);
+    assert_eq!(scripts("[package]\nbuild = []"), none);
     assert_eq!(scripts("[package]\nbuild = 'x/a.rs'"), ["x/a.rs"]);
     assert_eq!(scripts("[project]\nbuild = 'a.rs'"), ["a.rs"]);
     let list = "[package]\nbuild = ['a.rs', '../b.rs']";
