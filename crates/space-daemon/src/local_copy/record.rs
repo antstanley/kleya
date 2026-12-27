@@ -87,9 +87,17 @@ pub fn check_place(path: &Path) -> Result<()> {
     file_system::check(there).map_err(refused)
 }
 
+/// `path` without symbolic links. What is not there yet has none.
+pub(crate) fn resolved(path: &Path) -> io::Result<PathBuf> {
+    let there = path.ancestors().find(|dir| dir.is_dir());
+    let there = there.unwrap_or(Path::new("/"));
+    let missing = path.strip_prefix(there).unwrap_or(path);
+    Ok(fs::canonicalize(there)?.join(missing))
+}
+
 /// The copy of any Space that `dir`, a path without links, is in. Its passes would store what is
 /// written there for everybody who reads that Space.
-fn copy_around(dir: &Path) -> Option<&Path> {
+pub(crate) fn copy_around(dir: &Path) -> Option<&Path> {
     dir.ancestors()
         .find(|above| fs::symlink_metadata(above.join(COPY_ID_FILE)).is_ok())
 }
@@ -253,7 +261,10 @@ mod tests {
         assert_eq!(names, ["ws"]);
         assert!(path.join("ws/x").exists());
         fs::remove_dir_all(path.join("ws")).unwrap();
-        create_root(&record).unwrap();
+        let disk = create_root(&record).unwrap();
+        // Its directories are closed, so whoever deletes `dir` could not delete them.
+        crate::local_copy::close::discard(&disk, &path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

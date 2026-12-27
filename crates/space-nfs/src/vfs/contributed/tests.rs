@@ -154,6 +154,50 @@ async fn an_object_gets_its_name_with_everything_that_is_known_of_it() {
 }
 
 #[tokio::test]
+async fn a_chunk_is_read_from_a_file_only_if_it_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let content: Vec<u8> = (0..20_000_u32).flat_map(u32::to_le_bytes).collect();
+    let mut object = vfs.begin_object().unwrap();
+    for extent in content.chunks(LOCAL_EXTENT_BYTES) {
+        vfs.append_object(&mut object, extent).unwrap();
+    }
+    let new = NewFile {
+        mode: 0o644,
+        mtime_ns: 7,
+        payload: build_file_entry("a", 0o644, 0, &content)
+            .unwrap()
+            .entry
+            .payload,
+        manifest: None,
+    };
+    vfs.change_shared(|change| {
+        change.put_object("ws/main/file", &object, new)?;
+        Ok(Some(()))
+    })
+    .unwrap();
+    let ino = ino(&vfs, "ws/main/file");
+    let chunk = |offset: usize, bytes: &[u8]| ChunkRef {
+        offset: offset as u64,
+        len: u32::try_from(bytes.len()).unwrap(),
+        blake3: Blake3Digest::hash(bytes),
+    };
+    let there = &content[30_000..80_000];
+    let read = vfs.read_chunk_here(ino, &chunk(30_000, there)).unwrap();
+    assert_eq!(read.as_deref(), Some(there));
+    // At another place, with an end behind that of the file, and of a file that is not there.
+    let beyond = vec![0; 1_000];
+    for (ino, chunk) in [
+        (ino, chunk(30_001, there)),
+        (ino, chunk(content.len() - 10, &beyond)),
+        (ino, chunk(2 * content.len(), &beyond)),
+        (ino + 1_000, chunk(30_000, there)),
+    ] {
+        assert!(!matches!(vfs.read_chunk_here(ino, &chunk), Ok(Some(_))));
+    }
+}
+
+#[tokio::test]
 async fn shared_files_belong_to_whoever_can_publish_them() {
     let dir = tempfile::tempdir().unwrap();
     let vfs = open(dir.path());

@@ -10,6 +10,7 @@ use space_core::{
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 mod attaching;
+mod beside_store;
 mod ending;
 mod failing;
 mod resuming;

@@ -1,10 +1,7 @@
 //! Runs a command on a pseudo-terminal, for the tests of its questions.
 
 use nix::{
-    sys::{
-        signal::{kill, Signal},
-        termios::{tcgetattr, Termios},
-    },
+    sys::signal::{kill, Signal},
     unistd::Pid,
 };
 use std::{
@@ -16,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod settings;
+use settings::{settings, Settings};
+
 /// Longest wait for a command to do what a test expects.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -25,18 +25,31 @@ pub struct OnTerminal {
     keyboard: fs::File,
     /// Kept open, so that the settings of the terminal can be read after the command.
     terminal: OwnedFd,
-    before: Termios,
+    before: Settings,
     screen: Arc<Mutex<String>>,
 }
 
 impl OnTerminal {
-    pub fn start(mut command: Command, typed_ahead: &str) -> Self {
+    pub fn start(command: Command, typed_ahead: &str) -> Self {
+        Self::launch(command, typed_ahead, false)
+    }
+
+    /// The same with stdout on the terminal too, which a command for a shell needs.
+    #[allow(dead_code)] // Not every test file does.
+    pub fn start_whole(command: Command) -> Self {
+        Self::launch(command, "", true)
+    }
+
+    fn launch(mut command: Command, typed_ahead: &str, whole: bool) -> Self {
         let pty = nix::pty::openpty(None, None).unwrap();
-        let before = tcgetattr(&pty.slave).unwrap();
+        let before = settings(&pty.slave);
         let mut keyboard = fs::File::from(pty.master);
         keyboard.write_all(typed_ahead.as_bytes()).unwrap();
         command.stdin(Stdio::from(pty.slave.try_clone().unwrap()));
         command.stderr(Stdio::from(pty.slave.try_clone().unwrap()));
+        if whole {
+            command.stdout(Stdio::from(pty.slave.try_clone().unwrap()));
+        }
         let child = command.spawn().unwrap();
         drop(command);
         let screen = Arc::new(Mutex::new(String::new()));
@@ -97,7 +110,7 @@ impl OnTerminal {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        assert_eq!(tcgetattr(&self.terminal).unwrap(), self.before);
+        assert_eq!(settings(&self.terminal), self.before);
         let mut stdout = String::new();
         if let Some(mut pipe) = self.child.stdout.take() {
             pipe.read_to_string(&mut stdout).unwrap();

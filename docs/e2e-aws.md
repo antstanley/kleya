@@ -71,7 +71,7 @@ Every instance launched by `kleya-node-aws`, with its volumes, network interface
 
 ## Manual live smoke procedure
 
-1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"` and pinned AL2023 artifacts under `[providers.aws.artifacts.arm64]`.
+1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"`. With a `kleya` that is not a release, also [name binaries of the same commit](nodes.md#binaries-on-first-boot).
 2. Verify dry-run resolution without provisioning:
    ```bash
    kleya --region eu-west-1 launch --name e2e-smoke --enrollment fingerprint --dry-run
@@ -84,6 +84,14 @@ Every instance launched by `kleya-node-aws`, with its volumes, network interface
    kleya terminate e2e-smoke --yes
    ```
    `kleya launch --wait-bootstrap` must return `0` on the first boot, without a reboot of the Node. Check this on Amazon Linux 2023 before each release: no automated test covers the file modes of a real first boot.
+
+4. Check the coding harnesses of a newly launched Node. No automated test runs their real installers:
+   ```bash
+   kleya node exec e2e-smoke -- claude --version
+   kleya node exec e2e-smoke -- codex --version
+   kleya node exec e2e-smoke -- grep hasCompletedOnboarding .claude.json
+   kleya node exec e2e-smoke -- no-such-program      # 74, names the program and the PATH
+   ```
 
 ## Manual `kleyad` update and rollback
 
@@ -101,6 +109,23 @@ Restart and rollback of `kleyad` depend on `kleyad.service`, which the automated
    kleya node update e2e-smoke --core-binary ./kleyad --binary ./kleya-noded
    ```
    The command prints both `updated` lines. On the Node, `systemctl show -p MainPID kleyad` is unchanged by the update, and `kleyad.pending` does not exist. Three minutes later the new revision still runs.
+
+## Memory of a launched Node
+
+An automated test covers sessions that use too much memory, with a unit of its own. Check the units of a real Node after each change to them. On an instance with 4 GiB or more:
+
+```bash
+kleya node exec e2e-smoke -- systemctl show kleya-noded -p Slice -p Delegate -p OOMPolicy -p NRestarts
+kleya node exec e2e-smoke -- sh -c 'cat /proc/self/cgroup; cat /sys/fs/cgroup/kleya.slice/memory.max'
+```
+
+The first prints `Slice=kleya.slice`, `Delegate=yes`, `OOMPolicy=continue` and `NRestarts=0`, the second a path that ends in `session-` and 64 digits. Keep `kleya connect e2e-smoke` open in one terminal, and use up the memory of a session in another:
+
+```bash
+kleya node exec e2e-smoke --memory 256MiB -- bash -c 'tail /dev/zero; echo "the shell goes on after $?"'
+```
+
+It prints `the shell goes on after 137` and, on stderr, `memory ran out: the kernel ended 1 process of this session, which reached its limit of 256 MiB. The program ended with status 0`, and exits `0`. With `exit 1` at the end of the script it exits `77`. The shell in the first terminal still answers, and `NRestarts` is still `0`. Without `--memory`, the same happens at 68 % of the memory of the instance.
 
 ## Restart rule of a launched Node
 

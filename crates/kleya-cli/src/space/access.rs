@@ -13,6 +13,7 @@ use crate::{
     bindings::BindingStore,
     bus::{is_invalid_reply, resolve_runtime_paths},
     clap_args::SpacePublishArgs,
+    creds,
     envelope::print_json_list,
     output::{self, Results},
 };
@@ -57,6 +58,17 @@ impl Nodes {
         trusted
             .or_else(|| bindings.next())
             .map(|b| b.host_id.as_str())
+    }
+
+    /// Every host ID under which this machine knows the Node at `endpoint`.
+    fn host_ids(&self, endpoint: &IrohEndpointId) -> Vec<String> {
+        let hex = endpoint.to_hex();
+        let is_it = |binding: &&HostBinding| {
+            let node = binding.node_endpoint.as_ref();
+            node.is_some_and(|node| node.as_str() == hex)
+        };
+        let found = self.0.iter().filter(is_it);
+        found.map(|binding| binding.host_id.clone()).collect()
     }
 
     /// One trusted binding for each endpoint.
@@ -231,9 +243,14 @@ pub(super) async fn run_revoke(
     if !confirm(question, options, cancel).await? {
         return Ok(interrupted());
     }
+    let host_ids = nodes.host_ids(&member);
     let mut command = Command::new(cfg, owner, nodes, Some(member));
     command.allow_undelivered = options.allow_undelivered;
-    command.run(cancel).await?.exit_code()
+    let published = command.run(cancel).await;
+    if let Some(node) = host_ids.first() {
+        creds::warn_of_deliveries(node, &host_ids);
+    }
+    published?.exit_code()
 }
 
 /// `kleya space rotate-keys <name>`: change the keys, and end any conflict of access records.

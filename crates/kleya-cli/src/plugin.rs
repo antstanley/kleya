@@ -168,6 +168,16 @@ impl NodeProviderClient {
         invalid_reply(&sender, "NodeProviderResponse")
     }
 
+    /// What a plugin says about a request that it could not read, and the likely cause.
+    fn unread_request(&self, message: &str) -> String {
+        let provider = &self.provider;
+        format!(
+            "kleya-node-{provider} could not read the request, so it is probably of another \
+             version than this kleya. Run: kleya node provider update {provider}. If you built \
+             kleya yourself, build the plugin from the same commit. The plugin says: {message}"
+        )
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -217,7 +227,12 @@ impl NodeProviderClient {
                 resp.id()
             ))));
         }
-        if let NodeProviderResponse::Error { code, message, .. } = resp {
+        if let NodeProviderResponse::Error { id, code, message } = resp {
+            let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
+                self.unread_request(&message)
+            } else {
+                message
+            };
             return Err(map_provider_error(self.provider.as_str(), code, message));
         }
         Ok(resp)
@@ -351,7 +366,7 @@ impl NodeProviderClient {
             provider_config,
         };
         match self.call(&req, cancel).await {
-            Ok(NodeProviderResponse::Node { node, .. }) => Ok(node),
+            Ok(NodeProviderResponse::Node { node, .. }) if node.node_id == node_id => Ok(node),
             Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to wait-running",
             ))),
@@ -658,6 +673,25 @@ done
             Error::UserAborted | Error::Cancelled { .. } | Error::NodeWaitCancelled { .. }
         ));
         Ok(())
+    }
+
+    /// `kleya launch` would otherwise go on with a Node that it did not start.
+    #[tokio::test]
+    async fn an_answer_about_another_node_ends_the_wait() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let reply = r#"{"kind":"node","id":0,"node":{"provider":"mock","scope":"lab","node_id":"node-2","state":"running","managed":true}}"#;
+        let body = format!("while read -r line; do echo '{reply}'; done");
+        let mock = write_mock_plugin(tmp.path(), "kleya-node-mock", &body);
+        let mut client = NodeProviderClient::spawn(PluginName::new("mock")?, &mock)?;
+        let cancel = CancellationToken::new();
+        let settings = || serde_json::json!({});
+        let own = ProviderNodeId::new("node-2")?;
+        let node = client.wait_running(own, 1, settings(), &cancel).await?;
+        assert_eq!(node.node_id.as_str(), "node-2");
+        let other = ProviderNodeId::new("node-1")?;
+        let refused = client.wait_running(other, 1, settings(), &cancel).await;
+        assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
+        client.shutdown().await
     }
 
     #[test]

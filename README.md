@@ -62,7 +62,7 @@ Each binary has its own archive, `<package>-<target>.tar.xz`:
 
 Releases up to `v0.1.0-rc.7` contain `kleya` alone. With those, build the other binaries from source.
 
-Every release publishes `blake3.sum`, `SHA256SUMS` (for EC2 AL2023 raw-binary pins), and keyless Sigstore `.sigstore.bundle` signatures for every artifact. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred). See the full [Getting Started](docs/getting-started.md#2-install-kleya-and-kleyad) guide (or [`https://kleya.dev`](https://kleya.dev)) for manual `b3sum` + `cosign` verification instructions.
+Every release publishes `blake3.sum`, `SHA256SUMS` (with which EC2 Nodes check their binaries on first boot), and keyless Sigstore `.sigstore.bundle` signatures for every artifact. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred). See the full [Getting Started](docs/getting-started.md#2-install-kleya-and-kleyad) guide (or [`https://kleya.dev`](https://kleya.dev)) for manual `b3sum` + `cosign` verification instructions.
 
 [`kleya update`](docs/getting-started.md#6-update-kleya) replaces `kleya` and every other one of these binaries in `bin_dir`. It does not cover `kleya-auth-*` or other third-party plugins, and it refuses a release that lacks a binary you have installed.
 
@@ -120,7 +120,7 @@ Browse the online documentation at [`https://kleya.dev`](https://kleya.dev) or r
 | [Nodes Guide](docs/nodes.md) | AWS EC2 provisioning, IAM/KMS secret vs. fingerprint enrollment, bare-metal/macOS/container Nodes, `RemoteMachine`, `RemoteJob`, PTY/pipe `exec` & `harness`, `TerminalAdapter`, resumable `copy`, and writing `kleya-node-<provider>` plugins |
 | [Library Guide](docs/library.md) | One definition of skills, MCP servers and plugins for coding harnesses, and `kleya library check` |
 | [Spaces Guide](docs/spaces.md) | S3/R2/Tigris/MinIO setup, loopback NFSv3 `init` & `mount`, `jj` workspaces & `git` worktrees, `.spaceignore` & local scratch, `/artifacts` & `/shared`, attaching to Nodes, commit signing & `verify-commit`, Space credentials, offline writes, epoch fencing (`75`), and quarantine recovery |
-| [Credentials Guide](docs/credentials.md) | Session presets (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`), built-in providers, detached `kleya-session-v2` `mldsa65-ed25519` issuer pins, WSL bridge, and custom `kleya-auth-<name>` plugins |
+| [Credentials Guide](docs/credentials.md) | Session presets (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`), stored secrets (`kleya creds`), built-in providers, detached `kleya-session-v2` `mldsa65-ed25519` issuer pins, WSL bridge, and custom `kleya-auth-<name>` plugins |
 | [CLI Reference](docs/cli-reference.md) | Authoritative reference for every `kleya` subcommand, flag, default, `--json` envelope, exit code (`0`–`130`), and daemon/helper binary entrypoint |
 | [Troubleshooting](docs/troubleshooting.md) | Daemon & socket paths (`SUN_LEN` `/tmp/kleya-<uid>/` fallback), `bin_dir` trust checks, KMS enrollment errors, loopback NFSv3 mounts (macOS & Linux), and exit code `75` `LeaseFenced` recovery |
 | [Docs Index](docs/README.md) | Full guide index including live AWS checks |

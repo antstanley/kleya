@@ -1,8 +1,9 @@
 //! The daemons that a change is announced to: on this host and on trusted Nodes.
 
-use super::{revoke, Bench, Machine, Out, ROTATE};
-use crate::bench::{finish, Member};
+use super::{revoke, Bench, Machine, Out, Signal, ROTATE};
+use crate::bench::{finish, Member, DAY};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_cli::bus::LOCAL_REVISION;
 use kleya_core::{Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint};
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
@@ -13,8 +14,9 @@ use node_core::NodeFrame;
 use serde_json::json;
 use space_core::model::{
     KeyId, LeaseMode, MountSupport, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
-    SpaceIpcResponse, WorkspaceName,
+    SpaceIpcResponse, SpaceName, StorePlaceState, WorkspaceName,
 };
+use space_core::ports::Clock as _;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -26,6 +28,37 @@ fn refused() -> SpaceIpcResponse {
 }
 
 /// Let the daemon of the Space on this host give `answer`.
+/// The answer of a daemon that has a store where the configuration wants it.
+pub fn ready_place(machine: &Machine) -> SpaceIpcResponse {
+    let place = machine.path(".config/kleya/spaces/alpha");
+    let place = place.display().to_string();
+    SpaceIpcResponse::StorePlace {
+        state: StorePlaceState::Ready,
+        store_dir: place.clone(),
+        configured_store_dir: place,
+        has_store: true,
+        was_recorded: true,
+        taken_over: false,
+        volume: None,
+    }
+}
+
+/// Answer to every request as the daemon of a Space that says that its store is in place.
+pub fn placing_daemon(machine: &Machine) -> tokio::task::JoinHandle<()> {
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let answer = ready_place(machine);
+    tokio::spawn(async move {
+        loop {
+            let mut stream = listener.accept().await;
+            let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(request, SpaceIpcRequest::UseStoreDir { .. }));
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    })
+}
+
 fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::JoinHandle<()> {
     let spaces = CapabilityName::new("spaces").unwrap();
     let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
@@ -34,7 +67,10 @@ fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::Joi
         loop {
             let mut stream = listener.accept().await;
             let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
-            assert!(matches!(request, SpaceIpcRequest::RefreshAccess { .. }));
+            assert!(matches!(
+                request,
+                SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::Status { .. }
+            ));
             write_frame(&mut stream, &answer).await.unwrap();
         }
     })
@@ -75,7 +111,7 @@ pub fn said(answer: &SpaceIpcResponse) -> BusResponse {
 pub fn reply(frame: CoreFrame) -> BusResponse {
     BusResponse::RemoteCoreReply {
         frame,
-        node_revision: "rev".into(),
+        node_revision: LOCAL_REVISION.into(),
         binding: None,
     }
 }
@@ -157,6 +193,18 @@ async fn mount<F: std::future::Future<Output = ()>>(
     refusals: usize,
     between: impl Fn() -> F,
 ) -> (Out, Vec<SpaceGrant>) {
+    // Whether an earlier mount still makes programs wait does not matter to most tests.
+    mount_with(bench, member, refusals, between, &refused()).await
+}
+
+/// The same with a daemon that gives `status` as its status.
+async fn mount_with<F: std::future::Future<Output = ()>>(
+    bench: &Bench,
+    member: &Member,
+    refusals: usize,
+    between: impl Fn() -> F,
+    status: &SpaceIpcResponse,
+) -> (Out, Vec<SpaceGrant>) {
     let machine = &bench.machine;
     let spaces = CapabilityName::new("spaces").unwrap();
     let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
@@ -166,6 +214,10 @@ async fn mount<F: std::future::Future<Output = ()>>(
         loop {
             let mut stream = listener.accept().await;
             let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { dir, .. } => {
+                    assert_eq!(dir, None);
+                    ready_place(machine)
+                }
                 SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
                 SpaceIpcRequest::AttachGrant {
                     grant,
@@ -186,8 +238,7 @@ async fn mount<F: std::future::Future<Output = ()>>(
                         refused()
                     }
                 }
-                // Whether an earlier mount still makes programs wait does not matter here.
-                SpaceIpcRequest::Status { .. } => refused(),
+                SpaceIpcRequest::Status { .. } => status.clone(),
                 other => panic!("unexpected request {other:?}"),
             };
             write_frame(&mut stream, &answer).await.unwrap();
@@ -239,6 +290,172 @@ async fn a_grant_is_made_again_only_if_a_newer_record_does_not_end_it() {
     assert_eq!(out.exits(0).stderr.matches(&again).count(), 1);
     assert_eq!((grants.len(), grants[1].revocations.len()), (2, 1));
     assert!(!bench.is_ended(&bob).await);
+}
+
+/// The daemon asks the bucket for the lease meanwhile, which can take long.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_the_wait_for_the_attach_of_a_mount_and_of_a_copy() {
+    let bench = Bench::new().await;
+    let machine = &bench.machine;
+    for is_copy in [false, true] {
+        let mut member = bench.member().await;
+        member.mount_support = Some(MountSupport::Yes);
+        let spaces = CapabilityName::new("spaces").unwrap();
+        let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+        let listener = PrivateUnixListener::bind(path).unwrap();
+        let asked = async {
+            loop {
+                let mut stream = listener.accept().await;
+                let answer = match read_frame(&mut stream).await.unwrap() {
+                    SpaceIpcRequest::UseStoreDir { .. } => ready_place(machine),
+                    SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
+                    SpaceIpcRequest::AttachGrant { copy, .. } => {
+                        assert_eq!(copy, is_copy);
+                        break stream;
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                };
+                write_frame(&mut stream, &answer).await.unwrap();
+            }
+        };
+        let mountpoint = machine.path("mount").display().to_string();
+        let mut args = vec!["mount", "alpha", "--ws", "main"];
+        args.extend(["--mountpoint", &mountpoint]);
+        args.extend(is_copy.then_some("--copy"));
+        let out = machine.stop(&args, Signal::INT, asked).await.exits(130);
+        assert_eq!(out.stdout, "");
+        let says = "space 'alpha' is still being attached";
+        assert!(out.stderr.contains(says), "{out:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_the_wait_for_files_that_are_copied_in() {
+    let bench = Bench::new().await;
+    let machine = &bench.machine;
+    let mut member = bench.member().await;
+    member.mount_support = Some(MountSupport::Yes);
+    let space_id = space_core::model::SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]);
+    let status: SpaceIpcResponse = serde_json::from_value(json!({
+        "kind": "status", "space_name": "alpha", "space_id": space_id, "mounted": false,
+        "leased_workspaces": ["main"], "online_peers": 0, "store_retained": false,
+        "copy": {
+            "path": "/work", "state": "copying", "copying": ["main"], "failed": [], "files": 1,
+            "bytes": 1, "files_total": 2, "bytes_total": 2, "problem_count": 0, "problems": [],
+        },
+    }))
+    .unwrap();
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let is_copying = async {
+        let mut told = 0;
+        loop {
+            let mut stream = listener.accept().await;
+            let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { .. } => ready_place(machine),
+                SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
+                SpaceIpcRequest::AttachGrant { .. } => SpaceIpcResponse::Ok,
+                // The first one is about quarantines, and the second one about the files.
+                SpaceIpcRequest::Status { .. } if told == 2 => break stream,
+                SpaceIpcRequest::Status { .. } => {
+                    told += 1;
+                    status.clone()
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    };
+    let args = ["mount", "alpha", "--ws", "main", "--copy"];
+    let out = machine.stop(&args, Signal::INT, is_copying).await;
+    let out = out.exits(130);
+    assert_eq!(out.stdout, "");
+    let says = "workspace 'main' is still being copied in";
+    assert!(out.stderr.contains(says), "{out:?}");
+}
+
+/// The user hears how to store a manifest, unless only `init` with the first keys could.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_without_a_manifest_says_so() {
+    let bench = Bench::new().await;
+    let alice = bench.member().await;
+    let ends = bench.clock.now_unix() + DAY;
+    let nothing = || async {};
+    let missing = "the Space 'alpha' has no manifest, so its settings are the default ones";
+    let way_on = "run on the host with its root key: kleya space init alpha --bucket alpha-bucket";
+    for has_changed_keys in [false, true] {
+        if has_changed_keys {
+            bench.machine.run(&ROTATE).await.exits(0);
+        }
+        let grant = bench.grant(&alice, &[], None, ends).await;
+        for manifest_missing in [false, true] {
+            let status = SpaceIpcResponse::Status {
+                space_name: SpaceName::new("alpha").unwrap(),
+                space_id: bench.config.space_id,
+                mounted: true,
+                mountpoint: None,
+                leased_workspaces: vec![],
+                online_peers: 0,
+                store_retained: false,
+                durability: None,
+                hydration: None,
+                grant: Some(Box::new(grant.clone())),
+                stuck_mount: None,
+                lost_writes: None,
+                copy: None,
+                store_dir: None,
+                quarantines: None,
+                manifest_missing,
+            };
+            let (out, _) = mount_with(&bench, &alice, 0, nothing, &status).await;
+            let out = out.exits(0);
+            assert_eq!(out.stderr.contains(missing), manifest_missing, "{out:#?}");
+            let is_told = manifest_missing && !has_changed_keys;
+            assert_eq!(out.stderr.contains(way_on), is_told, "{out:#?}");
+        }
+    }
+}
+
+/// The keys can change while the Space stays attached under a grant that names the first ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_without_a_manifest_does_not_propose_an_init_that_is_refused() {
+    let bench = Bench::new().await;
+    let alice = bench.member().await;
+    let grant = bench.grant(&alice, &[], None, bench.clock.now_unix() + DAY);
+    let grant = grant.await;
+    assert_eq!(grant.key_id, KeyId::FIRST);
+    let status = SpaceIpcResponse::Status {
+        space_name: SpaceName::new("alpha").unwrap(),
+        space_id: bench.config.space_id,
+        mounted: true,
+        mountpoint: None,
+        leased_workspaces: vec![],
+        online_peers: 0,
+        store_retained: false,
+        durability: None,
+        hydration: None,
+        grant: Some(Box::new(grant)),
+        stuck_mount: None,
+        lost_writes: None,
+        copy: None,
+        store_dir: None,
+        quarantines: None,
+        manifest_missing: true,
+    };
+    for has_changed_keys in [false, true] {
+        if has_changed_keys {
+            bench.machine.run(&ROTATE).await.exits(0);
+        }
+        let daemon = local_daemon(&bench.machine, status.clone());
+        let out = bench.machine.run(&["status", "alpha"]).await.exits(0);
+        daemon.abort();
+        let _ = daemon.await;
+        assert!(out.stdout.contains("has no manifest"), "{out:?}");
+        let is_told = out.stdout.contains("kleya space init alpha");
+        assert_eq!(is_told, !has_changed_keys, "{out:?}");
+    }
 }
 
 /// A Node whose `kleyad` serves nothing but one Space, for one command.
@@ -414,7 +631,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
             endpoint_id: CoreEndpoint::new("a".repeat(64)).unwrap(),
             pqc_digest: hex("4"),
             fingerprint: hex("5"),
-            revision: "rev".into(),
+            revision: LOCAL_REVISION.into(),
             relay_url: None,
             direct_addrs: Vec::new(),
         },
@@ -425,7 +642,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
             binding.state = HostBindingState::Paired;
             BusResponse::RemoteCoreReply {
                 frame: CoreFrame::Parked,
-                node_revision: "rev".into(),
+                node_revision: LOCAL_REVISION.into(),
                 binding: Some(binding),
             }
         }
@@ -457,15 +674,16 @@ async fn say_ready(streams: &PrivateUnixListener) {
     stream.read_exact(&mut token).await.unwrap();
     assert_eq!(token, [7; 32]);
     stream.write_all(&[0]).await.unwrap();
-    // Both have the same revision.
+    // Both have the same revision, and the Node speaks first.
+    let length = u8::try_from(LOCAL_REVISION.len()).unwrap();
+    stream.write_all(&[length]).await.unwrap();
+    stream.write_all(LOCAL_REVISION.as_bytes()).await.unwrap();
     let mut revision = vec![0; usize::from(stream.read_u8().await.unwrap())];
     stream.read_exact(&mut revision).await.unwrap();
-    let length = u8::try_from(revision.len()).unwrap();
-    stream.write_all(&[length]).await.unwrap();
-    stream.write_all(&revision).await.unwrap();
+    assert_eq!(revision, LOCAL_REVISION.as_bytes());
     let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
     assert!(matches!(asked, NodeFrame::Check));
-    let ready = NodeFrame::Ready { ready: true };
+    let ready = NodeFrame::ready();
     write_frame(&mut stream, &ready).await.unwrap();
 }
 

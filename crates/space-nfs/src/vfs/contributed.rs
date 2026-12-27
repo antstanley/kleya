@@ -18,7 +18,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     limits::{LOCAL_EXTENT_BYTES, MODE_MASK, SHARED_REFS_BYTES_MAX},
-    model::{ChunkRef, InodePayload, WorkspaceName},
+    model::{Blake3Digest, ChunkRef, InodePayload, WorkspaceName},
     shared::Oid,
     Result, SpaceError,
 };
@@ -658,6 +658,16 @@ impl SpaceVfs {
         tx.commit_unsynced()?;
         object.len += data.len() as u64;
         Ok(())
+    }
+
+    /// Read the chunk that a snapshot has at `offset` of a file from the file `ino`, or return
+    /// `None` if that has another content there, or none on this host.
+    pub fn read_chunk_here(&self, ino: u64, chunk: &ChunkRef) -> Result<Option<Vec<u8>>> {
+        chunk.validate()?;
+        let len = chunk.len as usize;
+        let read = self.store.read_local(ino, chunk.offset, len)?;
+        let content = read.and_then(|(_, content)| content);
+        Ok(content.filter(|content| Blake3Digest::hash(content) == chunk.blake3))
     }
 
     /// Give a complete object, whose content has been checked, its name.

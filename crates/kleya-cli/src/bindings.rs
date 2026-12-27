@@ -1,6 +1,6 @@
 //! Owner-only local `HostBinding` trust store (`~/.config/kleya/bindings/`).
 
-use kleya_core::{remote::FRAME_MAX, Error, Result};
+use kleya_core::{remote::FRAME_MAX, Error, PluginName, Result};
 use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding, HostBindingState};
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
 use std::{
@@ -14,6 +14,16 @@ use zeroize::Zeroizing;
 
 const ALIASES_FILE: &str = "aliases.json";
 const LOCK_FILE: &str = "lock";
+/// Begin of the name of a file that is not in its place yet.
+pub(crate) const TEMPORARY_PREFIX: &str = ".kleya-tmp-";
+/// Provider in the binding of a Node that was enrolled by hand.
+const MANUAL_PROVIDER: &str = "manual";
+
+/// Whether an ID of `provider` can mean the Node of `binding`. An ID is unique only at its own
+/// provider, and a Node that was enrolled by hand names none.
+pub(crate) fn can_be_of(binding: &HostBinding, provider: &PluginName) -> bool {
+    binding.provider == *provider || binding.provider.as_str() == MANUAL_PROVIDER
+}
 
 /// Refuse a binding that this host has revoked.
 pub(crate) fn refuse_revoked(binding: &HostBinding) -> Result<()> {
@@ -109,6 +119,13 @@ impl BindingStore {
         Ok(())
     }
 
+    /// The first name that was given to the Node `host_id`, if any.
+    pub fn name_of(&self, host_id: &str) -> Result<Option<String>> {
+        let mut aliases = self.load_aliases()?.into_iter();
+        let found = aliases.find(|(_, id)| id == host_id);
+        Ok(found.map(|(name, _)| name))
+    }
+
     /// Mark every paired binding of the machine behind `binding` as revoked. Goes on after a
     /// failure and returns the first one. Changes nothing for a binding that was never paired.
     pub fn revoke_machine(&self, binding: &HostBinding) -> Result<()> {
@@ -188,6 +205,16 @@ impl BindingStore {
         Ok(None)
     }
 
+    /// Load the [`HostBinding`] of the machine that a provider knows by `id`, and never that of
+    /// another one that has this text as its name on this host.
+    pub(crate) fn of_machine(&self, id: &str) -> Result<Option<HostBinding>> {
+        // An ID that no binding can have is not one of this host.
+        if validate_host_id(id).is_err() {
+            return Ok(None);
+        }
+        self.read_by_id(id)
+    }
+
     /// Load a [`HostBinding`] by exact `host_id`.
     pub fn read_by_id(&self, host_id: &str) -> Result<Option<HostBinding>> {
         let path = self.binding_path(host_id)?;
@@ -200,19 +227,19 @@ impl BindingStore {
                 reason: format!("corrupt host binding '{}': {e}", path.display()),
             })?;
         binding.validate()?;
-        Ok(Some(binding))
+        // A file system that ignores case, as on macOS, also opens `dev.json` for `DEV`.
+        Ok((binding.host_id == host_id).then_some(binding))
     }
 
     /// Remove a [`HostBinding`] and any aliases pointing to it.
     pub fn remove(&self, host_id: &str) -> Result<bool> {
-        let path = self.binding_path(host_id)?;
         let _lock = self.lock()?;
-        let existed = if path.exists() {
-            fs::remove_file(&path)?;
-            true
-        } else {
-            false
-        };
+        // By the names as they are written: a file system that ignores case, as on macOS, would
+        // also remove `dev.json` for `DEV`.
+        let existed = self.host_ids()?.iter().any(|known| known == host_id);
+        if existed {
+            fs::remove_file(self.binding_path(host_id)?)?;
+        }
         let mut aliases = self.load_aliases()?;
         let before = aliases.len();
         aliases.retain(|_, v| v != host_id);
@@ -329,6 +356,17 @@ pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Res
 /// Then the error is `Io` of the kind `AlreadyExists`, also for a symbolic link that leads nowhere.
 /// After every other error the name is free again.
 pub(crate) fn create_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
+    place_private(dir, dest, bytes)?;
+    sync_entry(dir).map_err(|e| {
+        // This call has created the file, and nobody has been told that it is there.
+        let _ = fs::remove_file(dest);
+        Error::Io(e)
+    })
+}
+
+/// [`create_private`] without its last step: a crash of the host can take the name away again
+/// until [`sync_entry`] has succeeded for `dir`.
+pub(crate) fn place_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     let staged = stage_private(dir, dest, bytes)?;
     match staged.persist_noclobber(dest) {
         Ok(_) => {}
@@ -336,12 +374,12 @@ pub(crate) fn create_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()
         Err(e) if e.error.kind() == ErrorKind::Unsupported => link_new(e.file.path(), dest)?,
         Err(e) => return Err(Error::Io(e.error)),
     }
-    let synced = File::open(dir).and_then(|dir| dir.sync_all());
-    synced.map_err(|e| {
-        // This call has created the file, and nobody has been told that it is there.
-        let _ = fs::remove_file(dest);
-        Error::Io(e)
-    })
+    Ok(())
+}
+
+/// Write a file, or the names in a directory, to the disk.
+pub(crate) fn sync_entry(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 /// Give the file `staged` the second name `dest`, unless something has it.
@@ -354,7 +392,7 @@ fn link_new(staged: &Path, dest: &Path) -> Result<()> {
 fn stage_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     debug_assert_eq!(dest.parent(), Some(dir));
     let mut staged = tempfile::Builder::new()
-        .prefix(".kleya-tmp-")
+        .prefix(TEMPORARY_PREFIX)
         .tempfile_in(dir)?;
     fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
     staged.write_all(bytes)?;
@@ -493,6 +531,23 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_in_another_case_is_another_handle() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        store.save(&paired("dev", 'b')?, Some("box"))?;
+        // What a file system that ignores case shows.
+        if !dir.join("DEV.json").exists() {
+            fs::copy(dir.join("dev.json"), dir.join("DEV.json"))?;
+        }
+        for other in ["DEV", "Box", "box ", "bo*"] {
+            assert!(store.resolve(other)?.is_none(), "{other}");
+        }
+        assert!(store.resolve("dev")?.is_some() && store.resolve("box")?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn binding_store_roundtrips_and_resolves_alias() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let store = BindingStore::open_at(tmp.path().join("bindings"))?;
@@ -502,6 +557,9 @@ mod tests {
         assert_eq!(store.resolve("studio")?, Some(binding));
         assert!(store.remove("mac-studio-1")?);
         assert!(store.resolve("studio")?.is_none());
+        for unknown in ["mac-studio-1", "zone/7", ""] {
+            assert!(!store.remove(unknown)?, "{unknown}");
+        }
         Ok(())
     }
 }
