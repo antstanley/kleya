@@ -290,7 +290,7 @@ In `kleya space exec`, Cargo from 1.91 on keeps its intermediate files [outside 
 - **A program in `target/` is new after each `cargo build`,** also if nothing was compiled, because it is copied from the other disk. `make` then repeats what depends on it.
 - **`No such file or directory` during a build** follows an unmount or `scratch clean --host-files` that has deleted the files. Build again.
 
-To have everything in `target/` again, set `build-dir = "target"` under `[build]` in `.cargo/config.toml`, or use `--no-host-files`.
+To have everything in `target/` again, set `target-dir = "target"` under `[build]` in `.cargo/config.toml`, or use `--no-host-files`.
 
 ### `pnpm`, `uv` or `cargo keeps its files in the mount`
 

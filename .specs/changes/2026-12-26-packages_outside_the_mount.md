@@ -140,7 +140,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | For | How |
 > |---|---|
 > | One command or shell | `kleya space exec --no-host-files` |
-> | A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]`, or the list that is wanted. Cargo: `build-dir = "target"` under `[build]` in `.cargo/config.toml` |
+> | A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]`, or the list that is wanted. Cargo: `target-dir = "target"` under `[build]` in `.cargo/config.toml` |
 > | A Space | `host_files.disabled` in its [`SpaceConfig`](01-domain-model.md#entities), with the names of the tools. A Node gets it with its next grant. It is a setting and no protection from a Node, which has the keys of the Space and can write anything to its disk |
 >
 > The next install or build after that writes into the mount.
@@ -179,9 +179,9 @@ Links in the quoted text resolve from the page that it goes to.
 > | uv | A `uv` before 0.11.22 that `exec` has not found, see [above](#settings-of-the-tools), refuses every command | `--no-host-files`, or a newer version |
 > | pnpm | A program that `pnpm add -g` has installed under `exec` stops working at the unmount, because it is a link into the store | `--no-host-files` for this command, or install it outside `exec` |
 > | uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache`, `UV_NO_CACHE` or `no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
-> | Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `build-dir = "target"` |
-> | Cargo | `make` and scripts that compare the modification time of a program in `target/` see a new one after each `cargo build` | `build-dir = "target"` |
-> | Cargo | A build script that starts Cargo for its own workspace and profile, with another `--target-dir`. Both use one build directory, and the build hangs | Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, or `build-dir = "target"` |
+> | Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `target-dir = "target"` |
+> | Cargo | `make` and scripts that compare the modification time of a program in `target/` see a new one after each `cargo build` | `target-dir = "target"` |
+> | Cargo | A build script that starts Cargo for its own workspace and profile, with another `--target-dir`. Both use one build directory, and the build hangs | Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, or `target-dir = "target"` |
 >
 > **What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.
 >
@@ -563,8 +563,9 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 | Two toolchains in turn | Each finds its own files again, also 1.91.0 and 1.100.1, whose layouts differ |
 | The directory goes away during a build | The build ends with status 101 and `No such file or directory`. The next one works, and also takes in an edit whose time lies before the last build |
 | A full disk | Status 101 with the error of the linker. The program of the build before stays in `target/` |
-| A build script that starts Cargo for its own workspace with another `--target-dir` | Works without the variable. With it, all three versions wait for ever, because both lock the same build directory |
+| A build script that starts Cargo for its own workspace with another `--target-dir` | Works without the variable. With it, all three versions wait for ever, because both lock the same build directory. Removing the variable for the inner one helps, and so does `target-dir = "target"` in the project. `build-dir = "target"` hangs too, because it counts for both |
 | `cargo nextest run`, and `cargo llvm-cov nextest` | Both work with 1.100.1. A test that looks for a program beside its own finds none |
+| `sccache` 0.23.0 as `RUSTC_WRAPPER`, with 1.100.1 | Works. A second project takes a package from its cache, and so does a build after `cargo clean` |
 | A brace in the path | All three versions end with `unexpected variable` in `build.build-dir` |
 
 **Cargo: time in part 3**, the same command as below in a mounted test Space with 6 jobs, while others used the host, one run each. In the mount: first build 63.0 s, 2,085 files; second one with nothing to do 0.6 s; after an edit of `main.rs` 3.5 s. With host files: 52.2 s, 5 files; 0.7 s; 3.1 s. The second build copies the finished program of 29 MB again. The files outside took 641 MB.

@@ -11,6 +11,7 @@ examine_globs = [
     "crates/kleya-cli/src/library/files.rs",
     "crates/kleya-cli/src/library/mounts.rs",
     "crates/kleya-cli/src/space/grants.rs",
+    "crates/kleya-cli/src/space/host_env/settings.rs",
     "crates/kleya-core/src/model/**/*.rs",
     "crates/kleya-core/src/parsed_config.rs",
     "crates/kleya-core/src/config.rs",

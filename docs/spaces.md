@@ -658,7 +658,7 @@ To keep packages and build files in the mount:
 | For | Do this |
 |---|---|
 | One command or shell | `kleya space exec work --ws main --no-host-files -- pnpm install` |
-| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]` in `pyproject.toml`. Cargo: `build-dir = "target"` under `[build]` in `.cargo/config.toml` |
+| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]` in `pyproject.toml`. Cargo: `target-dir = "target"` under `[build]` in `.cargo/config.toml` |
 | A Space | [`host_files`](configuration.md#per-space-configuration-configkleyaspacesnamejson) in its file |
 
 `npm` and `pip` can only install into the project and stay slow. An environment of `python -m venv "$KLEYA_HOST_DIR/venv"` is outside the mount, and `kleya space exec` sets that variable.

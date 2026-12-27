@@ -103,7 +103,7 @@ An `exec` inside another one first takes back what the outer one has set, and th
 | For | How |
 |---|---|
 | One command or shell | `kleya space exec --no-host-files` |
-| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]`, or the list that is wanted. Cargo: `build-dir = "target"` under `[build]` in `.cargo/config.toml` |
+| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]`, or the list that is wanted. Cargo: `target-dir = "target"` under `[build]` in `.cargo/config.toml` |
 | A Space | `host_files.disabled` in its [`SpaceConfig`](01-domain-model.md#entities), with the names of the tools. A host gets it with its next grant. It is a setting and no protection from a Node, which has the keys of the Space and can write anything to its disk |
 
 The next install or build after that writes into the mount.
@@ -158,9 +158,9 @@ If a link cannot be made, uv writes a file `.venv` with the path. The mount supp
 | uv | A `uv` before 0.11.22 that `exec` has not found, see [above](#settings-of-the-tools), fails | `--no-host-files`, or a newer version |
 | pnpm | A program that `pnpm add -g` has installed under `exec` stops working at the unmount, because it is a link into the store | `--no-host-files` for this command, or install it outside `exec` |
 | uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache`, `UV_NO_CACHE` or `no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
-| Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `build-dir = "target"` |
-| Cargo | `make` and scripts that compare the modification time of a program in `target/` see a new one after each `cargo build` | `build-dir = "target"` |
-| Cargo | A build script that starts Cargo for its own workspace and profile, with another `--target-dir` so that both do not wait for one lock. The build directory is the same for both, and the build hangs with `Blocking waiting for file lock on build directory` | Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, or `build-dir = "target"` |
+| Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `target-dir = "target"` |
+| Cargo | `make` and scripts that compare the modification time of a program in `target/` see a new one after each `cargo build` | `target-dir = "target"` |
+| Cargo | A build script that starts Cargo for its own workspace and profile, with another `--target-dir` so that both do not wait for one lock. The build directory is the same for both, and the build hangs with `Blocking waiting for file lock on build directory` | Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, or `target-dir = "target"` |
 
 **What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.
 
