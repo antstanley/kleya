@@ -254,4 +254,55 @@ mod tests {
             assert!(err.to_string().contains(other), "{err}");
         }
     }
+
+    /// A backend with nothing but the defaults of the trait.
+    struct Bare;
+
+    #[async_trait]
+    impl ComputeBackend for Bare {
+        async fn preflight(&self, _: Enrollment) -> Result<Verified> {
+            unreachable!()
+        }
+        async fn launch(&self, _: &NodeLaunchSpec, _: &CancellationToken) -> Result<LaunchOutcome> {
+            unreachable!()
+        }
+        async fn wait_running(
+            &self,
+            _: &ProviderNodeId,
+            _: Duration,
+            _: &CancellationToken,
+        ) -> Result<ProviderNode> {
+            unreachable!()
+        }
+        async fn list(&self, _: Option<&str>) -> Result<Vec<ProviderNode>> {
+            unreachable!()
+        }
+        async fn describe(&self, _: &ProviderNodeId) -> Result<ProviderNode> {
+            unreachable!()
+        }
+        async fn find_by_nonce(&self, _: &str) -> Result<Vec<ProviderNode>> {
+            unreachable!()
+        }
+        async fn terminate(&self, _: &ProviderNodeId) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_without_secrets_refuses_to_seal_one() {
+        let host = ProviderNodeId::new("node-1").unwrap();
+        let params = EnrollmentSealParams {
+            delivery_key: "key",
+            host_id: &host,
+            nonce: "nonce",
+            controller: "controller",
+            node_endpoint: "endpoint",
+            secret_b64: "secret",
+            provider_config: &serde_json::Value::Null,
+        };
+        let err = Bare.seal(&params).await.unwrap_err();
+        assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
+        let told = "the backend of node-1 does not enroll with a secret";
+        assert!(err.to_string().ends_with(told), "{err}");
+    }
 }
