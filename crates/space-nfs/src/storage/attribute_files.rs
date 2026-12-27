@@ -1,8 +1,9 @@
 //! Which files of the store are attribute files of macOS (see [`space_core::attribute_files`]).
 //!
 //! The first bytes of a file decide, so each answer is read from the content, and holds for the
-//! moment that it is read at. Only files with a fitting name are read. One that cannot be read counts
-//! as a file of the user, and no question about it fails: a damaged file has to stay removable.
+//! moment that it is read at. Only files with a fitting name are read. One that cannot be read
+//! counts as a file of the user, and no question about it fails: a damaged file has to stay
+//! removable.
 
 use super::{EncryptedLocalStore, StoreTx, StoreView, StoredInode};
 use crate::proto::FType3;

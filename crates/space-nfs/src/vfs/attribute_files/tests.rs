@@ -484,8 +484,8 @@ async fn stored_content_decides_as_well_as_local() {
     }
 }
 
-/// Nobody can tell what a damaged file was, so it counts as one of the user, and it must be possible
-/// to get rid of it.
+/// Nobody can tell what a damaged file was, so it counts as one of the user, and it must be
+/// possible to get rid of it.
 #[tokio::test]
 async fn a_file_that_cannot_be_read_is_one_of_the_user_and_can_be_removed() {
     let dir = tempfile::tempdir().unwrap();
