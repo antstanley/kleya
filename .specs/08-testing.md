@@ -1,6 +1,6 @@
 # 08 — Testing
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 [Workspace CI](../.github/workflows/ci.yml) runs `cargo llvm-cov nextest` across all workspace crates. Default suites use local fixtures and loopback daemons; the [manual AWS procedure](../docs/e2e-aws.md) is separate from automated CI.
 

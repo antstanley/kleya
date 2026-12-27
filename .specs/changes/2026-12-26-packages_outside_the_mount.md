@@ -180,6 +180,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | pnpm | A program that `pnpm add -g` has installed under `exec` stops working at the unmount, because it is a link into the store | `--no-host-files` for this command, or install it outside `exec` |
 > | uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache`, `UV_NO_CACHE` or `no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
 > | Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `build-dir = "target"` |
+> | Cargo | `make` and scripts that compare the modification time of a program in `target/` see a new one after each `cargo build` | `build-dir = "target"` |
 > | Cargo | A build script that starts Cargo for its own workspace and profile, with another `--target-dir`. Both use one build directory, and the build hangs | Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, or `build-dir = "target"` |
 >
 > **What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.
@@ -547,6 +548,26 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 | A link as `node_modules/` or `.venv` | `npm install` and `npm ci` replace it by a directory. `python3 -m venv` fails, also with `--clear` |
 
 **Cargo: which source wins?** In 1.100.1 the variable overrides `build-dir` of the project, also one from an `include`, and moves the build files away from a `target-dir` of the project or `CARGO_BUILD_TARGET_DIR`.
+
+**Cargo: tried for part 3** on 2026-12-27, with a project without dependencies:
+
+| Question | Result |
+|---|---|
+| Since when? | 1.91.0 uses the variable, 1.90.0 ignores it without a word. 1.100.1 and 1.101.0 are as 1.91.0 in all of the following, except where it says so |
+| Which source wins? | `--config 'build.build-dir=…'` over the variable, and the variable over every file. `--target-dir`, `--config 'build.target-dir=…'` and `CARGO_TARGET_DIR` move only the finished programs while the variable is set |
+| `include` | 1.91.0 ignores it. 1.100.1 and 1.101.0 read it, and end with an error if the file is missing. Cargo has it since 1.94 |
+| What stays in `target/`? | The program, its `.d` file, `examples/`, the `.crate` of `cargo package` and lock files: 4 or 5 files in place of 44 to 47 |
+| `cargo clean` | Deletes both directories, and leaves `cargo/<xx>/` empty |
+| `cargo install` | A published crate is built in a temporary directory as before, by its source. One with `--path` uses the build directory of its project |
+| Two builds of one project | The second one waits. Two projects with crates of the same name have a directory each |
+| Two toolchains in turn | Each finds its own files again, also 1.91.0 and 1.100.1, whose layouts differ |
+| The directory goes away during a build | The build ends with status 101 and `No such file or directory`. The next one works, and also takes in an edit whose time lies before the last build |
+| A full disk | Status 101 with the error of the linker. The program of the build before stays in `target/` |
+| A build script that starts Cargo for its own workspace with another `--target-dir` | Works without the variable. With it, all three versions wait for ever, because both lock the same build directory |
+| `cargo nextest run`, and `cargo llvm-cov nextest` | Both work with 1.100.1. A test that looks for a program beside its own finds none |
+| A brace in the path | All three versions end with `unexpected variable` in `build.build-dir` |
+
+**Cargo: time in part 3**, the same command as below in a mounted test Space with 6 jobs, while others used the host, one run each. In the mount: first build 63.0 s, 2,085 files; second one with nothing to do 0.6 s; after an edit of `main.rs` 3.5 s. With host files: 52.2 s, 5 files; 0.7 s; 3.1 s. The second build copies the finished program of 29 MB again. The files outside took 641 MB.
 
 **Cargo: time**, `cargo build -p kleya-enroll-aws` with an empty `target/`, one run each: 49.7 s in the mount, with 2,085 files there; 31.1 s with `CARGO_TARGET_DIR` outside; 31.5 s with only the build directory outside, with 5 files in the mount. The files outside took 612 MB. With `sccache`, results are shared between two workspaces as before, if the [build cache](2026-12-26-spaces_cache.md#measurements) knows the directory.
 

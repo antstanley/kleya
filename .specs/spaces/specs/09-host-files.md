@@ -91,7 +91,8 @@ An `exec` inside another one first takes back what the outer one has set, and th
 
 - **`exec` does not start Cargo,** not even for its version, because a toolchain that a project names could be downloaded and started for that.
 - **One directory for each project.** Cargo puts a hash of the real path of the root `Cargo.toml` in the place of `{workspace-path-hash}`. Members share the directory of their root, and two projects with crates of the same name do not touch each other's files. A copy of a project at a new path, as `cargo mutants` makes them, leaves a directory of its own until the deletion.
-- **The directory is locked** for each profile and target while Cargo builds, so a second build of the same project waits. In the mount Cargo on Linux locks nothing, because it takes no locks on NFS.
+- **The directory is locked** for each profile and target while Cargo builds, so a second build of the same project waits, also with a `--target-dir` of its own, as editors and `cargo llvm-cov` use it. In the mount Cargo on Linux locks nothing, because it takes no locks on NFS.
+- **Finished programs are copied** into `target/`, because a hard link cannot lead to another disk. Cargo does so at the end of each build, also of one that has nothing to compile, so their modification time changes each time.
 - **`cargo clean`** deletes `target/` and the build directory of this project. Under `--no-host-files` it knows only `target/`.
 - **Another toolchain** has other hashes and finds its own files again after a change back. The files of the old one stay until `cargo clean` or the deletion.
 - **A brace** in the path of the directory means something else to Cargo and would end each build with an error. `exec` then leaves Cargo alone and says why.
@@ -158,6 +159,7 @@ If a link cannot be made, uv writes a file `.venv` with the path. The mount supp
 | pnpm | A program that `pnpm add -g` has installed under `exec` stops working at the unmount, because it is a link into the store | `--no-host-files` for this command, or install it outside `exec` |
 | uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache`, `UV_NO_CACHE` or `no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
 | Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `build-dir = "target"` |
+| Cargo | `make` and scripts that compare the modification time of a program in `target/` see a new one after each `cargo build` | `build-dir = "target"` |
 | Cargo | A build script that starts Cargo for its own workspace and profile, with another `--target-dir` so that both do not wait for one lock. The build directory is the same for both, and the build hangs with `Blocking waiting for file lock on build directory` | Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, or `build-dir = "target"` |
 
 **What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.

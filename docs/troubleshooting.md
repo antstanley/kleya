@@ -287,6 +287,7 @@ In `kleya space exec`, Cargo from 1.91 on keeps its intermediate files [outside 
 
 - **`Blocking waiting for file lock on build directory` that never ends.** A build script starts Cargo for its own workspace, with another `--target-dir`. Both now use one build directory, and each waits for the other. Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, for example with `Command::env_remove`.
 - **A script or test finds nothing in `target/debug/deps` or `target/debug/build`,** or no program beside its own. Use `CARGO_BIN_EXE_<name>` in tests, and the paths that `cargo build --message-format json` prints in scripts.
+- **A program in `target/` is new after each `cargo build`,** also if nothing was compiled, because it is copied from the other disk. `make` then repeats what depends on it.
 - **`No such file or directory` during a build** follows an unmount or `scratch clean --host-files` that has deleted the files. Build again.
 
 To have everything in `target/` again, set `build-dir = "target"` under `[build]` in `.cargo/config.toml`, or use `--no-host-files`.
