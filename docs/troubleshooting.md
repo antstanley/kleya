@@ -127,9 +127,18 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 `--preset` found no plugin, binding or stored secret of that name. The message has the command that stores it. Nothing was sent, also none of the other secrets of the command.
 
-### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
+### `... was not sent to node ...` (exit `10`)
 
-A command with `--preset` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+A command with `--preset` asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
+
+| Reason | What helps |
+|---|---|
+| It is not approved, its approval has ended, or is for another value because the secret was stored again | Run the `kleya creds approve` of the message at a terminal |
+| The Node was enrolled by hand, or is this machine | Repeat the command at a terminal. An approval covers only Nodes that this machine launched and that enrolled by themselves |
+| The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
+| It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
+| The clock shows a time before the approval was given | Set the clock right, or approve again |
+| The clock was set back while the command ran | Repeat the command |
 
 ### `credentials of this run are gone` (exit `74`)
 
