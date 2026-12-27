@@ -15,6 +15,15 @@ pub struct StoreDirSetting {
     pub key: String,
 }
 
+/// Options of one command that replace a setting of whichever provider it uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderOverrides {
+    /// Replaces `region` (`--region`).
+    pub region: Option<String>,
+    /// Replaces `profile` (`--profile`).
+    pub profile: Option<String>,
+}
+
 /// Validated, parsed configuration view. Construct via [`Config::parse`].
 #[derive(Debug, Clone)]
 pub struct ParsedConfig {
@@ -36,6 +45,8 @@ pub struct ParsedConfig {
     pub credentials: SessionSources,
     /// Opaque per-plugin configuration tables keyed by validated [`PluginName`].
     pub providers: ProviderConfigMap,
+    /// What the options of this command replace in every table of `providers`.
+    pub provider_overrides: ProviderOverrides,
     /// Original deserialized configuration retained for `kleya config show`.
     pub raw: Config,
 }
@@ -62,6 +73,7 @@ impl Config {
             file: None,
             credentials: self.credentials,
             providers: self.providers,
+            provider_overrides: ProviderOverrides::default(),
             raw,
         })
     }

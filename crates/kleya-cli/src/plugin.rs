@@ -5,12 +5,14 @@ use crate::{
     output,
 };
 use kleya_core::{
-    model::instance::InstanceId, remote::FRAME_MAX, Error, ParsedConfig, PluginName, Result,
+    model::instance::InstanceId, remote::FRAME_MAX, Error, ParsedConfig, PluginName,
+    ProviderOverrides, Result,
 };
 use kleya_ipc::{verify_trusted_bin_dir, verify_trusted_executable};
 use node_core::{
     decode_rpc_line, encode_rpc_line, NodeLaunchSpec, NodeProviderInfo, NodeProviderRequest,
-    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, NODE_PROVIDER_PROTOCOL,
+    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, SetupPlan, SetupSpec,
+    SetupStepOutcome, NODE_PROVIDER_PROTOCOL,
 };
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::{
@@ -104,21 +106,16 @@ pub fn resolve_active_provider(
         })
 }
 
-/// Build the provider configuration JSON object forwarded to `kleya-node-<provider>`,
-/// applying optional `--region` / `--profile` CLI overrides when provided.
+/// Build the provider configuration JSON object forwarded to `kleya-node-<provider>`, with the
+/// `--region` and `--profile` of this command.
 #[must_use]
-pub fn build_provider_config(
-    cfg: &ParsedConfig,
-    provider: &PluginName,
-    region_override: Option<&str>,
-    profile_override: Option<&str>,
-) -> serde_json::Value {
+pub fn build_provider_config(cfg: &ParsedConfig, provider: &PluginName) -> serde_json::Value {
     let mut obj = cfg.providers.get(provider).cloned().unwrap_or_default();
-    if let Some(region) = region_override {
-        obj.insert("region".into(), serde_json::Value::String(region.into()));
-    }
-    if let Some(profile) = profile_override {
-        obj.insert("profile".into(), serde_json::Value::String(profile.into()));
+    let ProviderOverrides { region, profile } = &cfg.provider_overrides;
+    for (key, value) in [("region", region), ("profile", profile)] {
+        if let Some(value) = value {
+            obj.insert(key.into(), serde_json::Value::String(value.clone()));
+        }
     }
     serde_json::Value::Object(obj)
 }
@@ -130,6 +127,8 @@ pub struct NodeProviderClient {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// Why the call that was interrupted last had failed, if the plugin still said so.
+    last_words: Option<String>,
 }
 
 impl NodeProviderClient {
@@ -160,6 +159,7 @@ impl NodeProviderClient {
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             next_id: 1,
+            last_words: None,
         })
     }
 
@@ -169,12 +169,17 @@ impl NodeProviderClient {
     }
 
     /// What a plugin says about a request that it could not read, and the likely cause.
-    fn unread_request(&self, message: &str) -> String {
+    fn unread_request(&self, req: &NodeProviderRequest, message: &str) -> String {
         let provider = &self.provider;
+        let optional = match req {
+            NodeProviderRequest::SetupPlan { .. } => " It may also have no setup at all.",
+            _ => "",
+        };
         format!(
             "kleya-node-{provider} could not read the request, so it is probably of another \
-             version than this kleya. Run: kleya node provider update {provider}. If you built \
-             kleya yourself, build the plugin from the same commit. The plugin says: {message}"
+             version than this kleya.{optional} Run: kleya node provider update {provider}. If \
+             you built kleya yourself, build the plugin from the same commit. The plugin says: \
+             {message}"
         )
     }
 
@@ -214,7 +219,7 @@ impl NodeProviderClient {
             }
         };
         let Some(raw_line) = maybe_line else {
-            self.send_cancel_and_teardown().await;
+            self.last_words = self.send_cancel_and_teardown(expected_id).await;
             return Err(Error::UserAborted);
         };
         let resp: NodeProviderResponse = decode_rpc_line(&raw_line)
@@ -229,7 +234,7 @@ impl NodeProviderClient {
         }
         if let NodeProviderResponse::Error { id, code, message } = resp {
             let message = if id == 0 && code == ProviderErrorCode::ConfigInvalid {
-                self.unread_request(&message)
+                self.unread_request(req, &message)
             } else {
                 message
             };
@@ -239,7 +244,9 @@ impl NodeProviderClient {
     }
 
     /// Send `Cancel`, close stdin, and wait briefly for graceful plugin exit.
-    async fn send_cancel_and_teardown(&mut self) {
+    ///
+    /// Returns what the plugin says in this time about the failure of the request `asked`.
+    async fn send_cancel_and_teardown(&mut self, asked: u64) -> Option<String> {
         let cancel_id = self.alloc_id();
         let cancel_req = NodeProviderRequest::Cancel {
             id: cancel_id,
@@ -251,9 +258,15 @@ impl NodeProviderClient {
             let _ = stdin.flush().await;
         }
         self.stdin = None;
-        let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, self.child.wait()).await;
+        let mut said = None;
+        let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, async {
+            said = failure_of(&mut self.stdout, asked).await;
+            let _ = self.child.wait().await;
+        })
+        .await;
         self.kill_group();
         let _ = self.child.kill().await;
+        said
     }
 
     fn kill_group(&self) {
@@ -482,6 +495,55 @@ impl NodeProviderClient {
         })
     }
 
+    /// Ask for the plan of a setup. The plugin keeps it for [`Self::setup_step`].
+    pub async fn setup_plan(
+        &mut self,
+        spec: SetupSpec,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<SetupPlan> {
+        let req = NodeProviderRequest::SetupPlan {
+            id: self.alloc_id(),
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            spec,
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::SetupPlan { plan, .. } => Ok(plan),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to setup-plan",
+            ))),
+        }
+    }
+
+    /// Carry out one step of the plan that was returned last.
+    pub async fn setup_step(
+        &mut self,
+        step: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SetupStepOutcome> {
+        let req = NodeProviderRequest::SetupStep {
+            id: self.alloc_id(),
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            step: step.to_owned(),
+        };
+        let done = match self.call(&req, cancel).await {
+            Ok(NodeProviderResponse::SetupStep { outcome, .. }) if outcome.id == step => {
+                Ok(outcome)
+            }
+            Ok(_) => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to setup-step",
+            ))),
+            Err(e) => Err(e),
+        };
+        let mut outcome = format!("the step '{step}' may have been carried out all the same");
+        if let Some(said) = self.last_words.take() {
+            // It can name something that costs money and that no later setup finds.
+            outcome = format!("{outcome}. The provider says: {said}");
+        }
+        done.map_err(|e| unsettled(e, &outcome))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn enrollment_seal(
         &mut self,
@@ -533,6 +595,21 @@ fn unsettled(error: Error, outcome: &str) -> Error {
     }
 }
 
+/// The message of the plugin if the request `asked` fails. `None` for any other end.
+async fn failure_of(reader: &mut BufReader<ChildStdout>, asked: u64) -> Option<String> {
+    loop {
+        let line = read_bounded_line(reader).await.ok()?;
+        let reply: NodeProviderResponse = decode_rpc_line(&line).ok()?;
+        reply.validate().ok()?;
+        match reply {
+            NodeProviderResponse::Error { id, message, .. } if id == asked => return Some(message),
+            other if other.id() == asked => return None,
+            // The answer to `cancel` comes first.
+            _ => {}
+        }
+    }
+}
+
 async fn read_bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<String> {
     let mut buf = Vec::new();
     let max = (FRAME_MAX + 2) as u64;
@@ -556,7 +633,9 @@ async fn read_bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<String
 
 fn map_provider_error(plugin: &str, code: ProviderErrorCode, message: String) -> Error {
     match code {
-        ProviderErrorCode::ConfigInvalid => Error::ConfigInvalid { reason: message },
+        ProviderErrorCode::ConfigInvalid | ProviderErrorCode::Conflict => {
+            Error::ConfigInvalid { reason: message }
+        }
         ProviderErrorCode::NotFound => Error::InstanceNotFound {
             name: message,
             region: plugin.to_owned(),

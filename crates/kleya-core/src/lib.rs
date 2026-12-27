@@ -30,4 +30,4 @@ pub use model::primitives::{
     AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId, LibraryName, PluginName,
     SecretName,
 };
-pub use parsed_config::ParsedConfig;
+pub use parsed_config::{ParsedConfig, ProviderOverrides};

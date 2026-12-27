@@ -637,6 +637,8 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 
 The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`, the others are removed, so that a coding agent never finds two logins.
 
+`kleya node harness --space` and `kleya launch --space --connect` also take `--preset`, for a [secret of one program](credentials.md#secrets-for-one-program). It replaces what the Space has for that variable, in this program only.
+
 ### Packages of pnpm and uv
 
 Installing packages creates tens of thousands of files, which takes minutes in a mount. For programs in `kleya space exec`, `pnpm` and `uv` therefore keep them on the disk of the host, in `~/.cache/kleya/workspaces/<space-id>/<workspace>/`. An install then takes seconds. `node_modules/` and `.venv` in the workspace have links to them. You need pnpm 11.23 or uv 0.11.25, or a later version. With an older one, everything goes on as before.

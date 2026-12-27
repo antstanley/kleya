@@ -83,6 +83,11 @@ fn main() -> ExitCode {
     if matches!(cli.command, Command::Serve { .. }) {
         // Close inherited descriptors before opening any sockets or building Tokio.
         kleya_ipc::close_inherited_fds();
+        // Secrets for the programs of a Node pass through this process.
+        if let Err(e) = kleya_ipc::hide_memory() {
+            show_error(format_args!("cannot hide the memory of kleyad: {e}"));
+            return ExitCode::FAILURE;
+        }
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

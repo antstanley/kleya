@@ -1,7 +1,6 @@
 //! Which command helps. It has only names that this host knows itself, never one that a Node says.
 
-use crate::space::shell_word;
-use kleya_core::PluginName;
+use kleya_core::{util::shell_word, PluginName};
 use space_core::model::SpaceName;
 use std::fmt::Write as _;
 
