@@ -1,6 +1,7 @@
 //! How a copy ends, and what is left of it.
 
 use super::*;
+use space_daemon::service::SpaceDaemon;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 impl Copied {
@@ -260,53 +261,169 @@ async fn a_workspace_that_was_taken_while_it_waits_is_not_attached_again() {
     other.stop().await;
 }
 
-/// A program goes on writing, and somebody flushes, while an unmount releases the workspaces. What
-/// is written then is in no snapshot, so it has to stay on the disk.
+/// What asks for a pass while an unmount releases the workspaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Asks {
+    /// Somebody runs `ws flush`.
+    Flush,
+    /// The daemon itself, in the background.
+    Daemon,
+}
+
+impl Copied {
+    async fn attach_second(&self) {
+        let attached = self.host.attach(&name("agent-2"), false).await;
+        assert_eq!(attached, SpaceIpcResponse::Ok);
+    }
+
+    /// Have a program write a file into the first workspace during an unmount, once that is
+    /// flushed for the last time and not released yet, and have a pass asked for. The second
+    /// workspace is looked at `looks` times before that.
+    fn write_late(&self, lab: &Lab, looks: usize, asks: Asks) {
+        let last = lab.lease_key(&name("agent-2"));
+        let late = self.file("agent-1/late");
+        let daemon = Arc::clone(self.host.daemon().daemon());
+        let seen = AtomicUsize::new(0);
+        self.host.line.before_each(move |request| {
+            let is_look = request.is(Op::Get, &last);
+            let is_due = is_look && seen.fetch_add(1, Ordering::SeqCst) == looks;
+            let (late, daemon) = (late.clone(), Arc::clone(&daemon));
+            async move {
+                if is_due {
+                    fs::write(&late, b"late").unwrap();
+                    ask_for_a_pass(daemon, asks);
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+                Act::Go
+            }
+        });
+    }
+
+    /// Assert that the late file is on the disk and that `ended` names it, and give it up.
+    async fn check_late_is_kept(self, lab: &Lab, ended: SpaceIpcResponse) {
+        let kept = self.path().join(".kleya/ended/ws/agent-1/late");
+        let is_kept = fs::read(&kept).is_ok_and(|bytes| bytes == b"late");
+        let is_stored = committed(lab).await.contains_key("late");
+        assert!(is_kept || is_stored, "it is lost: {ended:?}");
+        let said = io_error(ended);
+        assert!(said.contains(".kleya/ended/ws/agent-1/late"), "{said}");
+        self.host.line.clear();
+        is_retained(&self.end(true, false, true).await);
+        self.stop().await;
+    }
+}
+
+/// The daemon answers when the unmount lets it, so nobody waits for that here.
+fn ask_for_a_pass(daemon: Arc<SpaceDaemon>, asks: Asks) {
+    tokio::spawn(async move {
+        if asks == Asks::Daemon {
+            daemon.tend_local_copy().await;
+            return;
+        }
+        let flush = SpaceIpcRequest::WsFlush {
+            ipc_version: IPC_VERSION_V1,
+            workspace: name("agent-1"),
+        };
+        daemon.handle_ipc(flush).await;
+    });
+}
+
+/// What is written then is in no snapshot, so it has to stay on the disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_during_the_release_of_an_unmount_is_not_deleted() {
-    let lab = Lab::new(0x9c).await;
-    let copied = Copied::ready(&lab).await;
-    let second = name("agent-2");
-    assert_eq!(
-        copied.host.attach(&second, false).await,
-        SpaceIpcResponse::Ok
-    );
-    copied.copy_in().await;
-    for workspace in ["agent-1", "agent-2"] {
-        assert_eq!(copied.flush(workspace).await, SpaceIpcResponse::Ok);
+    for (seed, asks) in [(0x9c, Asks::Flush), (0xa0, Asks::Daemon)] {
+        let lab = Lab::new(seed).await;
+        let copied = Copied::ready(&lab).await;
+        copied.attach_second().await;
+        copied.copy_in().await;
+        // Both are looked at once before the last pass, and once after it.
+        copied.write_late(&lab, 1, asks);
+        let ended = copied.end(false, false, false).await;
+        copied.check_late_is_kept(&lab, ended).await;
     }
-    let last = lab.lease_key(&second);
-    let late = copied.file("agent-1/late");
+}
+
+/// A workspace that is copied in has a pass follow it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_copied_in_while_the_copy_ends() {
+    let lab = Lab::new(0xa1).await;
+    let copied = Copied::ready(&lab).await;
+    copied.attach_second().await;
+    copied.write_late(&lab, 1, Asks::Daemon);
+    let ended = copied.end(false, false, false).await;
+    assert!(!copied.file("agent-2").exists());
+    copied.check_late_is_kept(&lab, ended).await;
+}
+
+/// The last pass is not even reached here, because the first one fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_unmount_runs_no_pass_after_its_own_have_failed() {
+    let lab = Lab::new(0xa2).await;
+    let copied = Copied::ready(&lab).await;
+    copied.attach_second().await;
+    copied.copy_in().await;
+    let (path, moved) = (copied.path(), copied.dir.path().join("moved"));
+    set_mode(&path, 0o700);
+    fs::rename(&path, &moved).unwrap();
     let daemon = Arc::clone(copied.host.daemon().daemon());
-    let looks = AtomicUsize::new(0);
-    copied.host.line.before_each(move |request| {
-        // Both workspaces are looked at once before the last pass, and once after it. The first
-        // one is done by then, and not released yet.
-        let is_look = request.is(Op::Get, &last);
-        let is_due = is_look && looks.fetch_add(1, Ordering::SeqCst) == 1;
-        let (late, daemon) = (late.clone(), Arc::clone(&daemon));
-        async move {
-            if is_due {
-                fs::write(&late, b"late").unwrap();
-                let flush = SpaceIpcRequest::WsFlush {
-                    ipc_version: IPC_VERSION_V1,
-                    workspace: name("agent-1"),
-                };
-                tokio::spawn(async move { daemon.handle_ipc(flush).await });
-                tokio::time::sleep(Duration::from_millis(700)).await;
-            }
+    let late = copied.file("agent-1/late");
+    copied.host.line.before_each(move |_| {
+        // It is back with the first request after that, and a program writes at each one.
+        if !path.exists() {
+            fs::rename(&moved, &path).unwrap();
+        }
+        let is_there = late.parent().is_some_and(Path::exists);
+        if is_there {
+            fs::write(&late, b"late").unwrap();
+            ask_for_a_pass(Arc::clone(&daemon), Asks::Daemon);
+        }
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
             Act::Go
         }
     });
-    let ended = copied.end(false, false, false).await;
-    let is_stored = committed(&lab).await.get("late") == Some(&b"late".to_vec());
-    let kept = copied.path().join(".kleya/ended/ws/agent-1/late");
-    let is_kept = fs::read(&kept).is_ok_and(|bytes| bytes == b"late");
-    assert!(is_stored || is_kept, "it is lost: {ended:?}");
-    let said = io_error(ended);
-    assert!(said.contains(".kleya/ended/ws/agent-1/late"), "{said}");
-    copied.host.line.clear();
-    is_retained(&copied.end(true, false, true).await);
+    let ended = copied.end(true, false, false).await;
+    copied.check_late_is_kept(&lab, ended).await;
+}
+
+/// A program that has written after the first pass is still at work, so nothing ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_and_an_unmount_are_refused_while_a_program_writes() {
+    let lab = Lab::new(0xa3).await;
+    let copied = Copied::ready(&lab).await;
+    for (round, is_unmount) in [(1, false), (2, true)] {
+        copied.write("agent-1/a.txt", format!("early {round}").as_bytes());
+        let (late, lease) = (copied.file("agent-1/late"), lab.lease_key(&lab.ws));
+        copied.host.line.before_each(move |request| {
+            if request.is(Op::Put, &lease) {
+                fs::write(&late, format!("late {round}")).unwrap();
+            }
+            async { Act::Go }
+        });
+        let refused = if is_unmount {
+            copied.end(false, false, false).await
+        } else {
+            copied.release("agent-1").await
+        };
+        copied.host.line.clear();
+        let said = io_error(refused);
+        assert!(
+            said.contains("'ws/agent-1/late' was changed just now"),
+            "{said}"
+        );
+        assert_eq!(copied.copy().await.state, LocalCopyState::Ready);
+        assert_eq!(copied.host.leased().await, [name("agent-1")]);
+        // Passes go on.
+        copied.write("agent-1/b.txt", b"two");
+        assert_eq!(copied.flush("agent-1").await, SpaceIpcResponse::Ok);
+    }
+    assert!(!is_retained(&copied.end(false, false, false).await));
+    let wanted = files(&[
+        ("a.txt", b"early 2"),
+        ("b.txt", b"two"),
+        ("late", b"late 2"),
+    ]);
+    assert_eq!(committed(&lab).await, wanted);
     copied.stop().await;
 }
 
@@ -314,11 +431,7 @@ async fn an_edit_during_the_release_of_an_unmount_is_not_deleted() {
 async fn a_takeover_of_one_workspace_does_not_stop_the_others() {
     let lab = Lab::new(0x9d).await;
     let copied = Copied::ready(&lab).await;
-    let second = name("agent-2");
-    assert_eq!(
-        copied.host.attach(&second, false).await,
-        SpaceIpcResponse::Ok
-    );
+    copied.attach_second().await;
     copied.copy_in().await;
     copied.write_edits();
     copied.tend().await;

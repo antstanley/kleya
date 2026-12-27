@@ -118,6 +118,9 @@ async fn a_copy_that_is_gone_deletes_nothing() {
     let copied = Copied::ready(&lab).await;
     copied.write_edits();
     assert_eq!(copied.flush("agent-1").await, SpaceIpcResponse::Ok);
+    // It is in the store, and not in the bucket.
+    copied.write("agent-1/c.txt", b"three");
+    copied.tend().await;
     let moved = copied.dir.path().join("moved");
     set_mode(&copied.path(), 0o700);
     fs::rename(copied.path(), &moved).unwrap();
@@ -130,6 +133,8 @@ async fn a_copy_that_is_gone_deletes_nothing() {
         matches!(refused, SpaceIpcResponse::Error { .. }),
         "{refused:?}"
     );
+    // The pass was cut short, so no flush may read what it has left in the store.
+    copied.host.flush().await.unwrap_err();
     assert_eq!(
         copied.host.read("agent-1/a.txt").await,
         Some(b"one".to_vec())
@@ -140,7 +145,8 @@ async fn a_copy_that_is_gone_deletes_nothing() {
     copied.tend().await;
     assert_eq!(copied.copy().await.state, LocalCopyState::Ready);
     assert_eq!(copied.flush("agent-1").await, SpaceIpcResponse::Ok);
-    assert_eq!(committed(&lab).await, files(&EDITS));
+    let wanted = files(&[EDITS[0], EDITS[1], ("c.txt", b"three")]);
+    assert_eq!(committed(&lab).await, wanted);
     copied.stop().await;
 }
 
