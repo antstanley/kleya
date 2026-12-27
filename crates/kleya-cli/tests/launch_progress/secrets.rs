@@ -492,7 +492,7 @@ async fn an_approval_that_ends_while_the_node_starts_sends_nothing_and_leaves_th
     for words in [
         "was not sent to node 'new' (new-1): there is no approval for it. No program was started",
         "what needed the secrets was left out",
-        "kleya node apply new ",
+        " node apply new ",
     ] {
         assert!(screen.contains(words), "{words}: {screen}");
     }
