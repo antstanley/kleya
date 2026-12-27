@@ -125,6 +125,11 @@ impl Storage {
         }
     }
 
+    /// Whether there is a bucket `name`, of whatever account.
+    pub async fn exists(&self, name: &str) -> Result<bool> {
+        Ok(self.locate(name).await? != Located::Absent)
+    }
+
     /// Read the bucket of the setup.
     pub async fn read(&self, name: &str) -> Result<BucketReading> {
         match self.locate(name).await? {

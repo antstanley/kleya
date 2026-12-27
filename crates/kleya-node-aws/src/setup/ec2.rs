@@ -29,7 +29,7 @@ fn name_of(tags: &[e::Tag]) -> String {
 /// A state that this version does not know counts as running.
 pub async fn read_running(ec2: &Client) -> Result<Vec<Running>> {
     let managed = || filter("tag:kleya:managed", "true");
-    let (mut running, mut seen) = (Vec::new(), Vec::new());
+    let mut running = Vec::<Running>::new();
     let mut pages = ec2
         .describe_instances()
         .filters(managed())
@@ -41,27 +41,29 @@ pub async fn read_running(ec2: &Client) -> Result<Vec<Running>> {
         for instance in reservations.flat_map(e::Reservation::instances) {
             let id = instance.instance_id().unwrap_or_default();
             let state = instance.state().and_then(e::InstanceState::name);
-            seen.push(id.to_owned());
             if state != Some(&e::InstanceStateName::Terminated) {
                 running.push(Running {
                     name: name_of(instance.tags()),
                     id: id.to_owned(),
                     state: state.map_or("unknown", e::InstanceStateName::as_str).into(),
+                    request: false,
                 });
             }
         }
     }
     let request = ec2.describe_spot_instance_requests().filters(managed());
+    let mut requests = Vec::new();
     let mut pages = request.into_paginator().send();
     while let Some(page) = pages.next().await {
         let page = page.map_err(|err| unlisted(AwsPluginError::sdk(err)))?;
-        running.extend(page.spot_instance_requests().iter().filter_map(|request| {
+        requests.extend(page.spot_instance_requests().iter().filter_map(|request| {
             use e::SpotInstanceState::{Cancelled, Closed, Failed};
             let ended = matches!(request.state(), Some(Cancelled | Closed | Failed));
-            // One with an instance is named by that.
+            // One with an instance is named by that. A persistent one outlives its instance, and
+            // starts another.
             let known = request
                 .instance_id()
-                .is_some_and(|id| seen.iter().any(|other| other == id));
+                .is_some_and(|id| running.iter().any(|node| node.id == id));
             let state = request.state().map_or("unknown", |state| state.as_str());
             (!ended && !known).then(|| Running {
                 name: name_of(request.tags()),
@@ -70,9 +72,11 @@ pub async fn read_running(ec2: &Client) -> Result<Vec<Running>> {
                     .unwrap_or_default()
                     .into(),
                 state: format!("{state} spot request"),
+                request: true,
             })
         }));
     }
+    running.extend(requests);
     Ok(running)
 }
 

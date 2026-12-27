@@ -3,15 +3,16 @@
 
 use super::{
     plan::{check_owner, Key, KeyState, NotOwn, Profile, Role, Tags, ENROLL_POLICY, KEY_ALIAS},
-    space::{self, SPACE_POLICY_PREFIX},
-    Place,
+    space, Place,
 };
 use crate::{
     ec2::SERVICE_SECURITY_GROUP_NAME,
     limits::{KMS_DELETION_WINDOW_DAYS, NODES_NAMED_MAX, SPACE_VERSION_DAYS},
 };
+use kleya_core::util::shell_word;
 use node_core::{SetupAction, SetupStep, SpaceAccess};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// What an operator asks a teardown for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub enum Store {
 pub struct Keys {
     /// ID of the key that the alias names.
     pub aliased: Option<String>,
+    /// The oldest first.
     pub all: Vec<Key>,
     /// How many keys of the account have tags that cannot be read.
     pub unreadable: usize,
@@ -80,6 +82,8 @@ pub struct Running {
     pub name: String,
     pub id: String,
     pub state: String,
+    /// Whether it is a spot request and not an instance.
+    pub request: bool,
 }
 
 /// What was read for a teardown, or for one step of it.
@@ -90,6 +94,8 @@ pub struct Found {
     pub groups: Vec<Group>,
     pub store: Option<Store>,
     pub keys: Keys,
+    /// Buckets that do not exist, of those to which the access goes. Read only for the plan.
+    pub no_bucket: BTreeSet<String>,
 }
 
 /// A resource that a teardown looks at.
@@ -200,7 +206,7 @@ fn judge_policy(place: &Place, name: &str, policy: &Value) -> Option<Fate> {
         let detail = "Nodes can then no longer open an enrollment secret";
         return Some(Fate::Delete(detail.into()));
     }
-    if !name.starts_with(SPACE_POLICY_PREFIX) {
+    if !space::is_policy_name(name) {
         return None;
     }
     let Some(access) = access_of(name, policy) else {
@@ -253,7 +259,7 @@ fn judge_role(place: &Place, holder: &Holder, profile: Option<&Profile>) -> Fate
         .role
         .policies
         .keys()
-        .find(|policy| *policy != ENROLL_POLICY && !policy.starts_with(SPACE_POLICY_PREFIX));
+        .find(|policy| *policy != ENROLL_POLICY && !space::is_policy_name(policy));
     if let Some(policy) = foreign_policy {
         return Fate::Conflict(format!(
             "somebody added the policy {policy} to it. If nobody needs that, run: {}",
@@ -262,8 +268,9 @@ fn judge_role(place: &Place, holder: &Holder, profile: Option<&Profile>) -> Fate
     }
     if let Some(arn) = holder.attached.first() {
         return Fate::Conflict(format!(
-            "somebody attached the policy {arn} to it. If nobody needs that, run: aws iam \
-             detach-role-policy{option} --role-name {name} --policy-arn {arn}"
+            "somebody attached a managed policy to it. If nobody needs that, run: aws iam \
+             detach-role-policy{option} --role-name {name} --policy-arn {}",
+            shell_word(arn)
         ));
     }
     // One of the name of kleya's that is no longer there was deleted a moment ago.
@@ -373,12 +380,27 @@ fn judge_key(place: &Place, asked: bool, keys: &Keys, key: &Key) -> Fate {
             "it has kleya's tags, but no setup makes a key of this kind. {KEY_COST}"
         ));
     }
-    let waits = "it waits for its deletion and costs nothing. Until then, a setup brings it back";
+    let returns = taken(place, asked, keys).is_some_and(|other| other.id == key.id);
+    let back = if returns {
+        "Until then, a setup brings it back".to_owned()
+    } else {
+        format!(
+            "A setup does not bring this one back. Until then, this does: aws kms \
+             cancel-key-deletion{} --region {} --key-id {}",
+            place.profile_option(),
+            place.region,
+            key.id
+        )
+    };
+    let waits = format!("it waits for its deletion and costs nothing. {back}");
     match (&key.state, asked) {
         (KeyState::PendingDeletion, true) if aliased => {
             Fate::Delete(format!("{waits}. Its alias goes now"))
         }
-        (KeyState::PendingDeletion, _) => Fate::Gone(waits.into()),
+        (KeyState::PendingDeletion, _) => Fate::Gone(waits),
+        (_, false) if !returns => Fate::Keep(format!(
+            "{KEY_COST}, and no setup uses it. To delete it too, add --delete-enrollment-key"
+        )),
         (_, false) => Fate::Keep(format!(
             "{KEY_COST}. The next setup uses it. To delete it too, add --delete-enrollment-key"
         )),
@@ -386,10 +408,28 @@ fn judge_key(place: &Place, asked: bool, keys: &Keys, key: &Key) -> Fate {
             "it is in the state {state}, in which kleya does not delete it. Try again later"
         )),
         (KeyState::Enabled | KeyState::Disabled, true) => Fate::Delete(format!(
-            "in {KMS_DELETION_WINDOW_DAYS} days, and its alias now. Until then, a setup brings \
-             the key back, and it costs nothing"
+            "in {KMS_DELETION_WINDOW_DAYS} days{}. It costs nothing from now on. {back}",
+            if aliased { ", and its alias now" } else { "" }
         )),
     }
+}
+
+/// The key that the next setup takes, after a teardown that deletes the keys if they are `asked`.
+fn taken<'a>(place: &Place, asked: bool, keys: &'a Keys) -> Option<&'a Key> {
+    let usable = |key: &&Key| {
+        let own = check_owner(&key.tags, &place.region).is_ok();
+        own && key.seals && !matches!(key.state, KeyState::Other(_))
+    };
+    if let Some(id) = &keys.aliased {
+        let named = keys.all.iter().find(|key| key.id == *id).filter(usable);
+        // An alias that stays decides, also if a setup can do nothing with its key.
+        if !asked || named.is_none() {
+            return named;
+        }
+    }
+    let mut all = keys.all.iter().filter(usable);
+    let enabled = |key: &&Key| !asked && key.state == KeyState::Enabled;
+    all.clone().find(enabled).or_else(|| all.next())
 }
 
 /// The fate of each access that the operator named, and of nothing else.
@@ -472,12 +512,19 @@ pub fn nodes_left(place: &Place, running: &[Running]) -> Option<String> {
     if running.len() > NODES_NAMED_MAX {
         names = format!("{names} and {} more", running.len() - NODES_NAMED_MAX);
     }
+    let (region, profile) = (&place.region, place.profile_option());
+    let requests = if running.iter().any(|one| one.request) {
+        format!(
+            ". For a spot request: aws ec2 cancel-spot-instance-requests{profile} --region \
+             {region} --spot-instance-request-ids ID"
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
         "{} still has Nodes of kleya. Nothing more is removed before all are terminated: kleya \
-         terminate NAME --region {}{}. They are: {names}",
-        place.scope(),
-        place.region,
-        place.profile_option()
+         terminate NAME --provider aws --region {region}{profile}{requests}. They are: {names}",
+        place.scope()
     ))
 }
 

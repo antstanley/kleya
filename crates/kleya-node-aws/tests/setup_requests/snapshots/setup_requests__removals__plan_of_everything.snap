@@ -19,7 +19,7 @@ keep security-group kleya-service (sg-old)
 delete s3-bucket kleya-spaces-eu-west-1-c990481c180c
     in eu-west-1, and empty. Anybody can then take its name: first remove the access of Nodes in other regions to it
 delete kms-key alias/kleya-enroll (key-1)
-    in 30 days, and its alias now. Until then, a setup brings the key back, and it costs nothing
+    in 30 days, and its alias now. It costs nothing from now on. Until then, a setup brings it back
 
 to bring back what was removed, run:
-  kleya node provider setup aws --region eu-west-1 --space work --space-access my-bucket/team/work
+  kleya node provider setup aws --region eu-west-1 --space-access my-bucket/team/work --space work

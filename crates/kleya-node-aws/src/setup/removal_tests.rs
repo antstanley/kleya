@@ -170,6 +170,7 @@ fn the_message_on_nodes_names_as_many_as_it_can() {
         },
         id: format!("i-{n:017}"),
         state: "running".into(),
+        request: false,
     };
     for (count, more) in [
         (NODES_NAMED_MAX - 1, None),

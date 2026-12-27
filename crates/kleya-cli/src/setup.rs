@@ -156,7 +156,7 @@ pub async fn run(
     if let (Err(_), SetupResult::Failed | SetupResult::Cancelled) = (&ended, report.result) {
         output::hint(way_on(&asked, cli, &report));
         // The next plan does not have what is gone, so nothing later could name the way back.
-        if direction == SetupDirection::Teardown && done_steps(&report) > 0 {
+        if direction == SetupDirection::Teardown && may_be_gone(&report) {
             for line in &report.plan.next {
                 output::hint(line);
             }
@@ -481,6 +481,13 @@ async fn carry_out(
             return Err(Error::UserAborted);
         }
     }
+}
+
+/// Whether a step is done, or may be although nobody said so.
+fn may_be_gone(report: &SetupReport) -> bool {
+    use SetupStepState::{Done, Pending};
+    let mut outcomes = report.outcomes.iter();
+    outcomes.any(|outcome| matches!(outcome.state, Done | Pending))
 }
 
 fn done_steps(report: &SetupReport) -> usize {

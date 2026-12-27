@@ -530,6 +530,22 @@ fn a_teardown_that_fails_says_what_is_gone_and_how_to_go_on() {
     assert!(!back, "nothing is gone: {stderr}");
 }
 
+/// The provider may have removed it before its answer was lost, and no later plan would show it.
+#[test]
+fn a_first_step_without_an_answer_names_the_way_back() {
+    let lab = removable();
+    // The plugin ends instead of an answer.
+    let script = PLUGIN
+        .replace("$DIR", lab.dir.path().to_str().unwrap())
+        .replace("  sed ", "  [ -e \"$answer\" ] || exit 0\n  sed ");
+    write_exec(&lab.dir.path().join("bin/kleya-node-mock"), &script);
+    fs::remove_file(lab.dir.path().join("policy")).unwrap();
+    let (code, _, stderr) = lab.tear_down(&[&PIN[..], &["--yes"]].concat());
+    assert_eq!(code, 74, "{stderr}");
+    assert!(stderr.contains("0 of 2 resources are removed"), "{stderr}");
+    assert!(stderr.contains("then run: kleya launch"), "{stderr}");
+}
+
 #[test]
 fn a_teardown_with_nothing_left_asks_nothing() {
     let lab = Lab::new(&[step("key", "keep")]);

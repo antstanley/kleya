@@ -10,7 +10,8 @@ use super::{
 use crate::{limits::IAM_PROPAGATION_SECONDS_MAX, patience::Patience, AwsPluginError, Result};
 use aws_config::SdkConfig;
 use kleya_core::limits::SETUP_STEPS_MAX;
-use node_core::{SetupPlan, SetupSpec, SETUP_DETAIL_CHARS_MAX, SETUP_NEXT_MAX};
+use node_core::{SetupPlan, SetupSpec, SpaceAccess, SETUP_DETAIL_CHARS_MAX, SETUP_NEXT_MAX};
+use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 
 /// A teardown that was shown, with what it takes to carry it out.
@@ -52,44 +53,72 @@ fn is_space_name(name: &str) -> bool {
     spec.validate().is_ok()
 }
 
-/// The options that give the access back which the plan takes.
-fn options_back(place: &Place, judged: &[Judged], found: &Found) -> Vec<String> {
-    let deleted = |piece: &Piece| {
-        let mut all = judged.iter();
-        all.any(|(other, fate)| other == piece && matches!(fate, Fate::Delete(_)))
-    };
-    let (own, bucket_goes) = (place.space_bucket(), deleted(&Piece::Bucket));
-    let policies = found.holder.iter().flat_map(|holder| &holder.role.policies);
-    let gone = policies.filter(|(name, _)| deleted(&Piece::Policy((*name).clone())));
-    let (mut options, mut makes_bucket) = (Vec::new(), false);
-    for access in gone.filter_map(|(name, policy)| access_of(name, policy)) {
-        if !bucket_goes || access.bucket != own {
-            options.push(format!(
-                "--space-access {}/{}",
-                access.bucket, access.prefix
-            ));
-        } else if is_space_name(&access.prefix) {
-            // Access to a bucket that is gone is a conflict in a setup, and this makes a new one.
-            options.push(format!("--space {}", access.prefix));
-            makes_bucket = true;
-        }
-    }
-    if let (true, Some(Store::Found { region, .. })) = (makes_bucket, &found.store) {
-        if *region != place.region {
-            options.push(format!("--space-region {region}"));
-        }
-    }
-    options
+/// What a setup has to be told, so that it brings back what the plan removes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Back {
+    options: Vec<String>,
+    /// What to add for the bucket and the access to it, once the operator has a Space for it.
+    bucket: Vec<String>,
+    /// Access to buckets that do not exist, which a setup refuses.
+    lost: Vec<String>,
 }
 
-/// The command that brings back what the plan removes, over as many lines as it needs.
-fn way_back(place: &Place, options: &[String]) -> Vec<String> {
-    let mut line = format!(
-        "  kleya node provider setup aws --region {}{}",
-        place.region,
-        place.profile_option()
-    );
-    let mut lines = vec!["to bring back what was removed, run:".to_owned()];
+fn is_deleted(judged: &[Judged], piece: &Piece) -> bool {
+    let mut all = judged.iter();
+    all.any(|(other, fate)| other == piece && matches!(fate, Fate::Delete(_)))
+}
+
+/// Every access that the plan takes.
+fn taken_access(judged: &[Judged], found: &Found) -> Vec<SpaceAccess> {
+    let policies = found.holder.iter().flat_map(|holder| &holder.role.policies);
+    policies
+        .filter(|(name, _)| is_deleted(judged, &Piece::Policy((*name).clone())))
+        .filter_map(|(name, policy)| access_of(name, policy))
+        .collect()
+}
+
+fn back(place: &Place, judged: &[Judged], found: &Found) -> Back {
+    let own = place.space_bucket();
+    let bucket_goes = is_deleted(judged, &Piece::Bucket);
+    let no_own = bucket_goes || found.no_bucket.contains(&own);
+    let option = |access: &SpaceAccess| format!("--space-access {}", said(access));
+    let mut back = Back::default();
+    // Only `--space` makes the bucket, and next to it a setup takes any access to it.
+    let (mut makes, mut beside) = (Vec::new(), Vec::new());
+    for access in taken_access(judged, found) {
+        if access.bucket == own && no_own {
+            if is_space_name(&access.prefix) {
+                makes.push(format!("--space {}", access.prefix));
+            } else {
+                beside.push(option(&access));
+            }
+        } else if found.no_bucket.contains(&access.bucket) {
+            back.lost.push(said(&access));
+        } else {
+            back.options.push(option(&access));
+        }
+    }
+    let mut region = Vec::new();
+    if let (true, Some(Store::Found { region: lies, .. })) = (bucket_goes, &found.store) {
+        if *lies != place.region {
+            region.push(format!("--space-region {lies}"));
+        }
+    }
+    if !makes.is_empty() {
+        back.options.extend([makes, region, beside].concat());
+    } else if bucket_goes || !beside.is_empty() {
+        back.bucket = [vec!["--space NAME".to_owned()], region, beside].concat();
+    }
+    back
+}
+
+fn said(access: &SpaceAccess) -> String {
+    format!("{}/{}", access.bucket, access.prefix)
+}
+
+/// `start` with the options behind it, over as many lines as a shell needs to join.
+fn joined(start: String, options: &[String]) -> Vec<String> {
+    let (mut line, mut lines) = (start, Vec::new());
     for option in options {
         // Room for the space and backslash at the end of a line.
         if line.len() + option.len() + 3 > SETUP_DETAIL_CHARS_MAX {
@@ -102,13 +131,35 @@ fn way_back(place: &Place, options: &[String]) -> Vec<String> {
     lines
 }
 
+/// The command that brings back what the plan removes, and what it cannot bring back.
+fn way_back(place: &Place, back: &Back) -> Vec<String> {
+    let start = format!(
+        "  kleya node provider setup aws --region {}{}",
+        place.region,
+        place.profile_option()
+    );
+    let mut lines = vec!["to bring back what was removed, run:".to_owned()];
+    lines.extend(joined(start, &back.options));
+    if !back.bucket.is_empty() {
+        let start = "for the bucket of the setup, which is gone, add:".to_owned();
+        lines.extend(joined(start, &back.bucket));
+    }
+    if !back.lost.is_empty() {
+        let mut line = format!(
+            "without access to a bucket that does not exist: {}",
+            back.lost.join(", ")
+        );
+        line.truncate(SETUP_DETAIL_CHARS_MAX);
+        lines.push(line);
+    }
+    lines
+}
+
 fn next_lines(place: &Place, judged: &[Judged], found: &Found) -> Vec<String> {
     let mut lines = Vec::new();
-    if judged
-        .iter()
-        .any(|(_, fate)| matches!(fate, Fate::Delete(_)))
-    {
-        lines = way_back(place, &options_back(place, judged, found));
+    let goes = |(_, fate): &Judged| matches!(fate, Fate::Delete(_));
+    if judged.iter().any(goes) {
+        lines = way_back(place, &back(place, judged, found));
     }
     let unreadable = found.keys.unreadable;
     if unreadable > 0 {
@@ -137,8 +188,9 @@ pub(super) async fn prepare(
     if let Some(why) = teardown.nodes_left().await? {
         return Err(AwsPluginError::ConfigInvalid(why));
     }
-    let found = teardown.read(None).await?;
+    let mut found = teardown.read(None).await?;
     let judged = removal::judge(place, &teardown.asked, &found);
+    found.no_bucket = Box::pin(teardown.no_bucket(&judged, &found)).await?;
     if judged.len() > SETUP_STEPS_MAX {
         return Err(AwsPluginError::ConfigInvalid(format!(
             "{} has {} resources of kleya, and a plan holds {SETUP_STEPS_MAX}. Delete some of the \
@@ -177,6 +229,19 @@ impl Teardown {
         }
         let running = ec2::read_running(&self.ec2).await?;
         Ok(removal::nodes_left(&self.setup.place, &running))
+    }
+
+    /// The buckets that do not exist, of those to which the plan takes the access.
+    async fn no_bucket(&self, judged: &[Judged], found: &Found) -> Result<BTreeSet<String>> {
+        let access = taken_access(judged, found).into_iter();
+        let names: BTreeSet<_> = access.map(|access| access.bucket).collect();
+        let mut missing = BTreeSet::new();
+        for name in names {
+            if !self.setup.s3.exists(&name).await? {
+                missing.insert(name);
+            }
+        }
+        Ok(missing)
     }
 
     /// Read everything, or what decides about one `piece`.
@@ -307,7 +372,11 @@ mod tests {
         for length in [1, 200, SETUP_DETAIL_CHARS_MAX - 120] {
             let option = format!("--space-access my-bucket/{}", "p".repeat(length));
             let options = vec![option.clone(); 3];
-            let lines = way_back(&place(), &options);
+            let back = Back {
+                options: options.clone(),
+                ..Back::default()
+            };
+            let lines = way_back(&place(), &back);
             for line in &lines {
                 assert!(
                     line.len() <= SETUP_DETAIL_CHARS_MAX,

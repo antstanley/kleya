@@ -213,15 +213,19 @@ async fn the_way_back_makes_a_deleted_bucket_where_it_was() {
     spec.space_region = Some("us-east-1".into());
     fake.setup_for(REGION, &spec).await.unwrap();
     let bucket = fake.with(|world| own_bucket(world));
-    // --space cannot name this one.
+    // --space cannot name this one, and --space-access takes it beside a --space.
     let mut more = SetupSpec::setup(None, Vec::new());
     more.space_access = vec![format!("{bucket}/team/play").parse().unwrap()];
     fake.setup_for(REGION, &more).await.unwrap();
     let plan = fake.tear_down(REGION, everything(bucket)).await.unwrap();
-    let options = "setup aws --region eu-west-1 --space work --space-region us-east-1";
-    assert!(plan.next[1].ends_with(options), "{:?}", plan.next);
-    fake.setup_for(REGION, &spec).await.unwrap();
-    fake.with(|world| assert_eq!(world.buckets.all.len(), 1));
+    let options = "setup aws --region eu-west-1 --space work --space-region us-east-1 \
+         --space-access";
+    assert!(plan.next[1].contains(options), "{:?}", plan.next);
+    fake.setup_for(REGION, &printed(&plan)).await.unwrap();
+    fake.with(|world| {
+        assert_eq!(world.buckets.all.len(), 1);
+        assert_eq!(world.roles[NODE].policies.len(), 3);
+    });
 }
 
 #[tokio::test(start_paused = true)]
@@ -250,7 +254,7 @@ async fn nothing_goes_while_a_node_is_left() {
         let text = err.to_string();
         assert!(text.contains(&format!("dev (i-left, {state})")), "{text}");
         assert!(!text.contains("i-gone") && !text.contains("i-elsewhere"));
-        assert!(text.contains("kleya terminate NAME --region eu-west-1"));
+        assert!(text.contains("kleya terminate NAME --provider aws --region eu-west-1"));
         assert_eq!(writes(&fake), [] as [String; 0]);
     }
 }
@@ -261,7 +265,9 @@ async fn a_spot_request_that_can_start_a_node_counts_as_one() {
         ("open", "", true),
         ("active", "i-unseen", true),
         ("disabled", "", true),
-        ("active", "i-gone", false),
+        // A persistent request outlives its instance, and starts another one.
+        ("active", "i-gone", true),
+        ("open", "i-gone", true),
         ("cancelled", "", false),
         ("closed", "", false),
         ("failed", "", false),
@@ -275,6 +281,157 @@ async fn a_spot_request_that_can_start_a_node_counts_as_one() {
         if let Err(err) = done {
             assert!(err.to_string().contains("sir-1"), "{err}");
             assert_eq!(writes(&fake), [] as [String; 0]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_message_on_nodes_has_the_commands_that_end_them() {
+    let fake = furnished().await;
+    fake.with(|world| {
+        world.instances.push(node("i-left", "running"));
+        let mut own = node("sir-own", "active");
+        own.instance = "i-left".into();
+        world.spot_requests.push(own);
+    });
+    let err = fake.tear_down(REGION, |_| {}).await.unwrap_err();
+    let text = err.to_string();
+    let command = "kleya terminate NAME --provider aws --region eu-west-1";
+    assert!(text.contains(command), "{text}");
+    assert!(!text.contains("sir-"), "its instance names it: {text}");
+    assert!(!text.contains("cancel-spot"), "{text}");
+
+    fake.with(|world| world.spot_requests.push(node("sir-open", "open")));
+    let err = fake.tear_down(REGION, |_| {}).await.unwrap_err();
+    let text = err.to_string();
+    let command = "aws ec2 cancel-spot-instance-requests --region eu-west-1 \
+         --spot-instance-request-ids ID";
+    assert!(text.contains(command), "{text}");
+}
+
+/// The setup that the plan prints, as `kleya` would ask for it.
+fn printed(plan: &SetupPlan) -> SetupSpec {
+    let mut spec = SetupSpec::setup(None, Vec::new());
+    let end = plan.next[1..].iter().position(|line| !line.ends_with('\\'));
+    let all = plan.next[1..=end.unwrap() + 1].join(" ").replace('\\', " ");
+    let words: Vec<_> = all.split_whitespace().collect();
+    for pair in words.windows(2) {
+        match pair[0] {
+            "--space-access" => spec.space_access.push(pair[1].parse().unwrap()),
+            "--space" => spec.spaces.push(pair[1].into()),
+            "--space-region" => spec.space_region = Some(pair[1].into()),
+            _ => {}
+        }
+    }
+    spec
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_way_back_works_although_a_bucket_is_gone() {
+    // The bucket from elsewhere, and that of the setup.
+    for own in [false, true] {
+        let fake = furnished().await;
+        let gone = fake.with(|world| {
+            let gone = if own {
+                own_bucket(world)
+            } else {
+                "my-bucket".into()
+            };
+            world.buckets.all.remove(&gone);
+            gone
+        });
+        let plan = fake.tear_down(REGION, |_| {}).await.unwrap();
+        let spec = printed(&plan);
+        let again = fake.setup_for(REGION, &spec).await;
+        assert!(again.is_ok(), "{gone}: {:?} {again:?}", plan.next);
+        if own {
+            assert_eq!(spec.spaces, ["work"]);
+        } else {
+            let last = plan.next.last().unwrap();
+            assert!(last.contains("my-bucket/team/work"), "{:?}", plan.next);
+        }
+    }
+}
+
+/// `--space` cannot name an access with a slash in it.
+#[tokio::test(start_paused = true)]
+async fn the_way_back_has_every_access_to_a_deleted_bucket_or_names_it() {
+    for with_space in [true, false] {
+        let fake = furnished().await;
+        let bucket = fake.with(|world| own_bucket(world));
+        let mut more = SetupSpec::setup(None, Vec::new());
+        more.space_access = vec![format!("{bucket}/team/play").parse().unwrap()];
+        fake.setup_for(REGION, &more).await.unwrap();
+        if !with_space {
+            let one = format!("{bucket}/work").parse().unwrap();
+            let one = fake.tear_down(REGION, |s| s.space_access = vec![one]);
+            one.await.unwrap();
+        }
+        let policies = fake.with(|world| world.roles[NODE].policies.len());
+        let named = everything(bucket.clone());
+        let plan = fake.tear_down(REGION, named).await.unwrap();
+        let spec = printed(&plan);
+        fake.setup_for(REGION, &spec).await.unwrap();
+        if with_space {
+            fake.with(|world| assert_eq!(world.roles[NODE].policies.len(), policies));
+        } else {
+            let text = plan.next.join("\n");
+            assert!(text.contains("--space NAME"), "{text}");
+            assert!(text.contains(&format!("{bucket}/team/play")), "{text}");
+        }
+    }
+}
+
+/// A name that no step can have as its ID.
+#[tokio::test(start_paused = true)]
+async fn a_policy_of_others_that_starts_like_one_of_kleyas_is_a_conflict() {
+    for name in [
+        "kleya-space-Mine_2",
+        "kleya-space-",
+        "kleya-space-0123456789AB",
+    ] {
+        let fake = furnished().await;
+        fake.with(|world| {
+            let policies = &mut world.roles.get_mut(NODE).unwrap().policies;
+            policies.insert(name.into(), "{}".into());
+        });
+        let (_, plan) = fake.prepare_for(REGION, &teardown(|_| {})).await.unwrap();
+        let role = step(&plan, "node-role");
+        assert_eq!(role.action, SetupAction::Conflict, "{plan:?}");
+        assert!(role.detail.contains(&format!("--policy-name {name}")));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_command_for_a_policy_with_a_long_path_is_whole_and_quoted() {
+    let fake = furnished().await;
+    let arn = format!(
+        "arn:aws:iam::111122223333:policy/a$b/{}/end",
+        "p".repeat(200)
+    );
+    fake.with(|world| world.roles.get_mut(NODE).unwrap().attached = vec![arn.clone()]);
+    let (_, plan) = fake.prepare_for(REGION, &teardown(|_| {})).await.unwrap();
+    let detail = &step(&plan, "node-role").detail;
+    assert!(
+        detail.ends_with(&format!("--policy-arn '{arn}'")),
+        "{detail}"
+    );
+}
+
+/// A setup brings back only one key: the one that is oldest.
+#[tokio::test(start_paused = true)]
+async fn only_the_key_that_a_setup_would_take_is_said_to_come_back() {
+    let fake = FakeAws::default();
+    fake.setup(REGION).await.unwrap();
+    fake.with(|world| world.add_key(REGION, own_tags(REGION)));
+    for delete in [false, true] {
+        let spec = teardown(|s| s.delete_enrollment_key = delete);
+        let (_, plan) = fake.prepare_for(REGION, &spec).await.unwrap();
+        let spare = &step(&plan, "enrollment-key-key-2").detail;
+        assert!(!spare.contains("next setup uses it"), "{spare}");
+        assert!(!spare.contains("a setup brings"), "{spare}");
+        if delete {
+            assert!(spare.contains("aws kms cancel-key-deletion"), "{spare}");
         }
     }
 }

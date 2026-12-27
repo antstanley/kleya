@@ -206,7 +206,7 @@ async fn search(kms: &Client, place: &Place) -> Result<KeyReading> {
 /// Read the keys that a teardown removes or names: those with kleya's tags, and the one that the
 /// alias names. With `only`, no other than that one is read.
 pub async fn read_all(kms: &Client, place: &Place, only: Option<&str>) -> Result<Keys> {
-    let aliased = describe(kms, KEY_ALIAS).await?.map(|(_, key)| key);
+    let aliased = describe(kms, KEY_ALIAS).await?;
     let (mut found, unreadable) = if let Some(id) = only {
         let key = describe(kms, id).await?;
         (Vec::from_iter(key), 0)
@@ -219,12 +219,16 @@ pub async fn read_all(kms: &Client, place: &Place, only: Option<&str>) -> Result
         };
         list(kms, own).await?
     };
-    let name = aliased.as_ref().map(|key| key.id.clone());
-    if let Some(key) = aliased.filter(|_| only.is_none()) {
+    let name = aliased.as_ref().map(|(_, key)| key.id.clone());
+    if let Some((created, key)) = aliased.filter(|_| only.is_none()) {
         if found.iter().all(|(_, other)| other.id != key.id) {
-            found.push((0.0, key));
+            found.push((created, key));
         }
     }
+    found.sort_by(|(a_time, a), (b_time, b)| {
+        let by_age = a_time.total_cmp(b_time);
+        by_age.then_with(|| a.id.cmp(&b.id))
+    });
     let mut all = Vec::new();
     for (_, mut key) in found {
         if key.tags.is_empty() {
@@ -233,7 +237,6 @@ pub async fn read_all(kms: &Client, place: &Place, only: Option<&str>) -> Result
         }
         all.push(key);
     }
-    all.sort_by_key(|key| (name.as_ref() != Some(&key.id), key.id.clone()));
     Ok(Keys {
         aliased: name,
         all,
