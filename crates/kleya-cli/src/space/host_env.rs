@@ -234,8 +234,8 @@ pub(super) async fn prepare(place: Option<HostFilesPlace>, site: &Site<'_>) -> E
     };
     if place.created {
         output::hint(format_args!(
-            "pnpm and uv keep packages of workspace '{}' in '{dir}', which is not encrypted and is \
-             deleted when the Space is unmounted",
+            "packages of workspace '{}' that are installed outside the mount are in '{dir}', which is \
+             not encrypted and is deleted when the Space is unmounted",
             site.workspace
         ));
     }
