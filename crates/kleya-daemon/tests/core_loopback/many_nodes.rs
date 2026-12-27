@@ -131,15 +131,12 @@ impl Daemon {
         eventually("the dials are not held", held).await;
     }
 
-    /// Wait until requests about this many handles are under way, and this many have a place.
-    async fn is_asked(&self, handles: usize, setups: usize) {
+    /// Wait until this many requests are under way or wait, and this many have a place.
+    async fn is_asked(&self, requests: usize, setups: usize) {
         let asked = || {
             let daemon = &self.handler;
-            let now = (
-                daemon.requested_handle_count(),
-                daemon.session_setup_count(),
-            );
-            now == (handles, setups)
+            let now = (daemon.request_count(), daemon.session_setup_count());
+            now == (requests, setups)
         };
         eventually("the requests do not wait as expected", asked).await;
     }
@@ -226,7 +223,12 @@ async fn enrollment_leaves_the_connection_of_a_node_that_is_wanted() -> Result<(
     assert!(wanted.close_reason().is_none());
     assert_eq!(ctrl.handler.held_dial_count(), 1);
 
-    let next = ctrl.park_without_address(&lab.binding);
+    let mut next = Box::pin(ctrl.park_without_address(&lab.binding));
+    tokio::select! {
+        () = ctrl.is_asked(3, 1) => {}
+        ended = &mut next => unreachable!("ended {ended:?}"),
+    }
+    // The enrollment leaves the connection to `next` when the request before it ends.
     session.close(0u32.into(), b"gone");
     let answer = async {
         let mut control = lab.prove(&wanted).await?;
@@ -377,7 +379,7 @@ async fn node_revoked_while_requests_wait_for_it_gets_no_session() -> Result<()>
         )
     };
     let revoking = async {
-        ctrl.is_asked(1, 1).await;
+        ctrl.is_asked(2, 1).await;
         let revoked = ctrl.revoke_host(&lab.binding).await.unwrap();
         assert_eq!(revoked.closed_sessions, 0);
         ctrl.park(&other, &beside.binding).await.unwrap();
@@ -449,6 +451,91 @@ async fn node_that_dials_in_during_a_dial_is_found_after_it() -> Result<()> {
     Ok(())
 }
 
+/// The old handle of a machine is still asked when the machine dials in to be enrolled again. It
+/// dials once, so the enrollment must look at that connection when the other request ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_finds_a_connection_that_it_had_to_leave() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let (endpoint, addrs) = lab.node_endpoint().await?;
+    let options = RemoteCoreOptions {
+        direct_addrs: addrs,
+        ..RemoteCoreOptions::default()
+    };
+    let mut old = Box::pin(ctrl.ask(None, &lab.binding, CoreFrame::ListCapabilities, options));
+    let (_session, mut control) = tokio::select! {
+        met = lab.scripted_node(&endpoint) => met?,
+        ended = &mut old => unreachable!("ended {ended:?}"),
+    };
+    assert_eq!(control.receive().await?, CoreFrame::ListCapabilities);
+
+    let mut pending = lab.pending("box-1-again")?;
+    let binding = pending.clone();
+    let enrolling = ctrl.ask(None, &binding, CoreFrame::Park, lab.by_fingerprint());
+    let node = async {
+        ctrl.is_asked(2, 1).await;
+        let conn = lab.dial_in(&endpoint, &ctrl).await?;
+        ctrl.holds(1).await;
+        // The enrollment has looked by now, and nothing arrives any more.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(ctrl.handler.held_dial_count(), 1);
+        let capabilities = vec![];
+        control
+            .send(&CoreFrame::Capabilities { capabilities })
+            .await?;
+        let path = lab.node_binding_path();
+        let record = lab.records.at(&path);
+        let id = &lab.node_id;
+        let mut control =
+            node_handshake(&conn, id, &mut pending, record, "boot", "rev-new", None).await?;
+        assert_eq!(control.receive().await?, CoreFrame::Park);
+        control.send(&CoreFrame::Parked).await?;
+        Ok::<_, Error>(conn)
+    };
+    let (old, enrolled, node) = tokio::join!(old, enrolling, node);
+    let _conn = node?;
+    assert!(old.is_ok());
+    assert_eq!(enrolled.unwrap().binding.host_id, "box-1-again");
+    close_endpoint(&endpoint).await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+/// Each silent connection takes the whole time of a greeting, and there is always a next one. The
+/// enrollment ends all the same, because all others wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_ends_although_a_stranger_never_stops_dialing() -> Result<()> {
+    const PAUSE: Duration = Duration::from_secs(1);
+    // Two rounds of greetings, each with one that begins just before the round is over.
+    const ENDS_WITHIN: Duration = Duration::from_secs(55);
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let stranger = lab.beside("stranger")?;
+    let (endpoint, _) = stranger.node_endpoint().await?;
+    let pending = lab.pending("box-1-again")?;
+    let dialing = async {
+        let mut silent = Vec::new();
+        loop {
+            silent.push(stranger.dial_in(&endpoint, &ctrl).await);
+            tokio::time::sleep(PAUSE).await;
+        }
+    };
+    let enrolling = async {
+        ctrl.holds(1).await;
+        ctrl.ask(None, &pending, CoreFrame::Park, lab.by_fingerprint())
+            .await
+    };
+    let ended = tokio::select! {
+        ended = tokio::time::timeout(ENDS_WITHIN, enrolling) => ended.expect("must end"),
+        () = dialing => unreachable!("dials for ever"),
+    };
+    assert_eq!(ended.unwrap_err().0, BusErrorCode::Io);
+    ctrl.is_asked(0, 0).await;
+    close_endpoint(&endpoint).await;
+    ctrl.stop().await;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asked {
     Gone,
@@ -481,6 +568,8 @@ async fn check_answers(requests: &mut Answers, gone: usize) {
             Asked::Notice => assert!(answer.unwrap().binding.revoke_acknowledged),
             Asked::RevokedInLine => {
                 assert_eq!(answer.unwrap_err().0, BusErrorCode::Unauthorized);
+                left -= 1;
+                continue;
             }
         }
         assert_eq!(gone_before > 0, full, "{kind:?} beside {gone}");
@@ -493,15 +582,10 @@ async fn check_answers(requests: &mut Answers, gone: usize) {
 async fn ask_beside_nodes_that_are_gone(gone: usize) -> Result<()> {
     let lab = Lab::new()?;
     let ctrl = Arc::new(lab.controller().await?);
-    let labs = [
-        (Asked::Live, lab.beside("live")?),
-        (Asked::Notice, lab.beside("notice")?),
-        (Asked::RevokedInLine, lab.beside("in-line")?),
-    ];
-    let mut nodes = Vec::new();
-    for (_, lab) in &labs {
-        nodes.push(lab.node("rev-new").await?);
-    }
+    let (live, notice) = (lab.beside("live")?, lab.beside("notice")?);
+    let nodes = [live.node("rev-new").await?, notice.node("rev-new").await?];
+    // A request that reached this one would wait for its greeting and not be refused.
+    let in_line = SilentNode::beside(&lab, "in-line").await?;
     let mut requests = tokio::task::JoinSet::new();
     let mut ask = |kind: Asked, binding: HostBinding, addrs: Vec<String>| {
         let ctrl = Arc::clone(&ctrl);
@@ -524,17 +608,16 @@ async fn ask_beside_nodes_that_are_gone(gone: usize) -> Result<()> {
     ctrl.is_asked(gone, gone.min(CORE_SETUPS_MAX)).await;
     let full = gone >= CORE_SETUPS_MAX;
 
-    for ((kind, lab), node) in labs.iter().zip(&nodes) {
-        let binding = match kind {
-            Asked::Notice => ctrl.revoke_host(&lab.binding).await.unwrap().binding,
-            Asked::RevokedInLine if !full => continue,
-            _ => lab.binding.clone(),
-        };
-        ask(*kind, binding, node.addrs.clone());
-    }
+    let revoked = ctrl.revoke_host(&notice.binding).await.unwrap().binding;
+    ask(Asked::Live, live.binding.clone(), nodes[0].addrs.clone());
+    ask(Asked::Notice, revoked, nodes[1].addrs.clone());
     if full {
-        ctrl.is_asked(gone + labs.len(), CORE_SETUPS_MAX).await;
-        ctrl.revoke_host(&labs[2].1.binding).await.unwrap();
+        let binding = &in_line.lab.binding;
+        ask(Asked::RevokedInLine, binding.clone(), in_line.addrs.clone());
+        ctrl.is_asked(gone + 3, CORE_SETUPS_MAX).await;
+        // A request counts a moment before it waits for a place. It is refused in either case.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ctrl.revoke_host(binding).await.unwrap();
     }
 
     check_answers(&mut requests, gone).await;

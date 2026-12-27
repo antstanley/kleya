@@ -10,16 +10,22 @@
 //!    endpoint for certain and greets the held connections of others too;
 //! 4. a place among [`CORE_SETUPS_MAX`].
 //!
+//! Before all of them, a request makes the endpoint that it names count as wanted, so that no
+//! enrollment greets that Node's connections between two requests about the same handle.
+//!
 //! Whoever waits holds only things of a lower number, so no cycle can form. Whoever has a place
 //! waits for the network alone. 3 and 4 end with the handshake. 1 and 2 last until the answer,
 //! or until a push begins to send its body. A reused session needs neither 3 nor 4.
 //!
 //! All of them are guards: a request that is dropped at any `await` leaves its queue or gives back
 //! what it holds. A connection that it was greeting closes with it, and the Node dials again.
+//! A `kleya` that goes away drops nothing: `kleyad` reads no more from its client before it has
+//! answered, so the request runs to its end, and all of it has to be bounded in time.
 //!
 //! The local step of a revocation takes none of them, so it never waits for a request. A request
-//! that has waited meanwhile is refused when it reads the record or asks for the Node's role. The
-//! notice to the revoked Node waits like any other request, within its own limit.
+//! that has waited meanwhile is refused when it reads the record, which it does after each wait, or
+//! when it asks for the Node's role. The notice to the revoked Node waits like any other request,
+//! within its own limit.
 //!
 //! The locks on held dials, trust records, peers and parked sessions are taken
 //! inside a turn, and nobody waits for a turn, a place or the network while holding one of them.
@@ -32,21 +38,28 @@ use std::{
     hash::Hash,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use tokio::sync::{AcquireError, Mutex as TurnLock, OwnedMutexGuard, Semaphore, SemaphorePermit};
+use tokio::sync::{
+    futures::Notified, AcquireError, Mutex as TurnLock, Notify, OwnedMutexGuard, Semaphore,
+    SemaphorePermit,
+};
 
 /// The queue for one key.
 #[derive(Default)]
 struct Line {
     lock: Arc<TurnLock<()>>,
-    /// The holder and all who wait. The line is removed with the last of them, so nobody has
-    /// `lock` any more when a new line for the same key begins.
+    /// The holder, all who wait, and all who will. The line is removed with the last of them, so
+    /// nobody has `lock` any more when a new line for the same key begins.
     users: usize,
 }
 
 /// One lock for each key, which exists while somebody holds it or waits for it.
-struct Turns<K: Eq + Hash>(Mutex<HashMap<K, Line>>);
+struct Turns<K: Eq + Hash> {
+    lines: Mutex<HashMap<K, Line>>,
+    /// Tells that a line has ended.
+    ended: Notify,
+}
 
-/// A turn, or a place in the queue for it. Dropping it gives up either.
+/// A turn, a place in the queue for it, or the wish for one. Dropping it gives up any of them.
 pub(crate) struct Turn<'a, K: Eq + Hash> {
     turns: &'a Turns<K>,
     key: K,
@@ -55,25 +68,34 @@ pub(crate) struct Turn<'a, K: Eq + Hash> {
 
 impl<K: Eq + Hash> Default for Turns<K> {
     fn default() -> Self {
-        Self(Mutex::new(HashMap::new()))
+        Self {
+            lines: Mutex::new(HashMap::new()),
+            ended: Notify::new(),
+        }
     }
 }
 
 impl<K: Eq + Hash + Clone> Turns<K> {
-    /// Wait for the turn of `key`. Requests get it in the order in which they came.
-    async fn take(&self, key: K) -> Turn<'_, K> {
+    /// Keep the line of `key` without waiting in it.
+    fn join(&self, key: K) -> (Turn<'_, K>, Arc<TurnLock<()>>) {
         let lock = {
             let mut lines = self.lines();
             let line = lines.entry(key.clone()).or_default();
             line.users += 1;
             Arc::clone(&line.lock)
         };
-        // Exists before the wait, so that a request dropped in it leaves the line.
-        let mut turn = Turn {
+        let turn = Turn {
             turns: self,
             key,
             held: None,
         };
+        (turn, lock)
+    }
+
+    /// Wait for the turn of `key`. Requests get it in the order in which they came.
+    async fn take(&self, key: K) -> Turn<'_, K> {
+        // Joins before the wait, so that a request dropped in it leaves the line.
+        let (mut turn, lock) = self.join(key);
         turn.held = Some(lock.lock_owned().await);
         turn
     }
@@ -81,14 +103,19 @@ impl<K: Eq + Hash + Clone> Turns<K> {
 
 impl<K: Eq + Hash> Turns<K> {
     fn lines(&self) -> MutexGuard<'_, HashMap<K, Line>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.lines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether somebody holds the turn of `key` or waits for it.
+    /// Whether somebody holds the turn of `key`, waits for it or will.
     fn has(&self, key: &K) -> bool {
         self.lines().contains_key(key)
     }
 
+    fn users(&self) -> usize {
+        self.lines().values().map(|line| line.users).sum()
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.lines().len()
     }
@@ -102,6 +129,7 @@ impl<K: Eq + Hash> Drop for Turn<'_, K> {
             line.users -= 1;
             if line.users == 0 {
                 lines.remove(&self.key);
+                self.turns.ended.notify_waiters();
             }
         }
     }
@@ -136,6 +164,13 @@ impl Default for RequestTurns {
 }
 
 impl RequestTurns {
+    /// Before the first: make `node` count as wanted, while this request still waits behind another
+    /// one about the same handle. Without it, an enrollment could take the connections of the Node
+    /// between two such requests.
+    pub(crate) fn wish(&self, node: Option<EndpointId>) -> Option<Turn<'_, EndpointId>> {
+        node.map(|node| self.endpoints.join(node).0)
+    }
+
     /// First: wait for the other requests about the handle of `binding`.
     pub(crate) async fn handle(&self, binding: &HostBinding) -> Turn<'_, Handle> {
         let handle = (binding.provider.clone(), binding.host_id.clone());
@@ -169,9 +204,14 @@ impl RequestTurns {
         self.endpoints.has(node)
     }
 
-    /// Handles with a request that is under way or waits.
-    pub(crate) fn handles_in_use(&self) -> usize {
-        self.handles.len()
+    /// Ends once some Node is wanted no more, counted from this call.
+    pub(crate) fn endpoint_released(&self) -> Notified<'_> {
+        self.endpoints.ended.notified()
+    }
+
+    /// Requests that are under way or wait.
+    pub(crate) fn requests(&self) -> usize {
+        self.handles.users()
     }
 
     /// Requests that have a place.
@@ -235,6 +275,22 @@ mod tests {
         assert_eq!(turns.len(), 0, "a request that never ran is no user");
         drop(again.await);
         assert_eq!(turns.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_wished_line_outlives_the_turns_in_it_and_blocks_nobody() {
+        let turns = Turns::default();
+        let first = turns.take(1).await;
+        let (wish, _) = turns.join(1);
+        let mut ended = pin!(turns.ended.notified());
+        drop(first);
+        assert!(turns.has(&1));
+        assert!(begin(&mut ended).await.is_pending());
+        drop(turns.take(1).await);
+        assert!(begin(&mut ended).await.is_pending());
+        drop(wish);
+        assert!(!turns.has(&1));
+        assert!(begin(&mut ended).await.is_ready());
     }
 
     #[tokio::test]

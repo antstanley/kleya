@@ -566,11 +566,10 @@ impl DaemonCoreHandler {
         self.runtime.turns.setups()
     }
 
-    /// Number of handles with a request that is under way or waits, without those of a push that
-    /// has a session.
+    /// Number of requests to Nodes that are under way or wait, without a push that has a session.
     #[must_use]
-    pub fn requested_handle_count(&self) -> usize {
-        self.runtime.turns.handles_in_use()
+    pub fn request_count(&self) -> usize {
+        self.runtime.turns.requests()
     }
 
     /// Whether a new `kleyad` is installed and this one only waits for its restart.
@@ -714,6 +713,8 @@ impl DaemonCoreHandler {
             return self.notify_revoked(&call, &router).await;
         }
         let bpath = self.binding_path(&call.binding);
+        let named = call.binding.node_endpoint.as_ref().or(call.target_endpoint);
+        let wish = self.runtime.turns.wish(endpoint_of(named)?);
         // See `turns` for the order. The record is read under the first turn, because the request
         // before this one may have paired the Node, and again after the second, because the Node
         // may have been revoked meanwhile.
@@ -724,7 +725,7 @@ impl DaemonCoreHandler {
 
         if let Some(binary) = call.binary.take() {
             // A transfer can take minutes. Other requests to this Node proceed meanwhile.
-            drop((endpoint_turn, handle_turn));
+            drop((endpoint_turn, handle_turn, wish));
             let body = push::send_body(session.conn.open_uni(), binary);
             let frame = push::push(&mut session.ch, &call.frame, body).await?;
             // A refused push can leave a stream open that the next push on this session would
@@ -789,10 +790,15 @@ impl DaemonCoreHandler {
         let enrolls = binding.node_endpoint.is_none();
         let setup = self.runtime.turns.setup(enrolls).await;
         let _setup = setup.map_err(|e| (BusErrorCode::Io, e.to_string()))?;
+        if call.purpose() == AdmissionPurpose::Session {
+            // The Node may have been revoked during the wait. It is not even dialed then.
+            self.unrevoked_binding(&call.binding, bpath, enrolls, router)?;
+        }
 
         // 1. Greet matching held dials scheduled fairly via `Places` (`dials.rs`).
+        let deadline = Instant::now() + CORE_CONNECT_TIMEOUT;
         if let Some(session) = self
-            .try_greet_held_dials(binding, call, bpath, router)
+            .try_greet_held_dials(binding, call, bpath, router, deadline)
             .await?
         {
             return Ok(session);
@@ -809,21 +815,35 @@ impl DaemonCoreHandler {
         }
 
         // 3. Wait up to `CORE_CONNECT_TIMEOUT` for an incoming Node dial to arrive in `Held`.
+        self.await_held_dial(binding, call, bpath, router).await
+    }
+
+    /// Greet what is held and what arrives, until the Node is found or the time is over.
+    async fn await_held_dial(
+        &self,
+        binding: &mut HostBinding,
+        call: &CoreCall<'_>,
+        bpath: &Path,
+        router: &Arc<BusRouter>,
+    ) -> CoreRpcResult<Greeted> {
         let deadline = Instant::now() + CORE_CONNECT_TIMEOUT;
         while Instant::now() < deadline {
-            // Begins before the look at what is held, so that no arrival falls between the two.
+            // Both begin before the look at what is held, so that nothing falls between the two.
             let arrival = self.runtime.held_notify.notified();
+            let released = self.runtime.turns.endpoint_released();
             if let Some(session) = self
-                .try_greet_held_dials(binding, call, bpath, router)
+                .try_greet_held_dials(binding, call, bpath, router, deadline)
                 .await?
             {
                 return Ok(session);
             }
-            if tokio::time::timeout_at(deadline, arrival).await.is_err() {
-                break;
+            tokio::select! {
+                () = arrival => {}
+                // An enrollment may greet the connections of that endpoint now.
+                () = released, if binding.node_endpoint.is_none() => {}
+                () = tokio::time::sleep_until(deadline) => break,
             }
         }
-
         Err((
             BusErrorCode::Io,
             "timed out waiting for authenticated kleya/core/1 session".into(),
@@ -833,13 +853,16 @@ impl DaemonCoreHandler {
     /// Greet the held connections that can be the Node of `binding`, one after another.
     ///
     /// A request that knows the endpoint takes no other connection. An enrollment takes every one
-    /// except those of Nodes that another request wants at this moment.
+    /// except those of Nodes that another request wants at this moment. No greeting begins after
+    /// `deadline`: a peer that is silent on one connection after another would keep the request,
+    /// and all that wait for it, for ever.
     async fn try_greet_held_dials(
         &self,
         binding: &mut HostBinding,
         call: &CoreCall<'_>,
         bpath: &Path,
         router: &Arc<BusRouter>,
+        deadline: Instant,
     ) -> CoreRpcResult<Option<Greeted>> {
         let pinned = endpoint_of(binding.node_endpoint.as_ref())?;
         // The endpoint whose turn this request has.
@@ -850,7 +873,7 @@ impl DaemonCoreHandler {
         };
         let mut places: Places<()> = Places::new(Instant::now());
 
-        loop {
+        while Instant::now() < deadline {
             let next_conn = {
                 let now = Instant::now();
                 let mut held = self.runtime.held();
@@ -874,6 +897,7 @@ impl DaemonCoreHandler {
                 return Ok(Some(session));
             }
         }
+        Ok(None)
     }
 
     /// Run the controller side of the handshake on `conn`. `Ok(None)` means that the peer is not

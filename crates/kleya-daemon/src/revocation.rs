@@ -149,6 +149,7 @@ impl DaemonCoreHandler {
         router: &Arc<BusRouter>,
     ) -> CoreRpcResult<RemoteCoreAnswer> {
         let turns = &self.runtime.turns;
+        let _wish = turns.wish(endpoint_of(call.binding.node_endpoint.as_ref())?);
         let _handle_turn = turns.handle(&call.binding).await;
         let pinned = self.revoked_record(&call.binding, path)?.node_endpoint;
         let _endpoint_turn = turns.endpoint(endpoint_of(pinned.as_ref())?).await;
