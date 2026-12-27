@@ -303,3 +303,24 @@ async fn a_worker_has_a_minute_to_answer() {
     assert!(is_waited_for(Duration::from_millis(limit)).await);
     assert!(!is_waited_for(Duration::from_millis(limit + 1)).await);
 }
+
+/// The clock runs on by itself while `init` has nothing to do but wait for the process.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_never_answers_is_given_up() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let silent = tmp.path().join("kleya-spaced");
+    fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&silent, fs::Permissions::from_mode(0o700)).unwrap();
+    let (config, _) = space("alpha");
+    let root = HybridSigningKeyPair::generate().unwrap();
+    let request = WorkerRequest::InitCheck {
+        config: Box::new(config),
+        subkeys: Box::new(first_keys((&root, &[0x42; 32]))),
+    };
+    let begun = std::time::Instant::now();
+    let late = ask(&silent, &request, &CancellationToken::new()).await;
+    let late = late.unwrap_err().to_string();
+    assert!(late.contains("no answer within 60 s"), "{late}");
+    assert!(begun.elapsed() < Duration::from_secs(20));
+}
