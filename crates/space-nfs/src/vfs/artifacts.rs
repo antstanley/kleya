@@ -117,14 +117,14 @@ impl SpaceVfs {
     }
 
     /// Whether macOS keeps the attributes of another file in this one. `false` if its content is
-    /// not here by `until`.
+    /// not here by `until`, and for an empty file: that has no attributes, and can be a user's own.
     async fn holds_attributes(&self, ino: u64, name: &str, until: Instant) -> bool {
         if !has_attribute_name(name) {
             return false;
         }
         // Content that is here is read even when the time is over.
         let head = timeout_at(until, self.read(ino, 0, ATTRIBUTE_FILE_HEAD_BYTES)).await;
-        matches!(head, Ok(Ok(head)) if is_attribute_file(name, &head.data))
+        matches!(head, Ok(Ok(head)) if !head.data.is_empty() && is_attribute_file(name, &head.data))
     }
 
     /// List files in `artifacts/` from the first one after the key `after`, without those in which

@@ -240,12 +240,14 @@ async fn attributes_that_macos_keeps_in_files_are_no_artifacts() {
     }
     // The user's own, whatever the name says.
     create(&vfs, "ws/main/new/._mine").await;
+    create_with(&vfs, "ws/main/new/._marker", b"").await;
     create_with(&vfs, "ws/main/new/magic", ATTRIBUTES).await;
     rename(&vfs, "ws/main/new", "artifacts/v1").unwrap();
     // Nor does one that is written directly look like an artifact that somebody forgot to publish.
     create_with(&vfs, "artifacts/._v1", ATTRIBUTES).await;
     create_with(&vfs, "artifacts/._empty", b"").await;
-    let expected = ["v1/._dir/b", "v1/._mine", "v1/a", "v1/magic"].map(published);
+    let v1 = ["v1/._dir/b", "v1/._marker", "v1/._mine", "v1/a", "v1/magic"].map(published);
+    let expected = [vec![unpublished("._empty")], v1.into()].concat();
     assert_eq!(listed(&vfs).await, expected);
     // A program can read it like any other file.
     let read = vfs.read(ino(&vfs, "artifacts/v1/._a"), 0, 4).await.unwrap();
