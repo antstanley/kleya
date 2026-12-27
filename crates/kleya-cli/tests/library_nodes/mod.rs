@@ -246,17 +246,17 @@ fn a_node_that_does_not_answer(kleya: Kleya<'_>, home: &Path) {
     assert_eq!(run(kleya, &["status", "--node", "studio"]).0, 0);
 
     // A Node that fails does not keep the next one from being changed. This one is not enrolled.
-    let file = bindings.join(format!("{UPDATED_NODE}.json"));
-    let mut binding: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    for field in ["node_endpoint", "node_pqc", "pairing_key"] {
-        binding[field] = Value::Null;
-    }
-    binding["state"] = "pending".into();
-    fs::write(&file, binding.to_string()).unwrap();
+    let store = kleya_cli::bindings::BindingStore::open_at(bindings.clone()).unwrap();
+    let mut binding = store.resolve(UPDATED_NODE).unwrap().unwrap();
+    binding.state = kleya_ipc::HostBindingState::Pending;
+    binding.node_endpoint = None;
+    (binding.node_pqc, binding.pairing_key) = (None, None);
+    store.save(&binding, None).unwrap();
     let detach = ["detach", "--node", UPDATED_NODE, "--node", "studio"];
     let (code, out, err) = run(kleya, &detach);
     assert_eq!(code, 2, "{err}");
     let rows: Vec<_> = out.lines().map(|row| columns(row)[..2].to_vec()).collect();
+    assert!(rows.len() > 1, "{out}{err}");
     assert_eq!(rows[..2], [[UPDATED_NODE, "failed"], ["studio", "changed"]]);
-    fs::remove_file(file).unwrap();
+    fs::remove_file(bindings.join(format!("{UPDATED_NODE}.json"))).unwrap();
 }
