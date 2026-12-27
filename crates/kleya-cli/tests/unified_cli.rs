@@ -948,6 +948,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     let node_ep_hex = node_id.endpoint_id().to_string();
     let work_dir = tmp.path().join("work");
     fs::create_dir_all(&work_dir).unwrap();
+    let routers = [Arc::clone(&ctrl_router), Arc::clone(&node_router)];
 
     tokio::task::spawn_blocking(move || {
         let run_cli = |extra_env: &[(&str, &str)], args: &[&str], stdin_data: Option<&[u8]>| {
@@ -1169,6 +1170,14 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         assert!(said.contains("working directory is missing"), "{said}");
         // Without the reason, it would wait 30 seconds for the streams.
         assert!(asked.elapsed() < Duration::from_secs(15), "{said}");
+        // `kleya` has only left, and that ends the session on both hosts.
+        for router in &routers {
+            let left = std::time::Instant::now();
+            while router.active_session_count() > 0 {
+                assert!(left.elapsed() < Duration::from_secs(10), "a session is left");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         configure(r#"{"version":1,"env":{"MESH_TAG":"pqc-verified"}}"#);
 
         // 8. `kleya node apply` executes script + commands, draining step stdout/stderr before Drained.
