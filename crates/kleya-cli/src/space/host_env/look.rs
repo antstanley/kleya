@@ -180,32 +180,34 @@ async fn in_time<T>(looking: impl Future<Output = T>, late: impl FnOnce() -> T) 
     done.unwrap_or_else(|_| late())
 }
 
-/// Programs called `name` in the directories of `PATH`, in their order. Fails with the directory
-/// from which none may be started, because another host can have put one there.
-fn programs(name: &str, path: &OsStr, spaces: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let mut found = Vec::new();
+/// The programs of one name in the directories of `PATH`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Programs {
+    /// Those that may be started, in their order.
+    trusted: Vec<PathBuf>,
+    /// One that may not, because another host can have put it there.
+    refused: Option<PathBuf>,
+}
+
+/// Find the programs called `name`. A relative directory of `path` is one below `current`, and
+/// `spaces` are where Spaces are mounted.
+fn programs(name: &str, path: &OsStr, current: &Path, spaces: &[PathBuf]) -> Programs {
+    let mut found = Programs::default();
+    let in_space = |path: &Path| spaces.iter().any(|mount| mounts::is_below(path, mount));
     for dir in std::env::split_paths(path) {
-        let program = dir.join(name);
-        // Without a look at a file in a mount, whose daemon may be gone.
-        let in_space = |path: &Path| spaces.iter().any(|mount| mounts::is_below(path, mount));
-        let is_hostile = !dir.is_absolute() || in_space(&dir);
-        if !is_hostile && !is_program(&program) {
+        let program = current.join(&dir).join(name);
+        if !is_program(&program) {
             continue;
         }
-        let real = if is_hostile {
-            None
+        let real = std::fs::canonicalize(&program);
+        let is_trusted = dir.is_absolute() && real.is_ok_and(|real| !in_space(&real));
+        if is_trusted {
+            found.trusted.push(program);
         } else {
-            std::fs::canonicalize(&program).ok()
-        };
-        if real.is_none_or(|real| in_space(&real)) {
-            return Err(format!(
-                "PATH has the directory '{}', in which another host can put a program",
-                dir.display()
-            ));
+            found.refused = Some(program);
         }
-        found.push(program);
     }
-    Ok(found)
+    found
 }
 
 fn is_program(path: &Path) -> bool {
@@ -278,10 +280,12 @@ impl Look {
     async fn look(self, wanted: BTreeSet<HostFilesTool>, host: PathBuf) -> Seen {
         let this = Arc::new(self);
         let path = this.variable("PATH").cloned().unwrap_or_default();
+        let (current, mountpoint) = (this.start.clone(), this.mountpoint.clone());
         let found = on_thread(move || {
             // Without a list of the mounts nothing is known to be safe.
-            let spaces = mounts::of_spaces().map_err(|err| err.to_string())?;
-            let find = |name: &str| programs(name, &path, &spaces);
+            let mut spaces = mounts::of_spaces().map_err(|err| err.to_string())?;
+            spaces.push(mountpoint);
+            let find = |name: &str| programs(name, &path, &current, &spaces);
             Ok::<_, String>([find("git"), find("jj"), find("uv")])
         });
         let [git, jj, uv] = match found.await {
@@ -308,14 +312,18 @@ impl Look {
             .unwrap_or_else(|err| Seen::doubt(&err.to_string()))
     }
 
-    async fn versions(&self, programs: Result<Vec<PathBuf>, String>) -> Finding {
-        let programs = match programs {
-            Ok(programs) if programs.is_empty() => return Finding::Choice,
-            Ok(programs) => programs,
-            Err(why) => return Finding::Doubt(why),
-        };
+    async fn versions(&self, programs: Programs) -> Finding {
+        if let Some(refused) = programs.refused {
+            return Finding::Doubt(format!(
+                "PATH has '{}', which another host can have put there",
+                refused.display()
+            ));
+        }
+        if programs.trusted.is_empty() {
+            return Finding::Choice;
+        }
         let mut versions = Vec::new();
-        for program in programs {
+        for program in programs.trusted {
             let mut command = Command::new(&program);
             command.arg("--version").current_dir(NEUTRAL_DIR);
             let answer = output_of(&mut command, VERSION_BYTES_MAX).await;
@@ -329,11 +337,7 @@ impl Look {
     ///
     /// The file `.git` of the workspace is not used. Another host can have written it, and it could
     /// name a repository whose settings start a program.
-    async fn tracked(
-        &self,
-        git: Result<Vec<PathBuf>, String>,
-        jj: Result<Vec<PathBuf>, String>,
-    ) -> Result<Vec<PathBuf>, String> {
+    async fn tracked(&self, git: Programs, jj: Programs) -> Result<Vec<PathBuf>, String> {
         let root = self.root();
         let worktree = self.mountpoint.join("repo/.git/worktrees");
         let worktree = worktree.join(self.workspace.as_str());
@@ -343,12 +347,15 @@ impl Look {
             move || (worktree.is_dir(), jj_dir.is_dir())
         });
         let (name, found) = match kinds.await.map_err(|err| err.to_string())? {
-            (true, _) => ("git", git?),
-            (false, true) => ("jj", jj?),
+            (true, _) => ("git", git),
+            (false, true) => ("jj", jj),
             (false, false) => return Ok(Vec::new()),
         };
         let unknown = |why: &str| format!("{name} does not list the files of the project: {why}");
-        let program = found.first().ok_or_else(|| unknown("it is not in PATH"))?;
+        let program = found
+            .trusted
+            .first()
+            .ok_or_else(|| unknown("it is not in PATH"))?;
         let mut command = self.list_with(program, (name == "git").then_some(&*worktree));
         let list = output_of(&mut command, LIST_BYTES_MAX).await;
         let list = list.map_err(|err| unknown(&err.to_string()))?;

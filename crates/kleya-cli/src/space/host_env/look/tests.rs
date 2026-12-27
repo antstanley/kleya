@@ -273,25 +273,57 @@ fn no_program_comes_from_a_place_that_another_host_can_write() {
     let spaces = [mount.clone()];
     let find = |dirs: &[&Path]| {
         let path = std::env::join_paths(dirs).unwrap();
-        programs("uv", &path, &spaces)
+        programs("uv", &path, &host.root, &spaces)
+    };
+    let trusted = |dir: &Path| Programs {
+        trusted: vec![dir.join("uv")],
+        refused: None,
     };
     let bin = host.home.join("bin");
-    assert_eq!(find(&[&bin, Path::new("/none")]).unwrap(), [bin.join("uv")]);
-    assert!(find(&[]).is_err(), "an empty one is the current directory");
+    let hostile = [Path::new("."), Path::new("bin"), &host.root.join("bin")];
+    // Without a program in it, no directory matters.
+    for dir in hostile {
+        assert_eq!(find(&[dir, &bin, Path::new("/none")]), trusted(&bin));
+    }
     script(&host.root.join("bin/uv"), "echo uv 9.0.0");
-    for hostile in [Path::new("."), Path::new("bin"), &host.root.join("bin")] {
-        let why = find(&[&bin, hostile]).unwrap_err();
-        assert!(why.contains("another host can put a program"), "{why}");
+    script(&host.root.join("uv"), "echo uv 9.0.0");
+    // An empty one is the current directory.
+    for dir in hostile.into_iter().chain([Path::new("")]) {
+        let found = find(&[dir, &bin]);
+        assert_eq!(found.trusted, [bin.join("uv")]);
+        assert!(found.refused.is_some_and(|uv| uv.starts_with(&host.root)));
     }
     // A link that leads there.
     let linked = host.home.join("linked");
     fs::create_dir(&linked).unwrap();
     symlink(host.root.join("bin/uv"), linked.join("uv")).unwrap();
-    assert!(find(&[&linked]).is_err());
+    assert_eq!(find(&[&linked]).refused, Some(linked.join("uv")));
     // What cannot be started is no program.
     put(&host.home.join("plain/uv"), "");
-    let none: Vec<PathBuf> = Vec::new();
-    assert_eq!(find(&[&host.home.join("plain")]).unwrap(), none);
+    assert_eq!(find(&[&host.home.join("plain")]), Programs::default());
+}
+
+/// As with an activated environment of the project.
+#[tokio::test]
+async fn a_program_of_the_project_leaves_only_uv_alone() {
+    let mut host = Host::new();
+    host.track("pyproject.toml", "");
+    let bin = host.look.mountpoint.join("bin");
+    let path = host.look.variables[OsStr::new("PATH")].clone();
+    let dirs = [bin.clone()]
+        .into_iter()
+        .chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(dirs).unwrap();
+    host.look.variables.insert("PATH".into(), path);
+    script(&bin.join("git"), "exit 1");
+    assert_eq!(host.both().await, (Finding::Free, Finding::Free));
+    script(&bin.join("uv"), "echo uv 0.14.0");
+    let (pnpm, uv) = host.both().await;
+    assert_eq!(pnpm, Finding::Free);
+    assert!(
+        is_doubt(&uv, "which another host can have put there"),
+        "{uv:?}"
+    );
 }
 
 #[tokio::test]
@@ -380,12 +412,12 @@ async fn a_program_that_prints_too_much_is_not_read_to_the_end() {
 #[tokio::test]
 async fn nothing_is_looked_at_without_a_tool_to_set_up() {
     let mut host = Host::new();
-    // Every program that is started would fail the look.
-    host.look.variables.insert("PATH".into(), "relative".into());
+    // Without one that lists the files, a look has a doubt.
+    host.look.variables.insert("PATH".into(), "/none".into());
     let seen = host.look.clone().start(BTreeSet::new(), "/x").await;
     assert_eq!((seen.pnpm, seen.uv), (Finding::Choice, Finding::Choice));
     assert!(is_doubt(
         &host.both().await.0,
-        "PATH has the directory 'relative'"
+        "git does not list the files"
     ));
 }
