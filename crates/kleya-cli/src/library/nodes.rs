@@ -6,9 +6,9 @@ use crate::{
     bus::{resolve_runtime_paths, KleyadBus},
     clap_args::{Cli, LibraryChangeArgs},
     envelope,
+    interrupt::wait_or_cancel,
     node::{
-        open_verified_node_session, random_digest, read_frame_cancellable,
-        resolve_binding_for_handle,
+        open_verified_node_session, random_digest, read_node_frame, resolve_binding_for_handle,
     },
     output,
 };
@@ -92,13 +92,8 @@ struct Message {
 }
 
 /// Ask a Node about its Library.
-async fn ask(
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    message: Message,
-    cancel: &CancellationToken,
-) -> Result<LibraryReport> {
-    let (mut bus, session, mut control) = open_verified_node_session(cfg, binding, cancel).await?;
+async fn ask(cfg: &ParsedConfig, binding: &HostBinding, message: Message) -> Result<LibraryReport> {
+    let (mut bus, session, mut control) = open_verified_node_session(cfg, binding).await?;
     let start = NodeFrame::Start {
         id: random_digest()?.as_str().to_owned(),
         request: message.request,
@@ -114,7 +109,7 @@ async fn ask(
         }
         Ok::<_, Error>(())
     };
-    let reading = read_frame_cancellable(&mut control, cancel);
+    let reading = read_node_frame(&mut control);
     let answer = {
         tokio::pin!(sending, reading);
         // A Node that refuses the bundle answers before it has read all of it.
@@ -152,13 +147,13 @@ async fn ask_within(
     limit: Duration,
     cancel: &CancellationToken,
 ) -> Result<LibraryReport> {
-    let report = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        report = tokio::time::timeout(limit, ask(cfg, binding, message, cancel)) => report,
-    };
     let late = |_| failure(format!("no answer within {} s", limit.as_secs()));
-    let report = report.map_err(late)??;
+    let work = async {
+        tokio::time::timeout(limit, ask(cfg, binding, message))
+            .await
+            .map_err(late)?
+    };
+    let report = wait_or_cancel(&binding.host_id, cancel, work).await?;
     if !asked.is_answered_by(&report) {
         return Err(failure(
             "kleya-noded sent a report that does not fit the request".into(),

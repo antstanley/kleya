@@ -914,6 +914,8 @@ impl SpaceDaemon {
             // It has ended, or was never here.
             SpaceState::Suspended(_) | SpaceState::Detached => None,
         };
+        let manifest_missing =
+            matches!(&state.space, SpaceState::Attached(space) if space.manifest_missing);
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -927,6 +929,7 @@ impl SpaceDaemon {
             grant,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            manifest_missing,
         })
     }
 
@@ -948,6 +951,7 @@ impl SpaceDaemon {
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            manifest_missing: false,
         })
     }
 

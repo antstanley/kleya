@@ -123,7 +123,7 @@ pub async fn run_space(
                 space_cfg.space_name,
                 mp.display()
             ))?;
-            status::warn_of_ended_mounts(&space_cfg.space_name).await;
+            status::warn_after_mount(&space_cfg.space_name).await;
             Ok(0)
         }
         SpaceCommand::Unmount {
@@ -731,11 +731,14 @@ async fn ask_node(
     frame: CoreFrame,
     cancel: &CancellationToken,
 ) -> Result<CoreFrame> {
-    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    let ask = async {
+        let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+        bus.remote_core(binding.clone(), frame).await
+    };
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::UserAborted),
-        reply = bus.remote_core(binding.clone(), frame) => reply,
+        reply = ask => reply,
     }
 }
 

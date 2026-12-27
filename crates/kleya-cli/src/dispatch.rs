@@ -89,9 +89,11 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                 verbose: cli.verbose,
                 log_format: cli.log_format,
             };
-            crate::node::run_node(action, &cli_ctx, &cfg, &cancel).await
+            Box::pin(crate::node::run_node(action, &cli_ctx, &cfg, &cancel)).await
         }
-        Cmd::Space { action } => crate::space::run_space(action, &cfg, &cancel).await,
+        Cmd::Space { action } => {
+            crate::space::run_space(action.with_config_file(cli.config), &cfg, &cancel).await
+        }
         Cmd::Library { ref action } => crate::library::run(action, &cli, &cfg, &cancel).await,
         Cmd::Config { .. } | Cmd::Completions(_) => Ok(0),
     }
