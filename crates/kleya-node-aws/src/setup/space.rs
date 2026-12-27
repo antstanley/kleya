@@ -103,6 +103,15 @@ pub enum Setting {
 }
 
 impl Setting {
+    const ALL: [Self; 6] = [
+        Self::PublicAccess,
+        Self::Ownership,
+        Self::TlsOnly,
+        Self::Encryption,
+        Self::Versioning,
+        Self::Lifecycle,
+    ];
+
     const fn change(self) -> &'static str {
         match self {
             Self::PublicAccess => "block all public access",
@@ -384,6 +393,23 @@ pub(super) fn judge_bucket(
     };
     verdict.detail = format!("in {}: {}{note}", bucket.region, verdict.detail);
     Ok(verdict)
+}
+
+/// Whether the update `now` of a bucket is all or a part of the update `shown`. Another setup, or
+/// this one before S3 was busy, may have written the other settings.
+pub(super) fn is_rest(shown: &Verdict, now: &Verdict) -> bool {
+    let changes =
+        |verdict: &Verdict| Setting::ALL.map(|setting| verdict.detail.contains(setting.change()));
+    // What is left without the changes: the region, and the note on statements of others.
+    let around = |verdict: &Verdict| {
+        let all = Setting::ALL.iter();
+        let text = all.fold(verdict.detail.clone(), |text, setting| {
+            text.replace(setting.change(), "")
+        });
+        text.replace(", ", "")
+    };
+    let mut both = changes(shown).into_iter().zip(changes(now));
+    both.all(|(shown, now)| shown || !now) && around(shown) == around(now)
 }
 
 /// The command that hands a bucket over. It adds the tags and leaves others in place.

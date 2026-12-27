@@ -537,13 +537,26 @@ pub fn compare((component, shown): &Planned, fresh: &[Planned]) -> Now {
             Now::Changed(format!("the alias is on {}", now.detail))
         }
         SetupAction::Keep => Now::Done,
-        // What a new resource will be does not depend on what was read.
-        SetupAction::Create if shown.action == SetupAction::Create => Now::Act,
+        // What a new resource will be does not depend on what was read. Only the bucket from
+        // elsewhere that an access is to can have changed, or even its owner.
+        SetupAction::Create
+            if shown.action == SetupAction::Create
+                && !matches!(component, Component::SpaceAccess(_)) =>
+        {
+            Now::Act
+        }
         // To make the profile was to add its role as well, and to make the bucket was to
         // configure it. That is all that is left.
         SetupAction::Update
             if shown.action == SetupAction::Create
                 && matches!(component, Component::NodeProfile | Component::SpaceBucket) =>
+        {
+            Now::Act
+        }
+        SetupAction::Update
+            if shown.action == SetupAction::Update
+                && *component == Component::SpaceBucket
+                && space::is_rest(shown, now) =>
         {
             Now::Act
         }

@@ -30,6 +30,9 @@ pub const KMS_KEYS_MAX: usize = 100_000;
 pub const MULTIPART_ABORT_DAYS: i32 = 7;
 /// Days for which an object of a Space can be restored after something replaced or deleted it.
 pub const SPACE_VERSION_DAYS: i32 = 14;
+/// Minutes that S3 can take to turn versioning on everywhere. Until then it can answer `404` for
+/// an object that was just written.
+pub const VERSIONING_PROPAGATION_MINUTES: u32 = 15;
 /// Most characters without white space that IAM allows in all inline policies of a role.
 pub const ROLE_INLINE_POLICY_CHARS_MAX: usize = 10_240;
 
