@@ -1,10 +1,19 @@
 //! Typed, validated view of [`Config`] — the form commands receive after load.
 
-use crate::config::{CapabilitiesCfg, Config, ProviderConfigMap};
-use crate::error::Result;
+use crate::config::{CapabilitiesCfg, Config, ProviderConfigMap, SpacesCfg};
+use crate::error::{Error, Result};
 use crate::model::primitives::{CapabilityName, PluginName};
 use crate::sources::SessionSources;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Where the configuration wants the local store of one Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreDirSetting {
+    /// The directory that has a directory for the Space, with `~/` expanded.
+    pub dir: PathBuf,
+    /// The key that says so: `spaces.store_dir` or `spaces.<name>.store_dir`.
+    pub key: String,
+}
 
 /// Validated, parsed configuration view. Construct via [`Config::parse`].
 #[derive(Debug, Clone)]
@@ -19,6 +28,10 @@ pub struct ParsedConfig {
     pub bin_dir: Option<PathBuf>,
     /// Raw capability configuration block.
     pub capabilities: CapabilitiesCfg,
+    /// Where the local stores of Spaces should be.
+    pub spaces: SpacesCfg,
+    /// The file that this was read from, for messages. `None` if there is none.
+    pub file: Option<PathBuf>,
     /// Validated operator session credential bindings.
     pub credentials: SessionSources,
     /// Opaque per-plugin configuration tables keyed by validated [`PluginName`].
@@ -45,6 +58,8 @@ impl Config {
             auto_install: self.capabilities.auto_install,
             bin_dir,
             capabilities: self.capabilities,
+            spaces: self.spaces,
+            file: None,
             credentials: self.credentials,
             providers: self.providers,
             raw,
@@ -53,6 +68,21 @@ impl Config {
 }
 
 impl ParsedConfig {
+    /// The setting for the local store of `space`, or `None` without one.
+    pub fn store_dir_of(&self, space: &str) -> Result<Option<StoreDirSetting>> {
+        let own = self.spaces.by_name.get(space);
+        let own = own.and_then(|space| space.store_dir.as_deref());
+        let (raw, key) = match (own, self.spaces.store_dir.as_deref()) {
+            (Some(own), _) => (own, format!("spaces.{space}.store_dir")),
+            (None, Some(all)) => (all, "spaces.store_dir".to_owned()),
+            (None, None) => return Ok(None),
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dir = expand_store_dir(raw, home.as_deref(), &key)?;
+        assert!(dir.is_absolute());
+        Ok(Some(StoreDirSetting { dir, key }))
+    }
+
     /// Return the JSON object configured under `[providers.<name>]`, or `{}` if absent.
     #[must_use]
     pub fn provider_config(&self, provider: &PluginName) -> serde_json::Value {
@@ -61,6 +91,19 @@ impl ParsedConfig {
             |m| serde_json::Value::Object(m.clone()),
         )
     }
+}
+
+/// Expand a leading `~/` of a `store_dir`. Unlike `bin_dir`, it is refused without a home
+/// directory, because a store must never be begun at a place that nobody has named.
+fn expand_store_dir(raw: &str, home: Option<&Path>, key: &str) -> Result<PathBuf> {
+    let Some(rest) = raw.strip_prefix("~/") else {
+        return Ok(PathBuf::from(raw));
+    };
+    let home = home.filter(|home| home.is_absolute());
+    let home = home.ok_or_else(|| Error::ConfigInvalid {
+        reason: format!("{key} begins with '~/', and HOME is not set to an absolute path"),
+    })?;
+    Ok(home.join(rest.trim_start_matches('/')))
 }
 
 /// Expand a leading `~/` against `$HOME`. A bare `~` and unset `$HOME` are left as-is.
@@ -88,6 +131,47 @@ mod tests {
         assert!(p.bin_dir.is_none());
         let aws = PluginName::new("aws").unwrap();
         assert_eq!(p.provider_config(&aws), serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_setting_of_a_space_comes_first() {
+        let read = |text: &str| {
+            serde_json::from_str::<Config>(text)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let both = read(r#"{"spaces":{"store_dir":"/all","docs":{"store_dir":"/own"},"a":{}}}"#);
+        let named = |cfg: &ParsedConfig, space: &str| {
+            let setting = cfg.store_dir_of(space).unwrap();
+            setting.map(|it| (it.dir.display().to_string(), it.key))
+        };
+        let of = |dir: &str, key: &str| Some((dir.to_owned(), key.to_owned()));
+        assert_eq!(named(&both, "docs"), of("/own", "spaces.docs.store_dir"));
+        for other in ["a", "work", "default"] {
+            assert_eq!(named(&both, other), of("/all", "spaces.store_dir"));
+        }
+        let one = read(r#"{"spaces":{"default":{"store_dir":"/own"}}}"#);
+        assert_eq!(
+            named(&one, "default"),
+            of("/own", "spaces.default.store_dir")
+        );
+        assert_eq!(named(&one, "work"), None);
+        assert_eq!(named(&read("{}"), "work"), None);
+    }
+
+    #[test]
+    fn a_store_dir_below_home_needs_one() {
+        let expand = |raw, home: Option<&str>| {
+            expand_store_dir(raw, home.map(Path::new), "spaces.store_dir").ok()
+        };
+        let at = |path: &str| Some(PathBuf::from(path));
+        assert_eq!(expand("~/x", Some("/home/a")), at("/home/a/x"));
+        assert_eq!(expand("~//x", Some("/home/a")), at("/home/a/x"));
+        assert_eq!(expand("/x", None), at("/x"));
+        for home in [None, Some(""), Some("relative")] {
+            assert_eq!(expand("~/x", home), None);
+        }
     }
 
     #[test]

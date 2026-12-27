@@ -62,7 +62,13 @@ With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs
 
 ### Revision mismatch between `kleya` and `kleya-noded` (exit `74`)
 
-`kleya` verifies that `kleyad` and `kleya-noded` on the paired Node match its build revision before running Node operations. The error names both revisions. After updating or rebuilding `kleya`, push the matching binaries:
+`kleya` verifies that `kleyad` and `kleya-noded` on the paired Node match its build revision before running Node operations. The error names both revisions, also with a Node of v0.1.0-rc.8:
+
+```text
+kleya-noded on i-0123456789abcdef0 runs revision 6f5e4d3c2b1a and this kleya is 0a1b2c3d4e5f; run: kleya node update i-0123456789abcdef0
+```
+
+`kleya launch` pairs with such a Node and then ends with this error instead of waiting for it. If the local `kleyad` still runs another revision, for example because it was busy during `kleya update`, the launch asks for `kleya daemon stop` before it starts a Node. The Node keeps running. Older releases of `kleya` say `io: unexpected end of file` instead. After updating or rebuilding `kleya`, push the matching binaries:
 
 ```bash
 kleya node update <HANDLE>
@@ -165,7 +171,19 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
 - **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** The instance started but did not reach `running` in time. Look at it with `kleya list`, and terminate it if you do not want to wait. A lack of capacity has its [own exit code](#no-capacity-exit-71-or-quota-reached-exit-72).
-- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init` ended without errors and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+- **Exit `8` (`CloudInitFailed`):** The EC2 instance runs, but its bootstrap failed or did not end within 15 minutes. stderr has the reason:
+  - `the Node is not ready: ...` comes from the Node. Read the log of its bootstrap with the command that `kleya` prints, `kleya node exec <HANDLE> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`. `cloud-init failed in stage ...` does not pass by itself: fix the cause, terminate the Node and launch another. `SSH is not off: ...` means that `kleya-noded` refuses to work beside an SSH server.
+  - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either.
+
+  Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+
+### `Node '...' did not answer within 30 s` (exit `74`)
+
+`kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
+
+### A Node is missing from `kleya list`
+
+`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.
 
 ### LAN / loopback peer dialing
 
@@ -236,6 +254,12 @@ fuser -vm ~/space/work    # Linux
 ```
 
 `--force` unmounts anyway. What the system has not written back by then is lost. Everything else is stored or [kept on this host](spaces.md#what-stays-on-a-host).
+
+### `kleya-spaced for '...' cannot start` or `did not start within 5s`
+
+The first message ends with the reason that `kleya-spaced` itself has given, for example a file that it may not open. Correct that and repeat the command.
+
+The second one says `kleya-spaced is already running` if another `kleya-spaced` still has the Space but does not answer. Usually it is about to end after an unmount, and `kleya` has waited for it for five seconds. Repeat the command. If the message stays, look for the process with `pgrep -fl kleya-spaced`.
 
 ### `name each workspace that the node may change with --ws`
 
@@ -494,6 +518,43 @@ The encrypted local store of the Space on this host is damaged, was made by anot
 
 - To keep the edits for later, for example until you have the matching version or the earlier Space's configuration again, move the directory named in the message away and mount the Space again. They can be read only with the keys of the Space they belong to.
 - If you do not need them, run `kleya space unmount <NAME> --discard` and mount the Space again.
+
+### `the local store of space '...' is not where the configuration says`
+
+[`store_dir`](spaces.md#put-the-local-store-on-another-disk) was added, changed or removed, or this command has read another configuration file. The store exists at another place, and Kleya does not begin a second one. Nothing was mounted or changed. The message has both places and the file. If the Space was mounted already, the message says that it stays mounted, and only its grant is renewed.
+
+- To go on with the store where it is, set `store_dir` to the directory that the last line of the message names.
+- To move it to the place that the configuration names, run the command that the message shows, `kleya space store move <NAME>`. If the Space is mounted, unmount it first with `kleya space unmount <NAME> --offline`. Every edit [moves with the store](spaces.md#put-the-local-store-on-another-disk).
+
+### `the local store of space '...' is at '...', which is not there`
+
+The disk with the local store is not connected, not mounted or has another path. The store may have edits that are stored nowhere else, so Kleya creates no new one.
+
+- Connect the disk and repeat the command.
+- If the disk has another path now, set [`store_dir`](spaces.md#put-the-local-store-on-another-disk) to the directory on it that has the directory of the Space.
+- If the disk is lost, `kleya space unmount <NAME> --discard` gives the store up. If `store_dir` still names that disk, change it before you mount again.
+
+If the message says that the Space `is about to go on with the local store of an earlier version`, a mount was interrupted while Kleya began to use that store. Connect its disk and repeat the command.
+
+If the message says `not there as it was made`, something else is at that path, or its owner or mode was changed. It gives the reason.
+
+### `an earlier version of Kleya has kept data of space '...'`
+
+Earlier versions kept the local store below `XDG_STATE_HOME` if that variable was set. Kleya no longer does. Add the line that the message shows to your configuration and repeat the command. Kleya goes on with that store and copies nothing.
+
+If the message says that the directory in `XDG_STATE_HOME` does not exist, connect its disk. If you never kept a Space there, run the command that the message shows, which goes on without the variable.
+
+### A Space has two local stores
+
+An earlier version of Kleya made a second store, or somebody has copied one. Both may have edits, so Kleya uses neither until only one is left. Follow the steps in the message. They set one store aside, bring the other into the bucket, and go on with the first, some of them with `kleya space store move`. Do not delete either.
+
+### A directory cannot be used for the local store
+
+- **It does not exist.** Kleya does not create the directory that `store_dir` names. Check the path and the disk, and create it.
+- **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
+- **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
+- **It is in the place of a local store.** The directory belongs to the store of another Space, which would delete yours with its own. Name one beside it.
+- **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
 
 ### `missing field 'key_id'` when attaching a Space
 

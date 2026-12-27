@@ -34,6 +34,7 @@ use std::{
 
 mod display_text;
 mod handles;
+mod launch_progress;
 mod on_terminal;
 mod space_exec;
 mod space_quarantine;
@@ -277,6 +278,8 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 grant: None,
                 stuck_mount: None,
                 lost_writes: None,
+                store_dir: None,
+                quarantines: None,
                 manifest_missing: false,
             },
         )
@@ -2007,6 +2010,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
             node_answers(CoreFrame::Parked, "old-rev"),
             node_answers(CoreFrame::Ok, "old-rev"),
             node_fails(BusErrorCode::Io),
+            node_fails(BusErrorCode::NoAnswer),
             node_fails(BusErrorCode::Stale),
             node_answers(CoreFrame::Parked, new),
             node_answers(CoreFrame::Ok, new),
@@ -2020,6 +2024,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
     let kinds = [
         "park",
         "install-core",
+        "park",
         "park",
         "park",
         "park",

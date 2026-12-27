@@ -172,8 +172,10 @@ async fn dispatch_node_core_frame(frame: CoreFrame, services: NodeServices<'_>) 
             },
             _,
         ) => {
-            let kept = supervisor
-                .is_some_and(|sup| capability.as_str() == "spaces" && sup.has_store_of(&instance));
+            let kept = match supervisor.filter(|_| capability.as_str() == "spaces") {
+                Some(sup) => sup.has_store_of(&instance).await,
+                None => false,
+            };
             handle_capability_control(router, (&capability, &instance), &payload_b64, kept).await
         }
         (
@@ -855,8 +857,8 @@ impl DaemonCoreHandler {
             }
         }
         Err((
-            BusErrorCode::Io,
-            "timed out waiting for authenticated kleya/core/1 session".into(),
+            BusErrorCode::NoAnswer,
+            "no connection with the Node was reached in time".into(),
         ))
     }
 
@@ -1039,10 +1041,12 @@ pub(crate) fn endpoint_of(id: Option<&IrohEndpointId>) -> CoreRpcResult<Option<E
     parsed.map_err(|e| (BusErrorCode::Invalid, e.to_string()))
 }
 
-/// `io` if the Node cannot have acted on the request, `unauthorized` if it is not the bound Node.
+/// `unauthorized` if it is not the bound Node. With the other codes it cannot have acted on the
+/// request.
 fn handshake_error_code(failure: &HandshakeFailure) -> BusErrorCode {
     match failure {
-        HandshakeFailure::RevisionMismatch { .. } | HandshakeFailure::Lost(_) => BusErrorCode::Io,
+        HandshakeFailure::RevisionMismatch { .. } => BusErrorCode::RevisionMismatch,
+        HandshakeFailure::Lost(_) => BusErrorCode::Io,
         HandshakeFailure::Refused(_) => BusErrorCode::Unauthorized,
     }
 }

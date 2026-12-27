@@ -140,7 +140,7 @@ impl Disk {
 /// A store that is opened again after such a failure would go on with a page that the disk does
 /// not have, and be damaged by the next power failure. Pages that wait to be written stay.
 #[cfg(target_os = "linux")]
-fn forget_cached(file: &File) {
+pub(super) fn forget_cached(file: &File) {
     use nix::fcntl::{posix_fadvise, PosixFadviseAdvice::POSIX_FADV_DONTNEED};
     if let Err(error) = posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) {
         tracing::debug!(%error, "the database may be read from memory");
@@ -148,18 +148,25 @@ fn forget_cached(file: &File) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn forget_cached(_: &File) {}
+pub(super) const fn forget_cached(_: &File) {}
 
 fn sync_extent(path: &Path) -> io::Result<()> {
     let file = File::open(path)?;
     #[cfg(test)]
     let sync = power::begin_sync(path);
-    #[cfg(target_os = "macos")]
-    nix::unistd::fsync(&file)?;
-    #[cfg(not(target_os = "macos"))]
-    file.sync_all()?;
+    sync_file(&file)?;
     #[cfg(test)]
     sync.end();
+    Ok(())
+}
+
+/// Hand a file to the disk. It survives a power failure once the directory that has its name was
+/// synced with [`File::sync_all`].
+pub(super) fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    nix::unistd::fsync(file)?;
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()?;
     Ok(())
 }
 

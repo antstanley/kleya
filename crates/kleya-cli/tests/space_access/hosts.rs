@@ -3,6 +3,7 @@
 use super::{revoke, Bench, Machine, Out, ROTATE};
 use crate::bench::{finish, Member, DAY};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_cli::bus::LOCAL_REVISION;
 use kleya_core::{Blake3Digest, CapabilityName, IrohEndpointId as CoreEndpoint};
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
@@ -13,7 +14,7 @@ use node_core::NodeFrame;
 use serde_json::json;
 use space_core::model::{
     KeyId, LeaseMode, MountSupport, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
-    SpaceIpcResponse, SpaceName, WorkspaceName,
+    SpaceIpcResponse, SpaceName, StorePlaceState, WorkspaceName,
 };
 use space_core::ports::Clock as _;
 use std::{collections::BTreeMap, sync::Arc};
@@ -27,6 +28,37 @@ fn refused() -> SpaceIpcResponse {
 }
 
 /// Let the daemon of the Space on this host give `answer`.
+/// The answer of a daemon that has a store where the configuration wants it.
+pub fn ready_place(machine: &Machine) -> SpaceIpcResponse {
+    let place = machine.path(".config/kleya/spaces/alpha");
+    let place = place.display().to_string();
+    SpaceIpcResponse::StorePlace {
+        state: StorePlaceState::Ready,
+        store_dir: place.clone(),
+        configured_store_dir: place,
+        has_store: true,
+        was_recorded: true,
+        taken_over: false,
+        volume: None,
+    }
+}
+
+/// Answer to every request as the daemon of a Space that says that its store is in place.
+pub fn placing_daemon(machine: &Machine) -> tokio::task::JoinHandle<()> {
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let answer = ready_place(machine);
+    tokio::spawn(async move {
+        loop {
+            let mut stream = listener.accept().await;
+            let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(request, SpaceIpcRequest::UseStoreDir { .. }));
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    })
+}
+
 fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::JoinHandle<()> {
     let spaces = CapabilityName::new("spaces").unwrap();
     let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
@@ -79,7 +111,7 @@ pub fn said(answer: &SpaceIpcResponse) -> BusResponse {
 pub fn reply(frame: CoreFrame) -> BusResponse {
     BusResponse::RemoteCoreReply {
         frame,
-        node_revision: "rev".into(),
+        node_revision: LOCAL_REVISION.into(),
         binding: None,
     }
 }
@@ -182,6 +214,10 @@ async fn mount_with<F: std::future::Future<Output = ()>>(
         loop {
             let mut stream = listener.accept().await;
             let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { dir, .. } => {
+                    assert_eq!(dir, None);
+                    ready_place(machine)
+                }
                 SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
                 SpaceIpcRequest::AttachGrant {
                     grant,
@@ -284,6 +320,8 @@ async fn a_mount_without_a_manifest_says_so() {
                 grant: Some(Box::new(grant.clone())),
                 stuck_mount: None,
                 lost_writes: None,
+                store_dir: None,
+                quarantines: None,
                 manifest_missing,
             };
             let (out, _) = mount_with(&bench, &alice, 0, nothing, &status).await;
@@ -316,6 +354,8 @@ async fn a_status_without_a_manifest_does_not_propose_an_init_that_is_refused() 
         grant: Some(Box::new(grant)),
         stuck_mount: None,
         lost_writes: None,
+        store_dir: None,
+        quarantines: None,
         manifest_missing: true,
     };
     for has_changed_keys in [false, true] {
@@ -505,7 +545,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
             endpoint_id: CoreEndpoint::new("a".repeat(64)).unwrap(),
             pqc_digest: hex("4"),
             fingerprint: hex("5"),
-            revision: "rev".into(),
+            revision: LOCAL_REVISION.into(),
             relay_url: None,
             direct_addrs: Vec::new(),
         },
@@ -516,7 +556,7 @@ fn answer_launch(member: &Member, request: BusRequest) -> BusResponse {
             binding.state = HostBindingState::Paired;
             BusResponse::RemoteCoreReply {
                 frame: CoreFrame::Parked,
-                node_revision: "rev".into(),
+                node_revision: LOCAL_REVISION.into(),
                 binding: Some(binding),
             }
         }
@@ -548,15 +588,16 @@ async fn say_ready(streams: &PrivateUnixListener) {
     stream.read_exact(&mut token).await.unwrap();
     assert_eq!(token, [7; 32]);
     stream.write_all(&[0]).await.unwrap();
-    // Both have the same revision.
+    // Both have the same revision, and the Node speaks first.
+    let length = u8::try_from(LOCAL_REVISION.len()).unwrap();
+    stream.write_all(&[length]).await.unwrap();
+    stream.write_all(LOCAL_REVISION.as_bytes()).await.unwrap();
     let mut revision = vec![0; usize::from(stream.read_u8().await.unwrap())];
     stream.read_exact(&mut revision).await.unwrap();
-    let length = u8::try_from(revision.len()).unwrap();
-    stream.write_all(&[length]).await.unwrap();
-    stream.write_all(&revision).await.unwrap();
+    assert_eq!(revision, LOCAL_REVISION.as_bytes());
     let asked: NodeFrame = read_frame(&mut stream).await.unwrap();
     assert!(matches!(asked, NodeFrame::Check));
-    let ready = NodeFrame::Ready { ready: true };
+    let ready = NodeFrame::ready();
     write_frame(&mut stream, &ready).await.unwrap();
 }
 

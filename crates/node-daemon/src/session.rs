@@ -7,10 +7,13 @@ use crate::{
     storage::{JobInput, MachineStore},
     terminal, LOCAL_REVISION,
 };
-use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Error, Result};
+use kleya_core::{
+    limits::{NODE_REVISION_REFUSAL_SECONDS, REMOTE_REASON_CHARS_MAX},
+    Error, Result,
+};
 use kleya_ipc::{
-    claim_stream, write_frame, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
-    FrameReader, StreamDirection,
+    claim_stream, protocol::REVISION_BYTES_MAX, write_frame, BusClient, BusClientKind, BusHello,
+    BusRequest, BusResponse, FrameReader, StreamDirection,
 };
 use node_core::{
     blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
@@ -33,6 +36,7 @@ use tokio::{
 const MAX_STARTS_PER_SESSION: usize = 3;
 const MAX_BUFFERED_UNI_STREAMS: usize = 8;
 const REVISION_TIMEOUT: Duration = Duration::from_secs(15);
+const REVISION_REFUSAL_LIMIT: Duration = Duration::from_secs(NODE_REVISION_REFUSAL_SECONDS);
 const STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const REVISION_OVERRIDE_ENV: &str = "KLEYA_ALLOW_REVISION_MISMATCH";
 
@@ -54,22 +58,41 @@ impl ControlChannel {
 
     /// Exchange and verify the 1-byte length-prefixed ASCII build revision.
     ///
+    /// The Node speaks first: `kleya` sends one byte and then waits for this revision.
+    ///
     /// # Errors
     ///
     /// Returns an error if the remote revision is malformed or mismatches [`LOCAL_REVISION`]
     /// without `KLEYA_ALLOW_REVISION_MISMATCH=1`.
     pub async fn verify_revision(&mut self) -> Result<()> {
+        let allow_mismatch = std::env::var_os(REVISION_OVERRIDE_ENV).is_some_and(|v| v == "1");
+        self.verify_revision_as(LOCAL_REVISION, allow_mismatch)
+            .await
+    }
+
+    async fn verify_revision_as(&mut self, local: &str, allow_mismatch: bool) -> Result<()> {
         let peer = tokio::time::timeout(REVISION_TIMEOUT, async {
-            send_revision(&mut self.stream, LOCAL_REVISION).await?;
+            send_revision(&mut self.stream, local).await?;
             recv_revision(&mut self.stream).await
         })
         .await
         .map_err(|_| failure("node revision handshake timed out"))??;
-        let allow_mismatch = std::env::var_os(REVISION_OVERRIDE_ENV).is_some_and(|v| v == "1");
-        if peer != LOCAL_REVISION && !allow_mismatch {
+        if peer != local && !allow_mismatch {
+            self.await_end(REVISION_REFUSAL_LIMIT).await;
             return Err(failure("node revision mismatch"));
         }
         Ok(())
+    }
+
+    /// Wait until the controller ends the session, for at most `limit`.
+    ///
+    /// Ending it here drops what the controller has not received yet.
+    async fn await_end(&mut self, limit: Duration) {
+        let mut ignored = [0u8; 256];
+        let _ = tokio::time::timeout(limit, async {
+            while matches!(self.stream.read(&mut ignored).await, Ok(1..)) {}
+        })
+        .await;
     }
 
     /// Send one validated [`NodeFrame`].
@@ -114,7 +137,7 @@ async fn send_revision(stream: &mut UnixStream, rev: &str) -> Result<()> {
 
 async fn recv_revision(stream: &mut UnixStream) -> Result<String> {
     let len = usize::from(stream.read_u8().await?);
-    if len == 0 || len > 64 {
+    if len == 0 || len > REVISION_BYTES_MAX {
         return Err(protocol());
     }
     let mut bytes = vec![0u8; len];
@@ -141,9 +164,26 @@ pub struct SessionContext {
     pub readiness: NodeReadinessProbe,
     /// Shared 4,096-entry op-ID replay ring across all connections.
     pub replay_ring: Arc<Mutex<OpReplayRing>>,
+    /// Why this Node was not ready at the last `Check`, or `None` if it was.
+    pub last_refusal: Mutex<Option<String>>,
 }
 
 impl SessionContext {
+    /// Log why this Node is not ready, unless that is what was logged last.
+    fn log_readiness(&self, refusal: Option<&str>) {
+        let last = self.last_refusal.lock();
+        let mut last = last.unwrap_or_else(PoisonError::into_inner);
+        if last.as_deref() == refusal {
+            return;
+        }
+        if let Some(reason) = refusal {
+            tracing::info!(reason, "this Node is not ready");
+        } else {
+            tracing::info!("this Node is ready");
+        }
+        *last = refusal.map(str::to_owned);
+    }
+
     fn has_begun(&self, id: &str) -> bool {
         self.replay_ring
             .lock()
@@ -307,6 +347,51 @@ pub(crate) async fn close_session_on_bus(kleyad_sock: &Path, session_id: &str) {
     }
 }
 
+/// What the last `Check` of a session has found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checked {
+    /// No operation may start before the next `Check`.
+    Not,
+    Ready,
+    /// The Node is not ready. The next frame ends the session, unless it ignores that.
+    NotReady,
+}
+
+impl Checked {
+    /// Whether `request` may start.
+    fn admits(self, request: &NodeRequest, ignore_readiness: bool) -> bool {
+        let examines = matches!(request, NodeRequest::Run { .. } | NodeRequest::Shell { .. });
+        match self {
+            Self::Not => false,
+            Self::Ready => true,
+            Self::NotReady => ignore_readiness && examines,
+        }
+    }
+}
+
+/// Evaluate the readiness of this Node and tell the controller.
+async fn answer_check(ctx: &SessionContext, control: &mut ControlChannel) -> Result<Checked> {
+    let refusal = readiness::evaluate(&ctx.readiness).await.err();
+    let refusal = refusal.map(|found| (clean_reason(&found.reason), found.is_final));
+    ctx.log_readiness(refusal.as_ref().map(|(reason, _)| reason.as_str()));
+    let Some((reason, is_final)) = refusal else {
+        control.send(&NodeFrame::ready()).await?;
+        return Ok(Checked::Ready);
+    };
+    let answer = NodeFrame::not_ready(reason, is_final);
+    control.send(&answer).await?;
+    Ok(Checked::NotReady)
+}
+
+/// Receive the next frame, or `None` at the end of the session.
+async fn next_frame(control: &mut ControlChannel) -> Result<Option<NodeFrame>> {
+    match control.receive().await {
+        Ok(frame) => Ok(Some(frame)),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Serve one authenticated `kleya/node/1` session until EOF, error, or protocol rejection.
 ///
 /// # Errors
@@ -318,66 +403,74 @@ pub async fn serve_session(
     mut streams: SessionStreams,
 ) -> Result<()> {
     control.verify_revision().await?;
-    let mut ready = false;
+    let mut checked = Checked::Not;
     let mut seen: HashSet<String> = HashSet::new();
     let mut starts: usize = 0;
     let mut refused_upload = false;
     let mut had_terminal = false;
 
-    loop {
-        let frame = match control.receive().await {
-            Ok(frame) => frame,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Ok(());
-            }
-            Err(err) => return Err(err),
-        };
+    while let Some(frame) = next_frame(&mut control).await? {
         let late = std::mem::take(&mut refused_upload);
         match frame {
             NodeFrame::Sent { .. } if late => {}
             // Sent before the controller knew that the process on the terminal had ended.
             NodeFrame::Resize { .. } if had_terminal => {}
-            NodeFrame::Check if !ready => {
-                ready = readiness::evaluate(&ctx.readiness).await;
-                control.send(&NodeFrame::Ready { ready }).await?;
-                if !ready {
-                    control.finish().await;
-                    streams.close_session().await;
-                    return Ok(());
-                }
+            NodeFrame::Check if checked == Checked::Not => {
+                checked = answer_check(&ctx, &mut control).await?;
             }
-            NodeFrame::Start { id, request } => {
+            NodeFrame::Start {
+                id,
+                request,
+                ignore_readiness,
+            } if checked.admits(&request, ignore_readiness) => {
                 starts += 1;
-                if starts > MAX_STARTS_PER_SESSION
-                    || !seen.insert(id.clone())
-                    || ctx.has_begun(&id)
-                    || !ready
+                if starts > MAX_STARTS_PER_SESSION || !seen.insert(id.clone()) || ctx.has_begun(&id)
                 {
                     return Err(protocol());
                 }
                 let is_upload = matches!(request, NodeRequest::Store { .. });
                 had_terminal = runs_on_terminal(&request);
-                let response = match execute(&ctx, &mut control, &mut streams, request, &id).await {
-                    Ok(resp) => resp,
-                    Err(e @ Error::ConfigInvalid { .. }) => NodeFrame::Invalid {
-                        reason: sanitize_reason(&e),
-                    },
-                    Err(e) => NodeFrame::Failed {
-                        reason: sanitize_reason(&e),
-                    },
-                };
+                let response = answer_start(&ctx, &mut control, &mut streams, request, &id).await;
                 let failed = !matches!(
                     response,
                     NodeFrame::Finished { status: 0 } | NodeFrame::Created { .. }
                 );
                 control.send(&response).await?;
                 if failed {
-                    ready = false;
                     refused_upload = is_upload;
                 }
+                // Each operation on a Node that is not ready has to ask for that.
+                if failed || checked == Checked::NotReady {
+                    checked = Checked::Not;
+                }
+            }
+            _ if checked == Checked::NotReady => {
+                control.finish().await;
+                streams.close_session().await;
+                return Ok(());
             }
             _ => return Err(protocol()),
         }
+    }
+    Ok(())
+}
+
+/// Execute a request and turn its failure into an answer.
+async fn answer_start(
+    ctx: &SessionContext,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    request: NodeRequest,
+    op_id: &str,
+) -> NodeFrame {
+    match execute(ctx, control, streams, request, op_id).await {
+        Ok(response) => response,
+        Err(e @ Error::ConfigInvalid { .. }) => NodeFrame::Invalid {
+            reason: sanitize_reason(&e),
+        },
+        Err(e) => NodeFrame::Failed {
+            reason: sanitize_reason(&e),
+        },
     }
 }
 
@@ -396,6 +489,11 @@ fn sanitize_reason(error: &Error) -> String {
         Error::Io(e) => e.kind().to_string(),
         _ => "internal error".into(),
     };
+    clean_reason(&text)
+}
+
+/// Make `text` fit for a frame: no control characters, not too long and not empty.
+fn clean_reason(text: &str) -> String {
     let visible = text.chars().filter(|c| !c.is_control());
     let cleaned: String = visible.take(REMOTE_REASON_CHARS_MAX).collect();
     if cleaned.is_empty() {
@@ -683,11 +781,46 @@ mod tests {
             let invalid = Error::ConfigInvalid {
                 reason: reason.to_owned(),
             };
+            assert_eq!(clean_reason(reason), sent);
+            assert!(NodeFrame::not_ready(sent.clone(), true).validate().is_ok());
             for error in [invalid, Error::Io(std::io::Error::other(reason))] {
                 let reason = sanitize_reason(&error);
                 assert_eq!(reason, sent);
                 assert!(NodeFrame::Failed { reason }.validate().is_ok());
             }
+        }
+    }
+
+    #[test]
+    fn a_long_error_of_cloud_init_is_cut_to_the_limit() {
+        for (chars, sent) in [
+            (REMOTE_REASON_CHARS_MAX - 1, REMOTE_REASON_CHARS_MAX - 1),
+            (REMOTE_REASON_CHARS_MAX, REMOTE_REASON_CHARS_MAX),
+            (REMOTE_REASON_CHARS_MAX + 1, REMOTE_REASON_CHARS_MAX),
+        ] {
+            let reason = clean_reason(&"é".repeat(chars));
+            assert_eq!(reason.chars().count(), sent, "{chars}");
+            assert!(NodeFrame::not_ready(reason, true).validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn only_a_program_or_shell_starts_on_a_node_that_is_not_ready() {
+        let argv = || node_core::RemoteArgv::new(vec!["x".into()]).unwrap();
+        let run = NodeRequest::Run {
+            argv: argv(),
+            pty: None,
+            term: None,
+            zstd: false,
+        };
+        let size = TerminalSize { rows: 1, cols: 1 };
+        let shell = NodeRequest::Shell { size, term: None };
+        let terminal = NodeRequest::Terminal { argv: argv() };
+        for (request, examines) in [(run, true), (shell, true), (terminal, false)] {
+            assert_eq!(Checked::NotReady.admits(&request, true), examines);
+            assert!(!Checked::NotReady.admits(&request, false));
+            assert!(Checked::Ready.admits(&request, false));
+            assert!(!Checked::Not.admits(&request, true));
         }
     }
 }

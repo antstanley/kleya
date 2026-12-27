@@ -3,16 +3,17 @@
 
 #![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
 
-use kleya_cli::bindings::BindingStore;
+use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
 use kleya_core::{remote::Enrollment, AlpnName, Blake3Digest, IrohEndpointId, PluginName};
 use kleya_ipc::{
-    read_frame, write_frame, BusHello, BusRequest, BusResponse, CoreFrame, HostBinding,
-    HostBindingState, NodeKind, PrivateUnixListener, StreamClaimToken, StreamDirection,
-    KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+    read_frame, write_frame, BusErrorCode, BusHello, BusRequest, BusResponse, CoreFrame,
+    HostBinding, HostBindingState, NodeKind, PrivateUnixListener, StreamClaimToken,
+    StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use nix::sys::termios::{tcgetattr, ControlFlags, InputFlags, LocalFlags, OutputFlags};
 use node_core::{NodeFrame, NodeRequest, StreamRole, Sum};
 use rustix::process::{kill_process, Pid, Signal};
+use serde_json::json;
 use std::{
     fs,
     os::{
@@ -200,6 +201,11 @@ impl Fake {
     }
 
     async fn connect(&mut self) -> Client {
+        self.connect_to(NodeFrame::ready()).await
+    }
+
+    /// Open a session with a Node that says `ready` when it is asked whether it is.
+    async fn connect_to(&mut self, ready: NodeFrame) -> Client {
         let mut bus = self.bus.accept().await;
         let _hello: BusHello = read_frame(&mut bus).await.unwrap();
         let park: BusRequest = read_frame(&mut bus).await.unwrap();
@@ -221,21 +227,27 @@ impl Fake {
         self.answer(&mut bus, opened).await;
         let mut control = self.opened(&mut bus).await;
         let mut revision = vec![0; usize::from(control.read_u8().await.unwrap())];
-        control.read_exact(&mut revision).await.unwrap();
         self.step().await;
-        let length = u8::try_from(revision.len()).unwrap();
+        let length = u8::try_from(LOCAL_REVISION.len()).unwrap();
         control.write_u8(length).await.unwrap();
-        control.write_all(&revision).await.unwrap();
+        control.write_all(LOCAL_REVISION.as_bytes()).await.unwrap();
+        control.read_exact(&mut revision).await.unwrap();
+        assert_eq!(revision, LOCAL_REVISION.as_bytes());
         let check: NodeFrame = read_frame(&mut control).await.unwrap();
         assert_eq!(check, NodeFrame::Check);
-        self.say(&mut control, NodeFrame::Ready { ready: true })
-            .await;
+        self.say(&mut control, ready).await;
         Client { bus, control }
     }
 
     /// Serve one command to its end.
     async fn serve(mut self) -> usize {
-        let mut client = self.connect().await;
+        let client = self.connect().await;
+        self.work(client).await;
+        self.steps
+    }
+
+    /// Serve the request of a session and its end.
+    async fn work(&mut self, mut client: Client) {
         let start: NodeFrame = read_frame(&mut client.control).await.unwrap();
         let NodeFrame::Start { request, .. } = start else {
             panic!("no start: {start:?}");
@@ -259,9 +271,44 @@ impl Fake {
                     .await;
             }
         }
+        self.close(client).await;
+    }
+
+    async fn close(&mut self, mut client: Client) {
         let close: BusRequest = read_frame(&mut client.bus).await.unwrap();
         assert!(matches!(close, BusRequest::CloseSession { .. }));
         self.answer(&mut client.bus, BusResponse::Ok).await;
+    }
+
+    /// Serve `kleya launch --machine`: its Node connects at the second attempt, and is ready when
+    /// it is asked again.
+    async fn serve_launch(mut self) -> usize {
+        let mut bus = self.bus.accept().await;
+        let _hello: BusHello = read_frame(&mut bus).await.unwrap();
+        let asked: BusRequest = read_frame(&mut bus).await.unwrap();
+        assert_eq!(asked, BusRequest::HostInfo);
+        self.answer(&mut bus, own_host_info()).await;
+        for connects in [false, true] {
+            if connects {
+                // Until it is accepted, the client pauses or waits for this end.
+                self.step().await;
+            }
+            let mut bus = self.bus.accept().await;
+            let _hello: BusHello = read_frame(&mut bus).await.unwrap();
+            let park: BusRequest = read_frame(&mut bus).await.unwrap();
+            let BusRequest::RemoteCoreRequest { binding, .. } = park else {
+                panic!("no request to the Node: {park:?}");
+            };
+            self.answer(&mut bus, enrolled(*binding, connects)).await;
+        }
+        let busy = NodeFrame::not_ready("cloud-init is running".into(), false);
+        for ready in [busy, NodeFrame::ready()] {
+            self.step().await;
+            let client = self.connect_to(ready).await;
+            self.close(client).await;
+        }
+        let client = self.connect().await;
+        self.work(client).await;
         self.steps
     }
 
@@ -338,6 +385,35 @@ impl Fake {
     }
 }
 
+fn own_host_info() -> BusResponse {
+    BusResponse::HostInfo {
+        endpoint_id: endpoint('a'),
+        pqc_digest: digest('4'),
+        fingerprint: digest('5'),
+        revision: LOCAL_REVISION.to_owned(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
+    }
+}
+
+/// The answer about a new Node that has or has not connected.
+fn enrolled(mut binding: HostBinding, connects: bool) -> BusResponse {
+    if !connects {
+        return BusResponse::Error {
+            code: BusErrorCode::NoAnswer,
+            reason: "no connection".into(),
+        };
+    }
+    binding.node_endpoint = Some(endpoint('b'));
+    (binding.node_pqc, binding.pairing_key) = (Some(digest('2')), Some(digest('3')));
+    binding.state = HostBindingState::Paired;
+    BusResponse::RemoteCoreReply {
+        frame: CoreFrame::Parked,
+        node_revision: LOCAL_REVISION.to_owned(),
+        binding: Some(Box::new(binding)),
+    }
+}
+
 /// Its sockets are removed when it ends, which must not happen to those of the next one.
 async fn end_serving(serving: tokio::task::JoinHandle<usize>) {
     serving.abort();
@@ -349,39 +425,89 @@ fn interrupt(child: &Child) {
     kill_process(Pid::from_raw(pid).unwrap(), Signal::INT).unwrap();
 }
 
-/// Run `kleya` with `args` once for each step at which the Node can fall silent, and interrupt it
-/// there. Returns the number of steps, after which the command came to its end.
+/// Run `kleya` with `args`, whose Node falls silent at the step `silent_at`, and interrupt it
+/// there. Returns the number of steps if the command came to its end before.
+async fn interrupt_at(user: &User, args: &[&str], silent_at: usize) -> Option<usize> {
+    let fake = Fake::new(user, silent_at);
+    let silent = Arc::clone(&fake.silent);
+    let mut child = user.kleya(args).spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut serving = if args.contains(&"launch") {
+        tokio::spawn(fake.serve_launch())
+    } else {
+        tokio::spawn(fake.serve())
+    };
+    let served = tokio::select! {
+        () = silent.notified() => None,
+        steps = &mut serving => Some(steps.unwrap()),
+        () = tokio::time::sleep(LIMIT) => panic!("{args:?} does not reach step {silent_at}"),
+    };
+    if served.is_none() {
+        interrupt(&child);
+    }
+    let status = tokio::time::timeout(LIMIT, child.wait()).await;
+    let status = status.unwrap_or_else(|_| panic!("{args:?} goes on at step {silent_at}"));
+    let mut said = String::new();
+    stderr.read_to_string(&mut said).await.unwrap();
+    let code = status.unwrap().code();
+    if let Some(steps) = served {
+        assert_eq!(code, Some(0), "{args:?}: {said}");
+        assert_eq!(steps, silent_at);
+        return served;
+    }
+    end_serving(serving).await;
+    assert_eq!(code, Some(130), "{args:?} at step {silent_at}: {said}");
+    assert!(said.contains("cancelled: box-1"), "{said}");
+    None
+}
+
+/// [`interrupt_at`] each step at which the Node can fall silent. Returns the number of steps,
+/// after which the command came to its end.
 async fn interrupt_everywhere(user: &User, args: &[&str], left: impl Fn(usize)) -> usize {
     for silent_at in 0.. {
-        let fake = Fake::new(user, silent_at);
-        let silent = Arc::clone(&fake.silent);
-        let mut child = user.kleya(args).spawn().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let mut serving = tokio::spawn(fake.serve());
-        let served = tokio::select! {
-            () = silent.notified() => None,
-            steps = &mut serving => Some(steps.unwrap()),
-            () = tokio::time::sleep(LIMIT) => panic!("{args:?} does not reach step {silent_at}"),
-        };
-        if served.is_none() {
-            interrupt(&child);
-        }
-        let status = tokio::time::timeout(LIMIT, child.wait()).await;
-        let status = status.unwrap_or_else(|_| panic!("{args:?} goes on at step {silent_at}"));
-        let mut said = String::new();
-        stderr.read_to_string(&mut said).await.unwrap();
-        let code = status.unwrap().code();
-        if let Some(steps) = served {
-            assert_eq!(code, Some(0), "{args:?}: {said}");
-            assert_eq!(steps, silent_at);
+        if let Some(steps) = interrupt_at(user, args, silent_at).await {
             return steps;
         }
-        end_serving(serving).await;
-        assert_eq!(code, Some(130), "{args:?} at step {silent_at}: {said}");
-        assert!(said.contains("cancelled: box-1"), "{said}");
         left(silent_at);
     }
     unreachable!()
+}
+
+/// Also while it pauses between two attempts, and while it waits for a Node that is not ready.
+#[tokio::test]
+async fn an_interrupt_ends_a_launch_wherever_it_waits() {
+    let node = json!({
+        "provider": "mock", "scope": "lab", "node_id": NODE, "name": "new", "state": "running",
+        "managed": true,
+    });
+    let answers = [
+        json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+        json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
+        json!({"kind": "node", "id": 0, "node": node}),
+    ];
+    let answers = answers.map(|answer| format!("read -r _; echo '{answer}'\n"));
+    let args = [
+        "--provider",
+        "mock",
+        "launch",
+        "--name",
+        NODE,
+        "--machine",
+        "machine.json",
+    ];
+    for silent_at in 0.. {
+        let user = User::new();
+        fs::remove_dir_all(user.path("bindings")).unwrap();
+        let provider = user.path("bin/kleya-node-mock");
+        fs::write(&provider, format!("#!/bin/sh\n{}", answers.concat())).unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(steps) = interrupt_at(&user, &args, silent_at).await {
+            // One for `kleyad`, three to pair, two times eight until the Node is ready, and ten
+            // for the machine settings.
+            assert_eq!(steps, 30);
+            return;
+        }
+    }
 }
 
 #[tokio::test]
@@ -390,6 +516,7 @@ async fn an_interrupt_ends_a_program_or_the_wait_for_it() {
     for args in [
         &["node", "exec", NODE, "--", "true"][..],
         &["node", "harness", NODE, "--", "true"],
+        &["node", "exec", NODE, "--ignore-readiness", "--", "true"],
     ] {
         // Six of the session, ten of the program with its streams, and one of the end.
         assert_eq!(interrupt_everywhere(&user, args, |_| {}).await, 17);
@@ -483,6 +610,7 @@ async fn the_terminal_is_raw_only_while_the_program_runs() {
     let user = User::new();
     for args in [
         &["connect", NODE][..],
+        &["connect", NODE, "--ignore-readiness"],
         &["node", "harness", "--pty", NODE, "--", "true"],
     ] {
         for silent_at in 0..13 {
