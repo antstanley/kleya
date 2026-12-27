@@ -181,7 +181,7 @@ async fn content_of_the_user_under_such_a_name_is_an_edit() {
     let at = Mount::new(dir.path());
     at.takes_edit();
     for dir in DIRS {
-        let (file, other) = (format!("{dir}/._x"), format!("{dir}/other"));
+        let file = format!("{dir}/._x");
         at.create(&file).await;
         assert!(!at.takes_edit(), "{file}: empty");
         at.write(&file, 0, b"mine").await;

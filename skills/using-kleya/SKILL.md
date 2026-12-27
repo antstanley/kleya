@@ -351,7 +351,7 @@ If a mount or an attach says on stderr that edits are in quarantine, or `quarant
 
 If `kleya space status <space> --json` or the output of `kleya space unmount` has `lost_writes`, the grant ended before everything that programs had written was saved. Tell the user what it says, and do not report that work as done. If it has `stuck_mount`, programs can still wait for a mount that was removed by force. Show the user the command that the message gives. It needs `sudo`, so do not run it without asking.
 
-On macOS, `cp -R` into a Space can copy everything and still exit with status 1 and `unable to copy extended attributes`. Repeat it with `cp -X`.
+On macOS, `cp -R` into a Space can copy everything and still exit with status 1 and `unable to copy extended attributes`. Repeat it with `cp -X`. `rm -r` and `cargo clean` there can fail with `No such file or directory` for a file `._<name>` that macOS has just removed itself. Use `rm -rf`, or repeat `cargo clean`. Extended attributes, which macOS keeps in these files, do not reach other hosts.
 
 ## Exit codes & reactions
 

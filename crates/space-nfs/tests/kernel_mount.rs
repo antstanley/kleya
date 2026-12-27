@@ -998,6 +998,14 @@ async fn extended_attributes_go_with_their_file() {
             run_ok("bash", &["-ec", &script]).await;
         }
     }
+    // Attributes can be set on a file of the Space, too. Git and `jj` do not see where they are.
+    let script = format!(
+        "cd {root}/repo/.jj/repo; mkdir own; cp {outside} own/file; \
+         xattr -w user.other set own/file; xattr -p user.other own/file; \
+         test -f own/._file; ls -A own; rm own/file; rmdir own"
+    );
+    let shown = run_ok("bash", &["-ec", &script]).await;
+    assert_eq!(shown, "set\nfile\n");
     unmount(&space.mountpoint).await;
     space.server.shutdown().await;
 }

@@ -52,13 +52,15 @@ Current text:
 
 Becomes:
 
-> **Extended attributes of macOS.** NFSv3 has none, so the macOS client keeps those of `<name>` in a file `._<name>` beside it, and renames and removes that with the file. The server serves such an **attribute file** like any other, but it stays on its host, in every slice and on every operating system. An attribute file is a regular file whose name begins with `._` and is longer than that, and that is empty or begins with the four bytes `00 05 16 07`, with which every file of this format (AppleDouble) begins. A file of such a name with other content, and a symbolic link, is a file like any other, so content of a user's own is never left out. The rule comes before `.spaceignore`, which cannot lift it.
+> **Extended attributes of macOS.** NFSv3 has none, so the macOS client keeps those of `<name>` in a file `._<name>` beside it, and renames and removes that with the file. The server serves such an **attribute file** like any other, but it stays on its host, in every slice and on every operating system. An attribute file is a regular file whose name begins with `._` and is longer than that, and that is empty or begins with the four bytes `00 05 16 07`, with which every file of this format (AppleDouble) begins. A file of such a name with other content, a directory and a symbolic link are like any other, so content of a user's own is never left out. The rule comes before `.spaceignore`, which cannot lift it.
 >
 > - It is in no snapshot, contribution, shared root, artifact or quarantine record, so it does not reach the bucket or another host.
-> - It does not count as an edit: `Status` never names it, and it neither makes a workspace `pending` nor keeps a local store from being dropped.
+> - It does not count as an edit: `Status` never names it, and it neither makes a workspace `pending` nor keeps a local store from being dropped. A change that turns it into something else, or something else into it, is an edit.
 > - What reads refs, `jj` operation heads, objects or claims on this host passes it over.
-> - A conflict copy of `<name>` gets none.
-> - One that a snapshot of another host contains, because an earlier version or a tampered host stored it, is shown like any file. The next flush leaves it out.
+> - Git and `jj` take every file in their directories for one of their own. A listing of a directory in `repo/` therefore leaves attribute files out, and `RMDIR3` there removes them with a directory that has nothing else. `LOOKUP3` finds them. Everywhere else listings show them, because the macOS client looks for them in the listings that it has kept.
+> - In `shared/` the host decides about their names alone, also while the bucket cannot be reached. An attribute file gives way to whatever the shared root has at its path, and does not keep a directory that all other hosts have removed. Such a name is no lock between hosts, because creating the file always succeeds. In `artifacts/` it is never published, so it can be changed at any time.
+> - A conflict copy of `<name>` gets none. If the daemon itself renames or removes `<name>`, its attribute file stays where it is.
+> - One that a snapshot of another host contains, because an earlier version or a tampered host stored it, is shown like any file. The next flush leaves it out, and reads its content for that if this host does not have it yet. If the content cannot be read, the file is stored on as a file of the user.
 > - It is deleted with the tree that it is in. When a workspace is replaced by the tree of another host, its attribute files are deleted.
 >
 > Attributes such as Finder tags therefore do not move with a workspace. Git and `jj` do not add attribute files by themselves because of `info/exclude`, which stays on each host.
@@ -89,7 +91,11 @@ Becomes:
 
 In the entry **Stable storage**, after the sentence that ends with "are answered once their change and all changes before it are synced, so that neither can take them.", add:
 
-> The exception is a call that changes only an [attribute file of macOS](../spaces/specs/02-namespace-and-vcs.md): it is answered as soon as other requests can see it, also `COMMIT3` and `FILE_SYNC` writes, and the next round makes it durable. A write that gives the file other content than that of an attribute file is not such a call, and its sync covers the creation of the name before it. A power failure can therefore take attributes that were set shortly before, but no file or name of anything else. `RENAME3` is an exception only if neither its source nor the target that it replaces is another kind of file.
+> The exception is a call that changes only an [attribute file of macOS](../spaces/specs/02-namespace-and-vcs.md): it is answered as soon as other requests can see it, also `COMMIT3` and `FILE_SYNC` writes, and the next round makes it durable. A call that gives the file other content than that of an attribute file, or takes such content away, is not such a call, and its sync covers the creation of the name before it. A power failure can therefore take attributes that were set shortly before, but no file or name of anything else. `RENAME3` is an exception only if neither its source nor the target that it replaces is another kind of file, and a file with several names only if each is that of an attribute file.
+
+In the entry **Directory cookies**, add at the end:
+
+> A listing of a directory in `repo/` leaves [attribute files of macOS](../spaces/specs/02-namespace-and-vcs.md) out.
 
 ---
 
@@ -99,9 +105,10 @@ Two independent pull requests, and a measurement that decides about a third:
 
 1. **Workers.** Add `("checkout", "workers", "16")` to `MANAGED_GIT_CONFIG` in `crates/space-core/src/vcs.rs`, and to the tests that list the settings. Hosts correct their config at the next mount.
 2. **Attribute files.**
-   - `is_attribute_file(name, head)` in `space-core` takes the name and the first four bytes. `route_path` in `slices.rs` knows only the path, so the check is not there but in the flush, which has the content, and in every place that lists files of `repo/`, `artifacts/` and `shared/`. In `crates/space-daemon/src/contributions/` these are `local_refs` and `operation_heads`.
-   - The rule that pairs the conflict copies of a file and its attribute file is removed with its tests.
-   - `stability.rs` gets the promise of a call from the call and the name of its object. For calls that carry only a handle (`SETATTR3`, `WRITE3`, `COMMIT3`) the inode has a flag. It is set when a file is created under such a name, or renamed to one while its content fits, and cleared by any write or change of size after which the content is not empty and does not begin with the four bytes, and by a rename to another name. An inode without the flag, as each is after a restart of the daemon, has the full promise.
+   - `is_attribute_file(name, head)` in `space-core` takes the name and the first four bytes. `route_path` in `slices.rs` knows only the path, so the check is not there but in the flush, which has the content, and in every place that lists files of `repo/`, `artifacts/` and `shared/`.
+   - Conflict copies need no rule of their own: the merges do not see attribute files.
+   - `SpaceVfs` reads the first bytes of the file before and after each change under such a name, and tells `stability.rs` what the call has touched. The marks for edits need the same answer, so the file has no flag that a restart would lose, and the exception holds after a restart as well.
+   - If a change cannot be judged, because the content is not on this host, it counts as one of a file of the user, with the full promise.
 3. **Barrier syncs**, only if the [measurement](#measurement) supports them.
 
 Tests:
@@ -133,12 +140,14 @@ Pull request 2 is accepted if the 100 files take at most 60 % of the time before
 
 - No program depends on the attributes of a file in a Space on another host. Code signatures of macOS programs are in the file or in the bundle and not in attributes, except for some scripts.
 - A project that has AppleDouble files under version control is rare enough. On another host such a file is missing in the workspace, and `git status` shows it as deleted.
-- `mount_nfs` of macOS writes the magic in the first `WRITE3` of the file. Three files that macOS 27 made in a Space begin with it; pull request 2 checks the order of the calls.
+- `mount_nfs` of macOS writes the magic in the first `WRITE3` of the file. Three files that macOS 27 made in a Space begin with it. If a later call wrote the magic, the calls before it would only be slower and count as edits, and the file would stay on its host all the same. The order of the calls can be seen only on a Mac.
 
 **Decisions**
 
 - *Refuse attribute files?* **No.** If `._<name>` cannot be created, `cp` on macOS copies the file, prints `could not copy extended attributes` and exits `1`, for every file with `com.apple.provenance`. No mount option of `mount_nfs` turns them off for NFSv3.
 - *Look into the file?* **At the name and the first four bytes, and no further.** The name alone would drop a user's own `._config` from every other host without a word, on Linux too, where the name means nothing. Keeping only files with interesting attributes would need a parser for the format.
+- *Hide attribute files from every listing?* **No, only in `repo/`.** The macOS client answers questions about `._<name>` from a listing that it has kept. A file that it does not find there is not renamed or removed with `<name>`, and stays for ever. In `repo/` that costs a few small files on one host, and Git and `jj` work. In a workspace the user would copy, archive or build with them.
+- *Answer the removal of an attribute file that has gone with its file with success?* **No.** `rm -r` and `cargo clean` list `._p`, remove `p`, and then fail at `._p`, because macOS has removed it with `p`. Before `rm` removes a name, the client looks it up. It finds nothing, and reports that without a `REMOVE3`, so the server has nothing to answer. To be asked, the server would have to say that the file still exists. The [guide](../../docs/spaces.md) names `rm -rf`, which ignores it. This is concluded from how the client works, and `nfsstat -c` on a Mac can confirm it.
 - *Number of workers.* **16.** It was the fastest that was measured. A machine with fewer cores loses little, because the workers mostly wait.
 
 **Open questions**
