@@ -40,7 +40,7 @@ Clap handles `-h` / `--help` and top-level `-V` / `--version` before setup. Flag
 | `KLEYA_ALLOW_REVISION_MISMATCH` | `kleya launch`, `kleya connect`, `kleya node`, `kleya cap --node`, and the local `kleyad` that `kleya` starts | When set to `1`, permit operations against a paired `kleyad` or `kleya-noded` announcing a different build revision. `kleya node update` does not need it |
 | `KLEYA_UPDATE_API_URL` | `kleya update`, `kleya cap`, `kleya node provider`, `kleya launch` | Override the HTTPS GitHub Releases API base URL for release, `blake3.sum` and [`SHA256SUMS`](cli/specs/02-capability-lifecycle.md#first-boot-digests) lookups |
 
-Provider-specific environment variables (such as AWS KMS enrollment ARNs or initial AL2023 bootstrap URLs) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`). `kleya` discards the output of a `kleyad` that it starts. If that `kleyad` is not ready within 5 seconds, the command fails with `Io` (74). The error gives the exit status if `kleyad` has exited, and says to run `kleyad serve`, which prints the reason.
+Provider-specific environment variables (such as `KLEYA_AWS_ENDPOINT_URL`) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`). `kleya` discards the output of a `kleyad` that it starts. If that `kleyad` is not ready within 5 seconds, the command fails with `Io` (74). The error gives the exit status if `kleyad` has exited, and says to run `kleyad serve`, which prints the reason.
 
 ---
 
@@ -58,6 +58,7 @@ kleya status [HANDLE...] [--json]
 kleya connect HANDLE [--provider NAME] [--memory SIZE] [--ignore-readiness] [--preset NAME[=VARIABLE]]...
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
+kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
 kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
@@ -86,7 +87,7 @@ kleya completions <shell>
 
 ### `kleya node` and `kleya space`
 
-- `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`.
+- `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`. [`setup`](cli/specs/01-command-tree.md#provider-setup) makes what they need in the account of the operator, after a plan and a question.
 - `kleya connect`, `kleya node exec`, `kleya node harness` and `kleya node apply` accept `--memory SIZE`, for example `--memory 8GiB`. It limits [the memory of this session](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) and replaces `memory` of the machine settings. A size that is not valid, or a Node that cannot limit memory, is refused (`2`) and nothing is started. `kleya node terminal` has no such option, because the terminal server can be running already.
 - `kleya node exec`, `node harness`, `node terminal`, `node apply`, `kleya connect` and `kleya launch` accept `--preset NAME[=VARIABLE]`, once for each secret that the program gets as an environment variable. It means the same for each of them, and as for `kleya space creds sync` it needs a terminal for the consent, unless an [approval in advance](11-credentials-and-sso.md#approval-in-advance) covers the secret. See [Secrets for programs](11-credentials-and-sso.md#secrets-for-programs).
 - `kleya launch` and `kleya node harness` accept `--site LABEL` only together with `--space`; without it they exit `2`.

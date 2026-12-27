@@ -30,6 +30,7 @@ pub mod node_update;
 pub mod output;
 pub mod plugin;
 pub mod session;
+pub mod setup;
 pub mod space;
 mod status;
 pub mod terminate;

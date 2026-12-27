@@ -97,8 +97,7 @@ pub async fn run_within(
     // A plugin or Node that is missing is found before any Space is unmounted.
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let (region, profile) = (cli.region.as_deref(), cli.profile.as_deref());
-    let pcfg = build_provider_config(cfg, &provider, region, profile);
+    let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let target_id = match &known {
         Some(known) => ProviderNodeId::new(&known.host_id)?,
