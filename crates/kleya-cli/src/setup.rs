@@ -370,7 +370,9 @@ fn repeated(args: &SetupArgs, cli: &Cli) -> String {
     let mut words = vec!["kleya".to_owned()];
     let mut add = |flag: &str, value: Option<&String>| {
         if let Some(value) = value {
-            words.extend([flag.to_owned(), shell_word(value)]);
+            // Otherwise the value would be taken for another option.
+            let joint = if value.starts_with('-') { '=' } else { ' ' };
+            words.push(format!("{flag}{joint}{}", shell_word(value)));
         }
     };
     add("--config", cli.config.as_ref());

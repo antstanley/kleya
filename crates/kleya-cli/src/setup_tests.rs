@@ -205,4 +205,8 @@ fn the_command_is_repeated_as_a_shell_reads_it() {
         --backend ec2 --account 111122223333 --yes --json";
     let expected: Vec<_> = expected.split_whitespace().filter(|w| *w != r"\").collect();
     assert_eq!(command, expected.join(" "));
+
+    let (cli, args) = parsed(&["aws", "--profile=-odd"]);
+    let command = repeated(&args, &cli);
+    assert_eq!(command, "kleya --profile=-odd node provider setup aws");
 }
