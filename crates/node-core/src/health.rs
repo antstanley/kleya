@@ -82,8 +82,12 @@ pub fn measure_system() -> NodeHealth {
         volumes: Vec::new(),
         memory: system::memory(),
         processors: processors.and_then(|count| u32::try_from(count.get()).ok()),
-        load: system::load().filter(|load| load.is_finite() && *load >= 0.0),
+        load: system::load().filter(|load| is_load(*load)),
     }
+}
+
+fn is_load(load: f64) -> bool {
+    load.is_finite() && load >= 0.0
 }
 
 /// Measure the volumes with `paths`, one after another. This waits for as long as a volume does
@@ -379,6 +383,44 @@ mod tests {
     }
 
     #[test]
+    fn of_two_limits_that_are_equally_near_the_machine_is_shown() {
+        let (limit, current) = ((16 * GIB).to_string(), (8 * GIB).to_string());
+        let root = kernel(&[
+            ("proc/meminfo", MEMINFO),
+            ("proc/self/cgroup", "0::/\n"),
+            ("sys/fs/cgroup/memory.max", &limit),
+            ("sys/fs/cgroup/memory.current", &current),
+            ("sys/fs/cgroup/memory.stat", &stat(0, 0, 0)),
+        ]);
+        let memory = linux::memory(root.path()).unwrap();
+        assert_eq!(memory.scope, MemoryScope::Machine);
+    }
+
+    #[test]
+    fn a_line_far_down_in_a_file_is_found() {
+        let long = format!("{}{}", "other 1\n".repeat(1_000), stat(100, 0, 0));
+        let root = kernel(&[
+            ("proc/meminfo", MEMINFO),
+            ("proc/self/cgroup", "0::/\n"),
+            ("sys/fs/cgroup/memory.max", "1000\n"),
+            ("sys/fs/cgroup/memory.current", "1000\n"),
+            ("sys/fs/cgroup/memory.stat", &long),
+        ]);
+        assert_eq!(linux::memory(root.path()).unwrap().used_bytes, 900);
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_read_is_not_taken_for_none() {
+        let root = kernel(&[
+            ("proc/meminfo", MEMINFO),
+            ("proc/self/cgroup", "0::/\n"),
+            // A directory exists and cannot be read as a file.
+            ("sys/fs/cgroup/memory.max/file", ""),
+        ]);
+        assert_eq!(linux::memory(root.path()), None);
+    }
+
+    #[test]
     fn a_limit_whose_use_is_not_known_is_not_shown_as_the_machine() {
         let whole = stat(0, 0, 0);
         for (current, stat) in [
@@ -437,6 +479,19 @@ mod tests {
         assert_eq!(load(""), None);
         assert_eq!(load("x 1 1\n"), None);
         assert_eq!(linux::load(kernel(&[]).path()), None);
+    }
+
+    #[test]
+    fn a_load_is_a_number_from_zero() {
+        for (load, expected) in [
+            (0.0, true),
+            (14.2, true),
+            (-0.1, false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+        ] {
+            assert_eq!(is_load(load), expected, "{load}");
+        }
     }
 
     #[test]

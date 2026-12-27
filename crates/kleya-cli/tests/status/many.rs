@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 /// A `kleyad` that answers nobody until as many Nodes are asked as may be at once.
 struct Gate {
     asked: AtomicUsize,
+    /// Closed once everybody may go on.
     open: Semaphore,
 }
 
@@ -35,9 +36,10 @@ fn gated(user: &User, count: usize, most: Arc<AtomicUsize>) -> Kleyad {
                         let asked = gate.asked.fetch_add(1, Ordering::SeqCst) + 1;
                         most.fetch_max(asked, Ordering::SeqCst);
                         if asked == together {
-                            gate.open.add_permits(Semaphore::MAX_PERMITS);
+                            // For good, and it does no harm to do so again.
+                            gate.open.close();
                         }
-                        let _open = gate.open.acquire().await.unwrap();
+                        assert!(gate.open.acquire().await.is_err(), "it has no permits");
                     } else {
                         // This Node gives its place back after this answer at the earliest.
                         gate.asked.fetch_sub(1, Ordering::SeqCst);

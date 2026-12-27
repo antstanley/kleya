@@ -381,6 +381,42 @@ mod tests {
         let host = report(well());
         assert_eq!(host.state(), HostState::Ok, "{host:?}");
         assert_eq!(host.spaces[0].expires_at, Some(NOW + DAY));
+        assert_eq!(states(&host), [Some(true), Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn the_reason_of_the_daemon_is_shown_if_it_has_one() {
+        let text = |error: Option<&str>| {
+            let mut facts = well();
+            shared(&mut facts).state = SharedPublicationState::Failing;
+            shared(&mut facts).last_error = error.map(str::to_owned);
+            report(facts).problems[0].text.clone()
+        };
+        let what = "space 'work': changes of its shared data are not stored";
+        let with = text(Some("the bucket refuses it"));
+        assert!(
+            with.starts_with(&format!("{what}: the bucket refuses it. kleya")),
+            "{with}"
+        );
+        let without = text(None);
+        assert!(without.starts_with(&format!("{what}. kleya")), "{without}");
+    }
+
+    /// Whether the daemon runs, the Space is mounted, and a store is kept without access.
+    fn states(host: &HostStatus) -> [Option<bool>; 3] {
+        let space = &host.spaces[0];
+        [space.running, space.mounted, space.store_retained]
+    }
+
+    #[test]
+    fn a_store_without_a_daemon_is_listed_as_that() {
+        let host = report(SpaceFacts {
+            is_retained: true,
+            is_flushed: Some(true),
+            ..SpaceFacts::default()
+        });
+        assert_eq!(host.state(), HostState::Ok, "{host:?}");
+        assert_eq!(states(&host), [Some(false), Some(false), Some(true)]);
     }
 
     #[test]
