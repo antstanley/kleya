@@ -214,8 +214,7 @@ pub fn compare(
     }
     result.gone = gone(rules, noted, found);
     result.seen = found.values().filter_map(Found::ino).collect();
-    let mut names = result.changed.iter();
-    result.is_file_missing = names.any(|change| {
+    result.is_file_missing = result.changed.iter().any(|change| {
         let noted = noted.get(&change.path);
         noted.is_some_and(|noted| !result.seen.contains(&noted.state.ino))
     });
