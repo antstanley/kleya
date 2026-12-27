@@ -21,6 +21,7 @@ use crate::{
 use space_core::{
     limits::{
         COPY_FLUSH_PASS_TIMEOUT_SECONDS, COPY_LAST_PASS_TIMEOUT_SECONDS, COPY_PASS_GAP_MAX_SECONDS,
+        COPY_PASS_GAP_MIN_SECONDS,
     },
     local_copy::CopyProblems,
     model::{
@@ -501,7 +502,8 @@ impl SpaceDaemon {
         };
         match copy.place_next().await {
             None => copy.keep_up().await,
-            Some(Placed::Later) => RETRY_GAP,
+            // Whoever has stopped it need not know of the workspaces that still wait.
+            Some(Placed::Later) => Duration::from_secs(COPY_PASS_GAP_MIN_SECONDS),
             Some(Placed::Yes(_)) => {
                 // Commands of Git can read the repository from now on, for contributions.
                 if copy.is_ready() {
