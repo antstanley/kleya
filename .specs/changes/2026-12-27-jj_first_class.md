@@ -306,7 +306,7 @@ Becomes:
 
 > only new objects, `refs/space/`, `refs/remotes/space-shared/`, `kleya-space/allowed_signers`,
 
-### `.specs/spaces/specs/08-local-copy.md` → list of what the host does not contribute (Modify) [J2]
+### `.specs/spaces/specs/08-local-copy.md` → What `ws flush` promises (Modify) [J2]
 
 Current text:
 
