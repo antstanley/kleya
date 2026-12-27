@@ -381,6 +381,7 @@ fn space_status(name: &str, left: u64) -> SpaceIpcResponse {
         grant: Some(Box::new(grant.unwrap())),
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines: None,
         host_files: Vec::new(),

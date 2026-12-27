@@ -2,6 +2,8 @@
 
 pub mod access;
 pub mod access_search;
+pub mod copy_record;
+pub mod copy_status;
 pub mod durability;
 pub mod host_files;
 pub mod hydration;
@@ -24,6 +26,8 @@ pub use access_search::{
     AccessFound, GenerationProof, Overtaken, RemovedMember, StoredWriting, UnlistedGeneration,
     UnprovenWriter,
 };
+pub use copy_record::LocalCopyRecord;
+pub use copy_status::{LocalCopyState, LocalCopyStatus};
 pub use durability::{
     DurabilityStatus, LocalStoreRecord, SharedPublicationScope, SharedPublicationState,
     SharedPublicationStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,

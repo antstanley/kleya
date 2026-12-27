@@ -399,6 +399,7 @@ impl SpaceDaemon {
         &self,
         request: &RestoreRequest,
     ) -> Result<SpaceIpcResponse> {
+        self.check_not_copied("restoring a quarantine").await?;
         let workspace = &request.workspace;
         let running = self.restores.begin(&request.id, workspace);
         let mounted_at = {

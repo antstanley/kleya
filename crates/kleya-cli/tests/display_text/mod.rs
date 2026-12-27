@@ -429,6 +429,7 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines: None,
         manifest_missing: false,
@@ -495,7 +496,11 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     let (_, out, _) = host.ask_space(reported, &args).await;
     let document: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(document["data"]["hydration"], hydration);
+}
 
+#[tokio::test]
+async fn the_author_of_a_verified_commit_is_escaped() {
+    let host = Host::new();
     let author_name = reordering();
     let author = AuthorIdentity::new(author_name, "dev@example.com").unwrap();
     let verified = SpaceIpcResponse::CommitVerified {

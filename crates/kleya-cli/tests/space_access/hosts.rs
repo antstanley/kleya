@@ -1,6 +1,6 @@
 //! The daemons that a change is announced to: on this host and on trusted Nodes.
 
-use super::{revoke, Bench, Machine, Out, ROTATE};
+use super::{revoke, Bench, Machine, Out, Signal, ROTATE};
 use crate::bench::{finish, Member, DAY};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_cli::bus::LOCAL_REVISION;
@@ -292,6 +292,90 @@ async fn a_grant_is_made_again_only_if_a_newer_record_does_not_end_it() {
     assert!(!bench.is_ended(&bob).await);
 }
 
+/// The daemon asks the bucket for the lease meanwhile, which can take long.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_the_wait_for_the_attach_of_a_mount_and_of_a_copy() {
+    let bench = Bench::new().await;
+    let machine = &bench.machine;
+    for is_copy in [false, true] {
+        let mut member = bench.member().await;
+        member.mount_support = Some(MountSupport::Yes);
+        let spaces = CapabilityName::new("spaces").unwrap();
+        let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+        let listener = PrivateUnixListener::bind(path).unwrap();
+        let asked = async {
+            loop {
+                let mut stream = listener.accept().await;
+                let answer = match read_frame(&mut stream).await.unwrap() {
+                    SpaceIpcRequest::UseStoreDir { .. } => ready_place(machine),
+                    SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
+                    SpaceIpcRequest::AttachGrant { copy, .. } => {
+                        assert_eq!(copy, is_copy);
+                        break stream;
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                };
+                write_frame(&mut stream, &answer).await.unwrap();
+            }
+        };
+        let mountpoint = machine.path("mount").display().to_string();
+        let mut args = vec!["mount", "alpha", "--ws", "main"];
+        args.extend(["--mountpoint", &mountpoint]);
+        args.extend(is_copy.then_some("--copy"));
+        let out = machine.stop(&args, Signal::INT, asked).await.exits(130);
+        assert_eq!(out.stdout, "");
+        let says = "space 'alpha' is still being attached";
+        assert!(out.stderr.contains(says), "{out:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_the_wait_for_files_that_are_copied_in() {
+    let bench = Bench::new().await;
+    let machine = &bench.machine;
+    let mut member = bench.member().await;
+    member.mount_support = Some(MountSupport::Yes);
+    let space_id = space_core::model::SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]);
+    let status: SpaceIpcResponse = serde_json::from_value(json!({
+        "kind": "status", "space_name": "alpha", "space_id": space_id, "mounted": false,
+        "leased_workspaces": ["main"], "online_peers": 0, "store_retained": false,
+        "copy": {
+            "path": "/work", "state": "copying", "copying": ["main"], "failed": [], "files": 1,
+            "bytes": 1, "files_total": 2, "bytes_total": 2, "problem_count": 0, "problems": [],
+        },
+    }))
+    .unwrap();
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let is_copying = async {
+        let mut told = 0;
+        loop {
+            let mut stream = listener.accept().await;
+            let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { .. } => ready_place(machine),
+                SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
+                SpaceIpcRequest::AttachGrant { .. } => SpaceIpcResponse::Ok,
+                // The first one is about quarantines, and the second one about the files.
+                SpaceIpcRequest::Status { .. } if told == 2 => break stream,
+                SpaceIpcRequest::Status { .. } => {
+                    told += 1;
+                    status.clone()
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    };
+    let args = ["mount", "alpha", "--ws", "main", "--copy"];
+    let out = machine.stop(&args, Signal::INT, is_copying).await;
+    let out = out.exits(130);
+    assert_eq!(out.stdout, "");
+    let says = "workspace 'main' is still being copied in";
+    assert!(out.stderr.contains(says), "{out:?}");
+}
+
 /// The user hears how to store a manifest, unless only `init` with the first keys could.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mount_without_a_manifest_says_so() {
@@ -321,6 +405,7 @@ async fn a_mount_without_a_manifest_says_so() {
                 grant: Some(Box::new(grant.clone())),
                 stuck_mount: None,
                 lost_writes: None,
+                copy: None,
                 store_dir: None,
                 quarantines: None,
                 manifest_missing,
@@ -356,6 +441,7 @@ async fn a_status_without_a_manifest_does_not_propose_an_init_that_is_refused() 
         grant: Some(Box::new(grant)),
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines: None,
         manifest_missing: true,

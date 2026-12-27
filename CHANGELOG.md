@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**A Node that refuses a command says so at once.** If a program could not start on a Node, for example because the `cwd` of its machine settings was gone, `kleya` waited 30 seconds and then reported a stream that did not open. It now ends at once with the reason of the Node. The same holds for `node apply`, `node configure` and `node copy`: a copy that fails half way on the Node now gives the reason of the Node and not a broken stream. If the connection to the Node ends while a program runs, the message says that instead of `early eof`, and the output that has arrived by then is still shown.
+
 **`kleya terminate NAME` ends only a Node with exactly that name.** On AWS, `*` and `?` stood for any characters, so `kleya terminate 'dev*'` ended the Node `devbox`. Every command that takes a Node now wants its ID or its exact name. An ID that cannot be looked up, for example because AWS throttles, ends the command and is no longer taken for a name. The question of `kleya terminate` shows [the ID and the name](docs/cli-reference.md#kleya-terminate) of the Node, and the command refuses a Node that this host knows from another provider, and a machine that Kleya does not manage. `kleya launch` on AWS refuses a `--name` that looks like the ID of an instance. Update `kleya` and `kleya-node-aws` with `kleya update`; each is safer than before also beside an older version of the other.
 
 **`pnpm install` and `uv sync` take seconds in a Space, `cargo build` is faster, and their files are not encrypted.** For programs in `kleya space exec`, pnpm from 11.23, uv from 0.11.25 and Cargo from 1.91 on now keep packages, virtual environments and build files [on the disk of the host](docs/spaces.md#packages-and-build-files-outside-the-mount), in `~/.cache/kleya/workspaces/`, or below `XDG_CACHE_HOME`. `node_modules/` and `.venv` have links to them, and `target/` has the finished programs of Cargo. What changes for you:
@@ -32,6 +34,8 @@ To keep everything in the mount, use `kleya space exec --no-host-files`, or [`ho
 If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again. Edits in it that were not in the bucket are then in quarantine, because the first mount has taken their workspace over. The mount names them, and `kleya space quarantine restore` brings them back.
 
 **A mount right after an unmount works.** `kleya space mount` failed with `did not start within 5s` if the `kleya-spaced` of the unmounted Space had not quite ended. It now waits for that one. If `kleya-spaced` cannot start, the command says why at once.
+
+**Ctrl-C ends `kleya space mount`, `unmount`, `daemon stop`, `ws attach`, `ws release` and `kleya cap disable spaces` while they wait.** They ignored it until `kleya-spaced` had answered. They now exit with status 130 and say what `kleya-spaced` still completes.
 
 **Edits in quarantine are named.** If edits of a host are in `ws/.quarantine/` and not restored, `kleya space mount`, `ws attach`, `attach --node`, `node harness --space` and `status` now say so on stderr, with the commands that [bring them back](docs/spaces.md#getting-edits-back-from-a-quarantine). `status --json` has them as `quarantines`. Only `unmount` mentioned a quarantine until now.
 

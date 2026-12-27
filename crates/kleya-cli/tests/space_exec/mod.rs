@@ -126,10 +126,11 @@ impl Host {
                         modes.lock().unwrap().push(mode);
                         SpaceIpcResponse::Ok
                     }
-                    // The attach asks afterwards whether something is in quarantine.
+                    // Without an answer to this, the Space is taken for a mounted one, and
+                    // nothing is said of quarantines.
                     SpaceIpcRequest::Status { .. } => SpaceIpcResponse::Error {
-                        code: SpaceIpcErrorCode::Invalid,
-                        reason: "it is about to end".to_owned(),
+                        code: SpaceIpcErrorCode::Io,
+                        reason: "the status is not known".into(),
                     },
                     other => unreachable!("unexpected request {other:?}"),
                 };

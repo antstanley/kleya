@@ -1,7 +1,8 @@
 //! What is at the place that the setting names.
 
 use super::volume::{accepted, is_accepted, volume_of};
-use crate::host_files::BELOW_CACHES;
+use crate::host_files::is_among_host_files;
+use crate::local_copy::record::copy_around;
 use kleya_core::{
     limits::{STORE_PATH_BYTES_MAX, STORE_PLACE_CHECK_TIMEOUT_SECONDS},
     Blake3Digest,
@@ -10,7 +11,7 @@ use kleya_ipc::store_place::{
     answer_within, has_store_in, names_place, quoted, read_marker, store_in, ChosenPlace, Missing,
     StorePlace, STORE_PLACE_FILE,
 };
-use space_core::model::{SpaceId, LOCAL_STORE_RECORD_FILE};
+use space_core::model::LOCAL_STORE_RECORD_FILE;
 use space_nfs::EncryptedLocalStore;
 use std::{
     fs,
@@ -104,6 +105,10 @@ fn look(state_dir: &Path, space: &str, dir: &Path) -> Result<Target, String> {
     if is_among_host_files(&resolved) {
         return Err("it is among the host files of a Space, which are deleted with it".into());
     }
+    // Its passes would take the files of the store for those of programs, and upload them.
+    if let Some(copy) = copy_around(&resolved) {
+        return Err(format!("it is in the local copy at {}", quoted(copy)));
+    }
     let place = resolved.join(space);
     let path = checked_path(&place)?;
     let found = find_in(&place)?;
@@ -119,17 +124,6 @@ fn look(state_dir: &Path, space: &str, dir: &Path) -> Result<Target, String> {
         }
     }
     Ok(Target::At { path, found })
-}
-
-/// Whether `dir`, a path without links, is in what some Space keeps outside its mount. The daemon
-/// of that Space deletes everything there, and knows only its own store. It can have been started
-/// with another directory for caches, so only the end of the path counts.
-fn is_among_host_files(dir: &Path) -> bool {
-    dir.ancestors().any(|dir| {
-        let is_space = |name: &str| SpaceId::from_hex(name).is_ok();
-        let name = dir.file_name().and_then(|name| name.to_str());
-        name.is_some_and(is_space) && dir.parent().is_some_and(|dir| dir.ends_with(BELOW_CACHES))
-    })
 }
 
 fn checked_path(place: &Path) -> Result<String, String> {
