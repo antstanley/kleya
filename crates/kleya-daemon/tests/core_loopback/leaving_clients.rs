@@ -312,6 +312,7 @@ async fn enrollment_is_completed_on_both_sides_or_not_begun() -> Result<()> {
 
     let records = Arc::new(TrustRecords::default());
     let (ready, is_ready) = tokio::sync::oneshot::channel();
+    let (go, may_go) = tokio::sync::oneshot::channel();
     let node = {
         let (records, id) = (Arc::clone(&records), Arc::clone(&lab.node_id));
         let (path, mut binding) = (lab.node_binding_path(), pending.clone());
@@ -320,14 +321,16 @@ async fn enrollment_is_completed_on_both_sides_or_not_begun() -> Result<()> {
             let conn = incoming.await.unwrap();
             let record = records.at(&path);
             ready.send(()).unwrap();
+            may_go.await.unwrap();
             let done = node_handshake(&conn, &id, &mut binding, record, "b", "rev-new", None);
             done.await.map(|_control| (conn, binding.state))
         })
     };
     is_ready.await.unwrap();
     {
-        // The Node cannot store the pairing while this is held.
+        // The Node cannot store the pairing while this is held, so it is held before it begins.
         let _held = records.lock();
+        go.send(()).unwrap();
         eventually("this host has not stored the pairing", || {
             let stored = ctrl.stored(&pending).unwrap();
             stored.is_some_and(|binding| binding.state == HostBindingState::Paired)
