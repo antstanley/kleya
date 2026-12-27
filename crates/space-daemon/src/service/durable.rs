@@ -265,6 +265,13 @@ impl AttachedSpace {
         if shared.is_pending() && is_flushing {
             shared.state = SharedPublicationState::Publishing;
         }
+        // What others contribute comes on its own way, and only to a mount. The earlier time
+        // counts, so that one way that fails for good is not hidden by the other.
+        let has_two_ways = shared.scope == SharedPublicationScope::Contribution;
+        if has_two_ways && self.mounted_at().is_some() {
+            let contributed = reports.applied.last_applied_at;
+            shared.last_applied_at = shared.last_applied_at.min(contributed);
+        }
         Ok(durability)
     }
 }
@@ -411,7 +418,7 @@ fn contributed_status(
         last_published_at: held()
             .filter_map(|(_, active)| active.last_contributed_at)
             .max(),
-        last_applied_at: applied.last_applied_at.max(published.last_applied_at),
+        last_applied_at: published.last_applied_at,
         last_error: last_error.map(bounded_text),
         diverged_refs: copies.refs.into_iter().collect(),
         conflict_paths: copies.paths.into_iter().collect(),

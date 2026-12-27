@@ -84,6 +84,11 @@ pub(super) async fn run(action: SpaceQuarantineCommand, cancel: &CancellationTok
     }
 }
 
+/// Whether a host says that it has quarantines that are not restored.
+pub(crate) fn has_unrestored(status: &SpaceIpcResponse) -> bool {
+    Unrestored::of(status).is_some()
+}
+
 /// What a host says of its own quarantines that are not restored.
 #[derive(Debug, Default)]
 pub(super) struct Unrestored {

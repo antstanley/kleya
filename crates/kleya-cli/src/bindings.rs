@@ -45,6 +45,19 @@ impl BindingStore {
     /// Open or create the default binding store under `$HOME/.config/kleya/bindings`
     /// (or `$KLEYA_BINDINGS_DIR` when explicitly set for tests).
     pub fn open_default() -> Result<Self> {
+        Self::open_at(Self::default_dir()?)
+    }
+
+    /// Open the default binding store if there is one. Creates nothing.
+    pub(crate) fn open_existing() -> Result<Option<Self>> {
+        let dir = Self::default_dir()?;
+        if dir.try_exists()? {
+            return Self::open_at(dir).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn default_dir() -> Result<PathBuf> {
         let dir = if let Some(override_dir) =
             std::env::var_os("KLEYA_BINDINGS_DIR").filter(|v| !v.is_empty())
         {
@@ -58,7 +71,7 @@ impl BindingStore {
                 })?;
             home.join(".config/kleya/bindings")
         };
-        Self::open_at(dir)
+        Ok(dir)
     }
 
     /// Open or create a binding store at `dir` (owner-only `0700`).
@@ -163,6 +176,22 @@ impl BindingStore {
         }
         host_ids.sort();
         Ok(host_ids)
+    }
+
+    /// Every binding by its host ID, also those that cannot be read.
+    pub(crate) fn every(&self) -> Result<Vec<(String, Result<HostBinding>)>> {
+        let mut bindings = Vec::new();
+        for host_id in self.host_ids()? {
+            if let Some(binding) = self.read_by_id(&host_id).transpose() {
+                bindings.push((host_id, binding));
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// The host IDs of the Nodes by the names that were given to them.
+    pub(crate) fn aliases(&self) -> Result<BTreeMap<String, String>> {
+        self.load_aliases()
     }
 
     /// Every binding that can be read. The others are named in a warning, because a damaged one
