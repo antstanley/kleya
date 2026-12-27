@@ -53,7 +53,7 @@ SIGINT → main cancels shared CancellationToken
        → NodeWaitCancelled / Cancelled → exit 130
 ```
 
-Cancellation does not roll back provisioning already accepted by the cloud provider. In raw PTY mode, Ctrl-C transmits to the remote child while external SIGINT cancels the invocation.
+Cancellation does not roll back provisioning already accepted by the cloud provider. This holds for every step after the Node was started, including the machine settings, the job and the shell of `--connect`. The terminal becomes raw only once the shell runs. In raw PTY mode, Ctrl-C transmits to the remote child while external SIGINT cancels the invocation.
 
 ---
 

@@ -33,6 +33,7 @@ pub fn check(kleya: Kleya<'_>, home: &Path, work: &Path) {
     lost_output_is_not_success(kleya);
     a_command_does_not_wait_for_more_input(kleya);
     an_interrupt_ends_a_command_that_nobody_reads(kleya);
+    an_interrupt_ends_the_program_on_the_node(kleya, home);
 }
 
 /// Wait for the end of `child`, but not for ever.
@@ -234,5 +235,27 @@ fn an_interrupt_ends_a_command_that_nobody_reads(kleya: Kleya<'_>) {
     std::thread::sleep(Duration::from_secs(1));
     let process = Pid::from_raw(i32::try_from(child.id()).unwrap());
     kill(process, Signal::SIGINT).unwrap();
-    assert_eq!(wait(&mut child).code(), Some(10));
+    assert_eq!(wait(&mut child).code(), Some(130));
+}
+
+/// The program is told to end and has time to do so, although `kleya` does not wait for it.
+fn an_interrupt_ends_the_program_on_the_node(kleya: Kleya<'_>, home: &Path) {
+    let told = home.join("told-to-end");
+    let script = format!(
+        "trap 'sleep 0.2; echo yes > \"{}\"; exit' TERM; echo ready; while :; do sleep 0.1; done",
+        told.display()
+    );
+    let mut command = kleya(&["node", "exec", "studio", "--", "/bin/sh", "-c", &script]);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 6]).unwrap();
+    let process = Pid::from_raw(i32::try_from(child.id()).unwrap());
+    kill(process, Signal::SIGINT).unwrap();
+    assert_eq!(wait(&mut child).code(), Some(130));
+    let since = Instant::now();
+    while fs::read_to_string(&told).unwrap_or_default() != "yes\n" {
+        assert!(since.elapsed() < Duration::from_secs(20), "it was not told");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
