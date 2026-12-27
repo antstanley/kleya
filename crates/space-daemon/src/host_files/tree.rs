@@ -137,6 +137,9 @@ struct Level {
     name: CString,
     waiting: Vec<(CString, Option<bool>)>,
     passes: usize,
+    /// Whether something in it could not be deleted. Emptying it again would not help, and with
+    /// every directory above doing the same it would take for ever.
+    has_failed: bool,
 }
 
 impl Level {
@@ -147,13 +150,16 @@ impl Level {
             dir,
             name: name.to_owned(),
             passes: 1,
+            has_failed: false,
         })
     }
 
     /// Remove the directory itself, unless there is more to delete in it first.
     fn leave(&mut self, above: &File) -> io::Result<bool> {
         match unlinkat(above, self.name.as_c_str(), UnlinkatFlags::RemoveDir) {
-            Err(Errno::ENOTEMPTY | Errno::EEXIST) if self.passes < HOST_FILES_DELETE_PASSES_MAX => {
+            Err(Errno::ENOTEMPTY | Errno::EEXIST)
+                if !self.has_failed && self.passes < HOST_FILES_DELETE_PASSES_MAX =>
+            {
                 // A program has written to it since it was listed.
                 self.passes += 1;
                 self.waiting = entries(&self.dir)?;
@@ -169,10 +175,22 @@ fn remove_entry(level: &Level, name: &CStr, told: Option<bool>, dev: u64) -> io:
     if is_dir_entry(&level.dir, name, told)? {
         return match Level::enter(&level.dir, name, dev) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            // A program has put a link or a file in its place since it was listed.
+            Err(err) if is_other(&err) => unlink(&level.dir, name),
             entered => entered.map(Some),
         };
     }
-    gone(unlinkat(&level.dir, name, UnlinkatFlags::NoRemoveDir)).map(|()| None)
+    unlink(&level.dir, name)
+}
+
+fn unlink(dir: &File, name: &CStr) -> io::Result<Below> {
+    gone(unlinkat(dir, name, UnlinkatFlags::NoRemoveDir)).map(|()| None)
+}
+
+/// Whether opening a directory has failed because it is a link or a file.
+fn is_other(err: &io::Error) -> bool {
+    let errno = err.raw_os_error().map(Errno::from_raw);
+    matches!(errno, Some(Errno::ELOOP | Errno::ENOTDIR))
 }
 
 /// The directory to go on with, if there is one.
@@ -219,10 +237,15 @@ pub(super) fn remove(top: &File, name: &CStr, aside: Aside<'_>) -> io::Result<()
         };
         match step {
             Ok(next) => levels.extend(next),
-            Err(err) => failed = failed.or(Some(err)),
+            Err(err) => {
+                failed = failed.or(Some(err));
+                // The directory with the entry, whether or not that was a directory itself.
+                if let Some(level) = levels.last_mut() {
+                    level.has_failed = true;
+                }
+            }
         }
     }
-    // An entry that a program has replaced meanwhile fails once and is gone in the next pass.
     match look(top, name)? {
         None => Ok(()),
         Some(_) => Err(failed.unwrap_or_else(|| Errno::ENOTEMPTY.into())),

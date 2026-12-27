@@ -74,10 +74,10 @@ fn a_directory_that_becomes_a_link_is_not_followed() {
     symlink(outside.path(), top.path().join("ws/swapped")).unwrap();
     let dev = level.dir.metadata().unwrap().dev();
     let before = fs::metadata(outside.path()).unwrap().mode();
-    assert!(remove_entry(&level, c"swapped", Some(true), dev).is_err());
+    let below = remove_entry(&level, c"swapped", Some(true), dev).unwrap();
+    assert!(below.is_none() && !top.path().join("ws/swapped").is_symlink());
     assert!(outside.path().join("kept").exists());
     assert_eq!(fs::metadata(outside.path()).unwrap().mode(), before);
-    // The next pass sees it as what it is.
     remove_plain(top.path(), c"ws").unwrap();
     assert!(outside.path().join("kept").exists());
 }

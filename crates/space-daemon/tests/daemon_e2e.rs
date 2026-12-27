@@ -105,6 +105,8 @@ use nfs_client::RpcClient;
 mod artifacts;
 #[path = "daemon_e2e/connections.rs"]
 mod connections;
+#[path = "daemon_e2e/host_files.rs"]
+mod host_files;
 #[path = "daemon_e2e/hydration_rules.rs"]
 mod hydration_rules;
 #[path = "daemon_e2e/inbound_sessions.rs"]
@@ -1388,7 +1390,7 @@ fn daemon_options(
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
         home_dir: None,
-        cache_home: None,
+        cache_home: Some(state_dir.with_file_name("cache")),
         sockets: KleyadSockets::in_run_dir(run_dir),
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),

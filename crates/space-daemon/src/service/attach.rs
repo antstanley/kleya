@@ -10,7 +10,7 @@ use crate::{
     access::{AccessSource, Followed},
     claims::ClaimSource,
     contributions::{
-        apply::{correct_config, create_repository},
+        apply::{correct_config, create_repository, renew_exclude},
         Unrestored,
     },
     lease_marks::LeaseMarksFile,
@@ -663,6 +663,9 @@ impl SpaceDaemon {
         create_repository(&attached.vfs)?;
         if let Err(error) = correct_config(&attached.vfs) {
             warn!(%error, "the managed settings in repo/.git/config were not checked");
+        }
+        if let Err(error) = renew_exclude(&attached.vfs) {
+            warn!(%error, "repo/.git/info/exclude was not brought up to date");
         }
         let request = MountRequest {
             space: &attached.config.space_name,
