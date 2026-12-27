@@ -208,6 +208,8 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
         if is_job {
             let _ = write_frame(&mut stream, &NodeFrame::finished(0)).await;
         }
+        // The session goes on until `kleya` ends it.
+        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
     }
 }
 

@@ -26,7 +26,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -144,7 +144,7 @@ struct Fake {
     /// The end of what the client asked for.
     last: NodeFrame,
     /// The control stream of the last session, on which a test speaks for the Node.
-    control: Arc<Mutex<Option<ControlStream>>>,
+    control: Arc<std::sync::Mutex<Option<ControlStream>>>,
 }
 
 /// The connections of one client. They stay open while the Node is silent.
