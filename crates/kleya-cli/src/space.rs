@@ -60,7 +60,6 @@ pub(crate) mod enter;
 mod exec;
 mod grants;
 mod init;
-pub(crate) use init::quoted;
 mod lost_record;
 mod mount;
 mod node_access;
