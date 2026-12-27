@@ -181,7 +181,9 @@ pub struct SharedPublicationStatus {
     /// When this host last stored its changes, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_published_at: Option<u64>,
-    /// When this host last looked for changes of others and had applied all that it could.
+    /// When this host last looked for changes of others and had applied all that it could. On a
+    /// host with a mount that may only contribute, the time since when both the shared data and
+    /// the contributions of others are complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_applied_at: Option<u64>,
     /// Why something is not stored, or a change of another host not applied.

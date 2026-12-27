@@ -1567,7 +1567,7 @@
         "last_applied_at": {
           "type": "integer",
           "minimum": 0,
-          "description": "When this host last looked for changes of others and had applied all of them."
+          "description": "When this host last looked for changes of others and had applied all of them. With a mount and a grant that may only contribute, the earlier of the time for the shared data and that for the contributions of others."
         },
         "last_error": { "type": "string", "minLength": 1 },
         "diverged_refs": {
