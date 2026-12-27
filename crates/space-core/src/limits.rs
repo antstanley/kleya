@@ -518,6 +518,11 @@ const _: () = assert!(CLAIM_TIMEOUT_SECONDS < GIT_LOCK_TTL_SECONDS);
 // Whoever finds a claim too young for the lock has replaced it long before it may be deleted.
 const _: () = assert!(CLAIM_REUSE_LOCK_SECONDS + GC_RETENTION_SECONDS <= CLAIM_RETENTION_SECONDS);
 const _: () = assert!(CLAIM_TIMEOUT_SECONDS < SHARED_POLL_SECONDS);
+// One look at the bucket that fails or takes long is not yet a problem in `kleya status`.
+const _: () = assert!(
+    kleya_core::limits::STATUS_BUCKET_SILENT_SECONDS
+        >= 4 * (SHARED_POLL_SECONDS + CLAIM_TIMEOUT_SECONDS)
+);
 const _: () = assert!(CLAIM_B64_MAX == CLAIM_BYTES_MAX.div_ceil(3) * 4);
 const _: () = assert!(
     8 * ((GRANT_WORKSPACES_MAX * WORKSPACE_NAME_BYTES_MAX) as u64) < CLAIM_RECORD_BYTES_MAX

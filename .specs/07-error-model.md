@@ -1,6 +1,6 @@
 # 07 — Error Model
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes through workspace services. [Main](../crates/kleya-cli/src/main.rs) records the display string on stderr and converts the error into a stable process exit code via [`exit_code::code_for`](../crates/kleya-cli/src/exit_code.rs).
 
@@ -39,6 +39,8 @@ Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `k
 A Space flush that cannot commit a complete snapshot (`FlushIncomplete`) and a garbage collection, or its dry run, that stops because it cannot tell what is referenced (`GcStopped`) return `Io` (74). During garbage collection this includes a record that fails its time or grant check. `space-core` maps both to `SpaceExitCode::Io`, and `kleya-spaced` reports them with the IPC and worker error code `io`. Neither discards local data. Diagnostics name the workspace path or the object key and never include record contents.
 
 Updating binaries uses the existing categories. An installed binary that the target release does not contain or that is not trusted, a download that fails verification, a new binary that does not report the target version, and a replacement that stopped part way return `Io` (74). Asking Kleya to install or update a binary it does not publish, and `kleya cap update --node` or `kleya node update` without a suitable local binary, return `ConfigInvalid` (2). An interrupt of `kleya update` before the first replacement, or of `kleya node update` while it waits for the Node, returns `UserAborted` (10). No failure is reported with status 0.
+
+`kleya status` exits `1` if something needs attention, also if it could not ask everything, and `74` if it found no problem but could not ask a Node or a part of its state. Neither is an error of the command: the result is on stdout in both cases.
 
 `kleya node provider setup` uses the existing categories. A plan or step with a conflict, an account that differs from the pinned one, `--yes` without a pinned account, and no terminal without `--yes` return `ConfigInvalid` (2). Declining the question returns `UserAborted` (10). A step that the provider refuses returns `PluginFailed` (70), also if earlier steps succeeded. A step that is still `pending` at the end of its limit returns `NodeWaitTimeout` (6). SIGINT returns `NodeWaitCancelled` (130). `0` means that everything in the plan is in place, or for `--dry-run` that a plan without conflicts could be made.
 
