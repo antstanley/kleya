@@ -82,6 +82,9 @@ pub const CORE_UPDATE_CONFIRM_SECONDS_MAX: u64 = 240;
 pub const CORE_UPDATE_POLL_SECONDS: u64 = 2;
 /// Controller: a revocation notice to a Node in all, with the wait for other requests.
 pub const REVOKE_NOTICE_TIMEOUT_SECONDS: u64 = 30;
+/// `kleyad`: requests to Nodes that set up a `kleya/core/1` session at the same time. Further ones
+/// wait.
+pub const CORE_SETUPS_MAX: usize = 32;
 /// `kleyad`: data that a peer may have in flight on one connection before it is authenticated.
 pub const UNAUTHENTICATED_RECEIVE_WINDOW_BYTES: u32 = 65_536;
 /// `kleyad`: bidirectional streams that a peer may have open before it is authenticated.
@@ -169,6 +172,7 @@ const _: () = assert!(
     CORE_UPDATE_POLL_SECONDS > 0 && CORE_UPDATE_POLL_SECONDS < CORE_UPDATE_CONFIRM_SECONDS_MAX
 );
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_WINDOW_BYTES == 65_536);
+const _: () = assert!(CORE_SETUPS_MAX > 0 && CORE_SETUPS_MAX < HANDSHAKING_DIALS_MAX);
 const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX > UNAUTHENTICATED_UNI_STREAMS_MAX);
 const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX < AUTHENTICATED_STREAMS_MAX);
 const _: () = assert!(UNAUTHENTICATED_SESSIONS_MAX > 0);
