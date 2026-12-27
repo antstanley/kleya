@@ -3,6 +3,7 @@
 use crate::{
     backend::terminate_command,
     bus::{invalid_reply, resolve_bin_dir},
+    config_loader::shown_file,
     output, update,
 };
 use kleya_core::{
@@ -102,9 +103,11 @@ pub fn resolve_active_provider(
     cfg.default_provider
         .clone()
         .ok_or_else(|| Error::ConfigInvalid {
-            reason: "no compute provider selected; pass --provider <name> or set default_provider \
-                     in ~/.config/kleya/config.toml (e.g. default_provider = \"aws\")"
-                .into(),
+            reason: format!(
+                "no compute provider selected; pass --provider <name> or set default_provider \
+                 (e.g. default_provider = \"aws\") in {}",
+                shown_file(cfg)
+            ),
         })
 }
 

@@ -3,7 +3,7 @@
 
 use crate::{
     clap_args::{Cli, SetupArgs, TeardownArgs},
-    config_loader::{file_to_edit, unusual_file},
+    config_loader::shown_file,
     dispatch::{ask_person, Answer},
     envelope::{print_json_data, SetupReport, SetupResult},
     output::{self, Results},
@@ -14,7 +14,6 @@ use kleya_core::{
     util::{shell_word, wait_or_cancel},
     Error, ParsedConfig, PluginName, Result,
 };
-use kleya_ipc::store_place::quoted;
 use node_core::{
     SetupAction, SetupDirection, SetupPlan, SetupSpec, SetupStep, SetupStepOutcome, SetupStepState,
     SpaceAccess,
@@ -330,11 +329,7 @@ fn what_next(cfg: &ParsedConfig, next: &[String], direction: SetupDirection) -> 
     if next.is_empty() || direction == SetupDirection::Teardown {
         return next.to_vec();
     }
-    let file = quoted(&file_to_edit(cfg.file.as_deref()));
-    let option = unusual_file(cfg).map_or_else(String::new, |_| {
-        format!(", which other commands read only with --config {file} or KLEYA_CONFIG")
-    });
-    let named = format!("the configuration file of kleya is {file}{option}");
+    let named = format!("the configuration file of kleya is {}", shown_file(cfg));
     std::iter::once(named).chain(next.iter().cloned()).collect()
 }
 

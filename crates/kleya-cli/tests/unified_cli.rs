@@ -73,6 +73,45 @@ fn setup_env_dir() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     (tmp, bin_dir, run_dir, cfg_path)
 }
 
+/// It is the one that `kleya` has read, or the one in the usual place.
+#[test]
+fn a_command_without_a_provider_names_the_configuration_file_to_change() {
+    let (tmp, _, _, cfg_path) = setup_env_dir();
+    let list = |args: &[&str], file: Option<&Path>| {
+        let out = Command::new(kleya_bin())
+            .env("HOME", tmp.path())
+            .env_remove("KLEYA_PROVIDER")
+            .env_remove("KLEYA_CONFIG")
+            .envs(file.map(|file| ("KLEYA_CONFIG", file)))
+            .args(args)
+            .arg("list")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let text = String::from_utf8(out.stderr).unwrap();
+        let (_, named) = text
+            .split_once("(e.g. default_provider = \"aws\") in ")
+            .unwrap();
+        named.trim_end().to_owned()
+    };
+    let usual = tmp.path().join(".config/kleya/config.toml");
+    let quoted = |path: &Path| format!("'{}'", path.display());
+    assert_eq!(list(&[], None), quoted(&usual));
+
+    let file = quoted(&cfg_path);
+    let elsewhere =
+        format!("{file}, which other commands read only with --config {file} or KLEYA_CONFIG");
+    let option = ["--config", cfg_path.to_str().unwrap()];
+    assert_eq!(list(&option, None), elsewhere);
+    assert_eq!(list(&[], Some(&cfg_path)), elsewhere);
+
+    // Another format in the usual place.
+    let yaml = usual.with_extension("yaml");
+    fs::create_dir_all(yaml.parent().unwrap()).unwrap();
+    fs::write(&yaml, "capabilities: {}\n").unwrap();
+    assert_eq!(list(&[], None), quoted(&yaml));
+}
+
 #[test]
 fn zero_provider_commands_succeed_without_compute_plugin() {
     let (tmp, _bin_dir, run_dir, cfg_path) = setup_env_dir();
