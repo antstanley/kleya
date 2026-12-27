@@ -330,7 +330,13 @@ async fn an_attach_that_a_new_record_overtakes_ends_with_its_keys_or_is_refused(
             assert_eq!(behind, [], "before request {number}: {reply:?}");
             // An attach that had read the older record before goes on until the next look.
             let is_attached = reply == SpaceIpcResponse::Ok;
-            assert_eq!(host.poll().await, is_attached, "before request {number}");
+            // The daemon also looks by itself, and may have ended a revoked grant already.
+            let has_read = host.poll().await;
+            let may_have_ended = revokes && is_attached;
+            assert!(
+                has_read == is_attached || may_have_ended,
+                "before request {number}, revokes: {revokes}"
+            );
             assert_eq!(host.is_active().await, !revokes, "before request {number}");
             if revokes {
                 if !is_attached {
