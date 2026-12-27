@@ -199,6 +199,18 @@ If the launch exits `74` instead, the release could not be read. Check that `htt
 
 The provider plugin is of another version than your `kleya`. Nothing was started. Run `kleya node provider update aws`. If you built `kleya` yourself, build `kleya-node-aws` from the same commit.
 
+### The provider plugin `is probably of another version` (exit `74`)
+
+The provider plugin is older or newer than your `kleya`. A launch finds this out before it starts anything. If the message says that a Node may have been launched all the same, follow it. Run `kleya node provider update aws`. Kleya does not publish plugins of others: get a version of yours that lists its `backends` ([wire contract](nodes.md#wire-contract)).
+
+### `does not know the backend` (exit `2`)
+
+`--backend`, or `backend` in `[providers.aws]`, names a backend that the plugin does not have. The message lists those that it has, and nothing was started. `kleya-node-aws` has only `ec2`, so you can leave the setting out.
+
+### `is not the ID of a Node` (exit `2`)
+
+The ID of an EC2 Node is `i-` and hexadecimal digits. Copy it from `kleya list`, or use the name of the Node.
+
 ### No capacity (exit `71`) or quota reached (exit `72`)
 
 Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.

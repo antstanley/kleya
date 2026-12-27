@@ -106,7 +106,7 @@ Does the same as `kleya cap enable` for one capability, or for all in `capabilit
 Launch a cloud Node via the active `kleya-node-<provider>` compute plugin (`node-provider/v1`), enroll over `kleya/core/1`, and optionally attach a Space, configure machine settings, run a job, and connect.
 
 ```text
-kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
+kleya launch [--backend <NAME>] [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
              [--market spot|on-demand] [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
              [--enrollment secret|fingerprint] [--machine <FILE>] [--remote-job <FILE>]
              [--space <SPACE> [--ws <WS>] [--shared-write] [--lease-mode strict|optimistic]
@@ -115,6 +115,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 
 | Flag | Default | Description |
 |---|---|---|
+| `--backend <NAME>` | Provider default (`ec2` on AWS) | How the provider runs the Node. `kleya node provider list` names the backends of each plugin. `kleya-node-aws` has only `ec2`; any other name exits `2` and starts nothing |
 | `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
@@ -123,7 +124,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--wait-bootstrap` | Off | Wait for authenticated `kleya-noded` readiness even without `--connect` |
 | `--no-wait-bootstrap` | Off | Return immediately after compute state reaches `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`) |
 | `--dry-run` | Off | Print one launch plan summary line on stdout without provisioning |
-| `--enrollment <MODE>` | `secret` | `secret` (workload KMS/secret delivery) or `fingerprint` (out-of-band BLAKE3 fingerprint verification) |
+| `--enrollment <MODE>` | Backend default (`secret` on AWS) | `secret` (workload KMS/secret delivery) or `fingerprint` (out-of-band BLAKE3 fingerprint verification) |
 | `--machine <FILE>` | Unset | Apply a `RemoteMachine` JSON document (<= 1 MiB) after readiness |
 | `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` |
 | `--space <SPACE>` | Unset | Attach a configured Space to the launched Node and mount it at `~/space/<SPACE>` in a single pass (also enables `"spaces"` on first boot) |
@@ -138,7 +139,9 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 kleya list [--json]
 ```
 
-Lists Kleya-managed Nodes from the active compute provider plugin. With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `state`, `managed`, `summary`).
+Lists Kleya-managed Nodes from the active compute provider plugin, of all its backends. Each line has, separated by tabs: ID, name, state, backend, size, market, scope, start, and end if the provider ends the Node by itself. `-` stands for what is not known. If a backend could not be read, stderr names it and its Nodes are missing.
+
+With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `backend`, `node_kind`, `state`, `managed`, `instance_type`, `market`, `started_at`, `expires_at`, `summary`).
 
 ### `kleya connect`
 
@@ -191,7 +194,7 @@ kleya node provider disable <PROVIDER>
 kleya node provider update [<PROVIDER>]
 ```
 
-- `list --json` emits `JsonList<ProviderPluginStatus>` (`provider`, `binary_path`, `protocol`, `version`, `enrollment_modes`).
+- `list --json` emits `JsonList<ProviderPluginStatus>` (`provider`, `binary_path`, `protocol`, `version`, `enrollment_modes`, `backends`). A plugin that gives no valid answer is left out, and stderr says why.
 - `enable` treats `kleya-node-<provider>` as [`kleya cap enable`](#kleya-cap-enable) treats a local capability daemon, then calls `describe-provider`. Only `aws` is published by Kleya. Any other provider must be in `bin_dir` already, or the command exits `2`.
 - `disable` prints removal instructions without modifying cloud resources.
 - `update` brings `kleya-node-aws` to the version of `kleya`. Naming a third-party provider exits `2`. Without `<PROVIDER>`, third-party plugins are skipped with a note on stderr.

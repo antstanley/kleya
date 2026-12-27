@@ -1,6 +1,6 @@
 # 06 — Launch and Connect
 
-**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 This page describes the runtime orchestration that turns `kleya launch`, `kleya connect`, and `kleya terminate` into authenticated `kleya/core/1` + `kleya/node/1` sessions across pluggable compute providers. See [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md) and [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md) for full cross-capability and plugin RPC flows.
 
@@ -14,7 +14,7 @@ Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init wai
 
 ## Zero-config defaults
 
-Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB), while `kleya` enforces shared wait budgets:
+Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, backend `ec2`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB), while `kleya` enforces shared wait budgets:
 
 | Constant | Value | Purpose |
 |---|---|---|
@@ -27,7 +27,7 @@ Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `mark
 
 `kleya launch` does **not** auto-attach by default.
 
-Validate local inputs (`RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and prints the Node summary (plus an `enroll with:` hint on `--enrollment fingerprint` without readiness).
+Validate local inputs (`RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. Before that, also with `--dry-run`, `kleya` reads the [backends](nodes/specs/05-compute-provider-plugins.md#backends) of the plugin and lets its enrollment preflight settle backend and enrollment mode. On a real launch, `kleya` generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and prints the Node summary (plus an `enroll with:` hint on `--enrollment fingerprint` without readiness).
 
 Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
 
@@ -39,7 +39,7 @@ Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node
 - For cloud Nodes, `kleya` queries the active `kleya-node-<provider>` plugin (`list` / `describe`):
   - 0 matches → `Error::InstanceNotFound` (3)
   - 1 match → verify `managed == true` (else `Error::UnmanagedNode`, 9) and match its local `HostBinding`
-  - >1 matches → `Error::AmbiguousNodeHandle` (4)
+  - >1 matches → `Error::AmbiguousNodeHandle` (4). stderr names up to 8 of them by ID and backend, because two backends can each have a Node of that name
 - A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke`, `kleya terminate` and `kleya space revoke --node` still accept it. `kleya node revoke` also offers to end the Node's access to Spaces (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
 ---

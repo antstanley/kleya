@@ -88,9 +88,9 @@ A new section after "Wire protocol":
 >
 > A provider offers one or more backends: ways to run a Node that share an account and credentials. `NodeProviderInfo.backends` lists them, with the node kind, enrollment modes and markets of each, and how it holds a Space: `mount`, `copy` or `none`. The first enrollment mode is the default. A provider with one kind of machine lists one backend.
 >
-> `kleya` passes `--backend` as `NodeLaunchSpec.backend`, or null for the plugin to use its configured one. Size, market and disk are passed the same way. The plugin, not `kleya`, knows which values a backend takes, and refuses others with `config-invalid` and the list of valid ones. It never ignores a value.
+> `kleya` passes `--backend` and `--enrollment` to `enrollment-preflight`, and leaves out what was not given. The plugin then uses its configured backend and the first mode of that backend. The reply says what the launch will use, and `kleya` puts both into `NodeLaunchSpec`, so preflight and launch cannot differ. Size, market and disk are passed on with the launch. The plugin, not `kleya`, knows which values a backend takes, and refuses others with `config-invalid` and the list of valid ones. It never ignores a value.
 >
-> `kleya` refuses `--space` and the `spaces` capability for a backend with `spaces: none` before it launches anything. The capability is dropped without an error if it comes from `capabilities.enabled` and not from the command line, and stderr says so.
+> `kleya` refuses `--space` before it launches anything, unless the backend has `spaces: mount`. It leaves the `spaces` capability of `capabilities.enabled` out of the launch then, without an error, and stderr says so. It treats `copy` like `none` until it can keep a Space as a copy (B7).
 >
 > `ProviderNode` says what a Node is: `backend`, `node_kind`, `instance_type`, `market`, `started_at`, and `expires_at` if the provider will end it by itself. `kleya list` prints them. `kleya` stores the `node_kind` of the reply in `HostBinding` and never infers it.
 >
@@ -152,11 +152,11 @@ A new section after "Reference AWS provider":
 > | `stopped` | `stopped` | — | `SUSPENDED` |
 > | `terminated` | `terminated` | `STOPPED`, `DELETED` | `TERMINATED` |
 >
-> `wait-running` ends at once with `provider` and the reason that AWS gives if the state is one from which the Node will not start.
+> `wait-running` ends at once with `provider` (`config-invalid` on EC2 until B5) and the reason that AWS gives if the state is one from which the Node will not start.
 >
 > **What makes a Node managed.** On EC2 it is the tag. A Fargate task is managed if it runs in the `kleya` cluster of setup and its task definition family begins with `kleya-node-`. The name is in a tag, and also in the container override that `DescribeTasks` returns, because AWS documents that it deletes the tags of a stopped task. A MicroVM cannot carry tags or a name. It is managed if it runs from an image that carries kleya's tags, and nothing but `kleya launch` runs those images. Its name is known only to the host that launched it, from its `HostBinding`; other hosts see the ID.
 >
-> **`list`** reads EC2 with the tag filter, Fargate with `ListTasks` for `RUNNING` in the cluster and `DescribeTasks`, and MicroVMs with `ListMicrovms` for each tagged image. It leaves out MicroVMs that are `TERMINATED`, which AWS still returns for half an hour and more. `describe` shows them, with the reason. A backend that was never set up has none. If AWS denies access to a backend, the reply names it in `unread`, `kleya` prints that on stderr, and the rest is listed. Any other failure fails the command, so that a missing Node is never taken for a terminated one.
+> **`list`** reads EC2 with the tag filter, Fargate with `ListTasks` for `RUNNING` in the cluster and `DescribeTasks`, and MicroVMs with `ListMicrovms` for each tagged image. It leaves out MicroVMs that are `TERMINATED`, which AWS still returns for half an hour and more. `describe` shows them, with the reason. A backend that was never set up has none. If AWS denies access to a backend, the reply names it in `unread`, `kleya` prints that on stderr, and the rest is listed. Any other failure fails the command, and so does a denial if no backend can be read, so that a missing Node is never taken for a terminated one.
 >
 > **`find-by-nonce`** uses the client token on EC2 and `startedBy` on Fargate, where it asks for `RUNNING` and for `STOPPED` tasks. A MicroVM cannot be found this way, and the answer is empty. A `RunMicrovm` whose reply is lost is repeated with the same client token and returns the same VM. That answer always says `PENDING`, also for a VM that has ended, so `GetMicrovm` follows. A MicroVM that is lost all the same appears in `list` and ends by itself at its time limit.
 
@@ -897,6 +897,14 @@ B7 has to supply:
 | B7 | Spaces as local copies on both | B5, B6, and the change without a mount | Live |
 
 **Applied.** B1 has applied its parts of the blocks above to the canonical pages, without `backend` and the other two backends: the disk, `spot_type`, tags, shutdown behaviour and termination in the reference provider, the EC2 column of the capacity and quota table, `--disk`, `disk_gib`, and exit codes 71 and 72. The "Current text" of those blocks is therefore out of date.
+
+B2 has applied the parts on `node-provider/v1`, `--backend` and `kleya list`, the schemas and the `ComputeBackend` trait, for `ec2` alone. The enrollment modes in the schema stay `secret` and `fingerprint`, and `attest` is missing, until B4. `--node-kind` of `kleya node enroll` does not take the two new kinds, because no Node of them can exist yet. The canonical pages say `ec2` where the blocks above name three backends. What the later parts have to do:
+
+- **B4** adds `attested` to the mode, the method `attest`, and to `ComputeBackend` a method `attest` whose default refuses it, as `seal` does.
+- **B5 and B6** add a variant to `Backend` with its entry in `Backend::ALL`, the form of its IDs in `Backend::of_node`, and an implementation of `ComputeBackend`. B5, with the first backend that lacks a mode or a market, also checks both before a launch, names a denied backend in `unread`, which is always empty with one backend, and lets `wait-running` answer `provider` on EC2 as well. The setup takes its `--backend` through the same `Backend::named`.
+- **B5** also makes `kleya space attach` and `kleya cap enable spaces --node` refuse a Node that cannot hold a Space. Only a launch checks that so far.
+- **B5 or B6** splits the reply to `list` if an account can have more than about 200 Nodes: one line holds 64 KiB.
+- **B7** lets `can_mount` in `kleya-cli` accept `copy`.
 
 **Order.** B1 needs nothing else in either change and ships first, together with S1 and S2: larger disks, clear errors and a setup by one command are what EC2 Nodes lack today. Fargate comes before MicroVMs, because it needs no image build. The two changes together have eleven pull requests. Each brings its part of the documentation, the skill and the evals, and applies the blocks above that it implements to the canonical pages. Teardown (S4) removes the components of a backend from the pull request on that adds them.
 

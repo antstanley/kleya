@@ -1,6 +1,6 @@
 # 02 — Capability, Plugin Management and Multi-Binary Updates
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** cli
 
 `kleya cap` and `kleya node provider` give users explicit control over which Tier 1 capabilities (`kleya-noded`, `kleya-spaced`) and Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) are installed and enabled on their workstation or on paired Nodes.
 
@@ -58,7 +58,7 @@ A launched Node downloads its binaries on first boot and checks them with `sha25
    - **`kleya cap update [<cap>] [--node HANDLE]`** does the same for one capability or for every enabled one. Naming a third-party capability is `ConfigInvalid` (2). Without a name, third-party capabilities are skipped with a note on stderr. With `--node`, a missing, untrusted or unsuitable local binary of any of them is `ConfigInvalid` (2) and nothing is sent.
 3. **`kleya cap disable <cap> [--node HANDLE] [--force]`** stops the capability's service unit or background daemon cleanly (unmounting each local Space, with `--force` if given, naming each local store that is kept, and stopping with the error of the first that fails), unregisters its ALPN from `kleyad`, and marks it disabled without deleting user data. A launched Node refuses this with `Io` (74), and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
 4. **`kleya node provider [list | enable <provider> | disable <provider> | update [<provider>]]`**:
-   - `list` scans `bin_dir` for valid `kleya-node-<provider>` binaries, calls `DescribeProvider` (`node-provider/v1`), and prints `ProviderPluginStatus` records (including third-party plugins dropped into `bin_dir`).
+   - `list` scans `bin_dir` for valid `kleya-node-<provider>` binaries, calls `DescribeProvider` (`node-provider/v1`), and prints `ProviderPluginStatus` records (including third-party plugins dropped into `bin_dir`) with the [backends](../../nodes/specs/05-compute-provider-plugins.md#backends) of each. A plugin whose reply is not valid is left out, and stderr says why.
    - `enable <provider>` and `update [<provider>]` treat `kleya-node-<provider>` as `kleya cap enable` and `kleya cap update` treat a local capability binary. `enable` then calls `DescribeProvider`.
    - `disable <provider>` removes it from the enabled provider list without deleting provider cloud state.
    - [`setup <provider>`](01-command-tree.md#provider-setup) is specified with the command tree.

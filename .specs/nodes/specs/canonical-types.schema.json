@@ -204,34 +204,78 @@
     "ProviderNode": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["provider", "scope", "node_id", "state", "managed"],
+      "required": ["provider", "scope", "node_id", "backend", "node_kind", "state", "managed"],
       "properties": {
         "provider": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/PluginName" },
         "scope": { "type": "string", "minLength": 1 },
         "node_id": { "$ref": "#/$defs/ProviderNodeId" },
         "name": { "type": ["string", "null"], "minLength": 1, "maxLength": 63 },
+        "backend": { "$ref": "#/$defs/BackendName" },
+        "node_kind": { "$ref": "https://kleya.dev/schemas/core-canonical-types.schema.json#/$defs/NodeKind" },
         "state": { "$ref": "#/$defs/ProviderNodeState" },
         "managed": { "type": "boolean" },
+        "instance_type": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+        "market": { "enum": ["spot", "on-demand", null] },
+        "started_at": { "type": ["string", "null"], "format": "date-time" },
+        "expires_at": { "type": ["string", "null"], "format": "date-time" },
         "summary": { "type": ["string", "null"] }
+      }
+    },
+    "BackendName": {
+      "description": "Name of a way in which a provider runs a Node, as --backend takes it.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "EnrollmentMode": { "enum": ["secret", "fingerprint"] },
+    "NodeBackendInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "node_kind", "enrollment_modes", "markets", "spaces"],
+      "properties": {
+        "name": { "$ref": "#/$defs/BackendName" },
+        "node_kind": { "$ref": "https://kleya.dev/schemas/core-canonical-types.schema.json#/$defs/NodeKind" },
+        "enrollment_modes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "The first is the default.",
+          "items": { "$ref": "#/$defs/EnrollmentMode" }
+        },
+        "markets": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Empty for a backend without markets.",
+          "items": { "enum": ["spot", "on-demand"] }
+        },
+        "spaces": {
+          "enum": ["mount", "copy", "none"],
+          "description": "How a Node of the backend holds a Space."
+        }
+      }
+    },
+    "UnreadBackend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "reason"],
+      "properties": {
+        "backend": { "$ref": "#/$defs/BackendName" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 512 }
       }
     },
     "NodeProviderInfo": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["provider", "protocol", "version", "node_kinds", "enrollment_modes"],
+      "required": ["provider", "protocol", "version", "backends"],
       "properties": {
         "provider": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/PluginName" },
         "protocol": { "const": "node-provider/v1" },
         "version": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "node_kinds": {
+        "backends": {
           "type": "array",
           "minItems": 1,
-          "items": { "enum": ["aws-ec2", "bare-metal", "macos", "container"] }
-        },
-        "enrollment_modes": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "enum": ["secret", "fingerprint"] }
+          "maxItems": 8,
+          "description": "Each name once.",
+          "items": { "$ref": "#/$defs/NodeBackendInfo" }
         }
       }
     },
@@ -255,9 +299,10 @@
         "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" },
         "launch_nonce": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
         "controller": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
-        "enrollment": { "enum": ["secret", "fingerprint"] },
+        "backend": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/BackendName" }] },
+        "enrollment": { "$ref": "#/$defs/EnrollmentMode" },
         "delivery_key": { "type": ["string", "null"], "minLength": 1 },
-        "instance_type": { "type": ["string", "null"], "minLength": 1 },
+        "instance_type": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
         "market": { "enum": ["spot", "on-demand", null] },
         "disk_gib": { "type": ["integer", "null"], "minimum": 1, "maximum": 65536 },
         "enabled_capabilities": {
@@ -408,7 +453,7 @@
       "description": "Line-delimited UTF-8 JSON-RPC request from kleya CLI to kleya-node-<provider>.",
       "oneOf": [
         { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "describe-provider" } } },
-        { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind", "provider_config"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "enrollment-preflight" }, "provider_config": { "type": "object" } } },
+        { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind", "provider_config"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "enrollment-preflight" }, "backend": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/BackendName" }] }, "enrollment": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/EnrollmentMode" }] }, "provider_config": { "type": "object" } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind", "spec"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "launch" }, "spec": { "$ref": "#/$defs/NodeLaunchSpec" } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind", "node_id", "timeout_seconds", "provider_config"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "wait-running" }, "node_id": { "$ref": "#/$defs/ProviderNodeId" }, "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 }, "provider_config": { "type": "object" } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "protocol", "kind", "provider_config"], "properties": { "id": { "type": "integer", "minimum": 1 }, "protocol": { "const": "node-provider/v1" }, "kind": { "const": "list" }, "name": { "type": ["string", "null"] }, "provider_config": { "type": "object" } } },
@@ -442,10 +487,10 @@
       "oneOf": [
         { "type": "object", "additionalProperties": false, "required": ["id", "kind"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "ok" } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "info"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "provider-info" }, "info": { "$ref": "#/$defs/NodeProviderInfo" } } },
-        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "scope", "delivery_key"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "preflight" }, "scope": { "type": "string", "minLength": 1 }, "delivery_key": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "scope", "backend", "enrollment"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "preflight" }, "scope": { "type": "string", "minLength": 1 }, "backend": { "$ref": "#/$defs/BackendName" }, "enrollment": { "$ref": "#/$defs/EnrollmentMode" }, "delivery_key": { "type": "string", "minLength": 1 } }, "if": { "properties": { "enrollment": { "const": "secret" } } }, "then": { "required": ["delivery_key"] }, "else": { "not": { "required": ["delivery_key"] } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "dry_run_summary"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "launched" }, "dry_run_summary": { "type": ["string", "null"] }, "node": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/ProviderNode" }] } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "node"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "node" }, "node": { "$ref": "#/$defs/ProviderNode" } } },
-        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "nodes"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "nodes" }, "nodes": { "type": "array", "items": { "$ref": "#/$defs/ProviderNode" } } } },
+        { "type": "object", "additionalProperties": false, "required": ["id", "kind", "nodes", "unread"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "nodes" }, "nodes": { "type": "array", "items": { "$ref": "#/$defs/ProviderNode" } }, "unread": { "type": "array", "maxItems": 8, "description": "Backends whose Nodes are missing, because access to them was denied.", "items": { "$ref": "#/$defs/UnreadBackend" } } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "envelope_b64"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "sealed" }, "envelope_b64": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "code", "message"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "error" }, "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled", "capacity", "quota", "conflict"] }, "message": { "type": "string", "minLength": 1 } } },
         { "$ref": "#/$defs/SetupPlanResponse" },
