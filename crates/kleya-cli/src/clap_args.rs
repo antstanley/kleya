@@ -200,6 +200,22 @@ pub enum CredsCommand {
         /// Name of the secret
         name: String,
     },
+    /// Send stored secrets without a question to Nodes that this machine launches, for some hours
+    ///
+    /// Asks at the terminal, and no option answers that. Covers the Nodes that this machine has
+    /// launched already too, but none that was enrolled by hand. Any program that runs as you on
+    /// this machine can use the approval.
+    Approve {
+        /// Names of the stored secrets
+        #[arg(required_unless_present = "end")]
+        names: Vec<String>,
+        /// Hours until Kleya asks again, 1 to 168 [default: 12]
+        #[arg(long, value_name = "HOURS")]
+        hours: Option<u64>,
+        /// End the approvals of these secrets, or all without a name. Nodes keep what they got
+        #[arg(long, conflicts_with = "hours")]
+        end: bool,
+    },
     /// List the stored secrets and the Nodes that got one, without any value
     Status {
         /// Only this secret, also if it is not stored any more
@@ -912,6 +928,9 @@ pub enum SpaceCommand {
         /// Keep this variable of the caller, also if the Space has one of that name; repeatable
         #[arg(long = "own-variable", value_name = "VARIABLE", hide = true)]
         own_variables: Vec<String>,
+        /// Keep packages and build files in the mount, as pnpm, uv and Cargo do without Kleya
+        #[arg(long)]
+        no_host_files: bool,
         /// Executable and literal arguments [default: your login shell]
         #[arg(last = true)]
         argv: Vec<String>,

@@ -60,6 +60,7 @@ mod creds;
 pub(crate) mod enter;
 mod exec;
 mod grants;
+mod host_env;
 mod host_files;
 mod init;
 mod local_copy;
@@ -185,8 +186,20 @@ pub async fn run_space(
             ws,
             no_watch,
             own_variables,
+            no_host_files,
             argv,
-        } => exec::run_space_exec(&name, &ws, &own_variables, &argv, !no_watch).await,
+        } => {
+            exec::run_space_exec(
+                &name,
+                &ws,
+                &own_variables,
+                &argv,
+                !no_watch,
+                !no_host_files,
+                cancel,
+            )
+            .await
+        }
         SpaceCommand::Gc { name, dry_run } => {
             place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
             run_space_gc(cfg, &name, dry_run, cancel).await

@@ -65,7 +65,7 @@ kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
 kleya library <check|attach|detach|status> ...
 kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
-kleya creds <store|remove|status> ...
+kleya creds <store|remove|approve|status> ...
 kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
 kleya config <show | path>
 kleya completions <shell>
@@ -93,17 +93,19 @@ kleya completions <shell>
 
 - `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`. [`setup`](cli/specs/01-command-tree.md#provider-setup) makes what they need in the account of the operator, after a plan and a question.
 - `kleya connect`, `kleya node exec`, `kleya node harness` and `kleya node apply` accept `--memory SIZE`, for example `--memory 8GiB`. It limits [the memory of this session](nodes/specs/03-process-io-and-terminals.md#control-groups-and-memory) and replaces `memory` of the machine settings. A size that is not valid, or a Node that cannot limit memory, is refused (`2`) and nothing is started. `kleya node terminal` has no such option, because the terminal server can be running already.
-- `kleya node exec`, `node harness`, `node terminal`, `node apply`, `kleya connect` and `kleya launch` accept `--preset NAME[=VARIABLE]`, once for each secret that the program gets as an environment variable. It means the same for each of them, and as for `kleya space creds sync` it needs a terminal for the consent. See [Secrets for programs](11-credentials-and-sso.md#secrets-for-programs).
+- `kleya node exec`, `node harness`, `node terminal`, `node apply`, `kleya connect` and `kleya launch` accept `--preset NAME[=VARIABLE]`, once for each secret that the program gets as an environment variable. It means the same for each of them, and as for `kleya space creds sync` it needs a terminal for the consent, unless an [approval in advance](11-credentials-and-sso.md#approval-in-advance) covers the secret. See [Secrets for programs](11-credentials-and-sso.md#secrets-for-programs).
 - `kleya launch` and `kleya node harness` accept `--site LABEL` only together with `--space`; without it they exit `2`.
 - `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
 - `kleya node revoke HANDLE [--spaces] [--json]` revokes the Node on this host first and then tells the Node. It works when the Node is offline. On a terminal it then offers to end the Node's access to the Spaces configured on this host, and `--spaces` does that without a question. See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 - `kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon>` drives local or remote `kleya-spaced`; see [`spaces/specs/06-ipc-and-daemon.md`](spaces/specs/06-ipc-and-daemon.md).
-- `kleya creds <store|remove|status>` keeps secrets on this machine for programs on Nodes, and says which Nodes got one. It needs no daemon and no plugin. See [Stored secrets](11-credentials-and-sso.md#stored-secrets).
+- `kleya creds <store|remove|approve|status>` keeps secrets on this machine for programs on Nodes, allows in advance that they are sent to Nodes launched here, and says which Nodes got one. It needs no daemon and no plugin. See [Stored secrets](11-credentials-and-sso.md#stored-secrets).
 
   ```text
   kleya creds store NAME [--variable VARIABLE]
   kleya creds remove NAME
+  kleya creds approve NAME... [--hours HOURS]
+  kleya creds approve --end [NAME...]
   kleya creds status [NAME] [--json]
   kleya node exec HANDLE [--preset NAME[=VARIABLE]]... -- ARGV...
   kleya node harness HANDLE [--preset NAME[=VARIABLE]]... [--pty] [--space SPACE ...] -- ARGV...
@@ -141,6 +143,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 - Kleya writes result payloads to stdout. Diagnostics, consent summaries, fingerprint guidance, and confirmation prompts go to stderr. Log format affects diagnostics only.
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
 - Confirmation prompts (`terminate`, `update`, `space unmount --discard` and `space quarantine delete` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` and the question of `node revoke` are asked only when stdin and stderr are both terminals, have a time limit, and discard input typed before they appeared. Declining the latter keeps the exit code of the Node's own revocation.
+- `kleya creds approve` asks like the second question of `terminate`: only when stdin and stderr are both terminals, with a time limit, and without input typed before. No option answers it. The approval that it stores replaces later questions, and only those about the secrets that it names.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
@@ -162,7 +165,7 @@ SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request 
 
 SIGINT does not interrupt the local step of `kleya node revoke`. During the notice to the Node it ends the wait, and the command exits `76` with the reason `interrupted`. While the command sees to the Spaces of the Node, SIGINT starts nothing new and keeps what is done (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
-`kleya creds store`, `kleya creds remove` and `kleya space creds <sync|revoke>` exit `10` after SIGINT, wherever they wait: for a value or an answer, for another command that changes the stored secrets, for the key store of the root key, for a provider program, which ends with all that it has started, for macOS to ask whether `kleya` may read a value, for the worker or for `kleya-spaced`. A change in the Keychain that has begun is completed first. Once `sync` has begun to send, the receiver can have got the credentials. stderr then says so and names the command that wipes them there, and the entry in the [list of deliveries](11-credentials-and-sso.md#deliveries-of-stored-secrets) stays.
+`kleya creds <store|remove|approve>` and `kleya space creds <sync|revoke>` exit `10` after SIGINT, wherever they wait: for a value or an answer, for another command that changes the stored secrets, for the key store of the root key, for a provider program, which ends with all that it has started, for macOS to ask whether `kleya` may read a value, for the worker or for `kleya-spaced`. A change in the Keychain that has begun is completed first. Once `sync` has begun to send, the receiver can have got the credentials. stderr then says so and names the command that wipes them there, and the entry in the [list of deliveries](11-credentials-and-sso.md#deliveries-of-stored-secrets) stays.
 
 SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
 

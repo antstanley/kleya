@@ -127,9 +127,18 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 `--preset` found no plugin, binding or stored secret of that name. The message has the command that stores it. Nothing was sent, also none of the other secrets of the command.
 
-### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
+### `... was not sent to node ...` (exit `10`)
 
-A command with `--preset` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+A command with `--preset` asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
+
+| Reason | What helps |
+|---|---|
+| It is not approved, its approval has ended, or is for another value because the secret was stored again | Run the `kleya creds approve` of the message at a terminal |
+| The Node was enrolled by hand, or is this machine | Repeat the command at a terminal. An approval covers only Nodes that this machine launched and that enrolled by themselves |
+| The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
+| It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
+| The clock shows a time before the approval was given | Set the clock right, or approve again |
+| The clock was set back while the command ran | Repeat the command |
 
 ### `credentials of this run are gone` (exit `74`)
 
@@ -434,6 +443,44 @@ Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 - **If the branch did not move although the commits are there**, it is checked out on that host. Its new value is at `space-shared/<branch>`. A branch that both hosts had changed is at `space-diverged/<branch>-<host>`. See [Branches that all hosts share](spaces.md#branches-that-all-hosts-share).
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
+
+### `Cannot find module` or `TS2307` in a Space
+
+pnpm and uv keep packages [outside the mount](spaces.md#packages-and-build-files-outside-the-mount) in `kleya space exec`, and the workspace has links to them.
+
+- **After an unmount, a crash or `scratch clean --host-files`** the packages are gone and the links are left. Run `uv sync`. For pnpm delete `node_modules/` and run `pnpm install`: 11.23 to 11.27 and 12.0 to 12.6 otherwise answer `Already up to date` and repair nothing.
+- **A program from `pnpm add -g`** that was installed in `kleya space exec` has lost its packages at the unmount. Install it again outside, or with `--no-host-files`.
+- **A package imports what it does not declare.** Add the dependency with `packageExtensions` in `pnpm-workspace.yaml`.
+- **A bundler, a development server or a container** does not follow the links, or may not read files outside the project. Allow it the directory in `KLEYA_HOST_DIR`, or set `virtualStoreType: project` in `pnpm-workspace.yaml`.
+
+### `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`
+
+`node_modules/` was installed into the mount before, and pnpm wants to replace it. Without a terminal it cannot ask. Delete `node_modules/` and repeat the command, or keep it with `--no-host-files`.
+
+### ``Failed to parse: `.../config/uv/uv.toml` ``
+
+The `uv` that runs is older than 0.11.22 and does not know a setting that Kleya has written. `kleya space exec` looks at each `uv` in `PATH`, but not at one that the project has installed or that a version manager chooses. Update it, set `UV_NO_CONFIG=1` for the command, or start it with `--no-host-files`.
+
+### `.venv`: `File exists (os error 17)`
+
+`uv` was started outside `kleya space exec`, and `.venv` is a link to an environment that is gone. Run `uv sync` in `kleya space exec`, or delete `.venv`.
+
+### Cargo hangs, or build files are missing in `target/`
+
+In `kleya space exec`, Cargo from 1.91 on keeps its intermediate files [outside the mount](spaces.md#packages-and-build-files-outside-the-mount). `target/` has only the finished programs.
+
+- **A build that stops at `Compiling` and never ends.** A build script starts Cargo for its own workspace. Both now use one build directory, and each waits for the other. `cargo build -vv` then says `Blocking waiting for file lock on build directory`. Stop the build, and remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner Cargo, for example with `Command::env_remove`. To go on without a change, run the build with `env -u CARGO_BUILD_BUILD_DIR`. `kleya space exec` recognizes most such scripts and [leaves Cargo alone](#pnpm-uv-or-cargo-keeps-its-files-in-the-mount), but not one that was written after the shell was opened, or one that starts Cargo through `make` or a crate that Kleya does not know. On Linux it notices such a build within about 20 seconds and says `a build waits for ever`, except in a session on a Node and with `--no-watch`.
+- **A script or test finds nothing in `target/debug/deps` or `target/debug/build`,** or no program beside its own. Use `CARGO_BIN_EXE_<name>` in tests, and the paths that `cargo build --message-format json` prints in scripts.
+- **A program in `target/` is new after each `cargo build`,** also if nothing was compiled, because it is copied from the other disk. `make` then repeats what depends on it.
+- **`No such file or directory` during a build** follows an unmount or `scratch clean --host-files` that has deleted the files. Build again.
+
+To have everything in `target/` again, set `target-dir = "target"` under `[build]` in `.cargo/config.toml`, or use `--no-host-files`.
+
+### `pnpm`, `uv` or `cargo keeps its files in the mount`
+
+`kleya space exec` could not find out whether you or the project have chosen a place for packages or build files, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host or the project can have put there, such as one in an activated `.venv` of the Space.
+
+**`'build.rs' seems to start another Cargo`,** or `'Cargo.toml' uses 'escargot' in a build script`: Such a build could wait for ever, so Cargo builds in the mount as before, only slower. If the script removes `CARGO_BUILD_BUILD_DIR` from the environment of the Cargo that it starts, for example with `Command::env_remove`, both work outside the mount.
 
 ## Exit code `75` (`LeaseFenced`) recovery
 

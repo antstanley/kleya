@@ -360,7 +360,10 @@ async fn launch_and_set_up(
     let named = secrets_named(&args.secrets.presets, args.space.as_deref(), cfg)?;
     let plan = named.as_ref().map(Named::plan).transpose()?;
     let consented = match &plan {
-        Some(plan) if !args.dry_run => Some(ask_for_launch(plan, args, &name, cancel).await?),
+        Some(plan) if !args.dry_run => {
+            let node = (name.as_str(), enrollment);
+            Some(ask_for_launch(plan, args, node, cancel).await?)
+        }
         _ => None,
     };
     let nonce = random_digest()?;
