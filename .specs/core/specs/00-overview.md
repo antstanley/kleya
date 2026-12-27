@@ -68,7 +68,7 @@ Multi-capability distributed tooling degrades rapidly when each capability embed
 | Identity & KEX | `Ed25519` + `ML-DSA-65` + `ML-KEM-768` + `BLAKE3-XOF` (`aws-lc-rs`, `blake3`) | Zero `ring`, zero internal `SHA-256`, zero cloud SDKs |
 | Local bus | `AF_UNIX` `SOCK_STREAM` (`0600`, `ipc_version = 1`), `unsafe_code = "forbid"` | `kleyad.sock` (control) + `kleyad-streams.sock` (1:1 stream bridge) |
 | Workload enroll | Optional one-shot stdio JSON-RPC (`enroll-provider/v1`) | Invokes `/opt/kleya/bin/kleya-enroll-<provider>` once on first boot if `--enrollment secret` |
-| Supervision | Independent systemd units on Linux; on-demand background processes on macOS | `kleyad.service`, `kleya-noded.service`, `kleya-spaced@<space>.service` |
+| Supervision | Independent systemd units on Linux, or `kleyad supervise` without systemd; on-demand background processes on macOS | `kleyad.service`, `kleya-noded.service`, `kleya-spaced@<space>.service` |
 
 ---
 

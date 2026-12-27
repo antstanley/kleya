@@ -71,7 +71,13 @@ cat >"$files/artifacts/kleya-enroll-aws" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 case $1 in
-identify) id -u >/run/identified ;;
+identify)
+    id -u >/run/identified
+    binding=/var/lib/kleya/binding.json
+    if [ ! -e "$binding" ]; then
+        install -m 0600 -o ec2-user -g ec2-user /dev/stdin "$binding" <<<"$KLEYA_NODE_CONFIG"
+    fi
+    ;;
 attest) echo "kleya-attestation: test $(id -u)"; exec sleep infinity ;;
 esac
 STUB
@@ -102,7 +108,11 @@ if grep -q "'a\{64\}'" "$files/install.sh"; then fail 'an artifact has no digest
     /bin/bash -c 'install -m 0755 /files/curl /usr/local/bin/curl && bash /files/install.sh &&
         rm /usr/local/bin/curl && useradd --create-home laptop && ! ls -d /tmp/tmp.* 2>/dev/null &&
         install -d -m 0700 -o laptop -g laptop /home/laptop/bin &&
-        install -m 0755 -o laptop -g laptop /opt/kleya/bin/kleya{,d} /home/laptop/bin/' \
+        install -m 0755 -o laptop -g laptop /opt/kleya/bin/kleya{,d} /home/laptop/bin/ &&
+        runuser -l laptop -c "bin/kleyad serve 2>/dev/null &
+            for _ in {1..50}; do
+                sleep 0.2; bin/kleya daemon status >status; grep endpoint= status && break
+            done; bin/kleya daemon stop"' \
     >"$files/install.log" 2>&1 || { tail -n 40 "$files/install.log" >&2; fail 'the installation'; }
 "$docker" commit "$setup" "$image" >/dev/null
 "$docker" rm -f "$setup" >/dev/null
@@ -110,8 +120,16 @@ ok 'the script installs a Node'
 
 start() { "$docker" run -d --name "$box" --network none "$@" /bin/bash -c "$(cat "$files/start.sh")" >/dev/null; }
 
-# --- The first start
-start -e KLEYA_NODE_CONFIG=kleya-test-mark "$image"
+# --- The first start. Both hosts know of each other, as after a launch.
+"$docker" run --name "$box" "$image" grep -oE 'endpoint=[0-9a-f]{64}' /home/laptop/status \
+    >"$files/endpoint"
+"$docker" rm -f "$box" >/dev/null
+nonce=$(printf '1%.0s' {1..64})
+binding=$(printf '{"node_kind":"container","provider":"manual","scope":"kleya-test-mark",
+    "host_id":"box","nonce":"%s","controller":"%s","node_endpoint":null,
+    "enrollment":"fingerprint","state":"pending"}' \
+    "$nonce" "$(cut -d= -f2 "$files/endpoint")")
+start -e KLEYA_NODE_CONFIG="$binding" "$image"
 until_ok 'no attestation in the log of the container' log_has 'kleya-attestation: test 1000'
 until_ok 'kleyad does not run' in_box test -S /run/kleya/kleyad.sock
 [ "$(in_box cat /run/identified)" = 0 ] || fail 'identify did not run as root'
@@ -161,6 +179,8 @@ laptop() {
 fingerprint=$(as_node /opt/kleya/bin/kleyad fingerprint --system-node | grep -oE '[0-9a-f]{64}' | head -1)
 endpoint=$(as_node env KLEYA_RUNTIME_DIR=/run/kleya /opt/kleya/bin/kleya daemon status |
     grep -oE 'endpoint=[0-9a-f]{64}' | cut -d= -f2)
+"$docker" exec -i -u laptop -e HOME=/home/laptop "$box" bash -c 'umask 077 && mkdir -p ~/.config/kleya/bindings &&
+    cat >~/.config/kleya/bindings/box.json' <<<"$binding"
 laptop node enroll box --fingerprint "$fingerprint" --endpoint "$endpoint" --node-kind container
 [ "$(laptop node exec box -- id -un)" = ec2-user ] || fail 'node exec'
 ok 'a host pairs with the Node and runs a program there'

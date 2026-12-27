@@ -577,6 +577,88 @@
           "properties": { "kind": { "const": "revoke" } }
         }
       ]
+    },
+    "SuperviseUnitName": { "type": "string", "pattern": "^kleya[a-z0-9-]{0,31}$" },
+    "SuperviseRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "action", "unit"],
+      "properties": {
+        "version": { "const": 1 },
+        "action": { "enum": ["state", "restart"] },
+        "unit": { "$ref": "#/$defs/SuperviseUnitName" },
+        "instance": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+          "description": "Required for a template, and refused for another unit."
+        }
+      }
+    },
+    "SuperviseReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "state"],
+      "properties": {
+        "version": { "const": 1 },
+        "state": {
+          "enum": ["running", "waiting", "stopped", "unknown-unit", "failed"],
+          "description": "waiting: started again after a failure. failed: a restart did not succeed."
+        }
+      }
+    },
+    "SuperviseUnit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "argv", "restart", "stop_seconds", "output"],
+      "properties": {
+        "name": { "$ref": "#/$defs/SuperviseUnitName" },
+        "argv": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "prefixItems": [{"type": "string", "pattern": "^/", "maxLength": 4096}],
+          "items": { "type": "string", "maxLength": 4096 },
+          "description": "With the argument %i the unit is a template."
+        },
+        "environment": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": { "pattern": "^[A-Z_][A-Z0-9_]{0,63}$" },
+          "additionalProperties": { "type": "string", "maxLength": 4096 },
+          "description": "Holds no secret."
+        },
+        "restart": { "enum": ["on-failure", "never"] },
+        "stop_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 90,
+          "description": "0: SIGKILL at once. The sum of all units is at most 110."
+        },
+        "output": { "enum": ["log", "inherit"] },
+        "pre_start": { "type": "string", "pattern": "^/", "maxLength": 4096 },
+        "post_stop": { "type": "string", "pattern": "^/", "maxLength": 4096 }
+      }
+    },
+    "SuperviseConfig": {
+      "description": "/etc/kleya/supervise.json, of at most 65,536 bytes",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "user", "units"],
+      "properties": {
+        "version": { "const": 1 },
+        "user": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+          "description": "Runs every unit. Its user ID is not 0."
+        },
+        "units": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "description": "Started in this order.",
+          "items": { "$ref": "#/$defs/SuperviseUnit" }
+        }
+      }
     }
   }
 }

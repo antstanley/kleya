@@ -1,8 +1,8 @@
 # 05 — Bootstrap Rendering
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-Cloud Node bootstrap rendering produces the user-data script executed via `cloud-init` on first boot. Shared script assets (`setup_devbox.sh.j2`, `ghostty.terminfo`, `service.sh`, `install_service.sh`, `restart_rule.sh`) are embedded via `include_str!` in [`crates/kleya-bootstrap-assets/`](../crates/kleya-bootstrap-assets/), pure template rendering and gzip/base64 encoding live in [`crates/kleya-core/src/bootstrap/`](../crates/kleya-core/src/bootstrap/), and AWS EC2 Amazon Linux 2023 bootstrap assembly lives inside [`crates/kleya-node-aws/src/bootstrap.rs`](../crates/kleya-node-aws/src/bootstrap.rs).
+Cloud Node bootstrap rendering produces the user-data script executed via `cloud-init` on first boot. Shared script assets (`setup_devbox.sh.j2`, `ghostty.terminfo`, `service.sh`, `install_service.sh`, `restart_rule.sh`, `restore_hooks.sh`, `container_account.sh`, `container_install.sh`) are embedded via `include_str!` in [`crates/kleya-bootstrap-assets/`](../crates/kleya-bootstrap-assets/), pure template rendering and gzip/base64 encoding live in [`crates/kleya-core/src/bootstrap/`](../crates/kleya-core/src/bootstrap/), and AWS EC2 Amazon Linux 2023 bootstrap assembly lives inside [`crates/kleya-node-aws/src/bootstrap.rs`](../crates/kleya-node-aws/src/bootstrap.rs).
 
 ---
 
@@ -17,7 +17,7 @@ Cloud Node bootstrap rendering produces the user-data script executed via `cloud
 
 ## Embedded assets
 
-[`crates/kleya-bootstrap-assets/src/lib.rs`](../crates/kleya-bootstrap-assets/src/lib.rs) embeds `SETUP_TEMPLATE` (`setup_devbox.sh.j2`), `GHOSTTY_TERMINFO` (`ghostty.terminfo`), `SERVICE_GUARD` (`service.sh`), `SERVICE_INSTALL` (`install_service.sh`), and `RESTART_RULE_INSTALL` (`restart_rule.sh`) via `include_str!`. A non-empty assertion test guards the embedded constants.
+[`crates/kleya-bootstrap-assets/src/lib.rs`](../crates/kleya-bootstrap-assets/src/lib.rs) embeds `SETUP_TEMPLATE` (`setup_devbox.sh.j2`), `GHOSTTY_TERMINFO` (`ghostty.terminfo`), `SERVICE_GUARD` (`service.sh`), `SERVICE_INSTALL` (`install_service.sh`), `RESTART_RULE_INSTALL` (`restart_rule.sh`), `RESTORE_HOOKS_INSTALL` (`restore_hooks.sh`), `CONTAINER_ACCOUNT` (`container_account.sh`), and `CONTAINER_INSTALL` (`container_install.sh`) via `include_str!`. A non-empty assertion test guards the embedded constants.
 
 ---
 
@@ -42,6 +42,17 @@ ec2-user ALL=(root) NOPASSWD: /usr/bin/systemctl ^restart -- kleya-[a-z][a-z0-9-
 - **Check.** `visudo -cqf` accepts the file before it is installed. If it does not, the bootstrap fails, because a broken file could disable sudo.
 
 [`04-supervision-and-updates.md`](core/specs/04-supervision-and-updates.md#rights-to-control-units) describes how `kleyad` uses the rule.
+
+---
+
+## Containers
+
+A Node in a container uses the same assets without systemd, `cloud-init` or the SSH units. [`container.rs`](../crates/kleya-node-aws/src/container.rs) renders two scripts for Amazon Linux 2023. No backend uses them yet.
+
+- **Install**, once and as root: the packages, after `microdnf swap -y microdnf-dnf dnf` where only `microdnf` exists, the account `ec2-user` with the `sudo` rights of the EC2 image, the [development environment](#template-body) unless the operator has chosen an image, the pinned binaries, `kleyad-restore`, `kleyad-unconfirmed`, `noded.json` and `supervise.json`. It fetches the binaries over HTTPS and compares their SHA-256 digests. An `s3://` address is refused, because a container has no credentials at that time. `kleyad` and `kleya-enroll-aws` are also, or only, in `/usr/local/libexec/kleya`, which belongs to root, because root runs them. The script empties `/etc/machine-id`.
+- **Start**, at each start of the container: `kleya-enroll-aws identify`, then `exec kleyad supervise`, which [runs the daemons](core/specs/04-supervision-and-updates.md#supervision-without-systemd).
+
+Neither holds anything about a single launch, and both are public.
 
 ---
 

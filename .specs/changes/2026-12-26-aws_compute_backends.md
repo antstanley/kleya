@@ -356,22 +356,28 @@ A new section after "Independent unit topology":
 
 > ## Supervision without systemd
 >
-> Containers on Fargate and MicroVMs have no systemd. There `kleyad supervise --config /etc/kleya/supervise.json` runs the units:
+> A container has no systemd. There `kleyad supervise --config /etc/kleya/supervise.json` runs the units:
 >
-> - It starts as root from a copy of `kleyad` at `/usr/local/libexec/kleya/kleyad`, which belongs to root. The binaries in `/opt/kleya/bin` belong to the development user, because `kleyad` replaces them, so root must never run one. An update pushed to the Node does not change the copy. A new launch does.
-> - It runs each unit as the account that the configuration names, without supplementary groups and with an empty environment apart from `HOME`, `USER`, `PATH` and what the unit sets. The configuration and its directory must belong to root and be writable by nobody else. Otherwise the supervisor refuses to start. The units are, in the order of their start, `kleyad`, `kleya-noded` and, until pairing, `kleya-attest`. `kleyad-restore` and `kleyad-unconfirmed` run as the account of their unit.
-> - A unit that ends with a failure is started again after `SUPERVISE_RESTART_SECONDS` (5), as `Restart=on-failure` does. Before `kleyad` starts it runs `kleyad-restore`, and after each stop `kleyad-unconfirmed`. Updates, probation and rollback therefore work as on EC2.
-> - It listens on `/run/kleya-supervise/supervise.sock`, in a directory of mode `0700` that belongs to the development user. `kleyad serve --system-node --supervisor` restarts units and asks for their state there, instead of through `sudo systemctl`. Each connection carries one `SuperviseRequest` and one `SuperviseReply`, each a line of JSON of at most `SUPERVISE_LINE_BYTES_MAX` (1,024) bytes. A line that is longer, late by `SUPERVISE_IO_SECONDS` (5) or not valid closes the connection. Only units in the configuration can be named, and no request carries a command, a path or an account. A program of the development user can therefore restart daemons, as it can on EC2, and nothing more. `restart` answers when the unit runs again or could not be started.
-> - `EnableCapability` for `nodes` succeeds. `DisableCapability` is refused with `io`.
-> - It writes what each unit prints to `/var/log/kleya/<unit>.log`, with one older file beside it, each of at most `SUPERVISE_LOG_BYTES_MAX` (10 MiB). Only a unit with `output: inherit` writes to the output of the container. That is `kleya-attest` on Fargate, so no log of a daemon reaches CloudWatch.
-> - On `SIGTERM` it stops `kleya-attest`, `kleya-noded` and `kleyad`, one after the other. Each unit has its `stop_seconds`, 10 for these three, and is killed after that. The sum may not exceed `SUPERVISE_STOP_SECONDS_MAX` (110), or the configuration is refused. ECS waits 120 seconds. A MicroVM ends without a signal, and these units need none.
-> - If it is process 1, it runs itself as a child and collects the exit status of orphaned processes.
+> - **Rights.** It starts as root from a copy of `kleyad` at `/usr/local/libexec/kleya/kleyad`, which belongs to root. The binaries in `/opt/kleya/bin` belong to the development user, because `kleyad` replaces them, so root must never run one. An update pushed to the Node does not change the copy. A new launch does. The supervisor refuses to start if its own program, the configuration or a directory above one of them can be changed by anyone but root. It runs every unit and hook as the one account that the configuration names as `user`, which is never root, without supplementary groups. Without root it can only run units as its own account. `no-new-privileges` does not disturb it.
+> - **Environment.** A unit gets `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH` and what its `environment` sets, and nothing of the environment of the container. The supervisor makes the runtime directory `/run/kleya` for the account, as `RuntimeDirectory` does.
+> - **Units.** They start in the order of the configuration: `kleyad`, `kleya-spaced`, `kleya-noded`, and `kleya-attest`, which ends with status 0 after pairing. A unit with the argument `%i` is a template, as `kleya-spaced` is. It starts only on request, once for each instance that a request names, with the name in place of `%i`. After a restart of the container `kleyad` starts the daemon of each Space with a local store, as on EC2. A supervisor accepts at most `SUPERVISE_INSTANCES_MAX` (64) different instances in its life.
+> - **Restarts.** A unit with `restart: on-failure` that ends in any way but with status 0 starts again after `SUPERVISE_RESTART_SECONDS` (5), for as long as the container runs. An end by a signal is a failure, also by `SIGTERM`. `pre_start` runs before each start, and must succeed. `post_stop` runs after a unit has ended by itself, and if it fails, the unit has failed. It does not run after a requested restart or at the end of the container. Each has `SUPERVISE_HOOK_SECONDS_MAX` (10). For `kleyad` they are `kleyad-restore` and `kleyad-unconfirmed`, so updates, probation and rollback work as on EC2.
+> - **Requests.** It listens on `/run/kleya-supervise/supervise.sock`. The socket has mode `0600` and belongs to the account. Its directory has mode `0755` and belongs to root, so the account cannot put another socket or a link in its place. `kleyad serve --system-node --supervisor` restarts units and asks for their state there, instead of through `sudo systemctl`. Each connection carries one `SuperviseRequest` and one `SuperviseReply`, each a line of JSON of at most `SUPERVISE_LINE_BYTES_MAX` (1,024) bytes. A line that is longer, late by `SUPERVISE_IO_SECONDS` (5) or not valid closes the connection. A request names a unit of the configuration and may name an instance. It never carries a command, a path or an account. A program of the development user can therefore restart daemons, as it can on EC2, and nothing more. `restart` answers when the unit runs again or could not be started.
+> - **Capabilities.** `EnableCapability` for `nodes` succeeds, because every unit starts with the host. For `spaces` it is as on EC2. `DisableCapability` is refused with `io`.
+> - **Output.** What a unit prints goes to `/var/log/kleya/<unit>.log`, or `<unit>@<instance>.log`, with one older file beside it, each of at most `SUPERVISE_LOG_BYTES_MAX` (10 MiB) and mode `0640`. If the disk is full, the unit goes on, and the log says later how many bytes are missing. Only a unit with `output: inherit` writes to the output of the container. That is `kleya-attest` on Fargate, so no log of a daemon reaches CloudWatch. The supervisor itself writes there which unit has started, failed or stopped, with the path of its log. It reports failures in a row only at each power of two, and says when the unit has then run for `SUPERVISE_STEADY_SECONDS` (60).
+> - **End.** On `SIGTERM`, `SIGINT`, `SIGQUIT` or `SIGHUP` it stops the units in the opposite order: `kleya-attest`, `kleya-noded`, all Spaces together, and `kleyad`. So no program writes during the last flush of a Space, and the connection to the peers outlives it. Each unit gets `SIGTERM`, and after its `stop_seconds` its whole process group gets `SIGKILL`. These are 0, 10, `SPACE_STOP_TIMEOUT_SECONDS` (90) and 10 seconds. The sum may not exceed `SUPERVISE_STOP_SECONDS_MAX` (110), or the configuration is refused. ECS waits 120 seconds. Docker waits 10 by default, so a Space needs `docker stop -t 120`. A MicroVM ends without a signal.
+> - **Process 1.** If it is process 1, it runs itself as a child, passes signals on to it and collects the exit status of every orphaned process. The container ends with the status of the child.
+> - **Pause.** A container may be paused for hours. The time of a pause counts for at most one second towards the time that a unit has to stop. A `kleyad` on probation is rolled back after a pause that is longer than its probation, because its controller did not reach it.
 >
-> Two things that systemd does are missing. A unit has no memory limit of its own, and processes that a killed `kleya-noded` leaves behind go on until they end or the Node does. The files under `/var/log/kleya` are the only log.
+> Two things that systemd does are missing. A unit has no memory limit of its own, and processes that a killed `kleya-noded` leaves behind go on until they end or the Node does. The files under `/var/log/kleya` are the only log of the daemons. A Node whose `kleyad` never comes up cannot be asked for them.
 
 ### `core/specs/04-supervision-and-updates.md` → Decisions (Add)
 
 > - *A supervisor in `kleyad`.* **No systemd in the container, and no further binary.** systemd needs cgroup and mount rights that Fargate does not give. It does run on a MicroVM, but only with all capabilities, and one way for both backends is less to build and to test. A shell loop could not answer requests or keep the rollback rules. `kleyad` is on every Node already, and the code has no cloud SDK.
+> - *One account for all units.* **`user` belongs to the configuration and not to each unit.** The socket belongs to one account too, and no unit needs another.
+> - *The directory of the socket belongs to root.* **The account can use the socket and not replace it.** In a directory of the account, root would change the owner of a path that the account can turn into a link.
+> - *No action to stop a unit.* **A request asks for the state or a restart.** `kleyad` never stops a unit through systemd without a right of its own either. The daemon of a Space ends when the Space is unmounted.
+> - *`kleya-attest` gets no time to stop.* **It has nothing to store.** The time goes to the Spaces, which need 90 of the 110 seconds.
 
 ### `cli/specs/03-provisioning-and-orchestration.md` → Cross-capability workflows (Modify)
 
@@ -450,10 +456,10 @@ A new section after "Template body":
 
 > ## Containers
 >
-> Fargate and MicroVM Nodes use the same assets without systemd, `cloud-init` or the SSH units. `kleya-node-aws` renders two scripts:
+> A Node in a container uses the same assets without systemd, `cloud-init` or the SSH units. [`container.rs`](../../crates/kleya-node-aws/src/container.rs) renders two scripts for Amazon Linux 2023.
 >
-> - **Install**, as root: the packages, after `microdnf swap -y microdnf-dnf dnf` where only `microdnf` exists, the account `ec2-user` with the `sudo` rights of the EC2 image, the [development environment](#template-body) unless `fargate.image` is set, without its lines for SSH, the pinned binaries including `kleya-enroll-aws`, the copy of `kleyad` for the supervisor, `kleyad-restore`, `kleyad-unconfirmed`, and `supervise.json`.
-> - **Start**: `kleya-enroll-aws identify`, then `exec kleyad supervise`.
+> - **Install**, once and as root: the packages, after `microdnf swap -y microdnf-dnf dnf` where only `microdnf` exists, the account `ec2-user` with the `sudo` rights of the EC2 image, the [development environment](#template-body) unless `fargate.image` is set, the pinned binaries, `kleyad-restore`, `kleyad-unconfirmed`, `noded.json` and `supervise.json`. It fetches the binaries over HTTPS and compares their SHA-256 digests. An `s3://` address is refused, because a container has no credentials at that time. `kleyad` and `kleya-enroll-aws` are also, or only, in `/usr/local/libexec/kleya`, which belongs to root, because root runs them. The script empties `/etc/machine-id`.
+> - **Start**, at each start of the container: `kleya-enroll-aws identify`, then `exec kleyad supervise`, which [runs the daemons](../core/specs/04-supervision-and-updates.md#supervision-without-systemd).
 >
 > On Fargate the container's command runs both. A failed installation ends the container, so the task stops with that status and never enrolls. On a MicroVM the `Dockerfile` runs the first, and the second is the `ENTRYPOINT`.
 >
@@ -503,7 +509,7 @@ New text:
 
 > - Exercise each AWS backend through `node-provider/v1` against a fake that rejects unexpected calls: launch, a lost reply, `failures` in a successful `RunTask`, every state of the table, a MicroVM that ends because its role cannot be assumed, a replayed token of a MicroVM that has ended, capacity and quota errors, `list` with one backend denied, and terminate. Check that a value which a backend does not take is refused.
 > - Exercise attested enrollment with real daemons: `identify` and `attest` against a local metadata server and a local hook client, then a handshake over loopback. Refuse an attestation with another `host_id` or `nonce`, a second `/run`, and a Node whose keys do not match the fingerprint.
-> - Exercise `kleyad supervise` in a container without systemd: restart after a crash, an update that is confirmed, one that is rolled back, `SIGTERM`, orphaned processes as process 1, a configuration that others can write, a request for an unknown unit, a line that is too long, a full log, and stop times that add up to 110 and 111 seconds. Check that no program of the development user can make the supervisor run a file that the user may write as root.
+> - Exercise `kleyad supervise` with real programs: order of start and end, restart after a crash, a `kleyad` update that is confirmed and one that is rolled back, a capability that is rolled back, a unit that ignores `SIGTERM`, instances of a template, a configuration that others can write, a request for an unknown unit, a line that is too long or late, a full log, and stop times that add up to 110 and 111 seconds. In a container without systemd also: orphaned processes as process 1, the account and capabilities of each unit, that the account can change nothing that root runs or trusts, nothing of a daemon or of the environment in the log of the container, pairing and a program over loopback, `no-new-privileges`, a full disk, a pause, and a Space that takes 12 seconds to store its last edits.
 
 ### `00-overview.md` → Non-goals (Modify)
 
@@ -756,6 +762,7 @@ New text:
         "fingerprint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
       }
     },
+    "SuperviseUnitName": { "type": "string", "pattern": "^kleya[a-z0-9-]{0,31}$" },
     "SuperviseRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -763,7 +770,12 @@ New text:
       "properties": {
         "version": { "const": 1 },
         "action": { "enum": ["state", "restart"] },
-        "unit": { "type": "string", "pattern": "^kleya[a-z0-9-]{0,31}$" }
+        "unit": { "$ref": "#/$defs/SuperviseUnitName" },
+        "instance": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+          "description": "Required for a template, and refused for another unit."
+        }
       }
     },
     "SuperviseReply": {
@@ -778,33 +790,57 @@ New text:
         }
       }
     },
-    "SuperviseConfig": {
-      "description": "/etc/kleya/supervise.json. On merge, the three Supervise definitions move to the core schema.",
+    "SuperviseUnit": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "units"],
+      "required": ["name", "argv", "restart", "stop_seconds", "output"],
+      "properties": {
+        "name": { "$ref": "#/$defs/SuperviseUnitName" },
+        "argv": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "prefixItems": [{"type": "string", "pattern": "^/", "maxLength": 4096}],
+          "items": { "type": "string", "maxLength": 4096 },
+          "description": "With the argument %i the unit is a template."
+        },
+        "environment": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": { "pattern": "^[A-Z_][A-Z0-9_]{0,63}$" },
+          "additionalProperties": { "type": "string", "maxLength": 4096 },
+          "description": "Holds no secret."
+        },
+        "restart": { "enum": ["on-failure", "never"] },
+        "stop_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 90,
+          "description": "0: SIGKILL at once. The sum of all units is at most 110."
+        },
+        "output": { "enum": ["log", "inherit"] },
+        "pre_start": { "type": "string", "pattern": "^/", "maxLength": 4096 },
+        "post_stop": { "type": "string", "pattern": "^/", "maxLength": 4096 }
+      }
+    },
+    "SuperviseConfig": {
+      "description": "/etc/kleya/supervise.json, of at most 65,536 bytes",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "user", "units"],
       "properties": {
         "version": { "const": 1 },
+        "user": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+          "description": "Runs every unit. Its user ID is not 0."
+        },
         "units": {
           "type": "array",
           "minItems": 1,
           "maxItems": 16,
           "description": "Started in this order.",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "user", "argv", "restart", "stop_seconds", "output"],
-            "properties": {
-              "name": { "type": "string", "pattern": "^kleya[a-z0-9-]{0,31}$" },
-              "user": { "type": "string", "pattern": "^[a-z_][a-z0-9_-]{0,31}$" },
-              "argv": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "type": "string", "maxLength": 4096 } },
-              "restart": { "enum": ["on-failure", "never"] },
-              "stop_seconds": { "type": "integer", "minimum": 1, "maximum": 90 },
-              "output": { "enum": ["log", "inherit"] },
-              "pre_start": { "type": ["string", "null"], "pattern": "^/" },
-              "post_stop": { "type": ["string", "null"], "pattern": "^/" }
-            }
-          }
+          "items": { "$ref": "#/$defs/SuperviseUnit" }
         }
       }
     }
@@ -818,7 +854,7 @@ The provider error codes gain `capacity` and `quota`. `HostBinding` keeps its sh
 
 ## Implementation notes
 
-**Limits.** `node-core` owns those that both ends of a protocol need, `kleya-node-aws` those of AWS, and `kleya-daemon` those of the supervisor.
+**Limits.** `node-core` owns those that both ends of a protocol need, `kleya-node-aws` those of AWS, and `kleya-core` those of the supervisor, because `kleya-ipc` checks its configuration and `kleya-node-aws` writes it.
 
 | Constant | Value | Reason |
 |---|---|---|
@@ -837,9 +873,11 @@ The provider error codes gain `capacity` and `quota`. `HostBinding` keeps its sh
 | `ATTEST_SECONDS_MAX`, `ATTEST_REPEAT_SECONDS` | 900, 10 | Readiness budget; at most 90 lines |
 | `ATTESTATION_BYTES_MAX` | 1,024 | Bound on what the plugin reads as one attestation |
 | `ATTEST_LOG_EVENTS_MAX` | 10,000 | Bound on the log that the plugin searches |
-| `SUPERVISE_RESTART_SECONDS` | 5 | As the units on EC2 |
-| `SUPERVISE_STOP_SECONDS_MAX` | 110 | Three units of 10 seconds and 90 for a Space; below the 120 seconds that ECS waits |
-| `SUPERVISE_LINE_BYTES_MAX`, `SUPERVISE_IO_SECONDS` | 1,024, 5 | One request on the socket |
+| `SUPERVISE_RESTART_SECONDS`, `SUPERVISE_STEADY_SECONDS` | 5, 60 | As the units on EC2; when a unit counts as running again |
+| `SUPERVISE_STOP_SECONDS_MAX`, `SUPERVISE_UNIT_STOP_SECONDS_MAX` | 110, 90 | Two units of 10 seconds and 90 for the Spaces; below the 120 seconds that ECS waits |
+| `SUPERVISE_HOOK_SECONDS_MAX` | 10 | They only look at files |
+| `SUPERVISE_LINE_BYTES_MAX`, `SUPERVISE_IO_SECONDS`, `SUPERVISE_CONNECTIONS_MAX` | 1,024, 5, 16 | One request on the socket, and how many at once |
+| `SUPERVISE_UNITS_MAX`, `SUPERVISE_INSTANCES_MAX` | 16, 64 | Bounds on tasks and memory |
 | `SUPERVISE_LOG_BYTES_MAX` | 10 MiB | Twice for each unit |
 | `ATTEST_POLL_SECONDS` | 2 | A first log line was readable after 9 seconds |
 
@@ -875,9 +913,8 @@ The change `2026-12-26-space_without_mount` defines a Space on a host that canno
 | A known end | None on-demand | 8 hours at most, in `expires_at` |
 | The bucket and `kleyad` can be reached | Yes | Yes, through relays |
 
-B7 has to supply:
+B3 supplies the unit `kleya-spaced`, a template that `kleyad` starts for each Space, and the order at the end. B7 has to supply:
 
-- a unit `kleya-spaced` for each Space, which `kleyad` can start and stop through the socket. At the end the order is `kleya-noded`, each `kleya-spaced`, `kleyad`, so that no program writes during the last flush and the connection to the peers outlives it. Several Spaces stop at the same time within the 90 seconds. This extends `SuperviseRequest` by an instance name;
 - access to the bucket: a task role `kleya-fargate-task-<region>` for Fargate, never the execution role, and the Space policies of setup on both that role and `kleya-microvm-<region>`. The [consequences of a shared role](2026-12-26-aws_resource_setup.md#proposed-changes) then hold for these Nodes too;
 - a warning on the Node and in `kleya list` `SPACE_EXPIRY_WARNING_SECONDS` (900) before a MicroVM ends, and grants that end no later than the VM;
 - a live test whether AWS calls the `/terminate` hook at the time limit, and how long it waits. If it does, the supervisor can flush there. The hook port would then stay open to holders of a token, who could stop the Node with it.
@@ -898,6 +935,17 @@ B7 has to supply:
 
 **Applied.** B1 has applied its parts of the blocks above to the canonical pages, without `backend` and the other two backends: the disk, `spot_type`, tags, shutdown behaviour and termination in the reference provider, the EC2 column of the capacity and quota table, `--disk`, `disk_gib`, and exit codes 71 and 72. The "Current text" of those blocks is therefore out of date.
 
+B3 has applied its blocks: supervision without systemd, containers, the runtime model, the `Supervise` definitions, and the coverage of the supervisor. It corrected these points, here and there:
+
+- `user` belongs to the configuration, not to each unit, and is never root.
+- A unit has an `environment`. The text spoke of what a unit sets, and the schema had no field for it.
+- Units can be templates, and a request can name an instance. This was left to B7, but the order at the end and the sum of the stop times depend on it.
+- `kleya-attest` has 0 seconds to stop. With 10, the units would add up to 120.
+- The directory of the socket belongs to root, not to the development user.
+- `kleya-enroll-aws` is only in `/usr/local/libexec/kleya`, because `identify` runs as root.
+
+For the others remain: `identify` and `attest` themselves (B4), for which the tests of B3 use a stub, the check of `FARGATE_SCRIPT_BYTES_MAX` (B5), and the `Dockerfile` (B6).
+
 **Order.** B1 needs nothing else in either change and ships first, together with S1 and S2: larger disks, clear errors and a setup by one command are what EC2 Nodes lack today. Fargate comes before MicroVMs, because it needs no image build. The two changes together have eleven pull requests. Each brings its part of the documentation, the skill and the evals, and applies the blocks above that it implements to the canonical pages. Teardown (S4) removes the components of a backend from the pull request on that adds them.
 
 ### Tests
@@ -913,7 +961,7 @@ B7 has to supply:
 ## Merge plan
 
 1. Apply each block under Proposed changes to its canonical page, and set the date of each page. The setup change must be merged first, or in the same step, because "AWS resources" comes from it.
-2. Fold the `$defs` into the `nodes` schema. Put `NodeKind` and the three `Supervise` definitions into the `core` schema, and 71 and 72 into `ExitCode`. Replace the inline node kinds in `NodeProviderInfo`.
+2. Fold the `$defs` into the `nodes` schema. Put `NodeKind` and the `Supervise` definitions into the `core` schema, and 71 and 72 into `ExitCode`. Replace the inline node kinds in `NodeProviderInfo`.
 3. No page is created under `.specs/`.
 4. Set the status of this document to `Merged` with the date, move it to `.specs/changes/merged/`, and add one `../` to its links.
 5. In [`.specs/README.md`](../README.md), move its entry from Proposed to Merged.

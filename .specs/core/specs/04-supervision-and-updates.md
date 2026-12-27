@@ -1,6 +1,6 @@
 # 04 — Capability Supervision and Atomic Updates
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** core
 
 `kleyad` owns binary verification, atomic replacement, probation rollback for itself, and lifecycle supervision for pluggable capability binaries installed alongside it in `/opt/kleya/bin/` (Linux Nodes) or `~/.local/bin/` / beside `kleya` (workstations).
 
@@ -8,7 +8,7 @@
 
 ## Independent unit topology
 
-On Linux Nodes, each component runs as its own unprivileged systemd unit owned by the development user (`ec2-user` on AL2023 or the configured service user on bare-metal Linux):
+On Linux Nodes with systemd, each component runs as its own unprivileged systemd unit owned by the development user (`ec2-user` on AL2023 or the configured service user on bare-metal Linux):
 
 | Unit | Binary | Restart / failure behavior |
 |---|---|---|
@@ -29,6 +29,25 @@ On Linux Nodes, each component runs as its own unprivileged systemd unit owned b
 On a launched Node systemd refuses both changes. The answer is then `io`, names the command to run on the host (`sudo systemctl enable --now <unit>` or `sudo systemctl disable --now <unit>`), and nothing has changed. Only the paired controller can send these frames, through `kleya cap enable`, `kleya cap update` and `kleya cap disable` with `--node`. They name the instance `default`. `kleya space attach --node` and `kleya launch --space` send `EnableCapability` with the name of the Space. `DisableCapability` finds no such unit for `spaces`, because each Space has its own, and the answer says so.
 
 A restart, and the two steps of enabling or disabling a unit together, are limited to `UNIT_COMMAND_SECONDS_MAX` (30), so the controller still waits for the answer. systemd may finish a job after that limit. `kleyad` reads at most `UNIT_OUTPUT_BYTES_MAX` (4,096) of each of its output streams and passes on the first line that explains a failure.
+
+---
+
+## Supervision without systemd
+
+A container has no systemd. There `kleyad supervise --config /etc/kleya/supervise.json` runs the units:
+
+- **Rights.** It starts as root from a copy of `kleyad` at `/usr/local/libexec/kleya/kleyad`, which belongs to root. The binaries in `/opt/kleya/bin` belong to the development user, because `kleyad` replaces them, so root must never run one. An update pushed to the Node does not change the copy. A new launch does. The supervisor refuses to start if its own program, the configuration or a directory above one of them can be changed by anyone but root. It runs every unit and hook as the one account that the configuration names as `user`, which is never root, without supplementary groups. Without root it can only run units as its own account. `no-new-privileges` does not disturb it.
+- **Environment.** A unit gets `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH` and what its `environment` sets, and nothing of the environment of the container. The supervisor makes the runtime directory `/run/kleya` for the account, as `RuntimeDirectory` does.
+- **Units.** They start in the order of the configuration: `kleyad`, `kleya-spaced`, `kleya-noded`, and `kleya-attest`, which ends with status 0 after pairing. A unit with the argument `%i` is a template, as `kleya-spaced` is. It starts only on request, once for each instance that a request names, with the name in place of `%i`. After a restart of the container `kleyad` starts the daemon of each Space with a local store, as on EC2. A supervisor accepts at most `SUPERVISE_INSTANCES_MAX` (64) different instances in its life.
+- **Restarts.** A unit with `restart: on-failure` that ends in any way but with status 0 starts again after `SUPERVISE_RESTART_SECONDS` (5), for as long as the container runs. An end by a signal is a failure, also by `SIGTERM`. `pre_start` runs before each start, and must succeed. `post_stop` runs after a unit has ended by itself, and if it fails, the unit has failed. It does not run after a requested restart or at the end of the container. Each has `SUPERVISE_HOOK_SECONDS_MAX` (10). For `kleyad` they are `kleyad-restore` and `kleyad-unconfirmed`, so updates, probation and rollback work as on EC2.
+- **Requests.** It listens on `/run/kleya-supervise/supervise.sock`. The socket has mode `0600` and belongs to the account. Its directory has mode `0755` and belongs to root, so the account cannot put another socket or a link in its place. `kleyad serve --system-node --supervisor` restarts units and asks for their state there, instead of through `sudo systemctl`. Each connection carries one `SuperviseRequest` and one `SuperviseReply`, each a line of JSON of at most `SUPERVISE_LINE_BYTES_MAX` (1,024) bytes. A line that is longer, late by `SUPERVISE_IO_SECONDS` (5) or not valid closes the connection. A request names a unit of the configuration and may name an instance. It never carries a command, a path or an account. A program of the development user can therefore restart daemons, as it can on EC2, and nothing more. `restart` answers when the unit runs again or could not be started.
+- **Capabilities.** `EnableCapability` for `nodes` succeeds, because every unit starts with the host. For `spaces` it is as on EC2. `DisableCapability` is refused with `io`.
+- **Output.** What a unit prints goes to `/var/log/kleya/<unit>.log`, or `<unit>@<instance>.log`, with one older file beside it, each of at most `SUPERVISE_LOG_BYTES_MAX` (10 MiB) and mode `0640`. If the disk is full, the unit goes on, and the log says later how many bytes are missing. Only a unit with `output: inherit` writes to the output of the container. That is `kleya-attest` on Fargate, so no log of a daemon reaches CloudWatch. The supervisor itself writes there which unit has started, failed or stopped, with the path of its log. It reports failures in a row only at each power of two, and says when the unit has then run for `SUPERVISE_STEADY_SECONDS` (60).
+- **End.** On `SIGTERM`, `SIGINT`, `SIGQUIT` or `SIGHUP` it stops the units in the opposite order: `kleya-attest`, `kleya-noded`, all Spaces together, and `kleyad`. So no program writes during the last flush of a Space, and the connection to the peers outlives it. Each unit gets `SIGTERM`, and after its `stop_seconds` its whole process group gets `SIGKILL`. These are 0, 10, `SPACE_STOP_TIMEOUT_SECONDS` (90) and 10 seconds. The sum may not exceed `SUPERVISE_STOP_SECONDS_MAX` (110), or the configuration is refused. ECS waits 120 seconds. Docker waits 10 by default, so a Space needs `docker stop -t 120`. A MicroVM ends without a signal.
+- **Process 1.** If it is process 1, it runs itself as a child, passes signals on to it and collects the exit status of every orphaned process. The container ends with the status of the child.
+- **Pause.** A container may be paused for hours. The time of a pause counts for at most one second towards the time that a unit has to stop. A `kleyad` on probation is rolled back after a pause that is longer than its probation, because its controller did not reach it.
+
+Two things that systemd does are missing. A unit has no memory limit of its own, and processes that a killed `kleya-noded` leaves behind go on until they end or the Node does. The files under `/var/log/kleya` are the only log of the daemons. A Node whose `kleyad` never comes up cannot be asked for them.
 
 ---
 
@@ -69,6 +88,11 @@ A restart, and the two steps of enabling or disabling a unit together, are limit
 - *A wait after the rollback.* **Do not trust the restart alone.** `systemctl restart` succeeds as soon as the program is started, so a previous binary that ends at once would be reported as running.
 - *`spaces` is enabled by its binary.* **A swapped `kleya-spaced` is a success, and there is no unit to enable.** Pushing it restarts nothing, and which Spaces run is decided by mounting them.
 - *The local store decides which Space daemons start.* **`kleyad` starts them with its right to restart a unit, and no unit is enabled.** Enabling one would need a further right on the Node and would have to be undone when the Space is unmounted for good. The store exists for exactly as long as its daemon is needed.
+- *A supervisor in `kleyad`.* **No systemd in the container, and no further binary.** systemd needs cgroup and mount rights that Fargate does not give. It does run on a MicroVM, but only with all capabilities, and one way for both backends is less to build and to test. A shell loop could not answer requests or keep the rollback rules. `kleyad` is on every Node already, and the code has no cloud SDK.
+- *One account for all units.* **`user` belongs to the configuration and not to each unit.** The socket belongs to one account too, and no unit needs another.
+- *The directory of the socket belongs to root.* **The account can use the socket and not replace it.** In a directory of the account, root would change the owner of a path that the account can turn into a link.
+- *No action to stop a unit.* **A request asks for the state or a restart.** `kleyad` never stops a unit through systemd without a right of its own either. The daemon of a Space ends when the Space is unmounted.
+- *`kleya-attest` gets no time to stop.* **It has nothing to store.** The time goes to the Spaces, which need 90 of the 110 seconds.
 
 **Open questions**
 
