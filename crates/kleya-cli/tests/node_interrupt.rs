@@ -546,7 +546,7 @@ async fn an_interrupt_ends_the_look_for_the_release_before_anything_is_launched(
     let ended = ended.expect("goes on").unwrap();
     let said = String::from_utf8(ended.stderr).unwrap();
     assert_eq!(ended.status.code(), Some(130), "{said}");
-    assert!(said.contains("cancelled: box-1"), "{said}");
+    assert!(said.contains("cancelled: new"), "{said}");
     assert!(!user.path("started").exists(), "the provider was started");
 }
 
