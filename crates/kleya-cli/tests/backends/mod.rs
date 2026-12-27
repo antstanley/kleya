@@ -198,7 +198,7 @@ fn a_plugin_without_backends_launches_nothing_and_hides_no_other() {
     assert!(shown.err.contains("left out"), "{}", shown.err);
     let columns: Vec<_> = shown.out.trim_end().split('\t').collect();
     let path = lab.bin_dir.join("kleya-node-other");
-    let path = path.canonicalize().unwrap().display().to_string();
+    let path = path.display().to_string();
     let expected = ["other", "1.0.0", "secret,fingerprint", &path, "vm,box"];
     assert_eq!(columns, expected);
     let shown = lab.run(&["node", "provider", "list", "--json"]);

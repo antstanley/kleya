@@ -28,6 +28,10 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 `kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
 
+**One command makes what EC2 Nodes need in an AWS account.** `kleya node provider setup aws` makes the KMS key, the IAM role and the instance profile with which a new Node pairs by itself. It shows a plan and asks first. See [AWS Setup](docs/aws-setup.md). With `account_id` in `[providers.aws]`, every command refuses to work in another account.
+
+**Breaking change.** `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` have no effect any more. To go on using the key and instance profile that you made yourself, set `enrollment_key_arn` and `instance_profile_arn` in `[providers.aws]` to the same values. Without them, `kleya launch` looks for those of a setup, and exits `2` if there are none.
+
 **`--region` and `--profile` count for every command.** `kleya node exec` and other commands that had to pair a launched Node first asked the provider without them, so the pairing used the wrong profile or failed. `kleya cap … --node` and `kleya space … --node` did not even use the table of the provider in `config.toml`.
 
 Reading a small file over a slow connection no longer takes seconds while other files of its directory are fetched ahead. When a source turned out to be slow, `kleya-spaced` asked it for fewer chunks at once, and a read then had to wait until several of the requests that were already running had ended.

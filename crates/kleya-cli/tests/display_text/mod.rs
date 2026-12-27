@@ -116,7 +116,10 @@ impl Host {
 
     /// Let `mock` settle a launch, and answer it with `reply`.
     fn launch_ends_with(&self, reply: &str) {
-        let script = format!("{}read -r _; echo '{reply}'", super::settles("fingerprint"));
+        let script = format!(
+            "{}read -r _; printf '%s\\n' '{reply}'",
+            super::settles("fingerprint")
+        );
         write_exec(&self.bin_dir.join("kleya-node-mock"), &script);
     }
 
