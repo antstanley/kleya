@@ -188,6 +188,32 @@ pub const NODE_WAIT_HINT_SECONDS: u64 = 3;
 /// CLI: paired Nodes that `kleya list` names because the answer of the provider lacks them.
 pub const LIST_MISSING_NODES_MAX: usize = 10;
 
+/// `kleya status`: a volume with a smaller share free than this, in percent, and less than
+/// [`STATUS_DISK_FREE_BYTES_MIN`] is a problem.
+pub const STATUS_DISK_FREE_PERCENT_MIN: u64 = 10;
+/// `kleya status`: a volume with more free than this is never a problem (20 GiB).
+pub const STATUS_DISK_FREE_BYTES_MIN: u64 = 20 * 1024 * 1024 * 1024;
+/// `kleya status`: a smaller share of free memory than this, in percent, is a problem on Linux.
+pub const STATUS_MEMORY_FREE_PERCENT_MIN: u64 = 10;
+/// `kleya status`: access to a Space that ends sooner than this is a problem (2 h).
+pub const STATUS_END_SECONDS: u64 = 7_200;
+/// `kleya status`: a Space that has taken in nothing from its bucket for this long, although it
+/// looks every 30 s, does not reach it (5 min).
+pub const STATUS_BUCKET_SILENT_SECONDS: u64 = 300;
+/// `kleya status`: a Space that stores shared changes for this long, and takes in nothing from its
+/// bucket meanwhile, may hang (1 h). Until then it may only have much to store.
+pub const STATUS_PUBLISHING_SECONDS_MAX: u64 = 3_600;
+/// `kleya status`: Spaces of one host that are asked.
+pub const STATUS_SPACES_MAX: usize = 16;
+/// `kleya status`: names of workspaces in one line. The others are counted.
+pub const STATUS_WORKSPACES_SHOWN: usize = 8;
+/// CLI: Nodes that one command asks at the same time.
+pub const NODES_ASKED_AT_ONCE: usize = 16;
+/// CLI: time that one Node has for all answers to one command.
+pub const NODES_ASKED_SECONDS: u64 = 15;
+/// Time in which a host measures its volumes. What is not there by then is not known.
+pub const HEALTH_MEASURE_SECONDS: u64 = 3;
+
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
 const _: () = assert!(AWS_RETRY_BACKOFF_BASE_MS <= AWS_RETRY_BACKOFF_CAP_MS);
@@ -253,6 +279,13 @@ const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS)
 const _: () = assert!(LAUNCH_PROGRESS_SECONDS < CLOUD_INIT_TIMEOUT_SECONDS);
 const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODE_READY_REPLY_SECONDS_MAX);
 const _: () = assert!(LIST_MISSING_NODES_MAX > 0);
+const _: () = assert!(STATUS_DISK_FREE_PERCENT_MIN < 100 && STATUS_MEMORY_FREE_PERCENT_MIN < 100);
+const _: () = assert!(STATUS_BUCKET_SILENT_SECONDS < STATUS_PUBLISHING_SECONDS_MAX);
+const _: () = assert!(STATUS_SPACES_MAX > 0 && STATUS_WORKSPACES_SHOWN > 0);
+// Another command finds a place while `kleya status` waits for Nodes that are gone.
+const _: () = assert!(NODES_ASKED_AT_ONCE > 0 && NODES_ASKED_AT_ONCE < CORE_SETUPS_MAX);
+const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODES_ASKED_SECONDS);
+const _: () = assert!(HEALTH_MEASURE_SECONDS < NODES_ASKED_SECONDS);
 
 #[cfg(test)]
 mod tests {

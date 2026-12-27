@@ -877,6 +877,8 @@ A mounted Space is unmounted when its grant expires, after 24 hours unless `--gr
 
 What programs have written shortly before is saved on the host first. In that time, up to 45 seconds, files of the Space can no longer be read, creating, renaming and removing files in `shared/` can fail with `Input/output error`, and `kleya space mount` asks you to repeat it. Changes in `shared/` that were not stored yet are stored after the next mount. If something could not be saved, `kleya space status` and the next `kleya space mount` say `not all that programs had written to ... was stored when the grant ended`. Then check the files that you wrote last. You avoid all this by mounting the Space again before the grant expires.
 
+[`kleya status`](nodes.md#see-how-all-nodes-are) shows for every Space on this host and on your Nodes how long its access lasts, and names it as a problem from two hours before the end.
+
 To go on, mount the Space again with the same `--mountpoint`. For a Node, name every workspace that it had, or repeat `--shared-write`:
 
 ```bash

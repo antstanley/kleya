@@ -31,5 +31,6 @@ pub mod plugin;
 pub mod session;
 pub mod setup;
 pub mod space;
+mod status;
 pub mod terminate;
 pub mod update;
