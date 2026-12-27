@@ -93,6 +93,9 @@ kleya connect dev
 # Limit the memory of a session, also for connect, harness and apply (64MiB to 16384GiB)
 kleya node exec dev --memory 8GiB -- cargo build
 
+# Give one program a secret that the user has stored (see Stored secrets). Asks on the terminal, so the user runs it
+kleya node harness dev --pty --preset agent -- claude
+
 # Apply persistent machine config or run a snapshotted job
 kleya node configure dev machine.json
 kleya node apply dev job.json
@@ -245,18 +248,28 @@ kleya space rotate-keys work
 
 ## Stored secrets (`kleya creds`)
 
-For tokens that work until their issuer ends them, such as the login of a coding agent or a registry token. The user stores one on their own machine and sends it to the programs in a Space:
+For tokens that work until their issuer ends them, such as the login of a coding agent or a registry token. The user stores one on their own machine, and sends it to one program or to all programs in a Space:
 
 ```bash
 kleya creds store agent                       # the token that `claude setup-token` prints
 kleya creds store npm --variable NPM_TOKEN    # any other name needs --variable
 kleya creds status --json                     # what is stored, and which Nodes got it. Has no values
 kleya creds remove npm                        # Nodes that got it keep it
+
+# To one program: exec, harness, terminal, apply, connect and launch have --preset NAME[=VARIABLE]
+kleya node exec dev --preset npm=NODE_AUTH_TOKEN -- npm ci
+kleya launch --name dev --remote-job job.json --preset npm      # asks before anything is launched
+# To every program in a Space on the Node, for 24 hours
+kleya space creds sync work --preset agent --preset npm --node dev
 ```
 
 - **Never handle the value.** Ask the user to run `kleya creds store` in their own terminal and to paste it there. Never ask for a token in the chat, write one into a command, a file or an environment variable, or read `~/.config/kleya/creds/secrets/`.
-- Only the user can agree to `kleya space creds sync`. Exit `10` without a terminal means that they have to run it. Do not open a pseudo terminal to answer the question.
-- Before the user agrees, say that every program on the Node can read and keep the secret, and that only its issuer can end it. `kleya node revoke` and `kleya space creds revoke` do not take it back.
+- Only the user can agree to `--preset`, for `kleya space creds sync` and for each command that starts a program. Exit `10` without a terminal means that they have to run it. Do not open a pseudo terminal to answer the question.
+- Before the user agrees, say that every program on the Node can read and keep the secret, also if it is sent for one program, and that only its issuer can end it. `kleya node revoke`, `kleya terminate` and `kleya space creds revoke` do not take it back.
+- Prefer `--preset` on the one command that needs the secret to a sync into the Space. It wins over a variable of the machine config, the job and the Space. Never put a secret into the `env` of a job or of the machine config.
+- With `kleya node terminal`, a terminal server that runs on the Node already does not pass the secret on, and one that the command starts keeps it for all its later sessions. Use `kleya node harness --pty` if only one program is to have it.
+- If a launch says that `what needed the secrets was left out`, the Node runs. Show the user the commands that it prints, and do not launch again.
+- `credentials of this run are gone` (exit `74`): nothing was started, and the user can repeat the command.
 - A stored secret is refused with `--persist-s3`. A copy on a host is wiped after 24 hours, or after `--ttl-hours` (1 to 168).
 - If a Node is not trusted any more, show the user which secrets it got (`kleya creds status`), so that they end them at the issuers.
 
@@ -382,11 +395,12 @@ kleya node provider update [<provider>]
 kleya launch [--backend <b>] [--name <n>] [--instance-type <t>] [--disk <GiB>] [--market spot|on-demand]
              [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--shared-write] [--lease-mode strict|optimistic] [--site <l>]]
              [--machine <f>] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
+             [--preset <name[=V]>]...   # for the job and the shell
 kleya list [--json]
 kleya status [<handle>...] [--json]
-kleya connect <handle> [--memory <size>] [--ignore-readiness]
+kleya connect <handle> [--memory <size>] [--ignore-readiness] [--preset <name[=V]>]...
 kleya terminate <handle> [--yes] [--discard-unflushed]
-kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
+kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...   # apply, exec, harness, terminal: --preset
 kleya node revoke <handle> [--spaces] [--json]   # works when the Node is offline
 
 # Spaces

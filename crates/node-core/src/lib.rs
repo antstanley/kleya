@@ -8,6 +8,7 @@
 #![allow(clippy::module_name_repetitions)]
 
 pub mod backend;
+pub mod control;
 pub mod document;
 pub mod health;
 pub mod library;
@@ -20,6 +21,7 @@ pub mod wire;
 pub use backend::{
     BackendName, NodeBackendInfo, NodeProviderInfo, SpacesSupport, UnreadBackend, BACKENDS_MAX,
 };
+pub use control::{NodeControlReply, NodeControlRequest, RunCredentialsId, HEALTH_OK};
 pub use document::{
     relative, validate_argv, AdapterResult, Environment, RemoteArgv, RemoteJob, RemoteMachine,
     TerminalAdapter,

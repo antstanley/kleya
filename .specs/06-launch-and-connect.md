@@ -31,6 +31,8 @@ Validate local inputs (`RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal req
 
 Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
 
+`--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source, and asks once for both. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
+
 ---
 
 ## Progress of a launch
@@ -152,7 +154,7 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
 | stdin or stderr is not a terminal | Not terminated; the question is not asked and the command ends at once | `10` |
 | SIGINT | Not terminated | `130` (`NodeWaitCancelled`) |
 
-The command has no `--json` output; stdout carries only `terminated <id>`. When the Node is not terminated, stderr says `node 'dev' was not terminated`, gives the reason, and names both ways on: repeat the command once the Spaces can unmount, or add `--discard-unflushed`. A Space that confirmed stays unmounted with its leases released, and `kleya space attach` attaches it again. An unconfirmed Space is as its failed unmount left it (see [Teardown and grant expiry](spaces/specs/05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry)): still mounted and writable if the mountpoint was busy, or attached but not mounted, with its edits, if the flush failed. A flush that takes longer than the limit goes on after a no, and repeating the command once it has finished finds nothing left to confirm.
+The command has no `--json` output; stdout carries only `terminated <id>`. After that line, stderr names the [stored secrets](11-credentials-and-sso.md#stored-secrets) that the Node had got, because each works until its issuer ends it. When the Node is not terminated, stderr says `node 'dev' was not terminated`, gives the reason, and names both ways on: repeat the command once the Spaces can unmount, or add `--discard-unflushed`. A Space that confirmed stays unmounted with its leases released, and `kleya space attach` attaches it again. An unconfirmed Space is as its failed unmount left it (see [Teardown and grant expiry](spaces/specs/05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry)): still mounted and writable if the mountpoint was busy, or attached but not mounted, with its edits, if the flush failed. A flush that takes longer than the limit goes on after a no, and repeating the command once it has finished finds nothing left to confirm.
 
 ---
 
