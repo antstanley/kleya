@@ -2,7 +2,7 @@
 
 use super::{grants::DEFAULT_WORKSPACE, load_space_config};
 use kleya_core::{
-    secrets::{SecretVariable, AGENT_VARIABLES},
+    secrets::{is_credential_variable, AGENT_VARIABLES},
     Error, Result,
 };
 use nix::unistd::{geteuid, User};
@@ -94,8 +94,12 @@ pub(super) fn keep_own(
     value_of: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
     for name in own {
-        let name = SecretVariable::new(name.as_str())?;
         let name = name.as_str();
+        if !is_credential_variable(name) {
+            return Err(Error::ConfigInvalid {
+                reason: "--own-variable takes a variable that a secret may have".into(),
+            });
+        }
         let value = value_of(name).ok_or_else(|| {
             let reason = format!("{name} is to be kept and is not set; nothing was started");
             Error::Io(std::io::Error::other(reason))

@@ -108,8 +108,9 @@ async fn every_command_gives_its_program_the_secret_and_only_that() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shell_has_the_secret_and_the_question_comes_before_it() {
     let setting = Setting::new().await;
-    // Otherwise zsh asks a new user how it is to be set up.
-    fs::write(setting.node.tmp.path().join("home/.zshrc"), "").unwrap();
+    // Without the file zsh asks a new user questions, and its editor crashes on a terminal of 0x0.
+    let zshrc = setting.node.tmp.path().join("home/.zshrc");
+    fs::write(zshrc, "unsetopt ZLE PROMPT_SP\n").unwrap();
     let args = ["connect", "studio", "--preset", "npm=NODE_AUTH_TOKEN"];
     let mut shell = OnTerminal::start_whole(setting.command(&args).into_std());
     shell.wait_for("npm  NODE_AUTH_TOKEN").await;
@@ -167,8 +168,8 @@ async fn without_consent_no_program_starts() {
     for (more, words) in [
         (&["--preset", "gone"][..], "kleya creds store gone"),
         (&["--preset", "docs=NPM_TOKEN"], "both set NPM_TOKEN"),
-        (&["--preset", "docs=PATH"], "PATH"),
-        (&["--preset", "docs=LD_PRELOAD"], "LD_PRELOAD"),
+        (&["--preset", "docs=PATH"], "is not repeated"),
+        (&["--preset", "docs=LD_PRELOAD"], "is not repeated"),
         (&many, "at most 16 secrets"),
     ] {
         let args = [&EXEC[..], more, &touch].concat();
