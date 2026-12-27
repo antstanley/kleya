@@ -33,6 +33,7 @@ use std::{
 };
 
 mod display_text;
+mod handles;
 mod launch_progress;
 mod node_session;
 mod on_terminal;
