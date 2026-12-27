@@ -6,6 +6,8 @@ use super::*;
 const BEFORE: [&str; 5] = ["antigravity", "claude-code", "codex", "grok", "opencode"];
 const TEXT: &str =
     "{\n  \"theme\": 1,\n  \"mcpServers\": { \"mine\": { \"command\": \"a\" } }\n}\n";
+/// The other file for servers that OMP reads.
+const SECOND: &str = ".omp/agent/.mcp.json";
 const ENTRY: &str = ".omp/agent/mcp.json#mcpServers.docs";
 
 #[allow(clippy::needless_pass_by_value)] // Called with `json!`.
@@ -55,7 +57,6 @@ fn a_file_that_omp_would_ignore_is_refused_for_an_attach() {
 #[test]
 fn a_server_in_the_second_file_of_omp_is_not_hidden() {
     // OMP reads this file too, and takes a server that is in both from `mcp.json`.
-    const SECOND: &str = ".omp/agent/.mcp.json";
     let docs = r#"{"mcpServers": {"docs": {"command": "mine"}}}"#;
     for options in [Options::default(), FORCE, DRY_RUN] {
         let node = Node::new();
@@ -100,6 +101,65 @@ fn a_server_in_the_second_file_of_omp_is_not_hidden() {
     assert_eq!(node.attach(&update).outcome, LibraryOutcome::Changed);
     node.detach(Options::default());
     assert_eq!(node.read(SECOND), docs);
+}
+
+#[test]
+fn what_omp_can_read_in_its_second_file_counts() {
+    // Kleya refuses these in a file that it changes. OMP reads them.
+    let docs = r#"{"mcpServers": {"docs": {"command": "mine"}}}"#;
+    for text in [
+        format!("\u{feff}{docs}"),
+        docs.replace("{\"docs\"", "{\"docs\": {\"command\": \"a\"}, \"docs\""),
+        docs.replacen('{', "{\"mcpServers\": {}, ", 1),
+    ] {
+        let node = Node::new();
+        node.write(SECOND, &text);
+        let report = checked(node.try_attach(&omp(), FORCE).unwrap());
+        assert_eq!(report.outcome, LibraryOutcome::Refused, "{text}");
+        assert_eq!(report.items[0].item, format!("{SECOND}#mcpServers.docs"));
+        assert_eq!(node.read(SECOND), text);
+    }
+
+    // It also follows a link, and has no limit of 1 MiB.
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("mcp.json");
+    fs::write(&target, docs).unwrap();
+    let linked = |node: &Node| {
+        fs::create_dir_all(node.home(SECOND).parent().unwrap()).unwrap();
+        symlink(&target, node.home(SECOND)).unwrap();
+    };
+    let large = |node: &Node| node.write(SECOND, &format!("{docs}{}", " ".repeat(1_048_576)));
+    let cases: [(&dyn Fn(&Node), _); 2] =
+        [(&linked, LibraryCause::Path), (&large, LibraryCause::Size)];
+    for (put, cause) in cases {
+        let node = Node::new();
+        put(&node);
+        let report = checked(node.try_attach(&omp(), FORCE).unwrap());
+        assert_eq!(states(&report), [(SECOND, State::Conflict)]);
+        assert_eq!(report.items[0].cause, Some(cause));
+        assert!(!node.home(OMP).exists());
+        // It does not matter for a Library without a server for OMP.
+        node.attach(&library_for(
+            json!(["omp"]),
+            "team",
+            &[("a", "one")],
+            json!({}),
+        ));
+        node.detach(Options::default());
+
+        // One that comes later stops neither a status nor an update nor a detach.
+        let node = Node::new();
+        node.attach(&omp());
+        put(&node);
+        assert_eq!(node.status().items, []);
+        let servers = json!({ "docs": { "url": "https://example.com/2" } });
+        let update = library_for(json!(["omp"]), "team", &[], servers);
+        assert_eq!(node.attach(&update).outcome, LibraryOutcome::Changed);
+        let detached = node.detach(Options::default());
+        assert_eq!(detached.outcome, LibraryOutcome::Changed);
+        assert!(node.home(SECOND).exists());
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), docs);
 }
 
 #[test]

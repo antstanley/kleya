@@ -110,8 +110,9 @@ pub struct ConfigTable {
     pub files: &'static [&'static str],
     /// Syntax.
     pub format: ConfigFormat,
-    /// Whether the harness ignores the whole file for a comment or a trailing comma. This is no
-    /// format of its own, because the record of a Node stores the format.
+    /// Whether the harness ignores the whole file for a comment or a trailing comma, or a part of it
+    /// for a byte order mark. This is no format of its own, because the record of a Node stores the
+    /// format.
     pub is_strict_json: bool,
     /// Keys that lead to the table.
     pub keys: &'static [&'static str],

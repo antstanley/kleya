@@ -19,6 +19,7 @@ use node_core::{
     },
     RemoteMachine,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a change would do.
@@ -265,8 +266,8 @@ impl Plan {
         Ok(())
     }
 
-    /// Refuse each new server that would hide one of the user in the file `second`. What the
-    /// harness cannot read there is not hidden.
+    /// Refuse each new server that would hide one of the user in the file `second`. If Kleya does
+    /// not read that file, but the harness may, nobody knows what would be hidden.
     fn compare_second(
         &mut self,
         home: &Tree,
@@ -274,21 +275,25 @@ impl Plan {
         from: Option<&ConfigRecord>,
         to: &ConfigRecord,
     ) -> Result<()> {
-        let Ok(Some(bytes)) = read_config(home, second)? else {
+        let is_new =
+            |name: &&LibraryServerName| from.is_none_or(|from| !from.entries.contains_key(*name));
+        let mut new = to.entries.keys().filter(is_new).peekable();
+        if new.peek().is_none() {
             return Ok(());
+        }
+        let bytes = match read_config(home, second)? {
+            Ok(bytes) => bytes.unwrap_or_default(),
+            Err(cause) => {
+                self.items.add(second.to_owned(), Finding::Conflict(cause));
+                return Ok(());
+            }
         };
         let keys: Vec<&str> = to.keys.iter().map(String::as_str).collect();
-        let file = ConfigFile::open(Some(&bytes), to.format, &keys);
-        let Some(file) = file.ok().filter(|_| is_strict_json(&bytes)) else {
-            return Ok(());
-        };
-        for name in to.entries.keys() {
-            let is_new = from.is_none_or(|from| !from.entries.contains_key(name));
-            if is_new && matches!(file.entry(name), Ok(Some(_))) {
-                let item = format!("{second}#{}.{name}", keys.join("."));
-                self.items
-                    .add(item, Finding::Conflict(LibraryCause::Exists));
-            }
+        let hidden = second_servers(&bytes, &keys);
+        for name in new.filter(|name| hidden.contains(name.as_str())) {
+            let item = format!("{second}#{}.{name}", keys.join("."));
+            self.items
+                .add(item, Finding::Conflict(LibraryCause::Exists));
         }
         Ok(())
     }
@@ -352,6 +357,22 @@ impl Plan {
                 .add(path, Finding::Conflict(LibraryCause::Machine));
         }
     }
+}
+
+/// Names of the servers that a harness finds in its second file, which Kleya never changes. The
+/// harness takes duplicate keys and a byte order mark. What is no JSON has no servers.
+fn second_servers(bytes: &[u8], keys: &[&str]) -> BTreeSet<String> {
+    debug_assert!(bytes.len() <= LIBRARY_CONFIG_BYTES_MAX);
+    debug_assert_ne!(keys.len(), 0);
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let value = serde_json::from_str::<Value>(text).unwrap_or_default();
+    let mut table = Some(&value);
+    for key in keys {
+        table = table.and_then(|table| table.get(key));
+    }
+    let names = table.and_then(Value::as_object).into_iter();
+    names.flat_map(|table| table.keys().cloned()).collect()
 }
 
 /// Variables of the machine settings that move the files of one of `harnesses`.
