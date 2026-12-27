@@ -87,7 +87,7 @@ After that paragraph and its explanation:
 > | Harness | Without an approval | How the operator allows the server `docs` |
 > |---|---|---|
 > | `antigravity` | The call is denied, the run goes on and exits `0` | `"permissions": {"allow": ["mcp(docs/*)"]}` in `~/.gemini/antigravity-cli/settings.json` |
-> | `kiro` | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
+> | `kiro` | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or with `--v3` also a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
 > | `omp` | The call runs, because the default mode approves all tools | Nothing. In the modes `always-ask` and `always-ask-cached`, the call fails |
 
 ### `.specs/nodes/specs/06-library.md` → Attach → Conflicts (Modify)
@@ -189,7 +189,7 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 |---|---|---|
 | 1. OMP | `HarnessId::Omp` and its adapter, the strict check of its `mcp.json`, several directory variables for one harness, the notes of `check`, docs and skill, with the list of what is untested | Snapshots, merge tests, `library-harness-check` without a login |
 | 2. Kiro | `HarnessId::Kiro` and its adapter with its own skills directory, docs and skill | Snapshots, `library-harness-check` as far as it goes without a login |
-| 3. Antigravity and logins | The new message, sessions without a terminal in the docs, `--login` in `library-harness-check` | Unit test of the message; a run with a login by the operator |
+| 3. Antigravity and logins | The new message, sessions without a terminal in the docs, `--login` in `library-harness-check` for Antigravity, and what a run with a login finds | Unit test of the message; a run with a login by the operator |
 
 ### Code
 
@@ -203,21 +203,22 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 
 ### Check with real harnesses
 
-[`tools/library-harness-check/`](../../tools/library-harness-check/README.md) gets `omp` and `kiro`. This is the plan for each harness, written before any of these programs had run:
+[`tools/library-harness-check/`](../../tools/library-harness-check/README.md) gets `omp` and `kiro`. This is the plan for each harness. It was written before any of these programs had run, and expected the list of Kiro to work without a login:
 
 | Harness | Without a login | Only with a login |
 |---|---|---|
 | OMP | `omp read mcp://` waits for all configured servers, and `omp read skill://<name>` loads a skill. By its source, neither needs a model | A tool call in `omp -p` |
-| Kiro | `kiro-cli mcp list global` shows that the file is read | Values that servers get, skills, both engines: `kiro-cli chat --no-interactive --require-mcp-startup` with `--v3` and with `--v2` |
+| Kiro | Only that the files are removed again and that no value runs. The program is taken from its archive, because the installer edits the startup files of the shell | `kiro-cli mcp list global`, which shows that the file is read. Values that servers get, skills, both engines: `kiro-cli chat --no-interactive --require-mcp-startup` with `--v3` and with `--v2` |
 | Antigravity | As today: `agy mcp list` and `agy -p`, which starts the servers | Skills, and a tool call with and without a permission rule |
 
-`--login NAME` lets one harness keep the variables of its login from the environment of the script, and marks its other points as checked with a login. For Antigravity, it also writes `"modelProvider": "gemini"` to the settings of the test. A person runs it on a throwaway Node through `kleya node harness --preset`, so that the key is never in a file.
+`--login NAME` lets one harness keep the variable of its login from the environment of the script, and then its points must be `ok`. It exists for `kiro` (V3) and `kiro-v2`, which start every server and ask a model for a word in each skill. A person runs it on a throwaway Node in a shell of `kleya connect --preset kiro`, so that the key is never in a file. The [README](../../tools/library-harness-check/README.md#kiro-cli-with-a-login) has the steps. Nobody has run it with an account yet. For Antigravity it is still to be written, and will also write `"modelProvider": "gemini"` to the settings of the test.
 
 Results of 2026-12-27, on a throwaway Node with Amazon Linux 2023 on arm64, with the pinned programs and without a login:
 
 | Harness | Result |
 |---|---|
 | OMP 19.8.14 | Every point is `ok`: hostile values over stdio, stdio of a plugin, literal headers, credentials in headers, both skills, the settings after the detach, and no value ran as shell text. A tool call by a model is not checked |
+| Kiro CLI 3.14.0 | The settings after the detach are `ok`, and no value ran as shell text. `kiro-cli mcp list global` answers `error: You are not logged in, please log in with kiro-cli login`. **So nothing shows yet that Kiro reads what Kleya writes.** The check now says `not checked, needs a login` for this answer, and counts only another reason as a failure |
 
 ### Behaviour of the harnesses
 
@@ -275,6 +276,8 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 
 The changes to `08-testing.md` and to the Nodes schema are applied to their pages with the pull request for each harness. The other blocks wait for `06-library.md`. That a Library from the release before gets no credentials until the next `attach` can be tested only when `creds sync` exists.
 
+Of the third pull request, the message for Antigravity CLI and the sessions without a terminal in `docs/library.md` came with the second one. So did `--login` in `library-harness-check` for Kiro. Left are `--login` for Antigravity CLI, and a run of both with a login.
+
 1. Merge [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md) first. It creates `06-library.md`.
 2. Apply each block to its page and set the date of the page to the merge date.
 3. Fold `HarnessId` into the Nodes schema, without its `$comment`.
@@ -300,8 +303,9 @@ The changes to `08-testing.md` and to the Nodes schema are applied to their page
 
 **Open questions**
 
-- Does Kiro's V2 engine pass its environment to a stdio server, and what does it send for an unset variable? *Recommendation:* find out with the check. If it does not pass it on, `docs/library.md` says that credentials need `--v3`.
-- Does Kiro's V2 engine accept `http://` for `127.0.0.1`? The documentation names only `localhost`. By its package, V3 accepts `localhost`, `127.0.0.1` and `::1`, but no other loopback address, such as `127.0.0.2`. *Recommendation:* find out with the check, and say in `docs/library.md` to use `localhost` if not.
+- Does Kiro read what Kleya writes, with V3 and with V2? The adapter follows the documentation and the package. *Recommendation:* run the check with `--login` before a release names Kiro as checked.
+- Does Kiro's V2 engine pass its environment to a stdio server, and what does it send for an unset variable? *Recommendation:* find out with the check. If it does not pass it on, `docs/library.md` says that credentials need `--v3`. Until then, it lists this as not checked.
+- Does Kiro's V2 engine accept `http://` for `127.0.0.1`? The documentation names only `localhost`. By its package, V3 accepts `localhost`, `127.0.0.1` and `::1`, but no other loopback address, such as `127.0.0.2`. *Recommendation:* `docs/library.md` says to use `localhost`. Find out with the check whether that can go.
 - Does Kiro's V2 engine read an `mcp.json` with comments? V3 does, so Kleya does not refuse such a file. *Recommendation:* find out with the check, and add it to `docs/library.md` if not.
 - Does Antigravity CLI read `GEMINI_HOME`? Its changelog uses the name for the directory, and no page describes a variable. *Recommendation:* find out with the check, and add it to the variables that conflict if so.
 - Does an empty `~/.omp` or `~/.kiro` with only Kleya's files change the first start of the harness? *Recommendation:* look at it in the check before the release.
