@@ -10,7 +10,7 @@ use kleya_ipc::{
     HostBindingState, NodeKind, PrivateUnixListener, StreamClaimToken, StreamDirection,
     KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
-use nix::sys::termios::{tcgetattr, LocalFlags};
+use nix::sys::termios::{tcgetattr, ControlFlags, InputFlags, LocalFlags, OutputFlags};
 use node_core::{NodeFrame, NodeRequest, StreamRole, Sum};
 use rustix::process::{kill_process, Pid, Signal};
 use std::{
@@ -463,6 +463,20 @@ async fn an_interrupt_ends_the_hashing_of_a_partial_file() {
     assert_eq!(part.metadata().unwrap().len(), PART_BYTES);
 }
 
+type Settings = (InputFlags, OutputFlags, ControlFlags, LocalFlags, Vec<u8>);
+
+/// What a program can set. macOS sets `PENDIN` by itself when a terminal is no longer raw.
+fn settings(terminal: &OwnedFd) -> Settings {
+    let now = tcgetattr(terminal).unwrap();
+    (
+        now.input_flags,
+        now.output_flags,
+        now.control_flags,
+        now.local_flags - LocalFlags::PENDIN,
+        now.control_chars.to_vec(),
+    )
+}
+
 /// Ctrl-C is an interrupt until the program runs. Then it is a key like any other.
 #[tokio::test]
 async fn the_terminal_is_raw_only_while_the_program_runs() {
@@ -474,8 +488,8 @@ async fn the_terminal_is_raw_only_while_the_program_runs() {
         for silent_at in 0..13 {
             let pty = nix::pty::openpty(None, None).unwrap();
             let end = || Stdio::from(pty.slave.try_clone().unwrap());
-            let before = tcgetattr(&pty.slave).unwrap();
-            assert!(before.local_flags.contains(LocalFlags::ISIG));
+            let before = settings(&pty.slave);
+            assert!(before.3.contains(LocalFlags::ISIG));
             let fake = Fake::new(&user, silent_at);
             let silent = Arc::clone(&fake.silent);
             let mut command = user.kleya(args);
@@ -503,7 +517,7 @@ async fn the_terminal_is_raw_only_while_the_program_runs() {
             let status = tokio::time::timeout(LIMIT, child.wait()).await;
             let status = status.unwrap_or_else(|_| panic!("{args:?} goes on at {silent_at}"));
             assert_eq!(status.unwrap().code(), Some(130), "step {silent_at}");
-            assert_eq!(tcgetattr(&pty.slave).unwrap(), before);
+            assert_eq!(settings(&pty.slave), before);
             end_serving(serving).await;
         }
     }
@@ -517,13 +531,13 @@ async fn the_terminal_is_restored_if_kleya_is_told_to_end() {
         for silent_at in [11, 12] {
             let pty = nix::pty::openpty(None, None).unwrap();
             let end = || Stdio::from(pty.slave.try_clone().unwrap());
-            let before = tcgetattr(&pty.slave).unwrap();
+            let before = settings(&pty.slave);
             let fake = Fake::new(&user, silent_at);
             let mut command = user.kleya(&["connect", NODE]);
             let mut child = command.stdin(end()).stdout(end()).spawn().unwrap();
             let serving = tokio::spawn(fake.serve());
             let raw = async {
-                while tcgetattr(&pty.slave).unwrap() == before {
+                while settings(&pty.slave) == before {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             };
@@ -532,7 +546,7 @@ async fn the_terminal_is_restored_if_kleya_is_told_to_end() {
             kill_process(Pid::from_raw(pid).unwrap(), signal).unwrap();
             let status = tokio::time::timeout(LIMIT, child.wait()).await.unwrap();
             let status = status.unwrap();
-            assert_eq!(tcgetattr(&pty.slave).unwrap(), before, "{signal:?}");
+            assert_eq!(settings(&pty.slave), before, "{signal:?}");
             assert_eq!(status.code(), Some(128 + signal.as_raw()));
             end_serving(serving).await;
         }

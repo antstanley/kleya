@@ -317,14 +317,17 @@ async fn enrollment_is_completed_on_both_sides_or_not_begun() -> Result<()> {
         let (records, id) = (Arc::clone(&records), Arc::clone(&lab.node_id));
         let (path, mut binding) = (lab.node_binding_path(), pending.clone());
         let incoming = endpoint.accept().await.unwrap();
-        tokio::spawn(async move {
+        let runtime = tokio::runtime::Handle::current();
+        // It waits for a lock below. On a worker, that could stop the timers of all others.
+        let work = async move {
             let conn = incoming.await.unwrap();
             let record = records.at(&path);
             ready.send(()).unwrap();
             may_go.await.unwrap();
             let done = node_handshake(&conn, &id, &mut binding, record, "b", "rev-new", None);
             done.await.map(|_control| (conn, binding.state))
-        })
+        };
+        tokio::task::spawn_blocking(move || runtime.block_on(work))
     };
     is_ready.await.unwrap();
     {
