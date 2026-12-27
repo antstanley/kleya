@@ -1,6 +1,6 @@
 # 02 — CLI Surface
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` parses argv, constructs the Tokio runtime, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. See [`cli/specs/01-command-tree.md`](cli/specs/01-command-tree.md) for the complete per-package command matrix.
 
@@ -76,10 +76,11 @@ kleya completions <shell>
 
 - `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`), waits for `Running`, enrolls over `kleya/core/1` via `kleyad`, optionally attaches a Space (`--space SPACE`), applies `--machine`, runs `--remote-job`, and opens a `kleya/node/1` shell on `--connect`. `--enrollment` defaults to `secret`; `--enrollment fingerprint` avoids cloud secret delivery setup. Without `--shared-write`, the grant is limited to `--ws`, which defaults to `main`. `--shared-write` without `--space` is a usage error. `kleya node harness --space` takes the same `[--ws WS] [--shared-write]` with the same default, and [keeps a live grant](spaces/specs/04-mesh-and-credentials.md#what-a-grant-for-a-node-allows) that covers it. See [`06-launch-and-connect.md`](06-launch-and-connect.md) and [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md).
 - `kleya list [--provider NAME] [--json]` lists managed `ProviderNode` records from the selected compute plugin.
+- Every `HANDLE` is an ID or an exact name, and never a pattern. See [Handle resolution](06-launch-and-connect.md#handle-resolution-connect-node-terminate).
 - `kleya list` compares its answer with the paired `HostBinding` records of the same provider. For those that the answer lacks, stderr gets one line, with at most `LIST_MISSING_NODES_MAX` (10) names and the number of the others: `paired, but not in this answer: dev (123456789012/us-west-1). They are in another region or account, or were ended without kleya. 'kleya node revoke NAME' forgets one that is gone`. A `pending` or `revoked` record is never named. stdout, `--json` and the exit code do not change.
 - `kleya connect HANDLE` opens an interactive `kleya/node/1` PTY login shell via `kleyad` (requires a local terminal).
 - `kleya node exec` and `kleya connect` accept `--ignore-readiness` to examine a Node whose bootstrap has failed or is still running. See [Commands on a Node that is not ready](06-launch-and-connect.md#commands-on-a-node-that-is-not-ready).
-- `kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]` unmounts the Node's Spaces, then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If a Space does not confirm that its edits are stored, it asks once more, for at most 60 seconds, before it terminates the Node. `--yes` skips the first question and `--discard-unflushed` the second. Refusal exits with `UserAborted` (10). See [Terminate](06-launch-and-connect.md#terminate).
+- `kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]` asks with the ID and the name of the Node, unmounts the Node's Spaces, then invokes `Terminate` on `kleya-node-<provider>` and removes the local `HostBinding` upon authoritative confirmation. If a Space does not confirm that its edits are stored, it asks once more, for at most 60 seconds, before it terminates the Node. `--yes` skips the first question and `--discard-unflushed` the second. Refusal exits with `UserAborted` (10). See [Terminate](06-launch-and-connect.md#terminate).
 
 ### `kleya node` and `kleya space`
 
