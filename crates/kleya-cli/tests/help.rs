@@ -49,6 +49,7 @@ fn complete_tree_before_setup() {
             "terminate",
             "node",
             "space",
+            "creds",
             "library",
             "config",
             "completions",

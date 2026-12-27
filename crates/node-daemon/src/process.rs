@@ -4,13 +4,15 @@
 //! pipe mode optionally wraps streams in zstd level 1, and cancellation escalates
 //! from `SIGTERM` to `SIGKILL` on the child's process group after 5 seconds.
 
-use crate::{channel_error, codec, failure, protocol, session::ControlChannel, storage};
-use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Result};
+use crate::{
+    channel_error, codec, failure, programs::Program, protocol, session::ControlChannel, storage,
+};
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Result};
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
 };
-use node_core::{validate_argv, Environment, NodeFrame, RemoteJob, RemoteMachine, TerminalSize};
+use node_core::{Environment, NodeFrame, RemoteJob, RemoteMachine, TerminalSize};
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use std::{
     io::{self, Read, Write},
@@ -56,6 +58,8 @@ pub struct Settings {
     /// Clean environment overlay (`HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR` +
     /// machine/job env).
     pub env: Environment,
+    /// Memory for a session that has no limit of its own.
+    pub memory: Option<MemorySize>,
 }
 
 impl Settings {
@@ -104,11 +108,12 @@ impl Settings {
         if let Some(job) = job {
             env.extend(job.env.clone());
         }
-        Ok(Self { cwd, env })
+        let memory = machine.memory;
+        Ok(Self { cwd, env, memory })
     }
 
     /// The directories in which a program without `/` in its name is sought.
-    fn search_path(&self) -> &str {
+    pub(crate) fn search_path(&self) -> &str {
         self.env.get("PATH").map_or("", String::as_str)
     }
 
@@ -257,12 +262,12 @@ async fn pump_input<R: AsyncRead + Unpin>(
 
 fn spawn_piped(
     settings: &Settings,
-    argv: &[String],
+    program: &Program,
     interactive: bool,
 ) -> Result<tokio::process::Child> {
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = Command::new(program.executable());
     settings.configure(&mut cmd);
-    cmd.args(&argv[1..])
+    cmd.args(program.arguments())
         .process_group(0)
         .stdin(if interactive {
             Stdio::piped()
@@ -272,12 +277,7 @@ fn spawn_piped(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
-                start_failure(&argv[0], settings.search_path(), &settings.cwd)
-            }
-            _ => e.into(),
-        })
+        .map_err(|error| program.start_error(error, settings))
 }
 
 /// `program`, or `…` and its end if it has more than `PROGRAM_NAME_CHARS_MAX` characters.
@@ -336,7 +336,7 @@ pub async fn run_pipes<W1, W2, R>(
     streams: PipeStreams<W1, W2, R>,
     control: &mut ControlChannel,
     settings: &Settings,
-    argv: &[String],
+    program: &Program,
     zstd: bool,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -350,9 +350,8 @@ where
         stderr: err_stream,
         stdin: in_stream,
     } = streams;
-    validate_argv(argv)?;
     let interactive = in_stream.is_some();
-    let mut child = match begin().and_then(|()| spawn_piped(settings, argv, interactive)) {
+    let mut child = match begin().and_then(|()| spawn_piped(settings, program, interactive)) {
         Ok(child) => child,
         Err(e) => {
             let empty = tokio::io::empty;
@@ -392,7 +391,7 @@ where
         result = wait => {
             let code = result?;
             group.complete();
-            Ok(code)
+            program.outcome(code, settings)
         }
         result = feed => {
             result?;
@@ -462,12 +461,12 @@ struct PtyChild {
     group: ProcessGroup,
 }
 
-fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result<PtyChild> {
+fn spawn_pty(settings: &Settings, program: &Program, size: TerminalSize) -> Result<PtyChild> {
     let pair = portable_pty::native_pty_system()
         .openpty(to_pty_size(size))
         .map_err(channel_error)?;
-    let mut cmd = CommandBuilder::new(&argv[0]);
-    cmd.args(&argv[1..]);
+    let mut cmd = CommandBuilder::new(program.executable());
+    cmd.args(program.arguments());
     cmd.env_clear();
     for (k, v) in &settings.env {
         cmd.env(k, v);
@@ -476,7 +475,7 @@ fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result
     let child = pair
         .slave
         .spawn_command(cmd)
-        .map_err(|_| start_failure(&argv[0], settings.search_path(), &settings.cwd))?;
+        .map_err(|_| program.start_error(io::ErrorKind::NotFound.into(), settings))?;
     let group = ProcessGroup::new(child.process_id())?;
     Ok(PtyChild {
         master: pair.master,
@@ -496,7 +495,7 @@ pub async fn run_pty<W, R>(
     in_stream: R,
     control: &mut ControlChannel,
     settings: Settings,
-    argv: Vec<String>,
+    program: Program,
     size: TerminalSize,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -504,15 +503,15 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    validate_argv(&argv)?;
     begin()?;
+    let start = move || (spawn_pty(&settings, &program, size), settings, program);
+    let start = tokio::task::spawn_blocking(start);
+    let (started, settings, program) = start.await.map_err(channel_error)?;
     let PtyChild {
         master,
         child,
         mut group,
-    } = tokio::task::spawn_blocking(move || spawn_pty(&settings, &argv, size))
-        .await
-        .map_err(channel_error)??;
+    } = started?;
 
     let pid = group.0.ok_or_else(protocol)?;
     let wait = tokio::task::spawn_blocking(move || {
@@ -570,7 +569,7 @@ where
         result = run => {
             let code = result?;
             group.complete();
-            Ok(code)
+            program.outcome(code, &settings)
         }
         result = feed => {
             result?;
@@ -583,6 +582,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::programs::Programs;
     use std::{io::BufRead as _, os::unix::process::CommandExt as _};
 
     /// A program writes for as long as it may live after it was told to end, and a bit less long
@@ -696,10 +696,11 @@ mod tests {
         let home = tempfile::tempdir()?;
         let machine = RemoteMachine::parse(br#"{"version":1,"env":{"PATH":"/none"}}"#)?;
         let settings = Settings::resolve(home.path(), Path::new("/run/kleya"), &machine, None)?;
-        let argv = ["codex".to_owned(), "exec".to_owned()];
+        let session = Programs::prepare(None, home.path()).begin(&"a".repeat(64), None)?;
+        let program = session.program(&["codex".to_owned(), "exec".to_owned()])?;
         let size = TerminalSize { rows: 24, cols: 80 };
-        let piped = spawn_piped(&settings, &argv, false).err();
-        let pty = spawn_pty(&settings, &argv, size).err();
+        let piped = spawn_piped(&settings, &program, false).err();
+        let pty = spawn_pty(&settings, &program, size).err();
         for error in [piped, pty] {
             let text = error.map_or_default(|e| e.to_string());
             assert!(

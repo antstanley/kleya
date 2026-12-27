@@ -2,7 +2,7 @@
 //! launch adapters.
 
 use crate::{config_invalid, FILE_MAX, FRAME_MAX};
-use kleya_core::Result;
+use kleya_core::{remote::MemorySize, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::BTreeMap,
@@ -242,6 +242,9 @@ pub struct RemoteMachine {
     pub files: BTreeMap<String, String>,
     /// Optional terminal launcher on the Node.
     pub terminal: Option<TerminalAdapter>,
+    /// Memory for each session that has no limit of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemorySize>,
 }
 
 impl RemoteMachine {

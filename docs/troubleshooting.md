@@ -30,6 +30,10 @@ The error also gives the exit status of a `kleyad` that stopped at once.
 
 `kleyad.service` may use at most half of the Node's memory. If `journalctl -u kleyad` contains `Failed with result 'oom-kill'`, `kleyad` exceeded that limit, and systemd started it again after five seconds. `systemctl show kleyad -p Result -p NRestarts` shows `Result=oom-kill` only until then, and afterwards the number of restarts. Open connections were lost, and mounted Spaces kept running. Transfers that a slow reader holds up use the most memory, up to 136 MiB for each connection. On a small instance, run fewer of them at once or choose a larger instance type.
 
+### All programs on a Node ended at once
+
+If `journalctl -u kleya-noded` contains `Failed with result 'oom-kill'`, memory ran out and systemd stopped `kleya-noded` with every program that it had started. A Node launched with this version gives each session [a limit of its own](nodes.md#memory), so only the session that uses too much loses a process. [Add the units](nodes.md#nodes-that-you-set-up-or-launched-earlier) to an older Node or one that you set up yourself.
+
 ### `cannot accept a local client; trying again`
 
 A daemon logs this warning when it cannot accept a connection on one of its local sockets, and tries again within a second. Existing sessions are not affected. If it repeats, the process has most likely run out of file descriptors. Compare `ls /proc/<PID>/fd | wc -l` with `grep 'open files' /proc/<PID>/limits` on Linux, or `lsof -p <PID> | wc -l` with `launchctl limit maxfiles` on macOS. Then raise the limit (`LimitNOFILE=` in a systemd unit, `ulimit -n` in a shell) and restart the daemon.
@@ -117,6 +121,32 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
 
+## Stored secrets
+
+### `NAME is not stored on this machine` (exit `2`)
+
+`--preset` found no plugin, binding or stored secret of that name. The message has the command that stores it. Nothing was sent, also none of the other secrets of the command.
+
+### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
+
+`kleya space creds sync` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+
+### A file below `creds/` `is not used` (exit `2`)
+
+The file or directory is a link, belongs to somebody else, can be read by others, or is damaged. For a secret, check who could have read it, and store it again with `kleya creds store`, which replaces the file. For `deliveries.jsonl`, run the `mv` command of the message. `kleya creds status` still reads the file under its new name. It goes on to exit `2` until you have repaired the file, for example with `chmod 600`.
+
+### macOS asks whether `kleya` may use the item `dev.kleya.creds`
+
+The Keychain asks when a `kleya` that did not store the secret reads it, for example after an update. If you have just updated `kleya`, choose **Always Allow**. Without a terminal, `kleya` does not let macOS ask, and exits `10`.
+
+### `the Keychain did not give access` (exit `10`)
+
+You chose **Deny**, or the Keychain is locked and macOS cannot ask, for example in an SSH session. Repeat the command in a terminal window on the Mac, or run `security unlock-keychain` first.
+
+### `the Keychain has not deleted the item` (exit `74`)
+
+`kleya creds store` and `remove` delete the old value first, also one that an earlier version of `kleya` has stored. macOS has kept it and does not say why. Run `security unlock-keychain` and repeat the command, or delete the item `dev.kleya.creds` with the name of the secret as its account in Keychain Access.
+
 ## `\u001b`, `\n` or similar in output
 
 The value contains a control character or a bidirectional control, and `kleya` shows it instead of sending it to your terminal. Most often a tool put a line feed or a color code into a name or message. `--json` gives the exact value to a program.
@@ -173,6 +203,18 @@ Nothing was started in either case. The message names the instance type, market,
 - **`UnauthorizedOperation`:** Allow `ec2:DescribeSpotInstanceRequests` and `ec2:CancelSpotInstanceRequests`, and repeat the command.
 - **The request lacks the tag `kleya:managed=true`:** An earlier version of Kleya made it, or somebody else did. If it is yours, run the `aws ec2 create-tags` command from the message, and repeat `kleya terminate`.
 - **The request had already started another instance:** The Node is gone, but the instance that the message names still costs money. If you do not need it, run the command from the message. That is an `aws ec2` command if the instance lacks Kleya's tags, because `kleya terminate` refuses it then (exit `9`). Afterwards repeat `kleya terminate` for the Node, which also removes its record on this host.
+
+### A handle finds no Node (exit `3` or `70`)
+
+A handle is an ID or an exact name: `dev*`, `Dev` and `dev` are three different names. Take the ID or the name from `kleya list`. On AWS, a Node whose name looks like an instance ID (`i-` and at least 8 hexadecimal digits) is found only by its own ID.
+
+Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
+
+If this host knows the Node but its machine is gone, `kleya terminate` exits `3` and keeps its record. Check that `--region` and `--profile` are those of the launch. The plugin of another provider than AWS may accept the end of a machine that is gone: then `kleya terminate <ID> --yes` removes the record.
+
+### `has the form of the ID of a Node` (exit `2`)
+
+`--name` looks like the ID of an EC2 instance, such as `i-0abc`. Somebody who means that instance could end your Node instead. Choose another name. Nothing was started.
 
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
@@ -597,6 +639,22 @@ The Space was created by an earlier release, whose records this release cannot r
 `kleya node revoke` has revoked the Node on this host and closed its sessions, but the Node did not acknowledge. The reason is on stderr. Your host no longer trusts the Node, so nothing is left to do for its safety. To let the Node know, repeat `kleya node revoke <HANDLE>` when it is reachable. A Node that acted on the notice but whose answer was lost stays silent, and the command keeps exiting `76`.
 
 The Node's access to your Spaces is separate, and `76` says nothing about it. Read stderr, or `spaces` in the output of `--json`: every Space in which it may still have access is named with the command that ends it.
+
+## Exit code `77` (`MemoryExhausted`)
+
+The kernel of the Node ended a process of your session because memory ran out, and the program then failed. The line on stderr names the limit:
+
+- **`which reached its limit of …`:** this session used up what [one session may use](nodes.md#memory). Run fewer jobs at once, for example `cargo build -j 4`, launch a larger Node, or give the session more with `--memory`.
+- **`all programs on the Node together reached …`:** several sessions were large at the same time. Run them one after the other, give each a smaller limit with `--memory`, or use Nodes of their own.
+- **`the machine had no memory left`:** something outside of the sessions used it.
+
+A Node that has [no limits yet](nodes.md#nodes-that-you-set-up-or-launched-earlier) cannot tell why a program was ended. You see only its status, often `137`, and no such line. A program can also end with `77` itself: then there is no such line either.
+
+If a session loses processes although its programs are small, look for large files in `/tmp`, which are memory on Amazon Linux 2023: `du -sh /tmp`.
+
+### `this Node cannot limit memory`
+
+The Node has no control groups for sessions, so `--memory` and `memory` in the machine settings are refused and nothing was started. If the reason is `kleya-noded has no control group of its own`, [add the units](nodes.md#nodes-that-you-set-up-or-launched-earlier). macOS and most containers cannot limit memory. Leave the setting out there. If every session is refused, also without `--memory`, the machine settings have a `memory` from a time when the Node could limit it: [replace them](nodes.md#persistent-machine-settings-remotemachine) with the same document without `memory`.
 
 ## `kleya node revoke` exits `1`
 

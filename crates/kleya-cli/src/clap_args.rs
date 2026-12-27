@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use kleya_core::{remote::MemorySize, Error};
 use node_core::NODE_DISK_GIB_MAX;
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
@@ -138,6 +139,11 @@ pub enum Cmd {
         #[command(subcommand)]
         action: SpaceCommand,
     },
+    /// Keep secrets on this machine for programs on Nodes, and list who got them
+    Creds {
+        #[command(subcommand)]
+        action: CredsCommand,
+    },
     /// Check a Library of skills, MCP servers and plugins for coding harnesses
     Library {
         #[command(subcommand)]
@@ -153,6 +159,33 @@ pub enum Cmd {
     /// Update kleya, kleyad, and installed capability/provider binaries
     #[command(visible_alias = "upgrade")]
     Update(UpdateArgs),
+}
+
+/// What was typed is only checked by the command, because clap would repeat it in its errors, and
+/// it can be the secret itself.
+#[derive(Subcommand, Debug)]
+pub enum CredsCommand {
+    /// Store a secret, asked for on the terminal or read from stdin. Never pass it as an argument
+    Store {
+        /// Name to use with --preset, such as agent or npm
+        name: String,
+        /// Environment variable that has the value, such as NPM_TOKEN
+        #[arg(long)]
+        variable: Option<String>,
+    },
+    /// Delete a stored secret from this machine. Nodes that got it keep it
+    Remove {
+        /// Name of the secret
+        name: String,
+    },
+    /// List the stored secrets and the Nodes that got one, without any value
+    Status {
+        /// Only this secret, also if it is not stored any more
+        name: Option<String>,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -340,10 +373,27 @@ pub struct ListArgs {
     pub json: bool,
 }
 
+/// Limit of one session on a Node.
+#[derive(Args, Debug)]
+pub struct SessionLimit {
+    /// Memory that this session may use, for example 8GiB or 512MiB, in place of the usual part
+    #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
+    pub memory: Option<MemorySize>,
+}
+
+fn parse_memory(text: &str) -> Result<MemorySize, String> {
+    text.parse().map_err(|error| match error {
+        Error::ConfigInvalid { reason } => reason,
+        other => other.to_string(),
+    })
+}
+
 #[derive(Args, Debug)]
 pub struct ConnectArgs {
     /// Managed Node name or provider ID
     pub handle: String,
+    #[command(flatten)]
+    pub limit: SessionLimit,
     /// Open the shell although the Node is not ready, to examine a failed or unfinished bootstrap
     #[arg(long)]
     pub ignore_readiness: bool,
@@ -381,11 +431,15 @@ pub enum NodeCommand {
         handle: String,
         /// Local RemoteJob JSON file
         file: PathBuf,
+        #[command(flatten)]
+        limit: SessionLimit,
     },
     /// Run one program on a Node with separate stdin, stdout, and stderr
     Exec {
         /// Paired Node name or host ID
         handle: String,
+        #[command(flatten)]
+        limit: SessionLimit,
         /// Run it although the Node is not ready, to examine a failed or unfinished bootstrap
         #[arg(long)]
         ignore_readiness: bool,
@@ -400,6 +454,8 @@ pub enum NodeCommand {
         /// Allocate a PTY with merged output and terminal resize
         #[arg(long)]
         pty: bool,
+        #[command(flatten)]
+        limit: SessionLimit,
         /// Optional Space name to enter before starting the harness
         #[arg(long)]
         space: Option<String>,
@@ -999,23 +1055,11 @@ pub enum SpaceArtifactCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum SpaceCredsCommand {
-    /// Authorize session presets and install a root-signed SealedCredentials packet
+    /// Authorize credentials and install a root-signed SealedCredentials packet
     #[command(
-        override_usage = "kleya space creds sync [OPTIONS] <NAME>\n       --preset <PRESETS>"
+        override_usage = "kleya space creds sync [OPTIONS] <NAME>\n       --preset <NAME[=VARIABLE]>"
     )]
-    Sync {
-        /// Space handle
-        name: String,
-        /// Credential presets to authorize (e.g. aws, github, agent, gcp, azure, cloudflare, git)
-        #[arg(long = "preset", required = true)]
-        presets: Vec<String>,
-        /// Also persist grants/current.sealed to S3
-        #[arg(long)]
-        persist_s3: bool,
-        /// Deliver credentials to a paired remote Node instead of local kleya-spaced
-        #[arg(long)]
-        node: Option<String>,
-    },
+    Sync(SpaceCredsSyncArgs),
     /// Zeroize cached credentials inside kleya-spaced and revoke them
     Revoke {
         /// Space handle
@@ -1024,6 +1068,26 @@ pub enum SpaceCredsCommand {
         #[arg(long)]
         node: Option<String>,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct SpaceCredsSyncArgs {
+    /// Space handle
+    pub name: String,
+    /// Secret for the programs in the Space: a preset (aws, github, agent, gcp, azure,
+    /// cloudflare, git) or the name of a stored secret, and perhaps another variable for it
+    #[arg(long = "preset", required = true, value_name = "NAME[=VARIABLE]")]
+    pub presets: Vec<String>,
+    /// Hours until kleya-spaced wipes its copy, 1 to 168 [default: when the source ends, and 24
+    /// for a stored secret]
+    #[arg(long, value_name = "HOURS")]
+    pub ttl_hours: Option<u64>,
+    /// Also persist grants/current.sealed to S3. Not with a stored secret
+    #[arg(long)]
+    pub persist_s3: bool,
+    /// Deliver credentials to a paired remote Node instead of local kleya-spaced
+    #[arg(long)]
+    pub node: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
