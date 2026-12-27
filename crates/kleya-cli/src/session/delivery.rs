@@ -141,7 +141,30 @@ fn say_sending(approved: &[(SecretInfo, u64)], receiver: Receiver<'_>) {
     }
 }
 
-/// Look at the trust, the approvals and the clock again, and then write the list of deliveries.
+/// Refuse to send what this machine would not send any more: to a Node that it does not trust now,
+/// under an approval that has ended, or after the end of the credentials. Returns each secret that
+/// goes without a question, and until when it is approved.
+fn look_again(
+    store: &SecretStore,
+    node: Option<(&str, &HostBinding)>,
+    authorized: &Authorized,
+) -> Result<Vec<(SecretInfo, u64)>> {
+    let current = node.map(|(_, binding)| still_paired(binding)).transpose()?;
+    let receiver = match (node, &current) {
+        (Some((handle, _)), Some(binding)) => Receiver::node(handle, binding),
+        _ => Receiver::ThisMachine,
+    };
+    let approved = still_approved(store, receiver, authorized)?;
+    if authorized.packet.expires <= now_unix()? {
+        return Err(invalid(
+            "the credentials ended before they could be sent; nothing was sent",
+        ));
+    }
+    Ok(approved)
+}
+
+/// Look at the trust, the approvals and the clock again, write the list of deliveries, and tell
+/// the operator what goes without a question. The caller sends right after that.
 ///
 /// `node` is the name and the binding of the receiver, or `None` for this machine, which has its
 /// stored secrets anyway. `copy_until` is when a daemon there wipes its copy, if it keeps one.
@@ -151,34 +174,27 @@ pub(crate) fn prepare_to_send(
     authorized: &Authorized,
     copy_until: Option<u64>,
 ) -> Result<()> {
-    let current = node.map(|(_, binding)| still_paired(binding)).transpose()?;
-    let receiver = match (node, &current) {
-        (Some((handle, _)), Some(binding)) => Receiver::node(handle, binding),
-        _ => Receiver::ThisMachine,
+    let approved = look_again(store, node, authorized)?;
+    let Some((handle, binding)) = node else {
+        assert!(approved.is_empty(), "no approval covers this machine");
+        return Ok(());
     };
-    let approved = still_approved(store, receiver, authorized)?;
     let now = now_unix()?;
-    if authorized.packet.expires <= now {
-        return Err(invalid(
-            "the credentials ended before they could be sent; nothing was sent",
-        ));
-    }
-    let entries = node.map(|(handle, binding)| {
-        let entry = |StoredUse { info, approved }: &StoredUse| SecretDelivery {
-            time: now,
-            node: handle.to_owned(),
-            host_id: binding.host_id.clone(),
-            name: info.name.clone(),
-            variable: info.variable.clone(),
-            fingerprint: info.fingerprint.clone(),
-            approved: *approved,
-            copy_until,
-        };
-        authorized.stored.iter().map(entry).collect::<Vec<_>>()
-    });
-    creds::record(store, &entries.unwrap_or_default(), now)?;
-    say_sending(&approved, receiver);
-    Ok(())
+    let entry = |StoredUse { info, approved }: &StoredUse| SecretDelivery {
+        time: now,
+        node: handle.to_owned(),
+        host_id: binding.host_id.clone(),
+        name: info.name.clone(),
+        variable: info.variable.clone(),
+        fingerprint: info.fingerprint.clone(),
+        approved: *approved,
+        copy_until,
+    };
+    let entries: Vec<_> = authorized.stored.iter().map(entry).collect();
+    creds::record(store, &entries, now)?;
+    say_sending(&approved, Receiver::node(handle, binding));
+    // The disk can have been slow, and a paused terminal keeps a line for as long as it likes.
+    look_again(store, node, authorized).map(drop)
 }
 
 /// Refuse a payload that is too large for the way to a Node, before it is in the list.

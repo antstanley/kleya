@@ -7,6 +7,8 @@ use super::{
     stored::{Setting, MARKER},
     *,
 };
+use std::{io::Write as _, process::ExitStatus};
+
 const SHOW: &str = "echo \"<$NPM_TOKEN>\"";
 const EXEC: [&str; 9] = [
     "node", "exec", "studio", "--preset", "npm", "--", "/bin/sh", "-c", SHOW,
@@ -173,5 +175,68 @@ async fn what_the_approval_does_not_cover_is_not_sent() {
     setting.refuses(&EXEC, 2, "revoked").await;
     bindings.remove("studio").unwrap();
     setting.refuses(&EXEC, 2, "no compute provider").await;
+    setting.node.end().await;
+}
+
+/// Run `args` with a stderr that takes nothing, as a paused terminal does. Once the list has an
+/// entry, do `meanwhile`, and then read stderr. Returns the status, stdout and stderr.
+async fn while_stderr_is_stuck(
+    setting: &Setting,
+    args: &[&str],
+    meanwhile: impl FnOnce(),
+) -> (ExitStatus, String, String) {
+    let (mut from, to) = std::io::pipe().unwrap();
+    let mut filler = to.try_clone().unwrap();
+    // More than a pipe holds, so that this waits for a reader too.
+    std::thread::spawn(move || filler.write_all(&vec![b'.'; 4 << 20]));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut command = setting.command(args).into_std();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(to);
+    let child = command.spawn().unwrap();
+    drop(command);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !setting.list().exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stuck before the entry");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    meanwhile();
+    let ended = tokio::task::spawn_blocking(move || {
+        let mut stderr = String::new();
+        from.read_to_string(&mut stderr).unwrap();
+        (child.wait_with_output().unwrap(), stderr)
+    });
+    let (out, stderr) = ended.await.unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    (
+        out.status,
+        stdout,
+        stderr.trim_start_matches('.').to_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_that_ends_while_a_terminal_is_paused_sends_nothing() {
+    let setting = Setting::enrolled(Enrollment::Secret).await;
+    let now = now();
+    for (args, left_undone) in [
+        (&EXEC[..], "No program was started"),
+        (&SYNC[..], "Nothing was sent"),
+    ] {
+        let _ = fs::remove_file(setting.list());
+        setting.approved(now, now + HOUR).await;
+        let ends = || fs::remove_file(setting.approval()).unwrap();
+        let (status, stdout, stderr) = while_stderr_is_stuck(&setting, args, ends).await;
+        assert_eq!(status.code(), Some(10), "{stderr}");
+        assert_eq!(stdout, "");
+        let why = format!("there is no approval for it. {left_undone}");
+        assert!(stderr.contains(&why), "{stderr}");
+        assert_eq!(setting.on_node("NPM_TOKEN").await, None);
+    }
     setting.node.end().await;
 }
