@@ -28,6 +28,7 @@ use kleya_net::{
         ControllerSession, CoreControl, HandshakeFailure,
     },
     identity::{load_host_binding, random_32},
+    leaving::Commitments,
     parse_endpoint_id,
     peers::CoreRegistration,
     records::{TrustRecord, TrustRecords, NODE_RECORDS_DIR},
@@ -171,8 +172,10 @@ async fn dispatch_node_core_frame(frame: CoreFrame, services: NodeServices<'_>) 
             },
             _,
         ) => {
-            let kept = supervisor
-                .is_some_and(|sup| capability.as_str() == "spaces" && sup.has_store_of(&instance));
+            let kept = match supervisor.filter(|_| capability.as_str() == "spaces") {
+                Some(sup) => sup.has_store_of(&instance).await,
+                None => false,
+            };
             handle_capability_control(router, (&capability, &instance), &payload_b64, kept).await
         }
         (
@@ -404,6 +407,10 @@ impl ParkedSession {
 
     pub(crate) fn peer(&self) -> EndpointId {
         self.conn.remote_id()
+    }
+
+    pub(crate) fn binding(&self) -> &HostBinding {
+        &self.binding
     }
 
     fn matches_binding(&self, want: &HostBinding) -> bool {
@@ -710,6 +717,8 @@ impl DaemonCoreHandler {
             return Err((BusErrorCode::Io, reason.into()));
         }
         if call.frame == CoreFrame::Revoke {
+            // This host has revoked the Node already, and the Node has yet to hear of it.
+            let _whole = call.commitments.begin();
             return self.notify_revoked(&call, &router).await;
         }
         let bpath = self.binding_path(&call.binding);
@@ -722,6 +731,9 @@ impl DaemonCoreHandler {
         let node = self.expected_node(&call, &bpath, &router)?;
         let endpoint_turn = self.runtime.turns.endpoint(node).await;
         let mut session = self.controller_session(&call, &bpath, &router).await?;
+        // Up to here the request has changed nothing on the Node. From here on the Node may act on
+        // the frame, and would stop half way if its session ended with the client.
+        let _acting = (!call.frame.only_asks()).then(|| call.commitments.begin());
 
         if let Some(binary) = call.binary.take() {
             // A transfer can take minutes. Other requests to this Node proceed meanwhile.
@@ -845,8 +857,8 @@ impl DaemonCoreHandler {
             }
         }
         Err((
-            BusErrorCode::Io,
-            "timed out waiting for authenticated kleya/core/1 session".into(),
+            BusErrorCode::NoAnswer,
+            "no connection with the Node was reached in time".into(),
         ))
     }
 
@@ -919,10 +931,12 @@ impl DaemonCoreHandler {
             sealer: call.sealer,
             local_revision: &self.revision,
             allow_revision_mismatch: call.allow_revision_mismatch || self.allow_revision_mismatch,
+            commitments: call.commitments.clone(),
         };
         let outcome = controller_handshake(&conn, &mut admission).await;
         if enrolls && binding.state == HostBindingState::Paired {
             self.accept_paired_again(binding, bpath, &conn.remote_id(), router);
+            self.drop_replaced_sessions(binding).await;
         }
         match outcome {
             Ok(Some(session)) => Ok(Some(Greeted { conn, session })),
@@ -954,6 +968,8 @@ pub struct CoreCall<'a> {
     pub binary: Option<PushSource>,
     /// Admit a paired Node of another revision for this request.
     pub allow_revision_mismatch: bool,
+    /// Held by the parts that go on although the client has left.
+    pub commitments: Commitments,
 }
 
 impl CoreCall<'_> {
@@ -968,6 +984,7 @@ impl CoreCall<'_> {
             sealer: None,
             binary: None,
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         }
     }
 
@@ -1024,10 +1041,12 @@ pub(crate) fn endpoint_of(id: Option<&IrohEndpointId>) -> CoreRpcResult<Option<E
     parsed.map_err(|e| (BusErrorCode::Invalid, e.to_string()))
 }
 
-/// `io` if the Node cannot have acted on the request, `unauthorized` if it is not the bound Node.
+/// `unauthorized` if it is not the bound Node. With the other codes it cannot have acted on the
+/// request.
 fn handshake_error_code(failure: &HandshakeFailure) -> BusErrorCode {
     match failure {
-        HandshakeFailure::RevisionMismatch { .. } | HandshakeFailure::Lost(_) => BusErrorCode::Io,
+        HandshakeFailure::RevisionMismatch { .. } => BusErrorCode::RevisionMismatch,
+        HandshakeFailure::Lost(_) => BusErrorCode::Io,
         HandshakeFailure::Refused(_) => BusErrorCode::Unauthorized,
     }
 }
@@ -1118,6 +1137,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
         frame: CoreFrame,
         options: RemoteCoreOptions,
         router: Arc<BusRouter>,
+        commitments: Commitments,
     ) -> CoreRpcResult<RemoteCoreAnswer> {
         if !options.direct_addrs.is_empty() {
             if let Some(ep_id) = binding
@@ -1162,6 +1182,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
             sealer: sealer_holder.as_ref().map(|s| s as &dyn ControllerSealer),
             binary,
             allow_revision_mismatch: options.allow_revision_mismatch,
+            commitments,
         };
         self.execute_remote_core_frame(call, router).await
     }

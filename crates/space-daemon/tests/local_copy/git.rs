@@ -2,7 +2,7 @@
 
 use super::{
     changes::Mapped,
-    local_copy_support::{dev, disk_dir, git_in, problems, Copy, Stored},
+    local_copy_support::{dev, disk_dir, git_in, problems, slow_clock, Copy, Stored},
 };
 use space_core::local_copy::{CopyProblemReason, PassPurpose};
 use space_daemon::local_copy::reading::{Clock, Paces};
@@ -195,6 +195,73 @@ fn a_hidden_write_to_the_state_is_found() -> bool {
 fn a_write_to_the_state_that_no_time_shows_is_stored_after_settling() {
     let mut attempts = 0..50;
     assert!(attempts.any(|_| a_hidden_write_to_the_state_is_found()));
+}
+
+/// Settling has just read a file of the state, slowly. The state waits for no other reading of it,
+/// because one file that is left out holds up all of it. A file of a workspace waits.
+#[test]
+fn the_state_is_stored_although_a_file_of_it_was_read_a_moment_ago() {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    let state = "repo/.git/worktrees/dev/rebase-merge/done";
+    let texts = |copy: &Copy| {
+        let state = copy.stored(&REPOSITORY)[&state[5..]].clone();
+        (state, copy.stored(&dev())["a"].clone())
+    };
+    let pair = |state, file| (Stored::text(state), Stored::text(file));
+    copy.write(state, "1");
+    copy.write("ws/dev/a", "1");
+    copy.settled_pass();
+    copy.paces = Paces::new(slow_clock());
+    assert!(copy.settle() > 0);
+    copy.write(state, "22");
+    copy.write("ws/dev/a", "22");
+    let report = copy.background();
+    assert!(report.has_git_state);
+    assert_eq!(
+        problems(&report),
+        [(CopyProblemReason::Changing, "ws/dev/a")]
+    );
+    assert_eq!(texts(&copy), pair("22", "1"));
+    // Each pass takes some looks at the clock, so its time comes.
+    assert!((0..100).any(|_| problems(&copy.background()).is_empty()));
+    assert_eq!(texts(&copy), pair("22", "22"));
+}
+
+/// If the state changes during a pass that nobody waits for, that pass reads it again itself.
+#[test]
+fn a_background_pass_beside_a_change_of_the_state_does_not_leave_it_to_the_next() {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    let path = "repo/.git/worktrees/dev/rebase-merge/done";
+    copy.write(path, "0");
+    copy.settled_pass();
+    let mut looks = 0;
+    // Each has another length, because two writes can get the same time.
+    let mut texts = (2..).map(|length| "x".repeat(length));
+    for change_at in 1.. {
+        copy.write(path, texts.next().unwrap());
+        let (clock, look) = (slow_clock(), Arc::new(AtomicUsize::new(0)));
+        let (file, text) = (copy.at(path), texts.next().unwrap());
+        copy.paces = Paces::new(Arc::new({
+            let look = Arc::clone(&look);
+            move || {
+                if look.fetch_add(1, Ordering::SeqCst) + 1 == change_at {
+                    fs::write(&file, &text).unwrap();
+                }
+                clock()
+            }
+        }));
+        let report = copy.background();
+        assert!(report.has_git_state, "changed at look {change_at}");
+        looks = look.load(Ordering::SeqCst);
+        if looks < change_at {
+            break;
+        }
+    }
+    assert!(looks > 5, "{looks}");
+    copy.settled_pass();
+    copy.assert_same();
 }
 
 /// Git changes two files of its state between any two steps of a pass, also with no new time. The

@@ -19,8 +19,11 @@
 //!
 //! All of them are guards: a request that is dropped at any `await` leaves its queue or gives back
 //! what it holds. A connection that it was greeting closes with it, and the Node dials again.
-//! A `kleya` that goes away drops nothing: `kleyad` reads no more from its client before it has
-//! answered, so the request runs to its end, and all of it has to be bounded in time.
+//! That happens when the `kleya` that sent the request goes away, except while the request holds
+//! one of its [`Commitments`](kleya_net::leaving::Commitments): from the moment that the Node may
+//! act on it, while a pairing is stored on one side only, and during the whole notice of a
+//! revocation. These parts run to their end with the turns that they have, so all of them have to
+//! be bounded in time.
 //!
 //! The local step of a revocation takes none of them, so it never waits for a request. A request
 //! that has waited meanwhile is refused when it reads the record, which it does after each wait, or

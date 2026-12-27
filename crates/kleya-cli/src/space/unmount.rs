@@ -1,14 +1,18 @@
 //! `kleya space unmount`, and what an unmounted Space has left on its host.
 
 use super::{
-    confirm_on_terminal, local_copy::left_copy, map_space_ipc_error, send_local_space_ipc,
-    start_local_space, status::retained_store,
+    confirm_on_terminal,
+    local_copy::left_copy,
+    map_space_ipc_error,
+    place::{explain, hint_counting, may_have_store, missing_place},
+    send_local_space_ipc, start_local_space,
 };
 use crate::{
     bus::{ask_space, is_invalid_reply},
     output,
 };
 use kleya_core::{Error, ParsedConfig, Result};
+use kleya_ipc::store_place::quoted;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
@@ -232,31 +236,57 @@ pub(super) async fn run_discard(
         Ok(_) => true,
         Err(err) => is_invalid_reply(err),
     };
-    let has_nothing =
-        matches!(retained_store(space), Ok(None)) && matches!(left_copy(space), Ok(None));
-    if !is_running && has_nothing {
+    // A record of a copy that cannot be read is one.
+    let has_no_copy = matches!(left_copy(space), Ok(None));
+    if !is_running && has_no_copy && !may_have_store(space)? {
         return Err(Error::InstanceNotFound {
             name: format!("local store of space '{space}'"),
             region: "this host".into(),
         });
     }
+    // A daemon that has the store open deletes it, or says why it cannot.
+    let is_open = matches!(status, Ok(SpaceIpcResponse::Status { .. }));
+    let looked = missing_place(space)?;
+    let missing = if is_open { None } else { looked.clone() };
     if !yes {
-        let question = discard_question(space, status.ok().as_ref(), options);
-        let of_copy = left_copy(space).ok().flatten().map(|copy| {
-            format!(
-                " The files of the local copy at '{}' are deleted too, also those that are stored \
-                 nowhere else.",
-                copy.path.display()
-            )
-        });
-        let question = question + of_copy.as_deref().unwrap_or_default();
+        let question = match &missing {
+            Some(place) => format!(
+                "give up the local store of space '{space}'? Its place {} is missing, so nothing \
+                 there is deleted, but this host forgets it. Edits that are stored nowhere else \
+                 would be lost.",
+                quoted(place)
+            ),
+            None => discard_question(space, status.ok().as_ref(), options),
+        };
+        let question = question + &what_goes_with_a_copy(space);
         confirm_on_terminal(question, cancel).await?;
+        // The disk can have come or gone meanwhile. Then the answer was to another question.
+        if missing_place(space)? != looked {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "the disk with the local store of space '{space}' was connected or removed \
+                     since the question. Nothing was changed. Repeat the command"
+                ),
+            });
+        }
     }
     if !is_running {
         start_local_space(cfg, space.as_str(), &STATUS, cancel).await?;
     }
     let answer = send_local_space_ipc(space.as_str(), &options.request(true)).await?;
-    if let Some(kept) = read_answer(space.as_str(), answer)? {
+    if let SpaceIpcResponse::Error { code, reason } = answer {
+        return explain(code, space, reason);
+    }
+    let kept = read_answer(space.as_str(), answer)?;
+    if let Some(place) = missing {
+        // What is kept now is another store: the old one of a move, or of an earlier version.
+        output::line(format_args!(
+            "unmounted space '{space}' and gave up its local store at {}",
+            quoted(&place)
+        ))?;
+        return hint_counting(space).map(|()| 0);
+    }
+    if let Some(kept) = kept {
         return Err(Error::Io(io::Error::other(format!(
             "the local store of space '{space}' was not deleted: {kept}"
         ))));
@@ -265,6 +295,18 @@ pub(super) async fn run_discard(
         "unmounted space '{space}' and deleted its local store"
     ))?;
     Ok(0)
+}
+
+/// What the question says of files that this host has from a copy.
+fn what_goes_with_a_copy(space: &SpaceName) -> String {
+    let copy = left_copy(space).ok().flatten();
+    copy.map_or_else(String::new, |copy| {
+        format!(
+            " The files of the local copy at '{}' are deleted too, also those that are stored \
+             nowhere else.",
+            copy.path.display()
+        )
+    })
 }
 
 /// Ask for consent, naming what would be lost.
@@ -389,6 +431,9 @@ mod tests {
             stuck_mount: None,
             lost_writes: None,
             copy: None,
+            store_dir: None,
+            quarantines: None,
+            manifest_missing: false,
         };
         let edited = || {
             Some(status(

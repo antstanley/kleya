@@ -18,10 +18,12 @@ use crate::{
         mount_support::MountSupport,
         quarantine::{
             QuarantineId, QuarantineInfo, QuarantineName, RefusedQuarantine, RestoreReport,
+            UnrestoredQuarantines,
         },
         records::{HybridSigningPublicKey, SealedCredentials, SpaceConfig, SpaceGrant},
     },
 };
+use kleya_core::limits::STORE_PATH_BYTES_MAX;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -85,6 +87,26 @@ pub enum SpaceIpcRequest {
     Status {
         /// Protocol version (`1`).
         ipc_version: u32,
+    },
+    /// Compare the setting for the local store with the record of where it is, and use the place
+    /// that it names if no store has to be moved for that. Answered with `store-place`.
+    UseStoreDir {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// `store_dir` of the configuration for this Space. `None` means the default place.
+        dir: Option<String>,
+    },
+    /// Begin, follow or cancel a move of the local store to the place that the setting names.
+    /// Answered within `STORE_MOVE_ANSWER_SECONDS` with `store-move`, and repeated until that says
+    /// `done` or `cancelled`.
+    MoveStore {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// `store_dir` of the configuration for this Space. `None` means the default place.
+        dir: Option<String>,
+        /// Whether to stop, if the new place does not count yet.
+        #[serde(default)]
+        cancel: bool,
     },
     /// Flush dirty snapshots, release leases (unless `offline`), and stop the daemon. Answered
     /// with `unmounted`.
@@ -167,6 +189,16 @@ pub enum SpaceIpcRequest {
         #[serde(default)]
         dry_run: bool,
     },
+    /// Ask how far a restore is that another request waits for. It is answered at once, with
+    /// `restore-progress`, or `not-found` if there is none.
+    RestoreProgress {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// The quarantine that is being restored.
+        id: QuarantineId,
+        /// The workspace that gets the files.
+        workspace: WorkspaceName,
+    },
     /// Delete one quarantine from the bucket and from this host.
     DeleteQuarantine {
         /// Protocol version (`1`).
@@ -241,6 +273,8 @@ impl SpaceIpcRequest {
             Self::EnrollInfo { ipc_version }
             | Self::AttachGrant { ipc_version, .. }
             | Self::Status { ipc_version }
+            | Self::UseStoreDir { ipc_version, .. }
+            | Self::MoveStore { ipc_version, .. }
             | Self::Unmount { ipc_version, .. }
             | Self::WsAttach { ipc_version, .. }
             | Self::WsLease { ipc_version, .. }
@@ -249,6 +283,7 @@ impl SpaceIpcRequest {
             | Self::ListArtifacts { ipc_version, .. }
             | Self::ListQuarantines { ipc_version, .. }
             | Self::RestoreQuarantine { ipc_version, .. }
+            | Self::RestoreProgress { ipc_version, .. }
             | Self::DeleteQuarantine { ipc_version, .. }
             | Self::ExecEnv { ipc_version, .. }
             | Self::SignCommit { ipc_version, .. }
@@ -314,6 +349,9 @@ impl SpaceIpcRequest {
                     reason: "payload_b64 must not be empty".into(),
                 });
             }
+            Self::UseStoreDir { dir: Some(dir), .. } | Self::MoveStore { dir: Some(dir), .. } => {
+                validate_store_dir(dir)?;
+            }
             Self::ExecEnv { sign_program, .. } => {
                 validate_path("sign_program", sign_program, SIGN_PROGRAM_BYTES_MAX)?;
             }
@@ -326,6 +364,84 @@ impl SpaceIpcRequest {
         }
         Ok(())
     }
+}
+
+/// Check the `store_dir` that a request names.
+pub fn validate_store_dir(dir: &str) -> Result<()> {
+    let is_plain = dir.starts_with('/') && !dir.chars().any(|c| c.is_ascii_control());
+    if !is_plain || dir.len() > STORE_PATH_BYTES_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "store_dir must be an absolute path of at most {STORE_PATH_BYTES_MAX} bytes \
+                 without control characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The volume on which a place for a local store lies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreVolume {
+    /// Where it is mounted.
+    pub mountpoint: String,
+    /// Type of its file system, for example `apfs`.
+    pub file_system: String,
+    /// Free bytes that the owner of the store may use.
+    pub available_bytes: u64,
+    /// Whether every user of the host counts as the owner of every file on it.
+    pub ignores_owners: bool,
+}
+
+/// Whether the setting and the record agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorePlaceState {
+    /// They do, and the place can be used.
+    Ready,
+    /// A store has to be moved first. Nothing was changed.
+    Differs,
+}
+
+/// How far a move of the local store is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreMoveState {
+    /// Both places are looked at. Nothing is new yet.
+    Checking,
+    /// Files are copied. The old store counts.
+    Copying,
+    /// The copy is read back from the disk. The old store counts.
+    Comparing,
+    /// What does not count any more is deleted: the old store, or a copy that was given up.
+    Deleting,
+    /// The store is at the place that the setting names.
+    Done,
+    /// The old store counts, and nothing is left of the copy.
+    Cancelled,
+}
+
+/// How far a restore of a quarantine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestoreState {
+    /// The workspace is stored, and it is found out which files are needed.
+    Reading,
+    /// The content of the files is brought to where the workspace has its own.
+    Copying,
+    /// The files have their names, and are stored in the bucket.
+    Storing,
+}
+
+/// Refuse an answer that says it has done more than there is to do.
+fn check_progress(what: &str, done_bytes: u64, total_bytes: u64) -> Result<()> {
+    if done_bytes <= total_bytes {
+        return Ok(());
+    }
+    Err(SpaceError::Validation {
+        reason: format!("a {what} cannot have done more than there is to do"),
+    })
 }
 
 fn validate_path(field: &str, path: &str, bytes_max: usize) -> Result<()> {
@@ -391,6 +507,52 @@ pub enum SpaceIpcResponse {
         /// The local copy, if this host has the Space as one or has files of one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         copy: Option<Box<LocalCopyStatus>>,
+        /// The place of the local store. A daemon of an earlier version does not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store_dir: Option<String>,
+        /// Quarantines of this host that are not restored. Absent while the Space is not attached,
+        /// and from a daemon of an earlier version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quarantines: Option<UnrestoredQuarantines>,
+        /// Whether the Space was attached without `manifest.sealed`, and so has the default
+        /// settings. Absent if not, because an older `kleya` does not know it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        manifest_missing: bool,
+    },
+    /// Answer to [`SpaceIpcRequest::UseStoreDir`]. Places are paths of `<dir>/<space>`.
+    StorePlace {
+        /// Whether the setting and the record agree.
+        state: StorePlaceState,
+        /// The place that counts now.
+        store_dir: String,
+        /// The place that the setting names.
+        configured_store_dir: String,
+        /// Whether there is a store. If not, the next attach makes one.
+        has_store: bool,
+        /// Whether this host had a record or a store before the request.
+        was_recorded: bool,
+        /// Whether this request took over what an earlier version has left.
+        taken_over: bool,
+        /// The volume of `store_dir`. Absent if the state is `differs`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<StoreVolume>,
+    },
+    /// Answer to [`SpaceIpcRequest::MoveStore`].
+    StoreMove {
+        /// How far the move is.
+        state: StoreMoveState,
+        /// The place that counts now.
+        store_dir: String,
+        /// Bytes that were copied, or compared in that state.
+        done_bytes: u64,
+        /// Size of the files to copy. `0` if there is nothing to copy.
+        total_bytes: u64,
+        /// The volume of the new place. Absent until it is checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<StoreVolume>,
+        /// Path of an old store that could not be deleted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leftover: Option<String>,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {
@@ -434,6 +596,15 @@ pub enum SpaceIpcResponse {
     QuarantineRestored {
         /// What was done, or would be.
         report: Box<RestoreReport>,
+    },
+    /// Answer to [`SpaceIpcRequest::RestoreProgress`].
+    RestoreProgress {
+        /// How far the restore is.
+        state: RestoreState,
+        /// Bytes of the files that are copied.
+        done_bytes: u64,
+        /// Size of the files that the workspace needs, as far as that is known.
+        total_bytes: u64,
     },
     /// Result of signing a VCS commit buffer.
     CommitSigned {
@@ -515,6 +686,11 @@ impl SpaceIpcResponse {
                 });
             }
             Self::QuarantineRestored { report } => report.validate()?,
+            Self::RestoreProgress {
+                done_bytes,
+                total_bytes,
+                ..
+            } => check_progress("restore", *done_bytes, *total_bytes)?,
             Self::CommitSigned { sshsig_pem, .. } if sshsig_pem.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "sshsig_pem must not be empty".into(),
@@ -522,17 +698,40 @@ impl SpaceIpcResponse {
             }
             Self::CommitVerified { author, .. } => author.validate()?,
             Self::Status {
-                durability, copy, ..
+                durability,
+                quarantines,
+                copy,
+                ..
             } => {
-                durability
-                    .as_ref()
-                    .map_or(Ok(()), DurabilityStatus::validate)?;
+                let durability = durability.as_ref();
+                durability.map_or(Ok(()), DurabilityStatus::validate)?;
+                let quarantines = quarantines.as_ref();
+                quarantines.map_or(Ok(()), UnrestoredQuarantines::validate)?;
                 copy.as_ref().map_or(Ok(()), |copy| copy.validate())?;
             }
             Self::Unmounted {
                 durability: Some(durability),
                 ..
             } => durability.validate()?,
+            Self::StorePlace {
+                store_dir,
+                configured_store_dir,
+                ..
+            } if store_dir.is_empty() || configured_store_dir.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "a place of a local store must not be empty".into(),
+                });
+            }
+            Self::StoreMove { store_dir, .. } if store_dir.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "a place of a local store must not be empty".into(),
+                });
+            }
+            Self::StoreMove {
+                done_bytes,
+                total_bytes,
+                ..
+            } => check_progress("move", *done_bytes, *total_bytes)?,
             Self::Error { reason, .. } if reason.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "error reason must not be empty".into(),
@@ -547,6 +746,81 @@ impl SpaceIpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_dir_is_an_absolute_path_of_bounded_length() {
+        let request = |dir: Option<String>| SpaceIpcRequest::UseStoreDir {
+            ipc_version: IPC_VERSION_V1,
+            dir,
+        };
+        assert!(request(None).validate().is_ok());
+        for (bytes, accepted) in [
+            (STORE_PATH_BYTES_MAX - 1, true),
+            (STORE_PATH_BYTES_MAX, true),
+            (STORE_PATH_BYTES_MAX + 1, false),
+        ] {
+            let path = format!("/{}", "k".repeat(bytes - 1));
+            assert_eq!(request(Some(path)).validate().is_ok(), accepted, "{bytes}");
+        }
+        for refused in ["", "stores", "~/stores", "/a\nb", "/a\0"] {
+            assert!(
+                request(Some(refused.into())).validate().is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restore_has_not_copied_more_than_there_is() {
+        for (done_bytes, is_valid) in [(0, true), (9, true), (10, true), (11, false)] {
+            let answer = SpaceIpcResponse::RestoreProgress {
+                state: RestoreState::Copying,
+                done_bytes,
+                total_bytes: 10,
+            };
+            assert_eq!(answer.validate().is_ok(), is_valid, "{done_bytes}");
+        }
+        let request = r#"{"kind":"restore-progress","ipc_version":2,"workspace":"main",
+            "id":{"name":"main@epoch-3","host":"HOST"}}"#;
+        let request = request.replace("HOST", &"01".repeat(32));
+        let of_another_version: SpaceIpcRequest = serde_json::from_str(&request).unwrap();
+        assert!(of_another_version.validate().is_err());
+    }
+
+    #[test]
+    fn a_move_names_a_place_and_is_never_ahead_of_itself() {
+        let request = |dir: &str| SpaceIpcRequest::MoveStore {
+            ipc_version: IPC_VERSION_V1,
+            dir: Some(dir.into()),
+            cancel: false,
+        };
+        assert!(request("/stores").validate().is_ok());
+        assert!(request("stores").validate().is_err());
+        let sent = r#"{"ipc_version":1,"kind":"move-store","dir":null}"#;
+        let read: SpaceIpcRequest = serde_json::from_str(sent).unwrap();
+        assert!(matches!(
+            read,
+            SpaceIpcRequest::MoveStore { cancel: false, .. }
+        ));
+
+        let answer = |store_dir: &str, done_bytes| SpaceIpcResponse::StoreMove {
+            state: StoreMoveState::Copying,
+            store_dir: store_dir.into(),
+            done_bytes,
+            total_bytes: 8,
+            volume: None,
+            leftover: None,
+        };
+        for (done_bytes, is_valid) in [(7, true), (8, true), (9, false)] {
+            assert_eq!(answer("/a", done_bytes).validate().is_ok(), is_valid);
+        }
+        assert!(answer("", 0).validate().is_err());
+        let sent = serde_json::to_value(answer("/a", 1)).unwrap();
+        assert_eq!(
+            (&sent["kind"], &sent["state"]),
+            (&"store-move".into(), &"copying".into())
+        );
+    }
 
     #[test]
     fn a_mountpoint_in_an_answer_is_an_absolute_path_within_its_limit() {

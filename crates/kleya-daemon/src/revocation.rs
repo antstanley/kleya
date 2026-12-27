@@ -5,7 +5,9 @@ use crate::{
     core_session::{endpoint_of, CoreCall, DaemonCoreHandler, Greeted, ParkedSession},
     push::{self, failure, CoreRpcResult, CORE_RPC_TIMEOUT},
 };
-use kleya_core::{limits::REVOKE_NOTICE_TIMEOUT_SECONDS, Error, IrohEndpointId, Result};
+use kleya_core::{
+    limits::REVOKE_NOTICE_TIMEOUT_SECONDS, Blake3Digest, Error, IrohEndpointId, Result,
+};
 use kleya_ipc::{BusErrorCode, CoreFrame, HostBinding, HostBindingState};
 use kleya_net::{
     parse_endpoint_id,
@@ -32,6 +34,13 @@ fn revoked() -> Refusal {
     refused(
         BusErrorCode::Unauthorized,
         "the Node has been revoked on this host",
+    )
+}
+
+fn replaced() -> Refusal {
+    refused(
+        BusErrorCode::Unauthorized,
+        "another pairing has replaced this one under the same name; use the new host binding",
     )
 }
 
@@ -176,7 +185,8 @@ impl DaemonCoreHandler {
     }
 
     /// The binding to use for a request about `given`: the stored one if it is paired under the
-    /// same nonce, unless the request enrolls the Node anew.
+    /// same nonce, unless the request enrolls the Node anew. A pairing that another one has
+    /// replaced is refused here, because no handshake would refuse it when a session is reused.
     pub(crate) fn unrevoked_binding(
         &self,
         given: &HostBinding,
@@ -189,6 +199,9 @@ impl DaemonCoreHandler {
         let is = |state| stored.as_ref().is_some_and(|r| r.state == state);
         if records.is_revoked(&given.nonce) || is(HostBindingState::Revoked) {
             return Err(revoked());
+        }
+        if given.state == HostBindingState::Paired && is_replaced(&given.nonce, path)? {
+            return Err(replaced());
         }
         let binding = match stored {
             Some(stored) if stored.state == HostBindingState::Paired && !enrolls => stored,
@@ -234,11 +247,11 @@ impl DaemonCoreHandler {
         let role = binding.node_pqc.clone().map(|pqc| PeerRole::Node { pqc });
         let registration = {
             let records = self.records.lock();
-            let current = load_node_record(path).map_err(|e| unstored(&e))?;
+            let is_replaced = is_replaced(&binding.nonce, path)?;
             let stored = records.load(path, &binding.nonce);
             let stored = stored.map_err(|e| unstored(&e))?;
             let live = !records.is_revoked(&binding.nonce)
-                && current.is_none_or(|r| r.nonce == binding.nonce)
+                && !is_replaced
                 && stored.is_none_or(|r| r.state == HostBindingState::Paired);
             role.filter(|_| live)
                 .and_then(|role| router.register_core_session(&greeted.conn, role))
@@ -273,6 +286,25 @@ impl DaemonCoreHandler {
         let mut parked = self.runtime.parked.lock().await;
         parked.retain(|session| session.peer() != node);
     }
+
+    /// End the parked sessions of the pairings that `binding` has just replaced. The caller has
+    /// the turn of the handle, so no request puts one back afterwards.
+    pub(crate) async fn drop_replaced_sessions(&self, binding: &HostBinding) {
+        assert_eq!(binding.state, HostBindingState::Paired);
+        let path = self.binding_path(binding);
+        let mut parked = self.runtime.parked.lock().await;
+        parked.retain(|session| {
+            let old = session.binding();
+            old.nonce == binding.nonce || self.binding_path(old) != path
+        });
+    }
+}
+
+/// Whether the record at `path` is that of another pairing than `nonce`. The caller holds the
+/// lock of the records.
+fn is_replaced(nonce: &Blake3Digest, path: &Path) -> CoreRpcResult<bool> {
+    let current = load_node_record(path).map_err(|e| unstored(&e))?;
+    Ok(current.is_some_and(|record| record.nonce != *nonce))
 }
 
 /// The answer to a notice that is not needed: the Node does not answer its former controller.

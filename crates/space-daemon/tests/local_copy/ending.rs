@@ -17,7 +17,7 @@ use std::{
         net::UnixListener,
     },
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     thread,
@@ -189,8 +189,9 @@ fn an_end_beside_a_program_that_goes_on_writing_deletes_nothing_that_is_not_stor
     copy.settled_pass();
     let open = File::open(copy.at("ws/dev")).unwrap();
     let is_done = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
     let program = thread::spawn({
-        let is_done = Arc::clone(&is_done);
+        let (is_done, count) = (Arc::clone(&is_done), Arc::clone(&count));
         move || {
             let root = std::path::PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
             let mut written = Vec::new();
@@ -202,6 +203,7 @@ fn an_end_beside_a_program_that_goes_on_writing_deletes_nothing_that_is_not_stor
                 // Its directory can be gone already.
                 if fs::write(root.join(&path), i.to_string()).is_ok() {
                     written.push((path, i.to_string()));
+                    count.store(written.len(), Ordering::SeqCst);
                 }
                 thread::sleep(std::time::Duration::from_micros(500));
             }
@@ -212,6 +214,11 @@ fn an_end_beside_a_program_that_goes_on_writing_deletes_nothing_that_is_not_stor
         thread::yield_now();
     }
     copy.pass();
+    // The first of these can have been begun before the pass had ended, the second was not.
+    let before = count.load(Ordering::SeqCst);
+    while count.load(Ordering::SeqCst) < before + 2 {
+        thread::yield_now();
+    }
     let kept = copy.end(&dev());
     is_done.store(true, Ordering::SeqCst);
     let written = program.join().unwrap();

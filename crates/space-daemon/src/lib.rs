@@ -13,7 +13,7 @@
 //! - answers the owner-only capability control socket
 //!   (`<run>/caps/spaces/<space>.sock`) and `CapabilityControl` frames
 //!   forwarded by `kleyad`;
-//! - offers a one-shot, unmounted `worker` mode (`init`, `gc`,
+//! - offers a one-shot, unmounted `worker` mode (`init-check`, `init`, `gc`,
 //!   `recover`, `members`, `revoke`, `rotate-keys`, `verify-commit`) so the CLI never
 //!   links the S3 or metadata stacks.
 //!
@@ -51,6 +51,7 @@ pub mod os_mount;
 mod packed_read;
 mod packlets;
 pub mod peers;
+mod prefix;
 pub mod publication;
 mod quarantine;
 pub mod records;
@@ -63,6 +64,7 @@ pub mod service;
 pub mod snapshot_build;
 pub mod snapshot_sync;
 pub mod sources;
+mod store_move;
 pub mod store_time;
 pub mod wire;
 pub mod worker;

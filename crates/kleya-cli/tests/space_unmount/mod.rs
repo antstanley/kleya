@@ -59,6 +59,9 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         stuck_mount: None,
         lost_writes: None,
         copy: None,
+        store_dir: None,
+        quarantines: None,
+        manifest_missing: false,
     }
 }
 
@@ -138,12 +141,12 @@ impl Host {
     }
 
     fn state(&self) -> PathBuf {
-        self.tmp.path().join("state")
+        self.tmp.path().join(".config/kleya/spaces")
     }
 
     /// Leave the record of a local store, as an earlier run does.
     fn leave_store(&self, flushed: bool) {
-        let base = self.state().join("kleya/spaces");
+        let base = self.state();
         let store = LocalStoreRecord::store_dir(&base, &SpaceName::new("demo").unwrap());
         fs::create_dir_all(&store).unwrap();
         let mut record = LocalStoreRecord::new(space_id()).unwrap();
@@ -156,7 +159,7 @@ impl Host {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", self.tmp.path())
-            .env("XDG_STATE_HOME", self.state())
+            .env_remove("XDG_STATE_HOME")
             .env("KLEYA_RUNTIME_DIR", &self.run)
             .arg("--config")
             .arg(&self.config)
@@ -426,7 +429,9 @@ async fn status_reports_a_kept_store_without_a_daemon() {
         let (code, stdout, stderr) = host.run(&["status", "demo"]).await;
         assert_eq!(code, 0, "{stderr}");
         let end = format!(
-            "mounted=false mountpoint=- peers=0 leased=0 store=retained unflushed_edits={says}\n"
+            "mounted=false mountpoint=- peers=0 leased=0 store=retained unflushed_edits={says} \
+             store_dir={}\n",
+            host.state().join("demo").display()
         );
         assert!(stdout.ends_with(&end), "{stdout}");
         let (_, stdout, _) = host.run(&["status", "demo", "--json"]).await;
@@ -436,7 +441,7 @@ async fn status_reports_a_kept_store_without_a_daemon() {
         assert_eq!(json["data"]["daemon_running"], false);
     }
 
-    let record = host.state().join("kleya/spaces/demo/store/store.json");
+    let record = host.state().join("demo/store/store.json");
     fs::write(&record, "{").unwrap();
     let (code, _, stderr) = host.run(&["status", "demo"]).await;
     assert_ne!(code, 0);

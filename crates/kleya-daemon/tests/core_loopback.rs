@@ -26,6 +26,7 @@ use kleya_net::{
         controller_handshake, node_handshake, AdmissionPurpose, ControllerAdmission, CoreControl,
     },
     identity::{load_host_binding, random_32, save_host_binding, HostIdentity},
+    leaving::Commitments,
     records::TrustRecords,
     revision,
     router::{BusRouter, BusServer, RemoteCoreAnswer},
@@ -49,10 +50,14 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+#[path = "core_loopback/leaving_clients.rs"]
+mod leaving_clients;
 #[path = "core_loopback/many_nodes.rs"]
 mod many_nodes;
 #[path = "core_loopback/receive_limits.rs"]
 mod receive_limits;
+#[path = "core_loopback/replaced_pairing.rs"]
+mod replaced_pairing;
 #[path = "core_loopback/revocation.rs"]
 mod revocation;
 
@@ -606,6 +611,7 @@ impl Lab {
             sealer: None,
             local_revision: "rev-new",
             allow_revision_mismatch: true,
+            commitments: Commitments::default(),
         }
     }
 }
@@ -755,7 +761,7 @@ async fn another_revision_answers_only_the_frames_of_an_update() -> Result<()> {
         )
         .await;
     let (code, reason) = refused.unwrap_err();
-    assert_eq!(code, BusErrorCode::Io);
+    assert_eq!(code, BusErrorCode::RevisionMismatch);
     for part in ["rev-old", "rev-new", "kleya node update box-1"] {
         assert!(reason.contains(part), "{reason}");
     }
@@ -776,6 +782,28 @@ async fn another_revision_answers_only_the_frames_of_an_update() -> Result<()> {
         .await;
     assert_eq!(denied.unwrap_err().0, BusErrorCode::Invalid);
     node.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_does_not_run_gives_no_answer() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-new").await?;
+    let direct_addrs = node.addrs.clone();
+    let park = || {
+        let options = RemoteCoreOptions {
+            direct_addrs: direct_addrs.clone(),
+            ..RemoteCoreOptions::default()
+        };
+        ctrl.ask(None, &lab.binding, CoreFrame::Park, options)
+    };
+    park().await.unwrap();
+    node.stop().await;
+    let answer = tokio::time::timeout(Duration::from_secs(40), park()).await;
+    let (code, reason) = answer.unwrap().unwrap_err();
+    assert_eq!(code, BusErrorCode::NoAnswer, "{reason}");
     ctrl.stop().await;
     Ok(())
 }
@@ -802,7 +830,7 @@ async fn install_core_replaces_kleyad_and_the_next_process_confirms_it() -> Resu
     let again = ctrl
         .ask(Some(&node), &lab.binding, CoreFrame::Park, admit_mismatch())
         .await;
-    assert_eq!(again.unwrap_err().0, BusErrorCode::Io);
+    assert_eq!(again.unwrap_err().0, BusErrorCode::NoAnswer);
     let state = lab.node_binding_path();
     let dialed = node.dial_controller(lab.ctrl_id.iroh_id(), &ctrl.addrs, &state);
     let error = dialed.await.unwrap_err().to_string();

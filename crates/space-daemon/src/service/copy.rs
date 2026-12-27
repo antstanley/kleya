@@ -15,7 +15,7 @@ use crate::{
         close::{discard, open_left},
         keeper::{LocalCopy, Placed},
         pass::Report,
-        record::{check_place, create_root, delete_record, new_record, write_record},
+        record::{check_place, create_root, delete_record, new_record, resolved, write_record},
     },
 };
 use space_core::{
@@ -180,10 +180,9 @@ fn check_grant_for_copy(grant: &SpaceGrant) -> Result<()> {
 }
 
 impl SpaceDaemon {
+    /// Where the record of a copy is. The local store can have another place.
     fn space_dir(&self) -> PathBuf {
-        let dir = self.options.state_dir.join(self.options.space.as_str());
-        debug_assert!(self.store_dir.path().starts_with(&dir));
-        dir
+        LocalCopyRecord::space_dir(&self.options.state_dir, &self.options.space)
     }
 
     /// The copy that this daemon has in use.
@@ -224,7 +223,8 @@ impl SpaceDaemon {
             return Err(refused("local copies are for Linux hosts only".into()));
         }
         self.check_no_left_copy()?;
-        check_place(path)
+        check_place(path)?;
+        self.check_apart(&resolved(path)?, "hold the local copy")
     }
 
     /// What the status says of files that no daemon keeps in step with the store.

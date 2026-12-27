@@ -8,6 +8,7 @@ use kleya_core::model::{
     market::{MarketKind, SpotType},
     region::{AmiId, Region, SubnetId},
 };
+use node_core::ARTIFACT_URL_BYTES_MAX;
 use serde::{Deserialize, Serialize};
 
 /// Default AWS region when omitted from `[providers.aws]`.
@@ -46,7 +47,7 @@ impl ArtifactPin {
                 "artifact '{label}' must use https:// (or s3:// with --enrollment secret)"
             )));
         }
-        if self.url.len() > 2048
+        if self.url.len() > ARTIFACT_URL_BYTES_MAX
             || self
                 .url
                 .bytes()

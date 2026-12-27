@@ -53,14 +53,23 @@ pub async fn read_manifest(
     keys: &SpaceDomainKeys,
     space_id: &SpaceId,
 ) -> Result<Option<StoredManifest>> {
-    let key = s3_keys::manifest();
-    let Some(obj) = store.get(key).await? else {
+    let Some(obj) = store.get(s3_keys::manifest()).await? else {
         return Ok(None);
     };
-    let manifest: SpaceManifest = open_record(keys, key, MANIFEST_AAD, &obj.bytes)?;
-    verify_space_manifest(&manifest, space_id, keys)?;
+    let manifest = open_manifest(keys, space_id, &obj.bytes)?;
     let etag = obj.etag;
     Ok(Some(StoredManifest { manifest, etag }))
+}
+
+/// Open and verify the object that was read as `manifest.sealed`.
+pub(crate) fn open_manifest(
+    keys: &SpaceDomainKeys,
+    space_id: &SpaceId,
+    bytes: &[u8],
+) -> Result<SpaceManifest> {
+    let manifest: SpaceManifest = open_record(keys, s3_keys::manifest(), MANIFEST_AAD, bytes)?;
+    verify_space_manifest(&manifest, space_id, keys)?;
+    Ok(manifest)
 }
 
 /// Split a raw Git commit object into `(unsigned payload P, SSHSIG armor)`.

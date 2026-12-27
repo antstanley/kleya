@@ -4,7 +4,7 @@
 use super::durable::Durability;
 use super::narrow::is_stored;
 use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
-use super::SpaceDaemon;
+use super::{SpaceDaemon, StoreDir};
 use crate::{
     limits::EARLY_WRITE_BACK_LEAD_SECONDS, local_store::LocalStore, os_mount::WrittenBack,
 };
@@ -441,7 +441,7 @@ impl SpaceDaemon {
     ) -> Result<Option<DurabilityStatus>> {
         let durability = match &mut state.space {
             SpaceState::Detached => {
-                self.leave_store(teardown)?;
+                self.leave_store(teardown).await?;
                 None
             }
             SpaceState::Attached(attached) => {
@@ -457,11 +457,12 @@ impl SpaceDaemon {
     }
 
     /// End without having had a key for the local store that an earlier run may have left.
-    fn leave_store(&self, teardown: Teardown) -> Result<()> {
+    async fn leave_store(&self, teardown: Teardown) -> Result<()> {
+        let _placing = self.placing.lock().await;
         if teardown.discard {
-            return self.store_dir.delete();
+            return self.beside(StoreDir::discard).await.map(drop);
         }
-        match self.store_dir.record() {
+        match self.beside(StoreDir::record).await {
             _ if teardown.accepts_unflushed() => Ok(()),
             Ok(Some(record)) if !record.flushed => {
                 let now = self.options.clock.now_unix();
@@ -517,7 +518,8 @@ impl SpaceDaemon {
         // Only the store says which files of a copy that is left are stored.
         let must_retain =
             durability.is_none_or(|durability| durability.must_retain) || self.has_copy_files();
-        let path = self.store_dir.path().display();
+        let path = self.store_dir.path();
+        let path = path.display();
         if teardown.discard || !must_retain {
             if let Err(err) = local.delete() {
                 warn!(store = %path, error = %err, "the local store was not deleted");

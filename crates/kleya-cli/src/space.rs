@@ -12,21 +12,16 @@ use crate::{
     cap::map_core_error,
     clap_args::{
         KeyStoreArg, LeaseModeArg, SpaceCommand, SpaceCredsCommand, SpaceDaemonCommand,
-        SpaceScratchCommand, SpaceWsCommand,
+        SpaceScratchCommand, SpaceStoreCommand, SpaceWsCommand,
     },
     envelope::{print_json_data, print_json_list},
     output, session,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::{
-    limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
-    remote::FRAME_MAX,
-    CapabilityName, Error, ParsedConfig, Result,
-};
+use kleya_core::{remote::FRAME_MAX, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
-    capability_socket_path, ensure_private_dir, is_system_runtime_dir, verify_trusted_bin_dir,
-    verify_trusted_executable, BusErrorCode, CoreErrorCode, CoreFrame, HostBinding,
-    HostBindingState, RemoteCoreOptions,
+    capability_socket_path, ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable,
+    BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
 };
 use space_core::{
     access::AccessState,
@@ -66,12 +61,16 @@ mod grants;
 mod init;
 mod local_copy;
 mod lost_record;
+mod mount;
 mod node_access;
 mod owner;
+mod place;
 mod quarantine;
 mod recover;
 mod sign_commit;
+mod start;
 mod status;
+mod store;
 mod unmount;
 
 pub(crate) use access::Change;
@@ -81,14 +80,13 @@ use local_copy::{Asked, Followed};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub use sign_commit::with_shim_command;
+use start::start_local_space;
 pub(crate) use unmount::unmount_at;
 
 /// Instance by which a Node knows a capability that has no instances of its own.
 const CAPABILITY_INSTANCE: &str = "default";
 /// Lifetime of a grant for which the operator has not chosen one.
 const GRANT_TTL_HOURS: u64 = 24;
-const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
-const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
 /// Longest `kleya-spaced worker` response in bytes (16 MiB). A plan of `recover --ws` can list
 /// `RECOVER_LOST_BYTES_MAX` of paths.
 const WORKER_STDOUT_MAX: u64 = 16 * 1024 * 1024;
@@ -113,14 +111,14 @@ pub async fn run_space(
             lease_mode,
             site,
         } => {
-            let options = MountOptions {
+            let options = mount::Options {
                 mountpoint,
-                ws,
+                workspace: ws.as_deref().map(parse_ws_name).transpose()?,
                 copy,
-                lease_mode,
+                lease_mode: lease_mode.map(map_lease_mode),
                 site,
             };
-            run_mount(cfg, &name, options, cancel).await
+            mount::run(cfg, &name, options, cancel).await
         }
         SpaceCommand::Unmount {
             name,
@@ -138,8 +136,11 @@ pub async fn run_space(
             }
         }
         SpaceCommand::Status { name, json } => {
-            status::run_status(&parse_space_name(&name)?, json).await
+            status::run_status(cfg, &parse_space_name(&name)?, json).await
         }
+        SpaceCommand::Store {
+            action: SpaceStoreCommand::Move { name, json },
+        } => store::run_move(cfg, &parse_space_name(&name)?, json, cancel).await,
         SpaceCommand::Ws { action } => run_space_ws(cfg, action, cancel).await,
         SpaceCommand::Attach {
             name,
@@ -178,7 +179,10 @@ pub async fn run_space(
             no_watch,
             argv,
         } => exec::run_space_exec(&name, &ws, &argv, !no_watch).await,
-        SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
+        SpaceCommand::Gc { name, dry_run } => {
+            place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
+            run_space_gc(cfg, &name, dry_run, cancel).await
+        }
         SpaceCommand::Recover {
             name,
             copied,
@@ -190,28 +194,31 @@ pub async fn run_space(
             dry_run,
             revoked,
             keep,
-        } => match ws {
-            Some(ws) => {
-                let mark = recover::lease_mark(&mark)?;
-                let options = recover::LeaseOptions { mark, accept_loss };
-                recover::run_recover_lease(cfg, &name, &ws, options, cancel).await
+        } => {
+            place::check_marks(cfg, &parse_space_name(&name)?, &format!("recover {name}"))?;
+            match ws {
+                Some(ws) => {
+                    let mark = recover::lease_mark(&mark)?;
+                    let options = recover::LeaseOptions { mark, accept_loss };
+                    recover::run_recover_lease(cfg, &name, &ws, options, cancel).await
+                }
+                None if shared => {
+                    let marks = recover::root_marks(&mark)?;
+                    let options = recover::shared::RootOptions::new(&marks, accept_loss)?;
+                    recover::shared::run_recover_shared(cfg, &name, options, cancel).await
+                }
+                None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
+                None if lost_record => {
+                    let options = lost_record::Options {
+                        dry_run,
+                        removed: revoked,
+                        keep,
+                    };
+                    lost_record::run_lost_record(cfg, &name, options, cancel).await
+                }
+                None => recover::run_recover_check(cfg, &name, cancel).await,
             }
-            None if shared => {
-                let marks = recover::root_marks(&mark)?;
-                let options = recover::shared::RootOptions::new(&marks, accept_loss)?;
-                recover::shared::run_recover_shared(cfg, &name, options, cancel).await
-            }
-            None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
-            None if lost_record => {
-                let options = lost_record::Options {
-                    dry_run,
-                    removed: revoked,
-                    keep,
-                };
-                lost_record::run_lost_record(cfg, &name, options, cancel).await
-            }
-            None => recover::run_recover_check(cfg, &name, cancel).await,
-        },
+        }
         SpaceCommand::Members { name, json } => access::run_members(cfg, &name, json, cancel).await,
         SpaceCommand::Revoke {
             name,
@@ -257,41 +264,6 @@ pub async fn run_space(
             }
         },
     }
-}
-
-/// Options of `kleya space mount`.
-struct MountOptions {
-    mountpoint: Option<PathBuf>,
-    ws: Option<String>,
-    /// Copy the workspace in `ws` instead.
-    copy: bool,
-    lease_mode: Option<LeaseModeArg>,
-    site: Option<SiteLabel>,
-}
-
-/// Dispatch `kleya space mount NAME`.
-async fn run_mount(
-    cfg: &ParsedConfig,
-    name: &str,
-    options: MountOptions,
-    cancel: &CancellationToken,
-) -> Result<i32> {
-    let space = load_space_config(name)?.space_name;
-    let mountpoint = match &options.mountpoint {
-        Some(mountpoint) => mountpoint.clone(),
-        None => default_mountpoint(&space)?,
-    };
-    if mount_local_space(cfg, name, &mountpoint, &options, cancel).await? == Followed::Interrupted {
-        return Ok(INTERRUPTED);
-    }
-    let done = if options.copy {
-        format!("copied space '{space}' to {}", mountpoint.display())
-    } else {
-        format!("mounted space '{space}' at {}", mountpoint.display())
-    };
-    output::line(done)?;
-    status::warn_of_ended_mounts(&space).await;
-    Ok(0)
 }
 
 async fn run_verify_commit(
@@ -469,7 +441,7 @@ async fn run_space_ws(
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
             let asked = Asked {
                 cfg,
-                host: AttachHost::Local,
+                host: AttachHost::HERE,
                 space: &space_name,
                 cancel,
             };
@@ -479,6 +451,7 @@ async fn run_space_ws(
             output::line(format_args!(
                 "attached workspace '{ws_name}' in space '{space_name}'"
             ))?;
+            status::after_attach(&space_name).await;
             Ok(0)
         }
         SpaceWsCommand::Flush { name, ws } => {
@@ -630,8 +603,16 @@ async fn run_space_creds(
 /// Where a Space is attached.
 #[derive(Clone, Copy)]
 enum AttachHost<'a> {
-    Local,
+    Local {
+        /// The Space is mounted, and must not be opened anew if it is not any more.
+        only_renews: bool,
+    },
     Node(&'a HostBinding),
+}
+
+impl AttachHost<'_> {
+    /// This host, for a Space that may have to be opened.
+    const HERE: Self = Self::Local { only_renews: false };
 }
 
 /// What the operator wants to be attached there.
@@ -672,46 +653,6 @@ fn local_site(flag: Option<SiteLabel>, config: &SpaceConfig) -> Option<SiteLabel
     flag.or_else(configured)
 }
 
-/// Mount a Space on this host, or copy a workspace of it. `kleya-spaced` is started if it does not
-/// run.
-async fn mount_local_space(
-    cfg: &ParsedConfig,
-    name: &str,
-    mountpoint: &Path,
-    asked: &MountOptions,
-    cancel: &CancellationToken,
-) -> Result<Followed> {
-    let workspace = asked.ws.as_deref().map(parse_ws_name).transpose()?;
-    let mut owner = Owner::open(cfg, name)?;
-    // The daemon has another working directory. It creates the mountpoint itself, because only it
-    // can tell whether an earlier mount there still has a server.
-    let mountpoint = std::path::absolute(mountpoint)?;
-    let (scope, usual_mode) = match workspace.clone().filter(|_| asked.copy) {
-        Some(workspace) => (Scope::of_copy(workspace), LeaseMode::Strict),
-        None => (Scope::of_owner(workspace.clone()), LeaseMode::Optimistic),
-    };
-    let options = AttachOptions {
-        mountpoint: Some(mountpoint.display().to_string()),
-        headless: false,
-        copy: asked.copy,
-        scope,
-        lease_mode: Some(asked.lease_mode.map_or(usual_mode, map_lease_mode)),
-        grant_ttl_hours: GRANT_TTL_HOURS,
-        site: local_site(asked.site.clone(), &owner.config),
-    };
-    attach_space(cfg, &mut owner, AttachHost::Local, &options, cancel).await?;
-    let copied = Asked {
-        cfg,
-        host: AttachHost::Local,
-        space: &owner.config.space_name,
-        cancel,
-    };
-    match workspace.filter(|_| asked.copy) {
-        Some(workspace) => copied.follow(&workspace).await,
-        None => Ok(Followed::There),
-    }
-}
-
 /// Read the access record, sign a grant that takes account of it, and send grant and keys.
 ///
 /// The daemon refuses them if the access record has changed since. They are then made again,
@@ -735,7 +676,7 @@ async fn attach_space(
     let mut has_warned = false;
     for _ in 0..ACCESS_ATTEMPTS_MAX {
         let enrolled = match host {
-            AttachHost::Local => enroll_local_space(cfg, name.as_str(), cancel).await?,
+            AttachHost::Local { .. } => enroll_local_space(cfg, name.as_str(), cancel).await?,
             AttachHost::Node(binding) => {
                 let request = SpaceIpcRequest::EnrollInfo {
                     ipc_version: IPC_VERSION_V1,
@@ -744,13 +685,13 @@ async fn attach_space(
             }
         };
         let paired = match host {
-            AttachHost::Local => None,
+            AttachHost::Local { .. } => None,
             AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
         };
         check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
         match host {
             _ if options.copy => check_can_copy(&name, host, &enrolled)?,
-            AttachHost::Local => check_can_mount_here(&name, &enrolled)?,
+            AttachHost::Local { .. } => check_can_mount_here(&name, &enrolled)?,
             AttachHost::Node(_) => {}
         }
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
@@ -761,12 +702,7 @@ async fn attach_space(
             ));
             has_warned = true;
         }
-        let reply = match host {
-            AttachHost::Local => send_local_space_ipc(name.as_str(), &request).await?,
-            AttachHost::Node(binding) => {
-                send_remote_space_ipc(cfg, binding, name.as_str(), &request, cancel).await?
-            }
-        };
+        let reply = deliver(cfg, host, &name, &request, cancel).await?;
         let refused = matches!(
             reply,
             SpaceIpcResponse::Error {
@@ -788,6 +724,29 @@ async fn attach_space(
     Err(overtaken())
 }
 
+/// Send an `attach-grant` to the daemon that was just enrolled.
+async fn deliver(
+    cfg: &ParsedConfig,
+    host: AttachHost<'_>,
+    space: &SpaceName,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    match host {
+        AttachHost::Local { only_renews } => {
+            if only_renews {
+                // After the enrollment: a daemon replaces its key when its grant ends, so it
+                // refuses this request if the Space is unmounted or suspended from here on.
+                place::check_still_mounted(space).await?;
+            }
+            send_local_space_ipc(space.as_str(), request).await
+        }
+        AttachHost::Node(binding) => {
+            send_remote_space_ipc(cfg, binding, space.as_str(), request, cancel).await
+        }
+    }
+}
+
 /// Send one frame to the `kleyad` of a Node, and return its answer.
 async fn ask_node(
     cfg: &ParsedConfig,
@@ -795,11 +754,14 @@ async fn ask_node(
     frame: CoreFrame,
     cancel: &CancellationToken,
 ) -> Result<CoreFrame> {
-    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    let ask = async {
+        let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+        bus.remote_core(binding.clone(), frame).await
+    };
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::UserAborted),
-        reply = bus.remote_core(binding.clone(), frame) => reply,
+        reply = ask => reply,
     }
 }
 
@@ -889,7 +851,7 @@ fn check_can_copy(
         return Ok(());
     }
     let update = match host {
-        AttachHost::Local => format!("`kleya update` and `kleya space unmount {space}`"),
+        AttachHost::Local { .. } => format!("`kleya update` and `kleya space unmount {space}`"),
         AttachHost::Node(binding) => format!("`kleya node update {}`", binding.host_id),
     };
     Err(Error::ConfigInvalid {
@@ -914,57 +876,6 @@ async fn enroll_local_space(
         return running;
     }
     start_local_space(cfg, name, &request, cancel).await
-}
-
-/// The command that starts the daemon of a Space, apart from this process.
-///
-/// The daemon gets the runtime directory of this process, where its answer is awaited. On a Node
-/// it also has its state where systemd starts it, so that `kleyad` finds a local store there.
-///
-/// `has_arenas` says that the user has set [`MALLOC_ARENAS_VARIABLE`], which then stays.
-fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) -> Command {
-    let mut command = Command::new(spaced);
-    command
-        .args(["serve", "--space", name, "--run-dir"])
-        .arg(run_dir)
-        .args(is_system_runtime_dir(run_dir).then_some("--system-node"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    if cfg!(target_os = "linux") && !has_arenas {
-        command.env(MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX.to_string());
-    }
-    command
-}
-
-/// Start the daemon of a Space, and return its first answer to `request`.
-async fn start_local_space(
-    cfg: &ParsedConfig,
-    name: &str,
-    request: &SpaceIpcRequest,
-    cancel: &CancellationToken,
-) -> Result<SpaceIpcResponse> {
-    let spaced = find_trusted_spaced(cfg)?;
-    let paths = resolve_runtime_paths()?;
-    let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
-    let has_arenas = std::env::var_os(MALLOC_ARENAS_VARIABLE).is_some();
-    let _child = serve_command(&spaced, name, &paths.runtime_dir, has_arenas).spawn()?;
-    let deadline = std::time::Instant::now() + SPACED_AUTOSTART_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        if cancel.is_cancelled() {
-            return Err(Error::UserAborted);
-        }
-        match send_local_space_ipc(name, request).await {
-            Err(e) if !is_invalid_reply(&e) => {}
-            answered => return answered,
-        }
-        tokio::time::sleep(SPACED_AUTOSTART_POLL).await;
-    }
-    Err(Error::Io(io::Error::other(format!(
-        "kleya-spaced for '{name}' did not start within {}s",
-        SPACED_AUTOSTART_TIMEOUT.as_secs()
-    ))))
 }
 
 /// Mint a signed `SpaceGrant` and wrap the current keys under the daemon's `ML-KEM-768`
@@ -1665,44 +1576,6 @@ mod tests {
         DurabilityStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     };
 
-    #[test]
-    fn the_daemon_gets_few_arenas_unless_the_user_has_chosen() {
-        let set = |has_arenas| {
-            let (spaced, run_dir) = (Path::new("/bin/kleya-spaced"), Path::new("/tmp/run"));
-            let command = serve_command(spaced, "work", run_dir, has_arenas);
-            let command = command.as_std();
-            let args: Vec<_> = command.get_args().collect();
-            assert_eq!(args, ["serve", "--space", "work", "--run-dir", "/tmp/run"]);
-            let envs = command.get_envs();
-            let envs = envs.map(|(name, value)| (name.to_owned(), value.unwrap().to_owned()));
-            envs.collect::<Vec<_>>()
-        };
-        let few = vec![("MALLOC_ARENA_MAX".into(), "4".into())];
-        let expected = if cfg!(target_os = "linux") {
-            few
-        } else {
-            vec![]
-        };
-        assert_eq!(set(false), expected);
-        assert_eq!(set(true), vec![]);
-    }
-
-    #[test]
-    fn a_daemon_on_a_node_keeps_its_state_where_its_service_does() {
-        let run_dir = Path::new("/run/kleya");
-        let command = serve_command(Path::new("/bin/kleya-spaced"), "work", run_dir, true);
-        let args: Vec<_> = command.as_std().get_args().collect();
-        let expected = [
-            "serve",
-            "--space",
-            "work",
-            "--run-dir",
-            "/run/kleya",
-            "--system-node",
-        ];
-        assert_eq!(args, expected);
-    }
-
     fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
         SpaceIpcResponse::Unmounted {
             store_retained,
@@ -1850,7 +1723,12 @@ mod tests {
             hydration: None,
         };
         ensure_private_dir(&spaces_dir)?;
-        init::create_in(&spaces_dir, &space_cfg, &root.to_key_envelope(&master))?;
+        init::create_in(
+            &spaces_dir,
+            &space_cfg,
+            &root.to_key_envelope(&master),
+            None,
+        )?;
         assert_eq!(load_space_config_in(&spaces_dir, "demo")?, space_cfg);
 
         // Simulate remote kleya-spaced EnrollInfo.
