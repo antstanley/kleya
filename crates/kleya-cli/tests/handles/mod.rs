@@ -233,7 +233,7 @@ fn the_question_names_the_id_and_the_name() {
         (
             "box",
             Some("dev"),
-            "terminate 'dev' (n-1), known on this host as 'box'? [y/N]",
+            "terminate 'dev' (n-1), given as 'box'? [y/N]",
         ),
     ] {
         let lab = Lab::new(&[("describe", described(&node("n-1", name))), ended()]);

@@ -191,7 +191,8 @@ fn end_question(handle: &str, id: &ProviderNodeId, node: &ProviderNode) -> Resul
     let alias = if handle == id.as_str() || name == Some(handle) {
         String::new()
     } else {
-        format!(", known on this host as '{handle}'")
+        // A name on this host, or one that the provider has changed since it was asked.
+        format!(", given as '{handle}'")
     };
     Ok(format!("terminate {node}{alias}?"))
 }

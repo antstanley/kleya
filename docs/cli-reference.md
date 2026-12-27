@@ -178,6 +178,7 @@ If a Space does not confirm within 35 seconds that its edits are stored, `kleya`
 | `2` | This host knows the Node from another provider. The message names the `--provider` to add |
 | `3` | No Node has this ID or exactly this name |
 | `4` | Several Nodes have this name. Use an ID from the message |
+| `9` | Kleya does not manage the machine |
 | `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |
 | `70` | The provider [did not answer](troubleshooting.md#a-handle-finds-no-node-exit-3-or-70) whether the handle is an ID, or refused something |
 | `130` | Interrupted later. The Node keeps running |
