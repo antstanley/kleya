@@ -5,6 +5,7 @@ use crate::creds::{store_tests, SecretStore, SecretValue};
 use kleya_core::{
     limits::{PRESETS_MAX, SECRET_BYTES_MAX},
     model::primitives::SecretName,
+    remote::Enrollment,
     secrets::PresetUse,
     sources::{Provider, SessionSource, SessionSources},
 };
@@ -61,6 +62,8 @@ struct Machine {
     configured: SessionSources,
     provider: Option<PathBuf>,
     ttl_hours: Option<u64>,
+    /// Of the Node.
+    enrollment: Enrollment,
 }
 
 impl Machine {
@@ -75,6 +78,7 @@ impl Machine {
             configured: SessionSources::new(),
             provider: None,
             ttl_hours: None,
+            enrollment: Enrollment::Secret,
         }
     }
 
@@ -109,6 +113,7 @@ impl Machine {
             receiver: Receiver::Node {
                 handle: "dev",
                 host_id: "box-1",
+                enrollment: self.enrollment,
             },
             purpose: Purpose::Space {
                 name: "work",
@@ -118,6 +123,24 @@ impl Machine {
         Plan::resolve(&uses, &sources)?
             .authorize(&terms, person)
             .await
+    }
+
+    /// Approve `name` as it is stored now, for the time from `given` to `expires`.
+    fn approve(&self, name: &str, given: u64, expires: u64) {
+        let info = self.store.info(&store_tests::name(name)).unwrap().unwrap();
+        self.write_approval(name, info.fingerprint.as_str(), given, expires);
+    }
+
+    fn write_approval(&self, name: &str, fingerprint: &str, given: u64, expires: u64) {
+        let approval = serde_json::json!({
+            "version": "1", "fingerprint": fingerprint, "given": given, "expires": expires,
+        });
+        let dir = self.tmp.path().join("creds/approvals");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join(format!("{name}.json"));
+        fs::write(&path, approval.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     /// With somebody who agrees to everything.
@@ -252,7 +275,8 @@ async fn all_stored_secrets_are_in_one_question() {
         panic!("{:?}", person.asked);
     };
     let lines: Vec<&str> = asked.lines().collect();
-    let print = got.stored[1].fingerprint.as_str();
+    let print = got.stored[1].info.fingerprint.as_str();
+    assert!(got.stored.iter().all(|it| !it.approved));
     assert_eq!(lines.len(), 5);
     assert!(lines[0].starts_with("Programs on the Node can read and keep these secrets"));
     assert_eq!(
@@ -522,5 +546,171 @@ fn a_name_that_is_no_preset_has_the_variable_of_a_secret() {
             assert!(is_valid, "{variable} would be refused by kleya-spaced");
         }
         assert!(SecretName::new(*preset).is_ok());
+    }
+}
+
+fn nobody() -> Person {
+    let mut person = Person::who_answers(&[]);
+    person.can_ask = false;
+    person
+}
+
+#[tokio::test]
+async fn an_approved_secret_needs_no_answer_and_no_terminal() {
+    let machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    machine.approve("npm", now, now + HOUR);
+    for can_ask in [true, false] {
+        let mut person = nobody();
+        person.can_ask = can_ask;
+        let uses = "npm npm=NODE_AUTH_TOKEN";
+        let got = machine.authorize(uses, &mut person).await.unwrap();
+        assert_eq!(got.packet.values.len(), 2, "whatever the variable is");
+        assert!(got.stored.iter().all(|it| it.approved));
+        assert_eq!((got.copy_hours, person.asked.len()), (Some(24), 0));
+    }
+}
+
+#[tokio::test]
+async fn an_approval_answers_for_nothing_but_its_secret() {
+    let mut machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    machine.put("docs", "DOCS_TOKEN", "x");
+    machine.plugin("github", MOCK_AUTH);
+    let now = now_unix().unwrap();
+    machine.approve("npm", now, now + HOUR);
+    for uses in ["npm docs", "docs", "npm github", "github"] {
+        let outcome = machine.authorize(uses, &mut nobody()).await;
+        assert!(matches!(outcome, Err(Error::UserAborted)), "{uses}");
+    }
+    // Only the others are in the question.
+    let mut person = Person::who_answers(&[]);
+    let got = machine.authorize("npm docs github", &mut person).await;
+    let approved: Vec<_> = got.unwrap().stored.iter().map(|it| it.approved).collect();
+    assert_eq!(approved, [true, false]);
+    let [session, stored] = &person.asked[..] else {
+        panic!("{:?}", person.asked);
+    };
+    assert!(session.contains("github alice"));
+    assert!(
+        stored.contains("docs") && !stored.contains("npm"),
+        "{stored}"
+    );
+
+    // What a plugin gives under the approved name is something else.
+    machine.plugin("npm", &grant(4_102_444_800, "\"NPM_TOKEN\":\"x\""));
+    let outcome = machine.authorize("npm", &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    fs::remove_file(machine.bin().join("kleya-auth-npm")).unwrap();
+    // Neither is what the configuration or the Space names as its own source.
+    let binding = SessionSource {
+        provider: Provider::MacosKeychain,
+        selector: "a".into(),
+        identity: "b".into(),
+    };
+    machine.configured.insert("npm".into(), binding);
+    let outcome = machine.authorize("npm", &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    machine.configured = SessionSources::new();
+    assert!(machine.authorize("npm", &mut nobody()).await.is_ok());
+    machine.provider = Some(machine.plugin("x", &grant(4_102_444_800, "\"NPM_TOKEN\":\"x\"")));
+    let outcome = machine.authorize("npm", &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+}
+
+#[tokio::test]
+async fn a_question_despite_an_approval_says_why() {
+    let mut machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let mut person = Person::who_answers(&[]);
+    machine.authorize("npm", &mut person).await.unwrap();
+    assert!(person.asked[0].starts_with("Programs on the Node"));
+
+    let now = now_unix().unwrap();
+    machine.approve("npm", now - 2 * HOUR, now - HOUR);
+    let mut person = Person::who_answers(&[]);
+    let uses = "npm npm=NODE_AUTH_TOKEN";
+    machine.authorize(uses, &mut person).await.unwrap();
+    let asked = &person.asked[0];
+    assert_eq!(asked.matches("needs an answer").count(), 1, "{asked}");
+    assert!(asked.contains("its approval ended at"), "{asked}");
+
+    machine.approve("npm", now, now + HOUR);
+    machine.enrollment = Enrollment::Fingerprint;
+    let mut person = Person::who_answers(&[]);
+    machine.authorize("npm", &mut person).await.unwrap();
+    assert!(person.asked[0].contains("was enrolled by hand"));
+}
+
+#[tokio::test]
+async fn an_approval_covers_a_copy_for_at_most_24_hours() {
+    let mut machine = Machine::new();
+    machine.put("npm", "NPM_TOKEN", MARKER);
+    let now = now_unix().unwrap();
+    machine.approve("npm", now, now + HOUR);
+    for (ttl_hours, is_covered) in [
+        (None, true),
+        (Some(1), true),
+        (Some(23), true),
+        (Some(24), true),
+        (Some(25), false),
+        (Some(168), false),
+    ] {
+        machine.ttl_hours = ttl_hours;
+        let outcome = machine.authorize("npm", &mut nobody()).await;
+        assert_eq!(outcome.is_ok(), is_covered, "{ttl_hours:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_ends_an_approval_after_the_first_check_stops_the_delivery() {
+    let machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", "x");
+    let now = now_unix().unwrap();
+    let launched = Receiver::Node {
+        handle: "dev",
+        host_id: "box-1",
+        enrollment: Enrollment::Secret,
+    };
+    let by_hand = Receiver::Node {
+        handle: "dev",
+        host_id: "box-1",
+        enrollment: Enrollment::Fingerprint,
+    };
+    for case in [
+        "kept", "ended", "ran out", "replaced", "removed", "by hand", "set back",
+    ] {
+        machine.put("npm", "NPM_TOKEN", MARKER);
+        machine.approve("npm", now, now + HOUR);
+        // Docs is not approved, and a person has just agreed to it.
+        let mut person = Person::who_answers(&[]);
+        let mut got = machine.authorize("npm docs", &mut person).await.unwrap();
+        let mut receiver = launched;
+        let npm = store_tests::name("npm");
+        match case {
+            "ended" => {
+                let approvals = machine.tmp.path().join("creds/approvals/npm.json");
+                fs::remove_file(approvals).unwrap();
+            }
+            "ran out" => machine.approve("npm", now - 2 * HOUR, now),
+            "replaced" => machine.put("npm", "NPM_TOKEN", MARKER),
+            "removed" => machine.store.remove(&npm).unwrap(),
+            "by hand" => receiver = by_hand,
+            // As if the packet had been made an hour later than now.
+            "set back" => got.packet.expires += HOUR,
+            _ => {}
+        }
+        match delivery::still_approved(&machine.store, receiver, &got) {
+            Ok(approved) => {
+                assert_eq!(case, "kept");
+                assert_eq!(approved.len(), 1);
+                assert_eq!((&approved[0].0.name, approved[0].1), (&npm, now + HOUR));
+            }
+            Err(error) => {
+                assert_ne!(case, "kept");
+                assert!(matches!(error, Error::UserAborted), "{case}: {error}");
+            }
+        }
     }
 }

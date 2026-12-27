@@ -104,10 +104,7 @@ async fn run_sync(
     let node = args.node.as_deref();
     let binding = node.map(paired_node).transpose()?;
     let receiver = match (node, &binding) {
-        (Some(handle), Some(binding)) => Receiver::Node {
-            handle,
-            host_id: &binding.host_id,
-        },
+        (Some(handle), Some(binding)) => Receiver::node(handle, binding),
         _ => Receiver::ThisMachine,
     };
     let mut owner = Owner::open(cfg, name, cancel).await?;
@@ -185,7 +182,7 @@ struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
-    /// Look at the trust and the clock again, write the list, and send.
+    /// Look at the trust, the approvals and the clock again, write the list, and send.
     async fn send(
         &self,
         request: &SpaceIpcRequest,

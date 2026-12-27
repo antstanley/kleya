@@ -27,8 +27,9 @@ use zeroize::Zeroizing;
 /// Longest file of a secret. In JSON, a character of the value can take two bytes.
 const FILE_BYTES_MAX: usize = 2 * SECRET_BYTES_MAX + 1_024;
 
+/// Version of a file of a secret, and of one of its approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum FileVersion {
+pub(super) enum FileVersion {
     #[serde(rename = "1")]
     V1,
 }

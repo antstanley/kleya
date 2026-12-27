@@ -10,7 +10,7 @@ use crate::{
         say_how_to_go_on, AtTerminal, Consented, ForRun, Named, Plan, Purpose, Receiver, Terms,
     },
 };
-use kleya_core::{ParsedConfig, Result};
+use kleya_core::{remote::Enrollment, ParsedConfig, Result};
 use kleya_ipc::HostBinding;
 use node_core::RunCredentialsId;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +27,8 @@ pub(crate) fn secrets_named(
     Named::read(presets, space, cfg).map(Some)
 }
 
-/// Ask for the secrets of `what` on the Node `handle`, and get their values.
+/// Ask for the secrets of `what` on the Node `handle`, unless they are approved, and get their
+/// values.
 ///
 /// A Node that waits for its first contact is paired before, because the question names the
 /// machine that gets them. `binding` is then the new one.
@@ -46,10 +47,7 @@ pub(crate) async fn secrets_for<'a>(
     let paired = Box::pin(node_session::paired(cfg, binding.clone()));
     *binding = wait_or_cancel(handle, cancel, paired).await?;
     let terms = Terms {
-        receiver: Receiver::Node {
-            handle,
-            host_id: &binding.host_id,
-        },
+        receiver: Receiver::node(handle, binding),
         purpose: Purpose::Command(what),
     };
     let consented = plan.ask(&terms, &mut AtTerminal { cancel }).await?;
@@ -83,12 +81,12 @@ pub(crate) async fn deliver(
 pub(crate) async fn ask_for_launch<'p, 'a>(
     plan: &'p Plan<'a>,
     args: &LaunchArgs,
-    name: &str,
+    (name, enrollment): (&str, Enrollment),
     cancel: &CancellationToken,
 ) -> Result<Consented<'p, 'a>> {
     assert!(!args.dry_run, "a dry run asks nothing");
     let terms = Terms {
-        receiver: Receiver::NewNode { name },
+        receiver: Receiver::NewNode { name, enrollment },
         purpose: Purpose::Command(programs_of_launch(args)),
     };
     plan.ask(&terms, &mut AtTerminal { cancel }).await

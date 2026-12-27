@@ -24,7 +24,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Library (local)** | `kleya library check` | No | None |
 | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
-| **Stored secrets** | `kleya creds store\|remove\|status` | No | None |
+| **Stored secrets** | `kleya creds store\|remove\|approve\|status` | No | None |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |
 
 ---
