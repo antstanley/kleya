@@ -412,14 +412,14 @@ teardown of provider 'aws' in 111122223333/eu-west-1, as arn:aws:iam::1111222233
 
 | Option | What it does |
 |---|---|
-| `--delete-enrollment-key` | Schedules the deletion of the key in 30 days and deletes its alias. The key costs nothing from then on. A setup within the 30 days brings it back |
+| `--delete-enrollment-key` | Schedules the deletion of the key in 30 days and deletes its alias. The key costs nothing from then on. A setup within the 30 days brings it back. If there are several, it brings back the oldest, and the plan has the command for the others |
 | `--delete-space-bucket <NAME>` | Deletes the bucket for Spaces, if it is empty. This cannot be undone |
 
 Kleya never empties a bucket. If you need none of the Spaces in it any more, delete every object and every version in it with other tools, for example with [Empty in the S3 console](https://docs.aws.amazon.com/AmazonS3/latest/userguide/empty-bucket.html). A version stays for 14 days after its object was deleted, so a bucket that looks empty can still be refused. Once the bucket is gone, anybody can take its name. If Nodes of another region use the bucket too, first take that access from them there, as below.
 
 Kleya removes only what has its tags. Everything else of its name stays, and the plan names it. If somebody added a policy to the role, or uses the role in another instance profile, the plan has a `conflict` with the command that resolves it, and nothing is removed.
 
-**It was a mistake.** The command prints the setup that brings everything back, also if it stops part way. Only a deleted bucket comes back empty.
+**It was a mistake.** The command prints the setup that brings everything back, also if it stops part way. Its last lines say what that setup leaves out, such as access to a bucket that no longer exists. A deleted bucket comes back empty, and S3 can refuse its name for an hour or more.
 
 ### Take one access from the Nodes
 

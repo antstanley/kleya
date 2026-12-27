@@ -132,7 +132,7 @@ For `s3-bucket`:
 
 ### `still has Nodes of kleya` in a teardown (exit `2`)
 
-The region has a Node that is not terminated, also one that is stopped or shutting down, or a spot request that can start another one. Terminate each with the command from the message, and wait until `kleya list` shows it as `terminated`. For a spot request without an instance (`sir-…`), run `aws ec2 cancel-spot-instance-requests --region <region> --spot-instance-request-ids <id>`.
+The region has a Node that is not terminated, also one that is stopped or shutting down, or a spot request that can start another one. Terminate each with the command from the message, and wait until `kleya list` shows it as `terminated`. For a spot request (`sir-…`), run the `aws ec2 cancel-spot-instance-requests` command from the message with its ID. A persistent request can start another Node after its instance was terminated.
 
 If the message comes during a teardown, somebody launched a Node meanwhile. What was removed is gone, and that Node can lack its role.
 
@@ -140,7 +140,7 @@ If the message comes during a teardown, somebody launched a Node meanwhile. What
 
 Nothing was removed. The `conflict` line says why:
 
-- `somebody added the policy …`, `somebody attached the policy …` and `the instance profile … holds it too`: other people use the role. Ask them, and then run the command from the line.
+- `somebody added the policy …`, `somebody attached a managed policy …` and `the instance profile … holds it too`: other people use the role. Ask them, and then run the command from the line.
 - `it holds …, and kleya never empties a bucket`: see [Remove everything](aws-setup.md#remove-everything). Leave `--delete-space-bucket` out to remove the rest.
 - `a newer kleya made it`: run `kleya update`.
 

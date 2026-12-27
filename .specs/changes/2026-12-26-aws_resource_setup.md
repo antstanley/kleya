@@ -629,12 +629,12 @@ These were settled while S4 was built:
 
 - In a teardown, a resource without kleya's tags is `keep` and not `conflict`. A conflict would block the removal of the rest, and the way out that a setup offers, to add the tags, would delete a resource of somebody else. A newer version stays a `conflict`. A bucket that `--delete-space-bucket` names and that is not kleya's is one too.
 - An inline policy of others on the role is a `conflict`, as an attached managed one is. So is a `kleya-space-…` policy whose text no longer gives the access that its name stands for.
-- A spot request that can still start a Node stops a teardown as a Node does. This needs `ec2:DescribeSpotInstanceRequests`, which the launch policy has already.
+- A spot request that can still start a Node stops a teardown as a Node does, also a persistent one whose instance is terminated. This needs `ec2:DescribeSpotInstanceRequests`, which the launch policy has already.
 - Each step asks for Nodes again, and not only the plan.
 - `--delete-space-bucket` with any other name than that of the setup is `config-invalid`.
 - A key with the tags that is not of the kind that a setup makes is kept.
 - `kleya` refuses a plan with actions of the other direction.
-- `teardown` prints the setup that brings everything back.
+- `teardown` prints the setup that brings everything back. It leaves out and names what a setup would refuse, which is access to a bucket that does not exist. It is printed also if the answer to a first step was lost.
 - `iam:ListAttachedRolePolicies` and `iam:ListInstanceProfilesForRole` are needed for a teardown only.
 
 ### Tests
@@ -666,7 +666,7 @@ These were settled while S4 was built:
 - The operator who runs `setup` may create IAM roles. Where that is not allowed, an administrator runs it, or creates the resources and gives the two ARNs.
 - `SHA256SUMS` is an asset of the GitHub release, and the same file as on `dl.kleya.dev`. It lists the raw Linux executables, as the release workflow writes it today.
 - No other program uses the names `kleya-*` in the account.
-- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Another project [reports](https://github.com/superdurable/dex/pull/864) `404` from S3 with the same kind of condition. Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
+- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". It was checked on 2026-12-27 with the role of a real Node, whose condition is `StringLike` with `kleya` and `kleya/*`: `GetObject` and `HeadObject` of a missing object below `kleya/` answer `NoSuchKey` and `404`, and outside the prefix `403`. The policy therefore needs no `StringLikeIfExists`. [The live run](../../docs/e2e-aws.md#storage-for-spaces) repeats the check.
 - `BLAKE3` of an account ID is not secret. The bucket name lets someone who already guesses the account confirm it, which AWS does not treat as a secret either.
 
 **Decisions**
