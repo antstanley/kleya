@@ -68,7 +68,7 @@ A record can hold an error of any length and content, so `<why>`, `<stage>` and 
 
 A request takes its packet when `Start` arrives, after the checks for replay and readiness, so a repeated operation ID takes nothing. The packet is then gone, whatever becomes of the program. If there is none under the identifier, the request fails with `credentials of this run are gone` once its streams are open, and starts nothing. A packet that no request has named after `RUN_CREDENTIALS_SECONDS` is wiped.
 
-Processes of the same user on the Node can reach the control socket too. They can add a packet, and so fill all places until those are wiped, but not read or replace one. `kleya-noded` never learns the name under which the operator keeps a secret, and logs neither an identifier nor a value.
+Processes of the same user on the Node can reach the control socket too. They can add a packet, and so fill all places until those are wiped, but no request reads or replaces one. This is no boundary between programs of that user: one that ends `kleya-noded` and takes over its socket gets the packets that are sent from then on, as it could also read them from the program that they are for. `kleya-noded` never learns the name under which the operator keeps a secret, and logs neither an identifier nor a value.
 
 ---
 

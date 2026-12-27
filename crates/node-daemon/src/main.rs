@@ -150,6 +150,21 @@ fn print_revision() {
     println!("{LOCAL_REVISION}");
 }
 
+/// Keep out what comes from the parent and keep in what is secret, and start the log. Comes before
+/// the async runtime is built.
+fn seal_process() -> kleya_core::Result<()> {
+    kleya_ipc::close_inherited_fds();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_writer(log_writer)
+        .log_internal_errors(false)
+        .with_env_filter(filter)
+        .json()
+        .init();
+    // Secrets wait here for their run, and the programs of other runs have the same user.
+    kleya_ipc::hide_memory()
+}
+
 fn main() -> std::process::ExitCode {
     escape_panics(log_writer);
     let cli = Cli::parse();
@@ -167,18 +182,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
 
-    // Close inherited fds above stderr before building the async runtime.
-    kleya_ipc::close_inherited_fds();
-
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_writer(log_writer)
-        .log_internal_errors(false)
-        .with_env_filter(filter)
-        .json()
-        .init();
-    // Secrets wait here for their run, and the programs of other runs have the same user.
-    if let Err(err) = kleya_ipc::hide_memory() {
+    if let Err(err) = seal_process() {
         tracing::error!(error = %err, "cannot hide the memory of kleya-noded");
         return std::process::ExitCode::FAILURE;
     }

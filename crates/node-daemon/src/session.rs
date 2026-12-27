@@ -620,6 +620,22 @@ async fn receive_job(
     Ok(JobInput { document, script })
 }
 
+async fn execute_configure(
+    ctx: &SessionContext,
+    streams: &mut SessionStreams,
+    document: &Payload,
+    op_id: &str,
+) -> Result<NodeFrame> {
+    let bytes = streams
+        .receive_payload(StreamRole::Machine, document)
+        .await?;
+    ctx.mark_begun(op_id)?;
+    let memory = RemoteMachine::parse(&bytes)?.memory;
+    ctx.programs.check_limit(memory)?;
+    with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
+    Ok(NodeFrame::finished(0))
+}
+
 async fn execute(
     ctx: &SessionContext,
     control: &mut ControlChannel,
@@ -633,14 +649,7 @@ async fn execute(
     } = operation;
     match request {
         NodeRequest::Configure { document } => {
-            let bytes = streams
-                .receive_payload(StreamRole::Machine, &document)
-                .await?;
-            ctx.mark_begun(op_id)?;
-            let memory = RemoteMachine::parse(&bytes)?.memory;
-            ctx.programs.check_limit(memory)?;
-            with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
-            Ok(NodeFrame::finished(0))
+            execute_configure(ctx, streams, &document, op_id).await
         }
         NodeRequest::Apply {
             document,
@@ -652,35 +661,8 @@ async fn execute(
             let secrets = secrets?;
             execute_job(ctx, control, streams, input, memory, secrets, op_id).await
         }
-        NodeRequest::Run {
-            argv,
-            pty,
-            term,
-            zstd,
-            memory,
-            ..
-        } => {
-            let start = ProgramStart {
-                argv: argv.into_vec(),
-                pty,
-                term,
-                zstd,
-                memory,
-                secrets,
-            };
-            execute_program(ctx, control, streams, start, op_id).await
-        }
-        NodeRequest::Shell {
-            size, term, memory, ..
-        } => {
-            let start = ProgramStart {
-                argv: vec![resolve_login_shell(), "-l".into()],
-                pty: Some(size),
-                term,
-                zstd: false,
-                memory,
-                secrets,
-            };
+        NodeRequest::Run { .. } | NodeRequest::Shell { .. } => {
+            let start = ProgramStart::of(request, secrets)?;
             execute_program(ctx, control, streams, start, op_id).await
         }
         NodeRequest::Terminal { argv, .. } => {
@@ -741,6 +723,40 @@ struct ProgramStart {
     zstd: bool,
     memory: Option<MemorySize>,
     secrets: Result<Secrets>,
+}
+
+impl ProgramStart {
+    /// The program of a `Run`, or the login shell of a `Shell`.
+    fn of(request: NodeRequest, secrets: Result<Secrets>) -> Result<Self> {
+        match request {
+            NodeRequest::Run {
+                argv,
+                pty,
+                term,
+                zstd,
+                memory,
+                ..
+            } => Ok(Self {
+                argv: argv.into_vec(),
+                pty,
+                term,
+                zstd,
+                memory,
+                secrets,
+            }),
+            NodeRequest::Shell {
+                size, term, memory, ..
+            } => Ok(Self {
+                argv: vec![resolve_login_shell(), "-l".into()],
+                pty: Some(size),
+                term,
+                zstd: false,
+                memory,
+                secrets,
+            }),
+            _ => Err(protocol()),
+        }
+    }
 }
 
 async fn execute_program(

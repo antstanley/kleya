@@ -491,6 +491,19 @@ fn spawn_pty(settings: &Settings, program: &Program, size: TerminalSize) -> Resu
     })
 }
 
+/// Wait until `pid` ends, and return its status as a shell gives it.
+fn wait_for_exit(pid: nix::unistd::Pid) -> Result<i32> {
+    use nix::sys::wait::{waitpid, WaitStatus};
+    loop {
+        match waitpid(pid, None) {
+            Ok(WaitStatus::Exited(_, status)) => return Ok(status),
+            Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as i32),
+            Err(nix::errno::Errno::EINTR) | Ok(_) => (),
+            Err(e) => return Err(kleya_core::Error::from(io::Error::from(e))),
+        }
+    }
+}
+
 /// Supervise one PTY-mode child process over bridged `OUTPUT` and `INPUT` streams,
 /// handling `NodeFrame::Resize` and `Cancel`.
 ///
@@ -526,16 +539,8 @@ where
 
     let pid = group.0.ok_or_else(protocol)?;
     let wait = tokio::task::spawn_blocking(move || {
-        use nix::sys::wait::{waitpid, WaitStatus};
         let _child = child;
-        loop {
-            match waitpid(pid, None) {
-                Ok(WaitStatus::Exited(_, status)) => return Ok(status),
-                Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as i32),
-                Err(nix::errno::Errno::EINTR) | Ok(_) => (),
-                Err(e) => return Err(kleya_core::Error::from(io::Error::from(e))),
-            }
-        }
+        wait_for_exit(pid)
     });
 
     let reader = master.try_clone_reader().map_err(channel_error)?;

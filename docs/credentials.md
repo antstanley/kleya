@@ -150,7 +150,7 @@ Send them to node 'dev' (i-0123456789abcdef0) for one program? [y/N]
 
 The program inherits the variable, with everything that it starts, and every other program of the same user on the Node can read it from the running process. That holds for one program as for all programs in a Space, and also for what goes on running after your session has ended. They can store it or send it on. Files in the directory where the program runs count too: an `.npmrc` in a repository decides which registry gets your token. Kleya cannot take a secret back. If you do not trust a Node any more, **end the secret at its issuer** and store a new one. `kleya node revoke`, `kleya space revoke` and `kleya terminate` name the secrets that the Node got.
 
-Kleya puts a value into no command line, log, error message or file on a Node. `kleya-noded` holds it in memory until the program starts, for at most a minute. On Linux no program of the same user can read the memory of `kleyad` and `kleya-noded`, and they write no core dump. macOS has no such protection.
+Kleya puts a value into no command line, log, error message or file on a Node. `kleya-noded` holds it in memory until the program starts, or the last step of a job, and wipes it after a minute if no program asks for it. On Linux no program of the same user can read the memory of `kleyad` and `kleya-noded`, and they write no core dump. macOS has no such protection.
 
 ### Which Nodes got a secret
 

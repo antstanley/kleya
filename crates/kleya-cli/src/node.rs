@@ -10,7 +10,7 @@ use crate::{
     cap::map_core_error,
     clap_args::{
         Cli, ConnectArgs, EnrollmentArg, LaunchArgs, LeaseModeArg, ListArgs, Market, NodeCommand,
-        NodeKindArg, ProviderCommand,
+        NodeKindArg, ProgramSecrets, ProviderCommand, SessionLimit,
     },
     envelope::{print_json_list, ProviderPluginStatus},
     interrupt::{give_way, told_apart, wait_or_cancel},
@@ -49,6 +49,7 @@ use node_core::{
     AdapterResult, NodeFrame, NodeLaunchSpec, NodeRequest, Payload, ProviderNode, ProviderNodeId,
     RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
 };
+use space_core::model::SiteLabel;
 use std::{
     fs::{self, File, OpenOptions},
     future::Future,
@@ -334,15 +335,6 @@ pub async fn run_launch(
     let controller = launch_controller(cfg, args.dry_run, waits);
     let controller = wait_or_cancel(&name, cancel, controller).await?;
 
-    let mut enabled_capabilities: Vec<String> = cfg
-        .enabled_capabilities
-        .iter()
-        .map(|c| c.as_str().to_owned())
-        .collect();
-    if args.space.is_some() && !enabled_capabilities.iter().any(|c| c == "spaces") {
-        enabled_capabilities.push("spaces".into());
-    }
-
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let delivery_key = if enrollment == Enrollment::Secret {
         let (_scope, key) = client.enrollment_preflight(pcfg.clone(), cancel).await?;
@@ -363,7 +355,7 @@ pub async fn run_launch(
             Market::OnDemand => MarketKind::OnDemand,
         }),
         disk_gib: args.disk,
-        enabled_capabilities,
+        enabled_capabilities: capabilities_of(cfg, args.space.is_some()),
         release_artifacts,
         dry_run: args.dry_run,
         provider_config: pcfg.clone(),
@@ -425,16 +417,7 @@ pub async fn run_launch(
         since: started,
     };
     if enrollment == Enrollment::Fingerprint {
-        let handle = started.handle;
-        // The hints are shown whether or not anybody reads this.
-        let shown = started.say("running");
-        output::hint(
-            "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
-        );
-        output::hint(format_args!(
-            "  kleya node enroll {handle} --fingerprint <64-HEX>"
-        ));
-        shown?;
+        started.say_how_to_enroll()?;
         return Ok(0);
     }
     if args.no_wait_bootstrap {
@@ -455,6 +438,16 @@ pub async fn run_launch(
     finish_launch_bootstrap(args, cfg, &store, pending, pcfg, &started, &setup, cancel)
         .await
         .map_err(|e| map_launch_wait_cancel(told_apart(e, &host_id, cancel), &host_id))
+}
+
+/// The capabilities of a new Node: those of the configuration, and `spaces` if it gets a Space.
+fn capabilities_of(cfg: &ParsedConfig, with_space: bool) -> Vec<String> {
+    let configured = cfg.enabled_capabilities.iter();
+    let mut names: Vec<String> = configured.map(|c| c.as_str().to_owned()).collect();
+    if with_space && !names.iter().any(|name| name == "spaces") {
+        names.push("spaces".into());
+    }
+    names
 }
 
 /// The endpoint of this host, whose `kleyad` a launch needs if it `waits` for its Node.
@@ -494,6 +487,19 @@ impl Started<'_> {
     fn say(&self, state: &str) -> Result<()> {
         let (id, name) = (&self.node.node_id, self.handle);
         output::line(format_args!("{state}: id={id} name={name}"))
+    }
+
+    fn say_how_to_enroll(&self) -> Result<()> {
+        // The hints are shown whether or not anybody reads this.
+        let shown = self.say("running");
+        output::hint(
+            "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
+        );
+        output::hint(format_args!(
+            "  kleya node enroll {} --fingerprint <64-HEX>",
+            self.handle
+        ));
+        shown
     }
 
     fn say_how_to_connect(&self) -> Result<()> {
@@ -626,6 +632,120 @@ pub async fn run_connect(
     Ok(end.of_shell())
 }
 
+/// What every command has from its start.
+#[derive(Clone, Copy)]
+struct Caller<'a> {
+    cli: &'a Cli,
+    cfg: &'a ParsedConfig,
+    cancel: &'a CancellationToken,
+}
+
+impl Caller<'_> {
+    async fn resolve(self, handle: &str) -> Result<HostBinding> {
+        resolve_for_session(handle, self.cli, self.cfg, self.cancel).await
+    }
+}
+
+/// Dispatch `kleya node apply HANDLE FILE`.
+async fn run_apply(
+    caller: Caller<'_>,
+    handle: &str,
+    file: &Path,
+    limit: SessionLimit,
+    secrets: &ProgramSecrets,
+) -> Result<i32> {
+    let Caller { cfg, cancel, .. } = caller;
+    let (job_bytes, script_bytes) = load_job_bundle(file)?;
+    let named = secrets_named(&secrets.presets, None, cfg)?;
+    let mut binding = caller.resolve(handle).await?;
+    let node = (handle, &mut binding);
+    let secrets = secrets_for(named.as_ref(), cfg, node, "one job", cancel).await?;
+    let job = (job_bytes.as_slice(), script_bytes.as_deref());
+    let apply = run_node_apply(cfg, &binding, job, limit.memory, secrets);
+    wait_or_cancel(handle, cancel, apply).await?.of_command()
+}
+
+/// Dispatch `kleya node exec HANDLE -- ARGV...`.
+async fn run_exec(
+    caller: Caller<'_>,
+    handle: &str,
+    mode: RunMode,
+    secrets: &ProgramSecrets,
+    argv: Vec<String>,
+) -> Result<i32> {
+    let Caller { cfg, cancel, .. } = caller;
+    let argv = RemoteArgv::new(argv)?;
+    let named = secrets_named(&secrets.presets, None, cfg)?;
+    let mut binding = caller.resolve(handle).await?;
+    let node = (handle, &mut binding);
+    let secrets = secrets_for(named.as_ref(), cfg, node, "one program", cancel).await?;
+    let run = run_node_exec(cfg, &binding, argv, mode, secrets);
+    wait_or_cancel(handle, cancel, run).await?.of_command()
+}
+
+/// Where a harness starts: in the home directory, or in a workspace of `space`.
+struct Place {
+    space: Option<String>,
+    ws: Option<String>,
+    shared_write: bool,
+    site: Option<SiteLabel>,
+}
+
+/// Dispatch `kleya node harness HANDLE -- ARGV...`.
+async fn run_harness(
+    caller: Caller<'_>,
+    handle: &str,
+    mode: RunMode,
+    secrets: &ProgramSecrets,
+    place: Place,
+    argv: &[String],
+) -> Result<i32> {
+    let Caller { cfg, cancel, .. } = caller;
+    let (space, ws) = (place.space.as_deref(), place.ws.as_deref());
+    let command_line = |own: &[String]| match space {
+        Some(space) => space::enter::remote_argv(space, ws, own, argv),
+        None => RemoteArgv::new(argv.to_vec()),
+    };
+    command_line(&[])?;
+    let named = secrets_named(&secrets.presets, space, cfg)?;
+    let mut binding = caller.resolve(handle).await?;
+    let node = (handle, &mut binding);
+    let secrets = secrets_for(named.as_ref(), cfg, node, "one program", cancel).await?;
+    let argv = command_line(&secrets.as_ref().map_or_else(Vec::new, ForRun::variables))?;
+    if let Some(space) = space {
+        let scope = Scope::to_enter(ws, place.shared_write)?;
+        let options = AttachOptions::to_enter(scope, place.site);
+        let entered = space::enter_on_node(cfg, space, (handle, &binding), &options, cancel).await;
+        entered.map_err(|e| told_apart(e, handle, cancel))?;
+    }
+    let run = run_node_exec(cfg, &binding, argv, mode, secrets);
+    wait_or_cancel(handle, cancel, run).await?.of_command()
+}
+
+/// Dispatch `kleya node terminal HANDLE -- ARGV...`.
+async fn run_terminal(
+    caller: Caller<'_>,
+    handle: &str,
+    local_adapter: Option<&Path>,
+    secrets: &ProgramSecrets,
+    argv: Vec<String>,
+) -> Result<i32> {
+    let Caller { cfg, cancel, .. } = caller;
+    let argv = RemoteArgv::new(argv)?;
+    let named = secrets_named(&secrets.presets, None, cfg)?;
+    let mut binding = caller.resolve(handle).await?;
+    if let Some(adapter) = local_adapter {
+        // The command in that terminal asks and sends. This one finds a missing one first.
+        named.as_ref().map(Named::plan).transpose()?;
+        let create = run_local_terminal_adapter(adapter, &binding, &secrets.presets, &argv);
+        return wait_or_cancel(handle, cancel, create).await;
+    }
+    let node = (handle, &mut binding);
+    let secrets = secrets_for(named.as_ref(), cfg, node, "one program", cancel).await?;
+    let create = run_remote_terminal(cfg, &binding, argv, secrets);
+    wait_or_cancel(handle, cancel, create).await
+}
+
 /// Dispatch `kleya node <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn run_node(
@@ -634,6 +754,7 @@ pub async fn run_node(
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
+    let caller = Caller { cli, cfg, cancel };
     match action {
         NodeCommand::Provider { action } => run_provider(action, cfg, cancel).await,
         NodeCommand::Enroll {
@@ -666,16 +787,7 @@ pub async fn run_node(
             file,
             limit,
             secrets,
-        } => {
-            let (job_bytes, script_bytes) = load_job_bundle(&file)?;
-            let named = secrets_named(&secrets.presets, None, cfg)?;
-            let mut binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
-            let node = (handle.as_str(), &mut binding);
-            let secrets = secrets_for(named.as_ref(), cfg, node, "one job", cancel).await?;
-            let job = (job_bytes.as_slice(), script_bytes.as_deref());
-            let apply = run_node_apply(cfg, &binding, job, limit.memory, secrets);
-            wait_or_cancel(&handle, cancel, apply).await?.of_command()
-        }
+        } => run_apply(caller, &handle, &file, limit, &secrets).await,
         NodeCommand::Exec {
             handle,
             limit,
@@ -683,78 +795,43 @@ pub async fn run_node(
             ignore_readiness,
             argv,
         } => {
-            let argv = RemoteArgv::new(argv)?;
-            let named = secrets_named(&secrets.presets, None, cfg)?;
-            let mut binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
-            let node = (handle.as_str(), &mut binding);
-            let secrets = secrets_for(named.as_ref(), cfg, node, "one program", cancel).await?;
             let mode = RunMode {
                 ignore_readiness,
                 memory: limit.memory,
                 ..RunMode::default()
             };
-            let run = run_node_exec(cfg, &binding, argv, mode, secrets);
-            wait_or_cancel(&handle, cancel, run).await?.of_command()
+            run_exec(caller, &handle, mode, &secrets, argv).await
         }
         NodeCommand::Harness {
             handle,
             pty,
             limit,
             secrets,
-            space: space_opt,
+            space,
             ws,
             shared_write,
             site,
             argv,
         } => {
-            let command_line = |own: &[String]| match space_opt.as_deref() {
-                Some(space) => space::enter::remote_argv(space, ws.as_deref(), own, &argv),
-                None => RemoteArgv::new(argv.clone()),
-            };
-            command_line(&[])?;
-            let named = secrets_named(&secrets.presets, space_opt.as_deref(), cfg)?;
-            let mut binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
-            let node = (handle.as_str(), &mut binding);
-            let secrets = secrets_for(named.as_ref(), cfg, node, "one program", cancel).await?;
-            let argv = command_line(&secrets.as_ref().map_or_else(Vec::new, ForRun::variables))?;
-            if let Some(space_name) = space_opt.as_deref() {
-                let scope = Scope::to_enter(ws.as_deref(), shared_write)?;
-                let options = AttachOptions::to_enter(scope, site);
-                let node = (handle.as_str(), &binding);
-                let entered = space::enter_on_node(cfg, space_name, node, &options, cancel).await;
-                entered.map_err(|e| told_apart(e, &handle, cancel))?;
-            }
             let mode = RunMode {
                 pty,
                 memory: limit.memory,
                 ..RunMode::default()
             };
-            let run = run_node_exec(cfg, &binding, argv, mode, secrets);
-            wait_or_cancel(&handle, cancel, run).await?.of_command()
+            let place = Place {
+                space,
+                ws,
+                shared_write,
+                site,
+            };
+            run_harness(caller, &handle, mode, &secrets, place, &argv).await
         }
         NodeCommand::Terminal {
             handle,
             local_adapter,
             secrets,
             argv,
-        } => {
-            let argv = RemoteArgv::new(argv)?;
-            let named = secrets_named(&secrets.presets, None, cfg)?;
-            let mut binding = resolve_for_session(&handle, cli, cfg, cancel).await?;
-            if let Some(adapter_path) = local_adapter {
-                // The command in that terminal asks and sends. This one finds a missing one first.
-                named.as_ref().map(Named::plan).transpose()?;
-                let presets = &secrets.presets;
-                let create = run_local_terminal_adapter(&adapter_path, &binding, presets, &argv);
-                wait_or_cancel(&handle, cancel, create).await
-            } else {
-                let node = (handle.as_str(), &mut binding);
-                let what = "one program";
-                let secrets = secrets_for(named.as_ref(), cfg, node, what, cancel).await?;
-                let create = run_remote_terminal(cfg, &binding, argv, secrets);
-                wait_or_cancel(&handle, cancel, create).await
-            }
-        }
+        } => run_terminal(caller, &handle, local_adapter.as_deref(), &secrets, argv).await,
         NodeCommand::Copy {
             handle,
             source,
@@ -2024,7 +2101,6 @@ fn terminal_dimensions() -> Result<TerminalSize> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::clap_args::ProgramSecrets;
     use crate::exit_code::code_for;
     use rustix::process::{getpid, kill_process, Signal};
 

@@ -72,9 +72,10 @@ pub fn forbid_core_dumps() -> Result<()> {
 /// Keep other programs of the same user from reading the memory of this process, and the memory
 /// out of core dumps.
 ///
-/// Programs that this process starts are not affected, unlike with [`forbid_core_dumps`]. Call
-/// after [`close_inherited_fds`], because `/proc/self/fd` cannot be listed any more. Only Linux
-/// has this; elsewhere nothing changes.
+/// Programs that this process starts are not affected, unlike with [`forbid_core_dumps`]. Its own
+/// files in `/proc` belong to root from now on. It can still use `/proc/self/fd` and
+/// `/proc/self/exe` and read what everybody may read, but not `/proc/self/environ`, and write
+/// nothing there. Only Linux has this; elsewhere nothing changes.
 #[allow(clippy::unnecessary_wraps, clippy::missing_const_for_fn)] // On macOS.
 pub fn hide_memory() -> Result<()> {
     #[cfg(target_os = "linux")]

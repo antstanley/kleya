@@ -5,46 +5,69 @@ use std::{
     fs,
     io::Read as _,
     os::unix::fs::DirBuilderExt as _,
+    path::Path,
     process::{Command, Stdio},
 };
+
+/// `kleyad serve` on the loopback interface, with private directories below `home`.
+fn serve(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kleyad"));
+    command.args(["serve", "--loopback-only"]);
+    for (flag, name) in [("--state-dir", "state"), ("--run-dir", "run")] {
+        let dir = home.join(name);
+        let made = fs::DirBuilder::new().mode(0o700).create(&dir);
+        made.unwrap();
+        command.arg(flag).arg(dir);
+    }
+    command
+        .env_clear()
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Secrets for the programs of a Node pass through `kleyad`, and those programs have its user.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_process_of_the_same_user_cannot_read_the_memory_of_kleyad() {
+    use std::{io::ErrorKind, os::unix::fs::MetadataExt as _, time::Duration};
+
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    if fs::metadata(tmp.path()).unwrap().uid() == 0 {
+        return; // Root may read everything.
+    }
+    let mut child = serve(tmp.path()).spawn().unwrap();
+    let socket = tmp.path().join("run/kleyad.sock");
+    let proc = Path::new("/proc").join(child.id().to_string());
+    let mut waits = 0;
+    while !socket.exists() && waits < 1_000 && child.try_wait().unwrap().is_none() {
+        waits += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let opened = ["mem", "maps", "environ"].map(|file| fs::File::open(proc.join(file)));
+    let serves = socket.exists() && child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(serves, "kleyad did not serve");
+    for outcome in opened {
+        assert_eq!(outcome.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+    // This process is an ordinary one, so the refusal is not a rule of the host.
+    assert!(fs::File::open("/proc/self/environ").is_ok());
+}
 
 #[test]
 fn kleyad_serve_closes_inherited_descriptors_above_stderr() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
-    let state_dir = tmp.path().join("state");
-    let run_dir = tmp.path().join("run");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&state_dir)
-        .unwrap();
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&run_dir)
-        .unwrap();
 
     // Hold the state lock so kleyad starts, closes inherited fds, and exits cleanly
     // without touching any external network.
     let (mut reader, writer) = std::io::pipe().unwrap();
     fcntl(&writer, FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kleyad"))
-        .args([
-            "serve",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--run-dir",
-            run_dir.to_str().unwrap(),
-            "--loopback-only",
-        ])
-        .env_clear()
-        .env("HOME", tmp.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = serve(tmp.path()).spawn().unwrap();
     drop(writer);
 
     // EOF arrives immediately once kleyad closes inherited fds above stderr, even while

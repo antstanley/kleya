@@ -117,6 +117,8 @@ impl<'a> LaunchSecrets<'a> {
 
 /// The commands that do what a launch has left out.
 fn commands_for_rest(args: &LaunchArgs, handle: &str, with_job: bool) -> Vec<String> {
+    // A new Node can have any name, and the operator copies these into a shell.
+    let handle = quoted(handle);
     let mut presets = String::new();
     for preset in &args.secrets.presets {
         presets.push_str(" --preset ");
@@ -168,6 +170,8 @@ mod tests {
             [apply, connect.clone()]
         );
         assert_eq!(commands_for_rest(&both, "dev", false), [connect]);
+        let odd = format!("kleya connect 'dev; x' {PRESETS}");
+        assert_eq!(commands_for_rest(&both, "dev; x", false), [odd]);
 
         let job = launch("--remote-job job.json");
         assert_eq!(programs_of_launch(&job), "its job");
