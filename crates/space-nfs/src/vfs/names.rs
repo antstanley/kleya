@@ -150,8 +150,9 @@ impl SpaceVfs {
     /// The paths in `shared/` that the store no longer has after a request, and that it gets by
     /// it.
     ///
-    /// A new file under the name of an attribute file is one until something else is written to
-    /// it. It then goes to the store as a new file does that was created without asking.
+    /// A new file under the name of an attribute file is not asked for, because macOS makes one for
+    /// almost every file. If it does not become one, it goes to the store as a new file does that
+    /// was created without asking.
     fn stored_paths(&self, call: &NameCall) -> (Option<String>, Option<String>) {
         let ino = |at: &NameAt| {
             let entries = self.store.get_dirents(at.dir).ok()?;

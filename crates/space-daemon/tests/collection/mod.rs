@@ -1035,6 +1035,14 @@ impl Host {
         write_in(&vfs, directory, name, bytes).await.unwrap();
     }
 
+    /// Write `bytes` over the beginning of a file that is there, which is never empty meanwhile.
+    async fn overwrite(&self, path: &str, bytes: &[u8]) {
+        let vfs = self.daemon().daemon().vfs().await.unwrap();
+        let file = vfs.lookup_rel_path(&format!("ws/{path}")).unwrap();
+        let written = vfs.write(file.unwrap(), 0, bytes).await;
+        assert!(written.is_ok(), "{path}: {written:?}");
+    }
+
     async fn read(&self, path: &str) -> Option<Vec<u8>> {
         let vfs = self.daemon().daemon().vfs().await?;
         let inode = if_open(&vfs, vfs.lookup_rel_path(&format!("ws/{path}")))??;

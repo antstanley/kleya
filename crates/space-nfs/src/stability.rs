@@ -11,7 +11,9 @@
 //! The client makes one for almost every file, and what is in it stays on this host. A power
 //! failure can take the last attributes, but no file or name of anything else: changes are lost
 //! from the end, and a call that makes something else of such a file keeps the full promise, which
-//! covers all changes before it.
+//! covers all changes before it. The client creates the file empty and writes to it afterwards, so
+//! an empty file with such a name is treated the same, although it can be one of the user. Its
+//! `COMMIT` keeps the full promise.
 //!
 //! A client keeps what it wrote with `UNSTABLE` until a `COMMIT` returns the same write verifier
 //! as the `WRITE`. The verifier changes with each server, so a client that outlives the server
@@ -34,18 +36,11 @@ pub(crate) enum Touched {
     Nothing,
     /// Only attribute files of macOS, which were such files before as well, or did not exist.
     Attributes,
+    /// Besides these only empty files that can become one. Each counts as a file of the user, but
+    /// macOS makes every attribute file in this way, so nobody waits for the disk.
+    Unwritten,
     /// Something of the user.
     Other,
-}
-
-impl Touched {
-    pub(crate) const fn by(is_only_attributes: bool) -> Self {
-        if is_only_attributes {
-            Self::Attributes
-        } else {
-            Self::Other
-        }
-    }
 }
 
 tokio::task_local! {
@@ -107,7 +102,7 @@ impl Promise {
     pub(crate) fn after(self, touched: Touched) -> Self {
         match (self, touched) {
             // The disk must not fall far behind for these either.
-            (Self::Durable, Touched::Attributes) => Self::Later,
+            (Self::Durable, Touched::Attributes | Touched::Unwritten) => Self::Later,
             _ => self,
         }
     }

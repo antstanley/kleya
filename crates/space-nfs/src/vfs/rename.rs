@@ -213,13 +213,12 @@ impl SpaceVfs {
         (from_name, to_name): (&str, &str),
     ) -> space_core::Result<Touched> {
         let replaced = existing.map(|ino| tx.inode(ino)).transpose()?.flatten();
-        let is_only_attributes = tx.is_attribute_file(from_name, moved)?
-            && tx.is_attribute_file(to_name, moved)?
-            && match &replaced {
-                Some(replaced) => tx.is_attribute_file(to_name, replaced)?,
-                None => true,
-            };
-        Ok(Touched::by(is_only_attributes))
+        let mut touched = Self::touched_as(tx, from_name, moved)?;
+        touched = touched.max(Self::touched_as(tx, to_name, moved)?);
+        if let Some(replaced) = &replaced {
+            touched = touched.max(Self::touched_as(tx, to_name, replaced)?);
+        }
+        Ok(touched)
     }
 
     /// Take the name of the object `existing` at `rel_path`, if there is one, for `moved`.

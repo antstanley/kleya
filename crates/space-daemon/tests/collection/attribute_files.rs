@@ -75,19 +75,24 @@ async fn a_workspace_is_stored_without_the_attributes_of_its_files() {
     host.flush().await.unwrap();
     let expected = files(&[
         ("a", b"content"),
+        ("._empty", b""),
         ("._mine", b"mine"),
         ("._dir/b", b"content"),
     ]);
     assert_eq!(lab.committed_files().await, Ok(expected.clone()));
 
+    // A new one is empty first, and the next flush finds nothing to store.
+    host.write("agent-1/._new", &attributes(1)).await;
+    host.flush().await.unwrap();
+    assert_eq!(lab.committed_files().await, Ok(expected.clone()));
     // They are still there, and changing them is no edit.
     assert_eq!(host.state().await, Some(WorkspaceFlushState::Clean));
-    host.write("agent-1/._a", &attributes(1)).await;
-    host.write("agent-1/._new", &attributes(1)).await;
+    host.overwrite("agent-1/._a", &attributes(1)).await;
     host.rename("agent-1/._new", "agent-1/._newer").await;
     host.remove("agent-1/._newer").await;
     assert_eq!(host.state().await, Some(WorkspaceFlushState::Clean));
     assert_eq!(host.read("agent-1/._a").await, Some(attributes(1)));
+    // It is empty for a moment, and an empty file is one of the user.
     host.write("agent-1/._a", b"mine now").await;
     assert_eq!(host.state().await, Some(WorkspaceFlushState::Pending));
     host.flush().await.unwrap();

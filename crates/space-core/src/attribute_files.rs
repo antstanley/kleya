@@ -21,10 +21,12 @@ pub fn is_attribute_name(name: &str) -> bool {
 /// Whether a regular file is an attribute file of macOS. `head` is the beginning of its content,
 /// which is shorter than [`ATTRIBUTE_HEAD_BYTES`] only if the file is.
 ///
-/// An empty one is, because the client creates the file before it writes to it.
+/// An empty one is not. The client creates the file before it writes to it, but a user can have made
+/// it as well, and nothing of theirs may be taken for an attribute file. For the same reason, one
+/// whose content cannot be read counts as a file of the user.
 #[must_use]
 pub fn is_attribute_file(name: &str, head: &[u8]) -> bool {
-    is_attribute_name(name) && (head.is_empty() || head.starts_with(&ATTRIBUTE_MAGIC))
+    is_attribute_name(name) && head.starts_with(&ATTRIBUTE_MAGIC)
 }
 
 #[cfg(test)]
@@ -38,11 +40,11 @@ mod tests {
             let has_name = matches!(name, "._x" | "._._x");
             assert_eq!(is_attribute_name(name), has_name, "{name}");
             for len in [0, 3, 4, 5] {
-                let is_whole = len == 0 || len >= ATTRIBUTE_HEAD_BYTES;
+                let is_whole = len >= ATTRIBUTE_HEAD_BYTES;
                 let with_magic = is_attribute_file(name, &whole[..len]);
                 assert_eq!(with_magic, has_name && is_whole, "{name} with {len} bytes");
-                let of_user = is_attribute_file(name, &b"mine!"[..len]);
-                assert_eq!(of_user, has_name && len == 0, "{name} with {len} bytes");
+                let of_user = !is_attribute_file(name, &b"mine!"[..len]);
+                assert!(of_user, "{name} with {len} bytes");
             }
         }
         // Each of the four bytes counts.

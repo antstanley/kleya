@@ -41,7 +41,7 @@ use crate::{
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     readahead::ReadAhead,
     siblings::Siblings,
-    stability::Touched,
+    stability::{note_touched, Touched},
     storage::{
         Contributed, EncryptedLocalStore, Room, StoreTx, StoredInode, ROOT_INO,
         VIRTUAL_ALLOWED_SIGNERS_INO,
@@ -1259,7 +1259,7 @@ impl SpaceVfs {
             tx.put_dirents(dir.ino, &entries)?;
             tx.put_inode(dir)?;
             step.note(&mut tx)?;
-            Ok(Touched::by(tx.is_attribute_file(name, new)?))
+            Self::touched_as(&tx, name, new)
         };
         let rel = self.rel_path_for(dir.ino, Some(name));
         let stored = store().and_then(|touched| self.commit_edit(tx, &[&rel], touched));
@@ -1496,7 +1496,7 @@ impl SpaceVfs {
                     self.commit_edit(tx, &names, touched)
                 } else {
                     // The server waits for the disk if it has to, as after an edit.
-                    tx.commit_unsynced().map(drop)
+                    tx.commit_unsynced().map(|_| note_touched(touched))
                 }
             })
             .map_err(|err| (change_failed(&err), err_wcc))?;
@@ -2018,7 +2018,7 @@ impl SpaceVfs {
         if !self.may_remove(&child, &target_rel) {
             return Err((NfsStat3::RoFs, err_wcc));
         }
-        let touched = tx.is_attribute_file(name, &child).map(Touched::by);
+        let touched = Self::touched_as(&tx, name, &child);
         let touched = touched.map_err(|err| (change_failed(&err), err_wcc))?;
         entries.remove(name);
         tx.put_dirents(dir_ino, &entries)
@@ -2254,7 +2254,7 @@ impl SpaceVfs {
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         tx.put_inode(&dir)
             .and_then(|()| step.note(&mut tx))
-            .and_then(|()| tx.is_attribute_file(name, &target).map(Touched::by))
+            .and_then(|()| Self::touched_as(&tx, name, &target))
             .and_then(|touched| self.commit_edit(tx, &[&dest_rel], touched))
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         self.add_link(file_ino, dir_ino, name);

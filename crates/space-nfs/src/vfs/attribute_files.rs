@@ -2,11 +2,12 @@
 //!
 //! Attribute files stay on this host. A change of nothing else is no edit, and nobody has to wait
 //! until it is on the disk. It counts as one only if each name that it changes had an attribute
-//! file or nothing before, and has so afterwards.
+//! file or nothing before, and has so afterwards. An empty file is one of the user, until the
+//! client writes attributes to it.
 
 use super::SpaceVfs;
 use crate::{
-    proto::{FAttr3, NfsStat3},
+    proto::{FAttr3, FType3, NfsStat3},
     stability::{note_touched, Touched},
     storage::{StoreTx, StoredInode},
 };
@@ -22,6 +23,19 @@ pub(super) fn last_name(path: &str) -> &str {
 }
 
 impl SpaceVfs {
+    /// What a change of `inode` under `name` touches.
+    pub(super) fn touched_as(tx: &StoreTx<'_>, name: &str, inode: &StoredInode) -> Result<Touched> {
+        if tx.is_attribute_file(name, inode)? {
+            return Ok(Touched::Attributes);
+        }
+        let is_empty = inode.ftype == FType3::Reg && inode.size == 0;
+        Ok(if is_empty && is_attribute_name(name) {
+            Touched::Unwritten
+        } else {
+            Touched::Other
+        })
+    }
+
     /// What a change of the content or the attributes of `inode` touches. It shows under each of
     /// its `names`.
     pub(super) fn touches(
@@ -29,12 +43,11 @@ impl SpaceVfs {
         names: &[String],
         inode: &StoredInode,
     ) -> Result<Touched> {
+        let mut touched = Touched::Attributes;
         for name in names {
-            if !tx.is_attribute_file(last_name(name), inode)? {
-                return Ok(Touched::Other);
-            }
+            touched = touched.max(Self::touched_as(tx, last_name(name), inode)?);
         }
-        Ok(Touched::Attributes)
+        Ok(touched)
     }
 
     /// `NFSPROC3_COMMIT`. The server syncs the changes afterwards, unless the file is an attribute

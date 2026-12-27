@@ -708,22 +708,25 @@ async fn only_artifacts_that_were_renamed_into_place_leave_the_host() {
     a.follow().await;
     a.prints(list, all).await;
 
-    // A file in which macOS keeps attributes is there on every host, and is an artifact on none.
+    // A file in which macOS keeps attributes stays on its host. One of the user can have such a
+    // name, and an empty one is always the user's.
     b.sh(
         "cd artifacts; printf '\\000\\005\\026\\007\\000' > .attributes
-          mv .attributes ._done.txt; echo mine > .mine; mv .mine ._mine",
+          mv .attributes ._done.txt; echo mine > .mine; mv .mine ._mine
+          : > .empty; mv .empty ._empty",
     )
     .await;
     b.publish("agent-1").await;
     a.follow().await;
     a.prints(
         "ls -A artifacts/.ws/agent-1 | grep '^[.]_'",
-        "._done.txt\n._mine",
+        "._empty\n._mine",
     )
     .await;
     let mut listed = a.artifacts().await;
     listed.retain(|(key, _)| key.contains("._"));
-    assert_eq!(listed, [(".ws/agent-1/._mine".to_owned(), true)]);
+    let shown = [".ws/agent-1/._empty", ".ws/agent-1/._mine"];
+    assert_eq!(listed, shown.map(|key| (key.to_owned(), true)));
     a.stop().await;
     b.stop().await;
 }

@@ -153,17 +153,20 @@ async fn the_life_of_an_attribute_file_is_no_edit() {
         .chain(["repo/.git", "repo/.git/refs/heads"])
     {
         let (file, moved) = (format!("{dir}/._x"), format!("{dir}/._y"));
+        // Until the client writes to it, the new file can be one of the user.
         at.put(&file, &attributes()).await;
-        assert!(!at.takes_edit(), "{file}: created");
+        at.takes_edit();
         at.write(&file, 100, b"more").await;
+        at.write(&file, 0, &attributes()).await;
         at.resize(&file, 200).await;
         at.resize(&file, 8_192).await;
-        at.create(&file).await;
         assert!(!at.takes_edit(), "{file}: written again");
         at.rename(&file, &moved);
-        at.put(&file, &attributes()).await;
-        at.rename(&file, &moved);
         assert!(!at.takes_edit(), "{file}: renamed");
+        at.put(&file, &attributes()).await;
+        at.takes_edit();
+        at.rename(&file, &moved);
+        assert!(!at.takes_edit(), "{file}: renamed over another");
         at.link(&moved, &file);
         at.write(&file, 100, b"more").await;
         at.remove(&file).await;
@@ -183,7 +186,9 @@ async fn content_of_the_user_under_such_a_name_is_an_edit() {
     for dir in DIRS {
         let file = format!("{dir}/._x");
         at.create(&file).await;
-        assert!(!at.takes_edit(), "{file}: empty");
+        assert!(at.takes_edit(), "{file}: empty");
+        at.write(&file, 0, &ATTRIBUTE_MAGIC).await;
+        assert!(at.takes_edit(), "{file}: no longer empty");
         at.write(&file, 0, b"mine").await;
         assert!(at.takes_edit(), "{file}: content");
         at.write(&file, 0, &ATTRIBUTE_MAGIC).await;
@@ -195,10 +200,8 @@ async fn content_of_the_user_under_such_a_name_is_an_edit() {
         // Not from its beginning, so that it begins with zeros.
         at.write(&file, 100, b"mine").await;
         assert!(at.takes_edit(), "{file}: later bytes");
-        at.create(&file).await;
-        at.takes_edit();
         at.put(&file, &attributes()).await;
-        assert!(!at.takes_edit(), "{file}: attributes");
+        at.takes_edit();
         at.resize(&file, 3).await;
         assert!(at.takes_edit(), "{file}: too short for the format");
         at.remove(&file).await;
@@ -215,7 +218,7 @@ async fn attributes_that_get_another_name_are_an_edit() {
     for dir in ["ws/main", "shared"] {
         let (file, other) = (format!("{dir}/._x"), format!("{dir}/other"));
         at.put(&file, &attributes()).await;
-        assert!(!at.takes_edit());
+        at.takes_edit();
         at.rename(&file, &other);
         assert!(at.takes_edit(), "{file}: renamed to another name");
         at.rename(&other, &file);
@@ -361,11 +364,12 @@ async fn listings_of_the_repository_have_no_attribute_files() {
         assert_eq!(found.unwrap().0, at.ino(path), "the client still finds it");
     }
     at.put("repo/.git/refs/heads/._mine", b"mine").await;
-    assert_eq!(at.listed(heads), ["._mine", "topic"]);
+    at.create("repo/.git/refs/heads/._empty").await;
+    assert_eq!(at.listed(heads), ["._empty", "._mine", "topic"]);
     // A client that has not seen such a file cannot remove it either.
     let topic = "repo/.git/refs/heads/topic";
     at.put(&format!("{topic}/._a"), &attributes()).await;
-    at.create(&format!("{topic}/._b")).await;
+    at.put(&format!("{topic}/._b"), &attributes()).await;
     let hidden = [
         at.ino(&format!("{topic}/._a")),
         at.ino(&format!("{topic}/._b")),
@@ -373,6 +377,9 @@ async fn listings_of_the_repository_have_no_attribute_files() {
     at.put(&format!("{topic}/._mine"), b"mine").await;
     assert_eq!(at.rmdir(topic), Err(NfsStat3::NotEmpty));
     assert_eq!(at.listed(topic), ["._mine"]);
+    at.create(&format!("{topic}/._mine")).await;
+    let refused = at.rmdir(topic);
+    assert_eq!(refused, Err(NfsStat3::NotEmpty), "an empty file is there");
     at.remove(&format!("{topic}/._mine")).await;
     at.rmdir(topic).unwrap();
     assert_eq!(at.find(topic), None);
@@ -409,8 +416,10 @@ async fn an_attribute_file_is_no_artifact() {
     assert!(sealed.is_err());
     at.put("artifacts/new", b"mine").await;
     at.rename("artifacts/new", "artifacts/._mine");
-    let mine = ("._mine".to_owned(), true);
-    assert_eq!(listed().await, [mine, ("x".to_owned(), true)]);
+    at.create("artifacts/new").await;
+    at.rename("artifacts/new", "artifacts/._empty");
+    let published = ["._empty", "._mine", "x"].map(|key| (key.to_owned(), true));
+    assert_eq!(listed().await, published);
 }
 
 /// Older versions have stored attribute files. One whose content is not here is a file of the
