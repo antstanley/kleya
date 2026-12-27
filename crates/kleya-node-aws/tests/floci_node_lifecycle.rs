@@ -241,3 +241,38 @@ async fn floci_setup_twice_and_launch_with_a_secret() {
     };
     provider.terminate(&node.node_id).await.expect("terminate");
 }
+
+/// Not every version of the emulator has each S3 call that a setup makes.
+#[tokio::test]
+#[ignore = "requires KLEYA_TEST_FLOCI=1 and a running floci endpoint"]
+async fn floci_setup_of_a_space_twice() {
+    let Some(endpoint) = floci_endpoint() else {
+        return;
+    };
+    // Another region than the other tests, which can run at the same time.
+    let region = "eu-central-1";
+    let sdk = load_sdk_config(region, Some(&endpoint), None).await;
+    let cfg = AwsProviderConfig {
+        region: region.into(),
+        ..AwsProviderConfig::default()
+    };
+    let mut wanted = SetupSpec::setup(None, Vec::new());
+    wanted.spaces = vec!["work".into()];
+    let cancel = CancellationToken::new();
+    let (prepared, plan) = setup::prepare(&sdk, &wanted, &cfg).await.expect("plan");
+    for step in plan.changes() {
+        prepared.step(&step.id, &cancel).await.expect(&step.id);
+    }
+    let (_, again) = setup::prepare(&sdk, &wanted, &cfg).await.expect("plan");
+    let kept = again.steps.iter().all(|s| s.action == SetupAction::Keep);
+    assert!(kept, "{:?}", again.steps);
+    let bucket = plan.steps.iter().find(|step| step.id == "space-bucket");
+    let config = aws_sdk_s3::config::Builder::from(&sdk)
+        .force_path_style(true)
+        .build();
+    let s3 = aws_sdk_s3::Client::from_conf(config);
+    let versioning = s3.get_bucket_versioning().bucket(&bucket.unwrap().name);
+    let versioning = versioning.send().await.expect("the bucket is there");
+    let status = versioning.status().map(|status| status.as_str().to_owned());
+    assert_eq!(status.as_deref(), Some("Enabled"));
+}

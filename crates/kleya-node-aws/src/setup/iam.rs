@@ -1,12 +1,13 @@
 //! The role of the Nodes, its policy for the enrollment, and the instance profile.
 
 use super::{
-    plan::{enroll_policy, ownership_tags, trust_policy, Profile, Role, Tags, ENROLL_POLICY},
+    plan::{ownership_tags, trust_policy, Profile, Role, Tags},
     Acted, Place,
 };
 use crate::{ec2::has_code, patience::Patience, AwsPluginError, Result};
 use aws_sdk_iam::{types::Tag, Client};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// What IAM answers about a role or instance profile that does not exist, or not yet everywhere.
 const UNSEEN: &str = "NoSuchEntity";
@@ -51,8 +52,8 @@ pub(super) fn document(encoded: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
-/// Read the role of the Nodes. Its policy is read only on `with_policy`.
-pub async fn read_role(iam: &Client, place: &Place, with_policy: bool) -> Result<Option<Role>> {
+/// Read the role of the Nodes. Its inline policies are read only on `with_policies`.
+pub async fn read_role(iam: &Client, place: &Place, with_policies: bool) -> Result<Option<Role>> {
     let name = place.node_role();
     let out = match iam.get_role().role_name(&name).send().await {
         Ok(out) => out,
@@ -63,28 +64,48 @@ pub async fn read_role(iam: &Client, place: &Place, with_policy: bool) -> Result
         }
     };
     let role = out.role().ok_or(AwsPluginError::MissingField("role"))?;
-    let enroll_policy = if with_policy {
-        read_policy(iam, &name).await?
+    let policies = if with_policies {
+        read_policies(iam, &name).await?
     } else {
-        None
+        BTreeMap::new()
     };
     Ok(Some(Role {
         tags: tags_of(role.tags()),
         trust: document(role.assume_role_policy_document().unwrap_or_default()),
-        enroll_policy,
+        policies,
     }))
 }
 
-async fn read_policy(iam: &Client, role: &str) -> Result<Option<Value>> {
-    let request = iam.get_role_policy().role_name(role);
-    match request.policy_name(ENROLL_POLICY).send().await {
-        Ok(out) => Ok(Some(document(out.policy_document()))),
-        Err(err) if has_code(&err, UNSEEN) => Ok(None),
-        Err(err) => {
-            let what = format!("cannot read the policy {ENROLL_POLICY} of the IAM role {role}");
-            Err(AwsPluginError::sdk(err).leaving(what))
+/// Read every inline policy of the role, also those that others added.
+async fn read_policies(iam: &Client, role: &str) -> Result<BTreeMap<String, Value>> {
+    let mut policies = BTreeMap::new();
+    let request = iam.list_role_policies().role_name(role);
+    let mut pages = request.into_paginator().send();
+    while let Some(page) = pages.next().await {
+        let page = match page {
+            Ok(page) => page,
+            // The role is not known everywhere yet, or was deleted since it was read.
+            Err(err) if has_code(&err, UNSEEN) => break,
+            Err(err) => {
+                let what = format!("cannot list the policies of the IAM role {role}");
+                return Err(AwsPluginError::sdk(err).leaving(what));
+            }
+        };
+        for name in page.policy_names() {
+            let request = iam.get_role_policy().role_name(role);
+            match request.policy_name(name).send().await {
+                Ok(out) => {
+                    policies.insert(name.clone(), document(out.policy_document()));
+                }
+                Err(err) if has_code(&err, UNSEEN) => {}
+                Err(err) => {
+                    let what = format!("cannot read the policy {name} of the IAM role {role}");
+                    return Err(AwsPluginError::sdk(err).leaving(what));
+                }
+            }
         }
     }
+    Ok(policies)
 }
 
 /// Read the instance profile of the Nodes.
@@ -139,22 +160,25 @@ pub async fn update_role(iam: &Client, place: &Place, patience: Patience<'_>) ->
     done.map(|_| Acted::Done).map_err(AwsPluginError::sdk)
 }
 
-/// Write the policy with which a Node opens its enrollment secret.
+/// Write the inline policy `name` of the role.
 pub async fn put_policy(
     iam: &Client,
     place: &Place,
-    key_arn: &str,
+    name: &str,
+    policy: &Value,
     patience: Patience<'_>,
 ) -> Result<Acted> {
-    assert!(key_arn.starts_with("arn:"), "a policy for one key alone");
-    let policy = enroll_policy(key_arn).to_string();
+    assert!(name.starts_with("kleya-"), "other policies are not kleya's");
+    let policy = policy.to_string();
     let call = || {
         let request = iam.put_role_policy().role_name(place.node_role());
-        let request = request.policy_name(ENROLL_POLICY);
-        request.policy_document(&policy).send()
+        request.policy_name(name).policy_document(&policy).send()
     };
-    let done = patience.persist(&[UNSEEN], call).await?;
-    done.map(|_| Acted::Done).map_err(AwsPluginError::sdk)
+    match patience.persist(&[UNSEEN], call).await? {
+        Ok(_) => Ok(Acted::Done),
+        Err(err) if has_code(&err, AT_ONCE) => Ok(Acted::LookAgain),
+        Err(err) => Err(AwsPluginError::sdk(err)),
+    }
 }
 
 /// Make the instance profile with its tags, and add the role.

@@ -280,12 +280,16 @@ kleya node provider update [<PROVIDER>]
 Make what Nodes need in your cloud account, after showing the plan and asking. See [AWS Setup](aws-setup.md).
 
 ```bash
-kleya node provider setup <PROVIDER> [--backend <NAME>]... [--account <ID>] [--dry-run] [--yes] [--json]
+kleya node provider setup <PROVIDER> [--backend <NAME>]... [--space <NAME>]... [--space-region <REGION>]
+                          [--space-access <BUCKET/PREFIX>]... [--account <ID>] [--dry-run] [--yes] [--json]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--backend <NAME>` | The provider's default (`ec2` for `aws`) | Compute backend to set up. Repeat it for several |
+| `--space <NAME>` | None | Make the [bucket for Spaces](aws-setup.md#storage-for-spaces) if it is missing, and give every Node of the region access to the prefix `<NAME>/` in it. Repeat it for several |
+| `--space-region <REGION>` | The region of the Nodes | Where that bucket is made. Needs `--space` |
+| `--space-access <BUCKET/PREFIX>` | None | Give every Node of the region access to a prefix of a bucket that exists already. Repeat it for several |
 | `--account <ID>` | `account_id` in `[providers.<name>]` | Refuse to work in any other account |
 | `--dry-run` | Off | Print the plan on stdout and change nothing |
 | `--yes` | Off | Apply the plan without asking. Needs `--account` or `account_id` |
@@ -992,7 +996,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `71` | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started; try later, or another size, market or zone |
 | `72` | `QuotaExceeded` | A quota of the provider account is reached. Nothing was started, and repeating does not help |
-| `74` | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, a `space gc` or workspace flush that cannot confirm that data is safe, or a `status` that found no problem but could not ask everything |
+| `74` | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, a connection to a Node that [ended before the program did](troubleshooting.md#the-connection-to-node--ended-before-the-program-did-exit-74), output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, a `space gc` or workspace flush that cannot confirm that data is safe, or a `status` that found no problem but could not ask everything |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `77` | `MemoryExhausted` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
