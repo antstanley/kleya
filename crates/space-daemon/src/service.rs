@@ -15,15 +15,17 @@ use crate::{
         COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT,
         LAST_WRITE_BACK_PATIENCE, PEER_ADDRS_MAX, SIGNING_STORE_TIMEOUT,
     },
-    local_store::StoreDir,
+    local_store::{Setting, StoreDir, Wish},
     mesh::{Mesh, PeerClient},
     os_mount::OsMounts,
     peers::PeerConnector,
+    quarantine::progress::Restores,
     records::{
         put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
     },
     snapshot_sync::empty_workspace_digest,
     sources::MeshHydrator,
+    store_move::Moves,
     store_time::{SigningTime, StoreClock},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -145,6 +147,7 @@ mod publish;
 mod quarantine;
 mod release;
 mod state;
+mod store_place;
 mod takeover;
 mod teardown;
 mod turns;
@@ -162,6 +165,7 @@ use teardown::Teardown;
 use turns::Flushes;
 
 /// Configuration for launching a [`SpaceDaemon`].
+#[derive(Clone)]
 pub struct DaemonOptions {
     /// Space handle served by this process.
     pub space: SpaceName,
@@ -349,6 +353,15 @@ pub struct SpaceDaemon {
     names: Arc<NameCalls>,
     /// Where the local store is or will be.
     store_dir: StoreDir,
+    /// Held while the record of its place is read or changed on another thread. Comes after
+    /// `state`, and nothing else is locked after it.
+    placing: Mutex<()>,
+    /// The move of the local store that is under way.
+    moves: Moves,
+    /// Restores of quarantines under way. Whoever asks how far one is locks nothing else.
+    restores: Restores,
+    /// Set while the daemon deletes what an interrupted change of the place has left.
+    is_tidying: AtomicBool,
     /// Flushes under way. Their turns come before `state`.
     flushes: Flushes,
     /// Held for a whole teardown, which locks `state` only at times.
@@ -405,6 +418,10 @@ impl SpaceDaemon {
             claims,
             leases,
             store_dir,
+            placing: Mutex::new(()),
+            moves: Moves::new(Weak::clone(this)),
+            restores: Restores::default(),
+            is_tidying: AtomicBool::new(false),
             options,
             member_signer,
             kem,
@@ -480,7 +497,12 @@ impl SpaceDaemon {
     #[must_use]
     pub fn retained_store(&self) -> Option<PathBuf> {
         let dir = &self.store_dir;
-        dir.has_store().then(|| dir.path().to_path_buf())
+        dir.has_store().then(|| dir.path())
+    }
+
+    /// Give up the lock of a place that an earlier version has used, when the daemon ends.
+    pub(crate) fn release_place(&self) {
+        self.store_dir.release_place();
     }
 
     /// Whether decrypted Space domain subkeys are currently resident in memory.
@@ -575,14 +597,34 @@ impl SpaceDaemon {
     async fn end_grant_before(&self, request: &SpaceIpcRequest) {
         if !matches!(
             request,
-            SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
+            SpaceIpcRequest::RefreshAccess { .. }
+                | SpaceIpcRequest::WsLease { .. }
+                | SpaceIpcRequest::MoveStore { .. }
+                | SpaceIpcRequest::RestoreProgress { .. }
         ) {
             self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         }
     }
 
+    /// Fail if the local store is being moved and `request` would open it or end the daemon.
+    fn check_not_moving(&self, request: &SpaceIpcRequest) -> Result<()> {
+        match request {
+            SpaceIpcRequest::UseStoreDir { .. }
+            | SpaceIpcRequest::AttachGrant { .. }
+            | SpaceIpcRequest::Unmount { .. } => self.moves.check_idle(),
+            _ => Ok(()),
+        }
+    }
+
+    /// End a move of the local store, because the daemon ends. Returns whether none is under way
+    /// any more.
+    pub(crate) async fn end_move(&self) -> bool {
+        self.moves.end().await
+    }
+
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
         self.end_grant_before(&req).await;
+        self.check_not_moving(&req)?;
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -608,6 +650,8 @@ impl SpaceDaemon {
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
+            SpaceIpcRequest::UseStoreDir { dir, .. } => self.handle_use_store_dir(dir).await,
+            SpaceIpcRequest::MoveStore { dir, cancel, .. } => self.moves.handle(dir, cancel).await,
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
                 state: self.leases.lease_state(&workspace),
             }),
@@ -617,12 +661,12 @@ impl SpaceDaemon {
                 discard,
                 ..
             } => {
-                self.handle_unmount(Teardown {
+                let how = Teardown {
                     force,
                     offline,
                     discard,
-                })
-                .await
+                };
+                self.handle_unmount(how).await
             }
             SpaceIpcRequest::WsAttach {
                 workspace,
@@ -643,13 +687,11 @@ impl SpaceDaemon {
                 dry_run,
                 ..
             } => {
-                let wanted = RestoreRequest {
-                    id,
-                    snapshot,
-                    workspace,
-                    dry_run,
-                };
+                let wanted = RestoreRequest::new(id, snapshot, workspace, dry_run);
                 Box::pin(self.handle_restore_quarantine(&wanted)).await
+            }
+            SpaceIpcRequest::RestoreProgress { id, workspace, .. } => {
+                self.restores.progress(id, workspace)
             }
             SpaceIpcRequest::DeleteQuarantine {
                 id,
@@ -862,7 +904,10 @@ impl SpaceDaemon {
                 let is_mounted = space.is_ending() && space.nfs.is_some();
                 (&space.config, is_mounted, &space.mountpoint, &space.leases)
             }
-            SpaceState::Detached => return self.retained_status(),
+            SpaceState::Detached => {
+                drop(state);
+                return self.retained_status().await;
+            }
         };
         let mut durability = match &state.space {
             SpaceState::Attached(space) => {
@@ -891,11 +936,16 @@ impl SpaceDaemon {
                 cache: local.cache_status(),
             })
         });
-        let grant = match &state.space {
-            SpaceState::Attached(space) => Some(Box::new(space.grant.clone())),
-            // It has ended, or was never here.
-            SpaceState::Suspended(_) | SpaceState::Detached => None,
+        let (grant, quarantines) = match &state.space {
+            SpaceState::Attached(space) => {
+                let grant = Box::new(space.grant.clone());
+                (Some(grant), Some(space.unrestored_quarantines()?))
+            }
+            // The grant has ended, or was never here.
+            SpaceState::Suspended(_) | SpaceState::Detached => (None, None),
         };
+        let manifest_missing =
+            matches!(&state.space, SpaceState::Attached(space) if space.manifest_missing);
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -909,13 +959,16 @@ impl SpaceDaemon {
             grant,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            store_dir: Some(self.shown_place()),
+            quarantines,
+            manifest_missing,
         })
     }
 
     /// Report the store that an earlier run has left, for which this daemon has no key.
-    fn retained_status(&self) -> Result<SpaceIpcResponse> {
+    async fn retained_status(&self) -> Result<SpaceIpcResponse> {
         let space = &self.options.space;
-        let record = self.store_dir.record()?;
+        let record = self.beside(StoreDir::record).await?;
         let record = record.ok_or_else(|| not_attached(space))?;
         Ok(SpaceIpcResponse::Status {
             space_name: space.clone(),
@@ -930,6 +983,9 @@ impl SpaceDaemon {
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
+            store_dir: Some(self.shown_place()),
+            quarantines: None,
+            manifest_missing: false,
         })
     }
 
@@ -1376,7 +1432,7 @@ impl SpaceDaemon {
     }
 }
 
-fn error_response(err: &SpaceError) -> SpaceIpcResponse {
+pub(crate) fn error_response(err: &SpaceError) -> SpaceIpcResponse {
     SpaceIpcResponse::Error {
         code: error_code(err),
         reason: err.to_string(),

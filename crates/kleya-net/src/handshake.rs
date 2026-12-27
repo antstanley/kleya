@@ -9,6 +9,7 @@ use crate::{
         HostIdentity, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_BYTES, ML_KEM_768_CT_BYTES,
         ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES,
     },
+    leaving::Commitments,
     records::TrustRecord,
     revision::{self, Verdict},
     storage::failure,
@@ -314,6 +315,8 @@ pub struct ControllerAdmission<'a> {
     pub local_revision: &'a str,
     /// Whether mismatched remote revisions are explicitly allowed.
     pub allow_revision_mismatch: bool,
+    /// Held while a pairing is stored on one side and perhaps not yet on the other.
+    pub commitments: Commitments,
 }
 
 impl ControllerAdmission<'_> {
@@ -678,6 +681,8 @@ pub async fn controller_verify_channel<W: AsyncWrite + Unpin, R: AsyncRead + Unp
     let challenge = Blake3Digest::from_bytes(&sent.challenge);
     let (kms_secret, proof) =
         send_challenge_and_recv_proof(&peer_id, ch, admission, &sent.ek_raw, challenge).await?;
+    // Any other proof changes no record. The Node must hear of a pairing that this host has stored.
+    let _pairing = (proof.mode == CoreProofMode::Pending).then(|| admission.commitments.begin());
     let ack_tag =
         verify_and_commit_controller_proof(&sent, kms_secret.as_deref(), &proof, admission)?;
 
@@ -1012,6 +1017,7 @@ mod tests {
             sealer: Some(&mock),
             local_revision: "rev123456789",
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         };
         let (ctrl_res, _) = tokio::try_join!(
             admit(&ctrl_conn, &mut admission),
@@ -1041,6 +1047,7 @@ mod tests {
             sealer: None,
             local_revision: "rev123456789",
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         };
         let (ctrl_res2, _) = tokio::try_join!(
             admit(&ctrl_conn2, &mut admission2),
@@ -1098,6 +1105,7 @@ mod tests {
             sealer: None,
             local_revision: "rev1",
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         };
         let (c_res, _) = tokio::join!(
             admit(&ctrl_conn, &mut bad_adm),
@@ -1128,6 +1136,7 @@ mod tests {
             sealer: None,
             local_revision: "rev1",
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         };
         let (c_ok, _) = tokio::try_join!(
             admit(&ctrl_conn2, &mut good_adm),
@@ -1198,6 +1207,7 @@ mod tests {
             sealer: None,
             local_revision: "rev1",
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         };
         let (c_res, _) = tokio::try_join!(
             admit(&ctrl_conn, &mut admission),
@@ -1262,6 +1272,7 @@ mod tests {
             sealer: None,
             local_revision: REV,
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         }
     }
 

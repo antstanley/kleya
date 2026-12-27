@@ -16,6 +16,9 @@ mod node_revoke;
 mod on_node;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
+mod place;
+mod start;
+mod store_move;
 
 use bench::{Bench, Fate, Machine, Out, When, DAY};
 use kleya_ipc::HostBindingState;
@@ -219,6 +222,8 @@ async fn a_copy_that_cannot_be_used_stops_every_command_that_uses_the_root_key()
     bench.machine.run(&ROTATE).await.exits(0);
     let good = bench.machine.copy().unwrap();
     let record = bench.record().await;
+    // A mount looks where its store has to be before it needs the key.
+    let daemon = hosts::placing_daemon(&bench.machine);
     let mut damaged = good.clone();
     let middle = damaged.len() / 2;
     damaged[middle] ^= 1;
@@ -234,6 +239,8 @@ async fn a_copy_that_cannot_be_used_stops_every_command_that_uses_the_root_key()
         assert_eq!(bench.machine.copy(), Some(copy));
         assert_eq!(bench.record().await, record);
     }
+    assert!(!daemon.is_finished());
+    daemon.abort();
     // Without the file, the newest record comes from the store.
     std::fs::remove_file(bench.machine.path("spaces/alpha.access")).unwrap();
     bench.machine.run(&["members", "alpha"]).await.exits(0);

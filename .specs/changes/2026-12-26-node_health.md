@@ -156,17 +156,23 @@ After the paragraph on updating binaries:
 
 ### `.specs/core/specs/02-transport-and-alpn-router.md` → Inbound dial fairness and connection parking (Modify)
 
+Done with pull request 1.
+
 Current text:
 
 > A push does not hold the lock that serializes session setup, so requests to other Nodes proceed while it runs.
 
 Becomes:
 
-> Requests to the same Node wait for each other, except during a push, and requests to different Nodes do not. A Node that does not answer therefore delays nobody else. At most `CORE_SETUPS_MAX` (32) requests set up a session at the same time, and further ones wait. While it waits for a paired Node, a request greets only held connections whose TLS identity is that Node's `node_endpoint`.
+> **Requests at the same time.** Requests to the same Node wait for each other, except during a push, and requests to different Nodes do not. A Node that does not answer therefore delays nobody else. "The same Node" means the same handle (`provider` and `host_id`) or, if it is known, the same endpoint, because a machine can be paired under two handles. At most `CORE_SETUPS_MAX` (32) requests set up a session at the same time, and further ones wait. A request that finds a parked session needs no place among them. While it waits for a paired Node, a request greets only held connections whose TLS identity is that Node's `node_endpoint`.
 >
-> An enrollment does not know the endpoint yet, so it greets every held connection and closes those of other Nodes. Therefore only one enrollment runs at a time, as two would close each other's connections, and it leaves out the connections of endpoints for which another request is waiting at that moment. It does not leave out every paired endpoint, because a machine can be enrolled again under another name.
+> *Enrollments.* An enrollment has no pinned endpoint yet, so it greets every held connection and closes those of other Nodes. Therefore only one enrollment runs at a time, as two would close each other's connections, and it leaves out the connections of endpoints for which another request is under way or waits at that moment. Once no request wants such an endpoint any more, the enrollment looks at its connections again. It does not leave out every paired endpoint, because a machine can be enrolled again under another name. An enrollment that names its `target_endpoint` waits for other requests to that endpoint first, and then greets it too.
+>
+> *Order.* A request waits first for its handle, then for the endpoint, then for the other enrollments if it is one, and last for a place. Nobody who waits for one of these holds a later one, so they cannot block each other for ever. After each wait it looks again whether the Node was revoked, and does not dial it then. No greeting of a held connection begins more than 15 seconds after the first, nor more than 15 seconds after the wait for an incoming dial began, so that a stranger or a Node that sends one silent connection after another cannot keep a request, and those behind it, for ever. A request that is dropped leaves nothing behind. The request of a local client that has left, such as an interrupted `kleya`, ends and gives back its turns and its place, unless it has begun a change (see [Clients that leave](../core/specs/03-capability-bus-ipc.md#clients-that-leave)).
 
 ### `.specs/core/specs/02-transport-and-alpn-router.md` → Receive limits before authentication (Modify)
+
+Done with pull request 1.
 
 Current text:
 
@@ -174,7 +180,7 @@ Current text:
 
 Becomes:
 
-> At most `CORE_SETUPS_MAX` + 1 (33) more are in a `kleya/core/1` handshake: one with this host's controller, and one for each request to a Node that sets up a session, including revocation notices.
+> At most `CORE_SETUPS_MAX` + 1 (33) more are in a `kleya/core/1` handshake: one with this host's controller, and one for each request to a Node that sets up a session, including revocation notices. Only local requests take these places. A stranger can occupy no more than the one of an enrollment, because every other request greets its own Node alone.
 
 ### `.specs/nodes/specs/01-protocol-and-readiness.md` → Control socket (Modify)
 
@@ -349,14 +355,14 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 
 ### Pull requests
 
-1. **One lock for each Node.** Useful alone: `kleya node exec dev` no longer waits because `dev-3` is gone. `ctrl_lock` becomes a map from the binding (`provider`, `host_id`) to a lock that is dropped with its last user, and a semaphore with `CORE_SETUPS_MAX` places. A request takes its own lock first and then a place, and gives the place back once the handshake is done, so that a request that waits for its own Node takes none from others. An enrollment also holds one lock for all enrollments, from before the first greeting until its handshake has ended. `send_notice` in [`revocation.rs`](../../crates/kleya-daemon/src/revocation.rs) takes the same one. `try_greet_held_dials` gets the rule on connections above: today a request without a matching connection greets those of other Nodes and closes them as `unmatched`. The pairing under the lock of `records` stays as it is.
+1. **One lock for each Node.** Useful alone: `kleya node exec dev` no longer waits because `dev-3` is gone. `ctrl_lock` becomes a map from the binding (`provider`, `host_id`) to a lock that is dropped with its last user, a second such map from the endpoint, and a semaphore with `CORE_SETUPS_MAX` places. A request takes the lock of its handle first, then that of the endpoint if it is known, and then a place, unless it finds a parked session. It gives the place back once the handshake is done, so that a request that waits for its own Node takes none from others. An enrollment also holds one lock for all enrollments, from before the first greeting until its handshake has ended. An endpoint counts as wanted by another request while its lock is in the map. `send_notice` in [`revocation.rs`](../../crates/kleya-daemon/src/revocation.rs) takes the same locks and a place. The order is described in [`turns.rs`](../../crates/kleya-daemon/src/turns.rs). `try_greet_held_dials` gets the rule on connections above: today a request without a matching connection greets those of other Nodes and closes them as `unmatched`. The pairing under the lock of `records` stays as it is.
 2. **`kleya status`** with everything that exists already: reachable or not, builds, Spaces, end of access, edits, and this host with its disk, memory and load. A Node shows `-` for the rest. The end of access is the main finding, and this part needs nothing new on a Node.
 3. **`health`.** Disk, memory, load, readiness and sessions of Nodes. The measuring code is `node_core::health`, a pure function over file contents and one that reads them. Both `kleya` (from pull request 2) and `kleya-noded` use it. Linux needs no new dependency. `unsafe_code` is forbidden, so macOS needs a crate for memory and load, for example `sysinfo` for that target only.
 4. **`credentials_expire_at` and `store_volume`** in `Status`.
 5. **Tasks**, once [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md) is there.
 
 - The constants are in `limits.rs` of `kleya-core`. Compile-time assertions: `HEALTH_MEASURE_SECONDS` is less than `NODES_ASKED_SECONDS`, both percentages are below 100, `NODES_ASKED_AT_ONCE` is not more than the 16 sessions that `kleyad` parks, and it is less than `CORE_SETUPS_MAX`, so that another command finds a place while `kleya status` waits for Nodes that are gone.
-- `kleya` drops its connection to `kleyad` when the time of a Node is over. `kleyad` may go on dialling that Node for the rest of its 30 seconds, which after pull request 1 delays only requests to the same Node.
+- `kleya` drops its connection to `kleyad` when the time of a Node is over. `kleyad` then ends the request, because a `ListCapabilities` or `Park` only asks, and a request that has no session yet has changed nothing. A `CapabilityControl` that the Node has already received goes on for up to 60 seconds and delays only requests to the same Node.
 - The time left is computed from `expires_at` and the clock of this host, which has signed it.
 
 ### Tests
@@ -385,7 +391,7 @@ In [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.
 - **`NODES_ASKED_AT_ONCE` and `NODES_ASKED_SECONDS`** are also used by `kleya task list` of [Let agents on a Node go on without the caller](2026-12-26-node_agent_jobs.md), which needs pull request 1 from here.
 - **[Say what a launch waits for](2026-12-26-launch_progress.md)** gives the reasons for `not-ready`, `NODE_WAIT_HINT_SECONDS` and the answer `no-answer`. It also names paired Nodes that `kleya list` does not show; that stays. Pull requests 2 and 3 come after it, and pull request 1 changes functions next to its own.
 - **[Give Space commands a profile, a quiet log and complete answers](2026-12-26-space_command_output.md)** shows workspaces and branches of one Space on all hosts. This change shows all Spaces of each host.
-- **[Choose where the local store of a Space lies](2026-12-26-local_store_location.md)** adds the place of the store to `Status`. `store_volume.path` is that place.
+- **[Choose where the local store of a Space lies](merged/2026-12-26-local_store_location.md)** adds the place of the store to `Status`. `store_volume.path` is that place.
 
 ---
 

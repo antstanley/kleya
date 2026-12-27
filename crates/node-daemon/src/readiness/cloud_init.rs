@@ -1,8 +1,14 @@
 //! The status record of `cloud-init`, which the `cloud-init` readiness probe judges.
 
+use super::NotReady;
 use kleya_core::limits::CLOUD_INIT_STATUS_BYTES_MAX;
 use serde_json::{Map, Value};
-use std::{fs, io::Read, path::Path};
+use std::{
+    fmt::Display,
+    fs,
+    io::{self, Read as _},
+    path::Path,
+};
 
 /// Status record of `cloud-init`.
 ///
@@ -19,38 +25,83 @@ const FINAL_STAGE: &str = "modules-final";
 
 type Stage = Map<String, Value>;
 
-/// Read a status record, and return `false` if it is missing, too large or not done.
-pub(super) fn done(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
+/// Read a status record, and check that every stage has ended without an error.
+pub(super) fn check(path: &Path) -> Result<(), NotReady> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(NotReady::yet("cloud-init has written no record yet"));
+        }
+        Err(e) => return Err(unusable(e)),
     };
     let mut record = Vec::new();
-    let read = file
-        .take(CLOUD_INIT_STATUS_BYTES_MAX + 1)
-        .read_to_end(&mut record);
-    read.is_ok_and(|bytes| bytes as u64 <= CLOUD_INIT_STATUS_BYTES_MAX) && parse_done(&record)
+    file.take(CLOUD_INIT_STATUS_BYTES_MAX + 1)
+        .read_to_end(&mut record)
+        .map_err(unusable)?;
+    if record.len() as u64 > CLOUD_INIT_STATUS_BYTES_MAX {
+        let limit = format!("it has more than {CLOUD_INIT_STATUS_BYTES_MAX} bytes");
+        return Err(unusable(limit));
+    }
+    check_record(&record)
 }
 
-/// Return `true` only when a status record shows that the last stage has ended, no stage is
-/// running and none reported an error.
-fn parse_done(record: &[u8]) -> bool {
-    let Ok(document) = serde_json::from_slice::<Value>(record) else {
-        return false;
-    };
-    let Some(status) = document.get("v1").and_then(Value::as_object) else {
-        return false;
-    };
+fn unusable(why: impl Display) -> NotReady {
+    NotReady::yet(format!("the cloud-init record cannot be read: {why}"))
+}
+
+/// Succeed only when a status record shows that the last stage has ended, no stage is running and
+/// none reported an error.
+fn check_record(record: &[u8]) -> Result<(), NotReady> {
+    let document = serde_json::from_slice::<Value>(record);
+    let document = document.map_err(|_| unusable("it is not JSON"))?;
+    let status = document.get("v1").and_then(Value::as_object);
+    let status = status.ok_or_else(|| unusable("it has no object 'v1'"))?;
+    check_ended(status)?;
+    // An error of an earlier stage does not keep the later ones from running: it counts only now.
+    for (name, stage) in stages(status) {
+        match stage.get("errors").map(Value::as_array) {
+            // `cloud-init` itself reads a stage without `errors` as one without an error.
+            None => {}
+            Some(None) => return Err(unusable(format!("'errors' of '{name}' is no list"))),
+            Some(Some(errors)) => {
+                if let Some(first) = errors.first() {
+                    return Err(stage_failed(name, first));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stages(status: &Stage) -> impl Iterator<Item = (&String, &Stage)> {
+    let stages = status.iter();
+    stages.filter_map(|(name, stage)| Some((name, stage.as_object()?)))
+}
+
+fn stage_failed(name: &str, error: &Value) -> NotReady {
+    let error = error
+        .as_str()
+        .map_or_else(|| error.to_string(), str::to_owned);
+    NotReady::for_good(format!("cloud-init failed in stage '{name}': {error}"))
+}
+
+/// Check that no stage runs or is still to come.
+fn check_ended(status: &Stage) -> Result<(), NotReady> {
     // `stage` names the running stage. A record without it is not one that we know.
-    let idle = status.get("stage").is_some_and(Value::is_null);
-    let ended = status
-        .get(FINAL_STAGE)
-        .and_then(Value::as_object)
-        .is_some_and(|stage| has_time(stage, "finished"));
-    let clean = status
-        .values()
-        .filter_map(Value::as_object)
-        .all(|stage| !unfinished(stage) && !failed(stage));
-    idle && ended && clean
+    match status.get("stage") {
+        Some(Value::Null) => {}
+        Some(Value::String(name)) => {
+            let reason = format!("cloud-init is running: stage '{name}'");
+            return Err(NotReady::yet(reason));
+        }
+        _ => return Err(unusable("it does not say which stage runs")),
+    }
+    let last = status.get(FINAL_STAGE).and_then(Value::as_object);
+    let ended = last.is_some_and(|stage| has_time(stage, "finished"));
+    if !ended || stages(status).any(|(_, stage)| unfinished(stage)) {
+        return Err(NotReady::yet("cloud-init is between two stages"));
+    }
+    Ok(())
 }
 
 /// Times are seconds since 1970 or since boot, depending on the version of `cloud-init`.
@@ -60,13 +111,6 @@ fn has_time(stage: &Stage, key: &str) -> bool {
 
 fn unfinished(stage: &Stage) -> bool {
     has_time(stage, "start") && !has_time(stage, "finished")
-}
-
-/// `cloud-init` itself reads a stage without `errors` as one without an error.
-fn failed(stage: &Stage) -> bool {
-    stage
-        .get("errors")
-        .is_some_and(|errors| !errors.as_array().is_some_and(Vec::is_empty))
 }
 
 #[cfg(test)]
@@ -97,66 +141,110 @@ mod tests {
         changed
     }
 
+    /// The reason why `record` is refused and whether that is final, or `None`.
+    fn refusal(record: &str) -> Option<(String, bool)> {
+        let refused = check_record(record.as_bytes()).err()?;
+        Some((refused.reason, refused.is_final))
+    }
+
     #[test]
     fn a_clean_last_stage_is_done() {
-        assert!(parse_done(FIRST_BOOT_DONE.as_bytes()));
-        assert!(parse_done(NEWER_DONE.as_bytes()));
+        assert_eq!(refusal(FIRST_BOOT_DONE), None);
+        assert_eq!(refusal(NEWER_DONE), None);
 
         for (what, to) in [
             ("an object without errors", r#""stage": null, "later": {}"#),
             ("an added value", r#""stage": null, "later": "x""#),
         ] {
             let record = replaced(FIRST_BOOT_DONE, what, r#""stage": null"#, to);
-            assert!(parse_done(record.as_bytes()), "{what}");
+            assert_eq!(refusal(&record), None, "{what}");
+        }
+    }
+
+    const NO_STAGE: &str = "the cloud-init record cannot be read: it does not say which stage runs";
+    const BETWEEN: &str = "cloud-init is between two stages";
+
+    #[test]
+    fn a_stage_that_runs_or_is_to_come_is_no_reason_to_give_up() {
+        let (stage, idle) = (r#""stage": null"#, r#""stage": "modules-final""#);
+        let running = "cloud-init is running: stage 'modules-final'";
+        let never = r#""finished": 1798293771.697241, "start": 1798293653.28"#;
+        for (what, from, to, reason) in [
+            ("a running stage", stage, idle, running),
+            ("no stage field", stage, r#""other": null"#, NO_STAGE),
+            ("a stage as number", stage, r#""stage": 1"#, NO_STAGE),
+            (
+                "an unfinished last stage",
+                "1798293771.697241",
+                "null",
+                BETWEEN,
+            ),
+            (
+                "an unfinished earlier stage",
+                "1798293652.821751",
+                "null",
+                BETWEEN,
+            ),
+            (
+                "a last stage that never ran",
+                never,
+                r#""finished": null, "start": null"#,
+                BETWEEN,
+            ),
+            ("no last stage", "modules-final", "modules-other", BETWEEN),
+        ] {
+            let record = replaced(FIRST_BOOT_DONE, what, from, to);
+            assert_eq!(refusal(&record), Some((reason.into(), false)), "{what}");
+            // Nor is it with an error in an earlier stage: the bootstrap may still run.
+            let failed = r#""errors": ["early"]"#;
+            let record = replaced(&record, what, r#""errors": []"#, failed);
+            assert_eq!(refusal(&record), Some((reason.into(), false)), "{what}");
         }
     }
 
     #[test]
-    fn a_record_that_breaks_one_condition_is_not_done() {
-        let errors = r#""errors": [], "finished": 1798293771"#;
-        for (what, from, to) in [
-            (
-                "a running stage",
-                r#""stage": null"#,
-                r#""stage": "modules-final""#,
-            ),
-            ("no stage field", r#""stage": null"#, r#""other": null"#),
-            ("an unfinished last stage", "1798293771.697241", "null"),
-            ("an unfinished earlier stage", "1798293652.821751", "null"),
-            (
-                "a last stage that never ran",
-                r#""finished": 1798293771.697241, "start": 1798293653.28"#,
-                r#""finished": null, "start": null"#,
-            ),
-            (
-                "an error in the last stage",
-                errors,
-                r#""errors": ["x"], "finished": 1798293771"#,
-            ),
-            (
-                "an error in an earlier stage",
-                r#""errors": []"#,
-                r#""errors": ["x"]"#,
-            ),
-            (
-                "errors as text",
-                errors,
-                r#""errors": "", "finished": 1798293771"#,
-            ),
-            (
-                "errors as null",
-                errors,
-                r#""errors": null, "finished": 1798293771"#,
-            ),
-            ("no last stage", "modules-final", "modules-other"),
-            ("another version", r#""v1""#, r#""v2""#),
+    fn an_error_is_quoted_and_final_once_every_stage_has_ended() {
+        let last = r#""errors": [], "finished": 1798293771"#;
+        let early = r#""errors": []"#;
+        for (from, errors, reason) in [
+            (last, r#"["one", "two"]"#, "'modules-final': one"),
+            (last, r#"[{"code": 1}]"#, r#"'modules-final': {"code":1}"#),
+            (last, r#"[""]"#, "'modules-final': "),
+            (early, r#"["x\ny"]"#, "'init': x\ny"),
         ] {
-            let record = replaced(FIRST_BOOT_DONE, what, from, to);
-            assert!(!parse_done(record.as_bytes()), "{what}");
+            let to = from.replacen("[]", errors, 1);
+            let record = replaced(FIRST_BOOT_DONE, errors, from, &to);
+            let reason = format!("cloud-init failed in stage {reason}");
+            assert_eq!(refusal(&record), Some((reason, true)));
         }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_used_is_no_reason_to_give_up() {
+        let last = r#""errors": [], "finished": 1798293771"#;
+        let errors = |value| last.replacen("[]", value, 1);
         let (cut, _) = FIRST_BOOT_DONE.split_at(FIRST_BOOT_DONE.len() - 1);
-        for record in ["", cut, "status: done\n", "[]", r#"{ "v1": null }"#] {
-            assert!(!parse_done(record.as_bytes()), "{record:?}");
+        for (record, why) in [
+            (
+                replaced(FIRST_BOOT_DONE, "text", last, &errors(r#""""#)),
+                "'errors' of 'modules-final' is no list",
+            ),
+            (
+                replaced(FIRST_BOOT_DONE, "null", last, &errors("null")),
+                "'errors' of 'modules-final' is no list",
+            ),
+            (
+                replaced(FIRST_BOOT_DONE, "version", r#""v1""#, r#""v2""#),
+                "it has no object 'v1'",
+            ),
+            (r#"{ "v1": null }"#.into(), "it has no object 'v1'"),
+            ("[]".into(), "it has no object 'v1'"),
+            (String::new(), "it is not JSON"),
+            (cut.into(), "it is not JSON"),
+            ("status: done\n".into(), "it is not JSON"),
+        ] {
+            let reason = format!("the cloud-init record cannot be read: {why}");
+            assert_eq!(refusal(&record), Some((reason, false)), "{record:?}");
         }
     }
 
@@ -164,15 +252,27 @@ mod tests {
     fn a_record_is_read_up_to_its_limit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        assert!(!done(&path), "a missing record");
-        assert!(!done(dir.path()), "a record that cannot be read");
+        let reason = |path: &Path| check(path).err().map(|r| (r.reason, r.is_final));
+        let missing = "cloud-init has written no record yet".to_owned();
+        assert_eq!(reason(&path), Some((missing, false)));
+        let (unreadable, is_final) = reason(dir.path()).unwrap();
+        let expected = "the cloud-init record cannot be read: Is a directory";
+        assert!(
+            unreadable.starts_with(expected) && !is_final,
+            "{unreadable}"
+        );
 
         let limit = usize::try_from(CLOUD_INIT_STATUS_BYTES_MAX).unwrap();
-        for (length, expected) in [(limit - 1, true), (limit, true), (limit + 1, false)] {
+        let large = "the cloud-init record cannot be read: it has more than 65536 bytes";
+        for (length, expected) in [
+            (limit - 1, None),
+            (limit, None),
+            (limit + 1, Some((large.to_owned(), false))),
+        ] {
             let mut record = FIRST_BOOT_DONE.as_bytes().to_vec();
             record.resize(length, b' ');
             fs::write(&path, &record).unwrap();
-            assert_eq!(done(&path), expected, "{length} bytes");
+            assert_eq!(reason(&path), expected, "{length} bytes");
         }
     }
 }
