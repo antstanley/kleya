@@ -97,6 +97,11 @@ impl Host {
                         modes.lock().unwrap().push(mode);
                         SpaceIpcResponse::Ok
                     }
+                    // Without an answer to this, the Space is taken for a mounted one.
+                    SpaceIpcRequest::Status { .. } => SpaceIpcResponse::Error {
+                        code: SpaceIpcErrorCode::Io,
+                        reason: "the status is not known".into(),
+                    },
                     other => unreachable!("unexpected request {other:?}"),
                 };
                 // The program may have been stopped meanwhile.

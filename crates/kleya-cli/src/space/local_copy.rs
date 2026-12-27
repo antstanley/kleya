@@ -174,9 +174,15 @@ impl Asked<'_> {
         }
     }
 
-    /// The same after a command of which nobody knows whether the host has a copy.
+    /// The same on this host after a command that has succeeded, if the Space is a copy here. If
+    /// the daemon does not say it, the record does.
     pub(super) async fn follow_if_copied(&self, workspace: &WorkspaceName) -> Result<Followed> {
-        match self.copy().await? {
+        let copy = match self.copy().await {
+            Ok(copy) => copy,
+            Err(_) if left_copy(self.space)?.is_none() => None,
+            Err(err) => return Err(err),
+        };
+        match copy {
             Some(copy) if copy.state.is_in_use() || copy.failed.contains(workspace) => {
                 self.follow(workspace).await
             }
