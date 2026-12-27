@@ -65,7 +65,6 @@ use space_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::ErrorKind,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError, RwLock,
@@ -130,7 +129,7 @@ fn check_not_artifacts_root(rel_path: &str) -> std::result::Result<(), NfsStat3>
 fn change_failed(err: &SpaceError) -> NfsStat3 {
     if is_out_of_space(err) {
         NfsStat3::NoSpc
-    } else if matches!(err, SpaceError::Io(err) if err.kind() == ErrorKind::ReadOnlyFilesystem) {
+    } else if containers::is_refusal(err) {
         NfsStat3::RoFs
     } else {
         warn!(error = %err, "the local store has not made a change");
@@ -2040,7 +2039,11 @@ impl SpaceVfs {
             return Err((NfsStat3::RoFs, err_wcc));
         }
         let touched = Self::touched_as(&tx, name, &child);
-        let touched = touched.map_err(|err| (change_failed(&err), err_wcc))?;
+        let mut touched = touched.map_err(|err| (change_failed(&err), err_wcc))?;
+        if is_beside_containers(&target_rel) {
+            // Only a damaged file can seem to be one of the user there, and has to go, too.
+            touched = touched.min(Touched::Unwritten);
+        }
         entries.remove(name);
         tx.put_dirents(dir_ino, &entries)
             .map_err(|err| (change_failed(&err), err_wcc))?;

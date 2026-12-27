@@ -159,7 +159,7 @@ impl SpaceVfs {
             entries.get(&at.name).copied()
         };
         let holds = |ino: Option<u64>, name: &str| {
-            ino.is_some_and(|ino| self.store.is_attribute_file(name, ino).unwrap_or(false))
+            ino.is_some_and(|ino| self.store.is_attribute_file(name, ino))
         };
         match call {
             NameCall::Create { at, .. } => {

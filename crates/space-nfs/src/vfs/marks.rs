@@ -222,7 +222,7 @@ impl SpaceVfs {
             } else if inode.has_extents
                 && inode.remote_payload.is_none()
                 && inode.content_ns > stored_until
-                && !self.store.is_attribute_file(last_name(&path), ino)?
+                && !self.store.is_attribute_file(last_name(&path), ino)
                 && counted.insert(ino)
             {
                 found.files += 1;

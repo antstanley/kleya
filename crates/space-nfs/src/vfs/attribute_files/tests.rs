@@ -477,9 +477,51 @@ async fn stored_content_decides_as_well_as_local() {
         at.put("ws/main/._x", &attributes()).await;
         at.store_away("ws/main/._x", payload.clone());
         let known = at.0.store.is_attribute_file("._x", at.ino("ws/main/._x"));
-        assert_eq!(known.unwrap(), is_attribute_file, "{payload:?}");
+        assert_eq!(known, is_attribute_file, "{payload:?}");
         at.takes_edit();
         at.remove("ws/main/._x").await;
         assert_eq!(at.takes_edit(), !is_attribute_file, "{payload:?}");
+    }
+}
+
+/// Nobody can tell what a damaged file was, so it counts as one of the user, and it must be possible
+/// to get rid of it.
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_one_of_the_user_and_can_be_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = Mount::new(dir.path());
+    let heads = "repo/.git/refs/heads";
+    let paths = [
+        "ws/main/._a",
+        "ws/main/._b",
+        "ws/main/._c",
+        "repo/.git/refs/heads/._d",
+        "artifacts/._e",
+        "ws/._main",
+    ];
+    for path in paths {
+        at.put(path, &attributes()).await;
+    }
+    for entry in std::fs::read_dir(dir.path().join("upper")).unwrap() {
+        std::fs::write(entry.unwrap().path(), b"damaged").unwrap();
+    }
+    assert_eq!(at.unflushed().files, 3);
+    assert_eq!(at.listed(heads), ["._d"]);
+    assert_eq!(at.0.list_artifacts(None).await.unwrap().artifacts.len(), 1);
+    let view = at.0.store.view().unwrap();
+    let inode = view.inode(at.ino("ws/main/._a")).unwrap().unwrap();
+    assert_ne!(view.is_attribute_file("._a", &inode).unwrap(), Some(true));
+
+    at.takes_edit();
+    at.remove("ws/main/._a").await;
+    assert!(at.takes_edit());
+    at.rename("ws/main/._b", "ws/main/b");
+    assert!(at.takes_edit());
+    at.resize("ws/main/._c", 0).await;
+    assert!(at.takes_edit());
+    assert_eq!(at.rmdir(heads), Err(NfsStat3::NotEmpty));
+    for path in ["repo/.git/refs/heads/._d", "artifacts/._e", "ws/._main"] {
+        at.remove(path).await;
+        assert_eq!(at.find(path), None);
     }
 }

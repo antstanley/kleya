@@ -60,10 +60,7 @@ impl SpaceVfs {
     pub(crate) fn commit(&self, ino: u64) -> std::result::Result<FAttr3, NfsStat3> {
         let attr = self.getattr(ino)?;
         let names = self.names_of(ino);
-        let is_attribute_file = |name: &String| {
-            let found = self.store.is_attribute_file(last_name(name), ino);
-            found.unwrap_or(false)
-        };
+        let is_attribute_file = |name: &String| self.store.is_attribute_file(last_name(name), ino);
         if names.iter().all(is_attribute_file) {
             note_touched(Touched::Attributes);
         }
@@ -76,7 +73,7 @@ impl SpaceVfs {
     /// `refs/heads/._main` a damaged ref, and `jj` fails to read `._` files in its index. Whoever
     /// asks for the name still finds the file. The client of macOS does ask before it renames or
     /// removes one with its file, because it is mounted with `nordirplus`.
-    fn hides_attribute_files(rel_path: &str) -> bool {
+    pub(super) fn hides_attribute_files(rel_path: &str) -> bool {
         let mut parts = rel_path.split('/');
         parts.next() == Some(REPOSITORY) || parts.any(|part| REPOSITORY_DIRS.contains(&part))
     }
@@ -87,13 +84,7 @@ impl SpaceVfs {
         if !Self::hides_attribute_files(&self.rel_path_for(dir_ino, None)) {
             return;
         }
-        entries.retain(|name, ino| {
-            let is_hidden = self.store.is_attribute_file(name, *ino);
-            !is_hidden.unwrap_or_else(|err| {
-                tracing::warn!(error = %err, "a file cannot be read, so that it is listed");
-                false
-            })
-        });
+        entries.retain(|name, ino| !self.store.is_attribute_file(name, *ino));
     }
 
     /// The attribute files in a directory at `rel_path` that seems empty, because a listing of it

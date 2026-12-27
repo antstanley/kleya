@@ -36,6 +36,13 @@ pub(super) fn check_beside_containers(
     Ok(())
 }
 
+/// Whether `err` is that of [`check_beside_containers`]. If the disk below the store can only be
+/// read, the error has the same kind, but comes from the system.
+pub(super) fn is_refusal(err: &SpaceError) -> bool {
+    matches!(err, SpaceError::Io(err)
+        if err.kind() == ErrorKind::ReadOnlyFilesystem && err.raw_os_error().is_none())
+}
+
 impl SpaceVfs {
     /// Whether an object is one of these directories. `names` are all its names.
     pub(super) fn is_container(ino: u64, names: &[String]) -> bool {
@@ -71,6 +78,7 @@ mod tests {
         flights::{ColdReadPolicy, OfflineChunkHydrator},
         proto::{access3, CreateHow3, NfsTime3, SAttr3},
         storage::EncryptedLocalStore,
+        vfs::change_failed,
     };
     use space_core::model::SpaceName;
     use std::{path::Path, sync::Arc};
@@ -225,6 +233,16 @@ mod tests {
             );
             assert_eq!(ino(&vfs, "shared/own"), own, "{path}");
         }
+    }
+
+    /// Otherwise a client would take a disk that has failed for a place that is closed to it.
+    #[test]
+    fn a_read_only_disk_below_the_store_is_an_error_of_the_store() {
+        let of_the_disk = std::io::Error::from_raw_os_error(nix::libc::EROFS);
+        assert_eq!(of_the_disk.kind(), ErrorKind::ReadOnlyFilesystem);
+        assert_eq!(change_failed(&SpaceError::Io(of_the_disk)), NfsStat3::Io);
+        let refused = check_beside_containers(&["ws/._dev"], Touched::Other).unwrap_err();
+        assert_eq!(change_failed(&refused), NfsStat3::RoFs);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Which files of the store are attribute files of macOS (see [`space_core::attribute_files`]).
 //!
 //! The first bytes of a file decide, so each answer is read from the content, and holds for the
-//! moment that it is read at. Only files with a fitting name are read.
+//! moment that it is read at. Only files with a fitting name are read. One that cannot be read counts
+//! as a file of the user, and no question about it fails: a damaged file has to stay removable.
 
 use super::{EncryptedLocalStore, StoreTx, StoreView, StoredInode};
 use crate::proto::FType3;
@@ -20,32 +21,39 @@ impl StoredInode {
     }
 
     /// Whether the file is an attribute file under `name`. `local` reads so many bytes from the
-    /// beginning of its extents. `None` if its content is not on this host.
+    /// beginning of its extents. `None` if its content is not on this host, or is damaged.
     fn judge(
         &self,
         name: &str,
         store: &EncryptedLocalStore,
         local: impl FnOnce(usize) -> Result<Option<Vec<u8>>>,
-    ) -> Result<Option<bool>> {
+    ) -> Option<bool> {
         if self.ftype != FType3::Reg || !is_attribute_name(name) {
-            return Ok(Some(false));
+            return Some(false);
         }
         let size = usize::try_from(self.size).unwrap_or(usize::MAX);
         let len = size.min(ATTRIBUTE_HEAD_BYTES);
         let head = if len == 0 {
             Some(Vec::new())
         } else if !self.is_remote() {
-            local(len)?
+            unless_damaged(local(len))
         } else if let Some(InodePayload::Inline { data_b64 }) = &self.remote_payload {
             B64.decode(data_b64).ok()
         } else {
             let chunk = self.first_chunk();
-            let cached = chunk.map(|chunk| store.get_cached_chunk(&chunk));
-            cached.transpose()?.flatten()
+            chunk.and_then(|chunk| unless_damaged(store.get_cached_chunk(&chunk)))
         };
         let head = head.filter(|head| head.len() >= len);
-        Ok(head.map(|head| is_attribute_file(name, &head[..len])))
+        head.map(|head| is_attribute_file(name, &head[..len]))
     }
+}
+
+/// What was read of a file, or `None` with a warning if that failed.
+fn unless_damaged<T>(read: Result<Option<T>>) -> Option<T> {
+    read.unwrap_or_else(|error| {
+        tracing::warn!(%error, "a file cannot be read, so that it counts as one of the user");
+        None
+    })
 }
 
 impl StoreTx<'_> {
@@ -58,14 +66,13 @@ impl StoreTx<'_> {
             head.resize(len, 0);
             Ok(Some(head))
         };
-        let known = inode.judge(name, self.store, local)?;
-        Ok(known.unwrap_or(false))
+        Ok(inode.judge(name, self.store, local).unwrap_or(false))
     }
 }
 
 impl StoreView {
     /// Whether a file of the view is an attribute file under `name`, or `None` if that cannot be
-    /// told, because its content is not on this host.
+    /// told, because its content is not on this host or is damaged.
     pub fn is_attribute_file(&self, name: &str, inode: &StoredInode) -> Result<Option<bool>> {
         let local = |len| {
             let extents = self.extents(inode.ino)?;
@@ -77,21 +84,19 @@ impl StoreView {
             let now = self.store.read_local(inode.ino, 0, len)?;
             Ok(now.and_then(|(_, head)| head))
         };
-        inode.judge(name, &self.store, local)
+        Ok(inode.judge(name, &self.store, local))
     }
 }
 
 impl EncryptedLocalStore {
     /// Whether the file `ino` is an attribute file now under `name`. One whose content is not on
     /// this host counts as a file of the user.
-    pub(crate) fn is_attribute_file(&self, name: &str, ino: u64) -> Result<bool> {
+    pub(crate) fn is_attribute_file(&self, name: &str, ino: u64) -> bool {
         if !is_attribute_name(name) {
-            return Ok(false);
+            return false;
         }
-        let Some((inode, head)) = self.read_local(ino, 0, ATTRIBUTE_HEAD_BYTES)? else {
-            return Ok(false);
-        };
-        let known = inode.judge(name, self, |_| Ok(head))?;
-        Ok(known.unwrap_or(false))
+        let read = unless_damaged(self.read_local(ino, 0, ATTRIBUTE_HEAD_BYTES));
+        let known = read.and_then(|(inode, head)| inode.judge(name, self, |_| Ok(head)));
+        known.unwrap_or(false)
     }
 }
