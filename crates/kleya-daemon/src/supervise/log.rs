@@ -269,7 +269,7 @@ mod tests {
         std::os::unix::fs::symlink("/dev/full", &path).unwrap();
         let (from, mut pipe) = io::pipe().unwrap();
         let gid = rustix::process::getegid().as_raw();
-        let writing = std::thread::spawn(|| Sink::new(path, gid).copy(from));
+        let writing = std::thread::spawn(move || Sink::new(path, gid).copy(from));
         // More than a pipe holds.
         pipe.write_all(&vec![b'x'; 1 << 20]).unwrap();
         drop(pipe);

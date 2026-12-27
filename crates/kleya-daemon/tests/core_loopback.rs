@@ -491,6 +491,7 @@ async fn workstation_daemon_exits_automatically_after_idle_window() -> Result<()
         system_node: false,
         loopback_only: true,
         idle_timeout_override: Some(Duration::from_millis(120)),
+        supervisor: None,
         restart_args: vec![],
     };
     let cancel = CancellationToken::new();
