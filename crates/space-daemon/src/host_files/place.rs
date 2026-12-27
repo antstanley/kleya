@@ -3,7 +3,7 @@
 //! The directory that the user has chosen for caches may lie anywhere and have links on its path.
 //! From `kleya/` on every directory belongs to this user, is no link, and is closed to others.
 
-use super::tree::{is_dir, look, open_dir};
+use super::tree::{is_dir, look, open_dir, open_path};
 use crate::{
     limits::{HOST_FILES_OPEN_ATTEMPTS_MAX, HOST_FILES_OPEN_PAUSE},
     local_store::volume::mount_of,
@@ -67,11 +67,8 @@ fn open_cache_home(home: &Path, create: bool) -> io::Result<Option<(File, PathBu
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         found => found.map_err(at(home))?,
     };
-    let dir = File::open(&path).map_err(at(&path))?;
+    let dir = open_path(&path).map_err(at(&path))?;
     let meta = dir.metadata()?;
-    if !meta.is_dir() {
-        return Err(refused(&path, "is not a directory"));
-    }
     if meta.uid() != Uid::effective().as_raw() && meta.uid() != 0 {
         return Err(refused(&path, "belongs to another user"));
     }
@@ -91,11 +88,16 @@ fn is_space(file_system: &str, source: &str) -> bool {
     file_system.starts_with("nfs") && token.is_some_and(|(_, token)| is_token(token))
 }
 
-/// Refuse a volume that cannot keep the files from others, or whose files a Space stores.
+/// Refuse a volume that cannot keep the files from others, or whose files a Space stores. On one
+/// that hosts share, the daemon of one would delete what programs of another are using, because
+/// they do not see each other's locks.
 fn check_volume(dir: &File, path: &Path) -> io::Result<()> {
     let mount = mount_of(dir).map_err(|err| refused(path, &err.to_string()))?;
     if is_space(&mount.file_system, &mount.source) {
         return Err(refused(path, "is inside a mounted Space"));
+    }
+    if mount.is_remote {
+        return Err(refused(path, "is on a volume that other hosts can use too"));
     }
     if mount.ignores_owners {
         return Err(refused(path, "is on a volume that ignores who owns a file"));
@@ -137,6 +139,15 @@ fn own_dir(dir: &File, name: &CStr, path: &Path, create: bool) -> io::Result<Opt
     Ok(Some((own, is_new)))
 }
 
+/// Whether nothing is at `path`.
+fn is_missing(path: &Path) -> bool {
+    let found = fs::symlink_metadata(path).map_err(|err| err.kind());
+    matches!(
+        found,
+        Err(io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+    )
+}
+
 fn c_name(name: &str) -> io::Result<CString> {
     Ok(CString::new(name)?)
 }
@@ -148,6 +159,10 @@ impl SpaceDir {
     /// daemon uses it.
     pub(super) fn open(home: &Path, space: &str, create: bool) -> io::Result<Option<Self>> {
         assert!(!space.contains('/'));
+        // Nothing is left there, whatever else is wrong with the place.
+        if !create && is_missing(&home.join("kleya/workspaces").join(space)) {
+            return Ok(None);
+        }
         let Some((mut above, mut path)) = open_cache_home(home, create)? else {
             return Ok(None);
         };

@@ -74,7 +74,7 @@ fn a_directory_that_becomes_a_link_is_not_followed() {
     symlink(outside.path(), top.path().join("ws/swapped")).unwrap();
     let dev = level.dir.metadata().unwrap().dev();
     let before = fs::metadata(outside.path()).unwrap().mode();
-    let below = remove_entry(&level, c"swapped", Some(true), dev).unwrap();
+    let below = remove_entry(&level.dir, c"swapped", Some(true), dev).unwrap();
     assert!(below.is_none() && !top.path().join("ws/swapped").is_symlink());
     assert!(outside.path().join("kept").exists());
     assert_eq!(fs::metadata(outside.path()).unwrap().mode(), before);
@@ -135,7 +135,9 @@ fn a_directory_that_is_written_to_is_emptied_so_many_times() {
         let mut removed = Ok(false);
         for write in 0..=writes {
             for (name, told) in std::mem::take(&mut level.waiting) {
-                assert!(remove_entry(&level, &name, told, dev).unwrap().is_none());
+                assert!(remove_entry(&level.dir, &name, told, dev)
+                    .unwrap()
+                    .is_none());
             }
             if write < writes {
                 fs::write(path.join("new"), "x").unwrap();
@@ -193,4 +195,15 @@ fn a_count_that_is_stopped_or_too_deep_is_a_lower_bound() {
         let size = measure(open(top.path()), &mut || true).unwrap();
         assert_eq!(size.complete, complete, "{open_dirs}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_is_not_entered_either_without_the_newer_call() {
+    let root = open(Path::new("/"));
+    assert_eq!(open_and_compare(&root, c"proc").unwrap_err(), Errno::EXDEV);
+    assert_eq!(open_same_mount(&root, c"proc").unwrap_err(), Errno::EXDEV);
+    let top = dir();
+    fs::create_dir(top.path().join("ws")).unwrap();
+    open_and_compare(&open(top.path()), c"ws").unwrap();
 }

@@ -301,9 +301,9 @@ impl SpaceDaemon {
             });
             suspended.durability = logged(read);
         }
-        if !suspended.still_mounted {
-            self.host_files.give_up(suspended.config.space_id, None);
-        }
+        // Also if the mount could not be removed: programs cannot use it any more, and nobody may
+        // ever attach the Space here again.
+        self.host_files.give_up(suspended.config.space_id, None);
         if let Err(err) = suspended.local.seal() {
             warn!(error = %err, "the local store stays marked as having unflushed edits");
         }
@@ -331,8 +331,9 @@ impl SpaceDaemon {
     }
 
     pub(super) async fn handle_unmount(&self, teardown: Teardown) -> Result<SpaceIpcResponse> {
+        let since = std::time::Instant::now();
         let durability = self.tear_down(teardown).await?;
-        let host_files_left = self.delete_after_unmount().await;
+        let host_files_left = self.delete_after_unmount(since).await;
         Ok(SpaceIpcResponse::Unmounted {
             store_retained: self.store_dir.has_store(),
             durability,

@@ -127,6 +127,14 @@ impl StoreDir {
         fs::canonicalize(&place).unwrap_or(place)
     }
 
+    /// Whether the store, or what this host records about it, is in `dir`, a path without
+    /// symbolic links.
+    pub(crate) fn is_below(&self, dir: &Path) -> bool {
+        let own = self.default_place();
+        let own = fs::canonicalize(&own).unwrap_or(own);
+        own.starts_with(dir) || self.resolved_place().starts_with(dir)
+    }
+
     /// Path of the directory of the store, for messages.
     #[must_use]
     pub(crate) fn path(&self) -> PathBuf {

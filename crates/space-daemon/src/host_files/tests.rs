@@ -346,3 +346,58 @@ fn the_names_of_deleted_directories_lead_back_to_the_workspace() {
     let bytes = deleted_name(&longest).unwrap().to_bytes().len();
     assert!(bytes <= space_core::limits::FILE_NAME_BYTES_MAX);
 }
+
+#[test]
+fn an_ended_daemon_keeps_nothing_from_the_next_one() {
+    let host = Host::new();
+    let (ended, next) = (host.files(), host.files());
+    let (path, _) = ended.create(id(1), &ws("main")).unwrap();
+    ended.doom_known();
+    ended.release();
+    // A program goes on. The last deletion finds its directory, which is not for it to delete.
+    fs::create_dir(&path).unwrap();
+    assert_eq!(ended.delete(), vec![]);
+    next.create(id(1), &ws("main")).unwrap();
+}
+
+#[test]
+fn a_look_at_another_space_does_not_give_up_the_lock() {
+    for (used, other) in [(id(1), id(2)), (id(2), id(1))] {
+        let host = Host::new();
+        let files = host.files();
+        files.create(used, &ws("main")).unwrap();
+        files.doom(other, None);
+        assert_eq!(files.delete(), vec![]);
+        assert_eq!(files.status(used, &mut || true).unwrap().len(), 1);
+        let refused = host.files().create(used, &ws("main")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
+fn a_store_that_is_moved_there_later_is_not_deleted() {
+    let host = Host::new();
+    let files = host.files();
+    files.create(id(1), &ws("main")).unwrap();
+    let place = host.of(id(1)).join("main/demo");
+    fs::create_dir(&place).unwrap();
+    fs::write(place.join("edits"), "x").unwrap();
+    fs::create_dir(host.state()).unwrap();
+    symlink(&place, host.state().join("demo")).unwrap();
+    files.doom(id(1), None);
+    let left = files.delete();
+    assert!(place.join("edits").exists());
+    assert!(left.len() == 1 && left[0].why.contains("local store"));
+    assert!(files.create(id(1), &ws("other")).is_err());
+}
+
+#[test]
+fn nothing_is_left_where_nothing_was_made() {
+    let host = Host::new();
+    fs::create_dir(host.cache()).unwrap();
+    fs::set_permissions(host.cache(), fs::Permissions::from_mode(0o777)).unwrap();
+    let files = host.files();
+    files.create(id(1), &ws("main")).unwrap_err();
+    files.doom(id(1), None);
+    assert_eq!(files.delete(), vec![]);
+}

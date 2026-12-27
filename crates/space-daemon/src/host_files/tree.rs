@@ -5,10 +5,12 @@
 //! another file system is mounted is not entered either.
 
 use crate::limits::{HOST_FILES_DELETE_PASSES_MAX, HOST_FILES_OPEN_DIRS_MAX};
+#[cfg(target_os = "linux")]
+use crate::local_store::volume::mount_id;
 use nix::{
     dir::{Dir, Type},
     errno::Errno,
-    fcntl::{openat, renameat, AtFlags, OFlag},
+    fcntl::{open, openat, renameat, AtFlags, OFlag},
     sys::stat::{fchmodat, fstatat, FchmodatFlags, FileStat, Mode, SFlag},
     unistd::{unlinkat, UnlinkatFlags},
 };
@@ -18,6 +20,7 @@ use std::{
     fs::File,
     io,
     os::{fd::OwnedFd, unix::fs::MetadataExt as _},
+    path::Path,
 };
 
 const DIR_FLAGS: OFlag = OFlag::O_RDONLY
@@ -46,7 +49,12 @@ pub(super) fn open_dir(dir: &File, name: &CStr) -> io::Result<File> {
     Ok(openat(dir, name, DIR_FLAGS, Mode::empty())?.into())
 }
 
-/// The same, but not if another file system is mounted there, or the same one once more.
+/// The same for a path, of which only the last part is checked.
+pub(super) fn open_path(path: &Path) -> io::Result<File> {
+    Ok(open(path, DIR_FLAGS, Mode::empty())?.into())
+}
+
+/// Like [`open_dir`], but not if another file system is mounted there, or the same one once more.
 #[cfg(target_os = "linux")]
 fn open_same_mount(dir: &File, name: &CStr) -> nix::Result<OwnedFd> {
     use nix::fcntl::{openat2, OpenHow, ResolveFlag};
@@ -55,8 +63,19 @@ fn open_same_mount(dir: &File, name: &CStr) -> nix::Result<OwnedFd> {
         .resolve(ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS);
     match openat2(dir, name, how) {
         // Older than Linux 5.6, or a filter that does not know the call.
-        Err(Errno::ENOSYS | Errno::EPERM) => openat(dir, name, DIR_FLAGS, Mode::empty()),
+        Err(Errno::ENOSYS | Errno::EPERM) => open_and_compare(dir, name),
         opened => opened,
+    }
+}
+
+/// The same without the newer call. The device tells nothing about a directory of the same file
+/// system that is mounted there.
+#[cfg(target_os = "linux")]
+fn open_and_compare(dir: &File, name: &CStr) -> nix::Result<OwnedFd> {
+    let opened = File::from(openat(dir, name, DIR_FLAGS, Mode::empty())?);
+    match (mount_id(dir), mount_id(&opened)) {
+        (Ok(above), Ok(own)) if above == own => Ok(opened.into()),
+        _ => Err(Errno::EXDEV),
     }
 }
 
@@ -170,17 +189,17 @@ impl Level {
     }
 }
 
-/// Delete one entry of `level` that is no directory, or enter it if it is one.
-fn remove_entry(level: &Level, name: &CStr, told: Option<bool>, dev: u64) -> io::Result<Below> {
-    if is_dir_entry(&level.dir, name, told)? {
-        return match Level::enter(&level.dir, name, dev) {
+/// Delete one entry of `dir` that is no directory, or enter it if it is one.
+fn remove_entry(dir: &File, name: &CStr, told: Option<bool>, dev: u64) -> io::Result<Below> {
+    if is_dir_entry(dir, name, told)? {
+        return match Level::enter(dir, name, dev) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             // A program has put a link or a file in its place since it was listed.
-            Err(err) if is_other(&err) => unlink(&level.dir, name),
+            Err(err) if is_other(&err) => unlink(dir, name),
             entered => entered.map(Some),
         };
     }
-    unlink(&level.dir, name)
+    unlink(dir, name)
 }
 
 fn unlink(dir: &File, name: &CStr) -> io::Result<Below> {
@@ -206,21 +225,15 @@ pub(super) type Aside<'a> = &'a dyn Fn() -> io::Result<CString>;
 /// so that a tree of any depth needs few open files. The caller deletes these too.
 pub(super) fn remove(top: &File, name: &CStr, aside: Aside<'_>) -> io::Result<()> {
     let dev = top.metadata()?.dev();
-    let Some(stat) = look(top, name)? else {
-        return Ok(());
-    };
-    if !is_dir(&stat) {
-        return gone(unlinkat(top, name, UnlinkatFlags::NoRemoveDir));
-    }
     let mut failed: Option<io::Error> = None;
-    let mut levels = vec![Level::enter(top, name, dev)?];
+    let mut levels: Vec<Level> = remove_entry(top, name, None, dev)?.into_iter().collect();
     while let Some(mut level) = levels.pop() {
         assert!(
             levels.len() < HOST_FILES_OPEN_DIRS_MAX,
             "few directories are open"
         );
         let step = if let Some((name, told)) = level.waiting.pop() {
-            let below = remove_entry(&level, &name, told, dev);
+            let below = remove_entry(&level.dir, &name, told, dev);
             let has_room = levels.len() + 1 < HOST_FILES_OPEN_DIRS_MAX;
             let below = match below {
                 Ok(Some(below)) if !has_room => move_up(&level, &below, top, aside),

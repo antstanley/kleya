@@ -12,6 +12,26 @@ pub(crate) struct MountOf {
     /// What is mounted, such as a device or an export of a server.
     pub(crate) source: String,
     pub(crate) ignores_owners: bool,
+    /// Whether other hosts can have the same files.
+    pub(crate) is_remote: bool,
+}
+
+/// File systems of Linux whose files another host has or can have too.
+#[cfg(any(target_os = "linux", test))]
+const REMOTE_FILE_SYSTEMS: &[&str] = &[
+    "9p", "afs", "ceph", "cifs", "gfs2", "gpfs", "lustre", "ncpfs", "nfs", "nfs4", "ocfs2", "smb3",
+    "smbfs", "virtiofs",
+];
+/// Parts of the types of such file systems that run as a program.
+#[cfg(any(target_os = "linux", test))]
+const REMOTE_FUSE: &[&str] = &["ceph", "gcsfuse", "gluster", "rclone", "s3", "sshfs"];
+
+/// Whether another host can have the files of a volume of the type `file_system`.
+#[cfg(any(target_os = "linux", test))]
+fn is_remote(file_system: &str) -> bool {
+    let by_program = file_system.strip_prefix("fuse.");
+    REMOTE_FILE_SYSTEMS.contains(&file_system)
+        || by_program.is_some_and(|name| REMOTE_FUSE.iter().any(|part| name.contains(part)))
 }
 
 /// Whether a new place may lie on `file_system`.
@@ -50,12 +70,19 @@ fn unknown(what: &str) -> SpaceError {
 /// ext3 and ext4 have the same number.
 #[cfg(target_os = "linux")]
 pub(crate) fn mount_of(dir: &File) -> Result<MountOf> {
-    use std::os::fd::AsRawFd as _;
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
-    let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
-    let id = id.ok_or_else(|| unknown("no mount ID"))?.trim();
+    let id = mount_id(dir)?;
     let table = std::fs::read_to_string("/proc/self/mountinfo")?;
-    find_mount(&table, id).ok_or_else(|| unknown("it is not in the mount table"))
+    find_mount(&table, &id).ok_or_else(|| unknown("it is not in the mount table"))
+}
+
+/// The ID of the mount that holds `file`. A directory that is mounted a second time has another.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_id(file: &File) -> Result<String> {
+    use std::os::fd::AsRawFd as _;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
+    let id = id.ok_or_else(|| unknown("no mount ID"))?;
+    Ok(id.trim().to_owned())
 }
 
 /// The mount in the line of `/proc/self/mountinfo` with the mount ID `id`.
@@ -66,9 +93,11 @@ fn find_mount(table: &str, id: &str) -> Option<MountOf> {
         .find(|line| line.split(' ').next() == Some(id))?;
     let (mount, source) = line.split_once(" - ")?;
     let mut fields = source.split(' ');
+    let file_system = fields.next()?.to_owned();
     Some(MountOf {
         mountpoint: unescaped(mount.split(' ').nth(4)?),
-        file_system: fields.next()?.to_owned(),
+        is_remote: is_remote(&file_system),
+        file_system,
         source: unescaped(fields.next()?),
         ignores_owners: false,
     })
@@ -100,8 +129,7 @@ pub(crate) fn mount_of(dir: &File) -> Result<MountOf> {
         let bytes: Vec<u8> = bytes.take_while(|byte| *byte != 0).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let ignores = nix::mount::MntFlags::MNT_IGNORE_OWNERSHIP.bits();
-    let has_flag = i64::from(stat.f_flags) & i64::from(ignores) != 0;
+    let has = |flag: nix::mount::MntFlags| i64::from(stat.f_flags) & i64::from(flag.bits()) != 0;
     let mountpoint = text(&stat.f_mntonname);
     if mountpoint.is_empty() {
         return Err(unknown("it has no mountpoint"));
@@ -110,7 +138,8 @@ pub(crate) fn mount_of(dir: &File) -> Result<MountOf> {
         mountpoint,
         file_system: text(&stat.f_fstypename),
         source: text(&stat.f_mntfromname),
-        ignores_owners: has_flag,
+        ignores_owners: has(nix::mount::MntFlags::MNT_IGNORE_OWNERSHIP),
+        is_remote: !has(nix::mount::MntFlags::MNT_LOCAL),
     })
 }
 
@@ -138,6 +167,30 @@ mod tests {
         assert!(!is_accepted(
             &volume_of(Path::new("/dev/shm")).unwrap().file_system
         ));
+    }
+
+    #[test]
+    fn a_volume_that_other_hosts_can_have_is_remote() {
+        for remote in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb3",
+            "fuse.sshfs",
+            "fuse.glusterfs",
+        ] {
+            assert!(is_remote(remote), "{remote}");
+        }
+        for local in [
+            "ext4",
+            "xfs",
+            "btrfs",
+            "tmpfs",
+            "overlay",
+            "fuse.fuse-overlayfs",
+        ] {
+            assert!(!is_remote(local), "{local}");
+        }
     }
 
     #[cfg(target_os = "linux")]
