@@ -658,7 +658,7 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 
 Nothing was changed on that Node. Each `conflict` row names the item and the reason:
 
-- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
+- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it. A server in `~/.omp/agent/.mcp.json` counts too, because Kleya's in `mcp.json` would hide it from OMP.
 - **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
 - **`cannot be parsed` for `~/.omp/agent/mcp.json`:** This file must be plain JSON, also if it looks right to you: OMP ignores all of it for a comment, a trailing comma or a byte order mark. Remove them.
 - **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.

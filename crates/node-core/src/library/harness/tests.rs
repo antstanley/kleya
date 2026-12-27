@@ -410,6 +410,9 @@ fn files_are_grouped_by_what_a_person_knows_them_as() {
     assert_eq!(config_names(".config/opencode"), None);
     assert!(names.iter().all(|name| rival_keys(name) == Some(&["mcp"])));
     assert_eq!(rival_keys(".codex/config.toml"), None);
+    assert_eq!(second_file(omp::FILES[0]), Some(".omp/agent/.mcp.json"));
+    assert_eq!(second_file(omp::SECOND_FILE), None);
+    assert_eq!(second_file(".codex/config.toml"), None);
 }
 
 #[test]

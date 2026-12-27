@@ -13,7 +13,7 @@ use kleya_core::{Error, Result};
 use node_core::{
     library::{
         config::{is_strict_json, ConfigFile, Edited, Entry, Fields},
-        harness::{config_names, rival_keys, ConfigTable, FileSource, Rendered},
+        harness::{config_names, rival_keys, second_file, ConfigTable, FileSource, Rendered},
         limits::{LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX},
         HarnessId, Library, LibraryCause, LibraryServerName,
     },
@@ -258,6 +258,37 @@ impl Plan {
         };
         if let Err(cause) = assessed {
             self.items.add(path.to_owned(), Finding::Conflict(cause));
+        }
+        if let (Some(to), Some(second)) = (&to, second_file(path)) {
+            self.compare_second(home, second, from.as_ref(), to)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse each new server that would hide one of the user in the file `second`. What the
+    /// harness cannot read there is not hidden.
+    fn compare_second(
+        &mut self,
+        home: &Tree,
+        second: &str,
+        from: Option<&ConfigRecord>,
+        to: &ConfigRecord,
+    ) -> Result<()> {
+        let Ok(Some(bytes)) = read_config(home, second)? else {
+            return Ok(());
+        };
+        let keys: Vec<&str> = to.keys.iter().map(String::as_str).collect();
+        let file = ConfigFile::open(Some(&bytes), to.format, &keys);
+        let Some(file) = file.ok().filter(|_| is_strict_json(&bytes)) else {
+            return Ok(());
+        };
+        for name in to.entries.keys() {
+            let is_new = from.is_none_or(|from| !from.entries.contains_key(name));
+            if is_new && matches!(file.entry(name), Ok(Some(_))) {
+                let item = format!("{second}#{}.{name}", keys.join("."));
+                self.items
+                    .add(item, Finding::Conflict(LibraryCause::Exists));
+            }
         }
         Ok(())
     }
