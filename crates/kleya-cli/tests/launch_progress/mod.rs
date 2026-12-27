@@ -5,6 +5,7 @@ use super::{
     display_text::{assert_safe, Host},
     node_answers, own_host_info, write_exec, UPDATED_NODE,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
 use kleya_core::{Blake3Digest, IrohEndpointId, PluginName};
 use kleya_ipc::{
@@ -12,7 +13,7 @@ use kleya_ipc::{
     HostBindingState, PrivateUnixListener, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
     KLEYAD_STREAMS_SOCKET_NAME,
 };
-use node_core::NodeFrame;
+use node_core::{NodeFrame, NodeRequest};
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -26,6 +27,8 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::UnixStream,
 };
+
+mod secrets;
 
 const TOKEN: [u8; 32] = [7; 32];
 const OTHER: &str = "0123456789ab";
@@ -48,6 +51,11 @@ struct Script {
     started: Vec<bool>,
     /// Answers to `Check`. The last one is repeated.
     readiness: VecDeque<NodeFrame>,
+    /// Programs that `kleya` has started.
+    requests: Vec<NodeRequest>,
+    /// What the control socket of `kleya-noded` was asked, and what it says to that.
+    control: Vec<serde_json::Value>,
+    control_says: fn(&serde_json::Value) -> Option<serde_json::Value>,
 }
 
 impl Script {
@@ -59,7 +67,39 @@ impl Script {
             noded: LOCAL_REVISION,
             started: Vec::new(),
             readiness: readiness.into_iter().collect(),
+            requests: Vec::new(),
+            control: Vec::new(),
+            control_says: |_| panic!("nobody has secrets to send"),
         }
+    }
+
+    /// Be the control socket of `kleya-noded`. `None` if it says nothing.
+    fn answer_control(&mut self, request: &BusRequest) -> Option<BusResponse> {
+        let BusRequest::RemoteCoreRequest { frame, .. } = request else {
+            return None;
+        };
+        let CoreFrame::CapabilityControl {
+            capability,
+            instance,
+            payload_b64,
+        } = frame
+        else {
+            return None;
+        };
+        assert_eq!(
+            (capability.as_str(), instance.as_str()),
+            ("nodes", "default")
+        );
+        let asked = serde_json::from_slice(&B64.decode(payload_b64).unwrap()).unwrap();
+        let reply = (self.control_says)(&asked);
+        self.control.push(asked);
+        reply.map(|reply| BusResponse::RemoteCoreReply {
+            frame: CoreFrame::CapabilityControlReply {
+                payload_b64: B64.encode(reply.to_string()),
+            },
+            node_revision: self.kleyad.into(),
+            binding: None,
+        })
     }
 
     fn answer(&mut self, request: BusRequest) -> BusResponse {
@@ -152,10 +192,20 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
     write_frame(&mut stream, &answer).await.unwrap();
     // The operation itself is not under test.
     if let Ok(NodeFrame::Start {
-        ignore_readiness, ..
+        ignore_readiness,
+        request,
+        ..
     }) = read_frame(&mut stream).await
     {
-        script.lock().unwrap().started.push(ignore_readiness);
+        let is_job = matches!(request, NodeRequest::Apply { .. });
+        {
+            let mut script = script.lock().unwrap();
+            script.started.push(ignore_readiness);
+            script.requests.push(request);
+        }
+        if is_job {
+            let _ = write_frame(&mut stream, &NodeFrame::finished(0)).await;
+        }
     }
 }
 
@@ -168,7 +218,21 @@ async fn answer_client(
     let _hello: BusHello = read_frame(&mut stream).await.unwrap();
     let mut checks = tokio::task::JoinSet::new();
     while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
-        let answer = script.lock().unwrap().answer(request);
+        let is_control = matches!(
+            &request,
+            BusRequest::RemoteCoreRequest {
+                frame: CoreFrame::CapabilityControl { .. },
+                ..
+            }
+        );
+        let answer = if is_control {
+            let Some(answer) = script.lock().unwrap().answer_control(&request) else {
+                return std::future::pending().await;
+            };
+            answer
+        } else {
+            script.lock().unwrap().answer(request)
+        };
         write_frame(&mut stream, &answer).await.unwrap();
         let BusResponse::StreamReady { direction, .. } = answer else {
             continue;
@@ -176,8 +240,11 @@ async fn answer_client(
         let mut claimed = streams.accept().await;
         if direction == StreamDirection::Uni {
             // Accept what follows a `Start`, and drop it.
-            let _ = claimed.read_exact(&mut [0; 32]).await;
-            let _ = claimed.write_all(&[0]).await;
+            checks.spawn(async move {
+                let _ = claimed.read_exact(&mut [0; 32]).await;
+                let _ = claimed.write_all(&[0]).await;
+                let _ = tokio::io::copy(&mut claimed, &mut tokio::io::sink()).await;
+            });
             continue;
         }
         let (script, stdout) = (Arc::clone(&script), stdout.clone());
@@ -206,8 +273,8 @@ async fn launch(script: Script, flags: &[&str]) -> Launched {
     launch_with(script, flags, &[]).await
 }
 
-async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> Launched {
-    let host = Host::new();
+/// Let the compute provider launch the Node `new`, and leave a file `called` when it is started.
+fn provide_new_node(host: &Host, with_preflight: bool) {
     let node = json!({
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
         "state": "running", "managed": true,
@@ -216,27 +283,29 @@ async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> La
     let launched = json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node});
     let running = json!({"kind": "node", "id": 0, "node": node});
     let mut answers = vec![launched, running];
-    if !flags.contains(&"fingerprint") {
+    if with_preflight {
         answers.insert(0, preflight);
     }
     let answers = answers.iter().map(|a| format!("read -r _; echo '{a}'\n"));
-    write_exec(
-        &host.bin_dir.join("kleya-node-mock"),
-        &answers.collect::<String>(),
+    let called = host.tmp.path().join("called");
+    let script = format!(
+        ": > '{}'\n{}",
+        called.display(),
+        answers.collect::<String>()
     );
+    write_exec(&host.bin_dir.join("kleya-node-mock"), &script);
+}
+
+/// Be the local `kleyad` and the Node behind it, for every client. Its sockets exist from now on.
+fn serve(
+    host: &Host,
+    script: Arc<Mutex<Script>>,
+    stdout: PathBuf,
+) -> impl std::future::Future<Output = ()> {
     let bind = |name| PrivateUnixListener::bind(host.run_dir.join(name)).unwrap();
     let listener = bind(KLEYAD_SOCKET_NAME);
     let streams = Arc::new(bind(KLEYAD_STREAMS_SOCKET_NAME));
-    let script = Arc::new(Mutex::new(script));
-
-    let stdout = host.tmp.path().join("stdout");
-    let args = [&["--provider", "mock", "launch"], flags].concat();
-    let mut command = host.command(&args);
-    command.envs(env.iter().copied());
-    command.stdout(fs::File::create(&stdout).unwrap());
-    command.stderr(Stdio::piped());
-    let child = tokio::process::Command::from(command).spawn().unwrap();
-    let kleyad = async {
+    async move {
         let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -247,7 +316,21 @@ async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> La
                 Some(ended) = clients.join_next() => ended.unwrap(),
             }
         }
-    };
+    }
+}
+
+async fn launch_with(script: Script, flags: &[&str], env: &[(&str, &str)]) -> Launched {
+    let host = Host::new();
+    provide_new_node(&host, !flags.contains(&"fingerprint"));
+    let script = Arc::new(Mutex::new(script));
+    let stdout = host.tmp.path().join("stdout");
+    let args = [&["--provider", "mock", "launch"], flags].concat();
+    let mut command = host.command(&args);
+    command.envs(env.iter().copied());
+    command.stdout(fs::File::create(&stdout).unwrap());
+    command.stderr(Stdio::piped());
+    let kleyad = serve(&host, Arc::clone(&script), stdout.clone());
+    let child = tokio::process::Command::from(command).spawn().unwrap();
     let done = tokio::select! {
         done = tokio::time::timeout(SOON, child.wait_with_output()) => done.unwrap().unwrap(),
         () = kleyad => unreachable!(),

@@ -753,3 +753,31 @@ async fn unpublished_data_is_named_and_does_not_keep_the_node() {
         lab.assert_terminated(true);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_is_gone_is_said_to_have_had_stored_secrets() {
+    let lab = Lab::new(&[]);
+    let creds = lab.tmp.path().join(".config/kleya/creds");
+    fs::create_dir_all(&creds).unwrap();
+    fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
+    let list = creds.join("deliveries.jsonl");
+    let line = |host_id: &str, name: &str| {
+        let entry = serde_json::json!({
+            "time": 1, "node": "a", "host_id": host_id, "name": name, "variable": "NPM_TOKEN",
+            "fingerprint": "0".repeat(16), "approved": false,
+        });
+        format!("{entry}\n")
+    };
+    fs::write(&list, line(UPDATED_NODE, "npm") + &line("other", "docs")).unwrap();
+    fs::set_permissions(&list, fs::Permissions::from_mode(0o600)).unwrap();
+    let run = output(lab.terminate(&["--yes"])).await;
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(run.stdout, b"terminated box-1\n");
+    let said = String::from_utf8(run.stderr).unwrap();
+    let expected = "node 'box-1' had got stored secrets, and each works until its issuer ends it: \
+                    npm (NPM_TOKEN, 0000000000000000). If a program there can have passed them \
+                    on, end them there";
+    assert!(said.contains(expected), "{said}");
+    assert!(!said.contains("docs"), "{said}");
+    lab.assert_terminated(true);
+}
