@@ -51,12 +51,20 @@ struct Known {
 struct JjRepository {
     path: String,
     config_id: Option<Vec<u8>>,
+    /// A file with settings that a `jj` before 0.37 has left in the repository or the workspace.
+    /// The next `jj` moves it to the configuration directory that it uses.
+    old_settings: Option<String>,
 }
+
+/// The repository of the Space.
+const SHARED: &str = "repo/.jj/repo";
 
 /// What is at a path.
 enum Entry {
     Dir,
     File(Vec<u8>),
+    /// A file that is too large to be one that `jj` finds a repository or settings by.
+    Large,
 }
 
 /// Reads entries. It follows no symbolic links, which can lead out of the Space.
@@ -74,7 +82,7 @@ impl Reader<'_> {
                 };
                 Ok(match inode.ftype {
                     FType3::Dir => Some(Entry::Dir),
-                    FType3::Reg if !is_pointer(inode.size) => None,
+                    FType3::Reg if !is_pointer(inode.size) => Some(Entry::Large),
                     FType3::Reg => {
                         let small = SmallFiles { vfs, view };
                         Some(Entry::File(small.read(path, &inode)?))
@@ -84,6 +92,15 @@ impl Reader<'_> {
             }
             Self::Disk(root) => entry_on_disk(root, path),
         }
+    }
+
+    /// The file `settings` in the directory `dir`, if `jj` has not moved it yet. It gives the
+    /// directory the file `id` when it does.
+    fn old_settings(&self, dir: &str, settings: &str, id: &str) -> Result<Option<String>> {
+        let path = format!("{dir}/{settings}");
+        let is_file = matches!(self.entry(&path)?, Some(Entry::File(_) | Entry::Large));
+        let is_old = is_file && self.entry(&format!("{dir}/{id}"))?.is_none();
+        Ok(is_old.then_some(path))
     }
 }
 
@@ -109,8 +126,11 @@ fn entry_on_disk(root: &Path, path: &str) -> Result<Option<Entry>> {
     if found.is_dir() {
         return Ok(Some(Entry::Dir));
     }
-    if !found.is_file() || !is_pointer(found.len()) {
+    if !found.is_file() {
         return Ok(None);
+    }
+    if !is_pointer(found.len()) {
+        return Ok(Some(Entry::Large));
     }
     Ok(Some(Entry::File(fs::read(&at)?)))
 }
@@ -145,7 +165,7 @@ fn repository_of(
     let dir = format!("ws/{workspace}/.jj");
     let own = format!("{dir}/repo");
     let path = match reader.entry(&own)? {
-        None => return Ok(None),
+        None | Some(Entry::Large) => return Ok(None),
         Some(Entry::Dir) => own,
         Some(Entry::File(pointer)) => {
             let Some(path) = resolve(root, &dir, &pointer) else {
@@ -159,9 +179,47 @@ fn repository_of(
     };
     let config_id = match reader.entry(&format!("{path}/config-id"))? {
         Some(Entry::File(id)) => Some(id),
-        Some(Entry::Dir) | None => None,
+        Some(Entry::Dir | Entry::Large) | None => None,
     };
-    Ok(Some(JjRepository { path, config_id }))
+    let of_repository = reader.old_settings(&path, "config.toml", "config-id")?;
+    let old_settings = match of_repository {
+        None => reader.old_settings(&dir, "workspace-config.toml", "workspace-config-id")?,
+        found => found,
+    };
+    Ok(Some(JjRepository {
+        path,
+        config_id,
+        old_settings,
+    }))
+}
+
+/// Why a `jj` that has not the configuration directory of the user must not open `workspace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Unasked {
+    /// It has another repository than the one of the Space, or none.
+    Elsewhere(String),
+    /// Such a `jj` would take settings away from the user. That ends when the managed setting can
+    /// be made.
+    OldSettings(String),
+}
+
+/// Whether such a `jj` may be asked about the repository of the Space at `root` through
+/// `workspace`, and why not. Reads the files as programs do.
+pub(super) async fn may_ask(
+    root: &Path,
+    workspace: &WorkspaceName,
+) -> Result<std::result::Result<(), Unasked>> {
+    let found = Files::Disk.repository(root, workspace).await?;
+    let found = found.filter(|found| found.path == SHARED);
+    let Some(found) = found else {
+        let reason = format!("ws/{workspace} does not use the jj repository of the Space");
+        return Ok(Err(Unasked::Elsewhere(reason)));
+    };
+    Ok(found.old_settings.map_or(Ok(()), |path| {
+        Err(Unasked::OldSettings(format!(
+            "the settings in {path} cannot be moved to your configuration directory yet"
+        )))
+    }))
 }
 
 impl Files {
@@ -188,15 +246,19 @@ impl Files {
 }
 
 impl JjSettings {
-    /// Try again what has failed, at the next look.
+    /// Ask about each repository again at the next look, also if its setting was there: the user
+    /// may have deleted it with other files of the configuration directory.
     pub(crate) fn try_again(&mut self) {
-        self.0.retain(|_, known| known.again_at.is_none());
+        self.0.clear();
     }
 
     fn is_done(&self, repository: &JjRepository) -> bool {
         self.0.get(&repository.path).is_some_and(|known| {
-            let waits = known.again_at.is_none_or(|again| Instant::now() < again);
-            known.id == repository.config_id && waits
+            let is_settled = match known.again_at {
+                Some(again) => Instant::now() < again,
+                None => repository.old_settings.is_none(),
+            };
+            known.id == repository.config_id && is_settled
         })
     }
 
@@ -258,7 +320,7 @@ impl JjSettings {
         };
         // `jj` has given it an ID if it had none.
         let after = files.repository(root, workspace).await?;
-        let id = after.and_then(|after| after.config_id);
+        let (id, old_settings) = after.map_or((None, None), |it| (it.config_id, it.old_settings));
         let path = repository.path;
         match &problem {
             None => info!(%path, "jj keeps the commits of refs that are gone"),
@@ -267,7 +329,7 @@ impl JjSettings {
             }
             Some(_) => {}
         }
-        let is_known = problem.is_none() && id.is_some();
+        let is_known = problem.is_none() && id.is_some() && old_settings.is_none();
         let again_at = (!is_known).then(|| Instant::now() + JJ_SETTING_RETRY);
         let known = Known {
             id,

@@ -329,3 +329,194 @@ async fn jj_in_a_local_copy_has_the_setting() {
     a.stop().await;
     copied.0.stop().await;
 }
+
+/// Neither what the user has set to print a value nor another value on top of it hides it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_of_the_user_is_found_however_it_is_shown() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9c);
+    let a = with_git(&lab).await;
+    let of_repository = |value: &str| {
+        format!(
+            "grep -x 'abandon-unreachable-commits = {value}' \
+             \"$(jj -R ws/agent-1 --ignore-working-copy config path --repo 2> /dev/null)\""
+        )
+    };
+    let set = "jj -R ws/agent-1 config set";
+    let opposite = "git.abandon-unreachable-commits true";
+    for (settings, value) in [
+        (
+            format!("{set} --repo {opposite}; {set} --workspace {opposite}"),
+            "true",
+        ),
+        (
+            format!("{set} --repo {opposite}; {set} --repo templates.config_list '\"\"'"),
+            "true",
+        ),
+        // `jj` cannot use this one at all.
+        (
+            format!("{set} --repo templates.config_list '\"missing\"'"),
+            "false",
+        ),
+    ] {
+        a.sh("rm -rf ws/agent-1/.jj").await;
+        a.sh(OWN_REPOSITORY).await;
+        a.sh(&settings).await;
+        a.attach("agent-1", false).await;
+        assert_eq!(a.problem().await, None, "{settings}");
+        let (is_there, printed) = a.try_sh(&of_repository(value)).await;
+        assert!(is_there, "{settings}: {printed}");
+    }
+    a.stop().await;
+}
+
+/// The `jj` of the daemon has a directory of its own, and would move them there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_of_an_old_repository_wait_for_the_directory_of_the_user() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9d);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    let set_mode = |mode| fs::set_permissions(a.home(), fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o500);
+    a.sh(
+        "rm -f repo/.jj/repo/config-id; echo 'ui.color = \"never\"' > repo/.jj/repo/config.toml
+          echo 'ui.editor = \"mine\"' > ws/agent-1/.jj/workspace-config.toml",
+    )
+    .await;
+    a.look().await;
+    a.flush("agent-1").await;
+    let left =
+        "jj: the settings in repo/.jj/repo/config.toml cannot be moved to your configuration \
+                directory yet";
+    assert_eq!(a.shared().await.unpublished, [left]);
+    a.sh(
+        "test ! -L repo/.jj/repo/config.toml; test ! -e repo/.jj/repo/config-id
+          test ! -L ws/agent-1/.jj/workspace-config.toml",
+    )
+    .await;
+    set_mode(0o700);
+    a.attach("agent-1", false).await;
+    assert_eq!(a.problem().await, None);
+    assert_eq!(
+        a.sh(SETTINGS).await,
+        "ui.color = \"never\"\n\n[git]\nabandon-unreachable-commits = false"
+    );
+    let editor = "jj -R ws/agent-1 --ignore-working-copy config list --workspace ui.editor";
+    assert_eq!(a.sh(editor).await, "ui.editor = \"mine\"");
+
+    // The next host has everything all the same.
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.sh("cat ws/agent-1/one.txt; jj -R ws/agent-1 log -r topic")
+        .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Settings of a workspace can come to a repository that the daemon has looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_settings_of_a_workspace_go_to_the_user_too() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9e);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.publish("agent-1").await;
+    assert_eq!(a.sh(VALUE).await, KEPT);
+    // The daemon has to ask about a new operation.
+    a.sh("cd ws/agent-1; jj commit --quiet -m more
+          echo 'ui.editor = \"mine\"' > .jj/workspace-config.toml")
+        .await;
+    a.publish("agent-1").await;
+    let editor = "jj -R ws/agent-1 --ignore-working-copy config list --workspace ui.editor";
+    assert_eq!(a.sh(editor).await, "ui.editor = \"mine\"");
+    a.stop().await;
+}
+
+/// It has settings, but `~/.config/jj` was cleaned up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attach_makes_a_setting_again_that_was_deleted() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0x9f);
+    let a = with_git(&lab).await;
+    a.sh(OWN_REPOSITORY).await;
+    a.look().await;
+    assert_eq!(a.sh(VALUE).await, KEPT);
+    a.sh("rm -rf \"$HOME/jj/repos\"").await;
+    a.attach("agent-1", false).await;
+    assert_eq!(a.sh(VALUE).await, KEPT);
+    a.stop().await;
+}
+
+/// A `jj` that does not answer about settings, and is the usual one otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jj_that_hangs_holds_up_neither_an_attach_nor_a_release() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xa0);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let jj = std::env::split_paths(&path).map(|dir| dir.join("jj"));
+    let jj = jj.into_iter().find(|jj| jj.is_file()).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *' config '*) exec sleep 600;; esac\nexec '{}' \"$@\"\n",
+        jj.display()
+    );
+    fs::write(dir.path().join("jj"), script).unwrap();
+    fs::set_permissions(dir.path().join("jj"), fs::Permissions::from_mode(0o755)).unwrap();
+    let dirs = std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&path));
+    // Nextest runs each test in a process of its own.
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    let since = Instant::now();
+    a.attach("agent-1", false).await;
+    let problem = "jj may hide commits in ws/agent-1: jj has not answered within 5 seconds";
+    assert_eq!(a.problem().await.as_deref(), Some(problem));
+    a.publish("agent-1").await;
+    a.release("agent-1").await;
+    assert!(
+        since.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        since.elapsed()
+    );
+    a.look().await;
+    assert_eq!(a.problem().await, None);
+    a.stop().await;
+}
+
+/// The Space has operations of `jj`, and this workspace a repository of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workspace_with_its_own_repository_is_stored_beside_a_shared_one() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xa1);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.attach("agent-2", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.publish("agent-1").await;
+    a.sh(
+        "cd ws/agent-2; jj git init --quiet 2> /dev/null; echo own > own.txt
+          jj commit --quiet -m own; rm -f .jj/repo/config-id
+          echo 'ui.color = \"never\"' > .jj/repo/config.toml",
+    )
+    .await;
+    a.flush("agent-2").await;
+    assert_eq!(a.problem().await, None);
+    a.release("agent-2").await;
+    a.stop().await;
+}

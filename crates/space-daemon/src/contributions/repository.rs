@@ -209,13 +209,20 @@ fn left_in_worktree(path: &str) -> Option<String> {
     .then(|| format!("worktrees/{workspace}/{first}"))
 }
 
+/// Whether the directory `name` in `ws/` is a workspace of `jj` that uses a repository elsewhere,
+/// as those of the Space do. One with a repository of its own knows nothing of their operations.
+fn shares_jj(view: &StoreView, name: &str) -> Result<bool> {
+    let repo = find(view, &format!("ws/{name}/.jj/repo"))?;
+    Ok(repo.is_some_and(|repo| repo.ftype != FType3::Dir))
+}
+
 /// The first workspace on this host that is one of `jj`.
 fn other_jj_workspace(view: &StoreView) -> Result<Option<WorkspaceName>> {
     let Some(dir) = find(view, "ws")? else {
         return Ok(None);
     };
     for name in view.dirents(dir.ino)?.into_keys() {
-        let is_jj = find(view, &format!("ws/{name}/.jj"))?.is_some();
+        let is_jj = shares_jj(view, &name)?;
         if let Some(workspace) = WorkspaceName::new(name).ok().filter(|_| is_jj) {
             return Ok(Some(workspace));
         }
@@ -363,7 +370,7 @@ impl Repository {
 
     fn read_checkout(&mut self, small: &SmallFiles<'_>, workspace: &WorkspaceName) -> Result<()> {
         let dir = format!("ws/{workspace}/.jj");
-        if find(small.view, &dir)?.is_some() {
+        if shares_jj(small.view, workspace.as_str())? {
             let checkout = find(small.view, &format!("{dir}/working_copy/checkout"))?;
             let content = checkout.map(|inode| small.read("checkout", &inode));
             let content = content.transpose()?;

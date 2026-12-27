@@ -4,7 +4,7 @@
 //! lock that an NFS call needs, nor the state of the daemon. They run without the config of the
 //! user and without hooks, and see nothing of the environment of the daemon.
 
-use super::jj_setting::NOT_INSTALLED;
+use super::jj_setting::{may_ask, Unasked, NOT_INSTALLED};
 use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
 use space_core::{
     limits::REPO_TOOL_OUTPUT_BYTES_MAX,
@@ -48,6 +48,9 @@ const BOOKMARKS: &str = "name.escape_json() ++ \" \" ++ \
 
 /// The setting without which `jj` hides the commits of a ref that is gone.
 const ABANDON_UNREACHABLE: &str = "git.abandon-unreachable-commits";
+/// How often it is made if it is not there afterwards. When the user changes settings at the same
+/// moment, one of the two changes can be lost.
+const SETTING_ATTEMPTS: usize = 2;
 /// Where users have `jj`, below their home directory or not. A service manager starts the daemon
 /// without these in its `PATH`.
 const JJ_DIRS: [&str; 4] = [
@@ -253,6 +256,18 @@ fn path_with_jj(home: &Path) -> OsString {
     let dirs = std::env::split_paths(&path).chain(more);
     // A directory whose name has a colon cannot be in it.
     std::env::join_paths(dirs).unwrap_or(path)
+}
+
+/// The errors in what `jj` has printed, on one line and without the warnings before them.
+fn errors_of(stderr: &str) -> String {
+    let is_error = |line: &str| {
+        let kind = line.split_once(": ").map(|(kind, _)| kind);
+        matches!(kind, Some("Error" | "Config error" | "Internal error"))
+    };
+    let from = stderr.lines().position(is_error);
+    let words = stderr.lines().skip(from.unwrap_or(0));
+    let words: Vec<&str> = words.flat_map(str::split_whitespace).collect();
+    words.join(" ")
 }
 
 fn git_command() -> Command {
@@ -808,38 +823,76 @@ impl RepoTools {
         let Some(home) = &user.home else {
             return Ok(Err("the home directory of the user is not known".to_owned()));
         };
-        let dir = self.mountpoint.join("ws").join(workspace.as_str());
-        let config = |action: &str| {
-            let mut command = plain_command("jj");
-            command
-                .arg("--repository")
-                .arg(&dir)
-                .args(["--ignore-working-copy", "--no-pager", "--color", "never"])
-                .args(["config", action, "--repo", ABANDON_UNREACHABLE])
-                .env("PATH", path_with_jj(home))
-                .env("HOME", home)
-                .env("JJ_CONFIG", "/dev/null");
-            if let Some(config_home) = &user.config_home {
-                command.env("XDG_CONFIG_HOME", config_home);
-            }
+        let config = |action: &str, more: &[&str]| {
+            let mut command = self.jj_config_command(workspace, (home, user), action);
+            command.args(more).arg(ABANDON_UNREACHABLE);
             command
         };
-        let mut set = config("set");
-        set.arg("false");
-        for (command, is_question) in [(config("list"), true), (set, false)] {
-            let finished = match self.run_with(command, b"").await {
-                Err(error) if is_not_installed(&error) => return Ok(Err(NOT_INSTALLED.to_owned())),
-                finished => finished?,
+        // The user can have changed how values are printed, or have another one on top of it.
+        let shown = ["--include-overridden", "-T", "name ++ \"\\n\""];
+        for attempt in 0..=SETTING_ATTEMPTS {
+            let asked = match self.run_setting(config("list", &shown)).await? {
+                Ok(printed) => printed,
+                Err(reason) => return Ok(Err(reason)),
             };
-            if !finished.status.success() {
-                let words: Vec<&str> = finished.stderr.split_whitespace().collect();
-                return Ok(Err(words.join(" ")));
+            if !asked.trim_ascii().is_empty() {
+                return Ok(Ok(()));
             }
-            if is_question && !finished.stdout.trim_ascii().is_empty() {
-                break;
+            if attempt < SETTING_ATTEMPTS {
+                let mut set = config("set", &[]);
+                set.arg("false");
+                if let Err(reason) = self.run_setting(set).await? {
+                    return Ok(Err(reason));
+                }
             }
         }
-        Ok(Ok(()))
+        Ok(Err("another program changes its settings".to_owned()))
+    }
+
+    /// `jj config <action> --repo`, for the repository that `workspace` uses.
+    fn jj_config_command(
+        &self,
+        workspace: &WorkspaceName,
+        (home, user): (&Path, &UserConfig),
+        action: &str,
+    ) -> Command {
+        let mut command = plain_command("jj");
+        command
+            .arg("--repository")
+            .arg(self.mountpoint.join("ws").join(workspace.as_str()))
+            .args(["--ignore-working-copy", "--no-pager", "--color", "never"])
+            .args(["config", action, "--repo"])
+            .env("PATH", path_with_jj(home))
+            .env("HOME", home)
+            .env("JJ_CONFIG", "/dev/null");
+        if let Some(config_home) = &user.config_home {
+            command.env("XDG_CONFIG_HOME", config_home);
+        }
+        command
+    }
+
+    /// Run a `command` about settings, and return what it prints or why it has failed.
+    async fn run_setting(&self, command: Command) -> Result<std::result::Result<Vec<u8>, String>> {
+        let finished = match self.run_with(command, b"").await {
+            Err(error) if is_not_installed(&error) => return Ok(Err(NOT_INSTALLED.to_owned())),
+            Err(_) if self.until.is_some_and(|until| Instant::now() >= until) => {
+                let seconds = self.limit.as_secs();
+                return Ok(Err(format!("jj has not answered within {seconds} seconds")));
+            }
+            finished => finished?,
+        };
+        if finished.status.success() {
+            return Ok(Ok(finished.stdout));
+        }
+        Ok(Err(errors_of(&finished.stderr)))
+    }
+
+    /// Whether the `jj` of [`Self::jj`] may open the repository through `workspace`.
+    pub(super) async fn may_ask_jj(
+        &self,
+        workspace: &WorkspaceName,
+    ) -> Result<std::result::Result<(), Unasked>> {
+        may_ask(&self.mountpoint, workspace).await
     }
 
     /// The working-copy commit of `workspace` and all bookmarks at `operation`.
@@ -870,6 +923,12 @@ impl RepoTools {
         descendant: &str,
         ancestor: &str,
     ) -> Result<std::result::Result<bool, String>> {
+        match self.may_ask_jj(workspace).await? {
+            Ok(()) => {}
+            Err(Unasked::Elsewhere(reason)) => return Ok(Err(reason)),
+            // This says nothing about the operations, and will change.
+            Err(Unasked::OldSettings(reason)) => return Err(failed(&reason)),
+        }
         let mut command = self.jj(workspace, descendant);
         command.args(["op", "log", "--no-graph", "-T", "id ++ \"\\n\""]);
         let finished = match self.run_with(command, b"").await {
@@ -889,6 +948,25 @@ impl RepoTools {
 mod tests {
     use super::*;
     use space_core::shared::encode_config;
+
+    #[test]
+    fn errors_of_jj_come_without_its_warnings() {
+        for (printed, errors) in [
+            ("Error: no\nCaused by: that\n", "Error: no Caused by: that"),
+            (
+                "Warning: Error: x\nmore\nInternal error: a\n  b",
+                "Internal error: a b",
+            ),
+            (
+                "Config error: bad\nHint: file",
+                "Config error: bad Hint: file",
+            ),
+            ("  something\nelse", "something else"),
+            ("", ""),
+        ] {
+            assert_eq!(errors_of(printed), errors, "{printed}");
+        }
+    }
 
     #[test]
     fn versions_and_bookmarks_are_read_as_jj_prints_them() {
