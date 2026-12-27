@@ -10,7 +10,7 @@ use super::{
     access::{interrupted, INTERRUPTED},
     author, find_trusted_spaced, invoke_spaced_worker, load_space_config_in, map_key_store_arg,
     map_space_err, map_space_ipc_error, now_unix, output,
-    owner::unexpected,
+    owner::{access_copy_path, unexpected},
     parse_space_name, spaces_config_dir,
 };
 use crate::{
@@ -236,7 +236,7 @@ impl Existing {
         Ok(Self {
             config: entry(config_path(dir, name))?,
             key: entry(key_path(dir, name))?,
-            access: entry(dir.join(format!("{name}.access")))?,
+            access: entry(access_copy_path(dir, name))?,
             keychain: has_keychain_item(&service)?.then_some(service),
         })
     }

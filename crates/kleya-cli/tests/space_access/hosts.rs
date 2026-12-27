@@ -35,7 +35,10 @@ fn local_daemon(machine: &Machine, answer: SpaceIpcResponse) -> tokio::task::Joi
         loop {
             let mut stream = listener.accept().await;
             let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
-            assert!(matches!(request, SpaceIpcRequest::RefreshAccess { .. }));
+            assert!(matches!(
+                request,
+                SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::Status { .. }
+            ));
             write_frame(&mut stream, &answer).await.unwrap();
         }
     })
@@ -289,6 +292,43 @@ async fn a_mount_without_a_manifest_says_so() {
             let is_told = manifest_missing && !has_changed_keys;
             assert_eq!(out.stderr.contains(way_on), is_told, "{out:#?}");
         }
+    }
+}
+
+/// The keys can change while the Space stays attached under a grant that names the first ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_without_a_manifest_does_not_propose_an_init_that_is_refused() {
+    let bench = Bench::new().await;
+    let alice = bench.member().await;
+    let grant = bench.grant(&alice, &[], None, bench.clock.now_unix() + DAY);
+    let grant = grant.await;
+    assert_eq!(grant.key_id, KeyId::FIRST);
+    let status = SpaceIpcResponse::Status {
+        space_name: SpaceName::new("alpha").unwrap(),
+        space_id: bench.config.space_id,
+        mounted: true,
+        mountpoint: None,
+        leased_workspaces: vec![],
+        online_peers: 0,
+        store_retained: false,
+        durability: None,
+        hydration: None,
+        grant: Some(Box::new(grant)),
+        stuck_mount: None,
+        lost_writes: None,
+        manifest_missing: true,
+    };
+    for has_changed_keys in [false, true] {
+        if has_changed_keys {
+            bench.machine.run(&ROTATE).await.exits(0);
+        }
+        let daemon = local_daemon(&bench.machine, status.clone());
+        let out = bench.machine.run(&["status", "alpha"]).await.exits(0);
+        daemon.abort();
+        let _ = daemon.await;
+        assert!(out.stdout.contains("has no manifest"), "{out:?}");
+        let is_told = out.stdout.contains("kleya space init alpha");
+        assert_eq!(is_told, !has_changed_keys, "{out:?}");
     }
 }
 

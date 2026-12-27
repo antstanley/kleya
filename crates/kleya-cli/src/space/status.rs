@@ -1,8 +1,8 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
 use super::{
-    grants::describe_access, load_space_config, map_space_ipc_error, send_local_space_ipc,
-    unmount::hint_each, utc,
+    grants::describe_access, load_space_config, map_space_ipc_error, owner::access_copy_path,
+    send_local_space_ipc, spaces_config_dir, unmount::hint_each, utc,
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
@@ -273,12 +273,19 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
     )
 }
 
+/// Whether this host has `<name>.access`, with which `init` refuses to finish a Space.
+fn has_access_record(space: &SpaceName) -> bool {
+    let record = spaces_config_dir().map(|dir| access_copy_path(&dir, space));
+    record.is_ok_and(|path| path.symlink_metadata().is_ok())
+}
+
 /// What to tell the user of a Space that was attached without a manifest.
 fn without_manifest(space: &SpaceName, grant: Option<&SpaceGrant>) -> String {
     let missing =
         format!("the Space '{space}' has no manifest, so its settings are the default ones");
-    // `init` can only seal one with the first keys.
-    if grant.is_some_and(|grant| grant.key_id != KeyId::FIRST) {
+    // `init` can only seal one with the first keys. A grant from before a change still names them.
+    let has_later_grant = grant.is_some_and(|grant| grant.key_id != KeyId::FIRST);
+    if has_later_grant || has_access_record(space) {
         return missing;
     }
     // A Node has no configuration of the Space.
