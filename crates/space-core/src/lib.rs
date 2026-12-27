@@ -37,6 +37,7 @@ pub mod shared;
 pub mod slice_roots;
 pub mod slices;
 pub mod snapshot_parts;
+pub mod store_access;
 pub mod vcs;
 
 pub use error::{RecordTimeReason, Result, SpaceError, SpaceExitCode};

@@ -4,7 +4,7 @@ use super::{
     map_space_ipc_error, resolve_runtime_paths, send_local_space_ipc, send_remote_space_ipc, utc,
     AttachHost,
 };
-use crate::output;
+use crate::{caller::Kleya, output};
 use kleya_core::{Error, ParsedConfig, Result};
 use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
@@ -191,10 +191,14 @@ impl Asked<'_> {
     }
 
     fn interrupted(&self, workspace: &WorkspaceName) -> Followed {
+        let space = self.space;
+        let look = match self.host {
+            AttachHost::Local { .. } => format!("`{Kleya} space status {space}`"),
+            AttachHost::Node(_) => format!("`kleya space status {space}` on that host"),
+        };
         output::hint(format_args!(
-            "interrupted; workspace '{workspace}' is still being copied in, and `kleya space \
-             status {}` on that host says how far it is",
-            self.space
+            "interrupted; workspace '{workspace}' is still being copied in, and {look} says how \
+             far it is"
         ));
         Followed::Interrupted
     }

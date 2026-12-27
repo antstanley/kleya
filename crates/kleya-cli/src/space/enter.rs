@@ -1,6 +1,7 @@
 //! What a program in a workspace is started with: its directory, its login, or a shell.
 
 use super::{grants::DEFAULT_WORKSPACE, load_space_config};
+use crate::caller::Kleya;
 use kleya_core::{
     secrets::{is_credential_variable, AGENT_VARIABLES},
     Error, Result,
@@ -51,7 +52,7 @@ pub(super) fn start_dir(
     if !root.is_dir() {
         return Err(Error::ConfigInvalid {
             reason: format!(
-                "workspace '{workspace}' is not on this host; run: kleya space ws attach {space} \
+                "workspace '{workspace}' is not on this host; run: {Kleya} space ws attach {space} \
                  {workspace}"
             ),
         });
@@ -63,7 +64,7 @@ pub(super) fn start_dir(
 /// Say how to mount a Space. Only a host that has its configuration can do that itself.
 pub(super) fn not_mounted(space: &SpaceName, workspace: &WorkspaceName) -> Error {
     let command = if load_space_config(space.as_str()).is_ok() {
-        format!("run: kleya space mount {space} --ws {workspace}")
+        format!("run: {Kleya} space mount {space} --ws {workspace}")
     } else {
         format!(
             "run on the machine of its owner: kleya space attach {space} --node <NODE> --ws \

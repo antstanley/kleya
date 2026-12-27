@@ -122,7 +122,7 @@ fn workspace(held: &WorkspaceDurability) -> String {
 }
 
 /// `seconds` in the two largest units, rounded down.
-pub(super) fn duration(seconds: u64) -> String {
+pub(crate) fn duration(seconds: u64) -> String {
     match seconds {
         0..MINUTE => format!("{seconds}s"),
         MINUTE..HOUR => format!("{}m", seconds / MINUTE),

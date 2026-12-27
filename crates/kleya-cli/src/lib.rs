@@ -9,6 +9,7 @@
 
 pub mod bindings;
 pub mod bus;
+mod caller;
 pub mod cap;
 pub mod clap_args;
 pub mod config_loader;

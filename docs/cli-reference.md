@@ -154,6 +154,8 @@ stderr has one line for each stage and says at least once a minute what the laun
 | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 | `--enrollment fingerprint` | `running: id=<id> name=<name>` |
 
+If you gave `--config`, `--profile` or `--region`, also by a variable, every command that `kleya` proposes for this machine repeats it, for example `connect with: kleya --region eu-west-1 connect dev`.
+
 `ready:` is printed before the Space, the machine settings, the Library and the job, so it stays if one of them fails. If the Library was not attached, stderr names the commands that do this and every other step that was left out, with the `--config`, `--profile` and `--region` of the launch. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
 
 ### `kleya list`
@@ -572,7 +574,7 @@ The place goes to stdout, and progress to stderr. `--json` prints `space_name`, 
 | `2` | The Space is mounted, the place of the store is not there, there are two stores, an earlier version of Kleya still uses one of the places, or the new place is not suitable. The old store counts |
 | `3` | This host does not know the Space |
 | `74` | Copying or comparing failed, there is too little room, or another move is under way. The old store counts, unless the message says that both were kept. Repeat the command |
-| `130` | Interrupted. The old store counts, and the copy is deleted |
+| `130` | Interrupted. The old store counts, and the copy is deleted. If `kleya-spaced` does not answer, the command says so after 2 seconds, and the store may still be moved |
 
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
@@ -649,7 +651,7 @@ kleya space scratch clean <NAME> [--host-files]
 
 Prints or empties `<mountpoint>/scratch` for a mounted Space.
 
-`--host-files` deletes what tools of the Space keep outside the mount on this host, in `~/.cache/kleya/workspaces/`, and nothing in the mount. It also works while the Space is not mounted, for example after a crash. It waits until everything is deleted, which can take minutes. Ctrl-C ends the command with status `10`, and a daemon that serves the Space goes on with the deletion. It exits `74` if something could not be deleted, and names the directory.
+`--host-files` deletes what tools of the Space keep outside the mount on this host, in `~/.cache/kleya/workspaces/`, and nothing in the mount. It also works while the Space is not mounted, for example after a crash. It waits until everything is deleted, which can take minutes. Ctrl-C ends the command with status `130`, and a daemon that serves the Space goes on with the deletion. It exits `74` if something could not be deleted, and names the directory.
 
 ### `kleya space quarantine`
 
@@ -808,7 +810,7 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 | `2` | Invalid arguments, no manifest in the bucket, or neither a mark nor an acceptable lease for the workspace. With `--lost-record`: also a host that you have not decided about, a time that is not before the search, or more than 1,024 unknown keys. For those, delete the objects on the `unopened` lines and repeat the command |
 | `10` | A repair was declined, or there is no terminal to ask on |
 | `74` | The store failed, or the bucket changed while the question was open. With `--lost-record`: also if it is not known whether the new record is in force, which the message says. Run the command again |
-| `130` | `--lost-record` was interrupted before anything was changed. Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
+| `130` | Interrupted before anything was changed. With `--lost-record`: Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
 
 The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` and `--shared` do this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
 
@@ -1031,7 +1033,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `77` | `MemoryExhausted` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node, or while `kleya space` waited for `kleya-spaced` or for a key store. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
 

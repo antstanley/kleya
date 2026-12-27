@@ -4,6 +4,7 @@
 use crate::{
     bindings::BindingStore,
     bus::{resolve_runtime_paths, KleyadBus},
+    caller::Kleya,
     creds::{self, Parting},
     dispatch::can_ask,
     envelope::{print_json_data, NodeRevocation, SpaceRevocation},
@@ -173,7 +174,7 @@ async fn see_to_spaces(
         output::hint(format_args!(
             "kleya node revoke does not end the Space grants of node '{0}' unless you add \
              --spaces. They are valid until they expire unless revoked separately; for each \
-             Space, run: kleya space revoke <space> --node {0}",
+             Space, run: {Kleya} space revoke <space> --node {0}",
             node.host_id
         ));
     }
@@ -306,7 +307,7 @@ fn unconfirmed(error: &Error, unmarked: Option<&Error>) -> Error {
     });
     incomplete(&format!(
         "kleyad did not confirm the revocation: {error}{also}; sessions with the node may still \
-         be open, and `kleya daemon stop` closes them; then repeat the command"
+         be open, and `{Kleya} daemon stop` closes them; then repeat the command"
     ))
 }
 

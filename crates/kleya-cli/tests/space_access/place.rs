@@ -8,6 +8,7 @@ use crate::{
     store_move::{read, write},
 };
 use async_trait::async_trait;
+use kleya_core::util::shell_word;
 use kleya_core::CapabilityName;
 use kleya_ipc::{
     capability_socket_path, read_frame, store_place::LEASE_MARKS_FILE, write_frame,
@@ -236,7 +237,8 @@ pub fn quoted(path: &Path) -> String {
 
 pub fn has(out: &Out, parts: &[&str]) {
     for part in parts {
-        assert!(out.stderr.contains(part), "no '{part}' in {out:#?}");
+        let is_said = out.stderr.contains(part) || out.printed.contains(part);
+        assert!(is_said, "no '{part}' in {out:#?}");
     }
 }
 
@@ -352,19 +354,20 @@ async fn a_difference_stops_a_mount() {
     site.set_dir(&site.disk(0));
     let before = site.listing();
     let out = site.mount().await.exits(2);
-    let config = quoted(&site.config());
+    let config = shell_word(&site.config().to_string_lossy());
     let expected = format!(
         "the local store of space 'alpha' is not where the configuration says. Nothing was \
          mounted or changed.\n  \
            it is at:            {}\n  \
-           it should be at:     {} (spaces.store_dir in {config})\n\
+           it should be at:     {} (spaces.store_dir in {})\n\
          to move it there:      kleya --config {config} space store move alpha\n\
          to leave it there:     set spaces.alpha.store_dir to {}\n",
         quoted(&site.state().join("alpha")),
         quoted(&site.disk(0).join("alpha")),
+        quoted(&site.config()),
         quoted(&site.state()),
     );
-    assert_eq!((out.stdout.as_str(), out.stderr), ("", expected));
+    assert_eq!((out.stdout.as_str(), out.printed), ("", expected));
     assert_eq!(site.listing(), before);
 
     // The way to leave it there, as printed.
@@ -391,7 +394,10 @@ async fn a_difference_stops_a_mount() {
     let state = quoted(&site.state().join("alpha"));
     has(
         &out,
-        &[&format!("{state} (no store_dir in {config})"), "usb"],
+        &[
+            &format!("{state} (no store_dir in {})", quoted(&site.config())),
+            "usb",
+        ],
     );
     assert_eq!(site.listing(), before);
 }
@@ -406,7 +412,7 @@ async fn a_difference_does_not_stop_a_mount_that_only_renews_a_grant() {
     site.set_dir(&site.disk(0));
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let out = site.mount().await.exits(0);
-    let config = quoted(&site.config());
+    let config = shell_word(&site.config().to_string_lossy());
     has(
         &out,
         &[
@@ -760,7 +766,7 @@ async fn a_state_directory_that_is_not_there_is_not_overlooked() {
     let out = run_with_state(&site, &gone, &["mount", "alpha"]).await;
     let words = format!(
         "`env -u XDG_STATE_HOME kleya --config {} space mount alpha`",
-        quoted(&site.config())
+        shell_word(&site.config().to_string_lossy())
     );
     has(
         &out.exits(2),

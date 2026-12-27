@@ -1,8 +1,10 @@
 //! What tools keep outside the mount: showing it, and deleting it on request.
 
 use super::{
+    ask_local_space,
     place::{explain, has_state, OLDER_REASON},
-    send_local_space_ipc, start_local_space,
+    send_local_space_ipc,
+    start::start_local_space,
 };
 use crate::{bus::is_invalid_reply, output};
 use kleya_core::{Error, ParsedConfig, Result};
@@ -68,8 +70,9 @@ pub(super) async fn run_clean(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let name = space.as_str();
-    let is_running = match send_local_space_ipc(name, &STATUS).await {
+    let is_running = match ask_local_space(space, &STATUS, cancel).await {
         Ok(_) => true,
+        Err(Error::UserAborted) => return Err(Error::UserAborted),
         Err(err) => is_invalid_reply(&err),
     };
     if !is_running && !has_state(space)? {
@@ -79,11 +82,7 @@ pub(super) async fn run_clean(
         });
     }
     let answer = if is_running {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(Error::UserAborted),
-            answer = send_local_space_ipc(name, &CLEAN) => answer,
-        }
+        ask_local_space(space, &CLEAN, cancel).await
     } else {
         let answer = start_local_space(cfg, name, &CLEAN, cancel).await;
         end_unused(space).await;

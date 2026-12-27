@@ -155,7 +155,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 
 ## SIGINT handling
 
-`main.rs` installs a `tokio::signal::ctrl_c()` listener and routes a single `CancellationToken` into `dispatch::run`.
+`main.rs` installs a SIGINT listener and routes a single `CancellationToken` into `dispatch::run`. It blocks SIGINT as its first step and unblocks it once the listener is there, so a SIGINT that comes while `kleya` still reads its command line is not lost and does not end the process by the signal: the command exits as for a later one. Help, a version and a usage error are printed without a listener, and SIGINT ends them by the signal.
 
 SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request before closing stdin), `kleyad.sock` bus requests, `kleya-spaced` IPC calls, Node operations, and Space `exec` invocations cleanly without leaving orphaned temporary files or leaked root key material. In raw PTY mode Ctrl-C is forwarded as a keystroke to the remote child; external SIGINT still cancels the invocation.
 
@@ -166,6 +166,8 @@ SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request 
 SIGINT does not interrupt the local step of `kleya node revoke`. During the notice to the Node it ends the wait, and the command exits `76` with the reason `interrupted`. While the command sees to the Spaces of the Node, SIGINT starts nothing new and keeps what is done (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
 `kleya creds <store|remove|approve>` and `kleya space creds <sync|revoke>` exit `10` after SIGINT, wherever they wait: for a value or an answer, for another command that changes the stored secrets, for the key store of the root key, for a provider program, which ends with all that it has started, for macOS to ask whether `kleya` may read a value, for the worker or for `kleya-spaced`. A change in the Keychain that has begun is completed first. Once `sync` has begun to send, the receiver can have got the credentials. stderr then says so and names the command that wipes them there, and the entry in the [list of deliveries](11-credentials-and-sso.md#deliveries-of-stored-secrets) stays.
+
+`kleya space attach` and a request to a Node or a provider plugin that no other paragraph here names also exit `10`. Every other `kleya space` command exits `130` (`NodeWaitCancelled`) after SIGINT, except `kleya space exec` once its program runs, which has the exit status of that. This holds also while it waits for the first answer of a `kleya-spaced` that runs and does not answer, for the next daemon after an unmount, or for the user of a key store. `op` is then ended, and the modes of the terminal are restored. Nothing is left half done: before the daemon has a request that changes something, nothing was changed, and after that the daemon completes it as a whole, which stderr says. `kleya space store move` tells the daemon to give up the move, also one that still waits for an unmount, and waits at most `INTERRUPT_ANSWER_TIMEOUT` (2 s) for the answer. `kleya cap list --node` and `kleya cap disable --node` exit `130` too, and a Node that has the request to disable completes it.
 
 SIGINT during `kleya library attach` or `detach` ends the wait and exits `130`. No further Node is changed, and a Node that has received the whole request completes it. The same holds while `kleya launch` attaches a Library. stderr then names the commands that go on.
 

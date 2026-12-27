@@ -49,7 +49,7 @@ pub(crate) mod volume;
 
 use leftover::text_of;
 pub(crate) use settle::{Setting, Settled, Wish};
-pub(crate) use transfer::{Progress, Stop};
+pub(crate) use transfer::{stopped, Progress, Stop};
 
 /// Lock in the state directory of a Space, and in the place of an earlier version.
 pub(crate) const LOCK_FILE: &str = "lock";

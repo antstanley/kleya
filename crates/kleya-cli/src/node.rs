@@ -7,6 +7,7 @@ use crate::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
         resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
+    caller::Kleya,
     cap::map_core_error,
     clap_args::{
         Cli, ConnectArgs, EnrollmentArg, LaunchArgs, LeaseModeArg, ListArgs, Market, NodeCommand,
@@ -552,14 +553,17 @@ impl Started<'_> {
             "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
         );
         output::hint(format_args!(
-            "  kleya node enroll {} --fingerprint <64-HEX>",
+            "  {Kleya} node enroll {} --fingerprint <64-HEX>",
             self.handle
         ));
         shown
     }
 
     fn say_how_to_connect(&self) -> Result<()> {
-        output::line(format_args!("connect with: kleya connect {}", self.handle))
+        output::line(format_args!(
+            "connect with: {Kleya} connect {}",
+            self.handle
+        ))
     }
 }
 
@@ -2121,7 +2125,7 @@ pub(crate) fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> St
     let rest = if more == 0 {
         String::new()
     } else {
-        format!(" and {more} more in `kleya list`")
+        format!(" and {more} more in `{Kleya} list`")
     };
     format!("{}{rest}", shown.join(", "))
 }

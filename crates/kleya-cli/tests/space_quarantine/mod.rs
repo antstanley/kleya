@@ -184,7 +184,7 @@ impl Host {
             stdout,
             stderr,
         } = ended.await.unwrap();
-        let text = |bytes| String::from_utf8(bytes).unwrap();
+        let text = |bytes| crate::own_config::without_config(&String::from_utf8(bytes).unwrap());
         (status.code().unwrap(), text(stdout), text(stderr))
     }
 

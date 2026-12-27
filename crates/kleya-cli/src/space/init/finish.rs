@@ -1,9 +1,7 @@
 //! Finishing an `init` that ended before its manifest was stored, with the same root key.
 
 use super::{
-    super::{
-        load_space_config_in, map_key_store_arg, unlock_key_envelope_in, INTERRUPT_NOTICE_TIMEOUT,
-    },
+    super::{load_space_config_in, map_key_store_arg, unlock_key_envelope_in},
     command, config_path, first_keys, missing_key, prefix, to_bucket, usable_spaced, Existing,
 };
 use crate::{clap_args::SpaceInitArgs, output};
@@ -43,11 +41,10 @@ pub(super) async fn run(
 ) -> Result<i32> {
     check_options(args, config, &config_path(dir, &config.space_name))?;
     let spaced = usable_spaced(cfg)?;
-    let root = unlock(dir, config);
-    if is_interrupted(root.is_err(), config.key_store, cancel).await {
-        return Ok(super::interrupted());
-    }
-    let root = root?;
+    let root = match unlock(dir, config, cancel).await {
+        Err(Error::UserAborted) => return Ok(super::interrupted()),
+        root => root?,
+    };
     let keys = (&root.signer, &*root.master_key);
 
     let looked = prefix::look(&spaced, config, first_keys(keys), true, cancel).await;
@@ -55,7 +52,6 @@ pub(super) async fn run(
         return Ok(super::interrupted());
     }
     let name = &config.space_name;
-    let config_file = args.config_file.as_deref();
     let refusal = match looked?.0 {
         InitState::Empty | InitState::Unfinished => {
             output::hint(format_args!(
@@ -67,31 +63,24 @@ pub(super) async fn run(
         InitState::Complete => {
             format!(
                 "space '{name}' is complete. To use it, run: {}",
-                command::mount(name, config_file)
+                command::mount(name)
             )
         }
         InitState::KeysChanged => format!(
             "space '{name}' has changed its keys since it was made, so init cannot store a \
              manifest for it. It can be used without one, with default settings: {}",
-            command::mount(name, config_file)
+            command::mount(name)
         ),
     };
     Err(Error::ConfigInvalid { reason: refusal })
 }
 
-/// Whether the user has pressed Ctrl-C while the key was read.
-///
-/// It ends `op` too, and this process can see that before it sees its own signal.
-async fn is_interrupted(failed: bool, store: KeyStoreKind, cancel: &CancellationToken) -> bool {
-    if failed && store == KeyStoreKind::Op {
-        let noticed = tokio::time::timeout(INTERRUPT_NOTICE_TIMEOUT, cancel.cancelled());
-        return noticed.await.is_ok();
-    }
-    cancel.is_cancelled()
-}
-
 /// The root key that belongs to `config`.
-fn unlock(dir: &Path, config: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
+async fn unlock(
+    dir: &Path,
+    config: &SpaceConfig,
+    cancel: &CancellationToken,
+) -> Result<DecodedKeyEnvelope> {
     let name = &config.space_name;
     let about = |reason: String| {
         format!(
@@ -99,7 +88,9 @@ fn unlock(dir: &Path, config: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
              {reason}. Nothing was changed. Do not delete a key"
         )
     };
-    let root = unlock_key_envelope_in(dir, config).map_err(|failure| match failure {
+    let unlocked = unlock_key_envelope_in(dir, config, cancel).await;
+    let root = unlocked.map_err(|failure| match failure {
+        Error::UserAborted => failure,
         Error::ConfigInvalid { reason } => Error::ConfigInvalid {
             reason: about(reason),
         },

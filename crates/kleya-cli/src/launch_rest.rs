@@ -1,6 +1,6 @@
 //! The commands that do what a launch has left out, for its operator to copy into a shell.
 
-use crate::{clap_args::LaunchArgs, config_loader::unusual_file, space::DEFAULT_WORKSPACE};
+use crate::{caller, clap_args::LaunchArgs, space::DEFAULT_WORKSPACE};
 use clap::{builder::PossibleValue, ValueEnum as _};
 use kleya_core::{util::shell_word, LibraryName, ParsedConfig};
 
@@ -70,14 +70,9 @@ pub(crate) fn commands_from(
 /// `kleya` with the options that every command needs to work like the one with `cfg`: a Node that
 /// is not paired yet is paired with them, and `--preset` looks for its sources there.
 fn kleya_again(cfg: &ParsedConfig) -> String {
-    let file = unusual_file(cfg).map(|file| file.to_string_lossy());
-    let overrides = &cfg.provider_overrides;
-    format!(
-        "kleya{}{}{}",
-        option("--config", file.as_deref()),
-        option("--profile", overrides.profile.as_deref()),
-        option("--region", overrides.region.as_deref())
-    )
+    let options = caller::options_of(cfg, true);
+    let space = if options.is_empty() { "" } else { " " };
+    format!("kleya{space}{options}")
 }
 
 /// The `kleya space attach` that attaches `space` as the launch would have done.
@@ -102,12 +97,9 @@ fn attach_space(args: &LaunchArgs, space: &str, handle: &str) -> String {
 
 /// ` <flag> <value>`, or nothing without a value.
 fn option(flag: &str, value: Option<&str>) -> String {
-    let Some(value) = value else {
-        return String::new();
-    };
-    // Otherwise the value would be taken for another option.
-    let joint = if value.starts_with('-') { '=' } else { ' ' };
-    format!(" {flag}{joint}{}", shell_word(value))
+    value.map_or_else(String::new, |value| {
+        format!(" {}", caller::option(flag, value))
+    })
 }
 
 /// The name of a Library or a path, which would be taken for an option if it began with `-`.

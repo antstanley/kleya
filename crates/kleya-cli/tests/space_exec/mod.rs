@@ -197,7 +197,8 @@ async fn ended(
     let read = timeout(PATIENCE, stdout.read_to_string(&mut printed)).await;
     read.unwrap().unwrap();
     let Output { status, stderr, .. } = child.wait_with_output().await.unwrap();
-    (status.code(), printed, String::from_utf8(stderr).unwrap())
+    let stderr = crate::own_config::without_config(&String::from_utf8(stderr).unwrap());
+    (status.code(), printed, stderr)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -357,7 +358,7 @@ async fn an_interrupt_before_the_program_runs_starts_nothing() {
     kill(pid, Signal::SIGINT).unwrap();
     let ended = timeout(PATIENCE, child.wait_with_output()).await.unwrap();
     let ended = ended.unwrap();
-    assert_eq!((ended.status.code(), &*ended.stdout), (Some(10), &b""[..]));
+    assert_eq!((ended.status.code(), &*ended.stdout), (Some(130), &b""[..]));
     assert!(begun.elapsed() < Duration::from_secs(8), "it did not wait");
     daemon.abort();
 }
@@ -424,7 +425,7 @@ async fn output(mut command: Command) -> (Option<i32>, String, String) {
         stdout,
         stderr,
     } = timeout(PATIENCE, command.output()).await.unwrap().unwrap();
-    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let text = |bytes| crate::own_config::without_config(&String::from_utf8(bytes).unwrap());
     (status.code(), text(stdout), text(stderr))
 }
 

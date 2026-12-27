@@ -95,7 +95,7 @@ impl Lab {
         Shown {
             code: out.status.code().unwrap(),
             out: String::from_utf8(out.stdout).unwrap(),
-            err: String::from_utf8(out.stderr).unwrap(),
+            err: crate::own_config::without_config(&String::from_utf8(out.stderr).unwrap()),
         }
     }
 
