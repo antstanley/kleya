@@ -46,6 +46,8 @@ Reading a small file over a slow connection no longer takes seconds while other 
 
 **`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
 
+**A checkout in a Space uses more processes.** `kleya-spaced` sets `checkout.workers = 16` in the `repo/.git/config` of each host, so `git worktree add` and `git switch` write 16 files at a time once there are at least 100. On a Mac, `git worktree add` of 703 files took 7.9 instead of 22.5 seconds. A value of your own there is replaced; a workspace on the disk outside the Space is not affected.
+
 ## v0.1.0-rc.8
 
 **`kleya update` now updates every Kleya binary you have installed.** It looked for `kleyad`, `kleya-noded` and `kleya-spaced` under archive names that releases do not use, left them unchanged and reported success. It now finds them, compares each by its own version, and replaces them even if `kleya` itself is current. All new binaries are verified and tried before the first is replaced, `kleya` last. A release that lacks an installed binary is refused with exit status 74, and nothing is replaced. **A `kleya` from an earlier release cannot find these archives, so run `kleya update` a second time after updating from it.**

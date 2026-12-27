@@ -221,6 +221,8 @@ kleya space ws release work agent-1
 kleya space ws attach work agent-1 --takeover
 ```
 
+In every Space, Git checks files out with 16 processes from 100 files on, because each new file waits for the disk. `kleya-spaced` keeps `checkout.workers` in `repo/.git/config` at 16. To use another number for one command, run `git -c checkout.workers=4 worktree add ...`.
+
 ### Branches that all hosts share
 
 **A host with access to the whole Space shares its branches, tags, `jj` operations, artifacts and the files in `shared/`.** That is your own machine, and a Node that you attached with [`--shared-write`](#what-a-node-may-change). If you commit to `main` on your laptop, `main` moves on every other host, without a push or fetch. A host that is limited to workspaces with `--ws` sees all of this, but [changes none of it](#commits-of-other-hosts).
