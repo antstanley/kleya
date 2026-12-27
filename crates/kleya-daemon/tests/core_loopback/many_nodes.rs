@@ -1,6 +1,7 @@
 //! Requests to several Nodes at once, some of which do not answer.
 
 use super::*;
+use kleya_core::limits::CORE_SETUPS_MAX;
 
 /// A Node whose `kleyad` accepts connections and never says anything.
 struct SilentNode {
@@ -132,12 +133,13 @@ impl Daemon {
 
     /// Wait until requests about this many handles are under way, and this many have a place.
     async fn is_asked(&self, handles: usize, setups: usize) {
-        let handler = &self.handler;
         let asked = || {
-            (
-                handler.requested_handle_count(),
-                handler.session_setup_count(),
-            ) == (handles, setups)
+            let daemon = &self.handler;
+            let now = (
+                daemon.requested_handle_count(),
+                daemon.session_setup_count(),
+            );
+            now == (handles, setups)
         };
         eventually("the requests do not wait as expected", asked).await;
     }
@@ -455,10 +457,40 @@ enum Asked {
     RevokedInLine,
 }
 
+type Answers = tokio::task::JoinSet<(
+    Asked,
+    std::result::Result<RemoteCoreAnswer, revocation::Refusal>,
+)>;
+
+/// Take answers until none is left but those of Nodes that are gone. Their order tells who had to
+/// wait: beside 32 or more, everybody waits for the first of them to give up.
+async fn check_answers(requests: &mut Answers, gone: usize) {
+    let full = gone >= CORE_SETUPS_MAX;
+    let mut left = requests.len() - gone;
+    assert_eq!(left, if full { 3 } else { 2 });
+    let mut gone_before = 0;
+    while left > 0 {
+        let (kind, answer) = requests.join_next().await.unwrap().unwrap();
+        match kind {
+            Asked::Gone => {
+                assert_eq!(answer.unwrap_err().0, BusErrorCode::Io);
+                gone_before += 1;
+                continue;
+            }
+            Asked::Live => assert_eq!(answer.unwrap().frame, CoreFrame::Parked),
+            Asked::Notice => assert!(answer.unwrap().binding.revoke_acknowledged),
+            Asked::RevokedInLine => {
+                assert_eq!(answer.unwrap_err().0, BusErrorCode::Unauthorized);
+            }
+        }
+        assert_eq!(gone_before > 0, full, "{kind:?} beside {gone}");
+        left -= 1;
+    }
+}
+
 /// `gone` requests to Nodes that do not answer, then a revocation notice, a request to a Node that
 /// answers, and one to a Node that is revoked while its request waits.
 async fn ask_beside_nodes_that_are_gone(gone: usize) -> Result<()> {
-    use kleya_core::limits::CORE_SETUPS_MAX;
     let lab = Lab::new()?;
     let ctrl = Arc::new(lab.controller().await?);
     let labs = [
@@ -505,26 +537,7 @@ async fn ask_beside_nodes_that_are_gone(gone: usize) -> Result<()> {
         ctrl.revoke_host(&labs[2].1.binding).await.unwrap();
     }
 
-    // The order of the answers tells who had to wait.
-    let mut left = if full { labs.len() } else { labs.len() - 1 };
-    let mut gone_before = 0;
-    while left > 0 {
-        let (kind, answer) = requests.join_next().await.unwrap().unwrap();
-        match kind {
-            Asked::Gone => {
-                assert_eq!(answer.unwrap_err().0, BusErrorCode::Io);
-                gone_before += 1;
-                continue;
-            }
-            Asked::Live => assert_eq!(answer.unwrap().frame, CoreFrame::Parked),
-            Asked::Notice => assert!(answer.unwrap().binding.revoke_acknowledged),
-            Asked::RevokedInLine => {
-                assert_eq!(answer.unwrap_err().0, BusErrorCode::Unauthorized);
-            }
-        }
-        assert_eq!(gone_before > 0, full, "{kind:?} beside {gone}");
-        left -= 1;
-    }
+    check_answers(&mut requests, gone).await;
     assert_eq!(ctrl.sessions().await, (0, 1, 1));
     requests.shutdown().await;
     for node in nodes {
@@ -536,17 +549,17 @@ async fn ask_beside_nodes_that_are_gone(gone: usize) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn thirty_one_nodes_that_are_gone_leave_a_place() -> Result<()> {
-    ask_beside_nodes_that_are_gone(31).await
+    ask_beside_nodes_that_are_gone(CORE_SETUPS_MAX - 1).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn thirty_two_nodes_that_are_gone_take_every_place() -> Result<()> {
-    ask_beside_nodes_that_are_gone(32).await
+    ask_beside_nodes_that_are_gone(CORE_SETUPS_MAX).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn thirty_third_node_that_is_gone_waits_for_a_place() -> Result<()> {
-    ask_beside_nodes_that_are_gone(33).await
+    ask_beside_nodes_that_are_gone(CORE_SETUPS_MAX + 1).await
 }
 
 /// `kleyad` ends while one request waits for a Node and another one behind it. Neither gets an

@@ -15,7 +15,13 @@
 //! or until a push begins to send its body. A reused session needs neither 3 nor 4.
 //!
 //! All of them are guards: a request that is dropped at any `await` leaves its queue or gives back
-//! what it holds. The locks on held dials, trust records, peers and parked sessions are taken
+//! what it holds. A connection that it was greeting closes with it, and the Node dials again.
+//!
+//! The local step of a revocation takes none of them, so it never waits for a request. A request
+//! that has waited meanwhile is refused when it reads the record or asks for the Node's role. The
+//! notice to the revoked Node waits like any other request, within its own limit.
+//!
+//! The locks on held dials, trust records, peers and parked sessions are taken
 //! inside a turn, and nobody waits for a turn, a place or the network while holding one of them.
 
 use kleya_core::{limits::CORE_SETUPS_MAX, PluginName};

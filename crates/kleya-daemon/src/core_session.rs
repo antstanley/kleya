@@ -1173,6 +1173,20 @@ mod tests {
         }
     }
 
+    /// Read as "no endpoint is known", such an identifier would let a request greet everybody.
+    #[test]
+    fn endpoint_that_is_no_key_is_refused_and_not_taken_for_none() -> Result<()> {
+        assert_eq!(endpoint_of(None), Ok(None));
+        let node = HostIdentity::generate_ephemeral()?;
+        let known = endpoint_of(Some(&node.endpoint_id()));
+        assert_eq!(known, Ok(Some(node.iroh_id())));
+        let mut texts = (0..=u8::MAX).map(|n| IrohEndpointId::from_bytes(&[n; 32]));
+        let no_key = texts.find(|id| parse_endpoint_id(id).is_err()).unwrap();
+        let (code, _) = endpoint_of(Some(&no_key)).unwrap_err();
+        assert_eq!(code, BusErrorCode::Invalid);
+        Ok(())
+    }
+
     #[test]
     fn binding_path_prevents_traversal_and_separates_scopes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
