@@ -1,6 +1,7 @@
 //! Reads what the bucket has of quarantines: their records, their files, and the files from which
 //! the host had started.
 
+pub(crate) mod progress;
 pub(crate) mod restore;
 
 use crate::{
@@ -125,9 +126,19 @@ impl SnapshotFile {
 
     /// Chunks of the content, in order.
     pub(crate) fn chunks(&self) -> Vec<Blake3Digest> {
+        self.chunk_refs().iter().map(|chunk| chunk.blake3).collect()
+    }
+
+    /// The same with their places in the file.
+    pub(crate) fn chunk_refs(&self) -> Vec<ChunkRef> {
         match (&self.payload, &self.manifest) {
-            (InodePayload::SingleChunk { blake3 }, _) => vec![*blake3],
-            (_, Some(manifest)) => manifest.iter().map(|chunk| chunk.blake3).collect(),
+            (InodePayload::SingleChunk { blake3 }, _) => vec![ChunkRef {
+                offset: 0,
+                // One that does not fit is damaged, and is found to be so when it is read.
+                len: u32::try_from(self.size).unwrap_or(u32::MAX),
+                blake3: *blake3,
+            }],
+            (_, Some(manifest)) => manifest.clone(),
             _ => Vec::new(),
         }
     }

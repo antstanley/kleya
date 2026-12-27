@@ -111,6 +111,12 @@ kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 
 `<token>` is a random value that works for this one mount.
 
+The first mount on a host creates the [local store](#what-stays-on-a-host) of the Space, and says where. To have it on another disk, [name the disk](#put-the-local-store-on-another-disk) before you mount:
+
+```text
+made a new local store for space 'work' at '/Users/me/.config/kleya/spaces/work' (volume '/', apfs, 212 GiB free)
+```
+
 If the directory for the mount has files in it, nothing is mounted and the command exits `2`. A Space that is mounted already stays where it is. To move it, unmount it first.
 
 **Only you can use the mount.** Its files can be read and changed only by the user who runs `kleya-spaced`. Other local users and root get `Permission denied`, whatever the mode of a file says, so `sudo` commands inside the mount fail as well. Every file belongs to you, and setuid and setgid bits are dropped. A file can be at most 16 GiB.
@@ -662,6 +668,7 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    ```
    This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there may be no quarantine. `ws/<ws>/` then shows the other host's version.
 3. The quarantine stays, on this host and in the bucket, also after an unmount or a restart, until you delete it.
+4. Every `kleya space mount`, `ws attach` and `attach` names the quarantines of that host that you have not restored, with the command that brings each back. `kleya space status` does too.
 
 The quarantine always has every edit that was not stored in the workspace before the other host took it. Files without such edits can be only references to the last snapshot that your host stored, which the other host started from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
 
@@ -687,6 +694,7 @@ kleya space quarantine delete work main@epoch-3
 - A file goes to its path if the workspace has nothing there, or still has the version that the edit started from.
 - Otherwise the present file stays, and yours is put beside it as `<file>.conflict-<host>`. Compare the two and delete the copy.
 - Files that you had deleted are named, and stay.
+- On the host where you made the edits, they are read from its disk. Another host reads them from the bucket. If it takes long, `restore` says how far it is.
 - If a program has a file open that `restore` replaces and still writes to it within 10 minutes, its version gets the path back, and the restored one is put beside it.
 
 Restore into another workspace with `--ws <WS>` if you want to look at the edits on their own. A workspace without the other files then gets only those that were edited.
@@ -817,6 +825,46 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes whatever is on this host only, so rescue that first. Apart from terminating a Node and [`kleya space quarantine delete`](#getting-edits-back-from-a-quarantine), nothing else deletes edits that are stored nowhere else.
 
 **After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. This was tested with ext4 and XFS on Linux, and not on macOS. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
+
+### Put the local store on another disk
+
+The local store has the chunk cache and every edit that is not in the bucket yet, so it can grow large. It is in `~/.config/kleya/spaces/<name>/` unless you name another directory in `~/.config/kleya/config.toml`:
+
+```toml
+[spaces]
+# For all Spaces. Each gets a directory of its own in it, such as /Volumes/usb/kleya/work.
+store_dir = "/Volumes/usb/kleya"
+
+[spaces.docs]
+# For the Space "docs" alone.
+store_dir = "~/kleya-stores"
+```
+
+Create the directory yourself, and mount the Space. Kleya creates only the directory of the Space in it, so that a mistyped path or a disk that is not connected makes no store on the wrong disk. The disk must have APFS on macOS, and ext4 or XFS on Linux. FAT, exFAT, network file systems and `tmpfs` are refused, because the store relies on what they lack. The rest of what Kleya keeps for a Space, such as its lock and its keys, stays in `~/.config/kleya/spaces/`.
+
+**To move a store that exists,** change the line, unmount the Space and run `kleya space store move`. It takes no path, because the line names the place. To go back to the default place, remove the line and do the same.
+
+```bash
+kleya space unmount work --offline
+kleya space store move work
+kleya space mount work
+```
+
+Edits that are not in the bucket move with the store, also stashes and quarantines, so `--offline` loses nothing. Kleya copies the store, reads the copy back from the disk and compares it, and deletes the old store only then. The new disk needs room for the whole store without its chunk cache, which is fetched again. If the command is interrupted or the computer crashes, one whole store is left and counts. Repeat the command to finish. If the Space is still mounted, the command exits `2` and shows the three commands with the options of your mount.
+
+**Changing the line alone does not move a store.** Kleya remembers where the store is. If the configuration names another place, or no longer names one, `kleya space mount` exits `2`, names both places and changes nothing. If the Space is mounted and you only renew its grant, the command prints the same and renews it. `kleya space status` shows the place as `store_dir=`, and `configured_store_dir=` beside it if the two differ. Without a store, for example after a clean `kleya space unmount`, the next mount makes one at the place that the line names.
+
+**Connect the disk before you mount.** If it is not there, every command says so and nothing is created elsewhere. If it has another path now, change `store_dir` to that path. If it is lost, `kleya space unmount work --discard` gives the store up, with every edit that was only there. If you unplug the disk while the Space is mounted, programs get `Input/output error`. Connect it, run `kleya space unmount work --offline`, and mount again.
+
+**Who can read the disk.** File contents, names and attributes are encrypted. The name and ID of the Space, and the number, sizes and times of the encrypted files, are not. macOS lets every user of the Mac change the files on an external disk unless you turn ownership on, and `mount` tells you when that is so. The others still cannot read what is encrypted, but they can delete it, with edits that are nowhere else. `sudo diskutil enableOwnership /Volumes/usb` changes that.
+
+**On a Node**, the line belongs in `~/.config/kleya/config.toml` of the Node, not of your own machine, and counts only after a command there. For an instance volume at `/mnt/fast`, for example:
+
+1. In `kleya connect`, create a directory such as `/mnt/fast/kleya` that belongs to the user of the daemons, and name it as `store_dir` in that file.
+2. If the Space is attached, run `kleya space unmount <name> --offline` there. Then run `kleya space store move <name>`, also if the Space was never attached on this Node.
+3. Attach the Space from your machine, again if it was attached before.
+
+What is on an instance volume is lost when the instance is stopped, with every edit that is not in the bucket. The Space then says that its store is not there, and `kleya space unmount <name> --discard` on the Node gives it up.
 
 ### When the grant expires
 

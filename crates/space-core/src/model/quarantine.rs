@@ -3,13 +3,13 @@
 use crate::{
     limits::{
         EPOCH_DIGITS_MAX, QUARANTINE_PAGE_BYTES_MAX, QUARANTINE_REASON_CHARS_MAX,
-        RESTORED_PATHS_BYTES_MAX,
+        RESTORED_PATHS_BYTES_MAX, UNRESTORED_QUARANTINES_MAX,
     },
     model::{Blake3Digest, IrohEndpointId, WorkspaceName},
     Result, SpaceError,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, str::FromStr};
 
 /// What stands between the workspace and the epoch in the name of a quarantine.
 const EPOCH_MARK: &str = "@epoch-";
@@ -218,6 +218,39 @@ pub struct RestoredFile {
     pub path: String,
 }
 
+/// Quarantines of one host whose edits no restore there has brought back completely.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnrestoredQuarantines {
+    /// The first of them, in order. There is room for only so many.
+    pub names: Vec<QuarantineName>,
+    /// How many there are.
+    pub count: u64,
+}
+
+impl UnrestoredQuarantines {
+    /// Count `all`, and name as many as there is room for.
+    #[must_use]
+    pub fn of(all: BTreeSet<QuarantineName>) -> Self {
+        let count = u64::try_from(all.len()).unwrap_or(u64::MAX);
+        let names: Vec<_> = all.into_iter().take(UNRESTORED_QUARANTINES_MAX).collect();
+        assert_eq!(names.is_empty(), count == 0);
+        Self { names, count }
+    }
+
+    /// Check what another program says.
+    pub fn validate(&self) -> Result<()> {
+        let named = u64::try_from(self.names.len()).unwrap_or(u64::MAX);
+        let is_too_long = self.names.len() > UNRESTORED_QUARANTINES_MAX;
+        if is_too_long || named > self.count || (named == 0 && self.count > 0) {
+            return Err(SpaceError::Validation {
+                reason: "quarantines that are not restored are counted wrongly".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// What a restore has done, or would do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,6 +335,13 @@ impl RestoreReport {
     #[must_use]
     pub const fn changes_nothing(&self) -> bool {
         self.written == 0 && self.beside == 0
+    }
+
+    /// Whether the workspace has all that the quarantine has, and the bucket has it as well.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        let problem = self.commits.as_ref().and_then(|of| of.problem.as_ref());
+        self.missing == 0 && self.not_stored.is_none() && problem.is_none()
     }
 
     /// Check what another program says.

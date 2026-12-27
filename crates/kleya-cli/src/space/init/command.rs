@@ -37,6 +37,17 @@ pub(super) fn with_prefix(args: &SpaceInitArgs, prefix: Option<&str>) -> String 
     command
 }
 
+/// The `kleya space mount` that a message proposes. It needs the configuration of the user, which
+/// can name the place of the local store.
+pub(super) fn mount(name: &SpaceName, config_file: Option<&str>) -> String {
+    let command = format!("kleya space mount {name}");
+    let Some(file) = config_file else {
+        return command;
+    };
+    let joint = if file.starts_with('-') { '=' } else { ' ' };
+    format!("{command} --config{joint}{}", quoted(file))
+}
+
 /// How a choice is written on the command line.
 fn spelled(choice: Option<&impl ValueEnum>) -> Option<String> {
     let value = choice?.to_possible_value()?;
@@ -118,6 +129,16 @@ mod tests {
         assert_eq!(with_prefix(&args, None), line);
         let with = with_prefix(&args, Some("work-5c1e09ab"));
         assert_eq!(with, format!("{line} --prefix work-5c1e09ab"));
+    }
+
+    #[test]
+    fn a_proposed_mount_reads_the_same_configuration() {
+        let name = SpaceName::new("work").unwrap();
+        assert_eq!(mount(&name, None), "kleya space mount work");
+        for file in ["/tmp/a b/it's.toml", "-odd.toml", "conf.toml"] {
+            let cli = Cli::try_parse_from(words(&mount(&name, Some(file)))).unwrap();
+            assert_eq!(cli.config.as_deref(), Some(file));
+        }
     }
 
     #[test]

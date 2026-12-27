@@ -445,6 +445,8 @@ pub const ARTIFACT_PAGE_BYTES_MAX: usize = 32_768;
 pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 /// Refused records that one answer with quarantines names.
 pub const REFUSED_QUARANTINES_MAX: usize = 16;
+/// Quarantines that a status names of those that are not restored.
+pub const UNRESTORED_QUARANTINES_MAX: usize = 16;
 /// Longest reason in an answer about a quarantine, in characters.
 pub const QUARANTINE_REASON_CHARS_MAX: usize = 256;
 /// Longest reason why a host cannot mount a Space, in characters.
@@ -604,6 +606,16 @@ const _: () = assert!(CONTRIBUTED_OBJECT_MEMORY_BYTES >= LOCAL_EXTENT_BYTES as u
 const _: () = assert!(FLUSH_RETRY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);
+
+/// Longest wait for an answer to a request to move the local store, in seconds.
+pub const STORE_MOVE_ANSWER_SECONDS: u64 = 1;
+/// Time between two lines of progress of such a move, in seconds.
+pub const STORE_MOVE_PROGRESS_SECONDS: u64 = 5;
+/// Time without an open request after which such a move is cancelled, in seconds.
+pub const STORE_MOVE_ABANDONED_SECONDS: u64 = 10;
+// A client that repeats its request at once never lets a move be given up.
+const _: () = assert!(STORE_MOVE_ABANDONED_SECONDS > 2 * STORE_MOVE_ANSWER_SECONDS);
+const _: () = assert!(STORE_MOVE_PROGRESS_SECONDS > STORE_MOVE_ANSWER_SECONDS);
 
 #[cfg(test)]
 mod tests {

@@ -64,6 +64,7 @@ pub mod service;
 pub mod snapshot_build;
 pub mod snapshot_sync;
 pub mod sources;
+mod store_move;
 pub mod store_time;
 pub mod wire;
 pub mod worker;

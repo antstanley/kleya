@@ -15,7 +15,9 @@ pub fn load(explicit: Option<&str>) -> Result<ParsedConfig> {
     let text = String::from_utf8(bytes).map_err(|e| Error::ConfigInvalid {
         reason: format!("config not utf-8: {e}"),
     })?;
-    parse_by_ext(&p, &text)?.parse()
+    let mut parsed = parse_by_ext(&p, &text)?.parse()?;
+    parsed.file = Some(std::path::absolute(&p)?);
+    Ok(parsed)
 }
 
 pub(crate) fn parse_by_ext(path: &Path, text: &str) -> Result<Config> {
@@ -108,6 +110,129 @@ mod tests {
                     .and_then(Config::parse)
                     .is_err());
             }
+        }
+    }
+
+    /// The same settings in each format, with the tables in either order.
+    const SPACES: [(&str, &str); 6] = [
+        (
+            "toml",
+            "[spaces]\nstore_dir='/all'\n[spaces.docs]\nstore_dir='~/own'\n[spaces.7]\n",
+        ),
+        (
+            "toml",
+            "[spaces.7]\n[spaces.docs]\nstore_dir='~/own'\n[spaces]\nstore_dir='/all'\n",
+        ),
+        (
+            "yaml",
+            "spaces:\n  docs: {store_dir: ~/own}\n  store_dir: /all\n  '7': {}\n",
+        ),
+        (
+            "json",
+            r#"{"spaces":{"docs":{"store_dir":"~/own"},"store_dir":"/all","7":{}}}"#,
+        ),
+        (
+            "jsonc",
+            r#"{"spaces":{"store_dir":"/all",/*own*/"docs":{"store_dir":"~/own"},"7":{},}}"#,
+        ),
+        (
+            "jsonc",
+            r#"{"spaces":{"7":{},"docs":{"store_dir":"~/own"},"store_dir":"/all"}}"#,
+        ),
+    ];
+
+    fn read(ext: &str, text: &str) -> Result<Config> {
+        let config = parse_by_ext(&PathBuf::from(format!("test.{ext}")), text)?;
+        config.validate().map(|()| config)
+    }
+
+    #[test]
+    fn spaces_settings_read_the_same_in_every_format() {
+        let expected = read(SPACES[3].0, SPACES[3].1).unwrap();
+        assert_eq!(expected.spaces.store_dir.as_deref(), Some("/all"));
+        assert_eq!(expected.spaces.by_name.len(), 2);
+        let docs = &expected.spaces.by_name["docs"];
+        assert_eq!(docs.store_dir.as_deref(), Some("~/own"));
+        for (ext, text) in SPACES {
+            let config = read(ext, text).unwrap();
+            assert_eq!(config, expected, "{ext}: {text}");
+            // What `config show` writes.
+            let shown = toml::to_string_pretty(&config).unwrap();
+            assert_eq!(read("toml", &shown).unwrap(), expected, "{shown}");
+            let shown = serde_json::to_string(&config).unwrap();
+            assert_eq!(read("json", &shown).unwrap(), expected, "{shown}");
+        }
+        let shown = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!shown.contains("spaces]"), "{shown}");
+    }
+
+    #[test]
+    fn wrong_settings_for_spaces_are_refused_in_every_format() {
+        let wide = |len| "a".repeat(len);
+        let table = |key: &str, value: &str| {
+            let json = format!(r#"{{"spaces":{{"{key}":{value}}}}}"#);
+            [
+                ("json", json.clone()),
+                ("jsonc", json.clone()),
+                ("yaml", json),
+            ]
+        };
+        for name in [wide(63), "0".into(), "not-known-here".into()] {
+            for (ext, text) in table(&name, r#"{"store_dir":"/x"}"#) {
+                assert!(read(ext, &text).is_ok(), "{ext}: {text}");
+            }
+        }
+        for (key, value) in [
+            ("store_dirs", r#""/x""#),
+            ("Docs", "{}"),
+            ("-docs", "{}"),
+            ("", "{}"),
+            (&wide(64), "{}"),
+            ("docs", r#""/x""#),
+            ("docs", r#"{"store_dirs":"/x"}"#),
+            ("docs", r#"{"store_dir":"/x","store_dir":"/y"}"#),
+            ("docs", r#"{"store_dir":"x"}"#),
+            ("store_dir", r#"{"store_dir":"/x"}"#),
+            ("store_dir", r#""~""#),
+            ("store_dir", r#""""#),
+            ("store_dir", r#""/x\u0000""#),
+            ("docs", r#"{},"docs":{}"#),
+            ("store_dir", r#""/x","store_dir":"/x""#),
+        ] {
+            for (ext, text) in table(key, value) {
+                assert!(read(ext, &text).is_err(), "{ext}: {text}");
+            }
+        }
+        for text in [
+            "[spaces.store_dir]\nstore_dir='/x'\n",
+            "[spaces]\nstore_dir='/x'\nstore_dir='/x'\n",
+            "[spaces.docs]\n[spaces.docs]\n",
+            "[spaces]\ndocs='/x'\n",
+            "[spaces]\nstore_dir='x'\n",
+        ] {
+            assert!(read("toml", text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn names_of_spaces_are_those_of_space_core() {
+        let (longest, too_long) = ("a".repeat(63), "a".repeat(64));
+        for name in [
+            "a",
+            "0",
+            "a-",
+            "-a",
+            "",
+            "A",
+            "a_b",
+            "store_dir",
+            "a.b",
+            "é",
+            &longest,
+            &too_long,
+        ] {
+            let known = space_core::model::SpaceName::new(name).is_ok();
+            assert_eq!(kleya_core::config::is_space_name(name), known, "{name}");
         }
     }
 
