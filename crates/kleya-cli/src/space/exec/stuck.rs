@@ -13,8 +13,8 @@ use std::{
 };
 
 const LOCKS: &str = "/proc/locks";
-/// Largest list of locks that is read. A line has less than 100 bytes.
-const LOCKS_BYTES_MAX: u64 = 1024 * 1024;
+/// Largest list of locks that is read (1 MiB). A line has less than 100 bytes.
+const LOCKS_BYTES_MAX: u64 = 1_048_576;
 /// Parents that are looked at for one process.
 const PARENTS_MAX: usize = 64;
 
@@ -215,6 +215,42 @@ broken
         let shell = std::os::unix::process::parent_id();
         assert_eq!(parent(own), Some(shell));
         assert_eq!(parent(u32::MAX), None);
+    }
+
+    /// `flock` holds a lock and runs a program that waits for the same one, as Cargo does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_wait_is_found_only_in_the_directory_of_cargo() {
+        use nix::{
+            sys::signal::{killpg, Signal},
+            unistd::Pid,
+        };
+        use std::{os::unix::process::CommandExt as _, process::Command, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (builds, other) = (dir.path().join("builds"), dir.path().join("other"));
+        fs::create_dir(&builds).unwrap();
+        fs::create_dir(&other).unwrap();
+        let script = "flock \"$1\" sh -c 'flock -w 20 \"$1\" true; true' sh \"$1\"; true";
+        let mut program = Command::new("sh");
+        program.args(["-c", script, "sh"]).arg(builds.join("lock"));
+        let mut program = program.process_group(0).spawn().unwrap();
+        let mut elsewhere = Watch::new(other, program.id());
+        let mut watch = Watch::new(builds, program.id());
+        let mut stranger = Watch::new(watch.builds.clone(), u32::MAX);
+        let told = (0..200).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            watch.look()
+        });
+        let others = [(); 2].map(|()| (elsewhere.look(), stranger.look()));
+        killpg(
+            Pid::from_raw(program.id().try_into().unwrap()),
+            Signal::SIGKILL,
+        )
+        .unwrap();
+        program.wait().unwrap();
+        assert!(told.unwrap().contains("a build waits for ever"));
+        assert_eq!(others, [(None, None), (None, None)]);
     }
 
     #[test]
