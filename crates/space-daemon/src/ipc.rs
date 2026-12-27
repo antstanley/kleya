@@ -44,37 +44,76 @@ pub fn bind_control_listener(socket_path: PathBuf) -> Result<PrivateUnixListener
     PrivateUnixListener::bind(socket_path).map_err(|e| ipc_io(e.to_string()))
 }
 
-/// Spawn the accept loop servicing `SpaceIpcRequest` frames until `shutdown` cancels.
+/// How the server ends: it takes no more connections, sends the last answer, and then lets the
+/// daemon end. So whoever has that answer reaches this daemon no more, and can start the next one.
+#[derive(Clone)]
+struct Ending {
+    /// Tells the accept loop to stop. Cancelled with `shutdown` as well.
+    closing: CancellationToken,
+    /// The socket is gone.
+    closed: CancellationToken,
+    shutdown: CancellationToken,
+}
+
+impl Ending {
+    fn new(shutdown: CancellationToken) -> Self {
+        Self {
+            closing: shutdown.child_token(),
+            closed: CancellationToken::new(),
+            shutdown,
+        }
+    }
+
+    /// Remove the socket, and return when it is gone.
+    async fn close_socket(&self) {
+        self.closing.cancel();
+        self.closed.cancelled().await;
+    }
+}
+
+/// Spawn the accept loop servicing `SpaceIpcRequest` frames until `shutdown` is cancelled, which
+/// the server does itself once it has answered an unmount that succeeded.
 #[must_use]
 pub fn spawn_ipc_server(
     listener: PrivateUnixListener,
     daemon: Arc<SpaceDaemon>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
-    let permits = Arc::new(Semaphore::new(IPC_CONNECTIONS_MAX));
+    let ending = Ending::new(shutdown);
     tokio::spawn(async move {
-        loop {
-            let permit = tokio::select! {
-                () = shutdown.cancelled() => return,
-                acquired = Arc::clone(&permits).acquire_owned() => match acquired {
-                    Ok(p) => p,
-                    Err(_) => return,
-                },
-            };
-            let stream = tokio::select! {
-                () = shutdown.cancelled() => return,
-                stream = listener.accept() => stream,
-            };
-            let daemon = Arc::clone(&daemon);
-            let shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Err(e) = serve_connection(stream, daemon, shutdown).await {
-                    debug!(error = %e, "control socket connection closed");
-                }
-            });
-        }
+        let _closed = ending.closed.clone().drop_guard();
+        accept_connections(listener, daemon, ending).await;
     })
+}
+
+/// Serve connections until `ending` closes the socket. The `listener` is dropped on return.
+async fn accept_connections(
+    listener: PrivateUnixListener,
+    daemon: Arc<SpaceDaemon>,
+    ending: Ending,
+) {
+    let permits = Arc::new(Semaphore::new(IPC_CONNECTIONS_MAX));
+    loop {
+        let permit = tokio::select! {
+            () = ending.closing.cancelled() => return,
+            acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        let stream = tokio::select! {
+            () = ending.closing.cancelled() => return,
+            stream = listener.accept() => stream,
+        };
+        let daemon = Arc::clone(&daemon);
+        let ending = ending.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(e) = serve_connection(stream, daemon, ending).await {
+                debug!(error = %e, "control socket connection closed");
+            }
+        });
+    }
 }
 
 async fn read_raw_frame(stream: &mut UnixStream) -> Result<Option<Vec<u8>>> {
@@ -143,7 +182,7 @@ fn encode_response(resp: &SpaceIpcResponse) -> Result<Vec<u8>> {
 async fn serve_connection(
     mut stream: UnixStream,
     daemon: Arc<SpaceDaemon>,
-    shutdown: CancellationToken,
+    ending: Ending,
 ) -> Result<()> {
     loop {
         let Some(raw) = tokio::time::timeout(IPC_TIMEOUT, read_raw_frame(&mut stream))
@@ -168,13 +207,14 @@ async fn serve_connection(
                 false,
             ),
         };
-        let written = write_response(&mut stream, &resp).await;
         if should_exit {
+            ending.close_socket().await;
+            let written = write_response(&mut stream, &resp).await;
             // The Space is gone, whether or not the client waited for the answer.
-            shutdown.cancel();
+            ending.shutdown.cancel();
             return written;
         }
-        written?;
+        write_response(&mut stream, &resp).await?;
     }
 }
 

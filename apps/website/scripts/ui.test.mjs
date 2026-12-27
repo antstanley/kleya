@@ -40,6 +40,7 @@ const DOC_ROUTES = [
   "/guides/capabilities/",
   "/guides/networking/",
   "/guides/credentials/",
+  "/guides/aws-setup/",
   "/reference/configuration/",
   "/reference/cli/",
   "/reference/troubleshooting/",

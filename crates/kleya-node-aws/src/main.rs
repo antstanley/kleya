@@ -58,7 +58,7 @@ async fn main() -> std::process::ExitCode {
         sig_cancel.cancel();
     });
 
-    let backend = Arc::new(AwsBackend);
+    let backend = Arc::new(AwsBackend::default());
     let stdin = BufReader::new(tokio::io::stdin());
     #[allow(clippy::disallowed_methods)] // The RPC replies, which kleya reads.
     let stdout = tokio::io::stdout();

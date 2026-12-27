@@ -18,9 +18,38 @@ pub async fn wait_or_cancel(interval: Duration, cancel: Option<&CancellationToke
     }
 }
 
+/// `value` as one word of a POSIX shell, for a command that somebody is told to run.
+#[must_use]
+pub fn shell_word(value: &str) -> String {
+    // Not `=`: zsh takes a word that begins with it for the path of a command.
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./:@%+,".contains(&b);
+    if !value.is_empty() && value.bytes().all(plain) {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_words_that_every_shell_leaves_alone_stay_unquoted() {
+        for plain in ["eu-west-1", "a/b_c.d", "https://h:9000", "a@b.c"] {
+            assert_eq!(shell_word(plain), plain);
+        }
+        for (value, word) in [
+            ("~", "'~'"),
+            ("=x", "'=x'"),
+            ("\u{e9}", "'\u{e9}'"),
+            ("", "''"),
+            ("my lab", "'my lab'"),
+            ("$(x)", "'$(x)'"),
+            ("a'b", r"'a'\''b'"),
+        ] {
+            assert_eq!(shell_word(value), word);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn elapsed_returns_false_when_no_cancel() {

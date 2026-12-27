@@ -31,7 +31,7 @@ use std::io;
 
 /// What `store.json` says of a local store on this host. `None` means that there is no store.
 /// Fails if its place is missing.
-fn retained_store(space: &SpaceName) -> Result<Option<LocalStoreRecord>> {
+pub(crate) fn retained_store(space: &SpaceName) -> Result<Option<LocalStoreRecord>> {
     let state_dir = spaces_state_dir_beside(&resolve_runtime_paths()?.runtime_dir)?;
     let store = store_place(&state_dir, space.as_str())?.store();
     LocalStoreRecord::read(&store).map_err(super::map_space_err)
