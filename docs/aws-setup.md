@@ -70,6 +70,8 @@ kleya --region eu-west-1 node provider setup aws --account 111122223333 --yes --
 
 What was made stays, and the message names it. Run the same command again: it plans from what exists and does the rest. Two people may run it at the same time.
 
+The key is the one resource that a repeated setup may not find. If you interrupt a setup, or it fails, while somebody else sets up the same region, your new key can be left over and cost money. The message then names the key and the command that gives it up.
+
 ## Permissions
 
 Whoever sets up can write IAM policies and pass roles, and so can do anything in the account. Let an administrator do it. Launching needs much less.
@@ -263,7 +265,7 @@ If the Nodes download [binaries of your own](nodes.md#binaries-on-first-boot) fr
 
 There is no command for this yet. Terminate all Nodes of the region first. Check with `aws kms list-resource-tags` that the key is Kleya's. A key that is deleted can be brought back for 30 days: a setup in that time cancels the deletion.
 
-For another profile than the default one, run `export AWS_PROFILE=<name>` first.
+For another profile than the default one, run `export AWS_PROFILE=<name>` first. Put your region into the first line.
 
 ```bash
 region=eu-west-1

@@ -52,7 +52,7 @@ account=<account-id>
    The last command must fail with `AccessDeniedException`. With the ARN of the Node itself in `other`, it must print the plaintext `dGVzdA==`.
 8. **The launch policy.** Five minutes after step 4, `kleya --provider aws --profile launch --region $region launch --name e2e-policy --wait-bootstrap` exits `0`. If the account never had a spot instance, the profile also needs `iam:CreateServiceLinkedRole`.
 9. **Terminate** with the same policy: `kleya --provider aws --profile launch --region $region terminate e2e-setup --yes`, and the same for `e2e-policy`. Both exit `0`.
-10. **Remove everything**, with `AWS_PROFILE=admin`, [as described](aws-setup.md#remove-everything). `delete-role` succeeds only if nothing else was attached to the role.
+10. **Remove everything**, with `AWS_PROFILE=admin`, [as described](aws-setup.md#remove-everything). Leave out the first line of the block there, `region=eu-west-1`: `$region` has the region of this check already. `delete-role` succeeds only if nothing else was attached to the role.
 11. **Bring the key back.** Step 1 now prints `update` for `kms-key` with `cancel its deletion, enable it, rotate it each year, give it the alias`, and three `create` lines. Apply it as in step 4: `4 changes made`, and the alias names the same key as before.
 12. **Clean up.** Remove everything again. Then look for what is left:
 
