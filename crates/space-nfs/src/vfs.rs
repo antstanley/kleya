@@ -426,6 +426,13 @@ impl SpaceVfs {
         self.forbid_writes(workspace);
     }
 
+    /// Whether this host may write to `workspace`, by its lease here.
+    #[must_use]
+    pub fn takes_edits(&self, workspace: &WorkspaceName) -> bool {
+        let leases = self.active_leases.read();
+        leases.is_ok_and(|leases| leases.contains(workspace))
+    }
+
     /// Note whether the object store can be reached. While it cannot, the daemon refuses what the
     /// store has to decide.
     pub fn set_online(&self, online: bool) {
@@ -451,6 +458,12 @@ impl SpaceVfs {
             *g = (rendered.into_bytes(), ctime);
         }
         Ok(())
+    }
+
+    /// Content of `repo/.git/kleya-space/allowed_signers`, for a disk on which it is a file.
+    pub fn allowed_signers(&self) -> Vec<u8> {
+        let signers = self.allowed_signers.read();
+        signers.unwrap_or_else(PoisonError::into_inner).0.clone()
     }
 
     /// Seed a remote sparse file (`Inline`, `SingleChunk`, or `Chunked`) at a Space-relative path.
@@ -736,7 +749,7 @@ impl SpaceVfs {
         ws: &WorkspaceName,
         kind: WriteKind,
     ) -> std::result::Result<(), NfsStat3> {
-        let leased = self.active_leases.read().is_ok_and(|g| g.contains(ws));
+        let leased = self.takes_edits(ws);
         let fenced = self.fenced_workspaces.read().is_ok_and(|g| g.contains(ws));
         if !leased || fenced {
             return Err(NfsStat3::RoFs);

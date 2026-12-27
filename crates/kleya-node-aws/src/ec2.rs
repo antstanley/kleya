@@ -697,12 +697,7 @@ impl AwsEc2Provider {
             attempts = attempts.saturating_add(1);
             match self.describe(node_id).await {
                 Ok(node) if node.state == ProviderNodeState::Running => return Ok(node),
-                Ok(node)
-                    if matches!(
-                        node.state,
-                        ProviderNodeState::Terminated | ProviderNodeState::Stopped
-                    ) =>
-                {
+                Ok(node) if node.state.has_ended() || node.state == ProviderNodeState::Stopped => {
                     return Err(AwsPluginError::ConfigInvalid(format!(
                         "instance {node_id} entered terminal state {:?}",
                         node.state

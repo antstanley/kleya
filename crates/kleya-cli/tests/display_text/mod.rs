@@ -259,6 +259,28 @@ fn a_malformed_reply_of_a_provider_is_an_io_error_that_does_not_quote_it() {
     }
 }
 
+/// A plugin that was updated alone can say what this `kleya` cannot read yet.
+#[test]
+fn a_state_or_field_of_a_later_plugin_names_the_update() {
+    let host = Host::new();
+    let node = json!({
+        "provider": "mock", "scope": "lab", "node_id": "n", "state": "resting", "managed": true,
+    });
+    for reply in [
+        json!({"kind": "nodes", "id": 0, "nodes": [node]}),
+        json!({
+            "kind": "error", "id": 0, "code": "not-found", "message": "none", "since": "today",
+        }),
+    ] {
+        host.provider(&reply.to_string());
+        let (code, out, err) = host.ask_provider(&["list"]);
+        assert_eq!((code, out.as_str()), (74, ""), "{err}");
+        assert!(err.contains("kleya-node-mock"), "{err}");
+        assert!(err.contains("another version than this kleya"), "{err}");
+        assert!(err.contains("Run: kleya update"), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() {
     let host = Host::new();
@@ -428,6 +450,7 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines: None,
         manifest_missing: false,

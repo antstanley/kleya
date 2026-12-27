@@ -23,6 +23,7 @@ use node_core::{
     library::{
         harness::{config_names, render, NodePaths, Rendered},
         limits::LIBRARY_REPORT_ITEM_BYTES_MAX,
+        machine::{managed, moved},
         HarnessId, Library, LibraryOutcome, LibraryReport, LibraryVariable,
     },
     RemoteMachine,
@@ -216,7 +217,7 @@ impl<'a> LibraryStore<'a> {
                     "{what} the attached Library '{name}'; detach it first"
                 )))
             };
-            if let Some(file) = plan::managed(record.paths(), machine).first() {
+            if let Some(file) = managed(record.paths(), machine).first() {
                 return refused(&format!("'{file}' has servers of"));
             }
             let harnesses = match self.contents().load(&record.digest)? {
@@ -224,8 +225,8 @@ impl<'a> LibraryStore<'a> {
                 // Nothing says any more which they are.
                 Stored::Damaged | Stored::Missing => HarnessId::ALL.to_vec(),
             };
-            let moved = plan::moved(&harnesses, machine).next();
-            if let Some(name) = moved {
+            let first = moved(&harnesses, machine).next();
+            if let Some(name) = first {
                 return refused(&format!("{name} moves files of"));
             }
         }

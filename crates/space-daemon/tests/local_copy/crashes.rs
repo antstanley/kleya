@@ -3,7 +3,7 @@
 
 use super::local_copy_support::{dev, disk_dir, git_in, open_store, Copy, Stored};
 use space_core::local_copy::TreeState;
-use space_nfs::{crash::steps_taken, crash::CRASH_AT_VAR, DiskTree};
+use space_nfs::{crash::steps_taken, crash::CRASH_AT_VAR, DiskTree, Staged};
 use std::{
     collections::BTreeMap,
     fs,
@@ -229,6 +229,62 @@ fn copying_in_that_is_killed_at_any_step_shows_no_part() {
             copy.place(&dev()).unwrap();
             assert!(copy.on_disk(&dev()) == before, "{step}");
         }
+    });
+}
+
+#[test]
+#[ignore = "is started by another test, which kills it"]
+fn killed_bringing() {
+    Copy::open(&killed_dir(), &[REPOSITORY, dev()])
+        .bring_objects()
+        .unwrap();
+}
+
+/// Whatever step it gets to, Git finds each object whole or not at all, and a pack by its index
+/// only once it is there. The next try brings the rest.
+#[test]
+fn objects_that_are_brought_when_the_daemon_is_killed_are_whole() {
+    const OBJECT: &str = "repo/.git/objects/11/11111111111111111111111111111111111111";
+    let pack = |end: &str| format!("repo/.git/objects/pack/pack-{}.{end}", "2".repeat(40));
+    let objects = [
+        (OBJECT.to_owned(), vec![1; 100]),
+        (pack("idx"), vec![2; 1_000]),
+        (pack("pack"), vec![3; 2_000_000]),
+    ];
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    copy.settled_pass();
+    let added = copy.vfs.change_shared(|change| {
+        for (path, content) in &objects {
+            change.adopt(path, Staged::local(0o444, content.clone()))?;
+        }
+        Ok(Some(()))
+    });
+    added.unwrap();
+    let edits = copy.vfs.store().edits().unwrap();
+    drop(copy);
+    at_each_step("crashes::killed_bringing", dir.path(), |dir, step| {
+        let mut copy = Copy::open(dir, &[REPOSITORY, dev()]);
+        for (path, content) in &objects {
+            let there = fs::read(copy.at(path)).ok();
+            assert!(there.is_none_or(|there| there == *content), "{step}");
+        }
+        assert!(
+            !copy.at(&pack("idx")).exists() || copy.at(&pack("pack")).exists(),
+            "{step}"
+        );
+        // A pass that comes first deletes none of them from the store.
+        if step % 2 == 0 {
+            copy.settled_pass();
+        }
+        copy.bring_objects().unwrap();
+        for (path, content) in &objects {
+            assert!(fs::read(copy.at(path)).unwrap() == *content, "{step}");
+        }
+        copy.settled_pass();
+        copy.assert_same();
+        assert_eq!(copy.vfs.objects_not_on_disk().unwrap().len(), 0);
+        assert_eq!(copy.vfs.store().edits().unwrap(), edits, "{step}");
     });
 }
 

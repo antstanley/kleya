@@ -26,5 +26,7 @@ pub use coord::CoordOutcome;
 pub use local::LocalShared;
 pub use names::{NameChange, NameStep};
 pub use pass::{Memory, PassReport};
-pub use slice::{is_conflict, CoordTurn, Place, Progress, SliceCache, SliceJob, StoredSlice};
+pub use slice::{
+    forget_adopted, is_conflict, CoordTurn, Place, Progress, SliceCache, SliceJob, StoredSlice,
+};
 pub use union::UnionOutcome;
