@@ -232,7 +232,7 @@ impl SpaceDir {
     }
 
     /// Create the directory `name` in it, unless there is one, with the settings for tools. Says
-    /// whether it is new.
+    /// whether it can be used for the first time. A full disk can have come before the settings.
     pub(super) fn make(&self, name: &str) -> io::Result<(PathBuf, bool)> {
         let path = self.path.join(name);
         let made = own_dir(&self.dir, &c_name(name)?, &path, true)?;
@@ -240,8 +240,8 @@ impl SpaceDir {
             return Err(refused(&path, "is gone again"));
         };
         check_volume(&dir, &path)?;
-        config::write(&dir, &path)?;
-        Ok((path, is_new))
+        let is_first = config::write(&dir, &path)?;
+        Ok((path, is_new || is_first))
     }
 
     /// Remove it if it is empty, and let others use it.

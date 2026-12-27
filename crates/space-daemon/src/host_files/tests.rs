@@ -401,3 +401,18 @@ fn nothing_is_left_where_nothing_was_made() {
     files.doom(id(1), None);
     assert_eq!(files.delete(), vec![]);
 }
+
+/// The user hears once that the files are not encrypted, also if a first try had no space left.
+#[test]
+fn a_directory_whose_settings_could_not_be_written_is_new_the_next_time() {
+    let host = Host::new();
+    let files = host.files();
+    let main = ws("main");
+    let config = host.of(id(1)).join("main/config");
+    fs::create_dir_all(host.of(id(1)).join("main")).unwrap();
+    fs::write(&config, "in the way").unwrap();
+    files.create(id(1), &main).unwrap_err();
+    fs::remove_file(&config).unwrap();
+    assert!(files.create(id(1), &main).unwrap().1);
+    assert!(!files.create(id(1), &main).unwrap().1);
+}

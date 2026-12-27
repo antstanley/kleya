@@ -48,6 +48,7 @@ impl Host {
         let path = root.display().to_string();
         git(&repo, &["worktree", "add", "-q", &path, "-b", "main-ws"]);
         script(&home.join("bin/uv"), "echo uv 0.11.25");
+        put(&home.join("cache/config/uv/uv.toml"), "");
         let path =
             std::env::join_paths([&home.join("bin"), Path::new("/usr/bin"), Path::new("/bin")]);
         let variables = [
@@ -420,4 +421,123 @@ async fn nothing_is_looked_at_without_a_tool_to_set_up() {
         &host.both().await.0,
         "git does not list the files"
     ));
+}
+
+/// Git fetches objects that a partial clone lacks, with a program that the repository names.
+#[tokio::test]
+async fn a_repository_that_lacks_objects_starts_no_program_to_fetch_them() {
+    let host = Host::new();
+    let repo = host.look.mountpoint.join("repo");
+    // Not the same, or Git would make the object again itself.
+    host.track("away/uv.toml", "# away");
+    host.track("kept/uv.toml", "");
+    git(&host.root, &["commit", "-q", "-m", "x"]);
+    git(
+        &host.root,
+        &["sparse-checkout", "init", "--cone", "--sparse-index"],
+    );
+    git(&host.root, &["sparse-checkout", "set", "kept"]);
+    let origin = host.home.join("origin");
+    let copy = ["clone", "-q", "--bare", ".", origin.to_str().unwrap()];
+    git(&repo, &copy);
+    let started = host.home.join("started");
+    let fetch = format!("touch '{}'; git-upload-pack", started.display());
+    for (name, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", origin.to_str().unwrap()),
+        ("remote.origin.uploadpack", &fetch),
+    ] {
+        git(&repo, &["config", name, value]);
+    }
+    let tree = std::process::Command::new("git")
+        .args(["-C", origin.to_str().unwrap(), "rev-parse", "main-ws:away"])
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let (dir, name) = tree.trim().split_at(2);
+    fs::remove_file(repo.join(".git/objects").join(dir).join(name)).unwrap();
+
+    let _ = host.both().await;
+    assert!(!started.exists());
+    // Without the variables it would.
+    let git_dir = format!("--git-dir={}", repo.join(".git/worktrees/main").display());
+    git(&host.root, &[&git_dir, "ls-files"]);
+    assert!(started.exists());
+}
+
+#[tokio::test]
+async fn a_directory_that_was_replaced_by_a_link_is_not_followed() {
+    let host = Host::new();
+    host.track("web/pnpm-workspace.yaml", "");
+    host.track("web/uv.lock", "");
+    fs::remove_dir_all(host.root.join("web")).unwrap();
+    let outside = host.home.join("outside");
+    put(&outside.join("pnpm-workspace.yaml"), "storeDir: /x");
+    put(&outside.join("node_modules/.modules.yaml"), "{}");
+    symlink(&outside, host.root.join("web")).unwrap();
+    let seen = host.look().await;
+    assert!(is_doubt(&seen.pnpm, "is behind a link"), "{seen:?}");
+    fs::remove_file(outside.join("pnpm-workspace.yaml")).unwrap();
+    git(
+        &host.root,
+        &["rm", "-q", "--cached", "web/pnpm-workspace.yaml"],
+    );
+    let seen = host.look().await;
+    assert_eq!((seen.pnpm, seen.installed), (Finding::Free, vec![]));
+}
+
+#[tokio::test]
+async fn what_uv_will_delete_follows_from_all_its_settings() {
+    let mut host = Host::new();
+    let is_told = |seen: Seen| {
+        seen.installed
+            .iter()
+            .any(|line| line.contains("'web/.venv'"))
+    };
+    put(&host.root.join("web/.venv/pyvenv.cfg"), "");
+    host.look.start = host.root.join("web");
+    // `uv sync` has nothing to do without a project.
+    assert!(!is_told(host.look().await));
+    host.track("web/pyproject.toml", "[tool.ruff]");
+    assert!(is_told(host.look().await));
+    for (name, value, expected) in [
+        ("UV_NO_CONFIG", "1", false),
+        ("UV_NO_CONFIG", "0", true),
+        ("UV_NO_CACHE", "true", false),
+        ("UV_NO_CACHE", "false", true),
+        ("UV_PROJECT_ENVIRONMENT", "x", false),
+        ("UV_PROJECT_ENVIRONMENT", "", true),
+    ] {
+        let mut look = host.look.clone();
+        look.variables.insert(name.into(), value.into());
+        let cache = host.home.join("cache").display().to_string();
+        let seen = look.start([HostFilesTool::Uv].into(), &cache).await;
+        assert_eq!(is_told(seen), expected, "{name}={value}");
+    }
+    let settings = "[tool.uv]\npreview-features = []";
+    host.track("web/pyproject.toml", settings);
+    assert!(!is_told(host.look().await));
+    // uv then ignores what `pyproject.toml` says.
+    put(&host.root.join("web/uv.toml"), "");
+    assert!(is_told(host.look().await));
+    host.track("web/pyproject.toml", "[tool.uv]\nmanaged = false");
+    assert!(!is_told(host.look().await));
+    fs::remove_file(host.root.join("web/uv.toml")).unwrap();
+    // The user, whom the project can overrule.
+    host.track("web/pyproject.toml", "[project]");
+    put(&host.home.join(".config/uv/uv.toml"), "preview = false");
+    assert!(!is_told(host.look().await));
+    host.track("web/pyproject.toml", "[tool.uv]\npreview = true");
+    assert!(is_told(host.look().await));
+}
+
+#[tokio::test]
+async fn without_the_file_for_uv_a_daemon_is_too_old() {
+    let host = Host::new();
+    fs::remove_file(host.home.join("cache/config/uv/uv.toml")).unwrap();
+    let (pnpm, uv) = host.both().await;
+    assert_eq!(pnpm, Finding::Free);
+    assert!(is_doubt(&uv, "config/uv/uv.toml' is missing"), "{uv:?}");
 }

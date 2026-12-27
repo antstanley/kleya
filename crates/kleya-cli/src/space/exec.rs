@@ -195,14 +195,14 @@ impl Target {
         for name in enter::other_logins(&env) {
             command.env_remove(name);
         }
-        command.args(words).envs(env);
+        command.args(words).envs(&env);
         let site = host_env::Site {
             space: &self.space,
             workspace: &self.workspace,
             mountpoint: &mountpoint,
             start: &dir,
         };
-        for (name, value) in host_env::prepare(host_files, &site).await {
+        for (name, value) in host_env::prepare(host_files, &site, &env).await {
             match value {
                 Some(value) => command.env(name, value),
                 None => command.env_remove(name),

@@ -3,9 +3,9 @@
 //! The project comes from other hosts, so nothing in it is started, waited for or followed.
 
 use super::{
-    config_dirs,
+    config_dir, config_dirs,
     installed::{self, Moves},
-    settings::{self, Said},
+    settings::{self, Environment, Said},
     Site, Variables,
 };
 use crate::library::mounts;
@@ -17,7 +17,7 @@ use space_core::{
     model::{HostFilesTool, WorkspaceName},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::OpenOptions,
     future::Future,
@@ -26,7 +26,7 @@ use std::{
         ffi::OsStringExt as _,
         fs::{OpenOptionsExt as _, PermissionsExt as _},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -41,6 +41,8 @@ const VERSION_BYTES_MAX: usize = 1024;
 const UV_NEEDED: semver::Version = semver::Version::new(0, 11, 25);
 /// Settings of uv for the whole host, which it reads if `XDG_CONFIG_DIRS` has none.
 const UV_OF_HOST: &str = "/etc/uv/uv.toml";
+/// The same file in one of these directories.
+const UV_IN_CONFIG: &str = "uv/uv.toml";
 const PNPM_SETTINGS: &str = "pnpm-workspace.yaml";
 const UV_SETTINGS: &str = "uv.toml";
 const UV_PROJECT: &str = "pyproject.toml";
@@ -140,6 +142,26 @@ fn read(path: &Path, is_link_allowed: bool) -> Content {
         Ok(_) => Content::Text(text),
         Err(err) => refused(&format!("cannot be read: {err}")),
     }
+}
+
+/// Whether the directory `dir` below `root` is reached without a link, which could lead anywhere.
+/// A missing one is no link.
+fn is_without_links(root: &Path, dir: &Path) -> bool {
+    let Ok(below) = dir.strip_prefix(root) else {
+        return false;
+    };
+    let mut path = root.to_path_buf();
+    below.components().all(|part| {
+        path.push(part);
+        let is_link = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
+        matches!(part, Component::Normal(_)) && !is_link
+    })
+}
+
+/// Whether uv takes `value` of a variable for yes.
+fn is_yes(value: &OsStr) -> bool {
+    let value = value.to_string_lossy().to_ascii_lowercase();
+    matches!(&*value, "1" | "true" | "t" | "yes" | "y" | "on")
 }
 
 fn is_absent(err: &io::Error) -> bool {
@@ -326,6 +348,7 @@ impl Look {
         for program in programs.trusted {
             let mut command = Command::new(&program);
             command.arg("--version").current_dir(NEUTRAL_DIR);
+            command.env("PWD", NEUTRAL_DIR);
             let answer = output_of(&mut command, VERSION_BYTES_MAX).await;
             versions.push((program, answer.ok().and_then(|answer| version_in(&answer))));
         }
@@ -370,7 +393,7 @@ impl Look {
     /// else with `jj`.
     fn list_with(&self, program: &Path, worktree: Option<&Path>) -> Command {
         let mut command = Command::new(program);
-        command.current_dir(NEUTRAL_DIR);
+        command.current_dir(NEUTRAL_DIR).env("PWD", NEUTRAL_DIR);
         if let Some(worktree) = worktree {
             let mut dir = OsString::from("--git-dir=");
             dir.push(worktree);
@@ -387,6 +410,10 @@ impl Look {
         for variable in self.variables.keys().filter(of_git) {
             command.env_remove(variable);
         }
+        // The repository can be one that lacks objects and names a program that is to fetch them.
+        // Git before 2.44 knows only the second variable, which allows no way to fetch.
+        command.env("GIT_NO_LAZY_FETCH", "1");
+        command.env("GIT_ALLOW_PROTOCOL", "");
         command
     }
 
@@ -405,19 +432,9 @@ impl Look {
         }
         let mut uv = versions;
         if uv != Finding::Choice {
-            let root = self.root();
-            let files = self.files(HostFilesTool::Uv, tracked);
-            let is_used = files.iter().any(|file| file.starts_with(&root));
-            // A doubt about the version is of no interest to a project without uv.
-            uv = if self.has_host_settings() || (uv != Finding::Free && !is_used) {
-                Finding::Choice
-            } else {
-                uv.max(self.judge_files(HostFilesTool::Uv, tracked, &mut moves))
-            };
-            moves.uv = uv == Finding::Free;
+            uv = self.judge_uv(uv, tracked, host, &mut moves);
         }
-        let kept = ["UV_PROJECT_ENVIRONMENT", "UV_NO_CONFIG"];
-        moves.uv &= !kept.iter().any(|name| self.variable(name).is_some());
+        moves.uv = uv == Finding::Free;
         let places = self.install_places(tracked);
         let installed = installed::notes(&self.root(), &places, host, &moves);
         Seen {
@@ -427,30 +444,64 @@ impl Look {
         }
     }
 
+    /// The finding for uv, after that about its `versions`.
+    fn judge_uv(
+        &self,
+        versions: Finding,
+        tracked: &[PathBuf],
+        host: &Path,
+        moves: &mut Moves,
+    ) -> Finding {
+        let root = self.root();
+        let files = self.files(HostFilesTool::Uv, tracked);
+        let is_used = files.iter().any(|file| file.starts_with(&root));
+        // A doubt about the version is of no interest to a project without uv.
+        if self.has_host_settings() || (versions != Finding::Free && !is_used) {
+            return Finding::Choice;
+        }
+        let own = config_dir(&host.to_string_lossy()).join(UV_IN_CONFIG);
+        let mut found = versions.max(self.judge_files(HostFilesTool::Uv, tracked, moves));
+        if !own.is_file() {
+            // As with a daemon that does not write it yet.
+            found = found.max(Finding::Doubt(format!("'{}' is missing", own.display())));
+        }
+        let is_on = |name: &str| self.variable(name).is_some_and(|value| is_yes(value));
+        moves.keeps_all = self.variable("UV_PROJECT_ENVIRONMENT").is_some()
+            || is_on("UV_NO_CONFIG")
+            || is_on("UV_NO_CACHE");
+        found
+    }
+
     /// Directories in which packages can be installed.
     fn install_places(&self, tracked: &[PathBuf]) -> BTreeSet<PathBuf> {
         let root = self.root();
         let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
+        // Packages behind a link are not those of the project.
+        let is_own = |dir: &PathBuf| is_without_links(&root, dir);
         let of_files = tracked.iter().filter_map(|file| file.parent());
         let of_files = of_files.map(|dir| root.join(dir));
         let places = above.map(Path::to_path_buf).chain(of_files);
-        places.take(2 * HOST_FILES_PROJECT_FILES_MAX).collect()
+        let places = places.take(2 * HOST_FILES_PROJECT_FILES_MAX);
+        places.filter(is_own).collect()
     }
 
     /// The settings files of projects for `tool`, whether or not they are there.
-    fn files(&self, tool: HostFilesTool, tracked: &[PathBuf]) -> BTreeSet<PathBuf> {
+    fn files(&self, tool: HostFilesTool, all: &[PathBuf]) -> BTreeSet<PathBuf> {
         let names: &[&str] = match tool {
             HostFilesTool::Pnpm => &[PNPM_SETTINGS],
             _ => &[UV_SETTINGS, UV_PROJECT],
         };
         let is_named = |file: &&PathBuf| names.iter().any(|name| file.ends_with(name));
         let root = self.root();
-        let tracked = tracked.iter().filter(is_named).map(|file| root.join(file));
+        let tracked = all.iter().filter(is_named).map(|file| root.join(file));
         let above = self.start.ancestors();
-        let above = above.flat_map(|dir| names.iter().map(|name| dir.join(name)));
-        // Of a directory above, only a file that is there counts for the limit.
-        let above = above.filter(|file| std::fs::symlink_metadata(file).is_ok());
-        tracked.chain(above).collect()
+        // Beside a lock file there can be settings that are not tracked.
+        let places = self.install_places(all);
+        let dirs = above.map(Path::to_path_buf).chain(places);
+        let others = dirs.flat_map(|dir| names.iter().map(move |name| dir.join(name)));
+        // Of these, only a file that is there counts for the limit.
+        let others = others.filter(|file| std::fs::symlink_metadata(file).is_ok());
+        tracked.chain(others).collect()
     }
 
     /// What the files of projects and of the user say for `tool`.
@@ -465,17 +516,13 @@ impl Look {
         let files = projects.into_iter().map(|file| (file, false)).chain(own);
         let mut worst = Finding::Free;
         for (file, is_own) in files {
-            let found = match read(&file, is_own) {
+            let found = match self.read_settings(&file, is_own) {
                 Content::Absent => continue,
                 Content::Refused(why) => Finding::Doubt(why),
                 Content::Text(text) => {
                     let said = settings::read(tool, &text, file.ends_with(UV_PROJECT));
-                    if said.is_some_and(|said| said.keeps_venv) {
-                        if let Some(dir) = file.parent().filter(|_| !is_own) {
-                            moves.kept.insert(dir.to_path_buf());
-                        } else {
-                            moves.keeps_all = true;
-                        }
+                    if let Some(said) = said.filter(|_| tool == HostFilesTool::Uv) {
+                        note_uv(said, &file, is_own, moves);
                     }
                     finding_of(said, &file)
                 }
@@ -485,6 +532,15 @@ impl Look {
         worst
     }
 
+    fn read_settings(&self, file: &Path, is_own: bool) -> Content {
+        let root = self.root();
+        let dir = file.parent().unwrap_or(file);
+        if !is_own && file.starts_with(&root) && !is_without_links(&root, dir) {
+            return Content::Refused(format!("'{}' is behind a link", file.display()));
+        }
+        read(file, is_own)
+    }
+
     /// Where `tool` looks for the settings of the user.
     fn user_file(&self, tool: HostFilesTool) -> Option<PathBuf> {
         let home = self.variable("HOME").map(PathBuf::from);
@@ -492,7 +548,7 @@ impl Look {
         if tool == HostFilesTool::Uv {
             let config = config.filter(|dir| dir.is_absolute());
             let dir = config.or_else(|| Some(home?.join(".config")))?;
-            return Some(dir.join("uv/uv.toml"));
+            return Some(dir.join(UV_IN_CONFIG));
         }
         let of_system = if cfg!(target_os = "macos") {
             "Library/Preferences/pnpm"
@@ -509,13 +565,30 @@ impl Look {
     fn has_host_settings(&self) -> bool {
         let dirs = config_dirs(&self.variables);
         let dirs = std::env::split_paths(&dirs);
-        let mut files = dirs.map(|dir| self.start.join(dir).join("uv/uv.toml"));
+        let mut files = dirs.map(|dir| self.start.join(dir).join(UV_IN_CONFIG));
         // One that cannot be looked at is there.
         let is_there = |file: &Path| match std::fs::metadata(file) {
             Ok(_) => true,
             Err(err) => !is_absent(&err),
         };
         is_there(&self.uv_of_host) || files.any(|file| is_there(&file))
+    }
+}
+
+/// Remember what the file says about the environments of uv.
+fn note_uv(said: Said, file: &Path, is_own: bool, moves: &mut Moves) {
+    let Some(dir) = file.parent().filter(|_| !is_own) else {
+        moves.of_user = said.uv.unwrap_or_default();
+        return;
+    };
+    if file.ends_with(UV_PROJECT) && !said.is_unmanaged {
+        moves.projects.insert(dir.to_path_buf());
+    }
+    if let Some(environment) = said.uv {
+        let of_dirs: &mut BTreeMap<PathBuf, Environment> = &mut moves.of_dirs;
+        // Of both files in a directory, uv reads only `uv.toml`, which comes last.
+        assert!(UV_PROJECT < UV_SETTINGS, "files are read in their order");
+        of_dirs.insert(dir.to_path_buf(), environment);
     }
 }
 

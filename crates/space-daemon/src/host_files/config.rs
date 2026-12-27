@@ -50,8 +50,8 @@ fn has(dir: &File, text: &str) -> bool {
 }
 
 /// Write `config/uv/uv.toml` below `dir`, which is the directory `path` of a workspace, unless it
-/// is there. So it also stays usable on a full disk.
-pub(super) fn write(dir: &File, path: &Path) -> io::Result<()> {
+/// is there. So it also stays usable on a full disk. Says whether there was no such file before.
+pub(super) fn write(dir: &File, path: &Path) -> io::Result<bool> {
     let text = text_for(path)?;
     let mut config = open_dir(dir, c".")?;
     let mut place = path.to_path_buf();
@@ -64,12 +64,13 @@ pub(super) fn write(dir: &File, path: &Path) -> io::Result<()> {
         config = below;
     }
     if has(&config, &text) {
-        return Ok(());
+        return Ok(false);
     }
+    let is_first = look(&config, FILE)?.is_none();
     let written = replace(&config, &text);
     written.map_err(at(&place.join("uv.toml")))?;
     assert!(look(&config, UNFINISHED)?.is_none(), "it has its name");
-    Ok(())
+    Ok(is_first)
 }
 
 fn replace(dir: &File, text: &str) -> io::Result<()> {
@@ -98,7 +99,8 @@ mod tests {
     };
 
     fn written(path: &Path) -> io::Result<String> {
-        write(&File::open(path).unwrap(), path)?;
+        let is_there = path.join("config/uv/uv.toml").symlink_metadata().is_ok();
+        assert_ne!(write(&File::open(path).unwrap(), path)?, is_there);
         fs::read_to_string(path.join("config/uv/uv.toml"))
     }
 

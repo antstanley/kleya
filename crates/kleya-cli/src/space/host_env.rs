@@ -30,14 +30,19 @@ const CONFIG_DIRS: &str = "XDG_CONFIG_DIRS";
 const CONFIG_DIRS_DEFAULT: &str = "/etc/xdg";
 const PNPM_STORE_TYPE: &str = "PNPM_CONFIG_VIRTUAL_STORE_TYPE";
 const PNPM_STORE_DIR: &str = "PNPM_CONFIG_STORE_DIR";
+/// `pnpm dlx` keeps links into the store there, so both must go together.
+const PNPM_CACHE_DIR: &str = "PNPM_CONFIG_CACHE_DIR";
+/// The variables that `exec` sets for pnpm.
+const PNPM_OWN: [&str; 3] = [PNPM_STORE_TYPE, PNPM_STORE_DIR, PNPM_CACHE_DIR];
 
 /// The tools that `exec` knows how to set up.
 const TOOLS: [HostFilesTool; 2] = [HostFilesTool::Pnpm, HostFilesTool::Uv];
 
 /// Variables with which the caller decides about pnpm, which reads them in either case.
-const PNPM_CHOICES: [&str; 5] = [
+const PNPM_CHOICES: [&str; 6] = [
     PNPM_STORE_TYPE,
     PNPM_STORE_DIR,
+    PNPM_CACHE_DIR,
     "PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE",
     "PNPM_CONFIG_GLOBAL_VIRTUAL_STORE_DIR",
     "PNPM_CONFIG_VIRTUAL_STORE_DIR",
@@ -73,6 +78,7 @@ fn own_value(name: &str, dir: &str) -> Option<OsString> {
     match name {
         PNPM_STORE_TYPE => Some("global".into()),
         PNPM_STORE_DIR => Some(format!("{dir}/pnpm").into()),
+        PNPM_CACHE_DIR => Some(format!("{dir}/pnpm/cache").into()),
         _ => None,
     }
 }
@@ -82,11 +88,19 @@ fn config_dir(dir: &str) -> PathBuf {
     Path::new(dir).join("config")
 }
 
-/// The directories for the configuration of the system, as a tool sees them.
+/// The directories for the configuration of the system, as a tool sees them. An empty entry names
+/// none, and uv before 0.14 reads nothing after it.
 fn config_dirs(variables: &Variables) -> OsString {
     let set = variables.get(OsStr::new(CONFIG_DIRS));
-    let set = set.filter(|dirs| !dirs.is_empty());
-    set.map_or_else(|| CONFIG_DIRS_DEFAULT.into(), OsString::clone)
+    let dirs = set.into_iter().flat_map(std::env::split_paths);
+    let dirs = dirs.filter(|dir| !dir.as_os_str().is_empty());
+    // They come from such a list, so they can be put into one again.
+    let dirs = std::env::join_paths(dirs).unwrap_or_default();
+    if dirs.is_empty() {
+        CONFIG_DIRS_DEFAULT.into()
+    } else {
+        dirs
+    }
 }
 
 /// Take back what an outer `exec` has set. A variable that has another value now was set by the
@@ -106,7 +120,7 @@ fn take_back(variables: &mut Variables) -> Edits {
         return edits;
     };
     let names: BTreeSet<&str> = names.split(' ').collect();
-    for name in [PNPM_STORE_TYPE, PNPM_STORE_DIR] {
+    for name in PNPM_OWN {
         let own = own_value(name, &dir);
         if names.contains(name) && variables.get(OsStr::new(name)) == own.as_ref() {
             variables.remove(OsStr::new(name));
@@ -127,6 +141,14 @@ fn take_back(variables: &mut Variables) -> Edits {
         };
     }
     edits
+}
+
+/// Add the variables of the Space, which replace those of the caller.
+fn add(of_space: &BTreeMap<String, String>, variables: &mut Variables, edits: &mut Edits) {
+    for (name, value) in of_space {
+        variables.insert(name.into(), value.into());
+        edits.remove(name.as_str());
+    }
 }
 
 /// Whether the caller has decided about `tool` with a variable.
@@ -173,7 +195,7 @@ fn decide(
             dirs.push(config_dir(dir));
             set.insert(CONFIG_DIRS, Some(dirs));
         } else {
-            for name in [PNPM_STORE_TYPE, PNPM_STORE_DIR] {
+            for name in PNPM_OWN {
                 set.insert(name, own_value(name, dir));
             }
         }
@@ -217,10 +239,16 @@ fn check_disk(dir: &str, space: &SpaceName) -> Option<String> {
 /// Decide what the program at `site` gets, and tell the user what they have to know about it.
 ///
 /// `place` is absent if host files are switched off or cannot be had. What an outer `exec` has set
-/// is taken back then, too.
-pub(super) async fn prepare(place: Option<HostFilesPlace>, site: &Site<'_>) -> Edits {
+/// is taken back then, too. The program also gets `of_space`, the variables of the Space, which
+/// count like those of the caller.
+pub(super) async fn prepare(
+    place: Option<HostFilesPlace>,
+    site: &Site<'_>,
+    of_space: &BTreeMap<String, String>,
+) -> Edits {
     let mut variables: Variables = std::env::vars_os().collect();
     let mut edits = take_back(&mut variables);
+    add(of_space, &mut variables, &mut edits);
     let Some(place) = place else {
         return edits;
     };

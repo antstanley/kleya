@@ -50,9 +50,10 @@ async fn tools_get_a_directory_that_is_named_once_and_goes_with_the_mount() {
     let xdg = host.home.path().join("no-xdg").display().to_string();
     let expected = [
         format!("KLEYA_HOST_DIR={dir}"),
-        "KLEYA_HOST_VARIABLES=PNPM_CONFIG_STORE_DIR PNPM_CONFIG_VIRTUAL_STORE_TYPE \
-         XDG_CONFIG_DIRS"
+        "KLEYA_HOST_VARIABLES=PNPM_CONFIG_CACHE_DIR PNPM_CONFIG_STORE_DIR \
+         PNPM_CONFIG_VIRTUAL_STORE_TYPE XDG_CONFIG_DIRS"
             .into(),
+        format!("PNPM_CONFIG_CACHE_DIR={dir}/pnpm/cache"),
         format!("PNPM_CONFIG_STORE_DIR={dir}/pnpm"),
         "PNPM_CONFIG_VIRTUAL_STORE_TYPE=global".into(),
         format!("XDG_CONFIG_DIRS={xdg}:{dir}/config"),

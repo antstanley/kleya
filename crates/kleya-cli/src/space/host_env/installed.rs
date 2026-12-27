@@ -3,13 +3,14 @@
 //! pnpm and uv delete what they have installed in another way before, and not every version says
 //! so. A user must hear of it before.
 
+use super::settings::Environment;
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Read as _,
     os::unix::fs::OpenOptionsExt as _,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// Largest record that pnpm keeps of what it has installed. It grows with the packages.
@@ -17,15 +18,39 @@ const RECORD_BYTES_MAX: u64 = 16 * 1024 * 1024;
 /// Directories that a line names.
 const NAMED_MAX: usize = 3;
 
+/// Entries of `node_modules` in which a link to a package is looked for.
+const LINKS_MAX: usize = 64;
+
 /// Which tools will install outside the mount.
 #[derive(Debug, Default)]
 pub(super) struct Moves {
     pub(super) pnpm: bool,
     pub(super) uv: bool,
-    /// Projects that keep the environment of uv, by a setting of their own.
-    pub(super) kept: BTreeSet<PathBuf>,
-    /// The user does so for all.
+    /// Directories with a project that uv manages.
+    pub(super) projects: BTreeSet<PathBuf>,
+    /// What the directories with settings for uv say about environments.
+    pub(super) of_dirs: BTreeMap<PathBuf, Environment>,
+    /// What the user says, where the project does not.
+    pub(super) of_user: Environment,
+    /// A variable keeps uv from making them outside.
     pub(super) keeps_all: bool,
+}
+
+impl Moves {
+    /// Whether uv makes the environment of the project in `place` outside.
+    fn moves_venv(&self, place: &Path) -> bool {
+        // uv takes the settings of the nearest directory that has some, and no others.
+        let nearest = place.ancestors().find_map(|dir| self.of_dirs.get(dir));
+        let project = nearest.copied().unwrap_or_default();
+        let user = self.of_user;
+        let is_outside = project.is_outside.or(user.is_outside);
+        let is_without_cache = project.is_without_cache.or(user.is_without_cache);
+        self.uv
+            && !self.keeps_all
+            && self.projects.contains(place)
+            && is_outside.unwrap_or(true)
+            && !is_without_cache.unwrap_or(false)
+    }
 }
 
 /// How a directory of packages stands to the directory for host files.
@@ -40,15 +65,17 @@ enum State {
 }
 
 /// `node_modules/.modules.yaml`, as far as it matters.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct Record {
-    #[serde(rename = "storeDir")]
-    store_dir: Option<PathBuf>,
+    store_dir: PathBuf,
+    /// Relative to `node_modules`, if on the same disk.
+    virtual_store_dir: PathBuf,
 }
 
-/// Where the packages of `node_modules` come from. `None` if pnpm has not made it, and an empty
-/// path if that cannot be told.
-fn store_of(modules: &Path) -> Option<PathBuf> {
+/// What pnpm says about `modules`. `None` if it has not made it, and nothing about the store if
+/// that cannot be told.
+fn record_of(modules: &Path) -> Option<Record> {
     if !fs::symlink_metadata(modules).is_ok_and(|meta| meta.is_dir()) {
         return None;
     }
@@ -61,29 +88,62 @@ fn store_of(modules: &Path) -> Option<PathBuf> {
     }
     let mut text = String::new();
     let read = file.take(RECORD_BYTES_MAX).read_to_string(&mut text);
-    let record: Option<Record> = read.ok().and_then(|_| serde_saphyr::from_str(&text).ok());
-    Some(
-        record
-            .and_then(|record| record.store_dir)
-            .unwrap_or_default(),
-    )
+    // pnpm writes JSON, for which the limits of a reader of YAML are too low in a large project.
+    let record = read.ok().and_then(|_| {
+        let record = serde_json::from_str(&text).ok();
+        record.or_else(|| serde_saphyr::from_str(&text).ok())
+    });
+    Some(record.unwrap_or_default())
+}
+
+/// Whether `path` is below `dir` as it is written.
+fn is_plainly_below(path: &Path, dir: &Path) -> bool {
+    path.starts_with(dir) && !path.components().any(|part| part == Component::ParentDir)
+}
+
+/// Whether a link in `modules` leads to a package in the store `own` that is gone. All of them are
+/// deleted together, so the first one tells.
+fn has_dead_link(modules: &Path, own: &Path) -> bool {
+    // Links are relative, so only the end of the path is sure to be in them.
+    let end: PathBuf = own
+        .iter()
+        .skip(own.iter().count().saturating_sub(3))
+        .collect();
+    let Some(end) = end.to_str().filter(|end| !end.is_empty()) else {
+        return false;
+    };
+    let entries = fs::read_dir(modules).into_iter().flatten().flatten();
+    let links = entries.take(LINKS_MAX).map(|entry| entry.path());
+    let mut links = links.filter(|link| {
+        let target = fs::read_link(link).ok();
+        target.is_some_and(|target| target.to_string_lossy().contains(end))
+    });
+    links.next().is_some_and(|link| !link.exists())
 }
 
 fn state_of_pnpm(place: &Path, host: &Path) -> State {
     let own = host.join("pnpm");
-    match store_of(&place.join("node_modules")) {
-        Some(store) if !store.starts_with(&own) => State::InMount,
-        Some(store) if !store.exists() => State::Dead,
-        _ => State::Fine,
+    let modules = place.join("node_modules");
+    let Some(record) = record_of(&modules) else {
+        return State::Fine;
+    };
+    let packages = record.virtual_store_dir;
+    let is_in_modules = matches!(packages.components().next(), Some(Component::Normal(_)));
+    if !is_plainly_below(&record.store_dir, &own) || is_in_modules {
+        State::InMount
+    } else if !record.store_dir.exists() || has_dead_link(&modules, &own) {
+        State::Dead
+    } else {
+        State::Fine
     }
 }
 
 fn state_of_uv(place: &Path, host: &Path) -> State {
     let venv = place.join(".venv");
     match fs::read_link(&venv) {
-        Ok(target) if target.starts_with(host) && !target.exists() => State::Dead,
+        Ok(target) if is_plainly_below(&target, host) && !target.exists() => State::Dead,
         // uv deletes only what is an environment.
-        Err(_) if venv.join("pyvenv.cfg").is_file() => State::InMount,
+        Err(_) if fs::symlink_metadata(venv.join("pyvenv.cfg")).is_ok() => State::InMount,
         _ => State::Fine,
     }
 }
@@ -116,16 +176,14 @@ pub(super) fn notes(
         places.iter().filter(|place| of(place) == state).collect()
     };
     let of_pnpm = |place: &Path| {
-        let is_moved = moves.pnpm;
-        if is_moved {
+        if moves.pnpm {
             state_of_pnpm(place, host)
         } else {
             State::Fine
         }
     };
     let of_uv = |place: &Path| {
-        let is_moved = moves.uv && !moves.keeps_all && !moves.kept.contains(place);
-        if is_moved {
+        if moves.moves_venv(place) {
             state_of_uv(place, host)
         } else {
             State::Fine

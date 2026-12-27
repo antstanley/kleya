@@ -57,8 +57,10 @@ fn a_tool_without_a_choice_gets_its_variables() {
         ("KLEYA_HOST_DIR", DIR),
         (
             "KLEYA_HOST_VARIABLES",
-            "PNPM_CONFIG_STORE_DIR PNPM_CONFIG_VIRTUAL_STORE_TYPE XDG_CONFIG_DIRS",
+            "PNPM_CONFIG_CACHE_DIR PNPM_CONFIG_STORE_DIR PNPM_CONFIG_VIRTUAL_STORE_TYPE \
+             XDG_CONFIG_DIRS",
         ),
+        ("PNPM_CONFIG_CACHE_DIR", &format!("{DIR}/pnpm/cache")),
         ("PNPM_CONFIG_STORE_DIR", &format!("{DIR}/pnpm")),
         ("PNPM_CONFIG_VIRTUAL_STORE_TYPE", "global"),
         ("XDG_CONFIG_DIRS", &format!("/etc/xdg:{DIR}/config")),
@@ -77,17 +79,19 @@ fn directories_for_configuration_keep_their_order_before_that_of_kleya() {
     };
     assert_eq!(dirs("/a:/b"), format!("/a:/b:{DIR}/config"));
     assert_eq!(dirs(""), format!("/etc/xdg:{DIR}/config"));
+    // uv 0.11.25 does not get to what comes after an empty one.
+    assert_eq!(dirs("/a::/b:"), format!("/a:/b:{DIR}/config"));
+    assert_eq!(dirs("::"), format!("/etc/xdg:{DIR}/config"));
 }
 
 #[test]
 fn a_variable_of_the_caller_leaves_its_tool_alone() {
-    let stores = [PNPM_STORE_TYPE, PNPM_STORE_DIR];
     for name in PNPM_CHOICES {
         for name in [name.to_owned(), name.to_lowercase()] {
             let before = variables(&[(&name, "")]);
             let program = exec(before);
             assert_eq!(program[OsStr::new(&name)], "", "{name}");
-            let others = stores.iter().filter(|other| **other != name);
+            let others = PNPM_OWN.iter().filter(|other| **other != name);
             assert_eq!(
                 others
                     .filter(|o| program.contains_key(OsStr::new(o)))
@@ -182,4 +186,32 @@ fn a_volume_below_its_reserve_is_told() {
     assert_eq!(told(reserve + 1), None);
     assert_eq!(reserve_of(u64::MAX), DISK_RESERVE_BYTES_MAX);
     assert_eq!(reserve_of(0), 0);
+}
+
+#[test]
+fn a_variable_of_the_space_counts_like_one_of_the_caller() {
+    let of_space = |set: &[(&str, &str)]| {
+        let set = set
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()));
+        let mut variables = exec(variables(&[]));
+        let mut edits = take_back(&mut variables);
+        add(&set.collect(), &mut variables, &mut edits);
+        // The program gets the variables of the Space first, and the edits after that.
+        let kept = applied(variables.clone(), &edits);
+        applied(kept, &free(&variables))
+    };
+    let program = of_space(&[("UV_CACHE_DIR", "/x"), (PNPM_STORE_DIR, "/y")]);
+    assert_eq!(program[OsStr::new("UV_CACHE_DIR")], "/x");
+    assert_eq!(program[OsStr::new(PNPM_STORE_DIR)], "/y");
+    assert!(!program.contains_key(OsStr::new(PNPM_STORE_TYPE)));
+    assert_ne!(
+        program.get(OsStr::new(CONFIG_DIRS)),
+        Some(&OsString::from(format!("/etc/xdg:{DIR}/config")))
+    );
+    let program = of_space(&[(CONFIG_DIRS, "/z")]);
+    assert_eq!(
+        program[OsStr::new(CONFIG_DIRS)],
+        *format!("/z:{DIR}/config")
+    );
 }
