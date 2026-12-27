@@ -39,6 +39,7 @@ use space_core::{
 };
 use std::{
     fs,
+    future::Future,
     io::{self, IsTerminal as _},
     path::{Path, PathBuf},
     process::Stdio,
@@ -132,7 +133,7 @@ pub async fn run_space(
             if discard {
                 unmount::run_discard(cfg, &space, options, yes, cancel).await
             } else {
-                unmount::run_unmount(&space, options).await
+                unmount::run_unmount(&space, options, cancel).await
             }
         }
         SpaceCommand::Status { name, json } => {
@@ -258,7 +259,7 @@ pub async fn run_space(
                 let space_name = parse_space_name(&name)?;
                 let offline = false;
                 let options = unmount::Options { force, offline };
-                unmount::unmount(&space_name, options).await?;
+                unmount::unmount(&space_name, options, cancel).await?;
                 output::line(format_args!("stopped kleya-spaced for '{space_name}'"))?;
                 Ok(0)
             }
@@ -428,16 +429,16 @@ async fn run_space_ws(
         } => {
             let space_name = parse_space_name(&name)?;
             let ws_name = parse_ws_name(&ws)?;
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::WsAttach {
-                    ipc_version: IPC_VERSION_V1,
-                    workspace: ws_name.clone(),
-                    mode: lease_mode.map(map_lease_mode),
-                    takeover,
-                },
-            )
-            .await?;
+            let request = SpaceIpcRequest::WsAttach {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws_name.clone(),
+                mode: lease_mode.map(map_lease_mode),
+                takeover,
+            };
+            let answer = send_local_space_ipc(space_name.as_str(), &request);
+            let goes_on =
+                format!("workspace '{ws_name}' of space '{space_name}' is still being attached");
+            let resp = unless_interrupted(answer, goes_on, cancel).await?;
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
             let asked = Asked {
                 cfg,
@@ -460,14 +461,14 @@ async fn run_space_ws(
         SpaceWsCommand::Release { name, ws } => {
             let space_name = parse_space_name(&name)?;
             let ws_name = parse_ws_name(&ws)?;
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::WsRelease {
-                    ipc_version: IPC_VERSION_V1,
-                    workspace: ws_name.clone(),
-                },
-            )
-            .await?;
+            let request = SpaceIpcRequest::WsRelease {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws_name.clone(),
+            };
+            let answer = send_local_space_ipc(space_name.as_str(), &request);
+            let goes_on =
+                format!("workspace '{ws_name}' of space '{space_name}' is still being released");
+            let resp = unless_interrupted(answer, goes_on, cancel).await?;
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
             output::line(format_args!(
                 "released workspace '{ws_name}' in space '{space_name}'"
@@ -1194,6 +1195,20 @@ async fn dispatch_space_request(
         send_remote_space_ipc(cfg, &binding, space_name, req, cancel).await
     } else {
         send_local_space_ipc(space_name, req).await
+    }
+}
+
+/// Wait for `answer` of a daemon. An interrupt ends only the wait, because the daemon carries out
+/// what it was asked for. `goes_on` says what that is.
+async fn unless_interrupted<T>(
+    answer: impl Future<Output = Result<T>>,
+    goes_on: String,
+    cancel: &CancellationToken,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        answer = answer => answer,
+        () = cancel.cancelled() => Err(Error::NodeWaitCancelled { node: goes_on }),
     }
 }
 

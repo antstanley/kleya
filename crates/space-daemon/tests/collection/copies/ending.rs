@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 impl Copied {
     /// Have the grant end, which leaves the files where they are.
-    async fn outlive_the_grant(&self) {
+    pub(super) async fn outlive_the_grant(&self) {
         self.host.lab.clock.advance(500 * DAY);
         let daemon = self.host.daemon().daemon();
         daemon.evict_ended_grant_if_needed().await;

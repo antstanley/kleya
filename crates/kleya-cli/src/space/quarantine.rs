@@ -92,6 +92,8 @@ pub(super) struct Unrestored {
     /// which cannot say what.
     count: Option<u64>,
     held: Vec<WorkspaceName>,
+    /// Whether the host has the Space as a local copy, into which nothing is restored.
+    is_copy: bool,
 }
 
 impl Unrestored {
@@ -101,23 +103,27 @@ impl Unrestored {
             leased_workspaces: held,
             durability,
             quarantines,
+            copy,
             ..
         } = status
         else {
             return None;
         };
         let held = held.clone();
+        let is_copy = copy.as_ref().is_some_and(|copy| copy.state.is_in_use());
         if let Some(all) = quarantines {
             return (all.count > 0).then(|| Self {
                 names: all.names.clone(),
                 count: Some(all.count),
                 held,
+                is_copy,
             });
         }
         let areas = &durability.as_ref()?.unpublished_areas;
         let has_any = areas.contains(&UnpublishedArea::Quarantine);
         has_any.then(|| Self {
             held,
+            is_copy,
             ..Self::default()
         })
     }
@@ -155,6 +161,13 @@ impl Unrestored {
              are in ws/.quarantine/, and not in their workspace. {list}{there} shows them",
             named.join(", ")
         );
+        if self.is_copy {
+            let elsewhere = format!(
+                "a local copy cannot take them back; run `kleya space quarantine list {space}` \
+                 and `{restore} <QUARANTINE> --host <ID>` on a host that mounts the Space"
+            );
+            return vec![first, elsewhere];
+        }
         let ways = self.names.iter().map(|name| {
             let workspace = &name.workspace;
             let before = match node {

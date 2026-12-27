@@ -5,7 +5,7 @@ use super::{
     local_copy::left_copy,
     map_space_ipc_error,
     place::{explain, hint_counting, may_have_store, missing_place},
-    send_local_space_ipc, start_local_space,
+    send_local_space_ipc, start_local_space, unless_interrupted,
 };
 use crate::{
     bus::{ask_space, is_invalid_reply},
@@ -193,29 +193,59 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
     }
 }
 
+/// What an interrupted unmount says. The last flush, and the passes of a local copy before it, can
+/// take minutes.
+fn goes_on(space: &str) -> String {
+    format!("space '{space}' is still being unmounted")
+}
+
+/// Have the daemon of this host unmount the Space.
+async fn ask(
+    space: &SpaceName,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    let answer = send_local_space_ipc(space.as_str(), request);
+    unless_interrupted(answer, goes_on(space.as_str()), cancel).await
+}
+
 /// Unmount a Space that is served at `socket`.
-pub(crate) async fn unmount_at(socket: &Path, space: &str, force: bool) -> Result<()> {
+pub(crate) async fn unmount_at(
+    socket: &Path,
+    space: &str,
+    force: bool,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let options = Options {
         force,
         offline: false,
     };
-    let answer = ask_space(socket, &options.request(false)).await?;
+    let request = options.request(false);
+    let answer = unless_interrupted(ask_space(socket, &request), goes_on(space), cancel).await?;
     let kept = read_answer(space, answer)?;
     hint_kept(space, kept.as_ref());
     Ok(())
 }
 
 /// Unmount a Space on this host, and say what it has left.
-pub(super) async fn unmount(space: &SpaceName, options: Options) -> Result<()> {
-    let answer = send_local_space_ipc(space.as_str(), &options.request(false)).await?;
+pub(super) async fn unmount(
+    space: &SpaceName,
+    options: Options,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let answer = ask(space, &options.request(false), cancel).await?;
     let kept = read_answer(space.as_str(), answer)?;
     hint_kept(space.as_str(), kept.as_ref());
     Ok(())
 }
 
 /// Dispatch `kleya space unmount NAME [--force] [--offline]`.
-pub(super) async fn run_unmount(space: &SpaceName, options: Options) -> Result<i32> {
-    unmount(space, options).await?;
+pub(super) async fn run_unmount(
+    space: &SpaceName,
+    options: Options,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    unmount(space, options, cancel).await?;
     output::line(format_args!("unmounted space '{space}'"))?;
     Ok(0)
 }
@@ -273,7 +303,7 @@ pub(super) async fn run_discard(
     if !is_running {
         start_local_space(cfg, space.as_str(), &STATUS, cancel).await?;
     }
-    let answer = send_local_space_ipc(space.as_str(), &options.request(true)).await?;
+    let answer = ask(space, &options.request(true), cancel).await?;
     if let SpaceIpcResponse::Error { code, reason } = answer {
         return explain(code, space, reason);
     }
