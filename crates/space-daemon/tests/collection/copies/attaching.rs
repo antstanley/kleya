@@ -117,28 +117,9 @@ async fn workspaces_join_a_copy_and_leave_it() {
 async fn commits_and_staged_files_of_a_copy_reach_the_bucket() {
     let lab = Lab::new(0x74).await;
     let mut copied = Copied::ready(&lab).await;
-    let dir = copied.file("agent-1");
-    let add = [
-        "worktree",
-        "add",
-        "--orphan",
-        "-b",
-        "agent-1",
-        "../ws/agent-1",
-    ];
-    let made = git_in(&copied.path().join("repo"), &add);
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
+    copied.add_worktree();
     copied.write_edits();
-    let git = |args: &[&str]| {
-        let done = git_in(&dir, args);
-        let said = String::from_utf8_lossy(&done.stderr).into_owned();
-        assert!(done.status.success(), "{args:?}: {said}");
-        String::from_utf8(done.stdout).unwrap()
-    };
+    let git = |args: &[&str]| copied.git("ws/agent-1", args);
     git(&["add", "a.txt"]);
     git(&["-c", "commit.gpgsign=false", "commit", "-m", "one"]);
     let head = git(&["rev-parse", "HEAD"]);
