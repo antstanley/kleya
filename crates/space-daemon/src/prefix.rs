@@ -7,7 +7,7 @@ use space_core::{
     access::VerifiedAccess,
     authority::{open_record, LEASE_AAD, PEER_PRESENCE_AAD, SLICE_ROOT_AAD},
     crypto::{s3_keys, AttachSubkeys},
-    limits::INIT_RECORDS_READ_MAX,
+    limits::{ACCESS_RECORD_BYTES_MAX, INIT_RECORDS_READ_MAX},
     model::{InitState, LayoutName, SpaceId},
     ports::{ObjectMeta, ObjectStore},
     Result, SpaceError,
@@ -86,9 +86,10 @@ async fn access_records(
             if object.key != name && !name.ends_with('/') {
                 continue;
             }
-            let bytes = read(store, &object.key).await?;
-            if VerifiedAccess::decode(&bytes, id, &subkeys.root_public_key).is_ok() {
-                return Ok(Access::Own);
+            if let Some(bytes) = read_record(store, &object).await? {
+                if VerifiedAccess::decode(&bytes, id, &subkeys.root_public_key).is_ok() {
+                    return Ok(Access::Own);
+                }
             }
             outcome = Access::Foreign;
         }
@@ -105,15 +106,13 @@ async fn records_open(store: &dyn ObjectStore, subkeys: &AttachSubkeys) -> Resul
     for (name, aad) in RECORDS {
         let listed = store.list_first(name, INIT_RECORDS_READ_MAX).await?;
         assert!(listed.len() <= INIT_RECORDS_READ_MAX);
-        for ObjectMeta { key, .. } in listed {
-            let bytes = read(store, &key).await?;
-            let record = open_record::<IgnoredAny>(&subkeys.domain_keys, &key, aad, &bytes);
-            let count = if record.is_ok() {
-                &mut opened
-            } else {
-                &mut refused
-            };
-            *count += 1;
+        for object in listed {
+            let (keys, key) = (&subkeys.domain_keys, &object.key);
+            let opens = read_record(store, &object)
+                .await?
+                .is_some_and(|bytes| open_record::<IgnoredAny>(keys, key, aad, &bytes).is_ok());
+            opened += usize::from(opens);
+            refused += usize::from(!opens);
         }
     }
     if opened > 0 && refused > 0 {
@@ -125,6 +124,16 @@ async fn records_open(store: &dyn ObjectStore, subkeys: &AttachSubkeys) -> Resul
         return Err(SpaceError::Validation { reason });
     }
     Ok(opened > 0)
+}
+
+/// The object that was listed as `meta`, or `None` if it is too large for a record.
+///
+/// Whoever may write to the bucket decides how large it is.
+async fn read_record(store: &dyn ObjectStore, meta: &ObjectMeta) -> Result<Option<Vec<u8>>> {
+    if meta.size > ACCESS_RECORD_BYTES_MAX as u64 {
+        return Ok(None);
+    }
+    read(store, &meta.key).await.map(Some)
 }
 
 /// The object at `key`, which was just listed.

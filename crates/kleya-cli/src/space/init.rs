@@ -14,7 +14,7 @@ use super::{
     parse_space_name, spaces_config_dir,
 };
 use crate::{
-    bindings::create_private,
+    bindings::{create_private, place_private, sync_entry},
     clap_args::{SpaceInitArgs, VcsModeArg},
 };
 use kleya_core::{Error, ParsedConfig, Result};
@@ -102,6 +102,7 @@ async fn to_bucket(
     root: (&HybridSigningKeyPair, &[u8; 32]),
     cancel: &CancellationToken,
 ) -> Result<i32> {
+    settle(args, dir, config)?;
     let vcs = args.vcs.map_or(VcsMode::Both, map_vcs_mode);
     let name = &config.space_name;
     match store_manifest(spaced, config, vcs, root, cancel).await {
@@ -127,6 +128,23 @@ async fn to_bucket(
         }
         Err(other) => Err(other),
     }
+}
+
+/// Write the configuration and the root key to the disk. A manifest whose key a crash of the host
+/// takes away would be a Space without an owner.
+///
+/// Both files stay if this fails, because another `init` on this host may already use the key.
+fn settle(args: &SpaceInitArgs, dir: &Path, config: &SpaceConfig) -> Result<()> {
+    let name = &config.space_name;
+    let key = (config.key_store == KeyStoreKind::File).then(|| key_path(dir, name));
+    let paths = [Some(config_path(dir, name)), key, Some(dir.to_owned())];
+    for path in paths.into_iter().flatten() {
+        sync_entry(&path).map_err(|e| {
+            let reason = prefix::unsettled(args, config, &path, &e);
+            Error::Io(io::Error::new(e.kind(), reason))
+        })?;
+    }
+    Ok(())
 }
 
 fn report(dir: &Path, config: &SpaceConfig) -> Result<()> {
@@ -351,6 +369,7 @@ fn check_key_store(store: KeyStoreKind) -> Result<()> {
 /// Create the configuration and then the key of a Space, and replace neither.
 ///
 /// If the key cannot be created, the configuration of a Space without a key is removed again.
+/// Once the key has its name it stays, because another `init` may use it from then on.
 pub(super) fn create_in(dir: &Path, config: &SpaceConfig, envelope: &KeyEnvelope) -> Result<()> {
     config.validate().map_err(map_space_err)?;
     assert_eq!(config.space_id, envelope.space_id);
@@ -385,7 +404,7 @@ fn create_key(dir: &Path, config: &SpaceConfig, envelope: &KeyEnvelope) -> Resul
     let bytes = serde_json::to_vec(envelope).map_err(|e| Error::Io(io::Error::other(e)))?;
     let bytes = Zeroizing::new(bytes);
     if config.key_store == KeyStoreKind::File {
-        return create_private(dir, &key_path(dir, &config.space_name), &bytes);
+        return place_private(dir, &key_path(dir, &config.space_name), &bytes);
     }
     let service = keychain_service(&config.space_name);
     add_keychain_item(&service, &config.space_id.to_hex(), &bytes)

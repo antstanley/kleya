@@ -1,7 +1,9 @@
 //! Finishing an `init` that ended before its manifest was stored, with the same root key.
 
 use super::{
-    super::{load_space_config_in, map_key_store_arg, unlock_key_envelope_in},
+    super::{
+        load_space_config_in, map_key_store_arg, unlock_key_envelope_in, INTERRUPT_NOTICE_TIMEOUT,
+    },
     config_path, first_keys, missing_key, prefix, to_bucket, usable_spaced, Existing,
 };
 use crate::{clap_args::SpaceInitArgs, output};
@@ -40,8 +42,12 @@ pub(super) async fn run(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     check_options(args, config, &config_path(dir, &config.space_name))?;
-    let root = unlock(dir, config)?;
     let spaced = usable_spaced(cfg)?;
+    let root = unlock(dir, config);
+    if is_interrupted(root.is_err(), config.key_store, cancel).await {
+        return Ok(super::interrupted());
+    }
+    let root = root?;
     let keys = (&root.signer, &*root.master_key);
 
     let looked = prefix::look(&spaced, config, first_keys(keys), true, cancel).await;
@@ -67,6 +73,17 @@ pub(super) async fn run(
         ),
     };
     Err(Error::ConfigInvalid { reason: refusal })
+}
+
+/// Whether the user has pressed Ctrl-C while the key was read.
+///
+/// It ends `op` too, and this process can see that before it sees its own signal.
+async fn is_interrupted(failed: bool, store: KeyStoreKind, cancel: &CancellationToken) -> bool {
+    if failed && store == KeyStoreKind::Op {
+        let noticed = tokio::time::timeout(INTERRUPT_NOTICE_TIMEOUT, cancel.cancelled());
+        return noticed.await.is_ok();
+    }
+    cancel.is_cancelled()
 }
 
 /// The root key that belongs to `config`.

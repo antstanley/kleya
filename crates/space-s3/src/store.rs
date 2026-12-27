@@ -146,14 +146,9 @@ impl S3ObjectStore {
         sent.map_err(|err| bad_response(explained(&err)))
     }
 
-    /// The first `max` entries of a page. One that was not asked for makes the page unusable.
-    fn first_listed(
-        &self,
-        contents: &[Object],
-        full_prefix: &str,
-        max: usize,
-    ) -> Result<Vec<ObjectMeta>> {
-        let mut out = Vec::new();
+    /// The entries of a page. One that was not asked for makes the page unusable.
+    fn asked_for(&self, contents: &[Object], full_prefix: &str) -> Result<Vec<ObjectMeta>> {
+        let mut out = Vec::with_capacity(contents.len());
         for object in contents {
             let is_wanted = object.key().is_some_and(|key| key.starts_with(full_prefix));
             let listed = self.listed(object)?.filter(|_| is_wanted);
@@ -161,9 +156,7 @@ impl S3ObjectStore {
                 bad_response("S3 listing has an object that was not asked for".into())
             })?);
         }
-        out.sort_by(|a, b| a.key.cmp(&b.key));
-        out.truncate(max);
-        assert!(out.len() <= max);
+        assert_eq!(out.len(), contents.len());
         Ok(out)
     }
 
@@ -279,6 +272,12 @@ where
     E: aws_smithy_types::error::metadata::ProvideErrorMetadata + std::error::Error + 'static,
 {
     if let Some(status) = http_status(err) {
+        if (200..300).contains(&status) {
+            return format!(
+                "the answer of the endpoint is not one of an S3-compatible store (HTTP status \
+                 {status})"
+            );
+        }
         return service_error_code(err).map_or_else(
             || format!("HTTP status {status}"),
             |code| format!("{code} (HTTP status {status})"),
@@ -568,16 +567,19 @@ impl ObjectStore for S3ObjectStore {
 
     async fn list_first(&self, prefix: &str, max: usize) -> Result<Vec<ObjectMeta>> {
         let full_prefix = self.full_list_prefix(prefix)?;
+        let (mut out, mut empty_pages) = (Vec::new(), 0);
         let mut continuation = None;
-        for _ in 0..EMPTY_PAGES_MAX {
+        while empty_pages < EMPTY_PAGES_MAX {
             let page = self.first_page(&full_prefix, max, continuation.take());
             let page = page.await?;
-            if !page.contents().is_empty() {
-                return self.first_listed(page.contents(), &full_prefix, max);
+            out.extend(self.asked_for(page.contents(), &full_prefix)?);
+            if out.len() >= max || page.is_truncated() != Some(true) {
+                out.sort_by(|a, b| a.key.cmp(&b.key));
+                out.truncate(max);
+                assert!(out.len() <= max);
+                return Ok(out);
             }
-            if page.is_truncated() != Some(true) {
-                return Ok(Vec::new());
-            }
+            empty_pages += usize::from(page.contents().is_empty());
             let next = page.next_continuation_token().map(ToOwned::to_owned);
             continuation = Some(next.ok_or_else(|| {
                 bad_response(format!("S3 listing of '{prefix}' stops before its end"))
