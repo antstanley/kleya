@@ -231,6 +231,23 @@ async fn settings_of_cargo_that_cannot_be_read_are_a_doubt() {
     assert!(is_doubt(&host.cargo().await, "is behind a link"));
 }
 
+/// Git still lists the lock files in it, and what is there now can belong to another project.
+#[tokio::test]
+async fn a_project_that_has_become_a_link_is_a_doubt_for_cargo_alone() {
+    let host = Host::new();
+    host.track("web/Cargo.lock", "");
+    host.track("web/pnpm-lock.yaml", "");
+    host.track("web/uv.lock", "");
+    let other = host.home.join("other");
+    put(&other.join(".cargo/config.toml"), "");
+    put(&other.join("pnpm-workspace.yaml"), "storeDir: /x");
+    put(&other.join("uv.toml"), "cache-dir = '/x'");
+    fs::remove_dir_all(host.root.join("web")).unwrap();
+    symlink(&other, host.root.join("web")).unwrap();
+    assert!(is_doubt(&host.cargo().await, "is behind a link"));
+    assert_eq!(host.both().await, (Finding::Free, Finding::Free));
+}
+
 /// Cargo would end each build with an error.
 #[tokio::test]
 async fn a_directory_with_a_brace_is_a_doubt_for_cargo_alone() {
