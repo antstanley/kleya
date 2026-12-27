@@ -183,7 +183,7 @@ async fn enter_value(name: &SecretName, cancel: &CancellationToken) -> Result<Se
 fn run_remove(name: &str) -> Result<i32> {
     let name = SecretName::new(name)?;
     SecretStore::open_default()?.remove(&name)?;
-    output::line(format_args!("{name} is not stored on this machine"))?;
+    output::line(format_args!("{name} is no longer stored on this machine"))?;
     output::hint(
         "Nodes that got it can still use it: kleya creds status names them, and only its issuer \
          can end it",
