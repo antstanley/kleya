@@ -26,8 +26,9 @@ async fn problems_come_first_and_then_what_is_unknown_the_hosts_and_the_spaces()
     let expected = "\
         problem\tdev\tspace 'work': access ends in 1h 40m. Before that, run kleya space attach \
         work --node dev with the --ws or --shared-write that it should have\n\
-        unknown\tdev-3\tdid not answer within 0 s. It may be starting, stopped or gone. Only if \
-        it is gone for good, forget it with 'kleya node revoke dev-3', which cannot be undone\n\
+        unknown\tdev-3\tdid not answer within 0 s. It may be starting, stopped or gone. 'kleya \
+        terminate dev-3' with the --region and --profile of its launch removes the record if it is \
+        gone, and asks before it ends one that is not\n\
         host\tdev\tproblem\t-\t-\t-\t-\n\
         host\tdev-2\tok\t-\t-\t-\t-\n\
         host\tdev-3\tunknown\t-\t-\t-\t-\n\
@@ -87,7 +88,7 @@ async fn a_node_that_cannot_be_asked_is_unknown_with_a_step_that_helps() {
         (
             BusErrorCode::NoAnswer,
             false,
-            &["did not answer", "'kleya node revoke dev'"][..],
+            &["did not answer", "'kleya terminate dev' with"][..],
         ),
         (
             BusErrorCode::NoAnswer,
@@ -391,13 +392,18 @@ async fn only_a_node_that_does_not_answer_is_to_be_forgotten() {
         (BusErrorCode::Invalid, false),
         (BusErrorCode::Unauthorized, false),
     ] {
-        let user = User::new();
-        user.pair(&["dev"]);
-        let _kleyad = user.kleyad(move |_, _| fails(code, "why"));
-        let out = user.status(&["dev"]).await;
-        assert_eq!(out.code, 74, "{out:?}");
-        assert_eq!(out.stdout.contains("node revoke"), may_be_gone, "{out:?}");
-        assert_eq!(out.stdout.contains("cannot be undone"), may_be_gone);
+        for (provider, forget) in [("mock", "kleya terminate"), ("manual", "node revoke")] {
+            let user = User::new();
+            let mut node = binding("dev", 0);
+            node.provider = kleya_core::PluginName::new(provider).unwrap();
+            user.save(&node, None);
+            let _kleyad = user.kleyad(move |_, _| fails(code, "why"));
+            let out = user.status(&["dev"]).await;
+            assert_eq!(out.code, 74, "{out:?}");
+            assert_eq!(out.stdout.contains(forget), may_be_gone, "{out:?}");
+            let is_final = may_be_gone && provider == "manual";
+            assert_eq!(out.stdout.contains("cannot be undone"), is_final);
+        }
     }
     // The `kleyad` of this host leaves in the middle, which says nothing about the Node.
     let user = User::new();
@@ -405,7 +411,9 @@ async fn only_a_node_that_does_not_answer_is_to_be_forgotten() {
     let _kleyad = user.kleyad(|_, _| Answer::Leave);
     let out = user.status(&["dev"]).await;
     assert_eq!(out.code, 74, "{out:?}");
-    assert!(!out.stdout.contains("node revoke"), "{out:?}");
+    for forget in ["node revoke", "kleya terminate"] {
+        assert!(!out.stdout.contains(forget), "{out:?}");
+    }
     assert!(out.stdout.contains("the kleyad of this host"), "{out:?}");
 }
 
