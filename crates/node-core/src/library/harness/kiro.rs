@@ -1,7 +1,8 @@
 //! Kiro CLI: `mcpServers.<name>` in `~/.kiro/settings/mcp.json`.
 //!
 //! Kiro replaces `${V}` in every string, once, and leaves the text if `V` is not set. The value
-//! is not read again, so it can have any content.
+//! is not read again, so it can have any content, except that Kiro leaves the text for a value that
+//! begins with `()`.
 
 use super::{entries, launcher::Resolved, ConfigFormat, ConfigTable};
 use crate::library::names::{HarnessId, LibraryServerName};

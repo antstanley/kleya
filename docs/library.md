@@ -207,6 +207,7 @@ Kiro CLI (`kiro`) gets its servers in `~/.kiro/settings/mcp.json`, and its own c
 - **A running session picks up a change** of `mcp.json` between two turns. It then starts a new server with the environment that the session already has. A credential that is delivered later needs a new session.
 - **Without its credential, a header has the text `${KLEYA_MCP_…}`,** which is no secret. The server answers that you are not allowed in.
 - **`http://` is documented only for `localhost`.** Write `localhost` instead of `127.0.0.1` in the `url` of a local server.
+- **A custom agent of Kiro** gets the servers only with `"includeMcpJson": true`, and the skills only if its `resources` name them, for example `skill://~/.kiro/skills/*/SKILL.md`.
 - **An organization can limit Kiro** to the servers of its own registry. Kleya cannot see that.
 
 ### Sessions without a terminal
@@ -216,10 +217,10 @@ Kleya installs a server and never approves its tools. In a session that nobody c
 | Harness | Without an approval | How you allow the server `docs` |
 |---|---|---|
 | Antigravity CLI | The call is denied, the run goes on and exits `0` | `"permissions": {"allow": ["mcp(docs/*)"]}` in `~/.gemini/antigravity-cli/settings.json` |
-| Kiro CLI | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
+| Kiro CLI | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or with `--v3` also a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
 | OMP | The call runs, because the default mode approves all tools | Nothing. In the modes `always-ask` and `always-ask-cached`, the call fails |
 
-This table follows the documentation of the harnesses.
+This table follows the documentation of the harnesses. Kiro CLI uses its V2 engine for such a run unless you pass `--v3`, and documents `permissions.yaml` only for V3.
 
 ### What is not checked yet
 

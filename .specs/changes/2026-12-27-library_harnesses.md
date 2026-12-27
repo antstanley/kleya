@@ -87,7 +87,7 @@ After that paragraph and its explanation:
 > | Harness | Without an approval | How the operator allows the server `docs` |
 > |---|---|---|
 > | `antigravity` | The call is denied, the run goes on and exits `0` | `"permissions": {"allow": ["mcp(docs/*)"]}` in `~/.gemini/antigravity-cli/settings.json` |
-> | `kiro` | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
+> | `kiro` | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or with `--v3` also a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
 > | `omp` | The call runs, because the default mode approves all tools | Nothing. In the modes `always-ask` and `always-ask-cached`, the call fails |
 
 ### `.specs/nodes/specs/06-library.md` → Attach → Conflicts (Modify)
