@@ -115,19 +115,7 @@ pub fn validate_revision(revision: &str) -> Result<()> {
     Ok(())
 }
 
-/// Host compute kind recorded in a [`HostBinding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NodeKind {
-    /// AWS EC2 instance.
-    AwsEc2,
-    /// Bare-metal Linux server.
-    BareMetal,
-    /// macOS workstation or Mac Studio Node.
-    Macos,
-    /// Containerized Linux Node.
-    Container,
-}
+pub use kleya_core::remote::NodeKind;
 
 /// Peer authorization policy for a registered capability ALPN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

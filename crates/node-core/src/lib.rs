@@ -7,6 +7,7 @@
 
 #![allow(clippy::module_name_repetitions)]
 
+pub mod backend;
 pub mod document;
 pub mod library;
 pub mod provider;
@@ -14,14 +15,18 @@ pub mod replay;
 pub mod setup;
 pub mod wire;
 
+pub use backend::{
+    BackendName, NodeBackendInfo, NodeProviderInfo, SpacesSupport, UnreadBackend, BACKENDS_MAX,
+};
 pub use document::{
     relative, validate_argv, AdapterResult, Environment, RemoteArgv, RemoteJob, RemoteMachine,
     TerminalAdapter,
 };
+pub use kleya_core::remote::NodeKind;
 pub use provider::{
-    decode_rpc_line, encode_rpc_line, ArtifactTarget, NodeKind, NodeLaunchSpec, NodeProviderInfo,
-    NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
-    ProviderNodeState, ReleaseArtifact, ARTIFACT_URL_BYTES_MAX, NODE_DISK_GIB_MAX,
+    decode_rpc_line, encode_rpc_line, ArtifactTarget, NodeLaunchSpec, NodeProviderRequest,
+    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, ProviderNodeState,
+    ReleaseArtifact, ARTIFACT_URL_BYTES_MAX, INSTANCE_TYPE_BYTES_MAX, NODE_DISK_GIB_MAX,
     NODE_PROVIDER_PROTOCOL, RELEASE_ARTIFACTS_MAX,
 };
 pub use replay::{OpReplayRing, OP_RING_CAPACITY};

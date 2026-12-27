@@ -3206,6 +3206,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tempfile",
+ "time",
 ]
 
 [[package]]
