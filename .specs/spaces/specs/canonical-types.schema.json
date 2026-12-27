@@ -96,7 +96,7 @@
         "boot_id": {
           "type": "string",
           "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
-          "description": "/proc/sys/kernel/random/boot_id when the copy was made."
+          "description": "/proc/sys/kernel/random/boot_id when the files of the copy were written. It is renewed when they are copied in anew after a restart of the host."
         }
       }
     },

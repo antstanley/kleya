@@ -6,7 +6,8 @@ use super::narrow::is_stored;
 use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
 use super::{SpaceDaemon, StoreDir};
 use crate::{
-    limits::EARLY_WRITE_BACK_LEAD_SECONDS, local_store::LocalStore, os_mount::WrittenBack,
+    limits::EARLY_WRITE_BACK_LEAD_SECONDS, local_copy::keeper::LocalCopy, local_store::LocalStore,
+    os_mount::WrittenBack,
 };
 use space_core::{
     crypto::s3_keys,
@@ -58,6 +59,8 @@ struct LastWrites {
     is_unmounted: bool,
     /// Why some of what programs had written may not have been sent, if that is so.
     lost: Option<String>,
+    /// The local copy, whose last passes come next.
+    copy: Option<Arc<LocalCopy>>,
 }
 
 /// Server of a mount that had to be forced.
@@ -84,7 +87,11 @@ impl SpaceDaemon {
         self.drop_ended_grant().await;
         let writing_back = async {
             let alone = self.suspending.lock().await;
-            let last = self.take_last_writes().await?;
+            let mut last = self.take_last_writes().await?;
+            if let Some(copy) = &last.copy {
+                self.contributions.in_use.close().await;
+                last.lost = self.end_with_grant(copy).await;
+            }
             Some((alone, last))
         };
         let written_back = match patience {
@@ -131,6 +138,12 @@ impl SpaceDaemon {
     async fn take_last_writes(&self) -> Option<LastWrites> {
         let (mountpoint, until) = match &self.state.lock().await.space {
             SpaceState::Suspended(suspended) if suspended.is_ending() => {
+                if let Some(copy) = suspended.copy.clone() {
+                    return Some(LastWrites {
+                        copy: Some(copy),
+                        ..LastWrites::default()
+                    });
+                }
                 let mountpoint = suspended.mountpoint.clone();
                 let Some(mountpoint) = mountpoint.filter(|_| suspended.nfs.is_some()) else {
                     return Some(LastWrites::default());
@@ -220,9 +233,9 @@ impl SpaceDaemon {
         };
         let settled = attached.left_out_and_stored().unwrap_or_default();
         attached.vfs.flights().close();
-        if let Some(copy) = &attached.copy {
-            // Its files stay, and nothing reads them until the Space is attached again.
-            copy.abandon();
+        let copy = attached.live_copy().cloned();
+        if let Some(copy) = &copy {
+            copy.suspend();
         }
         if let Some(server) = &attached.nfs {
             server.refuse_reads();
@@ -259,6 +272,7 @@ impl SpaceDaemon {
             nfs,
             still_mounted: false,
             settled: settled.into_iter().collect(),
+            copy,
             writes_until: Instant::now() + self.options.last_write_back_timeout,
         }));
     }
@@ -290,9 +304,12 @@ impl SpaceDaemon {
             }
             let is_refused = self.has_refused_writes.swap(false, Ordering::SeqCst);
             let refused = is_refused.then(|| "the Space has refused some of it".to_owned());
-            if let Some(why) = refused.or(last.lost) {
+            if let Some(why) = refused.or(last.lost.clone()) {
                 self.note_lost_writes(mountpoint, &why);
             }
+        }
+        if let (Some(copy), Some(why)) = (&suspended.copy, &last.lost) {
+            warn!(path = %copy.path().display(), %why, "files of the local copy stay");
         }
         if let Some(vfs) = suspended.vfs.take() {
             // Programs may have written since the grant ended.
@@ -310,6 +327,9 @@ impl SpaceDaemon {
         }
         if let Err(err) = suspended.local.seal() {
             warn!(error = %err, "the local store stays marked as having unflushed edits");
+        }
+        if self.has_copy_files() {
+            suspended.local.note_unflushed();
         }
         info!(
             space = %suspended.config.space_name,
@@ -738,6 +758,7 @@ impl SpaceDaemon {
             let cut_short = LastWrites {
                 is_unmounted: false,
                 lost: Some("the Space was unmounted before".to_owned()),
+                copy: None,
             };
             self.finish_suspension(suspended, cut_short).await;
         } else if let Some(mountpoint) = suspended.mountpoint.as_ref() {

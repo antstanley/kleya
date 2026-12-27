@@ -561,6 +561,10 @@ async fn act(what: &str, root: &Path) {
         "share" => return share(root).await,
         #[cfg(target_os = "linux")]
         "work in a copy" => return copies::work(root).await,
+        #[cfg(target_os = "linux")]
+        "lose a copy" => return copies::lose(root).await,
+        #[cfg(target_os = "linux")]
+        "outlive the grant of a copy" => return copies::outlive_the_grant(root).await,
         _ => {}
     }
     let host = Machine::start(root, "a").await;
@@ -776,6 +780,18 @@ fn at_every_step<F: Future<Output = ()>>(
     what: &str,
     check: impl Fn(PathBuf) -> F + Sync,
 ) {
+    at_steps(before, what, (0, 1), check);
+}
+
+/// The same for the steps of one part of several, which can run beside each other. All together
+/// have every step.
+fn at_steps<F: Future<Output = ()>>(
+    before: &[&str],
+    what: &str,
+    (part, parts): (u64, u64),
+    check: impl Fn(PathBuf) -> F + Sync,
+) {
+    assert!(part < parts);
     let prepared = short_tmp();
     for work in before {
         assert!(run_child(work, prepared.path(), 0));
@@ -790,14 +806,15 @@ fn at_every_step<F: Future<Output = ()>>(
     };
     let whole = copy();
     assert!(run_child(what, whole.path(), 0));
-    let steps = fs::read_to_string(whole.path().join("steps")).unwrap();
-    let steps: u64 = steps.parse().unwrap();
-    assert!(steps >= STEPS_MIN, "{steps} steps");
-    let next = AtomicU64::new(0);
+    let number_in = |name: &str| fs::read_to_string(whole.path().join(name)).ok();
+    let steps: u64 = number_in("steps").unwrap().parse().unwrap();
+    let first: u64 = number_in("first").map_or(0, |first| first.parse().unwrap());
+    assert!(steps >= first + STEPS_MIN, "{steps} steps from {first}");
+    let next = AtomicU64::new(first + part);
     std::thread::scope(|scope| {
         for _ in 0..CHILDREN {
             scope.spawn(|| loop {
-                let step = next.fetch_add(1, Ordering::SeqCst);
+                let step = next.fetch_add(parts, Ordering::SeqCst);
                 if step > steps {
                     return;
                 }

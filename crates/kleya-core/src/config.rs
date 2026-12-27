@@ -1,7 +1,7 @@
 //! Provider-neutral top-level Kleya configuration across TOML, YAML, JSON, and JSONC.
 
 use crate::error::{Error, Result};
-use crate::model::primitives::{CapabilityName, PluginName};
+use crate::model::primitives::{CapabilityName, LibraryName, PluginName};
 use crate::sources::SessionSources;
 use serde::{
     de::{Error as _, MapAccess, Visitor},
@@ -184,6 +184,9 @@ pub struct Config {
     /// Optional default compute provider plugin for `kleya launch` / `list` / `terminate`.
     #[serde(default)]
     pub default_provider: Option<PluginName>,
+    /// Optional Library that `kleya launch` attaches without `--library` and `--no-library`.
+    #[serde(default)]
+    pub default_library: Option<LibraryName>,
     /// Tier 1 capability enablement and trusted `bin_dir` settings.
     #[serde(default)]
     pub capabilities: CapabilitiesCfg,
@@ -264,6 +267,7 @@ mod tests {
         let cfg = Config::default();
         cfg.validate().unwrap();
         assert!(cfg.default_provider.is_none());
+        assert!(cfg.default_library.is_none());
         assert_eq!(cfg.capabilities.enabled, vec!["nodes"]);
         assert!(!cfg.capabilities.auto_install);
         assert!(cfg.capabilities.bin_dir.is_none());

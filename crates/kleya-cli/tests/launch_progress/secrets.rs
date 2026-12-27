@@ -1,6 +1,10 @@
 //! `--preset` with a scripted Node: when `kleya` asks, what it sends, and when it sends nothing.
 
-use super::{super::on_terminal::OnTerminal, *};
+use super::{
+    super::on_terminal::OnTerminal,
+    library::{refuses_it, takes_it, write_library, SERVER},
+    *,
+};
 use serde_json::Value;
 use std::process::{Command, Output};
 
@@ -101,7 +105,10 @@ impl Lab {
             command.enter("y\n");
         }
         // This Node runs a job at once, and no other program.
-        let runs = |request: &NodeRequest| !matches!(request, NodeRequest::Apply { .. });
+        let runs = |request: &NodeRequest| {
+            use NodeRequest::{Apply, LibraryAttach};
+            !matches!(request, Apply { .. } | LibraryAttach { .. })
+        };
         while command.child.try_wait().unwrap().is_none() {
             if self.script.lock().unwrap().requests.iter().any(runs) {
                 command.interrupt();
@@ -113,6 +120,12 @@ impl Lab {
         assert_eq!(screen.matches(QUESTION).count(), questions, "{screen}");
         assert!(!screen.contains("marker-"), "{screen}");
         (code, screen)
+    }
+
+    /// How `kleya` names this command, which needs the configuration of the launch.
+    fn command(&self, command: &str) -> String {
+        let config = self.host.tmp.path().join("config.toml");
+        format!("kleya --config {} {command}", config.display())
     }
 
     fn output(&self, args: &[&str]) -> Output {
@@ -263,10 +276,10 @@ async fn a_session_that_ends_while_the_node_starts_leaves_out_what_needed_it() {
         assert_ne!(code, 0, "{screen}");
         assert!(screen.contains(rest), "{screen}");
         let presets = "--preset npm --preset gh";
-        let apply = format!("kleya node apply new {} {presets}", lab.job);
+        let apply = lab.command(&format!("node apply new {} {presets}", lab.job));
         assert_eq!(screen.contains(&apply), times == 0, "{screen}");
         assert!(
-            screen.contains(&format!("kleya connect new {presets}")),
+            screen.contains(&lab.command(&format!("connect new {presets}"))),
             "{screen}"
         );
         assert_eq!(lab.state(), Some(HostBindingState::Paired));
@@ -284,11 +297,58 @@ async fn a_launch_whose_node_takes_no_job_any_more_says_how_to_go_on() {
     let args = launch_args(&[&flags[..], &["--preset", "npm"]].concat());
     let (code, screen) = lab.agree(&args, 1).await;
     assert_eq!(code, 8, "{screen}");
-    let apply = format!("kleya node apply new {} --preset npm", lab.job);
-    for command in [apply.as_str(), "kleya connect new --preset npm"] {
-        assert_eq!(screen.matches(command).count(), 1, "{screen}");
+    let apply = lab.command(&format!("node apply new {} --preset npm", lab.job));
+    for command in [apply, lab.command("connect new --preset npm")] {
+        assert_eq!(screen.matches(&command).count(), 1, "{screen}");
     }
     lab.assert_nothing_sent(&screen);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_secret_is_sent_before_the_library_is_attached() {
+    let lab_with = |library_says| {
+        let mut script = Script::new([NodeFrame::ready()]);
+        script.library_says = Some(library_says);
+        let lab = Lab::new(script, TAKES_ALL);
+        write_library(lab.host.tmp.path(), SERVER);
+        lab
+    };
+    let flags = |job| {
+        let work = ["--name", "new", "--remote-job", job, "--connect"];
+        let with = ["--library", "team", "--preset", "npm"];
+        launch_args(&[&work[..], &with].concat())
+    };
+    let is_attach = |request: &NodeRequest| matches!(request, NodeRequest::LibraryAttach { .. });
+
+    let lab = lab_with(takes_it);
+    let (code, screen) = lab.agree(&flags(&lab.job), 1).await;
+    assert_eq!(code, CANCELLED, "{screen}");
+    let attaching = screen.find("attaching the Library 'team'").unwrap();
+    assert!(attaching < screen.find("running the job").unwrap());
+    let (packets, programs) = lab.sent();
+    assert_eq!((packets.len(), programs.len()), (2, 3), "{screen}");
+    assert!(is_attach(&lab.script.lock().unwrap().requests[0]));
+
+    // The operator has agreed, and gets the commands that ask again.
+    let lab = lab_with(refuses_it);
+    let (code, screen) = lab.agree(&flags(&lab.job), 1).await;
+    assert_eq!(code, 2, "{screen}");
+    for command in [
+        "library attach team --node new",
+        &format!("node apply new {} --preset npm", lab.job),
+        "connect new --preset npm",
+    ] {
+        assert_eq!(screen.matches(&lab.command(command)).count(), 1, "{screen}");
+    }
+    assert_eq!((lab.sent().0.len(), lab.recorded()), (0, 0), "{screen}");
+    assert_eq!(lab.script.lock().unwrap().requests.len(), 1);
+
+    // An invalid Library is found before the question.
+    let lab = lab_with(takes_it);
+    write_library(lab.host.tmp.path(), "[mcp.local]\ncommand = \"npx\"\n");
+    let (code, screen) = lab.agree(&flags(&lab.job), 0).await;
+    assert_eq!(code, 2, "{screen}");
+    assert!(!lab.provider_called(), "{screen}");
 }
 
 const EXEC: [&str; 7] = ["node", "exec", "new", "--preset", "npm", "--", "true"];
