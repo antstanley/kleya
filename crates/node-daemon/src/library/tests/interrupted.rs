@@ -327,13 +327,7 @@ fn a_failed_recovery_keeps_the_journal_and_is_tried_again() {
 #[test]
 fn a_stopped_detach_that_meets_a_change_is_undone() {
     let entry = format!("{CODEX}#mcp_servers.docs");
-    let mine: [(&str, fn(&Node)); 2] = [
-        (directory_of_test(SKILL), |node| node.write(SKILL, "mine")),
-        (&entry, |node| {
-            node.replace(CODEX, "example.com/1", "example.com/mine");
-        }),
-    ];
-    for (item, change) in mine {
+    for item in [directory_of_test(SKILL), entry.as_str()] {
         let mut node = updated();
         // The journal is there, and nothing of the Library is gone yet.
         node.hook = Some(Rc::new(|_, path| {
@@ -343,7 +337,11 @@ fn a_stopped_detach_that_meets_a_change_is_undone() {
         stop_quietly(|| drop(node.with(|store| store.detach(Options::default()))));
         node.hook = None;
         assert!(node.state().join("pending-library.json").exists());
-        change(&node);
+        if item == entry {
+            node.replace(CODEX, "example.com/1", "example.com/mine");
+        } else {
+            node.write(SKILL, "mine");
+        }
         let changed = node.snapshot();
         let status = node.status();
         assert_eq!(status.name.as_ref().unwrap().as_str(), "team");
