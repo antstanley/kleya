@@ -121,6 +121,8 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 
 `kleya list` shows one region of one account. If stderr says `paired, but not in this answer`, those Nodes can still run and cost money: tell the user, and list their region with `--region`.
 
+A handle is an ID or an exact name, never a pattern. The question shows the ID and the name of the Node: check that they are those the user means.
+
 **Never pass `--yes` to `kleya terminate` unless the user explicitly authorized non-interactive termination in this turn.** Termination is irreversible.
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
@@ -335,7 +337,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, failing records, no complete snapshot or a lost access record in `space recover`, a step left after `space revoke` or `space rotate-keys`, a Space left after `node revoke --spaces`, or an unreadable record in `space members`) | Trim bootstrap inputs, inspect commit signature, show the failing records or lost files to the user, or repeat `space revoke` / `rotate-keys`. After `node revoke`, show the Spaces that stderr names, and ask before running a command for them |
 | `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, a Space grant that was revoked or has expired, Space access records in conflict, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
-| `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
+| `4` | Ambiguous handle | Nothing was done. stderr names the IDs; ask the user which one is meant, and use the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | The instance was started and may still run. Check `kleya list` before launching another |
 | `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, check that the Node can reach `https://dl.kleya.dev`, and the URLs and SHA-256 in `[providers.aws.artifacts]` if the config has any, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |

@@ -7,7 +7,7 @@
 use crate::{
     bootstrap::render_encoded_user_data,
     config::{check_disk_gib, AwsProviderConfig},
-    mapping::map_instance,
+    mapping::{map_instance, name_tag},
     purchase::Purchase,
     refusal::{classify, Wanted},
     run_request::{self, RunPlan},
@@ -532,7 +532,10 @@ impl AwsEc2Provider {
                 .iter()
                 .flat_map(e::Reservation::instances)
             {
-                nodes.push(map_instance(instance, &self.scope)?);
+                // EC2 takes `*` and `?` in the filter for any characters.
+                if name.is_none_or(|name| name_tag(instance) == Some(name)) {
+                    nodes.push(map_instance(instance, &self.scope)?);
+                }
             }
         }
         Ok(nodes)
