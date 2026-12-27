@@ -3,7 +3,10 @@
 //! The directory that the user has chosen for caches may lie anywhere and have links on its path.
 //! From `kleya/` on every directory belongs to this user, is no link, and is closed to others.
 
-use super::tree::{is_dir, look, open_dir};
+use super::{
+    config,
+    tree::{is_dir, look, open_dir},
+};
 use crate::{
     limits::{HOST_FILES_OPEN_ATTEMPTS_MAX, HOST_FILES_OPEN_PAUSE},
     local_store::volume::mount_of,
@@ -49,7 +52,7 @@ fn refused(path: &Path, why: &str) -> io::Error {
 }
 
 /// Add the path to an error of the system.
-fn at(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
+pub(super) fn at(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
     move |err| io::Error::new(err.kind(), format!("'{}': {err}", path.display()))
 }
 
@@ -105,7 +108,12 @@ fn check_volume(dir: &File, path: &Path) -> io::Result<()> {
 
 /// Open the directory `name` in `dir`, which must belong to this user and be no link, and close it
 /// to others. `None` if it is missing and is not to be created. Also says whether it is new.
-fn own_dir(dir: &File, name: &CStr, path: &Path, create: bool) -> io::Result<Option<(File, bool)>> {
+pub(super) fn own_dir(
+    dir: &File,
+    name: &CStr,
+    path: &Path,
+    create: bool,
+) -> io::Result<Option<(File, bool)>> {
     let mut is_new = false;
     if create {
         full_disk_point()?;
@@ -208,7 +216,8 @@ impl SpaceDir {
         &self.path
     }
 
-    /// Create the directory `name` in it, unless there is one. Says whether it is new.
+    /// Create the directory `name` in it, unless there is one, with the settings for tools. Says
+    /// whether it is new.
     pub(super) fn make(&self, name: &str) -> io::Result<(PathBuf, bool)> {
         let path = self.path.join(name);
         let made = own_dir(&self.dir, &c_name(name)?, &path, true)?;
@@ -216,6 +225,7 @@ impl SpaceDir {
             return Err(refused(&path, "is gone again"));
         };
         check_volume(&dir, &path)?;
+        config::write(&dir, &path)?;
         Ok((path, is_new))
     }
 

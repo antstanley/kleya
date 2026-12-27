@@ -589,6 +589,15 @@ pub const HOST_FILES_ERROR_CHARS_MAX: usize = 256;
 /// what it has as a lower bound.
 pub const HOST_FILES_COUNT_TIMEOUT_MS: u64 = 2_000;
 
+/// Settings files of projects that `kleya space exec` reads for one tool. With more, it leaves the
+/// tool alone.
+pub const HOST_FILES_PROJECT_FILES_MAX: usize = 256;
+/// Largest settings file that it reads, in bytes.
+pub const HOST_FILES_SETTINGS_BYTES_MAX: usize = 1_048_576;
+/// Longest time that it looks for settings, in milliseconds. On a new Node the files can have to
+/// come from the bucket first.
+pub const HOST_FILES_LOOK_TIMEOUT_MS: u64 = 10_000;
+
 /// Longest wait for an answer to a request to move the local store, in seconds.
 pub const STORE_MOVE_ANSWER_SECONDS: u64 = 1;
 /// Time between two lines of progress of such a move, in seconds.

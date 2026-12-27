@@ -1,7 +1,7 @@
 //! `kleya library ...`: a set of skills, MCP servers and plugins for coding harnesses.
 
 mod files;
-mod mounts;
+pub(crate) mod mounts;
 mod show;
 
 use crate::{clap_args::LibraryCommand, envelope};

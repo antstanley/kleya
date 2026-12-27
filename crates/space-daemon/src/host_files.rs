@@ -26,6 +26,7 @@ use std::{
 };
 use tracing::warn;
 
+mod config;
 mod place;
 mod tree;
 

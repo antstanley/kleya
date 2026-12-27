@@ -1,0 +1,513 @@
+//! The look at what the project, the user and the host have set for pnpm and uv.
+//!
+//! The project comes from other hosts, so nothing in it is started, waited for or followed.
+
+use super::{
+    config_dirs,
+    installed::{self, Moves},
+    settings::{self, Said},
+    Site, Variables,
+};
+use crate::library::mounts;
+use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
+use space_core::{
+    limits::{
+        HOST_FILES_LOOK_TIMEOUT_MS, HOST_FILES_PROJECT_FILES_MAX, HOST_FILES_SETTINGS_BYTES_MAX,
+    },
+    model::{HostFilesTool, WorkspaceName},
+};
+use std::{
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    fs::OpenOptions,
+    future::Future,
+    io::{self, Read as _},
+    os::unix::{
+        ffi::OsStringExt as _,
+        fs::{OpenOptionsExt as _, PermissionsExt as _},
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt as _, process::Command, sync::oneshot, try_join};
+
+const LOOK_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS);
+/// Largest list of tracked files that is read: each one that counts, with a long path.
+const LIST_BYTES_MAX: usize = 4 * HOST_FILES_PROJECT_FILES_MAX * 4096;
+const VERSION_BYTES_MAX: usize = 1024;
+/// First uv that reads the feature from the file of the system.
+const UV_NEEDED: semver::Version = semver::Version::new(0, 11, 25);
+/// Settings of uv for the whole host, which it reads if `XDG_CONFIG_DIRS` has none.
+const UV_OF_HOST: &str = "/etc/uv/uv.toml";
+const PNPM_SETTINGS: &str = "pnpm-workspace.yaml";
+const UV_SETTINGS: &str = "uv.toml";
+const UV_PROJECT: &str = "pyproject.toml";
+/// Files that a project tracks and that matter here. The lock files show where it is installed.
+const TRACKED: [&str; 5] = [
+    PNPM_SETTINGS,
+    UV_SETTINGS,
+    UV_PROJECT,
+    "pnpm-lock.yaml",
+    "uv.lock",
+];
+
+/// Whether a tool can get settings. The greatest of several findings counts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Finding {
+    /// Nothing speaks against it.
+    Free,
+    /// It is not known whether something does.
+    Doubt(String),
+    /// Somebody has decided.
+    Choice,
+}
+
+/// The result of a look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub(super) pnpm: Finding,
+    pub(super) uv: Finding,
+    /// Lines about packages that are installed already.
+    pub(super) installed: Vec<String>,
+}
+
+impl Seen {
+    pub(super) fn of(&self, tool: HostFilesTool) -> Finding {
+        match tool {
+            HostFilesTool::Pnpm => self.pnpm.clone(),
+            HostFilesTool::Uv => self.uv.clone(),
+            HostFilesTool::Cargo => Finding::Choice,
+        }
+    }
+
+    fn doubt(why: &str) -> Self {
+        Self {
+            pnpm: Finding::Doubt(why.to_owned()),
+            uv: Finding::Doubt(why.to_owned()),
+            installed: Vec::new(),
+        }
+    }
+}
+
+/// What a look needs to know.
+#[derive(Debug, Clone)]
+pub(super) struct Look {
+    mountpoint: PathBuf,
+    workspace: WorkspaceName,
+    start: PathBuf,
+    /// The environment of the caller, without what an outer `exec` has set.
+    variables: Variables,
+    uv_of_host: PathBuf,
+}
+
+/// What a file has.
+enum Content {
+    Absent,
+    Text(String),
+    Refused(String),
+}
+
+/// Read a settings file. Only one of the user themselves may be a link, as tools that manage such
+/// files make them.
+fn read(path: &Path, is_link_allowed: bool) -> Content {
+    let refused = |why: &str| Content::Refused(format!("'{}' {why}", path.display()));
+    let follow = if is_link_allowed { 0 } else { O_NOFOLLOW };
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_NOCTTY | follow);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if is_absent(&err) => return Content::Absent,
+        Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => return refused("is a link"),
+        Err(err) => return refused(&format!("cannot be read: {err}")),
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return refused("is not a regular file");
+    }
+    let mut text = String::new();
+    let limit = HOST_FILES_SETTINGS_BYTES_MAX as u64;
+    match file.take(limit + 1).read_to_string(&mut text) {
+        Ok(bytes) if bytes > HOST_FILES_SETTINGS_BYTES_MAX => refused(&format!(
+            "has more than {HOST_FILES_SETTINGS_BYTES_MAX} bytes"
+        )),
+        Ok(_) => Content::Text(text),
+        Err(err) => refused(&format!("cannot be read: {err}")),
+    }
+}
+
+fn is_absent(err: &io::Error) -> bool {
+    use io::ErrorKind::{NotADirectory, NotFound};
+    matches!(err.kind(), NotFound | NotADirectory)
+}
+
+/// Do work that waits for a disk. A thread that waits for ever does not keep `kleya` from ending.
+async fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    let (done, result) = oneshot::channel();
+    std::thread::Builder::new().spawn(move || done.send(work()))?;
+    result.await.map_err(io::Error::other)
+}
+
+/// What a program prints, if that is at most `limit` bytes and it succeeds.
+async fn output_of(command: &mut Command, limit: usize) -> io::Result<Vec<u8>> {
+    let command = command.stdin(Stdio::null()).stderr(Stdio::null());
+    let mut child = command.stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let stdout = child.stdout.take();
+    let mut stdout = stdout
+        .ok_or(io::ErrorKind::BrokenPipe)?
+        .take(limit as u64 + 1);
+    let mut bytes = Vec::new();
+    stdout.read_to_end(&mut bytes).await?;
+    if bytes.len() > limit {
+        return Err(io::Error::other("it prints too much"));
+    }
+    let status = child.wait().await?;
+    if status.success() {
+        return Ok(bytes);
+    }
+    Err(io::Error::other(format!("it ended with {status}")))
+}
+
+/// Finish `looking` in the time that a look may take, or give `late`.
+async fn in_time<T>(looking: impl Future<Output = T>, late: impl FnOnce() -> T) -> T {
+    let done = tokio::time::timeout(LOOK_TIMEOUT, looking).await;
+    done.unwrap_or_else(|_| late())
+}
+
+/// Programs called `name` in the directories of `PATH`, in their order. Fails with the directory
+/// from which none may be started, because another host can have put one there.
+fn programs(name: &str, path: &OsStr, spaces: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for dir in std::env::split_paths(path) {
+        let program = dir.join(name);
+        // Without a look at a file in a mount, whose daemon may be gone.
+        let in_space = |path: &Path| spaces.iter().any(|mount| mounts::is_below(path, mount));
+        let is_hostile = !dir.is_absolute() || in_space(&dir);
+        if !is_hostile && !is_program(&program) {
+            continue;
+        }
+        let real = if is_hostile {
+            None
+        } else {
+            std::fs::canonicalize(&program).ok()
+        };
+        if real.is_none_or(|real| in_space(&real)) {
+            return Err(format!(
+                "PATH has the directory '{}', in which another host can put a program",
+                dir.display()
+            ));
+        }
+        found.push(program);
+    }
+    Ok(found)
+}
+
+fn is_program(path: &Path) -> bool {
+    let meta = std::fs::metadata(path);
+    meta.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// The version in the answer to `uv --version`, such as `uv 0.11.25 (aarch64-apple-darwin)`.
+fn version_in(answer: &[u8]) -> Option<semver::Version> {
+    let text = std::str::from_utf8(answer).ok()?;
+    let mut words = text.split_whitespace();
+    (words.next()? == "uv").then_some(())?;
+    semver::Version::parse(words.next()?).ok()
+}
+
+/// Whether every version is new enough. One that is not known is not.
+fn judge_versions(versions: &[(PathBuf, Option<semver::Version>)]) -> Finding {
+    for (program, version) in versions {
+        let program = program.display();
+        let why = match version {
+            Some(version) if *version >= UV_NEEDED => continue,
+            Some(version) => format!("'{program}' is version {version}, and {UV_NEEDED} is needed"),
+            None => format!("'{program}' does not say which version it is"),
+        };
+        return Finding::Doubt(why);
+    }
+    Finding::Free
+}
+
+impl Look {
+    pub(super) fn new(site: &Site<'_>, variables: Variables) -> Self {
+        Self {
+            mountpoint: site.mountpoint.to_path_buf(),
+            workspace: site.workspace.clone(),
+            start: site.start.to_path_buf(),
+            variables,
+            uv_of_host: UV_OF_HOST.into(),
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.mountpoint.join("ws").join(self.workspace.as_str())
+    }
+
+    fn variable(&self, name: &str) -> Option<&OsString> {
+        let value = self.variables.get(OsStr::new(name));
+        value.filter(|value| !value.is_empty())
+    }
+
+    /// Look for `wanted` tools, whose files would go to the directory `host`.
+    pub(super) async fn start(self, wanted: BTreeSet<HostFilesTool>, host: &str) -> Seen {
+        if wanted.is_empty() {
+            return Seen {
+                pnpm: Finding::Choice,
+                uv: Finding::Choice,
+                installed: Vec::new(),
+            };
+        }
+        let host = PathBuf::from(host);
+        let looking = async move { self.look(wanted, host).await };
+        let late = || {
+            Seen::doubt(&format!(
+                "to look for settings of the project took longer than {} s",
+                LOOK_TIMEOUT.as_secs()
+            ))
+        };
+        in_time(looking, late).await
+    }
+
+    async fn look(self, wanted: BTreeSet<HostFilesTool>, host: PathBuf) -> Seen {
+        let this = Arc::new(self);
+        let path = this.variable("PATH").cloned().unwrap_or_default();
+        let found = on_thread(move || {
+            // Without a list of the mounts nothing is known to be safe.
+            let spaces = mounts::of_spaces().map_err(|err| err.to_string())?;
+            let find = |name: &str| programs(name, &path, &spaces);
+            Ok::<_, String>([find("git"), find("jj"), find("uv")])
+        });
+        let [git, jj, uv] = match found.await {
+            Ok(Ok(found)) => found,
+            Ok(Err(why)) => return Seen::doubt(&why),
+            Err(err) => return Seen::doubt(&err.to_string()),
+        };
+        let wants_uv = wanted.contains(&HostFilesTool::Uv);
+        let versions = async {
+            if wants_uv {
+                Ok(this.versions(uv).await)
+            } else {
+                Ok(Finding::Choice)
+            }
+        };
+        let (versions, tracked) = match try_join!(versions, this.tracked(git, jj)) {
+            Ok(both) => both,
+            Err(why) => return Seen::doubt(&why),
+        };
+        let judging = Arc::clone(&this);
+        let judged = on_thread(move || judging.judge(&wanted, versions, &tracked, &host));
+        judged
+            .await
+            .unwrap_or_else(|err| Seen::doubt(&err.to_string()))
+    }
+
+    async fn versions(&self, programs: Result<Vec<PathBuf>, String>) -> Finding {
+        let programs = match programs {
+            Ok(programs) if programs.is_empty() => return Finding::Choice,
+            Ok(programs) => programs,
+            Err(why) => return Finding::Doubt(why),
+        };
+        let mut versions = Vec::new();
+        for program in programs {
+            let mut command = Command::new(&program);
+            // A program that stands for several versions can depend on the directory.
+            command.arg("--version").current_dir(&self.start);
+            let answer = output_of(&mut command, VERSION_BYTES_MAX).await;
+            versions.push((program, answer.ok().and_then(|answer| version_in(&answer))));
+        }
+        judge_versions(&versions)
+    }
+
+    /// Files called as in [`TRACKED`] that the workspace tracks, from its root on. None without a
+    /// repository.
+    ///
+    /// The file `.git` of the workspace is not used. Another host can have written it, and it could
+    /// name a repository whose settings start a program.
+    async fn tracked(
+        &self,
+        git: Result<Vec<PathBuf>, String>,
+        jj: Result<Vec<PathBuf>, String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let root = self.root();
+        let worktree = self.mountpoint.join("repo/.git/worktrees");
+        let worktree = worktree.join(self.workspace.as_str());
+        let jj_dir = root.join(".jj");
+        let kinds = on_thread({
+            let worktree = worktree.clone();
+            move || (worktree.is_dir(), jj_dir.is_dir())
+        });
+        let (name, found) = match kinds.await.map_err(|err| err.to_string())? {
+            (true, _) => ("git", git?),
+            (false, true) => ("jj", jj?),
+            (false, false) => return Ok(Vec::new()),
+        };
+        let unknown = |why: &str| format!("{name} does not list the files of the project: {why}");
+        let program = found.first().ok_or_else(|| unknown("it is not in PATH"))?;
+        let mut command = Command::new(program);
+        if name == "git" {
+            let mut dir = OsString::from("--git-dir=");
+            dir.push(&worktree);
+            command
+                .arg(dir)
+                .args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--"]);
+            command.args(TRACKED.map(|name| format!(":(top,glob)**/{name}")));
+        } else {
+            command.args(["--ignore-working-copy", "--no-pager", "--color", "never"]);
+            command.args(["file", "list", "-T", r#"path ++ "\0""#]);
+            command.args(TRACKED.map(|name| format!("root-glob:\"**/{name}\"")));
+        }
+        let of_git = |name: &&OsString| name.as_encoded_bytes().starts_with(b"GIT_");
+        for variable in self.variables.keys().filter(of_git) {
+            command.env_remove(variable);
+        }
+        let list = output_of(command.current_dir(&root), LIST_BYTES_MAX).await;
+        let list = list.map_err(|err| unknown(&err.to_string()))?;
+        let paths = list
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty());
+        let paths = paths.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
+        Ok(paths.collect())
+    }
+
+    fn judge(
+        &self,
+        wanted: &BTreeSet<HostFilesTool>,
+        versions: Finding,
+        tracked: &[PathBuf],
+        host: &Path,
+    ) -> Seen {
+        let mut moves = Moves::default();
+        let mut pnpm = Finding::Choice;
+        if wanted.contains(&HostFilesTool::Pnpm) {
+            pnpm = self.judge_files(HostFilesTool::Pnpm, tracked, &mut moves);
+            moves.pnpm = pnpm == Finding::Free;
+        }
+        let mut uv = versions;
+        if uv != Finding::Choice {
+            let root = self.root();
+            let files = self.files(HostFilesTool::Uv, tracked);
+            let is_used = files.iter().any(|file| file.starts_with(&root));
+            // A doubt about the version is of no interest to a project without uv.
+            uv = if self.has_host_settings() || (uv != Finding::Free && !is_used) {
+                Finding::Choice
+            } else {
+                uv.max(self.judge_files(HostFilesTool::Uv, tracked, &mut moves))
+            };
+            moves.uv = uv == Finding::Free;
+        }
+        let kept = ["UV_PROJECT_ENVIRONMENT", "UV_NO_CONFIG"];
+        moves.uv &= !kept.iter().any(|name| self.variable(name).is_some());
+        let places = self.install_places(tracked);
+        let installed = installed::notes(&self.root(), &places, host, &moves);
+        Seen {
+            pnpm,
+            uv,
+            installed,
+        }
+    }
+
+    /// Directories in which packages can be installed.
+    fn install_places(&self, tracked: &[PathBuf]) -> BTreeSet<PathBuf> {
+        let root = self.root();
+        let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
+        let of_files = tracked.iter().filter_map(|file| file.parent());
+        let of_files = of_files.map(|dir| root.join(dir));
+        let places = above.map(Path::to_path_buf).chain(of_files);
+        places.take(2 * HOST_FILES_PROJECT_FILES_MAX).collect()
+    }
+
+    /// The settings files of projects for `tool`, whether or not they are there.
+    fn files(&self, tool: HostFilesTool, tracked: &[PathBuf]) -> BTreeSet<PathBuf> {
+        let names: &[&str] = match tool {
+            HostFilesTool::Pnpm => &[PNPM_SETTINGS],
+            _ => &[UV_SETTINGS, UV_PROJECT],
+        };
+        let is_named = |file: &&PathBuf| names.iter().any(|name| file.ends_with(name));
+        let root = self.root();
+        let tracked = tracked.iter().filter(is_named).map(|file| root.join(file));
+        let above = self.start.ancestors();
+        let above = above.flat_map(|dir| names.iter().map(|name| dir.join(name)));
+        // Of a directory above, only a file that is there counts for the limit.
+        let above = above.filter(|file| std::fs::symlink_metadata(file).is_ok());
+        tracked.chain(above).collect()
+    }
+
+    /// What the files of projects and of the user say for `tool`.
+    fn judge_files(&self, tool: HostFilesTool, tracked: &[PathBuf], moves: &mut Moves) -> Finding {
+        let projects = self.files(tool, tracked);
+        if projects.len() > HOST_FILES_PROJECT_FILES_MAX {
+            return Finding::Doubt(format!(
+                "the project has more than {HOST_FILES_PROJECT_FILES_MAX} settings files for it"
+            ));
+        }
+        let own = self.user_file(tool).map(|file| (file, true));
+        let files = projects.into_iter().map(|file| (file, false)).chain(own);
+        let mut worst = Finding::Free;
+        for (file, is_own) in files {
+            let found = match read(&file, is_own) {
+                Content::Absent => continue,
+                Content::Refused(why) => Finding::Doubt(why),
+                Content::Text(text) => {
+                    let said = settings::read(tool, &text, file.ends_with(UV_PROJECT));
+                    if said.is_some_and(|said| said.keeps_venv) {
+                        if let Some(dir) = file.parent().filter(|_| !is_own) {
+                            moves.kept.insert(dir.to_path_buf());
+                        } else {
+                            moves.keeps_all = true;
+                        }
+                    }
+                    finding_of(said, &file)
+                }
+            };
+            worst = worst.max(found);
+        }
+        worst
+    }
+
+    /// Where `tool` looks for the settings of the user.
+    fn user_file(&self, tool: HostFilesTool) -> Option<PathBuf> {
+        let home = self.variable("HOME").map(PathBuf::from);
+        let config = self.variable("XDG_CONFIG_HOME").map(PathBuf::from);
+        if tool == HostFilesTool::Uv {
+            let config = config.filter(|dir| dir.is_absolute());
+            let dir = config.or_else(|| Some(home?.join(".config")))?;
+            return Some(dir.join("uv/uv.toml"));
+        }
+        let of_system = if cfg!(target_os = "macos") {
+            "Library/Preferences/pnpm"
+        } else {
+            ".config/pnpm"
+        };
+        let own = self.variable("PNPM_CONFIG_HOME").map(PathBuf::from);
+        let dir = own.or_else(|| config.map(|dir| dir.join("pnpm")));
+        let dir = dir.or_else(|| Some(home?.join(of_system)))?;
+        Some(self.start.join(dir).join("config.yaml"))
+    }
+
+    /// Whether the host has settings for uv, which would hide those of Kleya or be hidden by them.
+    fn has_host_settings(&self) -> bool {
+        let dirs = config_dirs(&self.variables);
+        let dirs = std::env::split_paths(&dirs);
+        let mut files = dirs.map(|dir| self.start.join(dir).join("uv/uv.toml"));
+        // One that cannot be looked at is there.
+        let is_there = |file: &Path| match std::fs::metadata(file) {
+            Ok(_) => true,
+            Err(err) => !is_absent(&err),
+        };
+        is_there(&self.uv_of_host) || files.any(|file| is_there(&file))
+    }
+}
+
+fn finding_of(said: Option<Said>, file: &Path) -> Finding {
+    match said {
+        Some(said) if said.is_choice => Finding::Choice,
+        Some(_) => Finding::Free,
+        None => Finding::Doubt(format!("'{}' cannot be parsed", file.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests;

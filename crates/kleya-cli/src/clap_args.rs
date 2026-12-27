@@ -682,6 +682,9 @@ pub enum SpaceCommand {
         /// Let the program go on if this host loses the workspace. Its writes then fail
         #[arg(long)]
         no_watch: bool,
+        /// Install packages into the mount, as pnpm and uv do without Kleya
+        #[arg(long)]
+        no_host_files: bool,
         /// Executable and literal arguments [default: your login shell]
         #[arg(last = true)]
         argv: Vec<String>,

@@ -42,6 +42,8 @@ struct Host {
     synced: Vec<(String, String)>,
     /// Why `exec-env` is refused, if it is.
     refusal: Option<&'static str>,
+    /// Whether the daemon is from before host files.
+    is_before_host_files: bool,
 }
 
 impl Host {
@@ -58,6 +60,7 @@ impl Host {
             lease: Arc::new(Mutex::new(SpaceIpcResponse::WsLease { state })),
             modes: Arc::default(),
             refusal: None,
+            is_before_host_files: false,
         }
     }
 
@@ -72,6 +75,7 @@ impl Host {
         let mut env = BTreeMap::from([("FROM_SPACE".to_owned(), "yes".to_owned())]);
         env.extend(self.synced.clone());
         let refusal = self.refusal;
+        let is_before_host_files = self.is_before_host_files;
         tokio::spawn(async move {
             loop {
                 let mut stream = listener.accept().await;
@@ -79,6 +83,14 @@ impl Host {
                     continue;
                 };
                 let answer = match request {
+                    SpaceIpcRequest::ExecEnv {
+                        host_files: true, ..
+                    } if is_before_host_files => SpaceIpcResponse::Error {
+                        code: SpaceIpcErrorCode::Invalid,
+                        reason: "invalid SpaceIpcRequest JSON: unknown field `host_files`, \
+                                 expected `ipc_version`"
+                            .to_owned(),
+                    },
                     SpaceIpcRequest::ExecEnv { .. } => match refusal {
                         None => SpaceIpcResponse::ExecEnv {
                             env: env.clone(),
@@ -264,6 +276,33 @@ async fn a_daemon_from_before_an_update_is_named_as_the_cause() {
         assert_eq!(stderr.contains(reason), !is_old, "{stderr}");
         daemon.abort();
     }
+}
+
+/// Its programs start all the same, only without host files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_from_before_host_files_still_starts_programs() {
+    let mut host = Host::new(WorkspaceLeaseState::Held);
+    host.is_before_host_files = true;
+    let daemon = host.serve();
+    let script = "echo runs; test -z \"${KLEYA_HOST_DIR+set}\"";
+    let (code, stdout, stderr) = output(host.exec(script)).await;
+    assert_eq!((code, &*stdout), (Some(0), "runs\n"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("packages are installed into the mount"));
+    assert!(stderr.contains("`kleya space unmount demo`"), "{stderr}");
+    // Whoever does not want them does not have to know.
+    let args = [
+        "exec",
+        "demo",
+        "--ws",
+        "main",
+        "--no-host-files",
+        "--",
+        "true",
+    ];
+    let (code, _, stderr) = output(host.space(&args)).await;
+    assert_eq!((code, &*stderr), (Some(0), ""));
+    daemon.abort();
 }
 
 /// A daemon that restarts may hold the lease afterwards, so silence stops nothing.

@@ -1,8 +1,8 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
 use super::{
-    author, enter, map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc,
-    sign_commit,
+    author, enter, host_env, map_space_ipc_error, parse_space_name, parse_ws_name,
+    send_local_space_ipc, sign_commit,
 };
 use crate::output;
 use kleya_core::{Error, Result};
@@ -16,8 +16,8 @@ use nix::{
 use space_core::{
     limits::{EXEC_LEASE_POLL_SECONDS, EXEC_STOP_GRACE_SECONDS, IPC_VERSION_V1},
     model::{
-        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceLeaseState,
-        WorkspaceName,
+        HostFilesPlace, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        WorkspaceLeaseState, WorkspaceName,
     },
 };
 use std::{
@@ -33,11 +33,22 @@ const STOP_GRACE: Duration = Duration::from_secs(EXEC_STOP_GRACE_SECONDS);
 ///
 /// `kleya update` leaves the daemon of a mounted Space running, so this is what follows one.
 const OLD_DAEMON_REFUSAL: &str = "invalid SpaceIpcRequest JSON: unknown field `sign_program`";
+/// How one from before `host_files` does.
+const NO_HOST_FILES_REFUSAL: &str = "invalid SpaceIpcRequest JSON: unknown field `host_files`";
 
 /// Workspace in which a command runs.
 struct Target {
     space: SpaceName,
     workspace: WorkspaceName,
+    /// Whether tools keep their files outside the mount.
+    has_host_files: bool,
+}
+
+/// The answer of the daemon to `exec-env`.
+struct Environment {
+    variables: BTreeMap<String, String>,
+    mountpoint: Option<PathBuf>,
+    host_files: Option<HostFilesPlace>,
 }
 
 /// Why the command may not go on.
@@ -90,7 +101,7 @@ impl Terminal {
     }
 }
 
-/// Dispatch `kleya space exec NAME --ws WS [--no-watch] [-- COMMAND...]`.
+/// Dispatch `kleya space exec NAME --ws WS [--no-watch] [--no-host-files] [-- COMMAND...]`.
 ///
 /// Exits with the status of the command, or fails with `LeaseFenced` after stopping it. Without
 /// `is_watched`, this process becomes the command.
@@ -99,10 +110,12 @@ pub(super) async fn run_space_exec(
     ws: &str,
     command: &[String],
     is_watched: bool,
+    has_host_files: bool,
 ) -> Result<i32> {
     let target = Target {
         space: parse_space_name(name)?,
         workspace: parse_ws_name(ws)?,
+        has_host_files,
     };
     let command = target.command(command).await?;
     if let Some(lost) = target.lost().await {
@@ -155,7 +168,11 @@ fn is_absent(err: &io::Error) -> bool {
 impl Target {
     /// The process for `argv`, with the environment of the workspace and in its directory.
     async fn command(&self, asked: &[String]) -> Result<Command> {
-        let (env, mountpoint) = self.exec_env().await?;
+        let Environment {
+            variables: env,
+            mountpoint,
+            host_files,
+        } = self.exec_env().await?;
         let Some(mountpoint) = mountpoint else {
             return Err(enter::not_mounted(&self.space, &self.workspace));
         };
@@ -179,6 +196,18 @@ impl Target {
             command.env_remove(name);
         }
         command.args(words).envs(env);
+        let site = host_env::Site {
+            space: &self.space,
+            workspace: &self.workspace,
+            mountpoint: &mountpoint,
+            start: &dir,
+        };
+        for (name, value) in host_env::prepare(host_files, &site).await {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         command.current_dir(&dir).env("PWD", &dir);
         Ok(command)
     }
@@ -210,28 +239,34 @@ impl Target {
     }
 
     /// The variables for a program, and where the Space is mounted, if it is.
-    async fn exec_env(&self) -> Result<(BTreeMap<String, String>, Option<PathBuf>)> {
-        let request = SpaceIpcRequest::ExecEnv {
-            ipc_version: IPC_VERSION_V1,
-            workspace: self.workspace.clone(),
-            sign_program: sign_commit::program()?,
-            host_files: false,
-        };
-        let not_mounted = || enter::not_mounted(&self.space, &self.workspace);
-        let answer = match send_local_space_ipc(self.space.as_str(), &request).await {
-            // No daemon runs for the Space.
-            Err(Error::Io(err)) if is_absent(&err) => return Err(not_mounted()),
-            answer => answer?,
-        };
+    async fn exec_env(&self) -> Result<Environment> {
+        let mut answer = self.ask_exec_env(self.has_host_files).await?;
+        let is_old = matches!(&answer, SpaceIpcResponse::Error { reason, .. }
+            if reason.starts_with(NO_HOST_FILES_REFUSAL));
+        if is_old {
+            output::hint(format_args!(
+                "packages are installed into the mount, because the kleya-spaced that serves space \
+                 '{space}' is older than this kleya; to change that, run `kleya space unmount \
+                 {space}` and mount the space again",
+                space = self.space
+            ));
+            answer = self.ask_exec_env(false).await?;
+        }
         match answer {
             SpaceIpcResponse::ExecEnv {
-                env, mountpoint, ..
-            } => Ok((env, mountpoint.map(PathBuf::from))),
+                env,
+                mountpoint,
+                host_files,
+            } => Ok(Environment {
+                variables: env,
+                mountpoint: mountpoint.map(PathBuf::from),
+                host_files,
+            }),
             // The daemon runs, and has not been given the Space.
             SpaceIpcResponse::Error {
                 code: SpaceIpcErrorCode::NotFound,
                 ..
-            } => Err(not_mounted()),
+            } => Err(enter::not_mounted(&self.space, &self.workspace)),
             SpaceIpcResponse::Error { reason, .. } if reason.starts_with(OLD_DAEMON_REFUSAL) => {
                 Err(self.old_daemon())
             }
@@ -240,6 +275,22 @@ impl Target {
                 Err(map_space_ipc_error(code, space, Some(workspace), reason))
             }
             _ => Err(Error::Io(io::Error::other("unexpected ExecEnv reply"))),
+        }
+    }
+
+    async fn ask_exec_env(&self, host_files: bool) -> Result<SpaceIpcResponse> {
+        let request = SpaceIpcRequest::ExecEnv {
+            ipc_version: IPC_VERSION_V1,
+            workspace: self.workspace.clone(),
+            sign_program: sign_commit::program()?,
+            host_files,
+        };
+        match send_local_space_ipc(self.space.as_str(), &request).await {
+            // No daemon runs for the Space.
+            Err(Error::Io(err)) if is_absent(&err) => {
+                Err(enter::not_mounted(&self.space, &self.workspace))
+            }
+            answer => answer,
         }
     }
 
@@ -324,6 +375,7 @@ mod tests {
         let target = Target {
             space: SpaceName::new("demo").unwrap(),
             workspace: WorkspaceName::new("main").unwrap(),
+            has_host_files: true,
         };
         for (stopped, told) in [
             (Ok(()), "the command was stopped: "),
