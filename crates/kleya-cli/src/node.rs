@@ -557,8 +557,13 @@ async fn finish_launch_bootstrap(
     let binding = match wait_or_cancel(&host_id, cancel, waited).await? {
         Ok(binding) => binding,
         Err(WaitEnd::Failed(e)) => return Err(e),
-        Err(WaitEnd::GaveUp { error, can_examine }) => {
-            return Ok(launch_wait::explain(&error, handle, can_examine));
+        Err(WaitEnd::GaveUp {
+            error,
+            can_examine,
+            possible_cause,
+        }) => {
+            let cause = possible_cause.as_deref();
+            return Ok(launch_wait::explain(&error, handle, can_examine, cause));
         }
     };
     // The Node is set up whether or not anybody reads this.
