@@ -5,7 +5,7 @@
 //! nothing, and after a crash the tree is written again.
 
 use super::{
-    disk::{at, set_mode, set_time, Disk, Seen, OWN_DIR},
+    disk::{at, set_mode, set_time, state_of, Disk, Seen, OWN_DIR},
     end::delete_all,
     listing::other_worktree,
     pass::Stop,
@@ -13,7 +13,7 @@ use super::{
     settle::write_back,
 };
 use space_core::{
-    limits::{COPY_FETCHES_MAX, COPY_FILES_MAX},
+    limits::{COPY_FETCHES_MAX, COPY_FETCH_RETRY_MS, COPY_FILES_MAX},
     local_copy::{DiskKind, Noted, TreeState},
     model::{Blake3Digest, WorkspaceName},
     Result, SpaceError,
@@ -25,6 +25,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     io::Write,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 use tokio::runtime::Handle;
 
@@ -34,6 +35,8 @@ const CLOSED_DIR_MODE: u32 = 0o555;
 const CLOSED_ROOT_MODE: u32 = 0o500;
 /// What a directory gets in addition while the daemon creates names in it.
 const OWNER_WRITES: u32 = 0o200;
+/// What a directory needs to be moved, because `..` changes, and to be emptied.
+const OWNER_ALL: u32 = 0o700;
 
 /// How much of a copy is on the disk.
 #[derive(Debug, Default)]
@@ -186,19 +189,43 @@ impl Placing<'_> {
     pub fn place(&self, plan: &TreePlan) -> Result<()> {
         let tree = &plan.tree;
         self.check_free(tree)?;
+        if self.vfs.disk_trees()?.get(tree) == Some(&TreeState::New) {
+            // An earlier try has ended before its files could be deleted.
+            self.clear_new()?;
+            self.vfs.set_disk_tree(tree, None)?;
+        }
         self.vfs.set_disk_tree(tree, Some(TreeState::New))?;
         crash_point();
-        let written = self.write(plan).and_then(|()| self.show(tree));
-        if written.is_err() {
+        let written = self.write(plan);
+        let shown = written.and_then(|()| {
+            let noted = self.show(tree);
+            noted.and_then(|()| self.vfs.set_disk_tree(tree, Some(TreeState::Placed)))
+        });
+        if shown.is_err() {
             // The error of the writing says more than one of the cleaning up.
-            if self.clear_new().is_ok() {
-                self.vfs.set_disk_tree(tree, None)?;
+            if let Err(err) = self.take_back(tree) {
+                tracing::warn!(error = %err, "a tree that was not copied in was not deleted");
             }
-            return written;
+            return shown;
         }
-        self.vfs.set_disk_tree(tree, Some(TreeState::Placed))?;
         crash_point();
         Ok(())
+    }
+
+    /// Delete what there is of a tree that is not to be there after all. It can be at its path
+    /// already. If it stayed, programs would write to files that no pass reads.
+    fn take_back(&self, tree: &DiskTree) -> Result<()> {
+        let (new, path) = (new_place(tree), tree.path());
+        if self.look_at(&new)?.is_none() && self.look_at(&path)?.is_some() {
+            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let moved = with_open_dir(self.disk, dir, || {
+                self.disk.set_dir_mode(&path, OWNER_ALL)?;
+                self.disk.rename(&path, &new)
+            });
+            moved.map_err(|err| at("take back", &path, &err))?;
+        }
+        self.clear_new()?;
+        self.vfs.set_disk_tree(tree, None)
     }
 
     /// Fail if anything is at the path of the tree, or is left of one that has ended.
@@ -240,7 +267,13 @@ impl Placing<'_> {
             let moved = there.and_then(|()| self.disk.rename(&from, &to));
             moved.map_err(|err| at("show", &to, &err))?;
             crash_point();
-            self.vfs.note_written(&plan.tree, &notes)
+            let noted = self.vfs.note_written(&plan.tree, &notes);
+            noted.inspect_err(|_| {
+                // Left there, it would be in the way of the next try.
+                if let Err(err) = self.disk.rename(&to, &from) {
+                    tracing::warn!(error = %err, "a worktree that was not copied in stays");
+                }
+            })
         });
         let cleared = self.clear_new();
         written.and(cleared)
@@ -276,29 +309,23 @@ impl Placing<'_> {
         let mut ahead = Ahead::new(plan);
         for (number, file) in plan.files.iter().enumerate() {
             self.stop.check((self.clock)())?;
-            {
-                let _tasks = self.tasks.enter();
-                ahead.fetch(self.vfs, number);
-            }
-            self.write_one(&format!("{place}/{}", file.path), file)?;
+            self.write_one(
+                &format!("{place}/{}", file.path),
+                (number, file),
+                &mut ahead,
+            )?;
             self.progress.files.fetch_add(1, Ordering::Relaxed);
         }
-        // Those further down first, because a directory can be closed to its owner.
-        let dirs = plan.files.iter().rev();
-        for file in dirs.filter(|file| file.inode.ftype == FType3::Dir) {
-            let path = format!("{place}/{}", file.path);
-            let finish = || {
-                let dir = self.disk.dir(&path)?;
-                set_time(&dir, file.inode.mtime_ns)?;
-                set_mode(&dir, file.inode.mode)
-            };
-            finish().map_err(|err| at("finish", &path, &err))?;
-        }
         crash_point();
-        self.notes(plan, place)
+        self.finish(plan, place)
     }
 
-    fn write_one(&self, path: &str, file: &StoredFile) -> Result<()> {
+    fn write_one(
+        &self,
+        path: &str,
+        (number, file): (usize, &StoredFile),
+        ahead: &mut Ahead<'_>,
+    ) -> Result<()> {
         let fail = |err: &std::io::Error| at("write", path, err);
         match kind_of(file) {
             DiskKind::Dir => self.disk.create_dir(path).map_err(|err| fail(&err)),
@@ -312,6 +339,11 @@ impl Placing<'_> {
                 let mut to = self.disk.create_file(path).map_err(|err| fail(&err))?;
                 let mut written = 0;
                 while written < file.inode.size {
+                    self.stop.check((self.clock)())?;
+                    {
+                        let _tasks = self.tasks.enter();
+                        ahead.fetch(self.vfs, (number, written));
+                    }
                     let part = self.read(file, written)?;
                     to.write_all(&part).map_err(|err| fail(&err))?;
                     written += part.len() as u64;
@@ -329,24 +361,36 @@ impl Placing<'_> {
     /// Read a part of a stored file. A bucket that does not answer is asked again until the copy
     /// is not wanted any more.
     fn read(&self, file: &StoredFile, offset: u64) -> Result<Vec<u8>> {
+        let mut has_failed = false;
         loop {
             match self.tasks.block_on(self.vfs.read_for_disk(file, offset)) {
                 Err(err @ SpaceError::Storage { .. }) => {
                     self.stop.check((self.clock)())?;
-                    tracing::warn!(error = %err, "a file is not copied in yet");
+                    if !has_failed {
+                        tracing::warn!(error = %err, path = %file.path, "not copied in yet");
+                    }
+                    has_failed = true;
+                    std::thread::sleep(Duration::from_millis(COPY_FETCH_RETRY_MS));
                 }
                 read => return read,
             }
         }
     }
 
-    /// Note every file as it is on the disk. The kernel has written all of them back after that,
-    /// and the clock has moved on, so they are settled: only the daemon has written to them.
-    fn notes(&self, plan: &TreePlan, place: &str) -> Result<Vec<WrittenFile>> {
+    /// Give the directories their modes and times, and note every file as it is on the disk. The
+    /// kernel has written all of them back after that, and the clock has moved on, so they are
+    /// settled: only the daemon has written to them.
+    fn finish(&self, plan: &TreePlan, place: &str) -> Result<Vec<WrittenFile>> {
         let mut written = Vec::with_capacity(plan.files.len());
-        for file in &plan.files {
+        // What is in a directory comes before it, because its mode can close it to its owner.
+        for file in plan.files.iter().rev() {
             let path = format!("{place}/{}", file.path);
-            let seen = self.look_at(&path)?;
+            let seen = if file.inode.ftype == FType3::Dir {
+                let finished = self.finish_dir(&path, file);
+                Some(finished.map_err(|err| at("finish", &path, &err))?)
+            } else {
+                self.look_at(&path)?
+            };
             let seen = seen.filter(|seen| seen.state.kind == kind_of(file));
             let seen = seen.ok_or_else(|| SpaceError::Conflict {
                 reason: format!("'{path}' was changed while the local copy was written"),
@@ -361,12 +405,20 @@ impl Placing<'_> {
                 },
             });
         }
+        assert_eq!(written.len(), plan.files.len());
         let times: Vec<_> = written.iter().map(|file| file.noted.state.ctime).collect();
         let is_settled = write_back(self.disk, &times)?;
         for file in &mut written {
             file.noted.is_settled = is_settled;
         }
         Ok(written)
+    }
+
+    fn finish_dir(&self, path: &str, file: &StoredFile) -> std::io::Result<Seen> {
+        let dir = self.disk.dir(path)?;
+        set_time(&dir, file.inode.mtime_ns)?;
+        set_mode(&dir, file.inode.mode)?;
+        state_of(&dir)
     }
 
     /// Bring the finished tree to its path.
@@ -407,13 +459,16 @@ pub fn with_open_dir<T>(
     closed.map(|()| done)
 }
 
-/// Asks for the chunks of the next files, so that neighbours share a request.
+/// Asks for the chunks that are written next, so that neighbours share a request.
 struct Ahead<'p> {
     files: &'p [StoredFile],
-    /// First file whose chunks were not asked for.
+    /// First file whose chunks were not looked at.
     next: usize,
-    /// Number of the file, and how many of its chunks were asked for.
-    asked: VecDeque<(usize, usize)>,
+    /// Chunks of the files before that, which were not asked for: the number of the file, where
+    /// the chunk begins in it, and the chunk.
+    waiting: VecDeque<(usize, u64, Blake3Digest)>,
+    /// Where the chunks begin that were asked for and are not written yet.
+    asked: VecDeque<(usize, u64)>,
 }
 
 impl<'p> Ahead<'p> {
@@ -421,30 +476,38 @@ impl<'p> Ahead<'p> {
         Self {
             files: &plan.files,
             next: 0,
+            waiting: VecDeque::new(),
             asked: VecDeque::new(),
         }
     }
 
-    /// Ask for chunks until as many wait as may, when file `number` is about to be written.
-    fn fetch(&mut self, vfs: &SpaceVfs, number: usize) {
-        while self.asked.front().is_some_and(|(file, _)| *file < number) {
+    /// The chunks to ask for when the part at `at` is about to be written, which is the number of a
+    /// file and an offset. Afterwards as many are on their way as may be, or all that are left.
+    fn wanted(&mut self, at: (usize, u64)) -> Vec<Blake3Digest> {
+        while self.asked.front().is_some_and(|asked| *asked < at) {
             self.asked.pop_front();
         }
-        self.next = self.next.max(number);
-        let mut waiting: usize = self.asked.iter().map(|(_, chunks)| chunks).sum();
-        let mut wanted: Vec<Blake3Digest> = Vec::new();
-        while waiting < COPY_FETCHES_MAX && self.next < self.files.len() {
-            let mut chunks = self.files[self.next].chunks();
-            // The rest of a large file is fetched as it is written.
-            chunks.truncate(COPY_FETCHES_MAX - waiting);
-            waiting += chunks.len();
-            if !chunks.is_empty() {
-                self.asked.push_back((self.next, chunks.len()));
+        let mut wanted = Vec::new();
+        while self.asked.len() < COPY_FETCHES_MAX {
+            if let Some((file, begin, chunk)) = self.waiting.pop_front() {
+                self.asked.push_back((file, begin));
+                wanted.push(chunk);
+            } else if let Some(file) = self.files.get(self.next) {
+                let number = self.next;
+                let chunks = file.chunks().into_iter();
+                self.waiting
+                    .extend(chunks.map(|(begin, chunk)| (number, begin, chunk)));
+                self.next += 1;
+            } else {
+                break;
             }
-            wanted.extend(chunks);
-            self.next += 1;
         }
-        assert!(waiting <= COPY_FETCHES_MAX);
+        assert!(self.asked.len() <= COPY_FETCHES_MAX);
+        wanted
+    }
+
+    fn fetch(&mut self, vfs: &SpaceVfs, at: (usize, u64)) {
+        let mut wanted = self.wanted(at);
         let store = vfs.store();
         wanted.retain(|chunk| !store.has_cached_chunk(chunk));
         if !wanted.is_empty() {
@@ -458,6 +521,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::local_copy::reading::process_clock;
+    use space_core::{limits::CHUNK_MAX_BYTES, model::SpaceName};
+    use space_nfs::{ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
     #[test]
     fn a_copy_begins_with_at_most_a_million_files() {
@@ -473,5 +540,82 @@ mod tests {
                 assert!(err.to_string().contains("1000001 files"), "{err}");
             }
         }
+    }
+
+    fn open_store(dir: &std::path::Path) -> SpaceVfs {
+        let store = EncryptedLocalStore::open(&dir.join("store"), [7; 32], 1 << 20).unwrap();
+        SpaceVfs::new(
+            SpaceName::new("work").unwrap(),
+            Arc::new(store),
+            Arc::new(OfflineChunkHydrator),
+            ColdReadPolicy::default(),
+        )
+        .unwrap()
+    }
+
+    /// The last steps of copying in can fail when the tree is at its path already.
+    #[test]
+    fn a_tree_that_is_not_to_be_there_after_all_leaves_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = open_store(dir.path());
+        let root = dir.path().join("copy");
+        fs::create_dir_all(root.join(".kleya/new/ws")).unwrap();
+        for tree in ["ws/dev/d", "repo/.git"] {
+            fs::create_dir_all(root.join(tree)).unwrap();
+            fs::write(root.join(tree).join("x"), "x").unwrap();
+        }
+        for (path, mode) in [("ws/dev/d", 0o500), ("repo", 0o555), ("ws", 0o555)] {
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let placing = Placing {
+            vfs: &vfs,
+            disk: &Disk::open_root(&root).unwrap(),
+            tasks: runtime.handle(),
+            progress: &Progress::default(),
+            stop: &Stop::default(),
+            clock: &process_clock(),
+        };
+        let dev = DiskTree::Workspace(WorkspaceName::new("dev").unwrap());
+        for tree in [dev, DiskTree::Repository] {
+            vfs.set_disk_tree(&tree, Some(TreeState::New)).unwrap();
+            placing.take_back(&tree).unwrap();
+            assert!(!root.join(tree.path()).exists());
+            assert!(!root.join(".kleya/new").exists());
+            placing.create_dirs(&new_place(&tree)).unwrap();
+        }
+        assert!(vfs.disk_trees().unwrap().is_empty());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn as_many_chunks_as_may_be_are_on_their_way_also_in_a_large_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = open_store(dir.path());
+        let mut noise = vec![0; CHUNK_MAX_BYTES * COPY_FETCHES_MAX];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noise").finalize_xof().fill(&mut noise);
+        for (name, len) in [("a", 5_000), ("b", noise.len()), ("c", 5_000)] {
+            let built = space_core::merkle::build_file_entry(name, 0o644, 5, &noise[..len]);
+            let built = built.unwrap();
+            let manifest = built.manifest.map(|(_, chunks)| chunks);
+            let (path, size) = (format!("ws/dev/{name}"), len as u64);
+            vfs.seed_remote_file(&path, 0o644, size, built.entry.payload, manifest, false)
+                .unwrap();
+        }
+        let tree = DiskTree::Workspace(WorkspaceName::new("dev").unwrap());
+        let plan = TreePlan::new(&vfs, tree, &BTreeSet::new()).unwrap();
+        let mut parts = Vec::new();
+        for (number, file) in plan.files.iter().enumerate() {
+            parts.extend(file.chunks().into_iter().map(|(at, it)| (number, at, it)));
+        }
+        assert!(parts.len() > 2 * COPY_FETCHES_MAX);
+        let (mut ahead, mut asked) = (Ahead::new(&plan), Vec::new());
+        for (written, (number, at, _)) in parts.iter().enumerate() {
+            asked.extend(ahead.wanted((*number, *at)));
+            assert_eq!(asked.len(), parts.len().min(written + COPY_FETCHES_MAX));
+        }
+        let all: Vec<_> = parts.into_iter().map(|(_, _, chunk)| chunk).collect();
+        assert_eq!(asked, all);
     }
 }

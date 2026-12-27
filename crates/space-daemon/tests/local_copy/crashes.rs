@@ -220,8 +220,15 @@ fn copying_in_that_is_killed_at_any_step_shows_no_part() {
             Some(TreeState::New) | None => {}
             other => panic!("{step}: {other:?}"),
         }
+        let was_new = copy.state(&dev()) == Some(TreeState::New);
         drop(copy);
         open_store(dir);
+        if was_new && !is_there {
+            // What is left of it does not keep it from being copied in.
+            let mut copy = Copy::open(dir, &[REPOSITORY]);
+            copy.place(&dev()).unwrap();
+            assert!(copy.on_disk(&dev()) == before, "{step}");
+        }
     });
 }
 

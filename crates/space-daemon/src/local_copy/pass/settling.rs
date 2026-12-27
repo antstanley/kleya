@@ -65,7 +65,8 @@ impl Pass<'_> {
             let is_git_state = rules(&of.tree, &self.ignore).part(&listed.path) == Part::GitState;
             let has_changed = matches!(&file.is, OnDiskAs::File(it) if !it.is_unchanged());
             if is_git_state && has_changed {
-                // All of the state of Git goes into the store together.
+                // All of the state of Git goes into the store together, with the next pass.
+                self.paces.rereads_git = true;
                 continue;
             }
             file.noted.is_settled = true;

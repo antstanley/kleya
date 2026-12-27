@@ -171,10 +171,13 @@ pub fn create_root(record: &LocalCopyRecord) -> Result<Disk> {
     let path = &record.path;
     fs::create_dir_all(path)?;
     let disk = Disk::open_root(path)?;
-    let make = || -> io::Result<()> {
+    let mut made = Vec::new();
+    let mut create = || -> io::Result<()> {
         set_mode(disk.root(), ROOT_MODE | 0o200)?;
-        disk.create_dir(OWN_DIR)?;
-        disk.create_dir("ws")?;
+        for dir in [OWN_DIR, "ws"] {
+            disk.create_dir(dir)?;
+            made.push(dir);
+        }
         disk.set_dir_mode("ws", WORKSPACES_MODE)?;
         // Last, because the directory is a copy from then on.
         let mut id = disk.create_file(COPY_ID_FILE)?;
@@ -182,7 +185,18 @@ pub fn create_root(record: &LocalCopyRecord) -> Result<Disk> {
         id.sync_all()?;
         set_mode(disk.root(), ROOT_MODE)
     };
-    make().map_err(|err| at("create", &path.display().to_string(), &err))?;
+    if let Err(err) = create() {
+        // Whatever is left would make the next try fail, because the directory is not empty. What
+        // was there before stays.
+        drop(set_mode(disk.root(), ROOT_MODE | 0o200));
+        if made.contains(&OWN_DIR) {
+            drop(disk.delete_file(COPY_ID_FILE));
+        }
+        for dir in made {
+            drop(disk.delete_dir(dir));
+        }
+        return Err(at("create", &path.display().to_string(), &err));
+    }
     Disk::open(path, &record.copy_id)
 }
 
@@ -253,14 +267,15 @@ mod file_system {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::model::Blake3Digest;
 
+    #[cfg(target_os = "linux")]
     fn record(path: &Path) -> LocalCopyRecord {
-        let id = Blake3Digest::hash(b"a Space");
+        let id = space_core::model::Blake3Digest::hash(b"a Space");
         let space_id = serde_json::from_value(serde_json::json!(id.to_hex())).unwrap();
         LocalCopyRecord::new(space_id, path.to_path_buf()).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_record_is_read_as_it_was_written_and_a_damaged_one_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -286,6 +301,7 @@ mod tests {
         assert_eq!(LocalCopyRecord::read(dir.path()).unwrap(), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_copy_is_of_the_boot_in_which_it_was_made() {
         let mut record = record(Path::new("/somewhere"));
@@ -314,6 +330,24 @@ mod tests {
         assert!(file_system::is_volatile("", Path::new("/")));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_that_could_not_be_made_a_copy_is_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy");
+        // It has come after the place was checked.
+        fs::create_dir_all(path.join("ws")).unwrap();
+        fs::write(path.join("ws/x"), "x").unwrap();
+        let record = record(&path);
+        assert!(create_root(&record).is_err());
+        let names = fs::read_dir(&path).unwrap();
+        let names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
+        assert_eq!(names, ["ws"]);
+        assert!(path.join("ws/x").exists());
+        fs::remove_dir_all(path.join("ws")).unwrap();
+        create_root(&record).unwrap();
+    }
+
     #[test]
     fn only_an_empty_directory_of_this_user_becomes_a_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -322,6 +356,7 @@ mod tests {
             (dir.path().join("full"), "not empty"),
             (dir.path().join("file"), "no directory"),
             (dir.path().join("link"), "no directory"),
+            #[cfg(target_os = "linux")]
             (PathBuf::from("/dev/shm/x"), "file system"),
         ] {
             fs::create_dir_all(dir.path().join("full/x")).unwrap();

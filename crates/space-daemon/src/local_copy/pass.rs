@@ -100,6 +100,8 @@ struct TreePass {
     first: Comparison,
     /// Files of the first listing that could not be stored.
     left: Vec<Change>,
+    /// Those that could not even be read, and why.
+    unread: Vec<(Change, CopyProblemReason)>,
     second: Comparison,
     /// Files that the store lacks after the second listing.
     unstored: Vec<Change>,
@@ -235,6 +237,7 @@ impl<'c> Pass<'c> {
                 noted,
                 first: Comparison::default(),
                 left: Vec::new(),
+                unread: Vec::new(),
                 second: Comparison::default(),
                 unstored: Vec::new(),
             });
@@ -290,12 +293,13 @@ impl<'c> Pass<'c> {
             place: &tree.place,
             rules: rules(&tree.tree, &self.ignore),
         };
-        let (vfs, purpose) = (self.vfs, self.purpose);
+        let (vfs, purpose, stop) = (self.vfs, self.purpose, self.stop);
         let paces = &mut *self.paces;
         let mut reader = Reader {
             vfs,
             walk,
             purpose,
+            stop,
             paces,
         };
         reader.read(change)
@@ -455,6 +459,7 @@ impl<'c> Pass<'c> {
                 of.first
                     .keep(rules(&of.tree, &self.ignore), change, *reason);
             }
+            of.unread = stored.unstorable;
             of.left = stored.unstored;
         }
         Ok(if lists_again {

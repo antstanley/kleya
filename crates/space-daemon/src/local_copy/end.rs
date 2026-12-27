@@ -19,7 +19,7 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{crash_point, DiskTree, SpaceVfs};
-use std::{ffi::CString, io, os::fd::OwnedFd};
+use std::{ffi::CString, fs::File, io, os::fd::OwnedFd};
 
 /// What its owner needs to delete what is in a directory.
 const OWNER_ALL: u32 = 0o700;
@@ -35,6 +35,9 @@ pub fn ended_place(tree: &DiskTree) -> String {
 enum Fate {
     /// Delete it. If it is a directory, only once nothing is left in it.
     Delete,
+    /// Delete the file if the store has its content. Its times do not say that, because a program
+    /// can write to it without changing them.
+    Compare,
     /// Look at what is in the directory, but leave the directory itself.
     KeepDir,
     /// Leave it, with all that is in it.
@@ -69,6 +72,8 @@ struct Deleting<'a> {
     disk: &'a Disk,
     /// Decides about a file by its path below that directory.
     judge: &'a dyn Fn(&str, &Seen) -> Fate,
+    /// Whether the store has the content of an open file at a path.
+    is_stored: &'a dyn Fn(&str, &Seen, File) -> bool,
     /// Paths of what is left, below that directory.
     kept: Vec<String>,
 }
@@ -92,7 +97,8 @@ fn names_in(dir: &OwnedFd) -> io::Result<Vec<CString>> {
 impl Deleting<'_> {
     /// Delete what may be deleted below the open directory `dir`.
     fn run(&mut self, dir: OwnedFd, path: &str) -> Result<()> {
-        let first = Self::open(dir, c".".to_owned(), path.to_owned(), Fate::KeepDir)?;
+        let name = c".".to_owned();
+        let first = Self::open(dir, name, path.to_owned(), (Fate::KeepDir, None))?;
         let mut open = vec![first];
         while let Some(mut current) = open.pop() {
             if let Some(name) = current.names.pop() {
@@ -109,7 +115,13 @@ impl Deleting<'_> {
         Ok(())
     }
 
-    fn open(dir: OwnedFd, name: CString, path: String, fate: Fate) -> Result<Open> {
+    /// `was` is the mode of the directory if the daemon has changed it already.
+    fn open(
+        dir: OwnedFd,
+        name: CString,
+        path: String,
+        (fate, was): (Fate, Option<u32>),
+    ) -> Result<Open> {
         let state = state_of(&dir).map_err(|err| fail(&path, &err))?.state;
         let is_closed = state.mode & OWNER_ALL != OWNER_ALL;
         if is_closed {
@@ -121,7 +133,7 @@ impl Deleting<'_> {
             name,
             path,
             names,
-            mode: is_closed.then_some(state.mode),
+            mode: was.or(is_closed.then_some(state.mode)),
             fate,
             has_kept: false,
         })
@@ -148,20 +160,28 @@ impl Deleting<'_> {
         } else {
             Fate::Keep
         };
-        if fate == Fate::Keep {
+        let is_changed = || !self.has_stored_content(above, name, (&path, &seen));
+        if fate == Fate::Keep || fate == Fate::Compare && is_changed() {
             self.kept.push(path);
             return Ok(Outcome::Kept);
         }
         if seen.state.kind != DiskKind::Dir {
-            assert_eq!(fate, Fate::Delete);
+            assert!(matches!(fate, Fate::Delete | Fate::Compare));
             return match unlinkat(&above.dir, name.as_c_str(), UnlinkatFlags::NoRemoveDir) {
                 Ok(()) | Err(Errno::ENOENT) => Ok(Outcome::Gone),
                 Err(err) => Err(fail(&path, &err.into())),
             };
         }
-        match self.disk.dir_at(&above.dir, name) {
-            Ok(dir) => {
-                let opened = Self::open(dir, name.clone(), path, fate)?;
+        let opened = match self.disk.dir_at(&above.dir, name) {
+            Err(err) if is_forbidden(&err) => {
+                let unlocked = self.disk.unlock_dir_at(&above.dir, name);
+                unlocked.map(|(dir, mode)| (dir, Some(mode)))
+            }
+            opened => opened.map(|dir| (dir, None)),
+        };
+        match opened {
+            Ok((dir, was)) => {
+                let opened = Self::open(dir, name.clone(), path, (fate, was))?;
                 Ok(Outcome::Opened(opened))
             }
             Err(err) if is_forbidden(&err) || is_replaced(&err) => {
@@ -170,6 +190,21 @@ impl Deleting<'_> {
             }
             Err(err) => Err(fail(&path, &err)),
         }
+    }
+
+    /// Whether the store has the file as it is, which was `seen` so and must still be so once its
+    /// content was compared.
+    fn has_stored_content(
+        &self,
+        above: &Open,
+        name: &CString,
+        (path, seen): (&str, &Seen),
+    ) -> bool {
+        let is_as_seen = |now: &Seen| now.state == seen.state;
+        let opened = self.disk.open_file_at(&above.dir, name);
+        let is_stored = opened.is_ok_and(|file| (self.is_stored)(path, seen, file));
+        let now = state_at(&above.dir, name);
+        is_stored && now.is_ok_and(|now| now.as_ref().is_some_and(is_as_seen))
     }
 
     /// Delete a directory that has been emptied. Returns whether it, or something in it, stays.
@@ -203,6 +238,7 @@ pub fn delete_all(disk: &Disk, path: &str) -> Result<()> {
     let mut deleting = Deleting {
         disk,
         judge: &|_, _| Fate::Delete,
+        is_stored: &|_, _, _| false,
         kept: Vec::new(),
     };
     deleting.run(dir, "")?;
@@ -226,9 +262,12 @@ fn fate(rules: TreeRules<'_>, noted: &NotedFiles, path: &str, seen: &Seen) -> Fa
         Part::Skipped | Part::Daemon => Fate::Delete,
         Part::Foreign(_) => Fate::Keep,
         Part::File | Part::Object | Part::GitState => {
-            let noted = noted.get(path).map(|noted| noted.state);
-            let is_stored = noted.is_some_and(|noted| !noted.differs_from(&seen.state));
-            if is_stored || seen.state.kind == DiskKind::Special {
+            let noted = noted.get(path);
+            let is_as_noted = noted.is_some_and(|it| !it.state.differs_from(&seen.state));
+            let is_settled = noted.is_some_and(|noted| noted.is_settled);
+            if is_as_noted && seen.state.kind == DiskKind::File && !is_settled {
+                Fate::Compare
+            } else if is_as_noted || seen.state.kind == DiskKind::Special {
                 Fate::Delete
             } else if is_dir {
                 Fate::KeepDir
@@ -237,6 +276,21 @@ fn fate(rules: TreeRules<'_>, noted: &NotedFiles, path: &str, seen: &Seen) -> Fa
             }
         }
     }
+}
+
+/// Whether the store has the content of `file`, which is at `path` in `tree`. If that cannot be
+/// said, it has not.
+fn has_content(
+    vfs: &SpaceVfs,
+    tree: &DiskTree,
+    path: &str,
+    (seen, mut file): (&Seen, File),
+) -> bool {
+    let compared = vfs.has_content(tree, path, seen.state.size, &mut file);
+    compared.unwrap_or_else(|error| {
+        tracing::warn!(%error, path, "a file could not be compared with the store and stays");
+        false
+    })
 }
 
 const fn is_repository(rules: TreeRules<'_>) -> bool {
@@ -269,12 +323,19 @@ pub fn end_tree(
     place: &str,
 ) -> Result<Vec<CopyProblem>> {
     let ended = ended_place(tree);
-    if vfs.disk_trees()?.get(tree) != Some(&TreeState::Ended) {
+    let has_ended = vfs.disk_trees()?.get(tree) == Some(&TreeState::Ended);
+    if !has_ended {
         vfs.set_disk_tree(tree, Some(TreeState::Ended))?;
         crash_point();
     }
     let is_moved = disk.state(&ended).map_err(|err| fail(&ended, &err))?;
     if is_moved.is_none() {
+        let is_there = disk.state(place).map_err(|err| fail(place, &err))?;
+        if has_ended && is_there.is_none() {
+            // Nothing is left of it, and only the state was not removed.
+            vfs.set_disk_tree(tree, None)?;
+            return Ok(Vec::new());
+        }
         hide(disk, place, &ended)?;
         crash_point();
     }
@@ -283,6 +344,7 @@ pub fn end_tree(
     let mut deleting = Deleting {
         disk,
         judge: &|path, seen| fate(rules, &noted, path, seen),
+        is_stored: &|path, seen, file| has_content(vfs, tree, path, (seen, file)),
         kept: Vec::new(),
     };
     let dir = disk.dir(&ended).map_err(|err| fail(&ended, &err))?;
@@ -331,6 +393,7 @@ pub fn end_worktree(
     let mut deleting = Deleting {
         disk,
         judge: &|path, seen| fate(TreeRules::Repository, &noted, path, seen),
+        is_stored: &|path, seen, file| has_content(vfs, &DiskTree::Repository, path, (seen, file)),
         kept: Vec::new(),
     };
     deleting.run(dir, &worktree)?;

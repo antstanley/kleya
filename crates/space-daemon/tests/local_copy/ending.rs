@@ -1,6 +1,9 @@
 //! The end of a copy, and of one workspace of it.
 
-use super::local_copy_support::{dev, disk_dir, Copy, Stored};
+use super::{
+    changes::Mapped,
+    local_copy_support::{dev, disk_dir, Copy, Stored},
+};
 use space_core::local_copy::TreeState;
 use space_daemon::local_copy::end::delete_all;
 use space_nfs::DiskTree;
@@ -9,7 +12,7 @@ use std::{
     fs::{self, File},
     os::unix::{
         ffi::OsStrExt,
-        fs::{symlink, PermissionsExt},
+        fs::{symlink, MetadataExt, PermissionsExt},
         io::AsRawFd,
         net::UnixListener,
     },
@@ -109,10 +112,7 @@ fn everything_of_a_copy_can_be_given_up_and_nothing_else() {
     fs::write(outside.join("x"), "x").unwrap();
     symlink(&outside, copy.at("ws/dev/link")).unwrap();
     fs::set_permissions(copy.at("ws/dev/a"), fs::Permissions::from_mode(0o000)).unwrap();
-    // Nobody can look into it, so nobody can say that it is empty.
     let disk = copy.disk();
-    assert!(delete_all(&disk, "ws").is_err());
-    fs::set_permissions(copy.at("ws/dev/a"), fs::Permissions::from_mode(0o500)).unwrap();
     space_daemon::local_copy::place::with_open_dir(&disk, "", || {
         delete_all(&disk, "ws").unwrap();
         Ok(())
@@ -120,6 +120,51 @@ fn everything_of_a_copy_can_be_given_up_and_nothing_else() {
     .unwrap();
     assert!(!copy.at("ws").exists() && outside.join("x").exists());
     copy.trees.clear();
+}
+
+/// Whether a write after the last pass that no time shows kept the file from being deleted. If
+/// another write-back has made it show, this proves nothing.
+fn a_hidden_write_keeps_its_file() -> bool {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    copy.write("ws/dev/a", "0bc");
+    copy.write("ws/dev/b", "same");
+    let mut program = Mapped::new(&copy.at("ws/dev/a"));
+    program.write('1');
+    copy.settled_pass();
+    let changed_at = |path: &str| {
+        let found = fs::metadata(copy.at(path)).unwrap();
+        (found.ctime(), found.ctime_nsec())
+    };
+    let before = changed_at("ws/dev/a");
+    program.write('2');
+    let is_hidden = changed_at("ws/dev/a") == before;
+    let place = ".kleya/ended/ws/dev/a";
+    assert_eq!(copy.end(&dev()), [place]);
+    assert_eq!(fs::read(copy.at(place)).unwrap(), b"2bc");
+    is_hidden
+}
+
+#[test]
+fn a_write_after_the_last_pass_that_no_time_shows_keeps_its_file() {
+    let mut attempts = 0..50;
+    assert!(attempts.any(|_| a_hidden_write_keeps_its_file()));
+}
+
+#[test]
+fn an_end_that_had_only_its_state_left_to_remove_can_be_repeated() {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    copy.settled_pass();
+    copy.write("ws/dev/a", "not stored");
+    let kept = ".kleya/ended/ws/dev/a";
+    assert_eq!(copy.end(&dev()), [kept]);
+    // As after a crash between the last file and the state.
+    fs::remove_dir_all(copy.at(".kleya/ended/ws/dev")).unwrap();
+    copy.trees.insert(dev(), "ws/dev".into());
+    assert_eq!(copy.end(&dev()), [""; 0]);
+    assert_eq!(copy.state(&dev()), None);
+    copy.place(&dev()).unwrap();
 }
 
 #[test]

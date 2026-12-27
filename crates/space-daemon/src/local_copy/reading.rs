@@ -3,6 +3,7 @@
 use super::{
     disk::{is_forbidden, is_replaced, state_of},
     listing::Walk,
+    pass::Stop,
 };
 use blake3::Hasher;
 use space_core::{
@@ -46,13 +47,20 @@ struct Pace {
 pub struct Paces {
     clock: Clock,
     files: BTreeMap<(DiskTree, String), Pace>,
+    /// Whether a write to the state of Git was found that no time shows, so that the next pass has
+    /// to read all of that which is not settled.
+    pub(super) rereads_git: bool,
 }
 
 impl Paces {
     /// Nothing has been read yet.
     pub fn new(clock: Clock) -> Self {
         let files = BTreeMap::new();
-        Self { clock, files }
+        Self {
+            clock,
+            files,
+            rereads_git: false,
+        }
     }
 
     /// Forget files that may be read again, unless one that does not keep still was read lately.
@@ -95,14 +103,23 @@ pub enum Reading<'v> {
 }
 
 /// Counts and hashes what is read, and tells errors of the disk from those of the store.
-struct Source {
+struct Source<'s> {
     file: File,
+    stop: &'s Stop,
+    clock: &'s Clock,
+    /// Why nothing more is read, if it is time to end.
+    stopped: Option<SpaceError>,
     hasher: Hasher,
     error: Option<io::ErrorKind>,
 }
 
-impl Read for Source {
+impl Read for Source<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // A large file takes long.
+        if let Err(err) = self.stop.check((self.clock)()) {
+            self.stopped = Some(err);
+            return Err(io::Error::other("the pass has to end"));
+        }
         let read = self.file.read(buf);
         match &read {
             Ok(count) => drop(self.hasher.update(&buf[..*count])),
@@ -113,7 +130,7 @@ impl Read for Source {
     }
 }
 
-impl Seek for Source {
+impl Seek for Source<'_> {
     /// Only back to the beginning, from where the content is hashed once more.
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         if to != SeekFrom::Start(0) {
@@ -132,6 +149,8 @@ pub struct Reader<'a, 'v> {
     pub walk: Walk<'a>,
     /// Who waits.
     pub purpose: PassPurpose,
+    /// When to end.
+    pub stop: &'a Stop,
     /// What earlier passes have seen.
     pub paces: &'a mut Paces,
 }
@@ -190,6 +209,7 @@ impl<'v> Reader<'_, 'v> {
             let after = match self.walk.disk.state(&self.place(listed)) {
                 Ok(Some(after)) => after.state,
                 Ok(None) => break Reading::Gone,
+                Err(err) if is_own(&err) => return Err(err.into()),
                 Err(err) => break failed(&err),
             };
             let now = self.paces.now();
@@ -272,11 +292,18 @@ impl<'v> Reader<'_, 'v> {
         let before = state_of(&file)?.state;
         let mut source = Source {
             file,
+            stop: self.stop,
+            clock: &self.paces.clock,
+            stopped: None,
             hasher: Hasher::new(),
             error: None,
         };
         let (tree, path) = (self.walk.tree, &listed.path);
-        match self.vfs.read_from_disk(tree, path, &before, &mut source) {
+        let read = self.vfs.read_from_disk(tree, path, &before, &mut source);
+        if let Some(stopped) = source.stopped {
+            return Err(stopped);
+        }
+        match read {
             Ok(content) => Ok(Attempt::Read {
                 before,
                 is: OnDiskAs::File(content),

@@ -8,7 +8,8 @@ use crate::local_copy::{
 };
 use space_core::{
     local_copy::{
-        compare, git_state_change, Change, CopyProblemReason, DiskKind, Found, Part, StepEnd,
+        compare, git_state_change, Change, CopyProblemReason, DiskKind, Found, Part, PassPurpose,
+        StepEnd,
     },
     model::Blake3Digest,
     Result,
@@ -36,7 +37,12 @@ impl Pass<'_> {
             return Ok(StepEnd::Done);
         };
         let whole = self.walk(tree).git_state(&self.held)?;
-        let change = git_state_change(&self.trees[tree].noted, &whole.found, self.purpose)?;
+        let purpose = if self.paces.rereads_git {
+            PassPurpose::Awaited
+        } else {
+            self.purpose
+        };
+        let change = git_state_change(&self.trees[tree].noted, &whole.found, purpose)?;
         let mut reading = GitReading {
             whole,
             files: BTreeMap::new(),
@@ -130,6 +136,7 @@ impl Pass<'_> {
             batch.store(file);
         }
         self.take_over(tree, batch)?;
+        self.paces.rereads_git = false;
         self.git = Some(git);
         Ok(StepEnd::Done)
     }
