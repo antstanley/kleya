@@ -200,6 +200,22 @@ pub enum CredsCommand {
         /// Name of the secret
         name: String,
     },
+    /// Send stored secrets without a question to Nodes that this machine launches, for some hours
+    ///
+    /// Asks at the terminal, and no option answers that. Covers the Nodes that this machine has
+    /// launched already too, but none that was enrolled by hand. Any program that runs as you on
+    /// this machine can use the approval.
+    Approve {
+        /// Names of the stored secrets
+        #[arg(required_unless_present = "end")]
+        names: Vec<String>,
+        /// Hours until Kleya asks again, 1 to 168 [default: 12]
+        #[arg(long, value_name = "HOURS")]
+        hours: Option<u64>,
+        /// End the approvals of these secrets, or all without a name. Nodes keep what they got
+        #[arg(long, conflicts_with = "hours")]
+        end: bool,
+    },
     /// List the stored secrets and the Nodes that got one, without any value
     Status {
         /// Only this secret, also if it is not stored any more
@@ -767,19 +783,59 @@ pub struct SpaceInitArgs {
     /// Default commit author email
     #[arg(long)]
     pub author_email: Option<String>,
-    /// The file of the global `--config`, for the commands that messages print.
-    #[arg(skip)]
-    pub config_file: Option<String>,
 }
 
 impl SpaceCommand {
-    /// Tell a command that prints other commands which `--config` the user gave.
+    /// The Space that the command is about, if a daemon of this host could know it.
     #[must_use]
-    pub fn with_config_file(mut self, config_file: Option<String>) -> Self {
-        if let Self::Init(args) = &mut self {
-            args.config_file = config_file;
+    pub fn space(&self) -> Option<&str> {
+        match self {
+            Self::Init(_) | Self::SignCommit(_) => None,
+            Self::Mount { name, .. }
+            | Self::Unmount { name, .. }
+            | Self::Status { name, .. }
+            | Self::Attach { name, .. }
+            | Self::VerifyCommit { name, .. }
+            | Self::Exec { name, .. }
+            | Self::Gc { name, .. }
+            | Self::Recover { name, .. }
+            | Self::Members { name, .. }
+            | Self::Revoke { name, .. }
+            | Self::RotateKeys { name, .. }
+            | Self::Store {
+                action: SpaceStoreCommand::Move { name, .. },
+            } => Some(name),
+            Self::Ws { action } => match action {
+                SpaceWsCommand::Attach { name, .. }
+                | SpaceWsCommand::Flush { name, .. }
+                | SpaceWsCommand::Release { name, .. }
+                | SpaceWsCommand::List { name, .. } => Some(name),
+            },
+            Self::Quarantine { action } => match action {
+                SpaceQuarantineCommand::List { name, .. }
+                | SpaceQuarantineCommand::Restore { name, .. }
+                | SpaceQuarantineCommand::Delete { name, .. } => Some(name),
+            },
+            Self::Scratch { action } => match action {
+                SpaceScratchCommand::Path { name } | SpaceScratchCommand::Clean { name, .. } => {
+                    Some(name)
+                }
+            },
+            Self::Artifact { action } => match action {
+                SpaceArtifactCommand::Publish { name, .. }
+                | SpaceArtifactCommand::List { name, .. }
+                | SpaceArtifactCommand::Get { name, .. } => Some(name),
+            },
+            Self::Creds { action } => match action {
+                SpaceCredsCommand::Sync(args) => Some(&args.name),
+                SpaceCredsCommand::Revoke { name, .. } => Some(name),
+            },
+            Self::Daemon { action } => match action {
+                SpaceDaemonCommand::Status { name } | SpaceDaemonCommand::Stop { name, .. } => {
+                    Some(name)
+                }
+            },
         }
-        self
     }
 }
 
@@ -946,6 +1002,9 @@ pub enum SpaceCommand {
         /// Keep this variable of the caller, also if the Space has one of that name; repeatable
         #[arg(long = "own-variable", value_name = "VARIABLE", hide = true)]
         own_variables: Vec<String>,
+        /// Keep packages and build files in the mount, as pnpm, uv and Cargo do without Kleya
+        #[arg(long)]
+        no_host_files: bool,
         /// Executable and literal arguments [default: your login shell]
         #[arg(last = true)]
         argv: Vec<String>,

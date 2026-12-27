@@ -23,7 +23,10 @@ use nfs_client::{
     volume::{Volume, VOLUME_BYTES},
 };
 use rustix::process::{kill_process, Pid, Signal};
-use space_core::model::{SpaceId, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName};
+use space_core::{
+    artifacts::STAGED_ARTIFACT_PREFIX,
+    model::{SpaceId, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName},
+};
 use space_nfs::{mount_space, MountRequest, NfsEndpoint, NfsServer, NfsServerHandle, SpaceVfs};
 use std::{
     fs::{self, File},
@@ -322,7 +325,9 @@ async fn an_interrupted_publish_leaves_the_earlier_version_and_no_other_file() {
     let child = host.command(&["publish", "demo", &endless, "--key", "key"]);
     let child = { child }.spawn().unwrap();
     let started = Instant::now();
-    while host.names("artifacts").await.len() < 2 {
+    // macOS adds files of its own, so their number does not say that the copy has begun.
+    let is_begun = |name: &String| name.starts_with(STAGED_ARTIFACT_PREFIX);
+    while !host.names("artifacts").await.iter().any(is_begun) {
         assert!(started.elapsed() < START_LIMIT, "it does not begin");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

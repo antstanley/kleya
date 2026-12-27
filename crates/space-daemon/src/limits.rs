@@ -132,6 +132,12 @@ pub const CONTROL_LOG_MAX: usize = 1_024;
 pub const KLEYAD_FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Wait for the answer to a registration that is under way when the daemon leaves `kleyad`.
 pub const REGISTRATION_END_TIMEOUT: Duration = Duration::from_secs(1);
+/// Longest wait of an attach for the registration under its route key. A registration that is
+/// refused, because `kleyad` still removes the last one, is repeated within `BUS_RECONNECT_MIN`.
+pub const REGISTRATION_AGAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const _: () = assert!(REGISTRATION_AGAIN_TIMEOUT.as_millis() > 4 * BUS_RECONNECT_MIN.as_millis());
+/// Pause between two looks at whether the registration is there.
+pub const REGISTRATION_POLL: Duration = Duration::from_millis(10);
 // The end of the registration is still sent after it.
 const _: () = assert!(REGISTRATION_END_TIMEOUT.as_millis() < KLEYAD_FAREWELL_TIMEOUT.as_millis());
 

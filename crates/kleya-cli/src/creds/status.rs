@@ -2,9 +2,10 @@
 
 use super::{
     deliveries::{self, SecretDelivery},
-    hint_at_other_sources, utc_minutes, SecretFingerprint, SecretInfo, SecretStore,
+    hint_at_other_sources, utc_minutes, SecretApproval, SecretFingerprint, SecretInfo, SecretStore,
+    Standing,
 };
-use crate::{envelope::print_json_data, output};
+use crate::{envelope::print_json_data, output, session};
 use kleya_core::{
     model::primitives::SecretName, secrets::SecretVariable, Error, ParsedConfig, Result,
 };
@@ -18,8 +19,14 @@ struct SecretStatus {
     name: SecretName,
     variable: SecretVariable,
     fingerprint: SecretFingerprint,
-    /// `null`: nothing is sent without a question.
-    approval: (),
+    /// `null` if none is in force, and nothing is sent without a question.
+    approval: Option<ApprovalStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct ApprovalStatus {
+    /// Unix time.
+    expires: u64,
 }
 
 /// Data of `kleya creds status --json`.
@@ -31,13 +38,18 @@ struct CredsStatus {
     deliveries: Vec<SecretDelivery>,
 }
 
-impl From<SecretInfo> for SecretStatus {
-    fn from(info: SecretInfo) -> Self {
+impl SecretStatus {
+    fn new(info: SecretInfo, approval: Option<&SecretApproval>, now: u64) -> Self {
+        let approval = approval.filter(|approval| {
+            approval.standing(Some(&info.fingerprint), now) == Standing::InForce
+        });
         Self {
             name: info.name,
             variable: info.variable,
             fingerprint: info.fingerprint,
-            approval: (),
+            approval: approval.map(|approval| ApprovalStatus {
+                expires: approval.expires,
+            }),
         }
     }
 }
@@ -72,11 +84,13 @@ fn read(store: &SecretStore, only: Option<&SecretName>) -> Result<(CredsStatus, 
         None => store.list()?,
     };
     for info in infos {
-        match info {
-            Ok(info) => secrets.push(info.into()),
-            Err(Error::ConfigInvalid { reason }) => problems.push(reason),
-            Err(other) => return Err(other),
-        }
+        let Some(info) = usable(info, &mut problems)? else {
+            continue;
+        };
+        let approval = usable(store.approval(&info.name), &mut problems)?.flatten();
+        // After the file, so that this is not earlier than an approval that has just been given.
+        let now = session::now_unix()?;
+        secrets.push(SecretStatus::new(info, approval.as_ref(), now));
     }
     let mut list = deliveries::read(store.root())?;
     list.entries
@@ -90,16 +104,26 @@ fn read(store: &SecretStore, only: Option<&SecretName>) -> Result<(CredsStatus, 
     Ok((status, problems))
 }
 
+/// What was read, or `None` for a file that is not used, whose reason goes to `problems`.
+fn usable<T>(read: Result<T>, problems: &mut Vec<String>) -> Result<Option<T>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(Error::ConfigInvalid { reason }) => {
+            problems.push(reason);
+            Ok(None)
+        }
+        Err(other) => Err(other),
+    }
+}
+
 fn print(status: &CredsStatus) -> Result<()> {
     for secret in &status.secrets {
         let (name, variable) = (&secret.name, &secret.variable);
-        output::row(&[
-            &"secret",
-            name,
-            variable,
-            &secret.fingerprint,
-            &"not approved",
-        ])?;
+        let approval = secret.approval.map_or_else(
+            || "not approved".to_owned(),
+            |approval| format!("approved until {}", utc_minutes(approval.expires)),
+        );
+        output::row(&[&"secret", name, variable, &secret.fingerprint, &approval])?;
     }
     for sent in &status.deliveries {
         let consent = if sent.approved { "approved" } else { "asked" };

@@ -6,7 +6,7 @@ use super::{
     stored::{files_with, holds, wait_until, Log, Setting, INTERRUPT_MAX, MARKER},
     *,
 };
-use std::{os::unix::fs::PermissionsExt as _, time::Instant};
+use std::time::Instant;
 
 const SHOW: &str = "echo \"<$NPM_TOKEN>\"";
 const SHELL: [&str; 4] = ["--", "/bin/sh", "-c", SHOW];
@@ -17,19 +17,19 @@ fn exec() -> Vec<&'static str> {
 }
 
 /// Answer the question of `args`, and return stdout and all that the terminal showed.
-async fn agree(setting: &Setting, args: &[&str], what: &str) -> (i32, String, String) {
+pub(super) async fn agree(setting: &Setting, args: &[&str], what: &str) -> (i32, String, String) {
     let mut command = setting.on_terminal(args);
     command.wait_for(&question(what)).await;
     command.enter("y\n");
     command.end().await
 }
 
-fn question(what: &str) -> String {
+pub(super) fn question(what: &str) -> String {
     format!("Send them to node 'studio' (studio) for {what}? [y/N] ")
 }
 
 /// Machine settings with an adapter that runs a program and prints its first line.
-fn with_adapter() -> String {
+pub(super) fn with_adapter() -> String {
     let adapter = serde_json::json!({"name": "t", "launch": ["/usr/bin/env"], "result": "line"});
     serde_json::json!({"version": 1, "terminal": adapter, "env": {"NPM_TOKEN": "machine"}})
         .to_string()
@@ -141,9 +141,9 @@ async fn without_consent_no_program_starts() {
     let touch = ["--", "/usr/bin/touch", started.to_str().unwrap()];
     let both = [&EXEC[..], &["--preset", "docs"], &touch].concat();
     let out = setting.kleya(&both).await.exits(10);
-    assert!(out.stderr.contains("nobody can be asked"), "{out:?}");
-    let words = "nothing was sent to node 'studio' (studio): npm (";
-    assert!(out.stderr.contains(words), "{out:?}");
+    let words = "was not sent to node 'studio' (studio): the Node was enrolled by hand";
+    assert_eq!(out.stderr.matches(words).count(), 2, "{out:?}");
+    assert!(out.stderr.contains("No program was started"), "{out:?}");
 
     // One question for both.
     let mut declined = setting.on_terminal(&both);

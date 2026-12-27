@@ -122,7 +122,7 @@ pub(super) async fn run_recover_check(
     name: &str,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     let build = |owner: &Owner, current| Ok(check_request(owner, current));
     let report = into_report(owner.ask(build, cancel).await?)?;
     print_report(&report)
@@ -134,7 +134,7 @@ pub(super) async fn run_recover_copied(
     name: &str,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     // The operator agrees to what the report shows, so a report of an earlier generation, which a
     // newer access record overtakes, is shown again.
     for _ in 0..ACCESS_ATTEMPTS_MAX {
@@ -236,7 +236,7 @@ pub(super) async fn run_recover_lease(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let workspace = parse_ws_name(ws)?;
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     for _ in 0..ACCESS_ATTEMPTS_MAX {
         let repaired = repair_lease(&mut owner, name, &workspace, options, cancel).await?;
         if let Some(code) = repaired {

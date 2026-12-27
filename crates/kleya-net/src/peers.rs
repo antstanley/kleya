@@ -1,9 +1,12 @@
 //! What each connected peer is to this host: the roles of authenticated `kleya/core/1` sessions,
 //! the open capability sessions, and the endpoints of revoked Nodes.
 
-use crate::dials::{Attempt, Place};
+use crate::{
+    dials::{Attempt, Place},
+    router::Registration,
+};
 use iroh::{endpoint::Connection, EndpointId};
-use kleya_core::{Blake3Digest, CapabilityName};
+use kleya_core::Blake3Digest;
 use kleya_ipc::CapabilityAuthPolicy;
 use std::{
     collections::{HashMap, HashSet},
@@ -33,7 +36,7 @@ pub(crate) struct ActiveSession {
     pub(crate) conn: Connection,
     pub(crate) pending_outbound_route_key: Option<[u8; 32]>,
     pub(crate) next_stream_id: u64,
-    pub(crate) owner_capability: Option<(CapabilityName, String)>,
+    pub(crate) owner_registration: Option<Registration>,
     pub(crate) owner_cli_client_id: Option<u64>,
     /// Set until the capability reports that it has authenticated the peer. The receive limits
     /// are raised when this is taken.

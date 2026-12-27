@@ -24,7 +24,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Library (local)** | `kleya library check` | No | None |
 | **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
-| **Stored secrets** | `kleya creds store\|remove\|status` | No | None |
+| **Stored secrets** | `kleya creds store\|remove\|approve\|status` | No | None |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |
 
 ---
@@ -114,6 +114,8 @@ The fourth column of a `space` line is the time for which the host still has acc
 The text of each names the command that helps, if there is one. Only a Node that did not answer may be gone, so only then the line names `kleya terminate`, which finds that out from the provider. For a Node that was enrolled by hand it names `kleya node revoke`, and says that it cannot be undone. An access that a daemon no longer has may also have been revoked on purpose, and the line says so. For a Space that a Node has without a mount, the command to renew the access has `--no-mount`. For one that a host has as a local copy, it has `--copy`. If files of a copy are `left` and there is no access, one attach goes on with them and with the kept store, so the line about them stands for those about the access and the store. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../../core/specs/04-supervision-and-updates.md). So is a `kleyad` of another build that `kleya status` finds on the Node that it runs on, because the commands there are not refused.
 
 **A bucket that is silent.** `kleya-spaced` looks at its bucket every `SHARED_POLL_SECONDS` (30), with or without a mount and also if there is nothing to store. `last_applied_at` of the shared data is the time at which it last succeeded, or the begin of the grant if it never did. On a host with a mount that may only contribute, it is [the earlier of two times](../../spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping), so that a failure of one half shows. While an expired login or a broken network stops this, `state` stays `clean` until there is something to store. That is why the age of `last_applied_at` decides, and not `state`. Without an error the reason is not known, for example just after a laptop has woken up, and the line is an `unknown` one. A pass that is `publishing` is given its time, but after `STATUS_PUBLISHING_SECONDS_MAX` (3,600) the line is an `unknown` one, because a bucket that takes a request and never answers looks the same.
+
+The line has the [reason that the daemon names](../../spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping), and for this host the command that renews an expired login. For a Node, whose text is a claim, it has only the kind of the reason, and says how to give the Node access again.
 
 **A clock that is wrong.** The time left is counted by the clock of this host, which has signed the grants that it gave. A grant or a contact with the bucket that begins more than `RECORD_TIME_SKEW_SECONDS` (300) in the future is an `unknown` line that names the clock, and not a Space that is well.
 

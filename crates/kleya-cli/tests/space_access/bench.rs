@@ -3,6 +3,7 @@
 //! test can so end the worker, or change the bucket, at any request.
 
 use super::{kill_group, Signal};
+use crate::own_config::without_config;
 use kleya_cli::bindings::BindingStore;
 use kleya_core::{
     remote::Enrollment, Blake3Digest as CoreDigest, IrohEndpointId as CoreEndpoint, PluginName,
@@ -268,10 +269,22 @@ impl Workers {
 pub struct Out {
     pub code: Option<i32>,
     pub stdout: String,
+    /// Without the configuration file of the test in the commands that it proposes.
     pub stderr: String,
+    /// All of stderr, as it was printed.
+    pub printed: String,
 }
 
 impl Out {
+    pub fn new(code: Option<i32>, stdout: String, printed: String) -> Self {
+        Self {
+            code,
+            stdout,
+            stderr: without_config(&printed),
+            printed,
+        }
+    }
+
     #[track_caller]
     pub fn exits(self, code: i32) -> Self {
         assert_eq!(self.code, Some(code), "{self:#?}");
@@ -362,11 +375,8 @@ impl Machine {
         let mut command = self.command(args);
         command.stdout(Stdio::from(writer));
         let done = command.spawn().unwrap().wait_with_output().await.unwrap();
-        Out {
-            code: done.status.code(),
-            stdout: String::new(),
-            stderr: String::from_utf8(done.stderr).unwrap(),
-        }
+        let printed = String::from_utf8(done.stderr).unwrap();
+        Out::new(done.status.code(), String::new(), printed)
     }
 
     /// Run `kleya space <args>` on a terminal on which `answer` has been typed.
@@ -482,11 +492,7 @@ pub async fn finish(mut child: tokio::process::Child) -> Out {
         err.read_to_string(&mut stderr)
     );
     read_out.and(read_err).unwrap();
-    Out {
-        code: child.wait().await.unwrap().code(),
-        stdout,
-        stderr,
-    }
+    Out::new(child.wait().await.unwrap().code(), stdout, stderr)
 }
 
 /// One daemon as the bucket shows it: its endpoint, its two keys and its grant.

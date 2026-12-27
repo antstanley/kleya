@@ -82,7 +82,7 @@ impl Desk {
         let mut script = Script::new([NodeFrame::ready()]);
         (script.configures, script.library_says) = (true, Some(library_says));
         let host = Host::new();
-        provide_new_node(&host, true);
+        provide_new_node(&host, "");
         write_library(host.tmp.path(), SERVER);
         let write = |name: &str, text: &str| {
             let path = host.tmp.path().join(name);
@@ -167,7 +167,7 @@ impl Desk {
     async fn launch_until(&self, flags: &[&str], is_time: impl Fn(&Self, &str) -> bool) -> Ended {
         let file = |name: &str| self.host.tmp.path().join(name);
         let (stdout, stderr) = (file("stdout"), file("stderr"));
-        let args = [&["--provider", "mock", "launch"], flags].concat();
+        let args = [&["--provider", "mock", "launch", "--name", "new"], flags].concat();
         let mut command: Command = self.host.command(&args);
         command.stdout(fs::File::create(&stdout).unwrap());
         command.stderr(fs::File::create(&stderr).unwrap());
@@ -225,7 +225,8 @@ async fn a_library_comes_after_the_machine_settings_and_before_the_job() {
         .await;
     // What the servers lack is a warning. stdout is what scripts expect.
     assert_eq!(run.code, Some(0), "{:?}", run.lines);
-    assert_eq!(run.stdout, format!("{READY}{CONNECT}"));
+    let connect = format!("connect with:{}\n", &desk.command("connect new")[1..]);
+    assert_eq!(run.stdout, format!("{READY}{connect}"));
     assert_eq!(desk.kinds(), ["configure", "library-attach", "apply"]);
     let expected = [
         LAUNCHED,
@@ -332,7 +333,9 @@ async fn a_dry_run_checks_the_library_and_promises_nothing() {
     let desk = Desk::new(takes_it).with_default();
     let summary = json!({"kind": "launched", "id": 0, "dry_run_summary": "a plan", "node": null});
     let preflight = json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"});
-    let script = format!("read -r _; echo '{preflight}'\nread -r _; echo '{summary}'");
+    let nodes = json!({"kind": "nodes", "id": 0, "nodes": []});
+    let answers = [nodes, preflight, summary].map(|it| format!("read -r _; echo '{it}'\n"));
+    let script = answers.concat();
     write_exec(&desk.host.bin_dir.join("kleya-node-mock"), &script);
     let run = desk.launch(&["--dry-run"]).await;
     assert_eq!((run.code, run.stdout.as_str()), (Some(0), "a plan\n"));
@@ -408,7 +411,7 @@ async fn a_launch_that_does_not_wait_names_the_command() {
         &["--enrollment", "fingerprint"],
     ] {
         let desk = Desk::new(takes_it).with_default();
-        provide_new_node(&desk.host, !flags.contains(&"fingerprint"));
+        provide_new_node(&desk.host, "");
         let run = desk.launch(flags).await;
         assert_eq!(run.code, Some(0), "{:?}", run.lines);
         assert!(run.stdout.starts_with("running: "), "{}", run.stdout);
@@ -431,7 +434,7 @@ async fn a_launch_that_does_not_wait_names_the_command() {
     let run = desk.launch(&["--library", "team", "--no-library"]).await;
     assert_eq!(run.code, Some(2), "{:?}", run.lines);
     assert!(!desk.provider_called());
-    provide_new_node(&desk.host, false);
+    provide_new_node(&desk.host, "");
     let run = desk
         .launch(&["--library", "team", "--enrollment", "fingerprint"])
         .await;
@@ -447,7 +450,7 @@ async fn a_default_library_that_is_not_attached_cannot_stop_a_launch() {
     ] {
         for is_there in [true, false] {
             let desk = Desk::new(takes_it).with_default();
-            provide_new_node(&desk.host, !flags.contains(&"fingerprint"));
+            provide_new_node(&desk.host, "");
             if is_there {
                 write_library(desk.host.tmp.path(), "[mcp.local]\ncommand = \"npx\"\n");
             } else {
@@ -466,16 +469,16 @@ async fn a_default_library_that_is_not_attached_cannot_stop_a_launch() {
 /// profile of the launch.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_commands_have_the_options_of_the_launch() {
-    let desk = Desk::new(takes_it);
-    let libraries = desk.host.tmp.path().join(".config/kleya/libraries");
-    let own = desk.host.tmp.path().join("it's my own");
-    fs::rename(libraries.join("team"), &own).unwrap();
-    let options = ["--region", "eu-west-1", "--profile", "my lab"];
-    let flags = [&options[..], &["--library", own.to_str().unwrap()]].concat();
     for (says, code, last) in [
         (None, 130, false),
         (Some(refuses_it as fn(&_) -> _), 2, true),
     ] {
+        let desk = Desk::new(takes_it);
+        let libraries = desk.host.tmp.path().join(".config/kleya/libraries");
+        let own = desk.host.tmp.path().join("it's my own");
+        fs::rename(libraries.join("team"), &own).unwrap();
+        let options = ["--region", "eu-west-1", "--profile", "my lab"];
+        let flags = [&options[..], &["--library", own.to_str().unwrap()]].concat();
         desk.script.lock().unwrap().library_says = says;
         let is_attaching = |desk: &Desk, _: &str| !last && !desk.kinds().is_empty();
         let run = desk.launch_until(&flags, is_attaching).await;
@@ -487,7 +490,6 @@ async fn the_commands_have_the_options_of_the_launch() {
             desk.host.tmp.path().display()
         );
         assert!(run.has(GO_ON) && run.has(&expected), "{:?}", run.lines);
-        desk.script.lock().unwrap().requests.clear();
     }
 }
 

@@ -115,7 +115,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`) |
+| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`). It must be [free](#names-of-nodes) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
@@ -135,6 +135,17 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 | `--preset <NAME[=VARIABLE]>` | Unset (requires `--remote-job` or `--connect`) | Give the job and the shell a [secret](#secrets-for-the-program---preset). Repeatable. Asks before the provider is contacted, and not at all with `--dry-run`. Not with `--enrollment fingerprint` |
 
+#### Names of Nodes
+
+A name has 1 to 63 lower-case letters, digits and hyphens, and does not begin with a hyphen. It belongs to one Node. `kleya launch` starts nothing and exits `2` if the name is taken, also with `--dry-run`:
+
+- on this host, by a Node of any provider, account and region, by one that you revoked, or by one that you enrolled by hand
+- at the provider, in the account and region of the launch, by a Node that has not ended. Another host can have started it
+
+Choose another name. If the Node on this host is gone, [`kleya terminate`](#kleya-terminate) removes its record, and the name is free again. A launch that failed after its Node was started keeps the name, because that Node can still run.
+
+If two launches on one host ask for the same name at the same moment, the first Node gets it. The other is known only by its ID, which stderr says and which `ready:` shows in place of the name. On two hosts, both Nodes get the name, and each host means its own by it.
+
 stderr has one line for each stage and says at least once a minute what the launch waits for. stdout has the result:
 
 | Launch | stdout |
@@ -142,6 +153,8 @@ stderr has one line for each stage and says at least once a minute what the laun
 | Waited until the Node was ready | `ready: id=<id> name=<name>`, then `connect with: kleya connect <name>` unless `--connect` is given |
 | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 | `--enrollment fingerprint` | `running: id=<id> name=<name>` |
+
+If you gave `--config`, `--profile` or `--region`, also by a variable, every command that `kleya` proposes for this machine repeats it, for example `connect with: kleya --region eu-west-1 connect dev`.
 
 `ready:` is printed before the Space, the machine settings, the Library and the job, so it stays if one of them fails. If the Library was not attached, stderr names the commands that do this and every other step that was left out, with the `--config`, `--profile` and `--region` of the launch. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
 
@@ -400,7 +413,7 @@ Pairs a cloud Node launched with `--enrollment fingerprint` (or switches a pendi
 | Flag | Default | Description |
 |---|---|---|
 | `--fingerprint <HEX>` | Required | Full 64-hex composite BLAKE3 host fingerprint obtained out-of-band |
-| `--endpoint <HEX>` | Unset (required when no pending launch exists) | Explicit 64-hex `iroh::EndpointId` of the target Node |
+| `--endpoint <HEX>` | Unset (required when no pending launch exists) | Explicit 64-hex `iroh::EndpointId` of the target Node. If the handle is already paired with another one, the command exits `2`: a machine that was installed again needs a new handle |
 | `--node-kind <KIND>` | `bare-metal` | Node OS/environment class for manual enrollments: `aws-ec2`, `bare-metal`, `macos`, `container` |
 
 ### `kleya node revoke`
@@ -586,7 +599,7 @@ The place goes to stdout, and progress to stderr. `--json` prints `space_name`, 
 | `2` | The Space is mounted, the place of the store is not there, there are two stores, an earlier version of Kleya still uses one of the places, or the new place is not suitable. The old store counts |
 | `3` | This host does not know the Space |
 | `74` | Copying or comparing failed, there is too little room, or another move is under way. The old store counts, unless the message says that both were kept. Repeat the command |
-| `130` | Interrupted. The old store counts, and the copy is deleted |
+| `130` | Interrupted. The old store counts, and the copy is deleted. If `kleya-spaced` does not answer, the command says so after 2 seconds, and the store may still be moved |
 
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
@@ -663,7 +676,7 @@ kleya space scratch clean <NAME> [--host-files]
 
 Prints or empties `<mountpoint>/scratch` for a mounted Space.
 
-`--host-files` deletes what tools of the Space keep outside the mount on this host, in `~/.cache/kleya/workspaces/`, and nothing in the mount. It also works while the Space is not mounted, for example after a crash. It waits until everything is deleted, which can take minutes. Ctrl-C ends the command with status `10`, and a daemon that serves the Space goes on with the deletion. It exits `74` if something could not be deleted, and names the directory.
+`--host-files` deletes what tools of the Space keep outside the mount on this host, in `~/.cache/kleya/workspaces/`, and nothing in the mount. It also works while the Space is not mounted, for example after a crash. It waits until everything is deleted, which can take minutes. Ctrl-C ends the command with status `130`, and a daemon that serves the Space goes on with the deletion. It exits `74` if something could not be deleted, and names the directory.
 
 ### `kleya space quarantine`
 
@@ -769,10 +782,12 @@ Signs commits and checks signatures for Git, which calls it like `ssh-keygen -Y`
 ### `kleya space exec`
 
 ```text
-kleya space exec <NAME> --ws <WS> [--no-watch] [-- <ARGV>...]
+kleya space exec <NAME> --ws <WS> [--no-watch] [--no-host-files] [-- <ARGV>...]
 ```
 
 Runs `<ARGV>...`, or your login shell without it, [in the workspace](spaces.md#programs-in-a-workspace), with the credentials, the author and the commit signing of the Space, and returns its exit code. If the Space is not mounted on this host, it exits `2` and names the command that mounts it. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already. With `--no-watch` a program that has started goes on, and its writes fail. `exec` says on stderr if commits get an [invented author](spaces.md#author-of-commits).
+
+pnpm and uv keep their packages, and Cargo its intermediate build files, [outside the mount](spaces.md#packages-and-build-files-outside-the-mount), unless you or the project have set something else. `--no-host-files` keeps them in the mount. `exec` says on stderr where they are when it creates the directory, and which packages in the mount the next install will delete.
 
 ### `kleya space gc`
 
@@ -820,7 +835,7 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 | `2` | Invalid arguments, no manifest in the bucket, or neither a mark nor an acceptable lease for the workspace. With `--lost-record`: also a host that you have not decided about, a time that is not before the search, or more than 1,024 unknown keys. For those, delete the objects on the `unopened` lines and repeat the command |
 | `10` | A repair was declined, or there is no terminal to ask on |
 | `74` | The store failed, or the bucket changed while the question was open. With `--lost-record`: also if it is not known whether the new record is in force, which the message says. Run the command again |
-| `130` | `--lost-record` was interrupted before anything was changed. Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
+| `130` | Interrupted before anything was changed. With `--lost-record`: Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
 
 The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` and `--shared` do this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
 
@@ -901,22 +916,25 @@ Inspects the per-Space local `kleya-spaced` process like `kleya space status`, o
 
 ## `kleya creds`
 
-Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on Nodes, and says which Nodes got one. It needs no daemon and no provider plugin. No command prints a value.
+Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on Nodes, can allow in advance that they are sent, and says which Nodes got one. It needs no daemon and no provider plugin. No command prints a value.
 
 ```text
 kleya creds store <NAME> [--variable <VARIABLE>]
 kleya creds remove <NAME>
+kleya creds approve <NAME>... [--hours <HOURS>]
+kleya creds approve --end [<NAME>...]
 kleya creds status [<NAME>] [--json]
 ```
 
 - `store`: asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. Replaces a secret of the same name. `--variable` is the environment variable that programs get. Only `agent` has a default, `CLAUDE_CODE_OAUTH_TOKEN`. Prints the name, the variable and the fingerprint. Refused on a Node.
 - `remove`: deletes the secret from this machine, and succeeds if there is none. Nodes that got it keep it.
-- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
+- `approve`: asks once, and then lets Kleya send these stored secrets without a question to the Nodes that this machine has launched or launches, for `--hours` (1 to 168, 12 without it). See [Approving secrets in advance](credentials.md#approving-secrets-in-advance). Needs a terminal, and no option answers the question. Prints one line for each secret with the end. `--end` ends the approvals of these names, or all of them, and needs no terminal.
+- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `approved until ...` or `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked` or `approved`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
 
 | Exit | Meaning |
 |---|---|
-| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` on a Node, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
-| `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access |
+| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` or `approve` on a Node, `approve` for a secret that is not stored here or that a plugin or binding supplies, `--hours` outside 1 to 168, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
+| `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access. For `approve`: you declined, did not answer within 60 seconds, or there is no terminal |
 | `74` | A file or the Keychain cannot be read or written |
 
 A usage error of these commands does not repeat what was typed, because it can be the secret.
@@ -1040,7 +1058,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `77` | `MemoryExhausted` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node, or while `kleya space` waited for `kleya-spaced` or for a key store. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
 

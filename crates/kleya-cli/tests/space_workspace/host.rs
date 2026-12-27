@@ -181,7 +181,7 @@ impl Host {
             heartbeats_on_request: false,
             flushes_in_background: false,
             follows_contributions: false,
-            cache_home: None,
+            cache_home: Some(home.path().join("cache")),
         };
         let daemon = start(options, CancellationToken::new()).unwrap();
         let host = Self {
@@ -301,11 +301,16 @@ impl Host {
         command
     }
 
-    /// Run a shell script with `kleya space exec` in `agent-1`.
+    /// Run a shell script with `kleya space exec` in `agent-1`, without host files.
     pub async fn exec(&self, script: &str) -> Out {
-        let exec = ["space", "exec", "demo", "--ws", "agent-1", "--"];
-        let script = ["/bin/sh", "-ec", script];
-        ended(self.kleya(&[&exec[..], &script].concat())).await
+        ended(self.exec_with(&["--no-host-files"], script)).await
+    }
+
+    /// The same with `options`.
+    pub fn exec_with(&self, options: &[&str], script: &str) -> Command {
+        let exec = ["space", "exec", "demo", "--ws", "agent-1"];
+        let script = ["--", "/bin/sh", "-ec", script];
+        self.kleya(&[&exec[..], options, &script].concat())
     }
 
     /// Unmount, and stop both daemons.
