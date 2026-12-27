@@ -1,7 +1,7 @@
 //! What a paired Node says of itself, over `kleya/core/1` and through the local `kleyad`.
 
 use super::{
-    advice::{about_absent, shell_word, state_at, Place},
+    advice::{about_absent, state_at, Place},
     hosts::{Machine, Paired},
     limited,
     report::{cut, HostStatus, ProblemKind, SpaceReport},
@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     bus::{BusFailure, KleyadBus, RemoteAnswer, RuntimePaths, LOCAL_REVISION},
-    space::read_space_reply,
+    space::{read_space_reply, shell_word},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{

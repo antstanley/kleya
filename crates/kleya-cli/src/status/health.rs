@@ -1,13 +1,11 @@
 //! How this host is: measured by `kleya` itself, with the code that a Node will use.
 
-use super::{
-    report::{HostStatus, ProblemKind},
-    show::gibibytes,
-};
+use super::report::{HostStatus, ProblemKind};
+use crate::space::size;
 use kleya_core::{limits::HEALTH_MEASURE_SECONDS, volume::VolumeSpace};
+use kleya_ipc::store_place::answer_within;
 use node_core::health::{measure_system, measure_volumes, NodeHealth};
 use std::{io, path::PathBuf, time::Duration};
-use tokio::sync::oneshot;
 
 const MEASURE: Duration = Duration::from_secs(HEALTH_MEASURE_SECONDS);
 
@@ -17,7 +15,7 @@ pub(super) type Measured = (NodeHealth, io::Result<Vec<VolumeSpace>>);
 /// Measure this host.
 pub(super) async fn measure() -> Measured {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let volumes = within_limit(move || {
+    let volumes = within(MEASURE, move || {
         let home = home.filter(|path| path.is_absolute());
         let home = home.ok_or_else(|| io::Error::other("HOME is not an absolute path"))?;
         measure_volumes(&[home, PathBuf::from("/tmp")])
@@ -25,23 +23,22 @@ pub(super) async fn measure() -> Measured {
     (measure_system(), volumes.await)
 }
 
-/// Run `measure` on a thread of its own, because a volume that hangs never answers. The thread is
-/// left behind then, and ends with the process.
-async fn within_limit(
+/// Run `measure` for at most `limit`, because a volume that hangs never answers.
+async fn within(
+    limit: Duration,
     measure: impl FnOnce() -> io::Result<Vec<VolumeSpace>> + Send + 'static,
 ) -> io::Result<Vec<VolumeSpace>> {
-    let (sender, measured) = oneshot::channel();
-    std::thread::Builder::new().spawn(move || {
-        let _ = sender.send(measure());
-    })?;
-    match tokio::time::timeout(MEASURE, measured).await {
-        Ok(Ok(volumes)) => volumes,
-        Ok(Err(_)) => Err(io::Error::other("the measurement has failed")),
-        Err(_) => Err(io::Error::other(format!(
-            "a volume did not answer within {HEALTH_MEASURE_SECONDS} s. 'df' shows which one, or \
-             waits for it"
-        ))),
-    }
+    let measured = tokio::task::spawn_blocking(move || answer_within(limit, measure));
+    let silent = || {
+        io::Error::other(format!(
+            "a volume did not answer within {} s. 'df' shows which one, or waits for it",
+            limit.as_secs()
+        ))
+    };
+    measured
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(silent)?
 }
 
 /// Add what was measured to the report, and what of it needs attention. What could not be measured
@@ -53,7 +50,7 @@ pub(super) fn judge(host: &mut HostStatus, (mut health, volumes): Measured, memo
         Err(error) => host.unknown(format!("how full its volumes are: {error}")),
     }
     for volume in health.volumes.iter().filter(|it| it.is_nearly_full()) {
-        let (free, total) = (gibibytes(volume.free_bytes), gibibytes(volume.total_bytes));
+        let (free, total) = (size(volume.free_bytes), size(volume.total_bytes));
         let text = format!(
             "disk of {}: {free} of {total} free. Delete what is not needed, for example the \
              output of old builds",
@@ -67,8 +64,8 @@ pub(super) fn judge(host: &mut HostStatus, (mut health, volumes): Measured, memo
             let text = format!(
                 "memory: {} of {} free. End programs that are not needed, before the system ends \
                  one",
-                gibibytes(free),
-                gibibytes(memory.limit_bytes)
+                size(free),
+                size(memory.limit_bytes)
             );
             host.problem(ProblemKind::Memory, text);
         }
@@ -130,7 +127,7 @@ mod tests {
         judge(&mut host, (health(0), Ok(vec![volume(4 * GIB - 1)])), true);
         let text = &host.problems[0].text;
         assert!(
-            text.starts_with("disk of /home/me: 3.9 GiB of 100.0 GiB free. "),
+            text.starts_with("disk of /home/me: 3.9 GiB of 100 GiB free. "),
             "{text}"
         );
     }
@@ -144,17 +141,17 @@ mod tests {
         assert_eq!(host.state(), HostState::Unknown);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_volume_that_hangs_does_not_hold_up_the_rest() {
+        assert_eq!(MEASURE, Duration::from_secs(3));
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let begun = tokio::time::Instant::now();
-        let measured = within_limit(move || {
+        let measured = within(Duration::from_secs(1), move || {
             let _ = held.recv();
             Ok(Vec::new())
         });
+        // It ends although nothing lets the volume answer.
         let error = measured.await.unwrap_err().to_string();
-        assert_eq!(begun.elapsed(), MEASURE);
-        assert!(error.contains("did not answer within 3 s"), "{error}");
+        assert!(error.contains("did not answer within 1 s"), "{error}");
         drop(release);
     }
 }

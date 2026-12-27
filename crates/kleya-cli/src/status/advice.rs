@@ -1,5 +1,6 @@
 //! Which command helps. It has only names that this host knows itself, never one that a Node says.
 
+use crate::space::shell_word;
 use kleya_core::PluginName;
 use space_core::model::SpaceName;
 use std::fmt::Write as _;
@@ -72,34 +73,10 @@ pub(super) fn state_at(provider: &PluginName) -> String {
     format!("'kleya list --provider {provider}' shows its state")
 }
 
-/// `text` as one word for a shell.
-pub(super) fn shell_word(text: &str) -> String {
-    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-:@%+=,".contains(c);
-    if !text.is_empty() && text.chars().all(is_plain) {
-        return text.to_owned();
-    }
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_word_that_a_shell_would_change_is_quoted() {
-        for (text, word) in [
-            ("dev-1.eu", "dev-1.eu"),
-            ("/home/me/space/work", "/home/me/space/work"),
-            ("", "''"),
-            ("a b", "'a b'"),
-            ("$(id)", "'$(id)'"),
-            ("a;b", "'a;b'"),
-            ("it's", r"'it'\''s'"),
-        ] {
-            assert_eq!(shell_word(text), word);
-        }
-    }
 
     #[test]
     fn a_space_that_only_the_node_names_is_in_no_command() {

@@ -2,7 +2,13 @@
 //! that runs the tests, so nothing here depends on whether they are full.
 
 use super::*;
-use kleya_ipc::capability_socket_path;
+use kleya_ipc::{
+    capability_socket_path,
+    store_place::{
+        ChosenPlace, StoreLocation, StorePlace, StorePlaceMarker, STORE_LOCATION_FILE,
+        STORE_PLACE_FILE,
+    },
+};
 use space_core::model::{LocalStoreRecord, SpaceIpcErrorCode, SpaceIpcRequest};
 use std::path::Path;
 
@@ -136,7 +142,12 @@ async fn a_space_without_its_daemon_is_judged_by_its_store() {
     store(&user, "kept", false);
     store(&user, "done", true);
     // A daemon that was killed leaves its socket, and nothing else says that it had a Space.
-    drop(space(&user, "dead", None));
+    let dead = space(&user, "dead", None);
+    dead.0.abort();
+    // Until its socket is closed, it could still be asked.
+    while !dead.0.is_finished() {
+        tokio::task::yield_now().await;
+    }
     let (_, host, problems) = look(&user).await;
     let [problem] = &problems[..] else {
         panic!("{problems:?}");
@@ -164,6 +175,47 @@ async fn a_space_without_its_daemon_is_judged_by_its_store() {
         unknown.contains("space 'done': its local store cannot be read"),
         "{unknown}"
     );
+}
+
+#[tokio::test]
+async fn a_store_on_a_chosen_disk_counts_also_while_the_disk_is_away() {
+    let user = User::new();
+    user.configure_space("kept");
+    // What the daemon records when the user has chosen a place. Its path has no symbolic link.
+    let disk = fs::canonicalize(user.tmp.path()).unwrap().join("disk");
+    let place = disk.join("kept");
+    store_at(&place, false);
+    fs::set_permissions(&place, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = serde_json::to_vec(&StorePlaceMarker::new(digest('7'))).unwrap();
+    fs::write(place.join(STORE_PLACE_FILE), marker).unwrap();
+    let location = StoreLocation::new(StorePlace::Chosen(ChosenPlace {
+        path: place.to_str().unwrap().into(),
+        place_id: digest('7'),
+    }));
+    let state = user.path(STATE).join("kept");
+    fs::create_dir_all(&state).unwrap();
+    let location = serde_json::to_vec(&location).unwrap();
+    fs::write(state.join(STORE_LOCATION_FILE), location).unwrap();
+
+    let (out, host, problems) = look(&user).await;
+    let [problem] = &problems[..] else {
+        panic!("{out:?}");
+    };
+    let expected = "space 'kept': its local store may have edits that are stored nowhere else";
+    assert!(problem.starts_with(expected), "{problem}");
+    assert_eq!(host["spaces"][0]["store_retained"], true);
+
+    fs::rename(&disk, user.path("away")).unwrap();
+    let (out, host, problems) = look(&user).await;
+    assert_ne!(out.code, 0, "{out:?}");
+    assert!(problems.is_empty(), "nobody knows what is in it: {out:?}");
+    let unknown = host["unknown"].as_array().unwrap().iter();
+    let unknown: Vec<&str> = unknown.map(|it| it.as_str().unwrap()).collect();
+    let of_kept = "space 'kept': its local store cannot be read: the local store of";
+    let line = unknown.iter().find(|line| line.starts_with(of_kept));
+    let line = line.unwrap_or_else(|| panic!("{out:?}"));
+    assert!(line.contains("Connect the disk"), "{line}");
+    assert_eq!(host["spaces"][0]["space"], "kept");
 }
 
 #[tokio::test]

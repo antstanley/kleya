@@ -55,7 +55,7 @@ fn spelled(choice: Option<&impl ValueEnum>) -> Option<String> {
 }
 
 /// `value` as one word of a POSIX shell.
-fn quoted(value: &str) -> String {
+pub(crate) fn quoted(value: &str) -> String {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
     if !value.is_empty() && value.chars().all(is_plain) {
         return value.to_owned();

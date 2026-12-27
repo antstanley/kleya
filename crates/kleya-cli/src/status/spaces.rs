@@ -6,7 +6,7 @@ use super::{
     report::{cut, HostStatus, ProblemKind, SpaceReport},
     show::duration,
 };
-use crate::space::utc;
+use crate::space::{has_unrestored, utc};
 use kleya_core::limits::{
     STATUS_BUCKET_SILENT_SECONDS, STATUS_END_SECONDS, STATUS_PUBLISHING_SECONDS_MAX,
     STATUS_WORKSPACES_SHOWN,
@@ -15,7 +15,7 @@ use space_core::{
     limits::RECORD_TIME_SKEW_SECONDS,
     model::{
         DurabilityStatus, SharedPublicationState, SharedPublicationStatus, SpaceIpcResponse,
-        SpaceName, UnpublishedArea, WorkspaceFlushState,
+        SpaceName, WorkspaceFlushState,
     },
 };
 
@@ -34,11 +34,14 @@ pub(super) struct SpaceFacts {
     pub(super) grant: Option<(u64, u64)>,
     pub(super) stuck_mount: Option<String>,
     pub(super) lost_writes: Option<String>,
+    /// Whether edits are in quarantine that no restore has brought back.
+    pub(super) has_quarantine: bool,
 }
 
 impl SpaceFacts {
     /// Read the answer about `space`. An answer about another one says nothing about it.
     pub(super) fn read(space: &SpaceName, answer: SpaceIpcResponse) -> Result<Self, &'static str> {
+        let has_quarantine = has_unrestored(&answer);
         let SpaceIpcResponse::Status {
             space_name,
             mounted,
@@ -66,6 +69,7 @@ impl SpaceFacts {
             grant: grant.map(|grant| (grant.issued_at, grant.expires_at)),
             stuck_mount,
             lost_writes,
+            has_quarantine,
         })
     }
 }
@@ -90,6 +94,7 @@ impl Judge<'_> {
                 self.bucket(&durability.shared, issued_at);
             }
         }
+        self.quarantine(&facts);
         self.kept_store(&facts);
         self.host.spaces.push(SpaceReport {
             running: Some(facts.is_running),
@@ -171,10 +176,10 @@ impl Judge<'_> {
             );
             self.problem(ProblemKind::Edits, &text);
         }
-        if durability
-            .unpublished_areas
-            .contains(&UnpublishedArea::Quarantine)
-        {
+    }
+
+    fn quarantine(&mut self, facts: &SpaceFacts) {
+        if facts.has_quarantine {
             let text = format!(
                 "edits are in quarantine, because another host has taken their workspace. \
                  Restore or delete them{}",
@@ -577,8 +582,7 @@ mod tests {
         shared(&mut facts).state = SharedPublicationState::Failing;
         assert_eq!(kinds(&report(facts)), [ProblemKind::Edits]);
         let mut facts = well();
-        let areas = [UnpublishedArea::Repo, UnpublishedArea::Quarantine];
-        facts.durability.as_mut().unwrap().unpublished_areas = areas.to_vec();
+        facts.has_quarantine = true;
         let host = report(facts);
         assert_eq!(kinds(&host), [ProblemKind::Edits]);
         assert!(host.problems[0]
@@ -643,9 +647,9 @@ mod tests {
         let mut facts = well();
         facts.grant = Some((NOW - DAY, NOW + 60));
         facts.is_mounted = false;
+        facts.has_quarantine = true;
         let durability = facts.durability.as_mut().unwrap();
         durability.workspaces = vec![workspace("agent-1", WorkspaceFlushState::Fenced)];
-        durability.unpublished_areas = vec![UnpublishedArea::Quarantine];
         shared(&mut facts).state = SharedPublicationState::Failing;
         shared(&mut facts).last_applied_at = Some(NOW - DAY);
         shared(&mut facts).last_error = Some("x".into());
@@ -690,9 +694,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_answer_about_another_space_is_refused() {
-        let answer = |name: &str| SpaceIpcResponse::Status {
+    fn answer(name: &str) -> SpaceIpcResponse {
+        SpaceIpcResponse::Status {
             space_name: SpaceName::new(name).unwrap(),
             space_id: space_core::model::SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]),
             mounted: true,
@@ -708,7 +711,43 @@ mod tests {
             store_dir: None,
             quarantines: None,
             manifest_missing: false,
+        }
+    }
+
+    #[test]
+    fn a_quarantine_that_was_restored_is_no_problem() {
+        use space_core::model::{QuarantineName, UnpublishedArea, UnrestoredQuarantines};
+        // It stays on the host until somebody deletes it, and the area is listed as long.
+        let kept = DurabilityStatus {
+            unpublished_areas: vec![UnpublishedArea::Repo, UnpublishedArea::Quarantine],
+            ..DurabilityStatus::default()
         };
+        let one = QuarantineName {
+            workspace: WorkspaceName::new("agent-1").unwrap(),
+            epoch: 3,
+        };
+        let of = |names: &[QuarantineName]| {
+            let names = names.iter().cloned().collect();
+            Some(UnrestoredQuarantines::of(names))
+        };
+        // A daemon of an earlier version only says that there is something.
+        for (said, expected) in [(of(&[]), false), (of(&[one]), true), (None, true)] {
+            let mut answer = answer("work");
+            if let SpaceIpcResponse::Status {
+                durability,
+                quarantines,
+                ..
+            } = &mut answer
+            {
+                (*durability, *quarantines) = (Some(kept.clone()), said.clone());
+            }
+            let facts = SpaceFacts::read(&space(), answer).unwrap();
+            assert_eq!(facts.has_quarantine, expected, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_about_another_space_is_refused() {
         assert!(
             SpaceFacts::read(&space(), answer("work"))
                 .unwrap()

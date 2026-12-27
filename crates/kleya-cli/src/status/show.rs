@@ -131,13 +131,6 @@ pub(super) fn duration(seconds: u64) -> String {
     }
 }
 
-/// `bytes` in GiB with one digit, rounded down.
-pub(super) fn gibibytes(bytes: u64) -> String {
-    const GIB: u128 = 1024 * 1024 * 1024;
-    let tenths = u128::from(bytes) * 10 / GIB;
-    format!("{}.{} GiB", tenths / 10, tenths % 10)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -160,19 +153,6 @@ mod tests {
             assert_eq!(duration(seconds), text);
         }
         assert!(duration(u64::MAX).ends_with('h'));
-    }
-
-    #[test]
-    fn sizes_are_rounded_down() {
-        let gib = 1024 * 1024 * 1024;
-        for (bytes, text) in [
-            (0, "0.0 GiB"),
-            (4 * gib - 1, "3.9 GiB"),
-            (4 * gib, "4.0 GiB"),
-            (u64::MAX, "17179869183.9 GiB"),
-        ] {
-            assert_eq!(gibibytes(bytes), text);
-        }
     }
 
     #[test]
