@@ -17,6 +17,7 @@ pub mod dispatch;
 pub mod envelope;
 pub mod exit_code;
 pub(crate) mod interrupt;
+mod launch_rest;
 mod launch_wait;
 pub mod library;
 pub mod logging;

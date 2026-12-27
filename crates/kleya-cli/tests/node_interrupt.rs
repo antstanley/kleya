@@ -744,13 +744,34 @@ async fn an_interrupt_does_not_hide_that_memory_ran_out() {
         let status = tokio::time::timeout(LIMIT, child.wait()).await.unwrap();
         assert_eq!(status.unwrap().code(), Some(130), "{args:?}");
         end_serving(serving).await;
-        let mut shown = [0; 4096];
-        let length = fs::File::from(pty.master).read(&mut shown).unwrap();
-        let shown = String::from_utf8_lossy(&shown[..length]);
+        let last = "cancelled: box-1\r\n";
+        let shown = read_terminal(pty.master, last).await;
         // The line feed has a carriage return, so the terminal was no longer raw.
         assert_eq!(shown.matches(said).count(), 1, "{args:?}: {shown:?}");
-        assert!(shown.contains("cancelled: box-1"), "{args:?}: {shown:?}");
+        assert!(shown.ends_with(last), "{args:?}: {shown:?}");
     }
+}
+
+/// What a terminal shows up to the line `last`. One read can return less than was written.
+async fn read_terminal(master: OwnedFd, last: &str) -> String {
+    nix::fcntl::fcntl(
+        &master,
+        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+    )
+    .unwrap();
+    let mut master = fs::File::from(master);
+    let (began, mut shown) = (Instant::now(), Vec::new());
+    while !shown.ends_with(last.as_bytes()) {
+        let mut bytes = [0; 4096];
+        match master.read(&mut bytes) {
+            Ok(count) => shown.extend_from_slice(&bytes[..count]),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+        }
+        let text = String::from_utf8_lossy(&shown);
+        assert!(began.elapsed() < LIMIT, "no {last:?}: {text:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    String::from_utf8(shown).unwrap()
 }
 
 /// Ctrl-C is an interrupt until the program runs. Then it is a key like any other.

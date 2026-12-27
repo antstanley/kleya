@@ -8,7 +8,7 @@ This page describes the runtime orchestration that turns `kleya launch`, `kleya 
 
 ## Responsibilities
 
-Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init waiting, and `execvp ssh` are removed. `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`) to create a cloud Node, waits for `Running` within `LAUNCH_WAIT_SECONDS_MAX` against the shared `CancellationToken`, enrolls over `kleya/core/1` via local `kleyad`, attaches any requested Space, applies `RemoteMachine`, runs `RemoteJob`, and opens a `kleya/node/1` interactive shell when `--connect` is passed. `kleya connect` opens a `kleya/node/1` PTY login shell directly via `kleyad`.
+Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init waiting, and `execvp ssh` are removed. `kleya launch` invokes the active `kleya-node-<provider>` plugin (`node-provider/v1`) to create a cloud Node, waits for `Running` within `LAUNCH_WAIT_SECONDS_MAX` against the shared `CancellationToken`, enrolls over `kleya/core/1` via local `kleyad`, attaches any requested Space, applies `RemoteMachine`, attaches the Library, runs `RemoteJob`, and opens a `kleya/node/1` interactive shell when `--connect` is passed. `kleya connect` opens a `kleya/node/1` PTY login shell directly via `kleyad`.
 
 ---
 
@@ -27,11 +27,45 @@ Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `mark
 
 `kleya launch` does **not** auto-attach by default.
 
-Validate local inputs (`RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and reports its progress as described in [Progress of a launch](#progress-of-a-launch).
+Validate local inputs (the Library, `RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and reports its progress as described in [Progress of a launch](#progress-of-a-launch).
 
-Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
+Machine settings, `--library`, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, attach the [Library](#library-of-a-launch), run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
 
 `--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source, and asks once for both. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
+
+---
+
+## Library of a launch
+
+`--library LIBRARY` attaches a [Library](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) to the new Node. Without it, `default_library` of the configuration does, and stderr begins with the reason:
+
+```text
+using the Library 'team', which is default_library in /home/me/.config/kleya/config.toml; --no-library leaves it out
+```
+
+`--no-library` attaches none. Both options together are refused (`2`).
+
+- **Checked first.** The Library is read, checked and packed before `kleya` asks for `--preset` or contacts the provider, also with `--dry-run`. An invalid or missing one ends the launch with `2`, and nothing is started. For `default_library`, the error also names the file with the setting and `--no-library`, because it can have been set long ago. Settings of `--machine` with which the Node would refuse the Library end the launch in the same way (see [Conflicts](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page)). The Node gets what was checked, also if the files change while it starts.
+- **Launches that do not wait.** `--library` counts as one of the options that `--no-wait-bootstrap` excludes. `--enrollment fingerprint` returns before the Node is paired and attaches none. A launch that attaches none does not read `default_library`, so a mistake in it does not stop the launch, and stderr begins with `this launch does not attach the Library 'team', which is default_library in <file>, because it does not wait for its Node`. A Library that `--library` names is checked.
+- **What the servers lack.** A missing command or credential of an MCP server is a warning on stderr and does not change the exit code.
+- **A failure.** If the Node refuses the Library, for example because of a conflict, the launch stops like at any failed stage and exits with `2`. If it does not answer or cannot write, that is `74`. The Node stays paired and keeps running. stderr names the items, and then the commands that attach the Library, run the job and open the shell:
+
+  ```text
+  the Node keeps running, and nothing after this step was done. To go on, run again:
+    kleya library attach team --node dev
+    kleya node apply dev job.json
+  ```
+
+- **Any other end.** If a launch has started a Node and ends without an attempt to attach the Library, because it does not wait, failed earlier or was interrupted, stderr names every step that is not done, in the order of the launch:
+
+  ```text
+  the Node does not have the Library 'team'. Once it is paired and ready, run:
+    kleya space attach work --node dev --ws main
+    kleya node configure dev machine.json
+    kleya library attach team --node dev
+  ```
+
+- **Commands to copy.** Each command that a launch names for a step that it left out can be pasted into a shell, whatever names and paths have in them. It has the `--config`, `--profile` and `--region` of the launch, because a Node that is not paired yet is paired with these. Each of the commands does that first, also `kleya space attach`, which signs a grant only for the endpoint that was paired. `--config` is left out for the file that `kleya` finds by itself. This also holds for the commands that go on [without the secrets](#launch--connect-chaining).
 
 ---
 
@@ -47,9 +81,9 @@ waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
 waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
 ```
 
-A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine` or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings` or `running the job` says so.
+A `waiting:` line is printed when the reason changes, and otherwise every `LAUNCH_PROGRESS_SECONDS` (60). A reason that had a line within that time gets no other, so reasons that alternate do not fill the screen. If the first attempt of a stage takes that long, the reason is `it has not answered yet`. Before the Node is paired, the reason is the error of the last attempt to reach it. If a Space, `--machine`, a Library or `--remote-job` follows, a line `attaching space '<space>'`, `applying machine settings`, `attaching the Library '<name>'` or `running the job` says so.
 
-stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings or a job, whose failure does not make the Node less ready:
+stdout gets the result. `ready:` is printed as soon as the Node is ready, before a Space, machine settings, a Library or a job, whose failure does not make the Node less ready:
 
 | Launch | stdout |
 |---|---|
@@ -116,7 +150,7 @@ SIGINT → main cancels shared CancellationToken
        → NodeWaitCancelled / Cancelled → exit 130
 ```
 
-Cancellation does not roll back provisioning already accepted by the cloud provider. This holds for every step after the Node was started, including the machine settings, the job and the shell of `--connect`. The terminal becomes raw only once the shell runs. In raw PTY mode, Ctrl-C transmits to the remote child while external SIGINT cancels the invocation.
+Cancellation does not roll back provisioning already accepted by the cloud provider. This holds for every step after the Node was started, including the machine settings, the Library, the job and the shell of `--connect`. A Node that has received the whole Library completes the change. The terminal becomes raw only once the shell runs. In raw PTY mode, Ctrl-C transmits to the remote child while external SIGINT cancels the invocation.
 
 ---
 
@@ -174,6 +208,7 @@ The command has no `--json` output; stdout carries only `terminated <id>`. After
 - *Silence means no.* **After 60 seconds the Node is kept.** An unattended terminal must not hold the command for ever, and a Node that runs a little longer can still be terminated, while lost edits cannot be recovered.
 
 - *A failed bootstrap ends the wait.* **Yes, for `cloud-init` errors only.** The other findings can end by themselves, for example when `kleya-check-ssh` succeeds on the next try.
+- *A Library that differs from the machine settings.* **Compared on the operator's machine too.** The rules are the same functions on both sides, and a conflict that is certain must not cost a Node.
 - *Provisional results.* **stdout has `ready:` only for a ready Node.** Scripts read it.
 
 **Open questions**

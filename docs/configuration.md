@@ -27,13 +27,17 @@ kleya config show   # prints loaded config + defaults as canonical TOML (before 
 
 ## Full annotated `config.toml`
 
-`kleya-core` strictly validates top-level keys (`default_provider`, `capabilities`, `spaces`, `credentials`, `providers`). Each `[providers.<name>]` table is passed verbatim to `kleya-node-<name>`, which validates its own schema strictly.
+`kleya-core` strictly validates top-level keys (`default_provider`, `default_library`, `capabilities`, `spaces`, `credentials`, `providers`). Each `[providers.<name>]` table is passed verbatim to `kleya-node-<name>`, which validates its own schema strictly.
 
 ```toml
 # Optional default compute provider plugin for `kleya launch`, `list`, and `terminate`.
 # Must match ^[a-z][a-z0-9-]{0,31}$ (e.g. "aws", "hetzner", "gcp").
 # Omit when using only bare-metal/macOS Nodes or local Spaces.
 default_provider = "aws"
+
+# Optional Library that `kleya launch` attaches unless you give --library or --no-library.
+# A directory in ~/.config/kleya/libraries/. Default: none. Existing Nodes are not changed.
+# default_library = "team"
 
 [capabilities]
 # Default Tier 1 capabilities installed on newly provisioned cloud Nodes.

@@ -44,6 +44,9 @@ TOML is the canonical form (`kleya config show` always emits TOML). YAML / JSON 
 # Omit when using only bare-metal/macOS Nodes or Spaces without cloud compute.
 default_provider = "aws"
 
+# Optional Library that `kleya launch` attaches unless `--library` or `--no-library` is given.
+default_library = "team"
+
 [capabilities]
 enabled = ["nodes", "spaces"]
 auto_install = false
@@ -78,7 +81,7 @@ ami_alias = "amazon-linux-2023-arm64"
 install_ghostty_terminfo = true
 ```
 
-Top-level `kleya-core::config::Config` enforces `#[serde(deny_unknown_fields)]` on `default_provider`, `capabilities`, `spaces`, `credentials`, and `providers`, while keeping each `[providers.<name>]` entry an opaque map validated by `kleya-node-<name>` so adding Hetzner, GCP, or Docker compute providers never requires modifying `kleya-core`.
+Top-level `kleya-core::config::Config` enforces `#[serde(deny_unknown_fields)]` on `default_provider`, `default_library`, `capabilities`, `spaces`, `credentials`, and `providers`, while keeping each `[providers.<name>]` entry an opaque map validated by `kleya-node-<name>` so adding Hetzner, GCP, or Docker compute providers never requires modifying `kleya-core`.
 
 **Names in `[spaces]`.** The table has settings for all Spaces and one table for each Space that needs its own. The two cannot be confused: every setting directly in `[spaces]` has an underscore in its name, and the name of a Space cannot have one (`^[a-z0-9][a-z0-9-]{0,62}$`). A later setting follows the same rule. A key that is neither a known setting nor a valid name is refused, and so are an unknown field in the table of a Space and a duplicate key. A table for a Space that this host does not know is no error, because the Space can be created later. `[spaces.default]` is the table of a Space with that name and not a default for all.
 
@@ -89,6 +92,7 @@ Top-level `kleya-core::config::Config` enforces `#[serde(deny_unknown_fields)]` 
 | Path | Default | Notes |
 |---|---|---|
 | `default_provider` | `None` | Optional default `kleya-node-<name>` plugin for `launch` / `list` / `terminate` |
+| `default_library` | `None` | Optional Library for `kleya launch`. Existing Nodes are not changed by it |
 | `capabilities.enabled` | `["nodes"]` | Default Tier 1 capabilities enabled on newly provisioned cloud Nodes; `spaces` activates on `kleya cap enable spaces` or `--space` |
 | `capabilities.auto_install` | `false` | Require explicit `kleya cap enable <cap>` or `kleya node provider enable <p>` before downloading binaries |
 | `capabilities.bin_dir` | directory of `current_exe` (fallback `~/.local/bin`) | Trusted search directory for `kleyad`, `kleya-<cap>d`, `kleya-node-<p>`, and `kleya-auth-<p>` binaries |
@@ -104,6 +108,7 @@ Top-level `kleya-core::config::Config` enforces `#[serde(deny_unknown_fields)]` 
 `Config::validate()` runs after deserialization, regardless of source format:
 
 - `default_provider`, when present, validates as a `PluginName` (`^[a-z][a-z0-9-]{0,31}$`).
+- `default_library`, when present, validates as a `LibraryName` (`^[a-z][a-z0-9-]{0,31}$`, not `kleya-library`). Whether it exists is checked when a launch uses it.
 - `capabilities.enabled` entries each validate as a `CapabilityName` (`^[a-z][a-z0-9-]{0,31}$`), and `capabilities.bin_dir` when set must be non-empty and NUL-free.
 - `spaces.store_dir` and `spaces.<name>.store_dir` each begin with `/` or `~/` and have no control characters, so that every path in a message can be pasted into a shell. A relative path is refused, because `kleya` runs in many directories. Whether the directory exists is not looked at here, so a disk that is not connected fails no other command.
 - `credentials` validates through [`sources.rs`](../crates/kleya-core/src/sources.rs) (rejecting duplicate keys, unknown fields, control characters, incompatible preset/provider pairs, and invalid identities).

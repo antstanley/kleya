@@ -2,7 +2,7 @@
 
 use crate::config::{CapabilitiesCfg, Config, ProviderConfigMap, SpacesCfg};
 use crate::error::{Error, Result};
-use crate::model::primitives::{CapabilityName, PluginName};
+use crate::model::primitives::{CapabilityName, LibraryName, PluginName};
 use crate::sources::SessionSources;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +29,8 @@ pub struct ProviderOverrides {
 pub struct ParsedConfig {
     /// Optional default compute provider plugin name.
     pub default_provider: Option<PluginName>,
+    /// Library that a launch attaches unless its options say otherwise.
+    pub default_library: Option<LibraryName>,
     /// Validated enabled Tier 1 capabilities.
     pub enabled_capabilities: Vec<CapabilityName>,
     /// Whether missing capability/provider binaries may be auto-installed.
@@ -65,6 +67,7 @@ impl Config {
         let bin_dir = self.capabilities.bin_dir.as_deref().map(expand_tilde);
         Ok(ParsedConfig {
             default_provider: self.default_provider,
+            default_library: self.default_library,
             enabled_capabilities,
             auto_install: self.capabilities.auto_install,
             bin_dir,
