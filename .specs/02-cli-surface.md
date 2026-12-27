@@ -60,6 +60,7 @@ kleya node provider <list [--json] | enable <provider> | disable <provider> | up
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
 kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
+kleya creds <store|remove|status> ...
 kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
 kleya config <show | path>
 kleya completions <shell>
@@ -89,6 +90,14 @@ kleya completions <shell>
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
 - `kleya node revoke HANDLE [--spaces] [--json]` revokes the Node on this host first and then tells the Node. It works when the Node is offline. On a terminal it then offers to end the Node's access to the Spaces configured on this host, and `--spaces` does that without a question. See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 - `kleya space <init|mount|unmount|status|store|ws|attach|quarantine|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon>` drives local or remote `kleya-spaced`; see [`spaces/specs/06-ipc-and-daemon.md`](spaces/specs/06-ipc-and-daemon.md).
+- `kleya creds <store|remove|status>` keeps secrets on this machine for programs on Nodes, and says which Nodes got one. It needs no daemon and no plugin. See [Stored secrets](11-credentials-and-sso.md#stored-secrets).
+
+  ```text
+  kleya creds store NAME [--variable VARIABLE]
+  kleya creds remove NAME
+  kleya creds status [NAME] [--json]
+  kleya space creds sync NAME --preset NAME[=VARIABLE]... [--ttl-hours HOURS] [--persist-s3] [--node HANDLE]
+  ```
 
 ### `kleya update` (alias `upgrade`)
 
@@ -108,7 +117,7 @@ Single function `exit_code::code_for(&Error) -> i32` in [exit_code.rs](../crates
 
 See the [complete status table](07-error-model.md#exit-code-mapping).
 
-Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's help, version and usage errors itself, through [output.rs](../crates/kleya-cli/src/output.rs).
+Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's help, version and usage errors itself, through [output.rs](../crates/kleya-cli/src/output.rs). A usage error of a command line that can have a secret in it by mistake (`kleya creds`, `--preset`, `--variable`) shows only the usage and leaves out what was typed.
 
 ---
 
@@ -122,7 +131,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
 - If a result, prompt, help text or usage error cannot be written, for example because the reader of a pipe has exited, the command returns `Io` (74). The error says that the output was lost. A question that cannot be shown is never taken as answered. A command that changes several things completes them all before it returns that status, and a failure of the action itself takes precedence over it. A log line or progress hint on stderr that cannot be written is dropped and changes nothing else.
 - Foreground `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout for child bytes and return child exit status (or `128 + signal`) directly.
-- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya list --json` emits `ProviderNode` items; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, `kleya space artifact list --json`, `kleya space quarantine list --json`, and `kleya space members --json` emit `CliEnvelope` list items; and `kleya node revoke --json`, `kleya space status --json`, `kleya space store move --json`, `kleya space quarantine restore --json`, `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
+- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya creds status --json` emits one `CredsStatus` as `data`. `kleya list --json` emits `ProviderNode` items; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, `kleya space artifact list --json`, `kleya space quarantine list --json`, and `kleya space members --json` emit `CliEnvelope` list items; and `kleya node revoke --json`, `kleya space status --json`, `kleya space store move --json`, `kleya space quarantine restore --json`, `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
 
 ---
 
@@ -135,6 +144,8 @@ SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request 
 `kleya connect`, `kleya node exec`, `node harness`, `node apply`, `node configure`, `node copy` and `node terminal` end within a second after SIGINT, wherever they wait: for `kleyad` to start, for the Node, for a stream or for a program. They exit `130` (`NodeWaitCancelled`), also if a program was running. `kleya launch` does the same while it looks up its release, while it waits for `kleyad` and, once the Node runs, for the Node to connect, to be ready and to be set up; the Node keeps running. `kleya` closes its session and does not wait for the Node, which ends the program (see [Cancellation](nodes/specs/03-process-io-and-terminals.md#pipe-and-pty-rules)). The terminal becomes raw only once the streams of the program are open, so until then Ctrl-C is a SIGINT. Two things can take longer: a provider plugin that looks up the handle gets 2 seconds to end, and a change of an access record that has begun is completed first. A question that the user declines returns `UserAborted` (10) as elsewhere.
 
 SIGINT does not interrupt the local step of `kleya node revoke`. During the notice to the Node it ends the wait, and the command exits `76` with the reason `interrupted`. While the command sees to the Spaces of the Node, SIGINT starts nothing new and keeps what is done (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
+
+`kleya creds store`, `kleya creds remove` and `kleya space creds <sync|revoke>` exit `10` after SIGINT, wherever they wait: for a value or an answer, for another command that changes the stored secrets, for the key store of the root key, for a provider program, which ends with all that it has started, for macOS to ask whether `kleya` may read a value, for the worker or for `kleya-spaced`. A change in the Keychain that has begun is completed first. Once `sync` has begun to send, the receiver can have got the credentials. stderr then says so and names the command that wipes them there, and the entry in the [list of deliveries](11-credentials-and-sso.md#deliveries-of-stored-secrets) stays.
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 

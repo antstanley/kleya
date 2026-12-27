@@ -57,6 +57,23 @@ pub fn build_command(adapter: &TerminalAdapter) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Name the adapter if its program is missing. Other errors stay as they are.
+fn not_started(command: &Command, error: std::io::Error) -> kleya_core::Error {
+    let command = command.as_std();
+    let path = command.get_envs().find(|(name, _)| *name == "PATH");
+    let path = path.and_then(|(_, value)| value?.to_str());
+    let cwd = command.get_current_dir();
+    match (error.kind(), command.get_program().to_str(), path, cwd) {
+        (
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied,
+            Some(program),
+            Some(path),
+            Some(cwd),
+        ) => crate::process::start_failure(program, path, cwd),
+        _ => error.into(),
+    }
+}
+
 /// Execute `command` within a 30-second bound, reading at most `64 KiB` of stdout
 /// and parsing a control-free session reference.
 ///
@@ -70,7 +87,8 @@ pub async fn launch(mut command: Command, format: AdapterResult) -> Result<Strin
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(|e| not_started(&command, e))?;
         let mut output = Vec::new();
         let mut stdout = child
             .stdout
@@ -120,6 +138,17 @@ mod tests {
             )?,
             "session:123"
         );
+        let missing =
+            TerminalAdapter::parse(br#"{"name":"test","launch":["no-adapter"],"result":"line"}"#)?;
+        let mut cmd = build_command(&missing)?;
+        cmd.current_dir("/").env_clear().env("PATH", "/none");
+        let reason = launch(cmd, missing.result).await.err();
+        let reason = reason.map_or_default(|e| e.to_string());
+        assert!(
+            reason.ends_with("program 'no-adapter' not found in /none"),
+            "{reason}"
+        );
+
         for bad in ["", "one\ntwo", "\x1b[0m"] {
             assert!(parse_reference(bad.as_bytes().to_vec(), AdapterResult::Line).is_err());
         }

@@ -187,6 +187,7 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `<store_dir>/<space>/` | `0700` | `kleya-spaced` | The local store of a Space whose place you have chosen, and `place.json`, by which Kleya recognizes the disk |
 | `/var/lib/kleya/spaces/` | `0700` | `kleya-spaced --system-node` | Local Space state on a Node |
 | `~/.config/kleya/session/` | `0700` | `kleya` | Dedicated session issuer pins (`<preset>.pub`, `<preset>.sig`) and WSL bridge files |
+| `~/.config/kleya/creds/` | `0700` | `kleya` | [Stored secrets](credentials.md#stored-secrets) in `secrets/<name>.json` (`0600`), on Linux with the value, and `deliveries.jsonl`, the list of the Nodes that got one. Do not copy `secrets/` or put it in a repository |
 | `~/.config/kleya/run/` (or `$XDG_RUNTIME_DIR/kleya`, `/run/kleya`, or `/tmp/kleya-<uid>`) | `0700` | `kleyad` | `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` (`0600`) |
 | `~/space/<name>` | — | `kleya space mount` | Default local Space mountpoint |
 

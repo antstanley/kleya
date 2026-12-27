@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 
 const ALIASES_FILE: &str = "aliases.json";
 const LOCK_FILE: &str = "lock";
+/// Begin of the name of a file that is not in its place yet.
+pub(crate) const TEMPORARY_PREFIX: &str = ".kleya-tmp-";
 /// Provider in the binding of a Node that was enrolled by hand.
 const MANUAL_PROVIDER: &str = "manual";
 
@@ -390,7 +392,7 @@ fn link_new(staged: &Path, dest: &Path) -> Result<()> {
 fn stage_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     debug_assert_eq!(dest.parent(), Some(dir));
     let mut staged = tempfile::Builder::new()
-        .prefix(".kleya-tmp-")
+        .prefix(TEMPORARY_PREFIX)
         .tempfile_in(dir)?;
     fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
     staged.write_all(bytes)?;

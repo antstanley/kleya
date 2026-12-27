@@ -56,6 +56,14 @@ export KLEYA_RUNTIME_DIR=/run/kleya
 
 A Node whose `kleya-noded` is older than this behavior needs the same line, or `kleya node update <HANDLE>`.
 
+### `program '...' not found in ...` (exit `74`)
+
+The Node has no such program in the directories that the message lists. These are not the ones of your login shell: `~/.zshrc` and `~/.profile` do not count. Install the program into `~/.local/bin` on the Node, for example with a job, or give its full path. A Node that was launched with an earlier release has no Codex. On a newer one, look for `Codex was not installed` in the log of its first boot:
+
+```bash
+kleya node exec dev -- sudo grep 'kleya: warning' /var/log/cloud-init-output.log
+```
+
 ### `the kleyad of this Node does not answer` (exit `74`)
 
 With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs. It never starts one of its own there, which would cut the Node off from the paired machine. It waits up to 10 seconds for a restart, and then fails. `systemctl status kleyad` shows the reason, and `sudo systemctl restart kleyad` starts it again.
@@ -108,6 +116,32 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `kleyad binary not found in …` | Core daemon missing from `bin_dir` | Install it from the `kleya-daemon` archive or installer of your `kleya`'s release (see [Install](getting-started.md#2-install-kleya-and-kleyad)) |
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
+
+## Stored secrets
+
+### `NAME is not stored on this machine` (exit `2`)
+
+`--preset` found no plugin, binding or stored secret of that name. The message has the command that stores it. Nothing was sent, also none of the other secrets of the command.
+
+### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
+
+`kleya space creds sync` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+
+### A file below `creds/` `is not used` (exit `2`)
+
+The file or directory is a link, belongs to somebody else, can be read by others, or is damaged. For a secret, check who could have read it, and store it again with `kleya creds store`, which replaces the file. For `deliveries.jsonl`, run the `mv` command of the message. `kleya creds status` still reads the file under its new name. It goes on to exit `2` until you have repaired the file, for example with `chmod 600`.
+
+### macOS asks whether `kleya` may use the item `dev.kleya.creds`
+
+The Keychain asks when a `kleya` that did not store the secret reads it, for example after an update. If you have just updated `kleya`, choose **Always Allow**. Without a terminal, `kleya` does not let macOS ask, and exits `10`.
+
+### `the Keychain did not give access` (exit `10`)
+
+You chose **Deny**, or the Keychain is locked and macOS cannot ask, for example in an SSH session. Repeat the command in a terminal window on the Mac, or run `security unlock-keychain` first.
+
+### `the Keychain has not deleted the item` (exit `74`)
+
+`kleya creds store` and `remove` delete the old value first, also one that an earlier version of `kleya` has stored. macOS has kept it and does not say why. Run `security unlock-keychain` and repeat the command, or delete the item `dev.kleya.creds` with the name of the secret as its account in Keychain Access.
 
 ## `\u001b`, `\n` or similar in output
 

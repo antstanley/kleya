@@ -69,6 +69,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags the instance, its volumes, its network interface and its spot request with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. A new `kleya-service` group gets the same tags with its own name. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
+- **Tools:** The first boot installs zsh, tmux, Git, GitHub CLI, Rust, Node.js, Python, uv, `jj` and the coding harnesses Claude Code and Codex. If Codex cannot be installed, the Node becomes ready without it, and `/var/log/cloud-init-output.log` has a warning. To add another harness, install it with a job (`kleya node apply`) into `~/.local/bin`, which is on the `PATH` of every program that Kleya starts.
 - **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
 
@@ -334,6 +335,7 @@ kleya connect dev
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
 - A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
+- If the program does not exist on the Node, the error names it and the directories that were searched: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
@@ -481,6 +483,7 @@ sudo -n -l /usr/bin/systemctl restart -- kleya-noded.service
 
   This needs the root key of each Space, `kleya-spaced` and access to the bucket. A yes does the same as [`kleya space revoke`](spaces.md#removing-a-member) for each Space. The Node itself is already revoked when the question appears, whatever you answer. In scripts, add `--spaces` to do it without a question. Without a terminal and without the flag, the command only reminds you.
 - **Spaces that are left.** For each Space whose access did not end, the command prints the reason and the `kleya space revoke SPACE --node HANDLE` to run. This includes Spaces that do not list the Node: if it unmounted the Space, it can still hold a grant that has not expired. Their keys are not changed.
+- **Secrets that it got.** The command names the [stored secrets](credentials.md#stored-secrets) that were sent to the Node. It may still have them, so end each at its issuer and store a new one.
 - **What you still have to do.** Revoking does not remove the Node's access to the bucket. Do that with your storage provider. If the Node still cooperates, first unmount its Spaces, so that its edits are stored, and run `kleya space creds revoke SPACE --node HANDLE`, both before `kleya node revoke`. A Space that the Node has unmounted no longer lists it, so also run `kleya space revoke SPACE --node HANDLE` for each of them.
 
 ## Building a custom compute provider plugin (`node-provider/v1`)
