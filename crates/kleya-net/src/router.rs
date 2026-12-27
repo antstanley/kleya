@@ -2355,8 +2355,9 @@ mod tests {
         }
     }
 
-    /// Less than the 30 seconds after which QUIC gives up a peer that says nothing.
-    const LEFT_LIMIT: Duration = Duration::from_secs(20);
+    /// Less than the 20 seconds after which a peer closes a session that is not authenticated, and
+    /// the 30 after which QUIC gives up a peer that says nothing.
+    const LEFT_LIMIT: Duration = Duration::from_secs(10);
 
     async fn is_left_alone(host: &Host) {
         let router = &host.router;
