@@ -3,18 +3,13 @@
 
 use super::{nfs_client::kernel::can_mount, nfs_client::kernel::MountGuard, Bench, Machine, Out};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use kleya_cli::{
-    bus::{KleyadBus, RuntimePaths},
-    node::manual_enroll_nonce,
-};
+use kleya_cli::node::manual_enroll_nonce;
 use kleya_core::{remote::Enrollment, AlpnName, CapabilityName, PluginName};
 use kleya_daemon::{
     core_session::DaemonCoreHandler,
     supervision::{CapabilitySupervisor, UnitController},
 };
-use kleya_ipc::{
-    CoreFrame, EnrollOpenRequest, HostBinding, HostBindingState, NodeKind, RemoteCoreOptions,
-};
+use kleya_ipc::{EnrollOpenRequest, HostBinding, HostBindingState, NodeKind};
 use kleya_net::{
     bind_endpoint, close_endpoint, enroll_helper::EnrollOpener, identity::save_host_binding,
     storage::private_dir, BusRouter, BusServer, HostIdentity,
@@ -39,7 +34,6 @@ use std::{
     fs,
     io::Read as _,
     net::SocketAddr,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -47,6 +41,13 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
+// Only for the tests with a stored secret.
+#[cfg(not(target_os = "macos"))]
+use {
+    kleya_cli::bus::{KleyadBus, RuntimePaths},
+    kleya_ipc::{CoreFrame, RemoteCoreOptions},
+    std::os::unix::fs::PermissionsExt as _,
+};
 
 // On macOS it would change the real Keychain of whoever runs the tests.
 #[cfg(not(target_os = "macos"))]
@@ -54,6 +55,7 @@ mod stored;
 
 #[cfg(not(target_os = "macos"))]
 mod approved;
+#[cfg(not(target_os = "macos"))]
 mod programs;
 #[cfg(not(target_os = "macos"))]
 mod replaced;
@@ -239,6 +241,7 @@ impl Node {
     }
 
     /// Pair the Node by the secret of its launch, as `kleya launch` does when it has started.
+    #[cfg(not(target_os = "macos"))]
     async fn launched(&self, machine: &Machine) {
         // Of the provider only the part that seals the secret. This one leaves it readable.
         let sealer = self.tmp.path().join("plugins/kleya-node-mock");
