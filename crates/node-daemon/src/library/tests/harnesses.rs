@@ -129,9 +129,8 @@ fn what_omp_can_read_in_its_second_file_counts() {
         symlink(&target, node.home(SECOND)).unwrap();
     };
     let large = |node: &Node| node.write(SECOND, &format!("{docs}{}", " ".repeat(1_048_576)));
-    let cases: [(&dyn Fn(&Node), _); 2] =
-        [(&linked, LibraryCause::Path), (&large, LibraryCause::Size)];
-    for (put, cause) in cases {
+    for (is_link, cause) in [(true, LibraryCause::Path), (false, LibraryCause::Size)] {
+        let put = |node: &Node| if is_link { linked(node) } else { large(node) };
         let node = Node::new();
         put(&node);
         let report = checked(node.try_attach(&omp(), FORCE).unwrap());
