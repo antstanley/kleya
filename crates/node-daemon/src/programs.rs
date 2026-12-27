@@ -5,6 +5,7 @@
 //! outside. `unsafe` code is forbidden, so nothing can run between `fork` and `exec` either.
 
 use crate::{
+    credentials::Secrets,
     failure,
     groups::{self, Groups, SessionGroup},
     process::{start_failure, Settings},
@@ -12,10 +13,12 @@ use crate::{
 use kleya_core::{
     limits::{REMOTE_REASON_CHARS_MAX, SESSION_OOM_SCORE_ADJ},
     remote::MemorySize,
+    secrets::other_logins,
     Error, Result,
 };
-use node_core::{MemoryShortage, NodeFrame};
+use node_core::{Environment, MemoryShortage, NodeFrame};
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::{fs::FileExt as _, process::CommandExt as _},
@@ -169,12 +172,12 @@ impl Session {
         memory
     }
 
-    /// The command line that starts `argv` in this session.
+    /// The command line that starts `argv` in this session, with `secrets` in its environment.
     ///
     /// # Errors
     ///
     /// Returns [`Error::ConfigInvalid`] if `argv` names no program.
-    pub fn program(&self, argv: &[String]) -> Result<Program> {
+    pub fn program(&self, argv: &[String], secrets: Secrets) -> Result<Program> {
         let Some(name) = argv.first().filter(|name| !name.is_empty()).cloned() else {
             return Err(crate::invalid("expected a program"));
         };
@@ -185,6 +188,7 @@ impl Session {
                 name,
                 argv,
                 report: None,
+                secrets,
             });
         };
         // A full disk must not keep anybody from deleting files.
@@ -207,17 +211,19 @@ impl Session {
             name,
             argv: line,
             report,
+            secrets,
         })
     }
 }
 
 /// A program that is about to run.
-#[derive(Debug)]
 pub struct Program {
     /// The program that the controller asked for, without the helper that starts it.
     name: String,
     argv: Vec<OsString>,
     report: Option<NamedTempFile>,
+    /// Only until the program has started.
+    secrets: Secrets,
 }
 
 impl Program {
@@ -231,6 +237,28 @@ impl Program {
     #[must_use]
     pub fn arguments(&self) -> &[OsString] {
         &self.argv[1..]
+    }
+
+    /// Every variable of the program: those of `settings`, and the secrets, which win. A login of
+    /// an agent among them is the only one.
+    ///
+    /// It borrows all values, so that no copy of a secret is made here.
+    #[must_use]
+    pub fn environment<'a>(&'a self, settings: &'a Settings) -> BTreeMap<&'a str, &'a str> {
+        let borrowed = |env: &'a Environment| env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        let mut env: BTreeMap<_, _> = borrowed(&settings.env).collect();
+        if let Some(secrets) = &self.secrets {
+            for name in other_logins(&secrets.values) {
+                env.remove(name);
+            }
+            env.extend(borrowed(&secrets.values));
+        }
+        env
+    }
+
+    /// Let go of the secrets, which the program has by now.
+    pub(crate) fn forget_secrets(&mut self) {
+        self.secrets = None;
     }
 
     /// Say what the controller is told about a program that cannot be started with `settings`.

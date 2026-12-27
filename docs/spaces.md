@@ -637,6 +637,8 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 
 The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`, the others are removed, so that a coding agent never finds two logins.
 
+`kleya node harness --space` and `kleya launch --space --connect` also take `--preset`, for a [secret of one program](credentials.md#secrets-for-one-program). It replaces what the Space has for that variable, in this program only.
+
 ### Programs in a workspace that was lost
 
 `kleya space exec` checks its workspace every two seconds. If the workspace is paused, or another host has taken it, the program is asked to end (`SIGTERM`), is killed 10 seconds later, and the command exits `75`. If the workspace is lost already, the program is not started. Only the program itself is stopped, so one that starts others must end them.

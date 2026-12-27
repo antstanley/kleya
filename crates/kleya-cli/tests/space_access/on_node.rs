@@ -44,6 +44,9 @@ use tokio_util::sync::CancellationToken;
 #[cfg(not(target_os = "macos"))]
 mod stored;
 
+#[cfg(not(target_os = "macos"))]
+mod programs;
+
 /// The daemons run already, so `kleyad` has no unit to change.
 struct NoUnits;
 

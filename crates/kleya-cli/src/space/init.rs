@@ -40,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod command;
+pub(crate) use command::quoted;
 mod finish;
 mod prefix;
 
