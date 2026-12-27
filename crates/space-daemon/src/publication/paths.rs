@@ -69,6 +69,15 @@ pub(super) fn current(inode: &StoredInode) -> Option<SharedEntry> {
     }
 }
 
+/// What this host has at `path` that hosts can share. An attribute file of macOS counts as
+/// nothing, and gives way to whatever the store has there.
+fn shareable(change: &SharedChange<'_>, path: &str) -> Result<Option<StoredInode>> {
+    if change.is_attribute_file(path)? {
+        return Ok(None);
+    }
+    change.inode(path)
+}
+
 /// Merge the area of a slice on a host that publishes nothing. Files in `unknown`, whose content
 /// has not been read yet, stay as they are for now.
 pub(super) fn follow(
@@ -193,7 +202,7 @@ impl Aside<'_> {
             return Ok(None);
         };
         let path = format!("{}/{}", self.slice.area(), item.path);
-        let Some(here) = change.inode(&path)? else {
+        let Some(here) = shareable(change, &path)? else {
             return Ok(None);
         };
         let is_in_the_way = match here.ftype {
@@ -247,7 +256,7 @@ fn apply_one(
 ) -> Result<Made> {
     let place = |path: &str| format!("{}/{path}", slice.area());
     let path = place(&item.path);
-    let here = change.inode(&path)?;
+    let here = shareable(change, &path)?;
     let is_moved = moved.contains(item.path.as_str());
     let is_expected = match (&here, &item.from) {
         (None, None) => true,
@@ -263,6 +272,10 @@ fn apply_one(
         let is_whole = |file: &StoredInode| file.ftype != FType3::Dir && !stays_here(slice, file);
         if !change.inode(&source)?.is_some_and(|file| is_whole(&file)) {
             return Ok(Made::Changed);
+        }
+        if here.is_none() {
+            // An attribute file can have the name.
+            change.remove(&path)?;
         }
         // What was written to it since goes with it, and is a change of the copy from now on. A
         // merge that waits for a quiet moment would store one more copy each time.

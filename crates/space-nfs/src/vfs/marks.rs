@@ -1,8 +1,9 @@
 //! Which changes by clients exist on this host only, and what a snapshot has covered of them.
 
-use super::SpaceVfs;
+use super::{attribute_files::last_name, SpaceVfs};
 use crate::{
     proto::FType3,
+    stability::{note_touched, Touched},
     storage::{EditMark, EditState, StoreTx, StoredInode},
 };
 use space_core::{
@@ -85,13 +86,20 @@ impl SpaceVfs {
     /// Commit what a client has changed at `rel_paths`, together with the marks that say so.
     ///
     /// The change is not durable yet. The server waits for that before it answers, if the client
-    /// has to be told so, and holds no lock meanwhile.
+    /// has to be told so, and holds no lock meanwhile. A change that touched only attribute files
+    /// of macOS is no edit, and marks nothing.
     pub(super) fn commit_edit(
         &self,
         mut tx: StoreTx<'_>,
         rel_paths: &[impl AsRef<str>],
+        touched: Touched,
     ) -> Result<()> {
-        assert!(!rel_paths.is_empty());
+        assert!(!rel_paths.is_empty() && touched != Touched::Nothing);
+        if touched == Touched::Attributes {
+            tx.commit_unsynced()?;
+            note_touched(touched);
+            return Ok(());
+        }
         let ignore = self.current_ignore();
         let marks: BTreeSet<EditMark> = rel_paths
             .iter()
@@ -106,6 +114,7 @@ impl SpaceVfs {
             })?;
         }
         tx.commit_unsynced()?;
+        note_touched(touched);
         self.edit_clock.note(&marks);
         if rel_paths
             .iter()
@@ -203,6 +212,7 @@ impl SpaceVfs {
             } else if inode.has_extents
                 && inode.remote_payload.is_none()
                 && inode.content_ns > stored_until
+                && !self.store.is_attribute_file(last_name(&path), ino)?
                 && counted.insert(ino)
             {
                 found.files += 1;

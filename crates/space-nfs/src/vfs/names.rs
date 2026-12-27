@@ -11,6 +11,7 @@ use crate::{
 };
 use space_core::{
     artifacts::is_removed,
+    attribute_files::is_attribute_name,
     slices::{route_path, SliceRoute},
     Result,
 };
@@ -125,13 +126,16 @@ impl SpaceVfs {
     }
 
     /// Whether the store decides a request, because it is about names in `shared/`. Whoever
-    /// creates a file without asking whether it exists needs no decision.
+    /// creates a file without asking whether it exists needs no decision. Nor does an attribute
+    /// file of macOS, which the store never holds.
     fn is_decided_by_store(&self, call: &NameCall) -> bool {
-        let is_exclusive = |how: &CreateHow3| !matches!(how, CreateHow3::Unchecked(_));
         let places: &[&NameAt] = match call {
-            NameCall::Create { at, how } if is_exclusive(how) => &[at],
-            NameCall::Create { .. } => &[],
-            NameCall::MakeDir { at, .. }
+            NameCall::Create {
+                how: CreateHow3::Unchecked(_),
+                ..
+            } => return false,
+            NameCall::Create { at, .. }
+            | NameCall::MakeDir { at, .. }
             | NameCall::Symlink { at, .. }
             | NameCall::Link { at, .. }
             | NameCall::Remove(at)
@@ -139,7 +143,49 @@ impl SpaceVfs {
             NameCall::Rename { from, to } => &[from, to],
         };
         let is_elsewhere = |at: &&NameAt| self.claims_place(at.dir, &at.name) == Place::Elsewhere;
-        places.iter().all(is_elsewhere) && places.iter().any(|at| self.shared_path(at).is_some())
+        let (taken, given) = self.stored_paths(call);
+        places.iter().all(is_elsewhere) && (taken.is_some() || given.is_some())
+    }
+
+    /// The paths in `shared/` that the store no longer has after a request, and that it gets by
+    /// it.
+    ///
+    /// A new file under the name of an attribute file is one until something else is written to
+    /// it. It then goes to the store as a new file does that was created without asking.
+    fn stored_paths(&self, call: &NameCall) -> (Option<String>, Option<String>) {
+        let ino = |at: &NameAt| {
+            let entries = self.store.get_dirents(at.dir).ok()?;
+            entries.get(&at.name).copied()
+        };
+        let holds = |ino: Option<u64>, name: &str| {
+            ino.is_some_and(|ino| self.store.is_attribute_file(name, ino).unwrap_or(false))
+        };
+        match call {
+            NameCall::Create { at, .. } => {
+                let is_stored = !is_attribute_name(&at.name);
+                (None, self.shared_path(at).filter(|_| is_stored))
+            }
+            NameCall::MakeDir { at, .. } | NameCall::Symlink { at, .. } => {
+                (None, self.shared_path(at))
+            }
+            NameCall::Link { file, at } => {
+                let is_stored = !holds(Some(*file), &at.name);
+                (None, self.shared_path(at).filter(|_| is_stored))
+            }
+            NameCall::Remove(at) | NameCall::RemoveDir(at) => {
+                let is_stored = !holds(ino(at), &at.name);
+                (self.shared_path(at).filter(|_| is_stored), None)
+            }
+            NameCall::Rename { from, to } => {
+                let moved = ino(from);
+                let was_stored = !holds(moved, &from.name);
+                let is_stored = !holds(moved, &to.name);
+                (
+                    self.shared_path(from).filter(|_| was_stored),
+                    self.shared_path(to).filter(|_| is_stored),
+                )
+            }
+        }
     }
 
     /// Path in `shared/` of a name that the store can hold.
@@ -169,16 +215,9 @@ impl SpaceVfs {
         if let Some(known) = known {
             return Ok(CheckedCall::Answer(known));
         }
-        let mut paths = NamePaths::default();
-        match call {
-            NameCall::Create { at, .. }
-            | NameCall::MakeDir { at, .. }
-            | NameCall::Symlink { at, .. } => paths.given = self.shared_path(at),
-            NameCall::Remove(at) | NameCall::RemoveDir(at) => paths.taken = self.shared_path(at),
-            NameCall::Link { file, at } => {
-                paths.source = Some(self.rel_path_for(*file, None));
-                paths.given = self.shared_path(at);
-            }
+        let (taken, given) = self.stored_paths(call);
+        let source = match call {
+            NameCall::Link { file, .. } => Some(self.rel_path_for(*file, None)),
             NameCall::Rename { from, to } => {
                 let ino = |at: &NameAt| -> Result<Option<u64>> {
                     Ok(self.store.get_dirents(at.dir)?.get(&at.name).copied())
@@ -187,10 +226,15 @@ impl SpaceVfs {
                     let same = self.change_names_now(call, Step::Check);
                     return Ok(CheckedCall::Answer(same));
                 }
-                paths.source = Some(self.rel_path_for(from.dir, Some(&from.name)));
-                (paths.taken, paths.given) = (self.shared_path(from), self.shared_path(to));
+                Some(self.rel_path_for(from.dir, Some(&from.name)))
             }
-        }
+            _ => None,
+        };
+        let paths = NamePaths {
+            source,
+            taken,
+            given,
+        };
         Ok(CheckedCall::Possible(paths))
     }
 

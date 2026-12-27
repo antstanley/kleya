@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     proto::{FType3, NfsStat3, WccData},
+    stability::Touched,
     storage::{Room, StoreTx, StoredInode},
 };
 use space_core::artifacts::is_removed;
@@ -19,6 +20,7 @@ struct Renamed {
     moved: StoredInode,
     /// Number of the object that had the new name, and whether it was its last one.
     overwritten: Option<(u64, bool)>,
+    touched: Touched,
 }
 
 /// The two directories of a rename. They are the same one if it only changes a name.
@@ -148,6 +150,8 @@ impl SpaceVfs {
             check_not_workspace_root(&to_rel)?;
         }
         let existing = to_entries.get(to_name).copied();
+        let touched = Self::renames(&tx, &moved, existing, (from_name, to_name));
+        let touched = touched.map_err(|err| change_failed(&err))?;
         let overwritten = self.overwrite(&mut tx, existing, &moved)?;
 
         let (from_before, to_before) = (from.clone(), to.clone());
@@ -170,7 +174,11 @@ impl SpaceVfs {
             return Ok(done);
         }
         let places = [(dirs.from.ino, from_name), (dirs.to.ino, to_name)];
-        let renamed = Renamed { moved, overwritten };
+        let renamed = Renamed {
+            moved,
+            overwritten,
+            touched,
+        };
         self.finish_rename(tx, places, (&from_rel, &to_rel), &renamed, step)?;
         Ok(done)
     }
@@ -187,6 +195,23 @@ impl SpaceVfs {
             return Err(NfsStat3::Inval);
         }
         Ok(moved)
+    }
+
+    /// What a rename touches: the object under both names, and the one that it replaces.
+    fn renames(
+        tx: &StoreTx<'_>,
+        moved: &StoredInode,
+        existing: Option<u64>,
+        (from_name, to_name): (&str, &str),
+    ) -> space_core::Result<Touched> {
+        let replaced = existing.map(|ino| tx.inode(ino)).transpose()?.flatten();
+        let is_only_attributes = tx.is_attribute_file(from_name, moved)?
+            && tx.is_attribute_file(to_name, moved)?
+            && match &replaced {
+                Some(replaced) => tx.is_attribute_file(to_name, replaced)?,
+                None => true,
+            };
+        Ok(Touched::by(is_only_attributes))
     }
 
     /// Take the name of the object `existing`, if there is one, for `moved`. Returns its number,
@@ -241,7 +266,7 @@ impl SpaceVfs {
             .and_then(|()| self.publish_moved(&mut tx, moved, from_rel, to_rel))
             .and_then(|()| self.note_moved_content(&mut tx, moved, from_rel, to_rel))
             .and_then(|()| step.note(&mut tx))
-            .and_then(|()| self.commit_edit(tx, &[from_rel, to_rel]))
+            .and_then(|()| self.commit_edit(tx, &[from_rel, to_rel], renamed.touched))
             .map_err(|err| change_failed(&err))?;
         if let Some((ino, is_gone)) = renamed.overwritten {
             self.unlink_parent_ref(ino, to.0, to.1, is_gone);

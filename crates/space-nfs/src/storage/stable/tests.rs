@@ -18,7 +18,6 @@ use std::{
 };
 
 const KEY: [u8; 32] = [7; 32];
-const NEVER: Duration = Duration::from_secs(100_000);
 const FILES: u64 = 4;
 
 fn open(dir: &Path) -> EncryptedLocalStore {
@@ -30,7 +29,7 @@ fn patient_store(dir: &Path) -> EncryptedLocalStore {
     // A new database has another name until it is complete.
     drop(open(dir));
     let store = open(dir);
-    store.stable.state().delay = NEVER;
+    store.sync_only_when_asked();
     store.sync().unwrap();
     store
 }
@@ -70,13 +69,6 @@ fn extent_files(store: &EncryptedLocalStore) -> usize {
     fs::read_dir(store.upper_dir()).unwrap().count()
 }
 
-fn record(dir: &Path) -> Recording {
-    let extents = fs::read_dir(dir.join(EXTENTS_DIR)).unwrap();
-    let mut files: Vec<_> = extents.map(|file| file.unwrap().path()).collect();
-    files.push(dir.join(DATABASE_FILE));
-    Recording::start(dir, &files)
-}
-
 /// Whatever the power failure keeps of what was not synced, the store opens, and it is as some
 /// change has left it that is no older than the last one that was promised.
 #[test]
@@ -84,7 +76,7 @@ fn a_power_failure_loses_whole_changes_from_the_end_and_none_that_was_promised()
     let dir = tempfile::tempdir().unwrap();
     let mut dice = Dice::new(1);
     let store = Arc::new(patient_store(dir.path()));
-    let recording = record(dir.path());
+    let recording = Recording::of_store(dir.path());
     let mut states = vec![BTreeMap::new()];
     // Snapshots come and go meanwhile.
     let mut pins = VecDeque::new();
@@ -149,7 +141,7 @@ fn a_power_failure_while_the_database_grows_or_shrinks_leaves_a_store_that_opens
     let dir = tempfile::tempdir().unwrap();
     let store = patient_store(dir.path());
     let database_bytes = || fs::metadata(dir.path().join(DATABASE_FILE)).unwrap().len();
-    let recording = record(dir.path());
+    let recording = Recording::of_store(dir.path());
     let (mut promises, mut lengths) = (vec![(0, 0)], vec![database_bytes()]);
     for number in 1..=3 * VALUES {
         // It is filled, emptied and filled again.
@@ -182,7 +174,7 @@ fn a_power_failure_while_the_database_grows_or_shrinks_leaves_a_store_that_opens
 fn a_power_failure_keeps_what_each_of_several_writers_was_promised() {
     let dir = tempfile::tempdir().unwrap();
     let store = patient_store(dir.path());
-    let recording = record(dir.path());
+    let recording = Recording::of_store(dir.path());
     let promises = Mutex::new(vec![]);
     std::thread::scope(|scope| {
         for ino in 20..20 + FILES {
@@ -507,7 +499,7 @@ fn a_full_volume_fails_neither_a_change_that_was_made_nor_the_last_sync() {
     let db = Arc::new(db);
     let full = |_| Err(SpaceError::Io(io::ErrorKind::StorageFull.into()));
     let stable = Stable::start(Arc::clone(&db), disk, Arc::default(), Box::new(full)).unwrap();
-    stable.state().delay = NEVER;
+    stable.wait_for_ever();
     let table = redb::TableDefinition::<u64, u64>::new("test");
     let change = || {
         let mut tx = db.begin_write().unwrap();

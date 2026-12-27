@@ -53,6 +53,7 @@ use tempfile::TempDir;
 
 mod access;
 mod artifacts;
+mod attribute_files;
 mod background;
 mod beside;
 mod claims;

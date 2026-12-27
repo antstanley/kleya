@@ -4,6 +4,8 @@
 //! `space-nfs/tests/support/kernel.rs` says what they need.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[cfg(target_os = "linux")]
+mod attributes;
 mod conflicts;
 mod following;
 mod moves;
@@ -428,12 +430,12 @@ const ATTRIBUTES: &str = "
 #[cfg(not(target_os = "macos"))]
 const ATTRIBUTES: &str = "
     mkdir ws/agent-1/new
-    echo kept > ws/agent-1/new/._two.txt
+    { printf '\\0\\5\\26\\7'; head -c 4092 /dev/zero; } > ws/agent-1/new/._two.txt
     echo two > ws/agent-1/new/two.txt";
 
-/// macOS keeps the extended attributes of `<name>` in a file `._<name>`.
+/// macOS keeps the extended attributes of `<name>` in a file `._<name>`, which stays on its host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn attributes_of_macos_move_with_a_workspace_and_are_not_committed() {
+async fn attributes_of_macos_stay_on_their_host_and_are_not_committed() {
     if !can_mount() {
         return;
     }
@@ -450,13 +452,17 @@ async fn attributes_of_macos_move_with_a_workspace_and_are_not_committed() {
         let path = "ws/agent-1/new/._two.txt";
         let content = a.served(path).await;
         assert!(content.is_some());
+        // A file of the user can have such a name.
+        a.sh("echo mine > ws/agent-1/new/._mine").await;
         let tracked = a.sh(&format!("cd ws/agent-1; {tracked}")).await;
         assert!(tracked.contains("new/two.txt"), "{tracked}");
         assert!(!tracked.contains("._"), "{tracked}");
         assert_eq!(a.served(path).await, content);
         a.release("agent-1").await;
         b.attach("agent-1", false).await;
-        assert_eq!(b.served(path).await, content);
+        assert_eq!(b.served(path).await, None);
+        b.prints("cd ws/agent-1/new; cat two.txt ._mine", "two\nmine")
+            .await;
         a.stop().await;
         b.stop().await;
     }

@@ -18,6 +18,7 @@ use super::{contributed::SharedChange, validate_entry_name, SpaceVfs, WriteKind}
 use crate::{
     limits::{PATH_DEPTH_MAX, TAKEN_BATCH_BYTES, TAKEN_BATCH_FILES},
     proto::FType3,
+    stability::Touched,
     storage::{DiskTree, OnDisk, Room, StoreTx, StoredInode},
 };
 use content::Held;
@@ -284,8 +285,11 @@ impl Taking<'_, '_> {
         if inode.ftype == FType3::Dir {
             self.check_empty(change, path)?;
         }
+        let is_edit = !change.is_attribute_file(&full)?;
         change.remove(&full)?;
-        self.done.edited.push(path.to_owned());
+        if is_edit {
+            self.done.edited.push(path.to_owned());
+        }
         Ok(())
     }
 
@@ -332,8 +336,11 @@ impl Taking<'_, '_> {
         if !dir.is_some_and(|dir| dir.ftype == FType3::Dir) {
             return Err(invalid(&file.path, "has no directory in the store"));
         }
+        let had_attributes = change.is_attribute_file(&full)? || !change.exists(&full)?;
         self.create(change, &full, file)?;
-        self.done.edited.push(file.path.clone());
+        if !had_attributes || !change.is_attribute_file(&full)? {
+            self.done.edited.push(file.path.clone());
+        }
         Ok(())
     }
 
@@ -368,7 +375,9 @@ impl Taking<'_, '_> {
                 inode.mtime_ns = mtime_ns;
             }
             inode.ctime_ns = change.change.now.max(inode.ctime_ns.saturating_add(1));
-            self.done.edited.push(file.path.clone());
+            if !change.is_attribute_file(full)? {
+                self.done.edited.push(file.path.clone());
+            }
         }
         change.change.tx.put_inode(&inode)
     }
@@ -496,7 +505,7 @@ impl SpaceVfs {
             }
             let tree = taken.tree.path();
             let edited = done.edited.iter().map(|path| format!("{tree}/{path}"));
-            self.commit_edit(tx, &edited.collect::<Vec<_>>())
+            self.commit_edit(tx, &edited.collect::<Vec<_>>(), Touched::Other)
         };
         let done = self.change_in((room, count), work, commit)?;
         Ok(done.unwrap_or_default())

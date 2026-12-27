@@ -12,7 +12,9 @@ use super::{
     slice::{ChunkSet, CoordTurn, Place, Progress, SliceJob},
     union::{chunks_of, Source},
 };
-use crate::{contributions::repository::find, snapshot_build::FileContent};
+use crate::{
+    attribute_files::AttributeFiles, contributions::repository::find, snapshot_build::FileContent,
+};
 use space_core::{
     limits::MODE_MASK,
     model::{Blake3Digest, ChunkRef, InodePayload, SharedSlice},
@@ -111,12 +113,20 @@ struct Prepared {
     manifests: Manifests,
 }
 
-/// What is at a path and below it, by the path from there. The object itself has the empty one.
-fn subtree(view: &StoreView, path: &str) -> Result<BTreeMap<String, StoredInode>> {
+/// What is at a path and below it, by the path from there. The object itself has the empty one, and
+/// is there whatever it is. Of what is below it, the attribute files of macOS are left out.
+fn subtree(vfs: &SpaceVfs, view: &StoreView, path: &str) -> Result<BTreeMap<String, StoredInode>> {
+    let attribute_files = AttributeFiles::new(vfs, view);
     let mut found = BTreeMap::new();
     let mut open: Vec<(String, StoredInode)> = Vec::new();
     open.extend(find(view, path)?.map(|inode| (String::new(), inode)));
     while let Some((path, inode)) = open.pop() {
+        let name = path
+            .rsplit_once('/')
+            .map_or(path.as_str(), |(_, name)| name);
+        if attribute_files.has(name, &inode)? {
+            continue;
+        }
         if inode.ftype == FType3::Dir {
             let dir = if path.is_empty() {
                 String::new()
@@ -173,7 +183,12 @@ fn stored_version(
 
 impl Prepared {
     /// Read what a possible request needs. Returns `None` if some content is not stored.
-    fn read(view: &StoreView, paths: &NamePaths, change: &Request) -> Result<Option<Self>> {
+    fn read(
+        vfs: &SpaceVfs,
+        view: &StoreView,
+        paths: &NamePaths,
+        change: &Request,
+    ) -> Result<Option<Self>> {
         let mut prepared = Self {
             edit: NameEdit {
                 taken: paths.taken.clone(),
@@ -183,7 +198,7 @@ impl Prepared {
             manifests: Manifests::new(),
         };
         for path in paths.taken.iter().chain(&paths.given) {
-            for (below, inode) in subtree(view, &in_area(path))? {
+            for (below, inode) in subtree(vfs, view, &in_area(path))? {
                 let path = join(path, &below);
                 prepared.seen.insert(path, inode.ftype == FType3::Dir);
             }
@@ -194,7 +209,7 @@ impl Prepared {
         let mut below = BTreeMap::new();
         let mut entry = created(&change.call, change.mtime_ns);
         if let Some(source) = &paths.source {
-            for (at, inode) in subtree(view, source)? {
+            for (at, inode) in subtree(vfs, view, source)? {
                 if !at.is_empty() && SLICE.leaves_out(&join(&path, &at)) {
                     continue;
                 }
@@ -265,7 +280,7 @@ fn check(vfs: &SpaceVfs, request: &Request) -> Result<Checked> {
         CheckedCall::Possible(paths) => paths,
     };
     let view = vfs.store().view()?;
-    let prepared = Prepared::read(&view, &paths, request)?;
+    let prepared = Prepared::read(vfs, &view, &paths, request)?;
     Ok(prepared.map_or(Checked::Unstored, |it| Checked::Possible(Box::new(it))))
 }
 
@@ -344,7 +359,7 @@ impl SliceJob {
             let (view, pin) = vfs.store().pinned_view()?;
             let mut files = BTreeMap::new();
             for path in &wanted {
-                for (below, inode) in subtree(&view, path)? {
+                for (below, inode) in subtree(vfs, &view, path)? {
                     let is_stored = payload_of(&inode).is_some()
                         && chunks_of(&inode).iter().all(|chunk| carry.contains(chunk));
                     if inode.ftype == FType3::Reg && !is_stored {
@@ -499,7 +514,7 @@ impl SliceJob {
         turn.applied = None;
         turn.changes += 1;
         let applied = self.blocking(move |vfs| {
-            let local = LocalArea::read(&vfs.store().view()?, SLICE)?;
+            let local = LocalArea::read(vfs, &vfs.store().view()?, SLICE)?;
             let (known, unknown) = local.known();
             let bases: SliceBases<CoordBases> = read_slice(vfs.store())?;
             let there = &stored.listing.area;

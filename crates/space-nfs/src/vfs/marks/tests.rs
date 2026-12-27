@@ -429,7 +429,7 @@ async fn the_worktree_of_a_workspace_that_is_not_held_marks_nothing() {
         let path = format!("repo/.git/worktrees/{workspace}/HEAD");
         let mut tx = vfs.store.begin(Room::Free).unwrap();
         tx.put_meta("test", b"x").unwrap();
-        vfs.commit_edit(tx, &[path]).unwrap();
+        vfs.commit_edit(tx, &[path], Touched::Other).unwrap();
         vfs.store.edits().unwrap().is_unflushed(workspace)
     };
     assert!(marks(&main_ws()));

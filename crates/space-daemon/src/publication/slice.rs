@@ -9,7 +9,7 @@ use crate::{
     contributions::{
         apply::Applier,
         reader::RepoReader,
-        repository::{files_at, is_shared},
+        repository::{files_at, is_shared, SmallFiles},
         tools::RepoTools,
     },
     hydrate::PackletIndex,
@@ -282,9 +282,10 @@ fn forget_shared(vfs: &SpaceVfs, slice: SharedSlice) -> Result<()> {
         forget_adopted(vfs)?;
         roots.push("repo");
     }
+    let small = SmallFiles { vfs, view: &view };
     let mut inos = Vec::new();
     for root in roots {
-        let files = files_at(&view, root)?;
+        let files = files_at(&small, root)?;
         inos.extend(files.values().filter(|it| is_shared(it)).map(|it| it.ino));
     }
     vfs.set_contributed(&inos, None)

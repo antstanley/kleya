@@ -4,6 +4,7 @@
 //! moment can leave. What was synced is there. Of everything later, each piece of 512 bytes of a
 //! file, each length and each name is there or not, as a random number says.
 
+use crate::storage::{DATABASE_FILE, EXTENTS_DIR};
 use std::{
     collections::BTreeMap,
     fs,
@@ -143,6 +144,14 @@ pub(crate) struct Recording {
 }
 
 impl Recording {
+    /// Record what happens to a store in `root`. Its files have been synced.
+    pub(crate) fn of_store(root: &Path) -> Self {
+        let extents = fs::read_dir(root.join(EXTENTS_DIR)).unwrap();
+        let mut files: Vec<_> = extents.map(|file| file.unwrap().path()).collect();
+        files.push(root.join(DATABASE_FILE));
+        Self::start(root, &files)
+    }
+
     /// Record what happens to `files` and to whatever is created below `root`.
     pub(crate) fn start(root: &Path, files: &[PathBuf]) -> Self {
         let read = |path: &PathBuf| (path.clone(), fs::read(path).unwrap());

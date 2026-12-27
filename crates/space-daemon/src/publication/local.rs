@@ -1,6 +1,9 @@
 //! What this host has of the shared data at the moment of a capture.
 
-use crate::contributions::repository::{find, RepoFiles, Repository, SmallFiles};
+use crate::{
+    attribute_files::AttributeFiles,
+    contributions::repository::{find, RepoFiles, Repository, SmallFiles},
+};
 use space_core::{
     limits::{MODE_MASK, SHARED_DEPTH_MAX},
     model::{InodePayload, SharedSlice, WorkspaceName},
@@ -65,8 +68,10 @@ pub(super) fn stays_here(slice: SharedSlice, inode: &StoredInode) -> bool {
 }
 
 impl LocalArea {
-    pub(super) fn read(view: &StoreView, slice: SharedSlice) -> Result<Self> {
+    /// Read it without the attribute files of macOS, which no other host gets.
+    pub(super) fn read(vfs: &SpaceVfs, view: &StoreView, slice: SharedSlice) -> Result<Self> {
         let mut area = Self::default();
+        let attribute_files = AttributeFiles::new(vfs, view);
         // No program can remove it. An empty area would delete what all hosts have in it.
         let root = find(view, slice.area())?.filter(|root| root.ftype == FType3::Dir);
         let root = root.ok_or_else(|| SpaceError::NotFound {
@@ -81,6 +86,9 @@ impl LocalArea {
                     continue;
                 }
                 let inode = view.named_inode(ino)?;
+                if attribute_files.has(&name, &inode)? {
+                    continue;
+                }
                 match inode.ftype {
                     FType3::Dir if depth >= SHARED_DEPTH_MAX => {
                         area.left_out.insert(format!("{}/{path}", slice.area()));
@@ -147,8 +155,8 @@ impl LocalShared {
         }
         Ok(Self {
             repository: Repository::read(vfs, view, None, false)?,
-            artifacts: LocalArea::read(view, SharedSlice::UnionCas)?,
-            shared: LocalArea::read(view, SharedSlice::Coord)?,
+            artifacts: LocalArea::read(vfs, view, SharedSlice::UnionCas)?,
+            shared: LocalArea::read(vfs, view, SharedSlice::Coord)?,
             held,
             git_error: None,
         })

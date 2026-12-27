@@ -1,6 +1,7 @@
 //! `k_local`-encrypted `redb` metadata store, `64 KiB` AEAD-sealed local upper extents,
 //! and encrypted `NVMe` chunk LRU cache.
 
+mod attribute_files;
 mod copy;
 mod decoded;
 pub(crate) mod disk;
@@ -798,6 +799,12 @@ impl EncryptedLocalStore {
             tracing::warn!(%error, "replaced extents keep their space");
         }
         synced.is_ok()
+    }
+
+    /// Leave out the syncs that the store makes by itself after some time.
+    #[cfg(test)]
+    pub(crate) fn sync_only_when_asked(&self) {
+        self.stable.wait_for_ever();
     }
 
     /// How often the store was changed and synced since it was opened.

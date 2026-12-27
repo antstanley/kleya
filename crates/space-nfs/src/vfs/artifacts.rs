@@ -4,9 +4,10 @@
 //! From then on its content cannot change. A file that a program writes there directly is not
 //! published, because nobody can tell when it is complete.
 
-use super::{change_failed, SpaceVfs};
+use super::{attribute_files::last_name, change_failed, SpaceVfs};
 use crate::{
     proto::{FType3, NfsStat3, WccData},
+    stability::Touched,
     storage::{StoreTx, StoreView, StoredInode},
 };
 use space_core::{
@@ -22,6 +23,8 @@ use std::collections::{btree_map, BTreeMap};
 impl SpaceVfs {
     /// Note for the files in `moved`, which has just been renamed, whether they are published at
     /// their new path.
+    ///
+    /// Attribute files of macOS are no artifacts, and can be changed at any time.
     ///
     /// The client learns from the time of the change that it may no longer write to a file.
     pub(super) fn publish_moved(
@@ -45,7 +48,8 @@ impl SpaceVfs {
                     }
                 }
                 FType3::Reg => {
-                    let is_published = artifact_key(&path).is_some()
+                    let is_published = (artifact_key(&path).is_some()
+                        && !tx.is_attribute_file(last_name(&path), &inode)?)
                         || (inode.artifact_published
                             && inode.nlink > 1
                             && self.has_other_key(inode.ino, from_rel));
@@ -102,7 +106,7 @@ impl SpaceVfs {
         tx.put_inode(&artifact)
             .and_then(|()| tx.put_dirents(dir.ino, &entries))
             .and_then(|()| tx.put_inode(&dir))
-            .and_then(|()| self.commit_edit(tx, &[path]))
+            .and_then(|()| self.commit_edit(tx, &[path], Touched::Other))
             .map_err(|err| change_failed(&err))?;
         self.add_link(artifact.ino, dir.ino, name);
         Ok(WccData {
@@ -141,6 +145,9 @@ impl SpaceVfs {
                     dirs.push((prefix, entries));
                 }
                 FType3::Reg if compare_keys(&key, after).is_gt() => {
+                    if view.is_attribute_file(&name, &inode)? == Some(true) {
+                        continue;
+                    }
                     let published = inode.artifact_published;
                     if !page.push(ArtifactEntry { key, published }) {
                         break;

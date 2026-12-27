@@ -1087,14 +1087,6 @@ fn a_crash_leaves_no_file_that_only_seems_to_be_stored() {
     });
 }
 
-/// Record what happens to the files of a store that are on the disk by now.
-fn record(dir: &Path) -> Recording {
-    let extents = std::fs::read_dir(dir.join("upper")).unwrap();
-    let mut files: Vec<_> = extents.map(|file| file.unwrap().path()).collect();
-    files.push(dir.join("meta.redb"));
-    Recording::start(dir, &files)
-}
-
 /// A disk that loses power keeps any part of what was not synced. The store is then as one of the
 /// transactions has left it, with notes that fit the content, and the pass can be repeated.
 #[test]
@@ -1104,7 +1096,7 @@ fn a_power_failure_after_any_transaction_leaves_whole_transactions() {
     // A new database has another name until it is complete.
     let vfs = open(dir.path());
     vfs.store.sync().unwrap();
-    let recording = record(dir.path());
+    let recording = Recording::of_store(dir.path());
     let mut states = vec![whole(&vfs)];
     let mut moments = vec![recording.moment()];
     let mut promises = vec![(recording.moment(), 0)];

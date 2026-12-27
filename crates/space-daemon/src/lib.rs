@@ -29,6 +29,7 @@
 pub mod access;
 mod announcements;
 pub mod attestations;
+mod attribute_files;
 pub mod bus;
 mod claims;
 mod complete;

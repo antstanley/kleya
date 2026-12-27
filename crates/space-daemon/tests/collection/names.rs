@@ -34,7 +34,7 @@ fn at(vfs: &SpaceVfs, path: &str) -> std::result::Result<NameAt, NfsStat3> {
 
 /// One request, by the paths that it is about.
 #[derive(Debug, Clone, Copy)]
-enum Ask<'a> {
+pub(super) enum Ask<'a> {
     Create(&'a str),
     MakeDir(&'a str),
     Symlink(&'a str),
@@ -49,7 +49,7 @@ impl Host {
         self.daemon().daemon().vfs().await.unwrap()
     }
 
-    async fn ask(&self, ask: Ask<'_>) -> Outcome {
+    pub(super) async fn ask(&self, ask: Ask<'_>) -> Outcome {
         let vfs = self.space().await;
         let sattr = SAttr3::default();
         let call = match ask {
