@@ -118,7 +118,7 @@ node-daemon (kleya-noded)    -> node-core, kleya-ipc, kleya-core
 kleya-node-aws               -> node-core, kleya-core, kleya-bootstrap-assets (EC2/SSM/IAM/KMS/STS)
 space-core                   -> kleya-core
 space-nfs                    -> space-core
-space-s3                     -> space-core
+space-s3                     -> space-core, kleya-core
 space-daemon (kleya-spaced)  -> space-core, space-nfs, space-s3, kleya-ipc, kleya-core
 kleya-cli (kleya)            -> kleya-core, kleya-ipc, kleya-auth-aws, node-core, space-core
 ```

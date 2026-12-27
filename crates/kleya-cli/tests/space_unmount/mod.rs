@@ -188,6 +188,41 @@ impl Host {
     }
 }
 
+/// The error of the daemon has the command. What it cannot say is for how long this goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_login_is_named_with_the_time_since_which_nothing_was_stored() {
+    let reason = "the AWS login has expired; run `aws sso login --sso-session corp`";
+    let error = format!("storage adapter s3: {reason}");
+    let mut durability = edited();
+    durability.workspaces[0].state = WorkspaceFlushState::Failing;
+    durability.workspaces[0].last_error = Some(error.clone());
+    let host = Host::new();
+    let failed = SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: error.clone(),
+    };
+    host.serve(status(false, Some(durability)), failed);
+    let since = "nothing has been stored in the bucket or read from it since 2025-10-09T08:53:20Z";
+
+    let (code, stdout, stderr) = host.run(&["status", "demo"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(&error), "{stdout}");
+    let hint = stderr.lines().find(|line| line.contains(since)).unwrap();
+    assert!(hint.ends_with(&format!("): {reason}")), "{hint}");
+    let (_, stdout, stderr) = host.run(&["status", "demo", "--json"]).await;
+    assert!(
+        stdout.contains(&error) && !stderr.contains(since),
+        "{stderr}"
+    );
+
+    let (code, _, stderr) = host.run(&["unmount", "demo"]).await;
+    assert_eq!(code, 74, "{stderr}");
+    assert!(
+        stderr.contains(reason) && stderr.contains(since),
+        "{stderr}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_store_is_named_on_stderr_and_is_no_failure() {
     for (args, asked) in [

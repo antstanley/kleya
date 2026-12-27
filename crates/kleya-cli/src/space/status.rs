@@ -6,7 +6,9 @@ use super::{
     owner::access_copy_path,
     place::{both_places, Setting},
     quarantine::Unrestored,
-    send_local_space_ipc, spaces_config_dir,
+    send_local_space_ipc,
+    silence::Silence,
+    spaces_config_dir,
     unmount::hint_each,
     utc,
 };
@@ -251,6 +253,7 @@ fn print_status(
     if let Some(grant) = grant {
         output::line(grant_line(&grant))?;
     }
+    let silent = durability.as_ref().and_then(Silence::of);
     if let Some(durability) = durability {
         print_durability(&durability)?;
     }
@@ -258,6 +261,9 @@ fn print_status(
         print_hydration(&hydration)?;
     }
     hint_each([stuck_mount, lost_writes]);
+    if let Some(silent) = silent {
+        silent.hint();
+    }
     Ok(())
 }
 

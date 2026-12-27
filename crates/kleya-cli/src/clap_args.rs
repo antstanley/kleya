@@ -730,6 +730,58 @@ impl SpaceCommand {
         }
         self
     }
+
+    /// The Space that the command is about, if a daemon of this host could know it.
+    #[must_use]
+    pub fn space(&self) -> Option<&str> {
+        match self {
+            Self::Init(_) | Self::SignCommit(_) => None,
+            Self::Mount { name, .. }
+            | Self::Unmount { name, .. }
+            | Self::Status { name, .. }
+            | Self::Attach { name, .. }
+            | Self::VerifyCommit { name, .. }
+            | Self::Exec { name, .. }
+            | Self::Gc { name, .. }
+            | Self::Recover { name, .. }
+            | Self::Members { name, .. }
+            | Self::Revoke { name, .. }
+            | Self::RotateKeys { name, .. }
+            | Self::Store {
+                action: SpaceStoreCommand::Move { name, .. },
+            } => Some(name),
+            Self::Ws { action } => match action {
+                SpaceWsCommand::Attach { name, .. }
+                | SpaceWsCommand::Flush { name, .. }
+                | SpaceWsCommand::Release { name, .. }
+                | SpaceWsCommand::List { name, .. } => Some(name),
+            },
+            Self::Quarantine { action } => match action {
+                SpaceQuarantineCommand::List { name, .. }
+                | SpaceQuarantineCommand::Restore { name, .. }
+                | SpaceQuarantineCommand::Delete { name, .. } => Some(name),
+            },
+            Self::Scratch { action } => match action {
+                SpaceScratchCommand::Path { name } | SpaceScratchCommand::Clean { name } => {
+                    Some(name)
+                }
+            },
+            Self::Artifact { action } => match action {
+                SpaceArtifactCommand::Publish { name, .. }
+                | SpaceArtifactCommand::List { name, .. }
+                | SpaceArtifactCommand::Get { name, .. } => Some(name),
+            },
+            Self::Creds { action } => match action {
+                SpaceCredsCommand::Sync(args) => Some(&args.name),
+                SpaceCredsCommand::Revoke { name, .. } => Some(name),
+            },
+            Self::Daemon { action } => match action {
+                SpaceDaemonCommand::Status { name } | SpaceDaemonCommand::Stop { name, .. } => {
+                    Some(name)
+                }
+            },
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

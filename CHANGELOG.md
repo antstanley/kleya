@@ -26,6 +26,8 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 **A restore of a quarantine is faster, and says how far it is.** `kleya space quarantine restore` read every file from the bucket, also on the host that had them all in `ws/.quarantine/`. It now reads them from the disk there. Other hosts ask for more at once. Progress is on stderr.
 
+**An AWS login that has expired is named.** `kleya space` and `kleya status` said only `dispatch failure`. They now say `the AWS login has expired` or `there are no AWS credentials`, since when nothing was stored, and the command that helps, for example `aws sso login --sso-session corp`. Refused access and a network that is down have words of their own. `kleya-spaced` goes on by itself after the login, also if the old one was ended early.
+
 **`kleya status` shows at a glance how your machine and all paired Nodes are.** It asks them at the same time, needs no cloud login and changes nothing. Problems come first, each with what helps: access to a Space that ends within two hours, edits that are not stored, a bucket that a Space no longer reaches, a daemon of another build, and a disk or memory of your own machine that is nearly full. It exits with `0` if all is well, `1` for a problem and `74` if something could not be asked. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
 
 **`last_applied` of a host that is limited to workspaces no longer hides a failure.** `kleya space status` showed the later of two times there: when the host last had the shared data, and when it last had what others contribute. It now shows the earlier one.

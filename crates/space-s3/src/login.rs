@@ -1,0 +1,201 @@
+//! Where the credentials for the store come from, and why there are none.
+//!
+//! The error of the SDK is only `dispatch failure` for a login that has expired, for one that was
+//! never made, and for a network that is down.
+
+use crate::config::S3StoreConfig;
+use aws_config::profile::{self, Profile, ProfileSet};
+use aws_credential_types::provider::error::CredentialsError;
+use aws_runtime::env_config::file::EnvConfigFiles;
+use aws_smithy_runtime_api::client::result::ConnectorError;
+use aws_types::os_shim_internal::{Env, Fs};
+use kleya_core::util::shell_word;
+use space_core::store_access::StoreBarrier;
+use std::error::Error;
+
+/// Profiles that are followed by `source_profile` before the search for a login is given up.
+const SOURCE_PROFILES_MAX: usize = 16;
+
+/// What the SDK and AWS say if a login or a session has ended. The types of these errors are
+/// private to the SDK, or belong to the client of another service.
+const EXPIRED: [&str; 6] = [
+    // `GetRoleCredentials` of IAM Identity Center.
+    "UnauthorizedException",
+    "the SSO token has expired",
+    // `aws login`.
+    "cached Login token is expired",
+    "Your session has expired",
+    "Please reauthenticate",
+    // `AssumeRole` with credentials of a session.
+    "ExpiredToken",
+];
+
+/// What AWS says to a login that may not have the role of the profile.
+const REFUSED: [&str; 2] = ["ForbiddenException", "AccessDenied"];
+
+/// Codes with which a store or another service answers to credentials that have ended.
+const EXPIRED_CODES: [&str; 4] = [
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "RequestExpired",
+    "TokenRefreshRequired",
+];
+
+/// Where the credentials come from, in the order in which the SDK looks for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Login {
+    /// They came with the grant of this host.
+    Given,
+    /// Variables of the process, which keeps them until it ends.
+    Environment,
+    /// `aws sso login` for this `[sso-session]`.
+    SsoSession(String),
+    /// `aws sso login` for a profile that names its start URL itself.
+    SsoProfile(String),
+    /// `aws login` for this profile.
+    Console(String),
+    /// A profile that gets them in another way.
+    Profile(String),
+    /// Nothing is configured, so that at most the machine itself can have some.
+    Machine,
+}
+
+impl Login {
+    pub(crate) async fn find(cfg: &S3StoreConfig) -> Self {
+        if cfg.static_credentials.is_some() {
+            return Self::Given;
+        }
+        let env = Env::real();
+        if env.get("AWS_ACCESS_KEY_ID").is_ok_and(|id| !id.is_empty()) {
+            return Self::Environment;
+        }
+        let files = EnvConfigFiles::default();
+        match profile::load(&Fs::real(), &env, &files, None).await {
+            Ok(profiles) => Self::of_profile(&profiles),
+            Err(_) => Self::Machine,
+        }
+    }
+
+    /// The login that the selected profile, or the one that it takes its role from, depends on.
+    fn of_profile(profiles: &ProfileSet) -> Self {
+        let mut name = profiles.selected_profile();
+        for _ in 0..SOURCE_PROFILES_MAX {
+            let Some(profile) = profiles.get_profile(name) else {
+                break;
+            };
+            match profile.get("source_profile") {
+                Some(source) if profile.get("role_arn").is_some() && source != name => {
+                    name = source;
+                }
+                _ => return Self::of_base(name, profile),
+            }
+        }
+        Self::Machine
+    }
+
+    fn of_base(name: &str, profile: &Profile) -> Self {
+        let name = name.to_owned();
+        if let Some(session) = profile.get("sso_session") {
+            return Self::SsoSession(session.to_owned());
+        }
+        if profile.get("sso_start_url").is_some() {
+            return Self::SsoProfile(name);
+        }
+        if profile.get("login_session").is_some() {
+            return Self::Console(name);
+        }
+        Self::Profile(name)
+    }
+
+    /// What gives the host credentials again.
+    fn renewal(&self) -> String {
+        match self {
+            Self::Given => "attach the Space to this host again, which gives it new ones".into(),
+            Self::Environment => "kleya-spaced has them from the environment that it was started \
+                in. Unmount the Space with --offline, and mount it with new ones"
+                .into(),
+            Self::SsoSession(name) => {
+                format!("run `aws sso login --sso-session {}`", shell_word(name))
+            }
+            Self::SsoProfile(name) => format!("run `aws sso login --profile {}`", shell_word(name)),
+            Self::Console(name) => format!("run `aws login --profile {}`", shell_word(name)),
+            Self::Profile(name) => {
+                format!("renew those of the AWS profile {}", shell_word(name))
+            }
+            Self::Machine => "no AWS profile was found where kleya-spaced was started. Unmount \
+                the Space with --offline, and mount it with AWS_PROFILE set"
+                .into(),
+        }
+    }
+
+    /// Name `barrier`, with what helps.
+    fn asks_for(&self, barrier: StoreBarrier) -> String {
+        assert!(barrier.needs_login());
+        format!("{barrier}; {}", self.renewal())
+    }
+
+    /// What an answer of the store with this status and code says to the operator.
+    pub(crate) fn explain_answer(&self, status: u16, code: Option<&str>) -> String {
+        if code.is_some_and(|code| EXPIRED_CODES.contains(&code)) {
+            return self.asks_for(StoreBarrier::LoginExpired);
+        }
+        let said = code.map_or_else(
+            || format!("HTTP status {status}"),
+            |code| format!("{code} (HTTP status {status})"),
+        );
+        if matches!(status, 401 | 403) {
+            return format!("{}: {said}", StoreBarrier::Refused);
+        }
+        said
+    }
+
+    /// What a request that got no answer says to the operator.
+    pub(crate) fn explain_failure(&self, error: &(dyn Error + 'static)) -> String {
+        // The SDK ends an error that it does not know with all its fields. One is the request ID,
+        // which helps nobody.
+        let said = causes(error).map(|cause| {
+            let text = cause.to_string();
+            let text = text.split("Error {").next().unwrap_or_default();
+            text.trim_end_matches([':', ' ']).to_owned()
+        });
+        let said = said.filter(|text| !text.is_empty());
+        let said = said.collect::<Vec<_>>().join(": ");
+        let credentials = causes(error).find_map(|it| it.downcast_ref::<CredentialsError>());
+        // The service that gives the credentials is reached over the same network.
+        if is_unanswered(error, credentials) {
+            return format!("{}: {said}", StoreBarrier::Unreachable);
+        }
+        let Some(credentials) = credentials else {
+            return said;
+        };
+        if EXPIRED.iter().any(|it| said.contains(it)) {
+            return self.asks_for(StoreBarrier::LoginExpired);
+        }
+        let is_missing = matches!(credentials, CredentialsError::CredentialsNotLoaded(_))
+            || said.contains("failed to load the cached SSO token");
+        if is_missing {
+            return self.asks_for(StoreBarrier::NoCredentials);
+        }
+        if REFUSED.iter().any(|it| said.contains(it)) {
+            let refused = StoreBarrier::Refused;
+            return format!("{refused}: the login may not have the role of its AWS profile");
+        }
+        said
+    }
+}
+
+fn causes<'a>(
+    error: &'a (dyn Error + 'static),
+) -> impl Iterator<Item = &'a (dyn Error + 'static)> + 'a {
+    std::iter::successors(Some(error), |error: &&'a (dyn Error + 'static)| {
+        (*error).source()
+    })
+}
+
+/// Whether nobody has answered in time, or at all.
+fn is_unanswered(error: &(dyn Error + 'static), credentials: Option<&CredentialsError>) -> bool {
+    let mut connections = causes(error).filter_map(|it| it.downcast_ref::<ConnectorError>());
+    connections.any(|it| it.is_io() || it.is_timeout())
+        || matches!(credentials, Some(CredentialsError::ProviderTimedOut(_)))
+        || causes(error).any(|it| it.to_string() == "request has timed out")
+}

@@ -1,6 +1,6 @@
 //! `aws-sdk-s3` implementation of [`space_core::ports::ObjectStore`].
 
-use crate::{config::S3StoreConfig, server_time::DateCapture};
+use crate::{config::S3StoreConfig, login::Login, server_time::DateCapture};
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{
@@ -20,7 +20,12 @@ use space_core::{
         Conditional, ConditionalObject, ObjectData, ObjectMeta, ObjectStore, PutCondition,
         RangeParts, StoredRecord,
     },
+    store_access::StoreBarrier,
     RecordTimeReason, Result, SpaceError,
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, PoisonError, RwLock,
 };
 
 const S3_PROVIDER: &str = "s3";
@@ -29,21 +34,17 @@ const S3_PROVIDER: &str = "s3";
 /// versions can have such pages where many objects were deleted.
 const EMPTY_PAGES_MAX: usize = 100;
 
-/// S3-compatible object store adapter implementing [`ObjectStore`].
+/// A client, and the login that its credentials come from.
 #[derive(Debug, Clone)]
-pub struct S3ObjectStore {
+struct Session {
     client: Client,
-    bucket: String,
-    prefix: String,
+    login: Login,
 }
 
-impl S3ObjectStore {
-    /// Construct an [`S3ObjectStore`] from [`S3StoreConfig`].
-    pub async fn from_config(cfg: &S3StoreConfig) -> Result<Self> {
-        cfg.validate()?;
+impl Session {
+    async fn open(cfg: &S3StoreConfig) -> Self {
         let region = Region::new(cfg.region.clone().unwrap_or_else(|| "us-east-1".to_owned()));
         let force_path_style = cfg.force_path_style.unwrap_or(cfg.endpoint_url.is_some());
-
         let mut builder = if let Some(creds) = &cfg.static_credentials {
             let static_creds = Credentials::new(
                 creds.access_key_id.clone(),
@@ -63,28 +64,79 @@ impl S3ObjectStore {
                 .await;
             aws_sdk_s3::config::Builder::from(&sdk_cfg)
         };
-
         builder = builder.force_path_style(force_path_style);
         if let Some(url) = &cfg.endpoint_url {
             builder = builder.endpoint_url(url.clone());
         }
-        let client = Client::from_conf(builder.build());
-        Ok(Self::from_client(
-            client,
-            cfg.bucket.clone(),
-            &cfg.normalized_prefix(),
-        ))
+        Self {
+            client: Client::from_conf(builder.build()),
+            login: Login::find(cfg).await,
+        }
+    }
+}
+
+/// The session of a store, which all copies of the store share.
+#[derive(Debug)]
+struct SharedSession {
+    now: RwLock<Session>,
+    /// How to open another one, unless it would have the same credentials.
+    config: Option<S3StoreConfig>,
+    /// Whether the last request has found that somebody has to log in.
+    needs_login: AtomicBool,
+}
+
+/// S3-compatible object store adapter implementing [`ObjectStore`].
+#[derive(Debug, Clone)]
+pub struct S3ObjectStore {
+    session: Arc<SharedSession>,
+    bucket: String,
+    prefix: String,
+}
+
+impl S3ObjectStore {
+    /// Construct an [`S3ObjectStore`] from [`S3StoreConfig`].
+    pub async fn from_config(cfg: &S3StoreConfig) -> Result<Self> {
+        cfg.validate()?;
+        let session = Session::open(cfg).await;
+        let config = cfg.static_credentials.is_none().then(|| cfg.clone());
+        let prefix = cfg.normalized_prefix();
+        Ok(Self::new(session, config, cfg.bucket.clone(), &prefix))
     }
 
     /// Construct directly from a pre-configured `aws_sdk_s3::Client`.
     #[must_use]
     pub fn from_client(client: Client, bucket: String, prefix: &str) -> Self {
+        let login = Login::Machine;
+        Self::new(Session { client, login }, None, bucket, prefix)
+    }
+
+    fn new(now: Session, config: Option<S3StoreConfig>, bucket: String, prefix: &str) -> Self {
         assert_ne!(bucket, "");
         Self {
-            client,
+            session: Arc::new(SharedSession {
+                now: RwLock::new(now),
+                config,
+                needs_login: AtomicBool::new(false),
+            }),
             bucket,
             prefix: prefix.trim_matches('/').to_owned(),
         }
+    }
+
+    /// The client for the next request.
+    ///
+    /// The SDK keeps the token of a login for as long as it was given for. If the login ended
+    /// before that, only a new client sees that somebody has logged in again.
+    async fn client(&self) -> Client {
+        let shared = &self.session;
+        if let Some(config) = &shared.config {
+            if shared.needs_login.swap(false, Ordering::Relaxed) {
+                let session = Session::open(config).await;
+                *shared.now.write().unwrap_or_else(PoisonError::into_inner) = session;
+            }
+        }
+        let now = shared.now.read().unwrap_or_else(PoisonError::into_inner);
+        now.client.clone()
     }
 
     /// Return the configured bucket name.
@@ -140,10 +192,10 @@ impl S3ObjectStore {
         continuation: Option<String>,
     ) -> Result<ListObjectsV2Output> {
         let max_keys = i32::try_from(max).unwrap_or(i32::MAX);
-        let request = self.client.list_objects_v2().bucket(&self.bucket);
+        let request = self.client().await.list_objects_v2().bucket(&self.bucket);
         let request = request.prefix(full_prefix).max_keys(max_keys);
         let sent = request.set_continuation_token(continuation).send().await;
-        sent.map_err(|err| bad_response(explained(&err)))
+        sent.map_err(|err| self.failed(&err))
     }
 
     /// The entries of a page. One that was not asked for makes the page unusable.
@@ -180,6 +232,45 @@ impl S3ObjectStore {
         }))
     }
 
+    /// Map a failed `GetObject` onto `Ok(None)` for a missing object, or a storage error.
+    fn found(
+        &self,
+        sent: std::result::Result<GetObjectOutput, GetFailure>,
+    ) -> Result<Option<GetObjectOutput>> {
+        match sent {
+            Ok(resp) => Ok(Some(resp)),
+            Err(err)
+                if http_status(&err) == Some(404)
+                    || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound")) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(self.failed(&err)),
+        }
+    }
+
+    /// What a failed request says to the operator: what to do, the code of the store, or each
+    /// cause in turn. An answer names nothing that only its sender can use, such as a request ID.
+    fn failed<E>(&self, err: &SdkError<E, aws_smithy_runtime_api::http::Response>) -> SpaceError
+    where
+        E: aws_smithy_types::error::metadata::ProvideErrorMetadata + std::error::Error + 'static,
+    {
+        let shared = &self.session;
+        let now = shared.now.read().unwrap_or_else(PoisonError::into_inner);
+        let said = match http_status(err) {
+            Some(status) if (200..300).contains(&status) => format!(
+                "the answer of the endpoint is not one of an S3-compatible store (HTTP status \
+                 {status})"
+            ),
+            Some(status) => now.login.explain_answer(status, service_error_code(err)),
+            None => now.login.explain_failure(err),
+        };
+        if StoreBarrier::named_in(&said).is_some_and(StoreBarrier::needs_login) {
+            shared.needs_login.store(true, Ordering::Relaxed);
+        }
+        bad_response(said)
+    }
+
     fn strip_prefix(&self, full_key: &str) -> Option<String> {
         if self.prefix.is_empty() {
             Some(full_key.to_owned())
@@ -209,22 +300,6 @@ fn is_multipart_etag(etag: &str) -> bool {
 }
 
 type GetFailure = SdkError<GetObjectError, aws_smithy_runtime_api::http::Response>;
-
-/// Map a failed `GetObject` onto `Ok(None)` for a missing object, or a storage error.
-fn found(
-    sent: std::result::Result<GetObjectOutput, GetFailure>,
-) -> Result<Option<GetObjectOutput>> {
-    match sent {
-        Ok(resp) => Ok(Some(resp)),
-        Err(err)
-            if http_status(&err) == Some(404)
-                || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound")) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(bad_response(explained(&err))),
-    }
-}
 
 async fn read_body(body: ByteStream) -> Result<Vec<u8>> {
     let collected = body
@@ -264,34 +339,6 @@ fn service_error_code<E: aws_smithy_types::error::metadata::ProvideErrorMetadata
     }
 }
 
-/// What a failed request says to the operator: the code of the store, or each cause in turn.
-///
-/// The error of the SDK itself is only `service error` or `dispatch failure`.
-fn explained<E>(err: &SdkError<E, aws_smithy_runtime_api::http::Response>) -> String
-where
-    E: aws_smithy_types::error::metadata::ProvideErrorMetadata + std::error::Error + 'static,
-{
-    if let Some(status) = http_status(err) {
-        if (200..300).contains(&status) {
-            return format!(
-                "the answer of the endpoint is not one of an S3-compatible store (HTTP status \
-                 {status})"
-            );
-        }
-        return service_error_code(err).map_or_else(
-            || format!("HTTP status {status}"),
-            |code| format!("{code} (HTTP status {status})"),
-        );
-    }
-    let mut said = err.to_string();
-    let mut cause = std::error::Error::source(err);
-    while let Some(err) = cause {
-        said = format!("{said}: {err}");
-        cause = err.source();
-    }
-    said
-}
-
 /// The reply to a range request while it arrives.
 struct BodyParts {
     body: ByteStream,
@@ -323,8 +370,13 @@ impl RangeParts for BodyParts {
 impl ObjectStore for S3ObjectStore {
     async fn get(&self, key: &str) -> Result<Option<ObjectData>> {
         let full_key = self.full_key(key)?;
-        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
-        let Some(resp) = found(request.send().await)? else {
+        let request = self
+            .client()
+            .await
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key);
+        let Some(resp) = self.found(request.send().await)? else {
             return Ok(None);
         };
         let etag = resp
@@ -339,7 +391,8 @@ impl ObjectStore for S3ObjectStore {
         let full_key = self.full_key(key)?;
         // Asking for part 1 makes the store say how many parts the object was uploaded in.
         let request = self
-            .client
+            .client()
+            .await
             .get_object()
             .bucket(&self.bucket)
             .key(&full_key)
@@ -350,7 +403,7 @@ impl ObjectStore for S3ObjectStore {
                 reason: format!("record '{key}' is empty"),
             });
         }
-        let Some(resp) = found(sent)? else {
+        let Some(resp) = self.found(sent)? else {
             return Ok(None);
         };
         let etag = resp
@@ -375,7 +428,12 @@ impl ObjectStore for S3ObjectStore {
     async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
         let full_key = self.full_key(key)?;
         let date = DateCapture::default();
-        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
+        let request = self
+            .client()
+            .await
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key);
         let request = request.set_if_none_match(etag.map(str::to_owned));
         let sent = request.customize().interceptor(date.clone()).send().await;
         // "Not modified" and a missing object are answered with a time as well.
@@ -385,7 +443,7 @@ impl ObjectStore for S3ObjectStore {
                 "S3 answered '{key}' with 304 unasked"
             )));
         }
-        let found = if unchanged { None } else { found(sent)? };
+        let found = if unchanged { None } else { self.found(sent)? };
         let store_time_unix = store_time_unix(date.last().as_ref(), "Date", key)?;
         let object = match found {
             _ if unchanged => ConditionalObject::Unchanged,
@@ -441,8 +499,13 @@ impl ObjectStore for S3ObjectStore {
         }
         let full_key = self.full_key(key)?;
         let range_hdr = format!("bytes={start}-{end_inclusive}");
-        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
-        let found = found(request.range(range_hdr).send().await)?;
+        let request = self
+            .client()
+            .await
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key);
+        let found = self.found(request.range(range_hdr).send().await)?;
         let parts = found.map(|resp| BodyParts {
             body: resp.body,
             left: (end_inclusive - start).saturating_add(1),
@@ -454,7 +517,8 @@ impl ObjectStore for S3ObjectStore {
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
         let full_key = self.full_key(key)?;
         let mut req = self
-            .client
+            .client()
+            .await
             .put_object()
             .bucket(&self.bucket)
             .key(&full_key)
@@ -499,7 +563,7 @@ impl ObjectStore for S3ObjectStore {
                         key: key.to_owned(),
                     });
                 }
-                return Err(bad_response(explained(&err)));
+                return Err(self.failed(&err));
             }
         };
 
@@ -515,7 +579,8 @@ impl ObjectStore for S3ObjectStore {
     async fn delete(&self, key: &str) -> Result<()> {
         let full_key = self.full_key(key)?;
         match self
-            .client
+            .client()
+            .await
             .delete_object()
             .bucket(&self.bucket)
             .key(&full_key)
@@ -529,7 +594,7 @@ impl ObjectStore for S3ObjectStore {
                 {
                     return Ok(());
                 }
-                Err(bad_response(explained(&err)))
+                Err(self.failed(&err))
             }
         }
     }
@@ -541,14 +606,15 @@ impl ObjectStore for S3ObjectStore {
 
         loop {
             let mut req = self
-                .client
+                .client()
+                .await
                 .list_objects_v2()
                 .bucket(&self.bucket)
                 .prefix(&full_prefix);
             if let Some(token) = continuation.take() {
                 req = req.continuation_token(token);
             }
-            let resp = req.send().await.map_err(|e| bad_response(explained(&e)))?;
+            let resp = req.send().await.map_err(|e| self.failed(&e))?;
             for obj in resp.contents() {
                 out.extend(self.listed(obj)?);
             }

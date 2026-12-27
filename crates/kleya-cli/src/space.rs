@@ -68,6 +68,7 @@ mod place;
 mod quarantine;
 mod recover;
 mod sign_commit;
+mod silence;
 mod start;
 mod status;
 mod store;
@@ -96,9 +97,23 @@ const WORKER_STDOUT_MAX: u64 = 16 * 1024 * 1024;
 const INTERRUPT_NOTICE_TIMEOUT: Duration = Duration::from_secs(1);
 const _: () = assert!(WORKER_STDOUT_MAX >= 2 * RECOVER_LOST_BYTES_MAX as u64);
 
-/// Dispatch `kleya space <subcommand>`.
-#[allow(clippy::too_many_lines)]
+/// Dispatch `kleya space <subcommand>`. If it fails because the store cannot be used, say since
+/// when.
 pub async fn run_space(
+    action: SpaceCommand,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let space = action.space().and_then(|name| SpaceName::new(name).ok());
+    let ran = Box::pin(run_command(action, cfg, cancel)).await;
+    if let (Err(err), Some(space)) = (&ran, space) {
+        silence::hint_after(&space, err, cancel).await;
+    }
+    ran
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_command(
     action: SpaceCommand,
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
