@@ -225,9 +225,10 @@ pub(super) fn notes(
     let mut lines = Vec::new();
     let old = with(State::InMount, &of_pnpm);
     if !old.is_empty() {
+        // Not where the packages go: with `nodeLinker: hoisted` they are in the mount again.
         lines.push(format!(
             "{} is in the mount: the next install with pnpm 11 or later deletes it with everything \
-             in it, and puts the packages outside; to keep it, use --no-host-files or set \
+             in it, and installs again; to keep it, use --no-host-files or set \
              virtualStoreType: project in pnpm-workspace.yaml",
             named(root, &old, "node_modules")
         ));

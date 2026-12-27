@@ -103,7 +103,7 @@ The next install after that writes into the mount.
 
 | It finds | It says |
 |---|---|
-| `node_modules/.modules.yaml` with another `storeDir`, or with a `virtualStoreDir` inside `node_modules/`, and pnpm gets its variables | The next install with pnpm 11 or later deletes `node_modules` |
+| `node_modules/.modules.yaml` with another `storeDir`, or with a `virtualStoreDir` inside `node_modules/`, and pnpm gets its variables | The next install with pnpm 11 or later deletes `node_modules` and installs again. It does not say where, because hoisted packages are in the mount again |
 | A directory `.venv` with `pyvenv.cfg` beside a `pyproject.toml` without `managed = false`, and uv will make the environment outside | The next `uv sync` or `uv run` deletes `.venv`. A `.venv` without `pyvenv.cfg` is not deleted by uv |
 | Links to packages or an environment that are gone, but not with `nodeLinker: hoisted`, whose packages are files in the mount | How to install them again |
 

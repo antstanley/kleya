@@ -71,6 +71,21 @@ fn packages_in_the_mount_are_told_before_a_tool_deletes_them() {
     assert_eq!(project.notes(&Moves::default()), [""; 0]);
 }
 
+/// They are files in the mount again after the next install, which deletes them all the same.
+#[test]
+fn hoisted_packages_that_will_be_deleted_are_not_said_to_go_outside() {
+    let project = Project::new();
+    let own = project.host.join("pnpm/v11").display().to_string();
+    let record = |store: &str| format!(r#"{{"storeDir": "{store}", "nodeLinker": "hoisted"}}"#);
+    project.modules("", &record("/x"));
+    let told = project.notes(&project.all());
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("deletes it with everything in it, and installs again;"));
+    assert!(!told[0].contains("outside"), "{told:?}");
+    project.modules("", &record(&own));
+    assert_eq!(project.notes(&project.all()), [""; 0]);
+}
+
 #[test]
 fn what_is_outside_is_only_told_when_it_is_gone() {
     let project = Project::new();
