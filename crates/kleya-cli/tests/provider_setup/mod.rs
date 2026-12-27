@@ -630,3 +630,43 @@ async fn a_teardown_asks_with_its_verb_place_and_count() {
         assert_eq!(lab.asked().len(), requests);
     }
 }
+
+/// Ends a step that is interrupted as `kleya-node-aws` does: first the answer to `cancel`, then
+/// that to the step.
+const INTERRUPTED: &str = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$DIR/requests"
+  case "$line" in
+    *'"setup-plan"'*) sed 's/ID/1/' "$DIR/plan" ;;
+    *'"setup-step"'*) ;;
+    *'"cancel"'*)
+      echo '{"kind":"ok","id":3}'
+      sed 's/ID/2/' "$DIR/key"
+      ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn what_the_provider_says_about_an_interrupted_step_is_shown() {
+    let lab = three();
+    let script = INTERRUPTED.replace("$DIR", lab.dir.path().to_str().unwrap());
+    write_exec(&lab.dir.path().join("bin/kleya-node-mock"), &script);
+    lab.fail("key", "cancelled", "the spare key-2 costs money");
+    let mut command = lab.command(&[&PIN[..], &["--yes", "--json"]].concat());
+    command.stdout(Stdio::piped());
+    let terminal = OnTerminal::start(command, "");
+    let started = Instant::now();
+    while lab.asked().len() < 2 {
+        assert!(started.elapsed() < PATIENCE, "{}", terminal.screen());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    terminal.interrupt();
+    let (status, stdout, screen) = terminal.end().await;
+    assert_eq!(status, 130, "{screen}");
+    let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("the spare key-2 costs money"), "{screen}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    let left = [("key", "pending"), ("profile", "not-started")];
+    assert_eq!(states(&report), left);
+}
