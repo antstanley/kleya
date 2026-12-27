@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub(super) const FILES: &[&str] = &[".omp/agent/mcp.json"];
+/// OMP reads this file too. Of two servers with one name, it takes the one in `mcp.json`.
+pub(super) const SECOND_FILE: &str = ".omp/agent/.mcp.json";
 /// Variables that move or replace `~/.omp/agent`.
 pub(super) const DIRECTORY_VARIABLES: &[&str] = &[
     "PI_CODING_AGENT_DIR",

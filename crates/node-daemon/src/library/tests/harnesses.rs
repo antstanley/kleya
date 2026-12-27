@@ -53,6 +53,56 @@ fn a_file_that_omp_would_ignore_is_refused_for_an_attach() {
 }
 
 #[test]
+fn a_server_in_the_second_file_of_omp_is_not_hidden() {
+    // OMP reads this file too, and takes a server that is in both from `mcp.json`.
+    const SECOND: &str = ".omp/agent/.mcp.json";
+    let docs = r#"{"mcpServers": {"docs": {"command": "mine"}}}"#;
+    for options in [Options::default(), FORCE, DRY_RUN] {
+        let node = Node::new();
+        node.write(SECOND, docs);
+        let before = node.snapshot();
+        let report = checked(node.try_attach(&omp(), options).unwrap());
+        assert_eq!(report.outcome, LibraryOutcome::Refused);
+        let item = report.items.first().unwrap();
+        assert_eq!(item.item, format!("{SECOND}#mcpServers.docs"));
+        assert_eq!(item.cause, Some(LibraryCause::Exists));
+        assert_eq!(node.snapshot(), before);
+        // It does not matter for a Library without OMP.
+        node.attach(&docs_for(json!(["codex"])));
+    }
+    // Other servers stay, and OMP ignores a file that is no plain JSON.
+    let other = docs.replace("docs", "mine");
+    let ignored = format!("// {docs}\n{docs}");
+    for text in [
+        other.as_str(),
+        ignored.as_str(),
+        "{}",
+        "",
+        "{\"mcpServers\": 1}",
+    ] {
+        let node = Node::new();
+        node.write(SECOND, text);
+        assert_eq!(
+            node.attach(&omp()).outcome,
+            LibraryOutcome::Changed,
+            "{text}"
+        );
+        node.detach(Options::default());
+        assert_eq!(node.read(SECOND), text);
+    }
+    // One that comes later is hidden by Kleya's, and stops neither an update nor a detach.
+    let node = Node::new();
+    node.attach(&omp());
+    node.write(SECOND, docs);
+    assert_eq!(node.status().items, []);
+    let servers = json!({ "docs": { "url": "https://example.com/2" } });
+    let update = library_for(json!(["omp"]), "team", &[], servers);
+    assert_eq!(node.attach(&update).outcome, LibraryOutcome::Changed);
+    node.detach(Options::default());
+    assert_eq!(node.read(SECOND), docs);
+}
+
+#[test]
 fn what_omp_reads_stays_strict() {
     for text in [
         TEXT,

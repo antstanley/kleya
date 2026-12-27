@@ -103,6 +103,8 @@ Becomes:
 After the sentence on the `cause` of a conflict:
 
 > For an attach, a comment, a trailing comma or a byte order mark in the `mcp.json` of OMP is also `syntax`, because OMP then ignores the whole file. One that somebody adds later does not stop `status` or `detach`.
+>
+> OMP also reads `~/.omp/agent/.mcp.json`, and takes a server that is in both files from `mcp.json`. A new server of the Library whose name is in that file is therefore the conflict `exists`, and the item names that file. OMP ignores a file that is not strict JSON, so nothing in it is a conflict.
 
 ### `.specs/nodes/specs/06-library.md` → Status and drift (Add)
 
@@ -117,7 +119,7 @@ After the table of states:
 
 At the end of the section:
 
-> **A running process keeps an old value.** A background process of OMP starts the stdio servers and shares each one between sessions. A session gets a process of its own for another value only if the name of the variable contains a word such as `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `AUTH`. For any other credential, such as `DATABASE_URL`, it can get the process of an earlier session, with the old value, or with a value that the session itself was not given. A server can also outlive the last session, by 5 minutes unless `mcp.idleStopMinutes` says otherwise. After a new delivery, end every session of OMP and wait until `omp ps` no longer lists the server.
+> **A running process keeps an old value.** A background process of OMP starts the stdio servers and shares each one between sessions. A session gets a process of its own for another value only if the name of the variable contains a word such as `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `AUTH`. For any other credential, such as `DATABASE_URL`, it can get the process of an earlier session, with the old value, or with a value that the session itself was not given. A server that speaks MCP 2026-07-28 also outlives the last session, by 5 minutes unless `mcp.idleStopMinutes` says otherwise. An older one stops with it. After a new delivery, end every session of OMP and wait until `omp ps` no longer lists the server.
 
 ### `.specs/nodes/specs/06-library.md` → Outside the scope (Add)
 

@@ -188,6 +188,13 @@ pub fn rival_keys(path: &str) -> Option<&'static [&'static str]> {
         .then_some(opencode::RIVAL_KEYS)
 }
 
+/// Another file of the user where the harness of the configuration file at `path` looks for
+/// servers. A server at `path` hides one of the same name there.
+#[must_use]
+pub fn second_file(path: &str) -> Option<&'static str> {
+    omp::FILES.contains(&path).then_some(omp::SECOND_FILE)
+}
+
 /// The directory of a skill or plugin that a rendered file belongs to.
 #[must_use]
 pub fn directory_of(path: &str) -> &str {
