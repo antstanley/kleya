@@ -1726,6 +1726,37 @@ fn open_upload_source(source: &Path) -> Result<(File, String, u32)> {
     Ok((file, name, meta.mode() & 0o777))
 }
 
+/// Send the content of `file` on a stream of its own, and return its sum.
+async fn send_file(
+    bus: &mut KleyadBus,
+    session_id: &str,
+    file: &mut File,
+    zstd: bool,
+) -> Result<Sum> {
+    let role = Some(StreamRole::Store.as_u8());
+    let opened = bus.open_and_claim_stream(session_id, StreamDirection::Uni, role);
+    let (_, _, raw_stream) = opened.await?;
+    let mut writer = zstd_writer(raw_stream, zstd);
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        hasher.update(&buf[..n]);
+        total += n as u64;
+        give_way().await;
+    }
+    writer.shutdown().await?;
+    Ok(Sum {
+        size: total,
+        blake3: hasher.finalize().to_hex().to_string(),
+    })
+}
+
 async fn upload_file(
     cfg: &ParsedConfig,
     binding: &HostBinding,
@@ -1756,30 +1787,7 @@ async fn upload_file(
         }
     }
 
-    let sending = async {
-        let role = Some(StreamRole::Store.as_u8());
-        let opened = bus.open_and_claim_stream(&session_id, StreamDirection::Uni, role);
-        let (_, _, raw_stream) = opened.await?;
-        let mut writer = zstd_writer(raw_stream, zstd);
-        let mut hasher = blake3::Hasher::new();
-        let mut total = 0u64;
-        let mut buf = vec![0u8; COPY_BUF_BYTES];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n]).await?;
-            hasher.update(&buf[..n]);
-            total += n as u64;
-            give_way().await;
-        }
-        writer.shutdown().await?;
-        Ok(Sum {
-            size: total,
-            blake3: hasher.finalize().to_hex().to_string(),
-        })
-    };
+    let sending = send_file(&mut bus, &session_id, &mut file, zstd);
     let sum = ctrl.beside(sending).await?;
     ctrl.send(&NodeFrame::Sent { sum: sum.clone() }).await?;
     let reply = ctrl.receive().await?;

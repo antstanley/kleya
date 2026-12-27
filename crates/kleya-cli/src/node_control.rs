@@ -260,7 +260,7 @@ mod tests {
             let (mut control, mut node) = session();
             let failed = encoded(&failed("disk full")).await;
             let saying = async {
-                tokio::time::sleep(REASON_LIMIT - STEP).await;
+                tokio::time::sleep(REASON_LIMIT.saturating_sub(STEP)).await;
                 node.write_all(&failed).await.unwrap();
             };
             let work = control.beside(ready(Err::<(), _>(error)));
