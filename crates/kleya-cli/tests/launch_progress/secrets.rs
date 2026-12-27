@@ -187,7 +187,9 @@ async fn nothing_is_launched_before_the_operator_has_agreed() {
 
     for interrupted in [false, true] {
         let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
-        let args = launch_args(&["--remote-job", &lab.job, "--preset", "npm"]);
+        let job = ["--remote-job", &lab.job, "--preset", "npm"];
+        // Without a name, `kleya` makes one up.
+        let args = [&["--provider", "mock", "launch"], &job[..]].concat();
         let (mut asked, _serving) = lab.start(&args, &[]);
         asked.wait_for(QUESTION).await;
         assert!(!lab.provider_called());

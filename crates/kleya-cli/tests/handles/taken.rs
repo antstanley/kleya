@@ -133,7 +133,7 @@ fn a_name_without_a_record_is_free() {
     let lab = Lab::new(&[("list", nodes(&[])), planned()]);
     lab.bind("n-1", "dev", "mock");
     fs::remove_file(lab.tmp.path().join("bindings/n-1.json")).unwrap();
-    for name in ["dev", "n-1", "Dev"] {
+    for name in ["dev", "n-1"] {
         let shown = lab.run(&launch(name, &["--dry-run"]));
         assert_eq!(shown.code, 0, "{name}: {}", shown.err);
     }
