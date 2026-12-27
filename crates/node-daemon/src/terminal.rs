@@ -1,10 +1,6 @@
 //! Remote `TerminalAdapter` literal launcher and bounded output parsing.
 
-use crate::{
-    failure,
-    process::Settings,
-    programs::{start_error, Program},
-};
+use crate::{failure, process::Settings, programs::Program};
 use kleya_core::Result;
 use node_core::{AdapterResult, TerminalAdapter, FRAME_MAX};
 use std::{os::unix::process::ExitStatusExt as _, process::Stdio, time::Duration};
@@ -72,7 +68,7 @@ pub async fn launch(
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(start_error)?;
+            .map_err(|error| program.start_error(error, settings))?;
         let mut output = Vec::new();
         let mut stdout = child
             .stdout
@@ -94,7 +90,7 @@ pub async fn launch(
             }
         };
         let signalled = || 128 + status.signal().unwrap_or(0);
-        program.outcome(status.code().unwrap_or_else(signalled))?;
+        program.outcome(status.code().unwrap_or_else(signalled), settings)?;
         if output.len() > FRAME_MAX || !status.success() {
             return Err(malformed());
         }
@@ -131,6 +127,18 @@ mod tests {
             )?,
             "session:123"
         );
+        let missing =
+            TerminalAdapter::parse(br#"{"name":"test","launch":["no-adapter"],"result":"line"}"#)?;
+        let machine = RemoteMachine::parse(br#"{"version":1,"env":{"PATH":"/none"}}"#)?;
+        let settings = Settings::resolve(home.path(), Path::new("/run"), &machine, None)?;
+        let program = session.program(&command_line(&missing, &[]))?;
+        let reason = launch(&program, &settings, missing.result).await.err();
+        let reason = reason.map_or_default(|e| e.to_string());
+        assert!(
+            reason.ends_with("program 'no-adapter' not found in /none"),
+            "{reason}"
+        );
+
         for bad in ["", "one\ntwo", "\x1b[0m"] {
             assert!(parse_reference(bad.as_bytes().to_vec(), AdapterResult::Line).is_err());
         }

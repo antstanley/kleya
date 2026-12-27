@@ -37,11 +37,6 @@ fn finished(status: i32) -> NodeFrame {
     NodeFrame::finished(status)
 }
 
-fn failed(reason: &str) -> NodeFrame {
-    let reason = reason.to_owned();
-    NodeFrame::Failed { reason }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_notices_nothing_of_its_start() {
     let noded = Noded::start(noded(), 0).await;
@@ -78,28 +73,35 @@ async fn a_program_notices_nothing_of_its_start() {
     assert_eq!(names.collect::<Vec<_>>(), ["machine.lock"]);
 }
 
+/// The beginning of the reason. The directories that were searched follow, which a frame can cut.
+const NO_SUCH_PROGRAM: &str = "program 'kleya-no-such-program' not found in /";
+
+fn assert_failed(frame: &NodeFrame, beginning: &str) {
+    let NodeFrame::Failed { reason } = frame else {
+        panic!("expected a failure, got {frame:?}");
+    };
+    assert!(reason.starts_with(beginning), "{reason}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_program_that_cannot_start_is_named_as_before() {
+async fn a_program_that_cannot_start_is_named() {
     let noded = Noded::start(noded(), 0).await;
     let host = &noded.host;
     fs::write(host.path("home/text"), "not a program").unwrap();
     let size = TerminalSize { rows: 24, cols: 80 };
     for (program, reason) in [
-        ("kleya-no-such-program", "program not found"),
-        ("/no/such/program", "program not found"),
-        ("./text", "program is not executable"),
+        ("kleya-no-such-program", NO_SUCH_PROGRAM),
+        ("/no/such/program", "program '/no/such/program' not found"),
+        ("./text", "program './text' is not executable"),
     ] {
         let ended = host.run(&[program]).await;
-        assert_eq!(ended.frame, failed(reason), "{program}");
+        assert_failed(&ended.frame, reason);
         assert_eq!((ended.stdout, ended.stderr), <(String, String)>::default());
     }
-    // A terminal has never told the two apart where there is no helper. With it, it does.
     let request = terminal_request(&["kleya-no-such-program"], size);
     let ended = host.begin(request).await.ended().await;
     assert_eq!(ended.stdout, "");
-    if cfg!(target_os = "linux") {
-        assert_eq!(ended.frame, failed("program not found"));
-    }
+    assert_failed(&ended.frame, NO_SUCH_PROGRAM);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -119,7 +121,7 @@ async fn programs_start_after_the_file_of_the_daemon_was_replaced() {
     assert_eq!(ended.stdout.trim_end(), "31 97");
     assert_eq!(ended.frame, finished(0));
     let ended = noded.host.run(&["kleya-no-such-program"]).await;
-    assert_eq!(ended.frame, failed("program not found"));
+    assert_failed(&ended.frame, NO_SUCH_PROGRAM);
 
     let adapter = r#"{"version":1,"terminal":
         {"name":"t","launch":["/usr/bin/printf","%s\n"],"result":"line"}}"#;
@@ -130,7 +132,7 @@ async fn programs_start_after_the_file_of_the_daemon_was_replaced() {
     let adapter = adapter.replace("/usr/bin/printf", "/no/such/program");
     assert_eq!(noded.host.configure(&adapter).await, finished(0));
     let refused = noded.host.terminal(&["session:1"]).await;
-    assert_eq!(refused, failed("program not found"));
+    assert_failed(&refused, "program '/no/such/program' not found");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -336,7 +336,7 @@ async fn a_failure_after_a_loss_names_both() {
     // The first step lost its compiler and hid that, so the second has no program to run.
     let grow = [BASH[0], BASH[1], GROW];
     let answer = host.apply(&[&grow, &["./built"]], None).await;
-    assert_eq!(answer, failed("program not found"));
+    assert_eq!(answer, failed("program './built' not found"));
 
     let adapter = r#"{"version":1,"terminal":
         {"name":"t","launch":["/bin/bash","-c"],"result":"line"}}"#;

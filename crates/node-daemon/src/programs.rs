@@ -7,6 +7,7 @@
 use crate::{
     failure,
     groups::{self, Groups, SessionGroup},
+    process::{start_failure, Settings},
 };
 use kleya_core::{
     limits::{REMOTE_REASON_CHARS_MAX, SESSION_OOM_SCORE_ADJ},
@@ -174,13 +175,17 @@ impl Session {
     ///
     /// Returns [`Error::ConfigInvalid`] if `argv` names no program.
     pub fn program(&self, argv: &[String]) -> Result<Program> {
-        if argv.first().is_none_or(String::is_empty) {
+        let Some(name) = argv.first().filter(|name| !name.is_empty()).cloned() else {
             return Err(crate::invalid("expected a program"));
-        }
+        };
         let literal = argv.iter().map(OsString::from);
         let Some(helper) = &self.helper else {
             let argv = literal.collect();
-            return Ok(Program { argv, report: None });
+            return Ok(Program {
+                name,
+                argv,
+                report: None,
+            });
         };
         // A full disk must not keep anybody from deleting files.
         let report = tempfile::Builder::new()
@@ -198,13 +203,19 @@ impl Session {
         line.push("--".into());
         line.extend(literal);
         debug_assert!(line.len() > argv.len());
-        Ok(Program { argv: line, report })
+        Ok(Program {
+            name,
+            argv: line,
+            report,
+        })
     }
 }
 
 /// A program that is about to run.
 #[derive(Debug)]
 pub struct Program {
+    /// The program that the controller asked for, without the helper that starts it.
+    name: String,
     argv: Vec<OsString>,
     report: Option<NamedTempFile>,
 }
@@ -222,12 +233,22 @@ impl Program {
         &self.argv[1..]
     }
 
+    /// Say what the controller is told about a program that cannot be started with `settings`.
+    pub(crate) fn start_error(&self, error: io::Error, settings: &Settings) -> Error {
+        match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                start_failure(&self.name, settings.search_path(), &settings.cwd)
+            }
+            _ => error.into(),
+        }
+    }
+
     /// Tell the end of the program, with `status`, from a start that failed.
     ///
     /// # Errors
     ///
     /// Returns why the program was not started.
-    pub fn outcome(&self, status: i32) -> Result<i32> {
+    pub fn outcome(&self, status: i32, settings: &Settings) -> Result<i32> {
         let not_started = [STATUS_NOT_FOUND, STATUS_NOT_STARTED].map(i32::from);
         let report = self
             .report
@@ -248,7 +269,7 @@ impl Program {
         let error = io::Error::from_raw_os_error(number);
         tracing::debug!(step, %error, "a program was not started");
         Err(if step == STEP_PROGRAM {
-            start_error(error)
+            self.start_error(error, settings)
         } else {
             failure("the program could not enter the control group of its session")
         })
@@ -268,15 +289,6 @@ fn with_loss(cause: &str, loss: &str) -> String {
 /// A limit is never ignored, so nothing is started without it.
 fn cannot_limit(reason: &str) -> Error {
     crate::invalid(&format!("this Node cannot limit memory: {reason}"))
-}
-
-/// Say what the controller is told about a program that cannot be started.
-pub(crate) fn start_error(error: io::Error) -> Error {
-    match error.kind() {
-        io::ErrorKind::NotFound => failure("program not found"),
-        io::ErrorKind::PermissionDenied => failure("program is not executable"),
-        _ => error.into(),
-    }
 }
 
 /// Remove the reports of a daemon that was killed.
