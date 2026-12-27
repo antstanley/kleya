@@ -529,6 +529,7 @@ mod tests {
 
     #[test]
     fn a_store_without_access_counts_by_what_is_in_it() {
+        use ProblemKind::{AccessEnds, Edits};
         let retained = |is_running, is_flushed| {
             report(SpaceFacts {
                 is_running,
@@ -537,7 +538,6 @@ mod tests {
                 ..SpaceFacts::default()
             })
         };
-        use ProblemKind::{AccessEnds, Edits};
         for (is_running, is_flushed, expected) in [
             (true, Some(true), &[AccessEnds][..]),
             (true, Some(false), &[AccessEnds, Edits]),
