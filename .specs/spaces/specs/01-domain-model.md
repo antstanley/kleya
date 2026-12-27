@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -111,6 +111,21 @@
 | `QUARANTINE_REASON_CHARS_MAX` | `256` | Characters of a reason in an answer about quarantines |
 | `COPY_PROBE_TIMEOUT_SECONDS` | `5` | Trial whether the host can mount |
 | `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
+| `COPY_FILES_MAX` | `1_000_000` | Names that are copied in for one attach, Git objects included |
+| `COPY_FETCHES_MAX` | `64` | Chunks that are asked for ahead while copying in |
+| `COPY_FETCH_RETRY_MS` | `1_000` | Pause before a chunk that the bucket has not given is asked for again while copying in |
+| `COPY_CLOCK_WAIT_MS` | `1_000` | Longest wait, at a write-back, for the clock of the file system to pass the times of the files |
+| `COPY_PASS_GAP_MIN_SECONDS` | `2` | Shortest time between two passes |
+| `COPY_PASS_GAP_FACTOR` | `10` | That time as a multiple of the last pass, and between two readings of one file |
+| `COPY_PASS_GAP_MAX_SECONDS` | `30` | Longest time between two passes |
+| `COPY_SETTLE_SECONDS` | `60` | Shortest time between two write-backs in the background |
+| `COPY_READ_ATTEMPTS_MAX` | `3` | Readings of a file, or of the Git state, that changes, in one pass |
+| `COPY_UNSTEADY_SECONDS` | `60` | Time after which a file that never keeps still is stored as it was read |
+| `COPY_FLUSH_PASS_TIMEOUT_SECONDS` | `600` | Pass of `ws flush`, `ws release` and a plain `unmount` |
+| `COPY_LAST_PASS_TIMEOUT_SECONDS` | `45` | Both last passes together after a stop signal, and with `--force` or `--discard` |
+| `COPY_PROBLEMS_MAX` / `COPY_PROBLEMS_BYTES_MAX` | `64` / `8_192` | Files that `Status` names, and the length of their paths together. It counts all, and names those whose content would be lost before others |
+| `COPY_ERROR_CHARS_MAX` | `1_024` | Characters of the last error in the status of a copy |
+| `COPY_RECORD_BYTES_MAX` | `32_768` | Largest `copy.json` that is read |
 | `RESTORED_PATHS_BYTES_MAX` | `32_768` | Files that the answer to `restore-quarantine` names, as it encodes them (32 KiB). It counts all |
 | `RESTORE_FETCHES_MAX` / `RESTORE_CHUNKS_AHEAD` | `8` / `64` | Files that a restore copies at the same time, and chunks that all of them together ask for ahead (`space-daemon`) |
 | `RESTORE_ATTEMPTS_MAX` | `5` | How often a restore looks again at files that programs change meanwhile (`space-daemon`) |
@@ -281,7 +296,19 @@ Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < 
 - **`GitRefLock` & `QuarantineRecord`** — short-lived lock record held during garbage collection and repair, and while an old claim record is replaced, and recovery pointer published when a fenced host preserves orphaned offline edits, both binding `space_id`, `signer_public_key`, optional `grant`, and `signature`. A holder renews the lock by writing a newly signed record with `If-Match`, and releases it by writing one whose `expires_at` is `acquired_at + 1`, also with `If-Match`. A holder that lost the lock therefore cannot remove its successor's, and the next holder replaces the expired record.
 - **`QuarantineName` & `QuarantineId`** — `<ws>@epoch-<E>`, the name of the directory of a quarantine, whose epoch counts from 1 and has no leading zeros, and the same with the `IrohEndpointId` of the fenced host. The key of a `QuarantineRecord` follows from the second. `QuarantineInfo` is what [`kleya space quarantine list`](06-ipc-and-daemon.md#single-quarantines) shows of one, and `RestoreReport` what a restore has done with each edited file.
 - **`ControlFrame`** — encrypted `kleya/space/1` CBOR peer message (`AnnounceSnapshot`, `AnnounceOpHeads`, `AnnounceCredentials`, or `RevokeCredentials`).
-- **`MountSupport`** — what `EnrollInfo` says of the host: `result` (`yes`, `impossible` or `failed`) and a `reason` for the last two. [How it is found out](06-ipc-and-daemon.md#whether-the-host-can-mount).
+- **`MountSupport`** — what `EnrollInfo` says of the host: `result` (`yes`, `impossible` or `failed`) and a `reason` for the last two. [How it is found out](08-local-copy.md#when-a-copy-is-used).
+- **`LocalCopyRecord`** — plaintext `0600` file `<state_dir>/<space>/copy.json` for a [local copy](08-local-copy.md#what-is-on-the-disk), holding `version` (`1`), `space_id`, the absolute `path` of the copy, its random `copy_id`, and the `boot_id` of the kernel under which it was made. Files of an earlier boot are [never read](08-local-copy.md#restarts).
+- **`LocalCopyStatus`** — what `Status` says of a local copy: its `path`, its `state`, the workspaces that are still being copied in, those that could not be, files and bytes so far and in all, the end and length of the last pass, the number of problems with the first of them, and the last error. A `CopyProblem` is a `path` with a `reason`: `no-content`, `unsupported-name`, `too-large`, `unreadable`, `other-mount`, `jj`, `changing`, `not-stored-here` or `kept`.
+
+  | `state` | Meaning |
+  |---|---|
+  | `copying` | No workspace is there yet |
+  | `ready` | A workspace is there, and the last pass succeeded |
+  | `failing` | A workspace is there, and the last pass failed. Edits may be on the disk only |
+  | `failed` | Copying in has failed, and nothing is there |
+  | `ending` | Files are being deleted |
+  | `kept` | The copy has ended, and files that are not in the store are left |
+  | `left` | The daemon or the grant has ended without the copy. [Nothing reads its files any more](08-local-copy.md#restarts) |
 - **`SpaceIpcRequest` & `SpaceIpcResponse`** — versioned local `0600` Unix-socket RPC frames (`caps/spaces/<space>.sock`) exchanged between `kleya space ...` and `kleya-spaced`.
 - **`AttachSubkeys`, `ScopedS3Credentials`, `WorkerLockAuthority`, `WorkerRequest`, & `WorkerResponse`** — derived domain subkey bundle (`SpaceDomainKeys` + `root_public_key` + optional `ScopedS3Credentials`) sealed under `ML-KEM-768` during `AttachGrant` and one-shot `kleya-spaced worker` stdio JSON messages for unmounted `init`, `gc`, `verify-commit`, `recover`, `members`, `revoke`, and `rotate-keys`. The `member` of a `WorkerLockAuthority` is no endpoint: it is `COMMAND_MEMBER_TAG` (the 16 bytes `kleya-root-cmd-1`) and 16 random bytes, so that records of the owner's own commands can be told from those of hosts.
 

@@ -428,6 +428,7 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines: None,
         manifest_missing: false,

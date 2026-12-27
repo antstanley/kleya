@@ -382,7 +382,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `75` | Space workspace `LeaseFenced` | Run `kleya space status <space> --json` and read `state`. `paused`: a `strict` workspace had no S3 for 120 seconds; it is writable again by itself once S3 answers, so restore the connection, do not take over, and then repeat the command. `fenced`: another host took over; look at `kleya space quarantine list <space>` before reattaching, and bring edits back with `quarantine restore`. Ask the user before `quarantine delete`, which deletes the edits here and in the bucket, and before `space unmount --discard`, which deletes the whole local store, with commits that this host has not stored yet (`durability.shared.state` is not `clean`) and what `durability.shared.unpublished` names |
 | `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired. With `--spaces`, also check what stderr or `spaces` says about each Space |
 | `77` | A program on a Node failed after its session ran out of memory. stderr names the limit and the program's own status | Do not repeat it unchanged. Use fewer parallel jobs, move large files out of `/tmp`, or ask the user about a larger Node (see [Memory on a Node](#memory-on-a-node)) |
-| `130` | Cancelled (SIGINT / Ctrl-C). A foreground program on the Node was told to end | Stop and ask the user before retrying |
+| `130` | Cancelled (SIGINT / Ctrl-C). A foreground program on the Node was told to end. `kleya-spaced` completes a Space unmount, `ws flush`, `ws attach` or `ws release` that it has begun; `kleya space status` shows the result | Stop and ask the user before retrying |
 
 ## Quick reference
 

@@ -763,9 +763,14 @@ pub enum SpaceCommand {
         /// Optional workspace to attach immediately on mount
         #[arg(long)]
         ws: Option<String>,
-        /// What happens to workspaces while this host cannot check their leases
-        #[arg(long, value_enum, default_value_t = LeaseModeArg::Optimistic)]
-        lease_mode: LeaseModeArg,
+        /// Copy the workspace in `--ws` to the directory instead of mounting the Space. The files
+        /// there are not encrypted
+        #[arg(long, requires = "ws", hide = true)]
+        copy: bool,
+        /// What happens to workspaces while this host cannot check their leases [default:
+        /// optimistic]
+        #[arg(long, value_enum)]
+        lease_mode: Option<LeaseModeArg>,
         /// Network location of this host, instead of hydration.local_site in the configuration
         #[arg(long, value_name = "LABEL", value_parser = SiteLabel::from_str)]
         site: Option<SiteLabel>,
@@ -832,6 +837,10 @@ pub enum SpaceCommand {
         /// Attach the Space without mounting it
         #[arg(long, conflicts_with = "mountpoint")]
         no_mount: bool,
+        /// Copy the workspaces to the directory instead of mounting the Space. The files there are
+        /// not encrypted
+        #[arg(long, conflicts_with_all = ["no_mount", "shared_write"], hide = true)]
+        copy: bool,
         /// What happens to workspaces while the Node cannot check their leases
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
         lease_mode: LeaseModeArg,
