@@ -220,6 +220,10 @@ async fn change(
                 "interrupted at node '{node}', which may still complete the change; \
                  to see its state, run: kleya library status --node {node}"
             ));
+            // The Nodes before it are done, and nobody else says how that went.
+            if json && !results.is_empty() {
+                envelope::print_json_list(&results)?;
+            }
             return Ok(INTERRUPTED);
         }
         let (result, code) = match answer {

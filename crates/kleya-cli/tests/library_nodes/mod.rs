@@ -245,6 +245,21 @@ fn a_node_that_does_not_answer(kleya: Kleya<'_>, home: &Path) {
     assert_eq!(output.stdout, b"");
     assert_eq!(run(kleya, &["status", "--node", "studio"]).0, 0);
 
+    // What is known of the Nodes before it is still said, also as JSON.
+    let first = ["library", "detach", "--dry-run", "--json"];
+    let nodes = ["--node", "studio", "--node", UPDATED_NODE];
+    let mut command = kleya(&[&first[..], &nodes].concat());
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command.spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let id = Pid::from_raw(i32::try_from(child.id()).unwrap());
+    kill(id, Signal::SIGINT).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["items"].as_array().unwrap().len(), 1, "{json}");
+    assert_eq!(json["items"][0]["report"]["outcome"], "planned");
+
     // A Node that fails does not keep the next one from being changed. This one is not enrolled.
     let store = kleya_cli::bindings::BindingStore::open_at(bindings.clone()).unwrap();
     let mut binding = store.resolve(UPDATED_NODE).unwrap().unwrap();

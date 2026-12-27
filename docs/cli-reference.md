@@ -779,7 +779,7 @@ Each Node gets a row `<node>`, `planned`, `unchanged`, `changed`, `refused` or `
 | `1` | Attached, but the command or credential of a server is missing on the Node |
 | `2` | The Library is not valid, or a Node refused because of a conflict or a changed item. Nothing was changed there |
 | `74` | A Node did not answer, or a write failed there. The Node has put the earlier state back, or does so with the next request |
-| `130` | Interrupted. No further Node is changed. The Node that was being changed may complete it |
+| `130` | Interrupted. No further Node is changed. The Node that was being changed may complete it. `--json` prints the Nodes that were done before, if there are any |
 
 If Nodes end differently, the first of `74`, `2` and `1` is the exit code.
 

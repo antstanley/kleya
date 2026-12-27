@@ -126,7 +126,7 @@ kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
 | `detach` | Remove it |
 | `status` | State of each named Node, or of every paired one |
 
-`attach` and `detach` resolve every handle first, and then treat the Nodes one after another. A failure does not stop the next. For each Node, stdout gets one row with the outcome (`planned`, `unchanged`, `changed`, `refused` or `failed`), and one for each item that is changed or in conflict, with the reason, and for each server whose command or credential is missing. `--dry-run` prints the same and changes nothing. A report that does not fit the request, such as another digest after an attach, counts as a failure of the Node.
+`attach` and `detach` resolve every handle first, and then treat the Nodes one after another. A failure does not stop the next. For each Node, stdout gets one row with the outcome (`planned`, `unchanged`, `changed`, `refused` or `failed`), and one for each item that is changed or in conflict, with the reason, and for each server whose command or credential is missing. `--dry-run` prints the same and changes nothing. A report that does not fit the request, such as another digest after an attach, or a change that was made in spite of a conflict, counts as a failure of the Node.
 
 | Situation | Exit |
 |---|---|
@@ -136,7 +136,7 @@ kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
 | Invalid Library, conflict, or changed items without `--force` | `2` |
 | A Node did not answer, or a write failed there | `74` |
 
-If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
+If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
 
 ---
 
