@@ -24,6 +24,7 @@ use content::Held;
 use space_core::{
     limits::MODE_MASK,
     local_copy::{DiskKind, DiskTime, Noted, Part, TreeRules, TreeState},
+    shared::{classify_repo_path, RepoPath},
     slices::SpaceIgnore,
     Result, SpaceError,
 };
@@ -187,6 +188,16 @@ const fn file_type(kind: DiskKind) -> Option<FType3> {
         DiskKind::Symlink => Some(FType3::Lnk),
         DiskKind::Special => None,
     }
+}
+
+/// Whether a path in the Space is that of an object or a pack of Git. Its name says what is in
+/// it.
+fn is_object(full: &str) -> bool {
+    let path = full.strip_prefix("repo/").map(classify_repo_path);
+    matches!(
+        path,
+        Some(RepoPath::GitObject(_) | RepoPath::GitPack { .. })
+    )
 }
 
 /// Fail unless `noted` can be the state of what was read.
@@ -385,7 +396,11 @@ impl Taking<'_, '_> {
                 inode.mtime_ns = mtime_ns;
             }
             inode.ctime_ns = change.change.now.max(inode.ctime_ns.saturating_add(1));
-            self.done.edited.push(file.path.clone());
+            // Git renews the time of an object that it finds there, and the daemon gives one that
+            // it brings the time of that moment. Neither is work that somebody has to store.
+            if !is_object(full) {
+                self.done.edited.push(file.path.clone());
+            }
         }
         change.change.tx.put_inode(&inode)
     }

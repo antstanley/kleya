@@ -659,8 +659,8 @@ fn apply_refs(
 }
 
 /// Replace the config, unless somebody has changed it since it was read. It is then merged again
-/// by the next pass. If the file had been lost, it is one of a repository afterwards. On the disk of
-/// a copy, only programs change it.
+/// by the next pass. If the file had been lost, it is one of a repository afterwards. On the disk
+/// of a copy, only programs change it.
 fn apply_config(vfs: &SpaceVfs, merge: &ConfigMerge, before: &[u8], after: &[u8]) -> Result<()> {
     let path = format!("{GIT_DIR}/config");
     let changed = vfs.change_shared(|change| {

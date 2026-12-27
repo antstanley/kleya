@@ -560,6 +560,26 @@ fn a_pack_that_git_got_from_the_daemon_is_that_of_another_host() {
     }
 }
 
+/// Git renews the time of an object that it would have written again.
+#[test]
+fn another_time_of_an_object_is_no_edit() {
+    let (_dir, vfs) = placed();
+    let repository = DiskTree::Repository;
+    let dirs = [".git", ".git/objects", ".git/objects/11", ".git/refs"].map(dir);
+    store(&vfs, repository.clone(), dirs).unwrap();
+    let object = format!(".git/objects/11/{}", "1".repeat(38));
+    for (path, is_edit) in [(object.as_str(), false), (".git/refs/x", true)] {
+        let again = |time| file(&vfs, &repository, path, b"content", time);
+        let first = store(&vfs, repository.clone(), [again(1)]).unwrap();
+        assert_eq!(first.edited, [path]);
+        let edited = store(&vfs, repository.clone(), [again(2)]).unwrap().edited;
+        assert_eq!(!edited.is_empty(), is_edit, "{path}");
+        let stored = inode(&vfs, &format!("repo/{path}")).unwrap();
+        assert_eq!(stored.mtime_ns, 2_000_000_005);
+        assert_eq!(stored.on_disk.unwrap().noted.state.mtime.seconds, 2);
+    }
+}
+
 #[test]
 fn a_directory_and_a_file_are_exchanged_in_one_transaction() {
     let (_dir, vfs) = placed();

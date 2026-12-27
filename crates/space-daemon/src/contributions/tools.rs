@@ -1,8 +1,8 @@
 //! Runs Git and `jj` on the repository of the Space.
 //!
-//! Both read through the mount of this daemon, or in its local copy. Whoever calls this holds no lock that an NFS call
-//! needs, nor the state of the daemon. They run without the config of the user and without hooks,
-//! and see nothing of the environment of the daemon.
+//! Both read through the mount of this daemon, or in its local copy. Whoever calls this holds no
+//! lock that an NFS call needs, nor the state of the daemon. They run without the config of the
+//! user and without hooks, and see nothing of the environment of the daemon.
 
 use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
 use space_core::{

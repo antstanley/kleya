@@ -188,8 +188,11 @@ async fn commits_of_a_mount_and_a_copy_show_on_the_other() {
     a.sh("git -C repo/.git fsck --connectivity-only").await;
 
     // What a program does to these refs is undone, and what leaves the store leaves the disk.
-    b.sh("git -C repo/.git update-ref -d refs/remotes/space/agent-1/main; rm -r repo/.git/refs/remotes")
-        .await;
+    b.sh(
+        "git -C repo/.git update-ref -d refs/remotes/space/agent-1/main
+          rm -r repo/.git/refs/remotes",
+    )
+    .await;
     a.sh("cd ws/agent-1; git switch -qc other; git branch -D main")
         .await;
     a.publish("agent-1").await;
@@ -223,7 +226,7 @@ async fn a_further_workspace_moves_no_branch_of_a_copy() {
     // The other host goes on with `main` too, and with its own branch.
     a.sh(
         "cd ws/agent-2; echo there > there.txt; git add there.txt; git commit -qm there
-          git -C ../../repo/.git update-ref refs/heads/main HEAD",
+          git -C ../../repo/.git update-ref refs/heads/main topic",
     )
     .await;
     let there = a.sh("git -C ws/agent-2 rev-parse topic").await;
