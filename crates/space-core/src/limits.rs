@@ -453,6 +453,9 @@ pub const FILE_NAME_BYTES_MAX: usize = 255;
 pub const ARTIFACT_KEY_BYTES_MAX: usize = 4_096;
 /// Entries of one answer with artifacts, in bytes of JSON (32 KiB).
 pub const ARTIFACT_PAGE_BYTES_MAX: usize = 32_768;
+/// Time in which one answer with artifacts fetches the beginning of files that may be attribute
+/// files of macOS, in seconds. After that it names them.
+pub const ARTIFACT_HEADS_SECONDS: u64 = 5;
 /// Entries of one answer with quarantines, in bytes of JSON (32 KiB).
 pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 /// Refused records that one answer with quarantines names.

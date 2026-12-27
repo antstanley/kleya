@@ -104,6 +104,7 @@
 | `FILE_NAME_BYTES_MAX` | `255` | Longest name of a file or directory in the mount |
 | `ARTIFACT_KEY_BYTES_MAX` | `4_096` | Longest key of an artifact, its path below `artifacts/` |
 | `ARTIFACT_PAGE_BYTES_MAX` | `32_768` | Keys in one answer to `list-artifacts`, as the answer encodes them (32 KiB) |
+| `ARTIFACT_HEADS_SECONDS` | `5` | Time in which one of these answers fetches the beginning of files that may hold attributes of macOS |
 | `QUARANTINE_PAGE_BYTES_MAX` | `32_768` | Entries in one answer to `list-quarantines`, as the answer encodes them (32 KiB) |
 | `REFUSED_QUARANTINES_MAX` | `16` | Refused records that the last of these answers names. It counts all |
 | `UNRESTORED_QUARANTINES_MAX` | `16` | Quarantines of the host that are not restored and that a status names. It counts all |

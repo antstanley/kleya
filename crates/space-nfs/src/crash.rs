@@ -20,6 +20,26 @@ pub fn full_disk_point() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Name of the file beside a store that holds up every copy of the store while it is there.
+#[cfg(any(test, feature = "crash-points"))]
+pub const HELD_COPY_FILE: &str = "copy-held-by-test";
+
+/// Mark a point in the copy of the store `from` at which a slow disk can hold it up.
+///
+/// This does nothing in a program that is not built for tests. In one that is, the thread waits
+/// while there is a [`HELD_COPY_FILE`] beside the store. Like a slow disk, it looks at nothing
+/// else.
+#[inline]
+#[allow(clippy::missing_const_for_fn)] // As in tests.
+pub fn slow_copy_point(from: &std::path::Path) {
+    #[cfg(any(test, feature = "crash-points"))]
+    while from.with_file_name(HELD_COPY_FILE).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    #[cfg(not(any(test, feature = "crash-points")))]
+    let _ = from;
+}
+
 /// Mark a step between two changes to what is stored.
 ///
 /// This does nothing in a program that is not built for tests. In one that is, the process ends
