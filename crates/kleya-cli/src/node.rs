@@ -58,6 +58,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Most Nodes that are named if a name fits several.
+const CHOICES_SHOWN_MAX: usize = 8;
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
 const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_mins(15);
 const BOOTSTRAP_POLL_MIN: Duration = Duration::from_millis(200);
@@ -1908,40 +1910,62 @@ pub(crate) async fn resolve_provider_node_id(
     cancel: &CancellationToken,
 ) -> Result<ProviderNodeId> {
     if let Ok(id) = ProviderNodeId::new(handle) {
-        if client
-            .describe(id.clone(), pcfg.clone(), cancel)
-            .await
-            .is_ok()
-        {
-            return Ok(id);
+        match client.describe(id.clone(), pcfg.clone(), cancel).await {
+            Ok(node) if node.node_id == id => return Ok(id),
+            // It is not the ID of a Node, so it can be a name.
+            Ok(_) | Err(Error::InstanceNotFound { .. } | Error::ConfigInvalid { .. }) => {}
+            // It can be one. A Node with that text as its name would be the wrong one.
+            Err(err) => return Err(err),
         }
     }
-    let matches: Vec<ProviderNode> = client
-        .list(Some(handle.to_owned()), pcfg.clone(), cancel)
-        .await?;
-    match matches.as_slice() {
+    let listed = client.list(Some(handle.to_owned()), pcfg.clone(), cancel);
+    only_named(listed.await?, handle)
+}
+
+/// The only Node called `handle`, by what the provider answered to a request for that name.
+///
+/// A plugin can ignore the name or take it for a pattern, so each Node is compared.
+fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNodeId> {
+    nodes.retain(|node| node.name.as_deref() == Some(handle));
+    match nodes.as_slice() {
         [one] => Ok(one.node_id.clone()),
         [] => Err(Error::InstanceNotFound {
             name: handle.to_owned(),
             region: "provider".into(),
         }),
         many => {
-            let aws_ids: Option<Vec<InstanceId>> = many
-                .iter()
-                .map(|n| InstanceId::new(n.node_id.as_str()).ok())
-                .collect();
-            if let Some(candidates) = aws_ids {
-                Err(Error::AmbiguousHandle {
-                    name: handle.to_owned(),
-                    candidates,
-                })
-            } else {
-                Err(Error::AmbiguousNodeHandle {
-                    name: handle.to_owned(),
-                    candidates: many.iter().map(|n| n.node_id.as_str().to_owned()).collect(),
-                })
-            }
+            output::hint(choices(many));
+            Err(ambiguous(handle, many))
         }
+    }
+}
+
+/// The IDs to choose from if several Nodes have the name that was given. The states tell a Node
+/// that has just been ended from one that took its name.
+fn choices(nodes: &[ProviderNode]) -> String {
+    assert!(nodes.len() > 1, "there is something to choose");
+    let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
+    let shown: Vec<_> = shown
+        .map(|node| format!("{} ({:?})", node.node_id, node.state))
+        .collect();
+    let more = nodes.len() - shown.len();
+    let rest = if more == 0 {
+        String::new()
+    } else {
+        format!(" and {more} more in `kleya list`")
+    };
+    format!("name one by its ID: {}{rest}", shown.join(", "))
+}
+
+fn ambiguous(handle: &str, nodes: &[ProviderNode]) -> Error {
+    let ids = nodes.iter().map(|node| node.node_id.as_str());
+    let name = handle.to_owned();
+    match ids.clone().map(InstanceId::new).collect() {
+        Ok(candidates) => Error::AmbiguousHandle { name, candidates },
+        Err(_) => Error::AmbiguousNodeHandle {
+            name,
+            candidates: ids.map(str::to_owned).collect(),
+        },
     }
 }
 
@@ -2219,6 +2243,30 @@ mod tests {
 
         base.space = Some("demo".into());
         assert!(validate_launch_flags(&base).is_err());
+    }
+
+    #[test]
+    fn at_most_eight_nodes_are_named_to_choose_from() {
+        let node = |n: usize| -> ProviderNode {
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock", "scope": "lab", "node_id": format!("n-{n}"),
+                "state": "running", "managed": true,
+            }))
+            .unwrap()
+        };
+        for (count, end) in [
+            (2, "n-0 (Running), n-1 (Running)"),
+            (CHOICES_SHOWN_MAX - 1, "n-6 (Running)"),
+            (CHOICES_SHOWN_MAX, "n-7 (Running)"),
+            (
+                CHOICES_SHOWN_MAX + 1,
+                "n-7 (Running) and 1 more in `kleya list`",
+            ),
+        ] {
+            let nodes: Vec<_> = (0..count).map(node).collect();
+            let text = choices(&nodes);
+            assert!(text.ends_with(end), "{text}");
+        }
     }
 
     #[test]

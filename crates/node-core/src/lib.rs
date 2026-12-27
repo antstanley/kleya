@@ -18,7 +18,7 @@ pub use document::{
     TerminalAdapter,
 };
 pub use provider::{
-    decode_rpc_line, encode_rpc_line, NodeKind, NodeLaunchSpec, NodeProviderInfo,
+    decode_rpc_line, encode_rpc_line, is_node_name, NodeKind, NodeLaunchSpec, NodeProviderInfo,
     NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
     ProviderNodeState, NODE_DISK_GIB_MAX, NODE_PROVIDER_PROTOCOL,
 };

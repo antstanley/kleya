@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**`kleya terminate NAME` ends only a Node with exactly that name.** On AWS, `*` and `?` stood for any characters, so `kleya terminate 'dev*'` ended the Node `devbox`. Every command that takes a Node now wants its ID or its exact name. An ID that cannot be looked up, for example because AWS throttles, ends the command and is no longer taken for a name. The question of `kleya terminate` shows [the ID and the name](docs/cli-reference.md#kleya-terminate) of the Node, and the command refuses a Node that this host knows from another provider. `kleya launch` on AWS refuses a `--name` that looks like the ID of an instance. Update `kleya` and `kleya-node-aws` with `kleya update`; each is safer than before also beside an older version of the other.
+
 `kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
 
 **Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there.

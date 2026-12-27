@@ -1,6 +1,6 @@
 # 05 — Compute Provider Plugins (`node-provider/v1`) and `kleya-node-aws`
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** nodes
 
 **Read first:** [`../../cli/specs/02-capability-lifecycle.md`](../../cli/specs/02-capability-lifecycle.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -27,6 +27,8 @@ Compute provisioning for Nodes is implemented by out-of-process Tier 2 plugin bi
 
 On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, then closes stdin and terminates the child. If that interrupts a launch that is not a dry run, or a termination, stderr says that it may have happened all the same and how to look for it.
 
+The `name` of a `list` request selects the Nodes with exactly that name and is no pattern. `kleya` leaves out every other Node of the answer. `describe` answers `not-found` or `config-invalid` for what is not the ID of a Node, and `kleya` then [looks for a name](../../06-launch-and-connect.md#handle-resolution-connect-node-terminate). After any other error it does not. An answer about another Node to `wait-running` is `Io` (74).
+
 `kleya` escapes every string it prints from a plugin reply. Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines: a line feed in one is shown as `\n`. A plugin's stderr goes directly to the operator's terminal, so the plugin must escape control characters there itself. `kleya-node-aws` does so with `EscapedWriter`. A reply that is not valid is a protocol failure, `Io` (74).
 
 ---
@@ -35,6 +37,8 @@ On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, the
 
 `crates/kleya-node-aws` compiles the AWS EC2/SSM/IAM/KMS/STS compute adapter into a standalone binary (`kleya-node-aws`) installed only on workstations that provision AWS Nodes:
 
+- **Node identifiers:** `i-` and hexadecimal digits. `describe` refuses any other form with `config-invalid` before AWS is asked, and `kleya` then takes the handle for a name. A launch refuses a name that has the form of an ID with `config-invalid`, because whoever ends the instance with that ID could end the Node with that name. A `list` by such a name finds nothing, so that a Node that has one all the same is known only by its ID.
+- **Names:** EC2 takes `*` and `?` in a filter for any characters and `\` as an escape, so the plugin compares the `Name` tag of each instance that EC2 returns. The name in a record is that tag, also if somebody changed it to one that `kleya launch` would refuse, as long as it has 1 to 63 bytes without control characters.
 - **Provider configuration (`[providers.aws]`):** Reads `region` (default `eu-west-1`), `profile`, `instance_type` (default `m8g.xlarge`), `market` (`spot` / `on-demand`, default `spot`), `disk_gib` (default 100), `spot_type` (`one-time` / `persistent`, default `one-time`, refused in a configuration whose `market` is `on-demand`; `--market on-demand` sets it aside for one launch), `ami_alias` (`amazon-linux-2023-arm64` or `amazon-linux-2023-x86_64`), and `install_ghostty_terminfo` (`true`). Resolves AWS credentials through the operator's normal AWS SDK chain (`aws login`, `aws sso login`, profiles, env vars) inside `kleya-node-aws` — never shared with `kleya-auth-aws` session grants.
 - **Root volume encryption:** Before `RunInstances`, resolves the AMI's `RootDeviceName` and root `Ebs` defaults (`VolumeSize`, `VolumeType`, `Iops`, `Throughput`) via `ec2:DescribeImages` and passes a `BlockDeviceMapping` with the size `disk_gib`, which may not be smaller than that of the AMI, and with `Encrypted = true` and `DeleteOnTermination = true` without a custom `KmsKeyId` (selecting the region's AWS-managed `aws/ebs` key). Root filesystems, `/tmp`, and `/var/tmp` remain encrypted at the EBS block layer even in regions where account-level EBS encryption by default is disabled.
 - **Zero-ingress networking & tags:** Reuses or creates the egress-only `kleya-service` security group (zero inbound rules), requires IMDSv2, omits EC2 `KeyName` and launch templates, uses `launch_nonce` as the `RunInstances` idempotency `ClientToken`, and tags the instance, its volumes, its network interface, a spot request and the security group with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`. The `Name` of the security group is `kleya-service`. For `on-demand` and `one-time` spot, `InstanceInitiatedShutdownBehavior` is `terminate`, so an instance that shuts itself down leaves no volume behind. For `persistent` spot it stays `stop`, because AWS replaces a terminated instance while the request is open.

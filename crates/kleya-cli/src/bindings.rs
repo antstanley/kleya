@@ -200,7 +200,8 @@ impl BindingStore {
                 reason: format!("corrupt host binding '{}': {e}", path.display()),
             })?;
         binding.validate()?;
-        Ok(Some(binding))
+        // A file system that ignores case, as on macOS, also opens `dev.json` for `DEV`.
+        Ok((binding.host_id == host_id).then_some(binding))
     }
 
     /// Remove a [`HostBinding`] and any aliases pointing to it.
@@ -489,6 +490,23 @@ mod tests {
         }
         // Neither writer leaves its temporary file behind.
         assert_eq!(fs::read_dir(dir)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_handle_in_another_case_is_another_handle() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        store.save(&paired("dev", 'b')?, Some("box"))?;
+        // What a file system that ignores case shows.
+        if !dir.join("DEV.json").exists() {
+            fs::copy(dir.join("dev.json"), dir.join("DEV.json"))?;
+        }
+        for other in ["DEV", "Box", "box ", "bo*"] {
+            assert!(store.resolve(other)?.is_none(), "{other}");
+        }
+        assert!(store.resolve("dev")?.is_some() && store.resolve("box")?.is_some());
         Ok(())
     }
 

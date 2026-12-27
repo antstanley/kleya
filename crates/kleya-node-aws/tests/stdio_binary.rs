@@ -7,6 +7,7 @@ use node_core::{
     decode_rpc_line, encode_rpc_line, NodeKind, NodeProviderRequest, NodeProviderResponse,
     ProviderErrorCode, NODE_PROVIDER_PROTOCOL,
 };
+use serde_json::{json, Value};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -112,4 +113,92 @@ async fn version_is_printed_without_reading_a_request() {
     assert!(out.status.success());
     let line = format!("kleya-node-aws {}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
+}
+
+/// The answer of the binary to one request. A call to AWS cannot connect, so it is an error of
+/// the kind `provider`.
+async fn answer(mut request: Value) -> NodeProviderResponse {
+    let nowhere = json!({ "endpoint_url": "http://127.0.0.1:1" });
+    if request["kind"] == "launch" {
+        request["spec"]["provider_config"] = nowhere;
+    } else {
+        request["provider_config"] = nowhere;
+    }
+    request["id"] = 1.into();
+    request["protocol"] = NODE_PROVIDER_PROTOCOL.into();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kleya-node-aws"))
+        .env_clear()
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        // Without its environment a coverage build writes its data where it runs.
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let line = format!("{request}\n");
+    stdin.write_all(line.as_bytes()).await.unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    decode_rpc_line(&String::from_utf8(out.stdout).unwrap()).unwrap()
+}
+
+/// The code and message of a refusal.
+async fn refused(request: Value) -> (ProviderErrorCode, String) {
+    match answer(request).await {
+        NodeProviderResponse::Error { code, message, .. } => (code, message),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// Whoever ends the instance with that ID would otherwise end the Node with that name.
+#[tokio::test]
+async fn a_name_with_the_form_of_an_id_is_refused_before_any_call() {
+    for (name, refuses) in [
+        ("i-0123456789abcdef0", true),
+        ("i-dead", true),
+        // These look like none. The launch fails later.
+        ("i-", false),
+        ("i-devbox", false),
+        ("xi-dead", false),
+    ] {
+        let spec = json!({
+            "name": name, "launch_nonce": "1".repeat(64), "controller": "2".repeat(64),
+            "enrollment": "fingerprint", "enabled_capabilities": [], "dry_run": false,
+        });
+        let (code, message) = refused(json!({ "kind": "launch", "spec": spec })).await;
+        let told = format!("'{name}' has the form of the ID of a Node");
+        assert_eq!(message.contains(&told), refuses, "{message}");
+        assert!(!refuses || code == ProviderErrorCode::ConfigInvalid);
+    }
+}
+
+/// `kleya` then looks for a Node of that name, also while AWS does not answer.
+#[tokio::test]
+async fn what_is_no_id_is_not_looked_up_as_one() {
+    for (handle, code) in [
+        ("devbox", ProviderErrorCode::ConfigInvalid),
+        ("dev*", ProviderErrorCode::ConfigInvalid),
+        ("My Box", ProviderErrorCode::ConfigInvalid),
+        ("i-", ProviderErrorCode::ConfigInvalid),
+        ("i-0123456789abcdef0", ProviderErrorCode::Provider),
+    ] {
+        let (got, message) = refused(json!({ "kind": "describe", "node_id": handle })).await;
+        assert_eq!(got, code, "{handle}: {message}");
+    }
+}
+
+/// A `kleya` from before the exact names asks for this after a failed lookup of an ID.
+#[tokio::test]
+async fn no_node_is_found_by_a_name_that_has_the_form_of_an_id() {
+    let named = |name: &str| json!({ "kind": "list", "name": name });
+    let NodeProviderResponse::Nodes { nodes, .. } = answer(named("i-0123456789abcdef0")).await
+    else {
+        panic!("there is nothing to ask AWS for");
+    };
+    assert_eq!(nodes, []);
+    let (code, message) = refused(named("devbox")).await;
+    assert_eq!(code, ProviderErrorCode::Provider, "{message}");
 }

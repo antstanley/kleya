@@ -86,10 +86,14 @@ impl Lab {
   printf '%s\n' "$line" >> '{log}'
   id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
   case "$line" in
-    *'"kind":"describe"'*)
+    *'"kind":"describe"'*'"node_id":"web"'*)
       echo "{{\"kind\":\"error\",\"id\":$id,\"code\":\"not-found\",\"message\":\"none\"}}" ;;
+    *'"kind":"describe"'*)
+      node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}","name":"web"'
+      node="{{$node,\"state\":\"running\",\"managed\":true}}"
+      echo "{{\"kind\":\"node\",\"id\":$id,\"node\":$node}}" ;;
     *'"kind":"list"'*)
-      node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}"'
+      node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}","name":"web"'
       node="{{$node,\"state\":\"running\",\"managed\":true}}"
       echo "{{\"kind\":\"nodes\",\"id\":$id,\"nodes\":[$node]}}" ;;
     *) echo "{{\"kind\":\"ok\",\"id\":$id}}" ;;
@@ -325,7 +329,7 @@ async fn an_interrupted_command_keeps_the_node() {
 async fn an_interrupt_at_the_first_question_ends_the_command() {
     let lab = Lab::new(&[("docs", &[])]);
     let run = OnTerminal::start(lab.terminate(&[]), "");
-    run.wait_for("terminate 'box-1'? [y/N]").await;
+    run.wait_for("terminate 'web' (box-1)? [y/N]").await;
     run.interrupt();
     let (code, stdout, screen) = run.end().await;
     assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
@@ -457,7 +461,7 @@ async fn discard_unflushed_replaces_only_the_second_question() {
     let run = output(lab.terminate(&["--discard-unflushed"])).await;
     let said = String::from_utf8(run.stderr).unwrap();
     assert_eq!(run.status.code(), Some(10), "{said}");
-    assert!(said.contains("terminate 'box-1'? [y/N]"), "{said}");
+    assert!(said.contains("terminate 'web' (box-1)? [y/N]"), "{said}");
     assert_eq!(lab.asked(), Vec::<Asked>::new());
     lab.assert_terminated(false);
 }

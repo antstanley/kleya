@@ -33,6 +33,7 @@ use std::{
 };
 
 mod display_text;
+mod handles;
 mod on_terminal;
 mod space_exec;
 mod space_quarantine;
