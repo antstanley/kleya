@@ -4,6 +4,7 @@
 //! lock that an NFS call needs, nor the state of the daemon. They run without the config of the
 //! user and without hooks, and see nothing of the environment of the daemon.
 
+use super::jj_setting::NOT_INSTALLED;
 use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
 use space_core::{
     limits::REPO_TOOL_OUTPUT_BYTES_MAX,
@@ -14,6 +15,7 @@ use space_core::{
 use space_nfs::beside_tasks;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     future::Future,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -43,6 +45,26 @@ const STDERR_BYTES_MAX: u64 = 1_024;
 /// Prints the name of a bookmark as a JSON string, and then its commits.
 const BOOKMARKS: &str = "name.escape_json() ++ \" \" ++ \
      added_targets.map(|c| c.commit_id()).join(\",\") ++ \"\\n\"";
+
+/// The setting without which `jj` hides the commits of a ref that is gone.
+const ABANDON_UNREACHABLE: &str = "git.abandon-unreachable-commits";
+/// Where users have `jj`, below their home directory or not. A service manager starts the daemon
+/// without these in its `PATH`.
+const JJ_DIRS: [&str; 4] = [
+    ".local/bin",
+    ".cargo/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+];
+
+/// Where the user who runs this daemon has the settings of programs.
+#[derive(Debug, Clone, Default)]
+pub struct UserConfig {
+    /// The home directory.
+    pub home: Option<PathBuf>,
+    /// `XDG_CONFIG_HOME`, if it is set.
+    pub config_home: Option<PathBuf>,
+}
 
 /// What a workspace of `jj` was at one operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -145,6 +167,8 @@ impl MountUse {
 pub struct RepoTools {
     mountpoint: PathBuf,
     in_use: Arc<MountUse>,
+    /// Configuration directory of the `jj` that asks about operations.
+    jj_config: Option<PathBuf>,
     /// How long one command may take.
     limit: Duration,
     /// When the last one has to end.
@@ -220,6 +244,15 @@ fn plain_command(program: &str) -> Command {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     command
+}
+
+/// The `PATH` of this process, and then where `jj` usually is for a user with this `home`.
+fn path_with_jj(home: &Path) -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let more = JJ_DIRS.iter().map(|dir| home.join(dir));
+    let dirs = std::env::split_paths(&path).chain(more);
+    // A directory whose name has a colon cannot be in it.
+    std::env::join_paths(dirs).unwrap_or(path)
 }
 
 fn git_command() -> Command {
@@ -454,7 +487,7 @@ async fn check_version_of(program: &str) -> Result<std::result::Result<(), Strin
     let mut command = plain_command(program);
     command.arg("--version");
     let finished = match run_elsewhere(command, b"").await {
-        Err(error) if is_not_installed(&error) => return Ok(Err("jj is not installed".to_owned())),
+        Err(error) if is_not_installed(&error) => return Ok(Err(NOT_INSTALLED.to_owned())),
         finished => finished?,
     };
     let printed = String::from_utf8_lossy(&finished.stdout).into_owned();
@@ -506,9 +539,18 @@ impl RepoTools {
         Self {
             mountpoint,
             in_use,
+            jj_config: None,
             limit,
             until: None,
         }
+    }
+
+    /// The same tools, with a private configuration directory for `jj`. In a repository that has
+    /// settings, `jj` stops if it cannot write to such a directory.
+    #[must_use]
+    pub fn with_jj_config(mut self, dir: PathBuf) -> Self {
+        self.jj_config = Some(dir);
+        self
     }
 
     /// The same tools, with a time at which every command ends.
@@ -747,7 +789,57 @@ impl RepoTools {
             .args(["--ignore-working-copy", "--at-operation", operation])
             .args(["--no-pager", "--color", "never", "--quiet"])
             .env("JJ_CONFIG", "/dev/null");
+        if let Some(dir) = &self.jj_config {
+            command.env("XDG_CONFIG_HOME", dir);
+        }
         command
+    }
+
+    /// Have `jj` keep the commits of refs that are gone, in the repository that `workspace` uses.
+    /// A value that the user has set there stays. The inner error says why that is not done.
+    ///
+    /// This is the one command that finds the settings of the user. It reads only those of the
+    /// repository, and commands about settings run no program that these name.
+    pub(super) async fn keep_unreachable(
+        &self,
+        workspace: &WorkspaceName,
+        user: &UserConfig,
+    ) -> Result<std::result::Result<(), String>> {
+        let Some(home) = &user.home else {
+            return Ok(Err("the home directory of the user is not known".to_owned()));
+        };
+        let dir = self.mountpoint.join("ws").join(workspace.as_str());
+        let config = |action: &str| {
+            let mut command = plain_command("jj");
+            command
+                .arg("--repository")
+                .arg(&dir)
+                .args(["--ignore-working-copy", "--no-pager", "--color", "never"])
+                .args(["config", action, "--repo", ABANDON_UNREACHABLE])
+                .env("PATH", path_with_jj(home))
+                .env("HOME", home)
+                .env("JJ_CONFIG", "/dev/null");
+            if let Some(config_home) = &user.config_home {
+                command.env("XDG_CONFIG_HOME", config_home);
+            }
+            command
+        };
+        let mut set = config("set");
+        set.arg("false");
+        for (command, is_question) in [(config("list"), true), (set, false)] {
+            let finished = match self.run_with(command, b"").await {
+                Err(error) if is_not_installed(&error) => return Ok(Err(NOT_INSTALLED.to_owned())),
+                finished => finished?,
+            };
+            if !finished.status.success() {
+                let words: Vec<&str> = finished.stderr.split_whitespace().collect();
+                return Ok(Err(words.join(" ")));
+            }
+            if is_question && !finished.stdout.trim_ascii().is_empty() {
+                break;
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// The working-copy commit of `workspace` and all bookmarks at `operation`.
@@ -781,9 +873,7 @@ impl RepoTools {
         let mut command = self.jj(workspace, descendant);
         command.args(["op", "log", "--no-graph", "-T", "id ++ \"\\n\""]);
         let finished = match self.run_with(command, b"").await {
-            Err(error) if is_not_installed(&error) => {
-                return Ok(Err("jj is not installed".to_owned()))
-            }
+            Err(error) if is_not_installed(&error) => return Ok(Err(NOT_INSTALLED.to_owned())),
             finished => finished?,
         };
         if !finished.status.success() && is_about_input(&finished) {

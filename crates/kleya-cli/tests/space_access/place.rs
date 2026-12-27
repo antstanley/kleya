@@ -129,6 +129,7 @@ impl Site {
             run_dir,
             state_dir: self.state(),
             home_dir: None,
+            config_home: None,
             object_store_override: Some(self.bench.disk.clone()),
             cache_max_bytes_override: None,
             os_mounts: Arc::new(NoMounts),

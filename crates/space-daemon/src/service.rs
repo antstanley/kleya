@@ -141,6 +141,7 @@ mod durable;
 mod flush;
 mod flusher;
 mod heartbeat;
+mod jj_setting;
 mod names;
 mod narrow;
 mod place;
@@ -176,6 +177,8 @@ pub struct DaemonOptions {
     pub state_dir: PathBuf,
     /// Home directory below which a Space is mounted if nobody says where.
     pub home_dir: Option<PathBuf>,
+    /// `XDG_CONFIG_HOME` of the user, if it is set. `jj` keeps the settings of repositories there.
+    pub config_home: Option<PathBuf>,
     /// Paths to `kleyad.sock` and `kleyad-streams.sock`.
     pub sockets: KleyadSockets,
     /// Optional in-memory or custom object store (used by integration tests).

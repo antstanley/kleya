@@ -146,6 +146,7 @@ impl World {
                 run_dir: hosts[n].run_dir.clone(),
                 state_dir: dirs[n].path().join("state"),
                 home_dir: None,
+                config_home: None,
                 sockets: KleyadSockets::in_run_dir(&hosts[n].run_dir),
                 object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
                 cache_max_bytes_override: Some(1 << 30),

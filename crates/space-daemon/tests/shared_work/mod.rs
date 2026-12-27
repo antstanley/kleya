@@ -8,6 +8,8 @@ mod conflicts;
 #[cfg(target_os = "linux")]
 mod copied;
 mod following;
+mod jj_files;
+mod jj_setting;
 mod moves;
 mod narrow;
 mod parts;
@@ -137,6 +139,10 @@ impl Lab {
             Arc::clone(&self.clock) as Arc<dyn Clock>,
             Arc::new(SystemMounts),
         );
+        // Where the scripts have them. Without this, `jj` would write to the home directory of the
+        // user who runs the tests.
+        options.home_dir = Some(node.tmp.path().join("home"));
+        options.config_home.clone_from(&options.home_dir);
         options.follows_contributions = follows;
         options.heartbeats_on_request = !follows;
         run::start(options, CancellationToken::new()).unwrap()

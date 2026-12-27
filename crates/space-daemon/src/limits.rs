@@ -115,6 +115,13 @@ pub const JJ_HEADS_MAX: usize = 16;
 /// Oldest `jj` whose repositories can be shared: major, minor and patch.
 pub const JJ_VERSION_MIN: (u32, u32, u32) = (0, 39, 0);
 
+/// Time for all `jj` commands of one look that makes the managed setting. Flushes and clients wait
+/// for them.
+pub const JJ_SETTING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a repository in which that has failed is left alone.
+pub const JJ_SETTING_RETRY: Duration = Duration::from_secs(SHARED_POLL_SECONDS);
+
 /// Maximum raw commit object size read from `git cat-file commit` (4 MiB).
 pub const COMMIT_OBJECT_BYTES_MAX: usize = 4 * 1024 * 1024;
 
@@ -387,6 +394,9 @@ const _: () = assert!(2 * RESTORE_CHUNKS_AHEAD <= HYDRATION_PREFETCH_QUEUED_MAX)
 const _: () = assert!(4 * HYDRATION_PREFETCH_INFLIGHT_MAX <= RESTORE_CHUNKS_AHEAD);
 const _: () = assert!(RESTORE_FETCHES_MAX <= RESTORE_CHUNKS_AHEAD);
 const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(
+    2 * (JJ_SETTING_TIMEOUT.as_secs() + ATTACH_RESTORE_WAIT.as_secs()) < IPC_TIMEOUT.as_secs()
+);
 const _: () = assert!(2 * TEARDOWN_PUBLISH_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 // A trial whether the host can mount fits into the answer that waits for it.
 const _: () = assert!(2 * COPY_PROBE_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());

@@ -3,11 +3,12 @@
 //! One pass runs at a time. It locks the state of the daemon only to copy what it needs, because
 //! Git and `jj` read through the mount, and what they need may have to be fetched first.
 
-use super::{state::AttachedSpace, turns::HasKeys, SpaceDaemon};
+use super::{jj_setting::JJ_CONFIG, state::AttachedSpace, turns::HasKeys, SpaceDaemon};
 use crate::{
     contributions::{
         applied_name,
         apply::{needs_tools, Applier, HeldPacks, Large, Shown},
+        jj_setting::JjSettings,
         restore::Takeover,
         tools::{MountUse, RepoTools},
         Unrestored,
@@ -58,6 +59,8 @@ pub(super) struct Contributions {
     /// Held for a whole pass.
     seen: AsyncMutex<BTreeMap<String, Seen>>,
     pub(super) held_packs: Arc<HeldPacks>,
+    /// Held while the managed setting of `jj` is made.
+    pub(super) settings: AsyncMutex<JjSettings>,
     large: Mutex<LargeQueue>,
     /// Notified when there are large objects to fetch.
     large_wanted: Notify,
@@ -102,6 +105,8 @@ pub(super) struct ApplyReport {
     pub(super) last_applied_at: Option<u64>,
     /// Why something was not applied, by the key of its lease or the name of its workspace.
     errors: BTreeMap<String, String>,
+    /// Why `jj` may hide commits here.
+    pub(super) jj_problem: Option<String>,
 }
 
 impl ApplyReport {
@@ -120,7 +125,8 @@ impl Contributions {
         guard: Arc<dyn Any + Send + Sync>,
         scratch: PathBuf,
     ) -> Applier {
-        let tools = RepoTools::new(mountpoint, REPO_TOOL_TIMEOUT, Arc::clone(&self.in_use));
+        let tools = RepoTools::new(mountpoint, REPO_TOOL_TIMEOUT, Arc::clone(&self.in_use))
+            .with_jj_config(scratch.with_file_name(JJ_CONFIG));
         Applier::new(tools, Arc::clone(&self.held_packs), vfs, guard, scratch)
     }
 
@@ -284,6 +290,7 @@ impl SpaceDaemon {
     /// Returns when the next pass is due.
     pub async fn apply_contributions(&self) -> Instant {
         let mut seen = self.contributions.seen.lock().await;
+        self.keep_unreachable_commits(false).await;
         let (keys, stop) = self.flushes.keys().await;
         let applied = async {
             let Some(job) = self.apply_job(&keys).await else {
@@ -631,6 +638,8 @@ impl SpaceDaemon {
     /// Wait for the branches, the index and the operations of a workspace that was just attached,
     /// but not for longer than a client waits. What is left is done in the background.
     pub(super) async fn await_restored(&self) {
+        // Before the operations of the last holder are here, whose refs may not all come.
+        self.keep_unreachable_commits(true).await;
         match timeout(ATTACH_RESTORE_WAIT, self.restore_held()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(%error, "the contribution of a workspace is taken over later"),
