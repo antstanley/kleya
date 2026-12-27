@@ -153,6 +153,42 @@ impl AwsBackend {
     }
 }
 
+/// Fewest hexadecimal digits in the ID of an EC2 instance.
+const ID_DIGITS_MIN: usize = 8;
+
+/// Whether `text` has the form of the ID of an EC2 instance, whatever its length.
+fn has_id_form(text: &str) -> bool {
+    let hex = text.strip_prefix("i-").unwrap_or_default();
+    !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `text` can be the ID of an instance that exists.
+fn can_be_id(text: &str) -> bool {
+    has_id_form(text) && text.len() >= "i-".len() + ID_DIGITS_MIN
+}
+
+/// Refuse a handle that cannot be the ID of a Node, so that `kleya` takes it for a name whatever
+/// AWS would answer.
+fn check_id(id: &ProviderNodeId) -> Result<()> {
+    if has_id_form(id.as_str()) {
+        return Ok(());
+    }
+    Err(AwsPluginError::ConfigInvalid(format!(
+        "'{id}' is not the ID of a Node: that of an EC2 instance is i- and hexadecimal digits"
+    )))
+}
+
+/// Refuse a name that has the form of an ID. Who ends the Node with that ID would otherwise end
+/// the one with that name.
+fn check_name(name: &str) -> Result<()> {
+    if !has_id_form(name) {
+        return Ok(());
+    }
+    Err(AwsPluginError::ConfigInvalid(format!(
+        "'{name}' has the form of the ID of a Node. Choose another --name"
+    )))
+}
+
 #[async_trait]
 impl NodeProviderBackend for AwsBackend {
     fn describe_provider(&self) -> NodeProviderInfo {
@@ -179,6 +215,7 @@ impl NodeProviderBackend for AwsBackend {
         cancel: &CancellationToken,
     ) -> Result<LaunchOutcome> {
         let cfg = AwsProviderConfig::from_value(&spec.provider_config)?;
+        check_name(&spec.name)?;
         let provider = Self::build_ec2(&cfg).await?;
         provider.launch(spec, &cfg, cancel).await
     }
@@ -201,6 +238,11 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<Vec<ProviderNode>> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
+        if name.is_some_and(can_be_id) {
+            // A `kleya` from before the exact names asks for this if the lookup of an ID failed,
+            // and ends the Node that it gets.
+            return Ok(Vec::new());
+        }
         let provider = Self::build_ec2(&cfg).await?;
         provider.list(name).await
     }
@@ -211,6 +253,7 @@ impl NodeProviderBackend for AwsBackend {
         provider_config: &serde_json::Value,
     ) -> Result<ProviderNode> {
         let cfg = AwsProviderConfig::from_value(provider_config)?;
+        check_id(node_id)?;
         let provider = Self::build_ec2(&cfg).await?;
         provider.describe(node_id).await
     }

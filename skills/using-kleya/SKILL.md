@@ -87,10 +87,19 @@ kleya node terminal dev --local-adapter desktop.json -- claude
 # Open an interactive login shell (requires a local terminal)
 kleya connect dev
 
+# Limit the memory of a session, also for connect, harness and apply (64MiB to 16384GiB)
+kleya node exec dev --memory 8GiB -- cargo build
+
 # Apply persistent machine config or run a snapshotted job
 kleya node configure dev machine.json
 kleya node apply dev job.json
 ```
+
+### Memory on a Node
+
+On a launched Node, each session may use 68 % of the memory, and all programs together 85 %. At the limit the kernel ends the largest process of the session with `SIGKILL`, usually a compiler or linker, and the others go on. If a program of `kleya node exec`, `harness` or `apply` fails after that, `kleya` exits `77` and stderr says `memory ran out: …` with the limit. Do not repeat the command unchanged: use fewer parallel jobs (for example `cargo build -j 4`) or ask the user about a larger Node. With the same line and exit `0`, the program coped with the loss. For several agents on one Node, give each a limit with `--memory` or set `memory` in the machine config, so that all of them stay below the 85 %. `this Node cannot limit memory` (exit `2`) means that nothing was started: leave out `--memory`, or `memory` in the machine config if that has it, or see below. If you run on a Node yourself, the sign is a command that ends with `signal: 9` or status `137`. Put large temporary files on the disk with `TMPDIR=/var/tmp`: where `/tmp` is a `tmpfs`, as on Amazon Linux 2023, its files count as memory until they are deleted.
+
+Hosts set up by hand and Nodes launched before this need two systemd files first, see `docs/nodes.md#memory` in the repository. Installing them restarts `kleya-noded` and ends all sessions, so ask the user.
 
 ### Copy files (resumable BLAKE3)
 
@@ -113,6 +122,8 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 ```
 
 `kleya list` shows one region of one account. If stderr says `paired, but not in this answer`, those Nodes can still run and cost money: tell the user, and list their region with `--region`.
+
+A handle is an ID or an exact name, never a pattern. The question shows the ID and the name of the Node: check that they are those the user means.
 
 **Never pass `--yes` to `kleya terminate` unless the user explicitly authorized non-interactive termination in this turn.** Termination is irreversible.
 
@@ -328,7 +339,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, failing records, no complete snapshot or a lost access record in `space recover`, a step left after `space revoke` or `space rotate-keys`, a Space left after `node revoke --spaces`, or an unreadable record in `space members`) | Trim bootstrap inputs, inspect commit signature, show the failing records or lost files to the user, or repeat `space revoke` / `rotate-keys`. After `node revoke`, show the Spaces that stderr names, and ask before running a command for them |
 | `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, a Space grant that was revoked or has expired, Space access records in conflict, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
-| `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
+| `4` | Ambiguous handle | Nothing was done. stderr names the IDs; ask the user which one is meant, and use the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | The instance was started and may still run. Check `kleya list` before launching another |
 | `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, check that the Node can reach `https://dl.kleya.dev`, and the URLs and SHA-256 in `[providers.aws.artifacts]` if the config has any, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
@@ -339,6 +350,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `74` | I/O, IPC, an invalid reply of a plugin, daemon or Node, output that cannot be written, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, a pushed binary the Node refused or rolled back, `garbage collection stopped`, or `flush of workspace ... is incomplete` | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying, above all a service that is not running on the Node, and do not add sudo rules or change services on the Node without asking. For the two Space messages, report the object or path they name; edits are kept, so retry. `space unmount --force` and `--offline` keep them on the host too; mounting the Space again goes on with them. **Never use `space unmount --discard` unless the user accepts the loss of those edits in this turn** |
 | `75` | Space workspace `LeaseFenced` | Run `kleya space status <space> --json` and read `state`. `paused`: a `strict` workspace had no S3 for 120 seconds; it is writable again by itself once S3 answers, so restore the connection, do not take over, and then repeat the command. `fenced`: another host took over; look at `kleya space quarantine list <space>` before reattaching, and bring edits back with `quarantine restore`. Ask the user before `quarantine delete`, which deletes the edits here and in the bucket, and before `space unmount --discard`, which deletes the whole local store, with commits that this host has not stored yet (`durability.shared.state` is not `clean`) and what `durability.shared.unpublished` names |
 | `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired. With `--spaces`, also check what stderr or `spaces` says about each Space |
+| `77` | A program on a Node failed after its session ran out of memory. stderr names the limit and the program's own status | Do not repeat it unchanged. Use fewer parallel jobs, move large files out of `/tmp`, or ask the user about a larger Node (see [Memory on a Node](#memory-on-a-node)) |
 | `130` | Cancelled (SIGINT / Ctrl-C). A foreground program on the Node was told to end | Stop and ask the user before retrying |
 
 ## Quick reference
@@ -359,7 +371,7 @@ kleya launch [--name <n>] [--instance-type <t>] [--disk <GiB>] [--market spot|on
              [--enrollment secret|fingerprint] [--space <s> [--ws <w>] [--shared-write] [--lease-mode strict|optimistic] [--site <l>]]
              [--machine <f>] [--remote-job <f>] [--wait-bootstrap|--no-wait-bootstrap] [--connect] [--dry-run]
 kleya list [--json]
-kleya connect <handle> [--ignore-readiness]
+kleya connect <handle> [--memory <size>] [--ignore-readiness]
 kleya terminate <handle> [--yes] [--discard-unflushed]
 kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
 kleya node revoke <handle> [--spaces] [--json]   # works when the Node is offline

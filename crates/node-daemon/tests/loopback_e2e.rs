@@ -136,6 +136,7 @@ async fn start_on_terminal(
         pty: Some(TerminalSize { rows: 24, cols: 80 }),
         term: None,
         zstd: false,
+        memory: None,
     };
     let start = NodeFrame::Start {
         id: op_id(id),
@@ -166,7 +167,7 @@ async fn resize_around_the_end_of_a_process(ctrl: &iroh::Endpoint, node: iroh::E
     tokio::time::sleep(Duration::from_millis(500)).await;
     input.write_all(b"\n").await.unwrap();
     output.read_to_end(1024 * 1024).await.unwrap();
-    let finished = NodeFrame::Finished { status: 0 };
+    let finished = NodeFrame::finished(0);
     assert_eq!(read_frame::<_, NodeFrame>(&mut rx).await.unwrap(), finished);
 
     tx.write_all(second).await.unwrap();
@@ -213,6 +214,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         kleyad_socket: Some(kleyad_sock.clone()),
         run_dir: None,
         system_node: false,
+        helper: Some(env!("CARGO_BIN_EXE_kleya-noded").into()),
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, noded_cancel.clone()));
     wait_for_nodes_registered(&node_router, "init").await;
@@ -283,7 +285,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         m_tx.finish().unwrap();
 
         let done: NodeFrame = read_frame(&mut rx).await.unwrap();
-        assert_eq!(done, NodeFrame::Finished { status: 0 });
+        assert_eq!(done, NodeFrame::finished(0));
         assert_eq!(
             fs::read_to_string(home_dir.join(".config/app/conf")).unwrap(),
             "alpha=1\n"
@@ -350,6 +352,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     pty: None,
                     term: None,
                     zstd: false,
+                    memory: None,
                 },
                 ignore_readiness: false,
             },
@@ -378,6 +381,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     pty: None,
                     term: None,
                     zstd: true,
+                    memory: None,
                 },
                 ignore_readiness: false,
             },
@@ -412,7 +416,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         );
         assert_eq!(String::from_utf8(err_bytes).unwrap(), "err-line\n");
         let done: NodeFrame = read_frame(&mut rx).await.unwrap();
-        assert_eq!(done, NodeFrame::Finished { status: 0 });
+        assert_eq!(done, NodeFrame::finished(0));
         conn.close(0u32.into(), b"done");
     }
 
@@ -428,6 +432,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                 request: NodeRequest::Apply {
                     document: Payload::from_bytes(job_doc).unwrap(),
                     script: Some(Payload::from_bytes(script_bytes).unwrap()),
+                    memory: None,
                 },
                 ignore_readiness: false,
             },
@@ -468,7 +473,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         assert_eq!(outputs, vec!["step-one\n", "step-two\n"]);
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         conn.close(0u32.into(), b"done");
     }
@@ -490,6 +495,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     pty: Some(TerminalSize { rows: 24, cols: 80 }),
                     term: Some("xterm-256color".into()),
                     zstd: false,
+                    memory: None,
                 },
                 ignore_readiness: false,
             },
@@ -519,7 +525,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         );
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         conn.close(0u32.into(), b"done");
     }
@@ -572,7 +578,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         .unwrap();
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         assert_eq!(fs::read(home_dir.join("uploaded.bin")).unwrap(), file_bytes);
 
@@ -617,7 +623,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         );
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
-            NodeFrame::Finished { status: 0 }
+            NodeFrame::finished(0)
         );
         conn.close(0u32.into(), b"done");
     }
@@ -693,6 +699,7 @@ async fn noded_reregisters_automatically_after_kleyad_restart() {
         kleyad_socket: Some(proxy_sock),
         run_dir: None,
         system_node: false,
+        helper: Some(env!("CARGO_BIN_EXE_kleya-noded").into()),
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, noded_cancel.clone()));
     wait_for_nodes_registered(&node_router1, "pre").await;
