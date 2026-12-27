@@ -182,6 +182,23 @@ async fn a_backend_that_is_not_built_is_refused_before_any_call() {
     }
 }
 
+/// It could not read the reply, nor list the Node that it had started.
+#[tokio::test]
+async fn a_kleya_from_before_backends_launches_nothing() {
+    for dry_run in [false, true] {
+        let mut request = launch(None, &json!({}));
+        request["spec"]["dry_run"] = dry_run.into();
+        let (code, message) = refused(request).await;
+        assert_eq!(code, ProviderErrorCode::ConfigInvalid, "{message}");
+        for told in ["nothing was started", "older than this", "kleya update"] {
+            assert!(message.contains(told), "{message}");
+        }
+    }
+    // With one it comes further, and fails for another reason.
+    let (_, message) = refused(launch(Some("ec2"), &json!({}))).await;
+    assert!(!message.contains("older than this"), "{message}");
+}
+
 #[tokio::test]
 async fn an_id_of_no_backend_is_refused_before_any_call() {
     for id in [

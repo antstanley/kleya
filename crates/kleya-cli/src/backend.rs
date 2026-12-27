@@ -136,10 +136,11 @@ pub(crate) fn check_launched(
     ))))
 }
 
-/// The command that ends the Node `id`, also if `provider` is not the configured one.
+/// The command that ends the Node `id`, also if `provider` is not the configured one. The Node was
+/// just launched with the options of the caller, so they find it.
 pub(crate) fn terminate_command(id: &ProviderNodeId, provider: &str) -> String {
     let id = shell_word(id.as_str());
-    format!("kleya terminate {id} --provider {provider}")
+    format!("{Kleya} terminate {id} --provider {provider}")
 }
 
 /// The only Node called `handle` that has not ended, by what the provider answered to a request
@@ -236,7 +237,8 @@ pub(crate) fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> St
     let rest = if more == 0 {
         String::new()
     } else {
-        format!(" and {more} more in `{Kleya} list`")
+        let provider = &nodes[0].provider;
+        format!(" and {more} more in `{Kleya} list --provider {provider}`")
     };
     format!("{}{rest}", shown.join(", "))
 }
@@ -313,7 +315,7 @@ mod tests {
             (CHOICES_SHOWN_MAX, "n-7 (vm, Running)"),
             (
                 CHOICES_SHOWN_MAX + 1,
-                "n-7 (vm, Running) and 1 more in `kleya list`",
+                "n-7 (vm, Running) and 1 more in `kleya list --provider mock`",
             ),
         ] {
             let nodes: Vec<_> = (0..count).map(node).collect();
@@ -335,7 +337,7 @@ mod tests {
         assert_eq!(text(1), "n-0 had this name and has ended");
         assert_eq!(text(2), "n-0, n-1 had this name and have ended");
         let most = text(CHOICES_SHOWN_MAX + 1);
-        let end = "n-7 and 1 more in `kleya list` had this name and have ended";
+        let end = "n-7 and 1 more in `kleya list --provider mock` had this name and have ended";
         assert!(most.ends_with(end), "{most}");
     }
 

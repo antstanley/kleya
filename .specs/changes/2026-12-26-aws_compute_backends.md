@@ -906,6 +906,8 @@ B2 has applied the parts on `node-provider/v1`, `--backend` and `kleya list`, th
 - `kleya list` leaves out its [hint on paired Nodes that are missing](2026-12-26-launch_progress.md) if `unread` names a backend.
 - `kleya launch` looks for a name that was asked for in the Nodes of all backends, before `describe-provider` and `enrollment-preflight`. A backend in `unread` does not stop the launch, and stderr names it.
 - A Node that shuts down is `terminating` and gives up its name. `not-found` has a `scope` only for the account that AWS has named, also through `ComputeBackend`, and `enrollment-preflight` fails in both modes if AWS names none.
+- `kleya-node-aws` refuses a `launch` without `backend`, which only a `kleya` from before backends sends: it could neither read the reply nor list the Node.
+- With `--preset`, the consent comes after the preflight. `kleya` then looks for the name once more.
 - Ctrl-C ends the waits for `list`, `describe-provider` and `enrollment-preflight` with exit 130, because nothing was started.
 
 What the later parts have to do:

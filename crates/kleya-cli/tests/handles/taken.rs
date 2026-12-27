@@ -57,7 +57,8 @@ fn a_name_of_this_host_is_refused_before_anything_is_started() {
                                another --name";
                 let by_launch = format!(
                     "is taken on this host by n-1 ({provider}, lab). Choose another --name. If \
-                     that Node is gone, 'kleya terminate {name}' removes its record"
+                     that Node is gone, 'kleya terminate {name} --provider {provider}' with the \
+                     --region and --profile of its launch removes its record"
                 );
                 let reason = if provider == "manual" {
                     by_hand

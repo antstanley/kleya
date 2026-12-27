@@ -81,7 +81,7 @@ kleya node provider teardown <provider> [--space-access BUCKET/PREFIX]...
 $ kleya status
 problem	this-host	disk of /home/me: 3.9 GiB of 100 GiB free. Delete what is not needed, for example the output of old builds
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
-unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
+unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3 --provider aws' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	problem	disk 97%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
 host	dev-2	ok	-	-	-	-

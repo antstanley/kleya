@@ -87,7 +87,7 @@ If a Node never connects and its programs have `s3://` addresses in your configu
 
 **`kleya launch --backend NAME` chooses how a compute provider runs a Node.** `kleya-node-aws` has one backend, `ec2`, and launches as before. `kleya list` now shows the backend, size, market, start and end of each Node, so scripts that read its columns have to be adjusted, or use `--json`.
 
-**Update `kleya-node-<provider>` together with `kleya`.** A provider plugin from before this change launches nothing, and exits with status 74. Authors of plugins find what to add in the [wire contract](docs/nodes.md#wire-contract).
+**Update `kleya-node-<provider>` together with `kleya`.** With a provider plugin from before this change, `kleya launch` starts nothing and exits with status 74. The new `kleya-node-aws` refuses a launch by an older `kleya`. Authors of plugins find what to add in the [wire contract](docs/nodes.md#wire-contract).
 
 ## v0.1.0-rc.8
 

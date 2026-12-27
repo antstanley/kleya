@@ -216,7 +216,7 @@ This asks your own machine and every Node that you have paired, at the same time
 
 ```text
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
-unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
+unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3 --provider aws' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	ok	disk 61%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
 host	dev-3	unknown	-	-	-	-
@@ -601,7 +601,7 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
 - **A Node** (`ProviderNode`) has `provider`, `scope`, `node_id`, `backend`, `node_kind`, `state` and `managed`, and if you know them `name`, `instance_type` (your name for its size), `market`, `started_at`, `expires_at` (both RFC 3339) and `summary`. `node_kind` is `bare-metal`, `macos` or `container`.
-- **Plugins from before `backends`:** `kleya launch` exits `74` before it starts anything, and `kleya node provider list` leaves the plugin out with a note, as it does with any that gives no valid answer. Add `backends` to `provider-info`, the new fields to `preflight` and each Node, and `unread` to `nodes`.
+- **Plugins from before `backends`:** `kleya launch` exits `74` before it starts anything, and `kleya node provider list` leaves the plugin out with a note, as it does with any that gives no valid answer. A `kleya` from before `backends` sends a `launch` without `backend` and cannot read the reply: refuse it with `config-invalid`, as `kleya-node-aws` does. Add `backends` to `provider-info`, the new fields to `preflight` and each Node, and `unread` to `nodes`.
 - **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), `provider` (exit `70`), `capacity` (exit `71`), or `quota` (exit `72`). Use the last two only if nothing was started.
 - **Text fields:** Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines. `kleya` shows control characters in them [as escapes](cli-reference.md#stream----json-output-contract), a line feed as `\n`.
 - **Stderr** goes directly to the operator's terminal. Escape control characters there yourself, above all in text that came from a cloud API.

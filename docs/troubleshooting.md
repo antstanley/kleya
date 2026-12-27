@@ -268,7 +268,7 @@ The provider plugin is of another version than your `kleya`. Nothing was started
 
 ### The provider plugin `is probably of another version` (exit `74`)
 
-The provider plugin is older or newer than your `kleya`. A launch finds this out before it starts anything. If the message says that a Node may have been launched all the same, follow it. Run `kleya update`, which replaces both. Kleya does not publish plugins of others: get a version of yours that lists its `backends` ([wire contract](nodes.md#wire-contract)).
+The provider plugin is older or newer than your `kleya`. A launch finds this out before it starts anything. A `kleya` that is older than `kleya-node-aws` can get exit `2` and `this kleya names no backend for the launch` instead. If the message says that a Node may have been launched all the same, follow it. Run `kleya update`, which replaces both. Kleya does not publish plugins of others: get a version of yours that lists its `backends` ([wire contract](nodes.md#wire-contract)).
 
 ### `not certain which Node is called` (exit `70`)
 
@@ -324,7 +324,7 @@ A record that names only a region was made without an answer about the account, 
 
 `kleya launch` starts no second Node with a name that is [in use](cli-reference.md#names-of-nodes). Choose another `--name`.
 
-- **`is taken on this host by i-...`:** If you no longer need that Node, end it with `kleya terminate dev`. If it is already gone, the same command removes its record. Use the `--region` and `--profile` of its launch.
+- **`is taken on this host by i-...`:** If you no longer need that Node, end it with the command from the message. If it is already gone, the same command removes its record. Use the `--region` and `--profile` of its launch.
 - **`is taken on this host by a Node that was enrolled by hand`:** The name stays taken, also after `kleya node revoke`.
 - **`is taken at aws by i-...`:** A Node in this account and region has the name. It can belong to somebody else.
 

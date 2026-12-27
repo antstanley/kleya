@@ -27,7 +27,7 @@ async fn problems_come_first_and_then_what_is_unknown_the_hosts_and_the_spaces()
         problem\tdev\tspace 'work': access ends in 1h 40m. Before that, run kleya space attach \
         work --node dev with the --ws or --shared-write that it should have\n\
         unknown\tdev-3\tdid not answer within 0 s. It may be starting, stopped or gone. 'kleya \
-        terminate dev-3' with the --region and --profile of its launch removes the record if it is \
+        terminate dev-3 --provider mock' with the --region and --profile of its launch removes the record if it is \
         gone, and asks before it ends one that is not\n\
         host\tdev\tproblem\t-\t-\t-\t-\n\
         host\tdev-2\tok\t-\t-\t-\t-\n\
@@ -88,7 +88,10 @@ async fn a_node_that_cannot_be_asked_is_unknown_with_a_step_that_helps() {
         (
             BusErrorCode::NoAnswer,
             false,
-            &["did not answer", "'kleya terminate dev' with"][..],
+            &[
+                "did not answer",
+                "'kleya terminate dev --provider mock' with",
+            ][..],
         ),
         (
             BusErrorCode::NoAnswer,
@@ -431,5 +434,8 @@ async fn a_command_never_names_another_node() {
     let hosts: Vec<_> = items[1..].iter().map(|it| &it["host"]).collect();
     assert_eq!(hosts, ["box", "i-1"]);
     let text = items[2]["unknown"][0].as_str().unwrap();
-    assert!(text.contains("'kleya terminate i-1' with"), "{text}");
+    assert!(
+        text.contains("'kleya terminate i-1 --provider mock' with"),
+        "{text}"
+    );
 }

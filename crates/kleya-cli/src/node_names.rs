@@ -31,11 +31,13 @@ fn taken_here(name: &str, record: &HostBinding) -> Error {
     } else {
         format!(
             "the name '{name}' is taken on this host by {} ({}, {}). Choose another --name. If \
-             that Node is gone, 'kleya terminate {}' removes its record",
+             that Node is gone, 'kleya terminate {} --provider {}' with the --region and \
+             --profile of its launch removes its record",
             record.host_id,
             record.provider,
             record.scope,
-            shell_word(name)
+            shell_word(name),
+            record.provider
         )
     };
     Error::ConfigInvalid { reason }

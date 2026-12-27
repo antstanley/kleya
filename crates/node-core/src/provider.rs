@@ -311,9 +311,10 @@ pub struct NodeLaunchSpec {
     pub launch_nonce: String,
     /// Controller's 64-hex `iroh::EndpointId`.
     pub controller: String,
-    /// The backend to run it on. The plugin uses its configured one without it.
+    /// The backend to run it on: the one that the preflight has settled.
     ///
-    /// Left out when it is not set, so that a plugin may do without the field.
+    /// `kleya` always sets it. Without it the request comes from a `kleya` from before backends,
+    /// which cannot read a Node in the reply, so a plugin can refuse it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendName>,
     /// Selected trust ceremony (`secret` or `fingerprint`).

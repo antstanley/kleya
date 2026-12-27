@@ -333,12 +333,16 @@ fn provide_new_node(host: &Host, meanwhile: &str) {
         "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
         "state": "running", "managed": true, "backend": "metal", "node_kind": "bare-metal",
     });
+    // Once there is a file `taken`, somebody else has launched a Node with that name.
+    let mut other = node.clone();
+    other["node_id"] = "other-1".into();
+    let taken = json!({"kind": "nodes", "id": 0, "nodes": [other], "unread": []});
     let [info, secret] = super::settling("secret");
     let [_, fingerprint] = super::settling("fingerprint");
     let script = format!(
         r#"cd '{}'; : > called
 while read -r line; do case "$line" in
-*'"kind":"list"'*) echo '{}' ;;
+*'"kind":"list"'*) [ ! -e taken ] || {{ echo '{taken}'; continue; }}; echo '{}' ;;
 *'"kind":"describe-provider"'*) echo '{info}' ;;
 *'"kind":"enrollment-preflight"'*'"enrollment":"fingerprint"'*) echo '{fingerprint}' ;;
 *'"kind":"enrollment-preflight"'*) echo '{secret}' ;;
@@ -782,8 +786,8 @@ fn a_list_names_paired_nodes_that_the_provider_does_not_show() {
         assert_eq!(list, complete);
         let expected = format!(
             "paired, but not in this answer: {}{others}. They are in another region or account, \
-             or were ended without kleya. 'kleya terminate NAME' with the --region and --profile \
-             of its launch removes the record of one that is gone, and asks before it ends one \
+             or were ended without kleya. 'kleya terminate NAME --provider mock' with the \
+             --region and --profile of its launch removes the record of one that is gone, and asks before it ends one \
              that is not\n",
             names(shown)
         );

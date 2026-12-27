@@ -471,8 +471,12 @@ async fn end_serving(serving: tokio::task::JoinHandle<usize>) {
 }
 
 fn interrupt(child: &Child) {
+    signal(child, Signal::INT);
+}
+
+fn signal(child: &Child, signal: Signal) {
     let pid = i32::try_from(child.id().unwrap()).unwrap();
-    kill_process(Pid::from_raw(pid).unwrap(), Signal::INT).unwrap();
+    kill_process(Pid::from_raw(pid).unwrap(), signal).unwrap();
 }
 
 /// Run `kleya` with `args`, whose Node falls silent at the step `silent_at`, and interrupt it
@@ -581,6 +585,41 @@ async fn an_interrupt_ends_a_launch_that_waits_for_the_plugin_to_settle_it() {
         let then = fs::read_to_string(user.path("then")).unwrap();
         assert!(then.contains(r#""kind":"cancel""#), "{then}");
     }
+}
+
+/// The answer of `kleyad`, the last one before the launch, and the interrupt arrive together.
+#[tokio::test]
+async fn an_interrupt_just_before_the_launch_starts_nothing() {
+    let user = User::new();
+    fs::remove_dir_all(user.path("bindings")).unwrap();
+    let nodes = json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []});
+    let answers = [nodes].into_iter().chain(settling());
+    let answers = answers.map(|answer| format!("read -r _; echo '{answer}'\n"));
+    let script = format!(
+        "#!/bin/sh\n{}read -r line; echo \"$line\" > then\n",
+        answers.collect::<String>()
+    );
+    let provider = user.path("bin/kleya-node-mock");
+    fs::write(&provider, script).unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let fake = Fake::new(&user, usize::MAX);
+    let args = ["--provider", "mock", "launch", "--name", NODE];
+    let child = user.kleya(&args).spawn().unwrap();
+    let mut bus = fake.bus.accept().await;
+    let _hello: BusHello = read_frame(&mut bus).await.unwrap();
+    let asked: BusRequest = read_frame(&mut bus).await.unwrap();
+    assert_eq!(asked, BusRequest::HostInfo);
+
+    signal(&child, Signal::STOP);
+    interrupt(&child);
+    write_frame(&mut bus, &own_host_info()).await.unwrap();
+    signal(&child, Signal::CONT);
+    let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+    let ended = ended.expect("goes on").unwrap();
+    let said = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(130), "{said}");
+    let then = fs::read_to_string(user.path("then")).unwrap_or_default();
+    assert!(!then.contains("launch"), "{then}");
 }
 
 /// Also while it pauses between two attempts, and while it waits for a Node that is not ready.

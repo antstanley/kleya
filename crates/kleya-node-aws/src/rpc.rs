@@ -195,6 +195,19 @@ fn check_name(name: &str) -> Result<()> {
     )))
 }
 
+/// Refuse a launch by a `kleya` from before backends. It could not read the reply, and neither
+/// `kleya list`, so nobody would know of a Node that costs money.
+fn check_sender(spec: &NodeLaunchSpec) -> Result<()> {
+    if spec.backend.is_some() {
+        return Ok(());
+    }
+    Err(AwsPluginError::ConfigInvalid(
+        "nothing was started: this kleya names no backend for the launch, so it is older than \
+         this kleya-node-aws and could not read which Node was started. Run: kleya update"
+            .into(),
+    ))
+}
+
 #[async_trait]
 impl NodeProviderBackend for AwsBackend {
     fn describe_provider(&self) -> Result<NodeProviderInfo> {
@@ -232,6 +245,7 @@ impl NodeProviderBackend for AwsBackend {
         let cfg = AwsProviderConfig::from_value(&spec.provider_config)?;
         let backend = Backend::chosen(spec.backend.as_ref(), &cfg)?;
         check_name(&spec.name)?;
+        check_sender(spec)?;
         backend.connect(cfg).await.launch(spec, cancel).await
     }
 

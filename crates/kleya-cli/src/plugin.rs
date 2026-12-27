@@ -492,10 +492,11 @@ impl NodeProviderClient {
             ))),
             Err(e) => Err(e),
         };
+        let provider = self.provider();
         launched.map_err(|e| {
             let outcome = format!(
-                "a Node may have been launched all the same: look for it with `{Kleya} list`, \
-                 and terminate it if it is not wanted"
+                "a Node may have been launched all the same: look for it with \
+                 `{Kleya} list --provider {provider}`, and terminate it if it is not wanted"
             );
             if dry_run {
                 e
@@ -645,10 +646,11 @@ impl NodeProviderClient {
             ))),
             Err(e) => Err(e),
         };
+        let provider = self.provider();
         terminated.map_err(|e| {
             let outcome = format!(
-                "the Node may be gone all the same: look for it with `{Kleya} list`, and repeat \
-                 the command if it is still there"
+                "the Node may be gone all the same: look for it with \
+                 `{Kleya} list --provider {provider}`, and repeat the command if it is still there"
             );
             unsettled(e, &outcome)
         })

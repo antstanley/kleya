@@ -134,7 +134,7 @@ kleya launch [--backend <NAME>] [--name <NAME>] [--instance-type <TYPE>] [--disk
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
-| `--preset <NAME[=VARIABLE]>` | Unset (requires `--remote-job` or `--connect`) | Give the job and the shell a [secret](#secrets-for-the-program---preset). Repeatable. Asks before the provider is contacted, and not at all with `--dry-run`. Not with `--enrollment fingerprint` |
+| `--preset <NAME[=VARIABLE]>` | Unset (requires `--remote-job` or `--connect`) | Give the job and the shell a [secret](#secrets-for-the-program---preset). Repeatable. Asks once the provider has checked the launch and before anything is started, and not at all with `--dry-run`. Not with `--enrollment fingerprint` |
 
 #### Names of Nodes
 
@@ -167,7 +167,7 @@ If you gave `--config`, `--profile` or `--region`, also by a variable, every com
 kleya list [--json]
 ```
 
-Lists Kleya-managed Nodes from the active compute provider plugin, of all its backends. Each line has, separated by tabs: ID, name, state, backend, size, market, scope, start, and end if the provider ends the Node by itself. `-` stands for what is not known. If a backend could not be read, stderr names it and its Nodes are missing.
+Lists Kleya-managed Nodes from the active compute provider plugin, of all its backends. Each line has, separated by tabs: ID, name, state, backend, size, market, scope, start, and end if the provider ends the Node by itself. `-` stands for what is not known. A Node without a name at the provider is shown with its name on this host. If a backend could not be read, stderr names it and its Nodes are missing.
 
 With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `backend`, `node_kind`, `state`, `managed`, `instance_type`, `market`, `started_at`, `expires_at`, `summary`).
 

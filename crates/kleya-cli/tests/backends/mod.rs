@@ -334,7 +334,8 @@ async fn a_reply_that_does_not_fit_the_launch_never_hides_the_node() {
     // Nobody asked for a plan, so nobody knows what was done.
     let (_, shown) = launched(planned(), described(&vm)).await;
     assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
-    let told = "a Node may have been launched all the same";
+    let told = "a Node may have been launched all the same: look for it with `kleya list \
+                --provider mock`";
     assert!(shown.err.contains(told), "{}", shown.err);
 
     // Another Node runs, and nothing is known of this one.
@@ -400,13 +401,13 @@ fn a_dry_run_that_started_a_node_names_it() {
         ("enrollment-preflight", ready("vm", "secret")),
         ("launch", started(&node("n-1", Some("dev"), "vm"))),
     ]);
-    let shown = lab.run(&["launch", "--name", "dev", "--dry-run"]);
+    // Without them the command would look for the Node in another account or region.
+    let options = ["--profile", "my lab", "--region", "lab-2"];
+    let launch = ["launch", "--name", "dev", "--dry-run"];
+    let shown = lab.run(&[&options[..], &launch].concat());
     assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
-    assert!(
-        shown.err.contains("kleya terminate n-1 --provider mock"),
-        "{}",
-        shown.err
-    );
+    let told = "kleya --profile 'my lab' --region lab-2 terminate n-1 --provider mock";
+    assert!(shown.err.contains(told), "{}", shown.err);
     assert_eq!(lab.asked("wait-running"), [] as [Value; 0]);
 }
 

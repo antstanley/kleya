@@ -226,6 +226,24 @@ async fn nothing_is_launched_before_the_operator_has_agreed() {
     assert!(!lab.has_launched());
 }
 
+/// Somebody else launches a Node with the name while the operator thinks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_taken_during_the_question_launches_nothing() {
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+    let args = launch_args(&["--remote-job", &lab.job, "--preset", "npm"]);
+    let (mut asked, _serving) = lab.start(&args, &[]);
+    asked.wait_for(QUESTION).await;
+    fs::write(lab.host.tmp.path().join("taken"), "").unwrap();
+    asked.enter("y\n");
+    let (code, _, screen) = asked.end().await;
+    assert_eq!(code, 2, "{screen}");
+    let taken = "the name 'new' is taken at mock by other-1 (Running)";
+    assert!(screen.contains(taken), "{screen}");
+    assert!(!lab.has_launched());
+    assert_eq!(lab.state(), None);
+    lab.assert_nothing_sent(&screen);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dry_run_finds_the_sources_and_asks_nothing() {
     let lab = Lab::new(Script::new([]), TAKES_ALL);

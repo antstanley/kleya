@@ -15,7 +15,7 @@ use crate::{
         NodeKindArg, ProgramSecrets, ProviderCommand, SessionLimit,
     },
     envelope::{print_json_list, ProviderPluginStatus},
-    interrupt::{give_way, told_apart, wait_or_cancel},
+    interrupt::{give_way, refuse_interrupted, told_apart, wait_or_cancel},
     launch_rest::Step,
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     library::LaunchLibrary,
@@ -441,6 +441,12 @@ async fn launch_and_set_up(
         }
         _ => None,
     };
+    // Nobody knows how long the answer took, and another Node can have got the name meanwhile.
+    if consented.is_some() && args.name.is_some() {
+        node_names::refuse_known_here(&name)?;
+        let free = node_names::refuse_known_at(&mut client, &provider, &name, &pcfg, cancel).await;
+        free.map_err(|e| told_apart(e, &name, cancel))?;
+    }
 
     let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
     let controller = launch_controller(cfg, args.dry_run, waits);
@@ -466,6 +472,7 @@ async fn launch_and_set_up(
         provider_config: pcfg.clone(),
     };
 
+    refuse_interrupted(&name, cancel).await?;
     let (dry_run_summary, node_opt) = client.launch(spec, cancel).await?;
     if let Some(summary) = dry_run_summary {
         let _ = client.shutdown().await;
