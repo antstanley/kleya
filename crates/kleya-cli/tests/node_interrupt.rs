@@ -15,7 +15,10 @@ use node_core::{NodeFrame, NodeRequest, StreamRole, Sum};
 use rustix::process::{kill_process, Pid, Signal};
 use std::{
     fs,
-    os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
+    os::{
+        fd::OwnedFd,
+        unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -429,6 +432,35 @@ async fn an_interrupt_ends_a_copy_and_leaves_no_file_half_done() {
     let resume = [&download[..], &["--resume"]].concat();
     assert_eq!(interrupt_everywhere(&user, &resume, kept).await, 16);
     assert_eq!(names(&files), ["here"]);
+}
+
+/// The partial file is hashed before anything is asked, without any wait for the Node.
+#[tokio::test]
+async fn an_interrupt_ends_the_hashing_of_a_partial_file() {
+    // Holes that take far longer than the limit to hash, and no space.
+    const PART_BYTES: u64 = 1 << 38;
+    let user = User::new();
+    let part = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(user.path("files/here.kleya-part"))
+        .unwrap();
+    part.set_len(PART_BYTES).unwrap();
+    let args = ["node", "copy", NODE, ":there", "files/here", "--resume"];
+    let mut child = user.kleya(&args).spawn().unwrap();
+    let locked = async {
+        while part.try_lock().is_ok() {
+            part.unlock().unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, locked).await.unwrap();
+    interrupt(&child);
+    let status = tokio::time::timeout(LIMIT, child.wait()).await;
+    let status = status.expect("the file is hashed to its end").unwrap();
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(part.metadata().unwrap().len(), PART_BYTES);
 }
 
 /// Ctrl-C is an interrupt until the program runs. Then it is a key like any other.
