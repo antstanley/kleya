@@ -10,3 +10,6 @@ expression: "files.join(\"\\n\")"
 .claude/skills/kleya-library/.mcp.json <- generated
 .claude/skills/review/SKILL.md <- skills/review/SKILL.md
 .claude/skills/review/scripts/run.sh <- skills/review/scripts/run.sh *
+.kiro/skills/deploy/SKILL.md <- plugins/deploy/skills/deploy/SKILL.md
+.kiro/skills/review/SKILL.md <- skills/review/SKILL.md
+.kiro/skills/review/scripts/run.sh <- skills/review/scripts/run.sh *

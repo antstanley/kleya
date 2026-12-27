@@ -1,6 +1,6 @@
 //! When the managed setting of `jj` is made, and what it leaves alone.
 
-use super::{copied::Copied, moves::hide_jj, *};
+use super::{moves::hide_jj, *};
 use std::{fs, os::unix::fs::PermissionsExt as _};
 
 /// What `jj` says of the setting in the repository that `ws/agent-1` uses.
@@ -320,7 +320,7 @@ async fn jj_in_a_local_copy_has_the_setting() {
     let lab = Lab::new(0x99);
     let a = with_git(&lab).await;
     a.release("agent-1").await;
-    let copied = Copied::new(&lab, "agent-1").await;
+    let copied = copied::Copied::new(&lab, "agent-1").await;
     copied.sh(OWN_REPOSITORY).await;
     copied.look().await;
     assert_eq!(copied.sh(VALUE).await, KEPT);

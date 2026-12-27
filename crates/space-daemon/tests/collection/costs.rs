@@ -281,6 +281,7 @@ impl Bench {
             run_dir,
             state_dir: host.node.state_dir(),
             home_dir: None,
+            cache_home: None,
             config_home: None,
             object_store_override: Some(Arc::clone(&self.link) as Arc<dyn ObjectStore>),
             cache_max_bytes_override: Some(setting("CACHE_MIB", 20 * 1_024) << 20),

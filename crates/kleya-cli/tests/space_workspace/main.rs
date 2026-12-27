@@ -7,6 +7,7 @@
 
 mod author;
 mod host;
+mod host_files;
 #[path = "../../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
 mod signing;

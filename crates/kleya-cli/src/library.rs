@@ -2,7 +2,7 @@
 
 mod files;
 mod launch;
-mod mounts;
+pub(crate) mod mounts;
 mod nodes;
 mod show;
 mod status;
@@ -45,7 +45,7 @@ async fn execute(
     match action {
         LibraryCommand::Check { library, json } => {
             let (library, notes) = load(library)?;
-            let check = show::LibraryCheck::new(&library, notes);
+            let check = show::LibraryCheck::new(&library, notes)?;
             if *json {
                 envelope::print_json_data(&check)?;
             } else {

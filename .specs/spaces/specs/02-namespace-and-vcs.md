@@ -50,7 +50,7 @@ Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns 
 
 Nothing can be created in the mount root and in `ws/` either (`NFS3ERR_ROFS`). The mode and the times of these directories, `repo/`, `repo/.git/`, `repo/.git/worktrees/`, `repo/.jj/` and `repo/.jj/repo/` can be set all the same, because `cp` sets those of the directory that it copies into and fails if it cannot. They stay on the host and decide nothing.
 
-`repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any. Its `info/exclude` has the pattern `._*`.
+`repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any. Its `info/exclude` has the patterns `._*` and `.venv`. The second one is for `uv`, which can make `.venv` a link, and a `.gitignore` with `.venv/` covers only a directory. A mount adds it to a repository whose `info/exclude` is still the one that an earlier version of Kleya wrote. A file that somebody has changed stays as it is.
 
 **Without a mount.** A host with a [local copy](08-local-copy.md) has `repo/.git/` and its leased workspaces as ordinary files, and nothing else of the Space. So programs there can neither take nor see claims. Commits of other hosts reach its disk by [rules of their own](08-local-copy.md#git), and so do the branches that [come with a workspace](08-local-copy.md#copying-in).
 
@@ -270,7 +270,7 @@ When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a 
 `.spaceignore` at `ws/<ws>/.spaceignore` (seeded with built-in defaults `**/target/`, `**/node_modules/`, `**/.venv/`, `**/__pycache__/`, `**/.pytest_cache/`, `**/*.local`, `**/.env.local`) marks matching subtrees as Slice 4 (`LocalScratch`).
 
 - Slice 4 paths exist inside the lease-holder's encrypted local NVMe upper extent store and remain invisible to snapshot hashing, S3 uploads, and remote read-only observers.
-- By default Slice 4 directories stay in-place inside `kleya-spaced`'s encrypted loopback upper store so tools sensitive to symlink `realpath` resolution (such as Node.js `node_modules`) see canonical paths and all local scratch bytes remain encrypted at rest under `kleya-spaced`'s memory-only key.
+- Slice 4 directories are in place inside `kleya-spaced`'s encrypted loopback upper store, encrypted at rest under its memory-only key. Programs under `kleya space exec` are the exception: pnpm, uv and Cargo keep packages and intermediate build files [unencrypted on the host](09-host-files.md), and Slice 4 then has the links to them.
 - `kleya space scratch path <space>` prints the mounted Space's host-local `<mountpoint>/scratch` directory path, and `kleya space scratch clean <space>` removes temporary entries inside it without affecting replicated workspace slices.
 - Build outputs and datasets are published at `artifacts/<key>`, by a rename or by `kleya space artifact publish`. They are inspected with `kleya space artifact list` and copied out with `kleya space artifact get`.
 
@@ -311,7 +311,7 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 - *Note a claim before it is sent.* **Undo what no program was told of.** A creation that has failed for its program could otherwise block the task until the grant ends. The cost is two transactions of the local store for each claim.
 - *No commit is hidden because of a ref.* **A setting of `jj`, in every repository of a Space.** Refs and operations of several hosts cannot always arrive in an order that `jj` reads correctly: a branch that another host deletes, moves back or prunes looks the same in any order. The price is that commits of deleted branches stay visible until `jj abandon`.
 - *Hold the reply for the Git lock.* **Wait instead of returning `NFS3ERR_JUKEBOX`.** Clients repeat after 4 to 16 s, which is most of `CLAIM_TIMEOUT_SECONDS`.
-- *In-place scratch default.* **Keep Slice 4 directories such as `node_modules/` and `target/` in-place inside the encrypted local upper store and expose `kleya space scratch <path|clean>` for mount-local scratch management.** Node's module resolver resolves symlinks by default and breaks peer-dependency lookup when `node_modules` points outside the project hierarchy, while in-place upper extents preserve memory-key encryption at rest.
+- *Scratch in place, packages on the host.* **Ignored directories stay in the encrypted local upper store, and pnpm, uv and Cargo keep what they install or build in [host files](09-host-files.md).** Writing tens of thousands of files into the mount takes minutes. Each of the three has a setting for this. Kleya moves no directory by itself, because npm and `python -m venv` do not accept a link in its place, and Node.js looks for peer dependencies beside the real path of a package.
 - *Contributions travel in the workspace snapshot.* **No record type of their own.** The lease already gives them a single writer, authority, confirmation and protection from garbage collection.
 - *Contribute every own object.* **Do not work out which ones the branches need.** That takes no Git command and cannot leave out an object that a program was just about to use. The cost is that objects which no branch needs any more are kept until `git gc` deletes them.
 - *Check contributed objects.* **Download and verify them before Git can see them.** Git looks in packs before loose objects, so a writer could otherwise replace a file in the history of others. The cost is that contributions do not hydrate on demand.
@@ -320,4 +320,4 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 
 **Open questions**
 
-- Should `kleya space scratch` add an opt-in `link --unencrypted-host-scratch` helper symlinking individual build directories such as `target/` directly to `/var/tmp/kleya-space/` when compiler `mmap` workloads want to bypass loopback NFS?
+- Should `target/` of Cargo leave the mount too? [A change spec](../../changes/2026-12-26-packages_outside_the_mount.md) proposes it for the intermediate files.

@@ -179,7 +179,7 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 5. Run a job snapshot if `--remote-job <FILE>` is given.
 6. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 5 runs in its own directory.
 
-`--preset NAME` gives the job and the shell a [secret](credentials.md#secrets-for-one-program). It asks before anything is launched.
+`--preset NAME` gives the job and the shell a [secret](credentials.md#secrets-for-one-program). It asks before anything is launched, unless you have [approved the secret in advance](credentials.md#approving-secrets-in-advance).
 
 ```bash
 kleya launch --name worker \
@@ -216,7 +216,7 @@ This asks your own machine and every Node that you have paired, at the same time
 
 ```text
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
-unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. Only if it is gone for good, forget it with 'kleya node revoke dev-3', which cannot be undone
+unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	ok	disk 61%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
 host	dev-3	unknown	-	-	-	-
@@ -363,7 +363,8 @@ kleya node harness dev --pty -- claude
 # Attach and mount a Space, and start the harness in its workspace
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 
-# Give the program a secret that you have stored with `kleya creds store`. It asks first
+# Give the program a secret that you have stored with `kleya creds store`. It asks first,
+# unless you have allowed it with `kleya creds approve agent`
 kleya node harness dev --pty --preset agent -- claude
 
 # Interactive login shell over PTY
@@ -512,6 +513,8 @@ kleya terminate dev
 kleya terminate dev --yes
 ```
 
+If the machine is already gone, for example because AWS took a spot instance back, `kleya terminate` [removes its record](cli-reference.md#kleya-terminate) from this host, so that the name is free again.
+
 `kleya terminate` ends by naming the [stored secrets](credentials.md#stored-secrets) that the Node had got. They work on until you end them at their issuers.
 
 Commits in a Space are stored too, but stashes [stay on the Node](spaces.md#what-stays-on-a-host) and are lost, and so are tags if the Node is limited to workspaces. If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
@@ -586,9 +589,9 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`). `spec` has `disk_gib` only with `--disk`. Refuse a size that you cannot give with `config-invalid`.
   - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node` with the same `node_id`.
   - `list` (`name`, `provider_config`) → reply `nodes`. With `name`, answer with the Nodes that have exactly this name: `kleya` ignores others, also those without a name. The `state` of a Node is `pending`, `running`, `stopping`, `stopped`, `terminating`, `terminated` or `unknown`. Use `terminating` and `terminated` only for a machine that will never run again: `kleya` then gives its name to another Node.
-  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
+  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. With `not-found` you can send `scope`, the account and region in which you looked, as in `node`. `kleya terminate` then removes the record of the Node with its key, so send it only if you have verified both and are sure that no machine there has the ID. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
   - `find-by-nonce` (`launch_nonce`, `provider_config`) → reply `nodes`.
-  - `terminate` (`node_id`, `provider_config`) → reply `ok`.
+  - `terminate` (`node_id`, `provider_config`) → reply `ok`. It is also sent for a Node that has ended, so that you can settle what it leaves behind.
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
 - **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), `provider` (exit `70`), `capacity` (exit `71`), or `quota` (exit `72`). Use the last two only if nothing was started.

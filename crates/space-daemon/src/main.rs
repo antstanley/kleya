@@ -57,6 +57,11 @@ fn directory_in(variable: &str) -> Option<PathBuf> {
     dir.filter(|dir| dir.is_absolute())
 }
 
+/// Directory for caches of this user, below which host files are.
+fn cache_home() -> Option<PathBuf> {
+    directory_in("XDG_CACHE_HOME").or_else(|| Some(directory_in("HOME")?.join(".cache")))
+}
+
 /// The log on stderr. An event can quote another host, so each is written as one escaped line.
 #[allow(clippy::disallowed_methods)] // The writer escapes what reaches stderr.
 fn log_writer() -> EscapedWriter<std::io::Stderr> {
@@ -140,7 +145,6 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(SpaceError::Io(e).exit_code().code()).unwrap_or(1));
         }
     };
-
     let result = runtime.block_on(async move {
         match cli.command {
             Command::Serve {
@@ -165,6 +169,7 @@ fn main() -> ExitCode {
                     run_dir,
                     state_dir,
                     home_dir: directory_in("HOME"),
+                    cache_home: cache_home(),
                     config_home: directory_in("XDG_CONFIG_HOME"),
                     sockets,
                     object_store_override: None,

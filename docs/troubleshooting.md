@@ -127,9 +127,18 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 `--preset` found no plugin, binding or stored secret of that name. The message has the command that stores it. Nothing was sent, also none of the other secrets of the command.
 
-### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
+### `... was not sent to node ...` (exit `10`)
 
-A command with `--preset` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+A command with `--preset` asks before it sends, and there was no terminal to ask at: stdin and stderr must both be one. No option answers the question. The message says why no [approval in advance](credentials.md#approving-secrets-in-advance) covered the secret:
+
+| Reason | What helps |
+|---|---|
+| It is not approved, its approval has ended, or is for another value because the secret was stored again | Run the `kleya creds approve` of the message at a terminal |
+| The Node was enrolled by hand, or is this machine | Repeat the command at a terminal. An approval covers only Nodes that this machine launched and that enrolled by themselves |
+| The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
+| It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
+| The clock shows a time before the approval was given | Set the clock right, or approve again |
+| The clock was set back while the command ran | Repeat the command |
 
 ### `credentials of this run are gone` (exit `74`)
 
@@ -249,7 +258,20 @@ If stderr says `i-... had this name and has ended`, the Node was terminated. AWS
 
 Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
 
-If this host knows the Node but its machine is gone, `kleya terminate` exits `3` and keeps its record. Check that `--region` and `--profile` are those of the launch. The plugin of another provider than AWS may accept the end of a machine that is gone: then `kleya terminate <ID> --yes` removes the record.
+### `kleya terminate` keeps the record of a Node (exit `3`)
+
+The provider does not know the machine, but that does not prove that it is gone. stderr says what is missing:
+
+- **`the record of 'dev' is for ..., and the provider looked in ...`:** Repeat the command with the `--region` and `--profile` of the launch. The Node may still run there.
+- **`was written less than 10 min ago`:** AWS can take minutes to show a new instance. Repeat the command later.
+- **`the provider did not say in which account it looked`:** On AWS, check your login with `aws sts get-caller-identity`. If the message also says `at the endpoint that is configured in place of AWS`, that endpoint knows nothing about the Nodes in your account. Look for `endpoint_url` in the configuration of `kleya` and in your AWS profile, and for `KLEYA_AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL*` in the environment, and repeat the command without it. With a private endpoint that you cannot do without, the record stays. A plugin that is older than your `kleya` never says where it looked: run `kleya node provider update aws`. The plugin of another provider may not support this.
+- **`was enrolled by hand`:** No provider can end the Node or say that it is gone. If you no longer need it, run `kleya node revoke dev`. That cannot be undone.
+
+A record that names only a region was made without an answer about the account, by an earlier version. `kleya terminate` removes it only while AWS still shows the instance, for about an hour after its end. Otherwise `kleya node revoke` takes the Node out of `kleya list` and `kleya status`.
+
+### `nothing was started, because AWS did not say to which account` (exit `70`)
+
+`kleya launch` needs to know the account, so that the record of the Node says where it is. Run `aws sts get-caller-identity` with the same profile. If your login has expired, log in again. If a policy denies `sts:GetCallerIdentity`, have it allowed.
 
 ### `has the form of the ID of a Node` (exit `2`)
 
@@ -286,14 +308,14 @@ The session ended without the program's exit status. Most often `kleyad` or `kle
 
 ### A Node is missing from `kleya list`
 
-`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.
+`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, `kleya terminate dev` with that region and profile [removes its record](cli-reference.md#kleya-terminate). It asks first, and it asks before it ends a Node that still runs.
 
 ### `kleya status` says `did not answer`
 
 The Node may be starting, stopped or gone. The other lines are complete all the same.
 
 - If its provider still lists it, start it or wait. `kleya list --provider aws` shows its state.
-- If it was ended without `kleya`, for example a spot instance that was taken back, forget it with `kleya node revoke dev-3`. That cannot be undone. Until then, `kleya status` exits with `74` or `1`.
+- If it was ended without `kleya`, for example a spot instance that was taken back, remove its record with `kleya terminate dev-3` and the `--region` and `--profile` of its launch. For a Node that you enrolled by hand, use `kleya node revoke dev-3`, which cannot be undone. Until then, `kleya status` exits with `74` or `1`.
 - `does not accept this host` means that the Node is paired with another machine, or no longer with this one. Pair it again with [`kleya node enroll`](cli-reference.md#kleya-node-enroll).
 
 ### LAN / loopback peer dialing
@@ -413,6 +435,44 @@ Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 - **If the branch did not move although the commits are there**, it is checked out on that host. Its new value is at `space-shared/<branch>`. A branch that both hosts had changed is at `space-diverged/<branch>-<host>`. See [Branches that all hosts share](spaces.md#branches-that-all-hosts-share).
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
+
+### `Cannot find module` or `TS2307` in a Space
+
+pnpm and uv keep packages [outside the mount](spaces.md#packages-and-build-files-outside-the-mount) in `kleya space exec`, and the workspace has links to them.
+
+- **After an unmount, a crash or `scratch clean --host-files`** the packages are gone and the links are left. Run `uv sync`. For pnpm delete `node_modules/` and run `pnpm install`: 11.23 to 11.27 and 12.0 to 12.6 otherwise answer `Already up to date` and repair nothing.
+- **A program from `pnpm add -g`** that was installed in `kleya space exec` has lost its packages at the unmount. Install it again outside, or with `--no-host-files`.
+- **A package imports what it does not declare.** Add the dependency with `packageExtensions` in `pnpm-workspace.yaml`.
+- **A bundler, a development server or a container** does not follow the links, or may not read files outside the project. Allow it the directory in `KLEYA_HOST_DIR`, or set `virtualStoreType: project` in `pnpm-workspace.yaml`.
+
+### `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`
+
+`node_modules/` was installed into the mount before, and pnpm wants to replace it. Without a terminal it cannot ask. Delete `node_modules/` and repeat the command, or keep it with `--no-host-files`.
+
+### ``Failed to parse: `.../config/uv/uv.toml` ``
+
+The `uv` that runs is older than 0.11.22 and does not know a setting that Kleya has written. `kleya space exec` looks at each `uv` in `PATH`, but not at one that the project has installed or that a version manager chooses. Update it, set `UV_NO_CONFIG=1` for the command, or start it with `--no-host-files`.
+
+### `.venv`: `File exists (os error 17)`
+
+`uv` was started outside `kleya space exec`, and `.venv` is a link to an environment that is gone. Run `uv sync` in `kleya space exec`, or delete `.venv`.
+
+### Cargo hangs, or build files are missing in `target/`
+
+In `kleya space exec`, Cargo from 1.91 on keeps its intermediate files [outside the mount](spaces.md#packages-and-build-files-outside-the-mount). `target/` has only the finished programs.
+
+- **A build that stops at `Compiling` and never ends.** A build script starts Cargo for its own workspace. Both now use one build directory, and each waits for the other. `cargo build -vv` then says `Blocking waiting for file lock on build directory`. Stop the build, and remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner Cargo, for example with `Command::env_remove`. To go on without a change, run the build with `env -u CARGO_BUILD_BUILD_DIR`. `kleya space exec` recognizes most such scripts and [leaves Cargo alone](#pnpm-uv-or-cargo-keeps-its-files-in-the-mount), but not one that was written after the shell was opened, or one that starts Cargo through `make` or a crate that Kleya does not know. On Linux it notices such a build within about 20 seconds and says `a build waits for ever`, except in a session on a Node and with `--no-watch`.
+- **A script or test finds nothing in `target/debug/deps` or `target/debug/build`,** or no program beside its own. Use `CARGO_BIN_EXE_<name>` in tests, and the paths that `cargo build --message-format json` prints in scripts.
+- **A program in `target/` is new after each `cargo build`,** also if nothing was compiled, because it is copied from the other disk. `make` then repeats what depends on it.
+- **`No such file or directory` during a build** follows an unmount or `scratch clean --host-files` that has deleted the files. Build again.
+
+To have everything in `target/` again, set `target-dir = "target"` under `[build]` in `.cargo/config.toml`, or use `--no-host-files`.
+
+### `pnpm`, `uv` or `cargo keeps its files in the mount`
+
+`kleya space exec` could not find out whether you or the project have chosen a place for packages or build files, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host or the project can have put there, such as one in an activated `.venv` of the Space.
+
+**`'build.rs' seems to start another Cargo`,** or `'Cargo.toml' uses 'escargot' in a build script`: Such a build could wait for ever, so Cargo builds in the mount as before, only slower. If the script removes `CARGO_BUILD_BUILD_DIR` from the environment of the Cargo that it starts, for example with `Command::env_remove`, both work outside the mount.
 
 ## Exit code `75` (`LeaseFenced`) recovery
 
@@ -703,6 +763,7 @@ An earlier version of Kleya made a second store, or somebody has copied one. Bot
 - **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
 - **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
 - **It is in the place of a local store.** The directory belongs to the store of another Space, which would delete yours with its own. Name one beside it.
+- **It is among the host files of a Space.** Everything in `~/.cache/kleya/workspaces/<ID>/` is deleted when that Space is unmounted. Name another directory.
 - **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
 
 ### `missing field 'key_id'` when attaching a Space
@@ -752,18 +813,22 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`is writable by its group or by others`:** Git and some archives create such files with a permissive `umask`. Run `chmod -R go-w <directory>`.
 - **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
-- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
+- **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
+- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`. If Antigravity CLI needs it too, add a second server with a `command` and `harnesses = ["antigravity"]`, which gets the credential in `env`.
 
 ## `kleya library attach` or `detach` is refused (exit `2`)
 
 Nothing was changed on that Node. Each `conflict` row names the item and the reason:
 
-- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
+- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it. A server in `~/.omp/agent/.mcp.json` counts too, because Kleya's in `mcp.json` would hide it from OMP.
 - **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
+- **`cannot be parsed` for `~/.omp/agent/mcp.json`:** This file must be plain JSON, also if it looks right to you: OMP ignores all of it for a comment or a trailing comma, and part of it for a byte order mark. Remove them.
 - **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.
-- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file.
+- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file. For `~/.omp/agent/.mcp.json`, you can also move its servers to `mcp.json` and remove the link: Kleya cannot see which of them it would hide from OMP.
 - **`exists beside another configuration file of the harness`:** Keep only one of `opencode.json` and `opencode.jsonc`.
 - **`is set by the machine settings of the Node`:** Remove the file or variable from the document of `kleya node configure`.
+
+If the reason is `the index is not valid at column …`, the `kleya-noded` of the Node is older than your `kleya` and does not know a harness of the Library. [Update the Node](nodes.md#updating-revoking-and-terminating-nodes), or write a `harnesses` list without the new names into the Library.
 
 `modified` and `missing` rows are items of Kleya that somebody has changed on the Node. Save what you need, and repeat the command with `--force`.
 
