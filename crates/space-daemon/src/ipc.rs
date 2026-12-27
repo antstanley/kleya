@@ -71,7 +71,8 @@ impl Ending {
     }
 }
 
-/// Spawn the accept loop servicing `SpaceIpcRequest` frames until `shutdown` cancels.
+/// Spawn the accept loop servicing `SpaceIpcRequest` frames until `shutdown` is cancelled, which
+/// the server does itself once it has answered an unmount that succeeded.
 #[must_use]
 pub fn spawn_ipc_server(
     listener: PrivateUnixListener,
