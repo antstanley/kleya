@@ -1,7 +1,8 @@
 //! `kleya/node/1` wire protocol types, stream roles, and `NodeDaemonConfig`.
 
 use crate::{
-    blake3_hex, config_invalid, is_lower_hex_64, MemoryShortage, RemoteArgv, FILE_MAX, FRAME_MAX,
+    blake3_hex, config_invalid, is_lower_hex_64, MemoryShortage, RemoteArgv, RunCredentialsId,
+    FILE_MAX, FRAME_MAX,
 };
 use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Result};
 use serde::{Deserialize, Serialize};
@@ -253,6 +254,9 @@ pub enum NodeRequest {
         /// Memory that the session may use, in place of that of the machine settings.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory: Option<MemorySize>,
+        /// Secrets that were sent for this run before, in memory only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials: Option<RunCredentialsId>,
     },
     /// Run a foreground program in pipe or PTY mode.
     Run {
@@ -269,6 +273,9 @@ pub enum NodeRequest {
         /// Memory that the session may use, in place of that of the machine settings.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory: Option<MemorySize>,
+        /// Secrets that were sent for this run before, in memory only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials: Option<RunCredentialsId>,
     },
     /// Open an interactive login shell in PTY mode.
     Shell {
@@ -280,11 +287,17 @@ pub enum NodeRequest {
         /// Memory that the session may use, in place of that of the machine settings.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory: Option<MemorySize>,
+        /// Secrets that were sent for this run before, in memory only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials: Option<RunCredentialsId>,
     },
     /// Launch a configured remote `TerminalAdapter` with literal child argv.
     Terminal {
         /// Literal arguments forwarded to the adapter.
         argv: RemoteArgv,
+        /// Secrets that were sent for this run before, in memory only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials: Option<RunCredentialsId>,
     },
     /// Download one regular file from the Node (`FETCH` stream).
     Fetch {
@@ -312,6 +325,18 @@ pub enum NodeRequest {
 }
 
 impl NodeRequest {
+    /// The secrets that this request asks for.
+    #[must_use]
+    pub const fn credentials(&self) -> Option<&RunCredentialsId> {
+        match self {
+            Self::Apply { credentials, .. }
+            | Self::Run { credentials, .. }
+            | Self::Shell { credentials, .. }
+            | Self::Terminal { credentials, .. } => credentials.as_ref(),
+            Self::Configure { .. } | Self::Fetch { .. } | Self::Store { .. } => None,
+        }
+    }
+
     /// Validate request fields against protocol bounds.
     ///
     /// # Errors
@@ -361,7 +386,7 @@ impl NodeRequest {
                 }
                 Ok(())
             }
-            Self::Terminal { argv } => crate::validate_argv(argv.as_slice()),
+            Self::Terminal { argv, .. } => crate::validate_argv(argv.as_slice()),
             Self::Fetch { path, resume, .. } => {
                 if path.is_empty() || path.contains('\0') {
                     return Err(config_invalid("fetch path must be nonempty and NUL-free"));
@@ -682,6 +707,7 @@ mod tests {
                     term: Some("xterm-256color".into()),
                     zstd: false,
                     memory: Some("8GiB".parse().unwrap()),
+                    credentials: None,
                 },
                 ignore_readiness: false,
             },
@@ -841,6 +867,7 @@ mod tests {
             id: "a".repeat(64),
             request: NodeRequest::Terminal {
                 argv: RemoteArgv::new(vec!["x".into()]).unwrap(),
+                credentials: None,
             },
             ignore_readiness,
         };
@@ -889,6 +916,7 @@ mod tests {
             term: None,
             zstd: true,
             memory: None,
+            credentials: None,
         };
         assert!(pty_with_zstd.validate().is_err());
 

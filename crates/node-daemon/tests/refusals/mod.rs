@@ -129,6 +129,7 @@ fn run(script: &str) -> NodeRequest {
         term: None,
         zstd: false,
         memory: None,
+        credentials: None,
     }
 }
 
@@ -176,10 +177,17 @@ async fn a_node_that_is_not_ready_only_runs_what_ignores_that() {
                 document: document(),
                 script: None,
                 memory: None,
+                credentials: None,
             },
             true,
         ),
-        (NodeRequest::Terminal { argv: argv(&["x"]) }, true),
+        (
+            NodeRequest::Terminal {
+                argv: argv(&["x"]),
+                credentials: None,
+            },
+            true,
+        ),
         (
             NodeRequest::Fetch {
                 path: path.clone(),

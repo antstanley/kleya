@@ -1,0 +1,281 @@
+//! The last steps before secrets leave this machine, the same for a Space and for one program.
+
+use super::{invalid, io, now_unix, plan::Consented, Authorized, Plan, Result, Sources};
+use crate::{
+    bindings::BindingStore,
+    bus::{resolve_bin_dir, KleyadBus},
+    cap::map_core_error,
+    creds::{self, SecretDelivery, SecretInfo, SecretStore},
+    node_session::mismatch_allowed,
+    output,
+    space::load_space_config,
+};
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_core::{
+    limits::{IPC_FRAME_BYTES_MAX, RUN_CREDENTIALS_BYTES_MAX},
+    secrets::PresetUse,
+    sources::SessionSources,
+    CapabilityName, Error, ParsedConfig,
+};
+use kleya_ipc::{forbid_core_dumps, CoreFrame, HostBinding, HostBindingState};
+use node_core::{NodeControlReply, NodeControlRequest, RunCredentialsId};
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+/// Room in a frame to a Node for what is around the payload, such as the binding.
+const FRAME_ROOM_BYTES: usize = 4_096;
+
+/// The secrets that a command line names, and where their values can come from.
+pub(crate) struct Named {
+    uses: Vec<PresetUse>,
+    configured: SessionSources,
+    provider: Option<PathBuf>,
+    bin_dir: Option<PathBuf>,
+    pub(crate) store: SecretStore,
+}
+
+impl Named {
+    /// Read the names of `presets`. A `space` can have sources of its own.
+    ///
+    /// Comes before a value is read, because it keeps the memory of this process out of core
+    /// dumps.
+    pub(crate) fn read(
+        presets: &[String],
+        space: Option<&str>,
+        cfg: &ParsedConfig,
+    ) -> Result<Self> {
+        forbid_core_dumps()?;
+        let uses: Result<_> = presets.iter().map(|raw| raw.parse()).collect();
+        let uses = uses?;
+        let mut configured = cfg.credentials.clone();
+        if let Some(space) = space {
+            configured.extend(load_space_config(space)?.credential_sources);
+        }
+        Ok(Self {
+            uses,
+            configured,
+            provider: std::env::var_os("KLEYA_SESSION_PROVIDER").map(PathBuf::from),
+            bin_dir: resolve_bin_dir(cfg).ok(),
+            store: SecretStore::open_default()?,
+        })
+    }
+
+    /// Find the source of each secret. Nobody is asked, and no value is read.
+    pub(crate) fn plan(&self) -> Result<Plan<'_>> {
+        let sources = Sources {
+            provider: self.provider.clone(),
+            bin_dir: self.bin_dir.as_deref(),
+            configured: &self.configured,
+            store: &self.store,
+        };
+        Plan::resolve(&self.uses, &sources)
+    }
+}
+
+/// Refuse to send if this machine does not trust exactly this Node any more.
+fn check_still_paired(asked: &HostBinding) -> Result<()> {
+    let now = BindingStore::open_default()?.read_by_id(&asked.host_id)?;
+    let is_same = now.is_some_and(|now| {
+        now.state == HostBindingState::Paired
+            && now.nonce == asked.nonce
+            && now.node_endpoint == asked.node_endpoint
+    });
+    if !is_same {
+        return Err(invalid(&format!(
+            "node '{}' was revoked, removed or enrolled again in the meantime; nothing was sent",
+            asked.host_id
+        )));
+    }
+    Ok(())
+}
+
+/// Look at the trust and the clock again, and then write the list of deliveries.
+///
+/// `node` is the name and the binding of the receiver, or `None` for this machine, which has its
+/// stored secrets anyway. `copy_until` is when a daemon there wipes its copy, if it keeps one.
+pub(crate) fn prepare_to_send(
+    store: &SecretStore,
+    node: Option<(&str, &HostBinding)>,
+    authorized: &Authorized,
+    copy_until: Option<u64>,
+) -> Result<()> {
+    if let Some((_, binding)) = node {
+        check_still_paired(binding)?;
+    }
+    let now = now_unix()?;
+    if authorized.packet.expires <= now {
+        return Err(invalid(
+            "the credentials ended before they could be sent; nothing was sent",
+        ));
+    }
+    let entries = node.map(|(handle, binding)| {
+        let entry = |info: &SecretInfo| SecretDelivery {
+            time: now,
+            node: handle.to_owned(),
+            host_id: binding.host_id.clone(),
+            name: info.name.clone(),
+            variable: info.variable.clone(),
+            fingerprint: info.fingerprint.clone(),
+            approved: false,
+            copy_until,
+        };
+        authorized.stored.iter().map(entry).collect::<Vec<_>>()
+    });
+    creds::record(store, &entries.unwrap_or_default(), now)
+}
+
+/// Refuse a payload that is too large for the way to a Node, before it is in the list.
+pub(crate) fn check_fits(payload: &[u8]) -> Result<()> {
+    let encoded = payload.len().div_ceil(3) * 4;
+    if encoded + FRAME_ROOM_BYTES > IPC_FRAME_BYTES_MAX {
+        return Err(invalid(
+            "the secrets are too large together for one delivery to a Node; nothing was sent. \
+             Name fewer secrets",
+        ));
+    }
+    Ok(())
+}
+
+/// Secrets for the programs of one request to a Node.
+pub(crate) struct ForRun<'a> {
+    store: &'a SecretStore,
+    handle: String,
+    binding: HostBinding,
+    authorized: Authorized,
+    /// Commands to name if the secrets cannot be sent and the Node goes on without them.
+    go_on: Vec<String>,
+}
+
+impl<'a> ForRun<'a> {
+    /// Get the values that the operator has agreed to send to `binding`, which they called
+    /// `handle`.
+    pub(crate) fn issue(
+        consented: &Consented<'_, 'a>,
+        handle: &str,
+        binding: &HostBinding,
+    ) -> Result<Self> {
+        let authorized = consented.issue()?;
+        if authorized.bytes.len() > RUN_CREDENTIALS_BYTES_MAX {
+            return Err(invalid(&format!(
+                "the secrets are too large together for one program, which gets at most \
+                 {RUN_CREDENTIALS_BYTES_MAX} bytes; nothing was sent. Name fewer secrets"
+            )));
+        }
+        Ok(Self {
+            store: consented.store(),
+            handle: handle.to_owned(),
+            binding: binding.clone(),
+            authorized,
+            go_on: Vec::new(),
+        })
+    }
+
+    /// Name `commands` if the secrets cannot be sent.
+    pub(crate) fn or_else_go_on(self, commands: Vec<String>) -> Self {
+        Self {
+            go_on: commands,
+            ..self
+        }
+    }
+
+    /// Variables that the program gets.
+    pub(crate) fn variables(&self) -> Vec<String> {
+        self.authorized.packet.values.keys().cloned().collect()
+    }
+
+    /// Send the secrets over `bus`, and return what the request has to name within a minute.
+    ///
+    /// The session is open by then, so a Node of another revision has refused it before.
+    pub(crate) async fn deliver(mut self, bus: &mut KleyadBus) -> Result<RunCredentialsId> {
+        let go_on = std::mem::take(&mut self.go_on);
+        self.send(bus).await.inspect_err(|_| {
+            if !go_on.is_empty() {
+                say_how_to_go_on(&go_on);
+            }
+        })
+    }
+
+    async fn send(self, bus: &mut KleyadBus) -> Result<RunCredentialsId> {
+        if mismatch_allowed() {
+            // An older one says that all is well, whatever it is sent.
+            let health = NodeControlRequest::Health {};
+            let answer = ask_noded(bus, &self.binding, &health).await;
+            if !matches!(answer, Ok(NodeControlReply::Health { .. })) {
+                return Err(io(
+                    "kleya-noded on this Node cannot take secrets for a program; nothing was \
+                     sent. Update it with kleya node update",
+                ));
+            }
+        }
+        let mut random = [0; 32];
+        let filled = SystemRandom::new().fill(&mut random);
+        filled.map_err(|_| io("OS CSPRNG failed"))?;
+        let id = RunCredentialsId::new(hex::encode(random))?;
+        let node = Some((self.handle.as_str(), &self.binding));
+        prepare_to_send(self.store, node, &self.authorized, None)?;
+        let request = NodeControlRequest::RunCredentials {
+            id: id.clone(),
+            packet: self.authorized.packet,
+        };
+        match ask_noded(bus, &self.binding, &request).await? {
+            NodeControlReply::Ok => Ok(id),
+            NodeControlReply::Invalid { reason } => Err(io(&format!(
+                "the Node did not take the secrets, and no program was started: {reason}"
+            ))),
+            NodeControlReply::Health { .. } => Err(unreadable()),
+        }
+    }
+}
+
+fn unreadable() -> Error {
+    io("kleya-noded gave an answer that this kleya cannot read; no program was started")
+}
+
+/// Ask the `kleya-noded` of a Node on its control socket.
+async fn ask_noded(
+    bus: &mut KleyadBus,
+    binding: &HostBinding,
+    request: &NodeControlRequest,
+) -> Result<NodeControlReply> {
+    // With all its room at the start, because growing leaves copies behind.
+    let mut payload = Zeroizing::new(Vec::with_capacity(IPC_FRAME_BYTES_MAX));
+    serde_json::to_writer(&mut *payload, request).map_err(|_| io("cannot encode the secrets"))?;
+    check_fits(&payload)?;
+    let frame = CoreFrame::CapabilityControl {
+        capability: CapabilityName::new("nodes")?,
+        instance: "default".to_owned(),
+        payload_b64: B64.encode(&payload),
+    };
+    match bus.remote_core(binding.clone(), frame).await? {
+        CoreFrame::CapabilityControlReply { payload_b64 } => {
+            let reply = B64.decode(payload_b64).map_err(|_| unreadable())?;
+            serde_json::from_slice(&reply).map_err(|_| unreadable())
+        }
+        CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
+        _ => Err(unreadable()),
+    }
+}
+
+/// Say that a new Node goes on although a part of the launch was left out, and what does the rest.
+pub(crate) fn say_how_to_go_on(commands: &[String]) {
+    output::hint("the Node keeps running, and what needed the secrets was left out. To go on:");
+    for command in commands {
+        output::hint(format_args!("  {command}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_payload_leaves_room_for_what_is_around_it() {
+        // Three bytes become four.
+        let most = (IPC_FRAME_BYTES_MAX - FRAME_ROOM_BYTES) / 4 * 3;
+        for (bytes, fits) in [(most - 1, true), (most, true), (most + 1, false)] {
+            assert_eq!(check_fits(&vec![0; bytes]).is_ok(), fits, "{bytes}");
+        }
+        assert!(check_fits(&vec![0; RUN_CREDENTIALS_BYTES_MAX + 200]).is_ok());
+    }
+}

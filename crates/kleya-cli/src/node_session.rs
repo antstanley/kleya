@@ -101,6 +101,15 @@ async fn verify_revision(
     Ok((remote != local).then(|| mismatch(&remote)))
 }
 
+/// The binding of a Node that is paired, which one with a workload secret becomes here.
+pub(crate) async fn paired(cfg: &ParsedConfig, binding: HostBinding) -> Result<HostBinding> {
+    if binding.state == HostBindingState::Paired {
+        return Ok(binding);
+    }
+    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    ensure_paired_for_node_session(cfg, &binding, &mut bus).await
+}
+
 async fn ensure_paired_for_node_session(
     cfg: &ParsedConfig,
     binding: &HostBinding,

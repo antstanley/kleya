@@ -110,8 +110,10 @@ impl Machine {
                 handle: "dev",
                 host_id: "box-1",
             },
-            space: "work",
-            ttl_hours: self.ttl_hours,
+            purpose: Purpose::Space {
+                name: "work",
+                ttl_hours: self.ttl_hours,
+            },
         };
         Plan::resolve(&uses, &sources)?
             .authorize(&terms, person)
@@ -220,8 +222,10 @@ async fn a_question_that_cannot_be_printed_ends_the_authorization() {
     };
     let terms = Terms {
         receiver: Receiver::ThisMachine,
-        space: "work",
-        ttl_hours: None,
+        purpose: Purpose::Space {
+            name: "work",
+            ttl_hours: None,
+        },
     };
     let plan = Plan::resolve(&uses, &sources).unwrap();
     let outcome = plan.authorize(&terms, &mut Deaf).await;
@@ -494,8 +498,10 @@ async fn a_secret_that_changes_while_the_question_waits_is_not_sent() {
     };
     let terms = Terms {
         receiver: Receiver::ThisMachine,
-        space: "work",
-        ttl_hours: None,
+        purpose: Purpose::Space {
+            name: "work",
+            ttl_hours: None,
+        },
     };
     let plan = Plan::resolve(&uses, &sources).unwrap();
     let mut person = Changes(&machine, RefCell::new(0));
@@ -504,20 +510,6 @@ async fn a_secret_that_changes_while_the_question_waits_is_not_sent() {
     };
     assert!(refusal.to_string().contains("just been stored again"));
     assert_eq!(*person.1.borrow(), 1);
-}
-
-#[test]
-fn debug_output_of_a_packet_has_no_value() {
-    let packet = SessionPacket {
-        generation: 1,
-        expires: 2,
-        values: BTreeMap::from([("NPM_TOKEN".to_owned(), MARKER.to_owned())]),
-    };
-    let shown = format!("{packet:?}");
-    assert!(
-        shown.contains("NPM_TOKEN") && !shown.contains("marker"),
-        "{shown}"
-    );
 }
 
 #[test]

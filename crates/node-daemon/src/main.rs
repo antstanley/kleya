@@ -177,6 +177,11 @@ fn main() -> std::process::ExitCode {
         .with_env_filter(filter)
         .json()
         .init();
+    // Secrets wait here for their run, and the programs of other runs have the same user.
+    if let Err(err) = kleya_ipc::hide_memory() {
+        tracing::error!(error = %err, "cannot hide the memory of kleya-noded");
+        return std::process::ExitCode::FAILURE;
+    }
 
     let Command::Serve {
         config,

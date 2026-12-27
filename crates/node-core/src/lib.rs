@@ -7,6 +7,7 @@
 
 #![allow(clippy::module_name_repetitions)]
 
+pub mod control;
 pub mod document;
 pub mod library;
 pub mod provider;
@@ -14,6 +15,7 @@ pub mod replay;
 pub mod shortage;
 pub mod wire;
 
+pub use control::{NodeControlReply, NodeControlRequest, RunCredentialsId, HEALTH_OK};
 pub use document::{
     relative, validate_argv, AdapterResult, Environment, RemoteArgv, RemoteJob, RemoteMachine,
     TerminalAdapter,

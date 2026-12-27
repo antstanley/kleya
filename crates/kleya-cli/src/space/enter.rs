@@ -1,7 +1,10 @@
 //! What a program in a workspace is started with: its directory, its login, or a shell.
 
 use super::{grants::DEFAULT_WORKSPACE, load_space_config};
-use kleya_core::{secrets::AGENT_VARIABLES, Error, Result};
+use kleya_core::{
+    secrets::{SecretVariable, AGENT_VARIABLES},
+    Error, Result,
+};
 use nix::unistd::{geteuid, User};
 use node_core::RemoteArgv;
 use space_core::model::{SpaceName, WorkspaceName};
@@ -15,11 +18,21 @@ const FALLBACK_SHELL: &str = "/bin/sh";
 
 /// The run on a Node that starts `program` in a workspace there, or a login shell without one.
 ///
-/// `kleya` is that of the Node, because only it can ask the daemons there.
-pub(crate) fn remote_argv(space: &str, ws: Option<&str>, program: &[String]) -> Result<RemoteArgv> {
+/// `kleya` is that of the Node, because only it can ask the daemons there. `own` names variables
+/// that the run brings, which win over those of the Space.
+pub(crate) fn remote_argv(
+    space: &str,
+    ws: Option<&str>,
+    own: &[String],
+    program: &[String],
+) -> Result<RemoteArgv> {
     let ws = ws.unwrap_or(DEFAULT_WORKSPACE);
-    let exec = ["kleya", "space", "exec", "--ws", ws, "--no-watch", space];
+    let exec = ["kleya", "space", "exec", "--ws", ws, "--no-watch"];
     let mut argv: Vec<String> = exec.map(str::to_owned).into();
+    for variable in own {
+        argv.extend(["--own-variable".to_owned(), variable.clone()]);
+    }
+    argv.push(space.to_owned());
     if !program.is_empty() {
         argv.push("--".into());
         argv.extend_from_slice(program);
@@ -73,14 +86,33 @@ pub(super) fn login_shell() -> Vec<String> {
     ]
 }
 
-/// Variables of the caller that would give a program a second login beside the one in `env`.
-pub(super) fn other_logins(
-    env: &BTreeMap<String, String>,
-) -> impl Iterator<Item = &'static str> + '_ {
-    let is_set = |name: &&str| env.contains_key(*name);
-    let has_login = AGENT_VARIABLES.iter().any(is_set);
-    let others = AGENT_VARIABLES.iter().copied();
-    others.filter(move |name| has_login && !env.contains_key(*name))
+/// Leave out of `env`, which a Space gives a program, what `own` names and `value_of` the
+/// environment of this process has. A login of an agent there is the only one.
+pub(super) fn keep_own(
+    env: &mut BTreeMap<String, String>,
+    own: &[String],
+    value_of: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    for name in own {
+        let name = SecretVariable::new(name.as_str())?;
+        let name = name.as_str();
+        let value = value_of(name).ok_or_else(|| {
+            let reason = format!("{name} is to be kept and is not set; nothing was started");
+            Error::Io(std::io::Error::other(reason))
+        })?;
+        env.remove(name);
+        if AGENT_VARIABLES.contains(&name) {
+            env.retain(|name, _| !AGENT_VARIABLES.contains(&name.as_str()));
+        }
+        // `jj` has variables of its own, which `kleya-spaced` fills with the same author.
+        match name {
+            "GIT_AUTHOR_NAME" => env.insert("JJ_USER".into(), value),
+            "GIT_AUTHOR_EMAIL" => env.insert("JJ_EMAIL".into(), value),
+            _ => None,
+        };
+        assert!(!env.contains_key(name));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -112,32 +144,63 @@ mod tests {
     }
 
     #[test]
-    fn a_login_of_the_space_is_the_only_one() {
-        let env = |names: &[&str]| -> BTreeMap<String, String> {
-            let set = names.iter().map(|name| ((*name).to_owned(), String::new()));
-            set.collect()
+    fn a_variable_of_the_run_wins_over_that_of_the_space() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let owned = |(k, v): &(&str, &str)| ((*k).to_owned(), (*v).to_owned());
+            pairs.iter().map(owned).collect()
         };
-        assert_eq!(other_logins(&env(&["GH_TOKEN"])).count(), 0);
-        let with_token = env(&["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"]);
-        let removed: Vec<_> = other_logins(&with_token).collect();
-        assert_eq!(
-            removed,
-            ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY"]
-        );
+        let of_space = map(&[
+            ("CODEX_API_KEY", "space"),
+            ("GH_TOKEN", "space"),
+            ("NPM_TOKEN", "space"),
+            ("GIT_AUTHOR_NAME", "Space"),
+            ("GIT_AUTHOR_EMAIL", "space@example.com"),
+            ("JJ_USER", "Space"),
+            ("JJ_EMAIL", "space@example.com"),
+        ]);
+        let kept = |own: &[&str]| -> Result<BTreeMap<String, String>> {
+            let own: Vec<_> = own.iter().map(|name| (*name).to_owned()).collect();
+            let mut env = of_space.clone();
+            keep_own(&mut env, &own, |name| {
+                (name != "DOCS_TOKEN").then(|| format!("own {name}"))
+            })?;
+            Ok(env)
+        };
+        assert_eq!(kept(&[]).unwrap(), of_space);
+        let env = kept(&["NPM_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]).unwrap();
+        for gone in ["NPM_TOKEN", "CODEX_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            assert!(!env.contains_key(gone), "{gone}");
+        }
+        assert_eq!(env["GH_TOKEN"], "space");
+        let env = kept(&["GIT_AUTHOR_NAME"]).unwrap();
+        assert_eq!(env["JJ_USER"], "own GIT_AUTHOR_NAME");
+        assert_eq!(env["JJ_EMAIL"], "space@example.com");
+        let env = kept(&["GIT_AUTHOR_EMAIL"]).unwrap();
+        assert_eq!(env["JJ_EMAIL"], "own GIT_AUTHOR_EMAIL");
+
+        assert!(matches!(kept(&["DOCS_TOKEN"]), Err(Error::Io(_))));
+        for bad in ["PATH", "LD_PRELOAD", "JJ_USER", ""] {
+            assert!(matches!(kept(&[bad]), Err(Error::ConfigInvalid { .. })));
+        }
     }
 
     #[test]
     fn the_run_on_a_node_names_the_workspace_and_fits_its_limit() {
         let program = |count: usize| vec!["x".to_owned(); count];
-        let shell = remote_argv("work", None, &[]).unwrap();
+        let shell = remote_argv("work", None, &[], &[]).unwrap();
         let expected = "kleya space exec --ws main --no-watch work";
         assert_eq!(shell.as_slice().join(" "), expected);
-        let run = remote_argv("work", Some("agent-1"), &program(2)).unwrap();
+        let run = remote_argv("work", Some("agent-1"), &[], &program(2)).unwrap();
         let expected = "kleya space exec --ws agent-1 --no-watch work -- x x";
+        assert_eq!(run.as_slice().join(" "), expected);
+        let own = ["GH_TOKEN".to_owned(), "NPM_TOKEN".to_owned()];
+        let run = remote_argv("work", None, &own, &program(1)).unwrap();
+        let expected = "kleya space exec --ws main --no-watch --own-variable GH_TOKEN \
+                        --own-variable NPM_TOKEN work -- x";
         assert_eq!(run.as_slice().join(" "), expected);
         let room = ARGV_MAX_LEN - 8;
         for (count, fits) in [(room - 1, true), (room, true), (room + 1, false)] {
-            assert_eq!(remote_argv("w", None, &program(count)).is_ok(), fits);
+            assert_eq!(remote_argv("w", None, &[], &program(count)).is_ok(), fits);
         }
     }
 
