@@ -138,7 +138,7 @@ If the message comes during a teardown, somebody launched a Node meanwhile. What
 
 ### `instances that Kleya did not start` in a teardown (exit `2`)
 
-Somebody gave an instance of their own the instance profile of the Nodes, at its launch or later. A teardown would take its role away, so nothing is removed. Ask its owner. If it needs no role, or gets another one, take the profile from it:
+Somebody gave an instance of their own the instance profile of the Nodes, at its launch or later. A teardown would take its role away, so nothing is removed. (A profile of that name without Kleya's tags is not Kleya's: it stays, and its instances stop nothing.) Ask its owner. If it needs no role, or gets another one, take the profile from it:
 
 ```bash
 aws ec2 describe-iam-instance-profile-associations --region <REGION> \
