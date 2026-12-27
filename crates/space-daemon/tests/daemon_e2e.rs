@@ -87,6 +87,7 @@ async fn put_sealed_snapshot(store: &dyn ObjectStore, sealed: SealedSnapshot) ->
 
 mod collection;
 mod crashes;
+#[cfg(target_os = "linux")]
 mod disk_support;
 mod kernel_claims;
 mod last_writes;
