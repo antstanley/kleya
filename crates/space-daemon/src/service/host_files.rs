@@ -283,14 +283,18 @@ mod tests {
 
     #[test]
     fn a_slow_unmount_waits_less_for_the_deletion() {
-        let (wait, limit) = (HOST_FILES_UNMOUNT_WAIT, HOST_FILES_ANSWER_LIMIT);
-        let step = Duration::from_millis(1);
-        assert_eq!(unmount_wait(Duration::ZERO), wait);
-        assert_eq!(unmount_wait(limit - wait), wait);
-        assert_eq!(unmount_wait(limit - wait + step), wait - step);
-        assert_eq!(unmount_wait(limit - step), step);
-        assert_eq!(unmount_wait(limit), Duration::ZERO);
-        assert_eq!(unmount_wait(limit + step), Duration::ZERO);
+        let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap();
+        let (wait, limit) = (ms(HOST_FILES_UNMOUNT_WAIT), ms(HOST_FILES_ANSWER_LIMIT));
+        for (elapsed, left) in [
+            (0, wait),
+            (limit - wait, wait),
+            (limit - wait + 1, wait - 1),
+            (limit - 1, 1),
+            (limit, 0),
+            (limit + 1, 0),
+        ] {
+            assert_eq!(ms(unmount_wait(Duration::from_millis(elapsed))), left);
+        }
     }
 
     #[tokio::test]
