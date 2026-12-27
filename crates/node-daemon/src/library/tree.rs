@@ -42,6 +42,8 @@ pub enum Found {
 /// A change of the disk, or the moment before one. Tests stop or disturb it here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// The entries of a directory become durable.
+    Sync,
     /// A directory is created.
     CreateDirectory,
     /// The new contents are written beside the file.
@@ -279,11 +281,15 @@ impl Tree {
 
     /// Make every change so far durable.
     pub fn sync(&self) -> Result<()> {
-        for path in self.unsynced.take() {
+        let unsynced = self.unsynced.borrow().clone();
+        for path in unsynced {
+            self.step(Step::Sync, &path)?;
             // A directory that was removed since has nothing to keep.
             if let Way::Parent(directory) = self.directory(&path)? {
                 File::from(directory).sync_all()?;
             }
+            // Those after one that fails are for the next call.
+            self.unsynced.borrow_mut().remove(&path);
         }
         Ok(())
     }
@@ -302,6 +308,13 @@ fn is_empty(directory: &OwnedFd) -> Result<bool> {
     Ok(true)
 }
 
+/// Open a file to read it, whatever has taken its place since somebody looked.
+fn open_file(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    openat(parent, name, flags, Mode::empty())
+}
+
 fn read_at(parent: &OwnedFd, name: &str, max: usize) -> Result<Found> {
     // Before it is opened, because that alone can change something in a device or pipe.
     let found = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -315,9 +328,7 @@ fn read_at(parent: &OwnedFd, name: &str, max: usize) -> Result<Found> {
     if found.st_uid != rustix::process::geteuid().as_raw() {
         return Ok(Found::Refused(LibraryCause::Owner));
     }
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let file = match openat(parent, name, flags, Mode::empty()) {
+    let file = match open_file(parent, name) {
         Ok(file) => file,
         Err(Errno::NOENT) => return Ok(Found::Absent),
         Err(Errno::LOOP) => return Ok(Found::Refused(LibraryCause::Path)),
@@ -339,10 +350,14 @@ fn read_at(parent: &OwnedFd, name: &str, max: usize) -> Result<Found> {
     Ok(Found::File { bytes, mode })
 }
 
-fn write_temporary(parent: &OwnedFd, bytes: &[u8], mode: u32) -> Result<()> {
+/// Create the file for new contents, which nothing may have created before.
+fn create_temporary(parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let file = openat(parent, TEMPORARY, flags, permissions(0o600)).map_err(io)?;
-    let mut file = File::from(file);
+    openat(parent, TEMPORARY, flags, permissions(0o600))
+}
+
+fn write_temporary(parent: &OwnedFd, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut file = File::from(create_temporary(parent).map_err(io)?);
     file.write_all(bytes)?;
     // After the contents, and whatever the umask is.
     fchmod(&file, permissions(mode)).map_err(io)?;
@@ -376,6 +391,7 @@ fn take_name(parent: &OwnedFd, name: &str, is_new: bool) -> Result<bool> {
 mod tests {
     use super::*;
     use rustix::io::{fcntl_getfd, FdFlags};
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_tree_is_a_directory_that_no_other_program_inherits() {
@@ -386,5 +402,53 @@ mod tests {
         let file = root.path().join("file");
         std::fs::write(&file, "x").unwrap();
         assert!(Tree::open(&file).is_err());
+    }
+
+    #[test]
+    fn a_file_is_opened_without_a_link_a_wait_or_an_heir() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = Tree::open(root.path()).unwrap();
+        let at = |name: &str| root.path().join(name);
+        let is_inherited = |file: &OwnedFd| {
+            let flags = fcntl_getfd(file).unwrap();
+            !flags.contains(FdFlags::CLOEXEC)
+        };
+        std::fs::write(at("file"), "x").unwrap();
+        symlink(at("file"), at("link")).unwrap();
+        let file = open_file(&tree.root, "file").unwrap();
+        assert!(!is_inherited(&file));
+        assert_eq!(open_file(&tree.root, "link").unwrap_err(), Errno::LOOP);
+        // Without its flag, a pipe is only open when somebody writes into it.
+        let flags = rustix::fs::fcntl_getfl(&file).unwrap();
+        assert!(flags.contains(OFlags::NONBLOCK));
+
+        let new = create_temporary(&tree.root).unwrap();
+        assert!(!is_inherited(&new));
+        assert_eq!(create_temporary(&tree.root).unwrap_err(), Errno::EXIST);
+        remove_temporary(&tree.root).unwrap();
+        symlink(at("absent"), at(TEMPORARY)).unwrap();
+        assert_eq!(create_temporary(&tree.root).unwrap_err(), Errno::EXIST);
+        assert!(!at("absent").exists());
+    }
+
+    #[test]
+    fn a_directory_that_is_not_durable_is_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        let mut tree = Tree::open(root.path()).unwrap();
+        for name in ["a/file", "b/file", "c/file"] {
+            let is_written = tree.write(name, (b"x", 0o600), (&Found::Absent, 0));
+            assert!(is_written.unwrap());
+        }
+        tree.hook = Some(std::rc::Rc::new(|_, path| {
+            if path == "b" {
+                return Err(io(Errno::NOSPC));
+            }
+            Ok(())
+        }));
+        tree.sync().unwrap_err();
+        assert!(tree.unsynced.borrow().iter().eq(["b", "c"]));
+        tree.hook = None;
+        tree.sync().unwrap();
+        assert!(tree.unsynced.borrow().is_empty());
     }
 }

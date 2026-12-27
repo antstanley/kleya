@@ -352,3 +352,28 @@ fn a_stopped_detach_that_meets_a_change_is_undone() {
         assert_eq!(in_order(&node.snapshot()), in_order(&changed));
     }
 }
+
+#[test]
+fn a_link_that_appears_after_a_stop_is_left_as_it_is() {
+    let mut node = updated();
+    node.hook = Some(Rc::new(|_, path| {
+        assert_ne!(path, SKILL, "stopped by the test");
+        Ok(())
+    }));
+    stop_quietly(|| drop(node.try_attach(&second(), Options::default())));
+    node.hook = None;
+    node.write("outside", "private");
+    fs::remove_file(node.home(SKILL)).unwrap();
+    symlink(node.home("outside"), node.home(SKILL)).unwrap();
+    let status = node.status();
+    assert_eq!(status.name.as_ref().unwrap().as_str(), "other");
+    assert_eq!(
+        states(&status),
+        [(directory_of_test(SKILL), State::Conflict)]
+    );
+    assert_eq!(
+        fs::read_link(node.home(SKILL)).unwrap(),
+        node.home("outside")
+    );
+    assert_eq!(node.read("outside"), "private");
+}
