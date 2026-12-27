@@ -359,9 +359,11 @@ pub(crate) fn binary_matches_node_kind(bytes: &[u8], kind: NodeKind) -> bool {
         return true;
     }
     match kind {
-        NodeKind::AwsEc2 | NodeKind::BareMetal | NodeKind::Container => {
-            bytes.starts_with(b"\x7fELF")
-        }
+        NodeKind::AwsEc2
+        | NodeKind::AwsFargate
+        | NodeKind::AwsMicrovm
+        | NodeKind::BareMetal
+        | NodeKind::Container => bytes.starts_with(b"\x7fELF"),
         NodeKind::Macos => {
             bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
                 || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])

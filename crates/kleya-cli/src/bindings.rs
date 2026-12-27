@@ -188,6 +188,20 @@ impl BindingStore {
         Ok(None)
     }
 
+    /// The first name in alphabetical order by which this host knows a Node of `provider`.
+    pub fn name_of(&self, provider: &str, host_id: &str) -> Result<Option<String>> {
+        // An ID that no binding can have is not one of this host.
+        if validate_host_id(host_id).is_err() {
+            return Ok(None);
+        }
+        let known = self.read_by_id(host_id)?;
+        if known.is_none_or(|binding| binding.provider.as_str() != provider) {
+            return Ok(None);
+        }
+        let mut aliases = self.load_aliases()?.into_iter();
+        Ok(aliases.find_map(|(name, id)| (id == host_id).then_some(name)))
+    }
+
     /// Load a [`HostBinding`] by exact `host_id`.
     pub fn read_by_id(&self, host_id: &str) -> Result<Option<HostBinding>> {
         let path = self.binding_path(host_id)?;
@@ -385,6 +399,23 @@ mod tests {
             state: HostBindingState::Paired,
             revoke_acknowledged: false,
         })
+    }
+
+    #[test]
+    fn a_name_belongs_to_the_provider_of_the_binding() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let store = BindingStore::open_at(tmp.path().join("bindings"))?;
+        let binding = paired("box-1", 'b')?;
+        store.save(&binding, None)?;
+        assert_eq!(store.name_of("manual", "box-1")?, None);
+        store.save(&binding, Some("zoo"))?;
+        store.save(&binding, Some("attic"))?;
+        assert_eq!(store.name_of("manual", "box-1")?.as_deref(), Some("attic"));
+        assert_eq!(store.name_of("aws", "box-1")?, None);
+        for unknown in ["box-2", "", "../aliases", "a/b"] {
+            assert_eq!(store.name_of("manual", unknown)?, None, "{unknown}");
+        }
+        Ok(())
     }
 
     #[test]

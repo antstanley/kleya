@@ -90,8 +90,9 @@ impl Lab {
       echo "{{\"kind\":\"error\",\"id\":$id,\"code\":\"not-found\",\"message\":\"none\"}}" ;;
     *'"kind":"list"'*)
       node='"provider":"mock","scope":"lab","node_id":"{UPDATED_NODE}"'
+      node="$node,\"backend\":\"metal\",\"node_kind\":\"bare-metal\""
       node="{{$node,\"state\":\"running\",\"managed\":true}}"
-      echo "{{\"kind\":\"nodes\",\"id\":$id,\"nodes\":[$node]}}" ;;
+      echo "{{\"kind\":\"nodes\",\"id\":$id,\"nodes\":[$node],\"unread\":[]}}" ;;
     *) echo "{{\"kind\":\"ok\",\"id\":$id}}" ;;
   esac
 done"#

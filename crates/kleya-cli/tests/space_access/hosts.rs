@@ -323,9 +323,18 @@ impl FakeNode {
         let node = json!({
             "provider": "mock", "scope": "lab", "node_id": "box-2", "name": "box-2",
             "state": "running", "managed": true,
+            "backend": "metal", "node_kind": "bare-metal",
         });
         let answers = [
-            json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+            json!({"kind": "provider-info", "id": 0, "info": {
+                "provider": "mock", "protocol": "node-provider/v1", "version": "1",
+                "backends": [{
+                    "name": "metal", "node_kind": "bare-metal", "markets": [],
+                    "enrollment_modes": ["secret"], "spaces": "mount",
+                }],
+            }}),
+            json!({"kind": "preflight", "id": 0, "scope": "lab", "backend": "metal",
+                "enrollment": "secret", "delivery_key": "key"}),
             json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
             json!({"kind": "node", "id": 0, "node": node}),
         ];

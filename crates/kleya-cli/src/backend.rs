@@ -1,0 +1,196 @@
+//! The backend of a compute provider that a launch uses, and the Nodes of all of its backends.
+
+use crate::{
+    bindings::BindingStore,
+    output,
+    plugin::{Listed, NodeProviderClient},
+};
+use kleya_core::{remote::Enrollment, Error, ParsedConfig, Result};
+use node_core::{BackendName, NodeBackendInfo, NodeProviderInfo, ProviderNode, SpacesSupport};
+use tokio_util::sync::CancellationToken;
+
+/// The capability that holds Spaces on a Node.
+const SPACES: &str = "spaces";
+
+/// What the operator chose for a launch. The plugin settles the rest.
+pub(crate) struct Wanted<'a> {
+    pub backend: Option<&'a BackendName>,
+    pub enrollment: Option<Enrollment>,
+    /// Whether a Space is to be attached to the Node.
+    pub space: bool,
+}
+
+/// The backend of a launch and how its Node is enrolled.
+#[derive(Debug)]
+pub(crate) struct Settled {
+    pub backend: NodeBackendInfo,
+    pub enrollment: Enrollment,
+    pub delivery_key: Option<String>,
+}
+
+/// Let the plugin settle backend and enrollment mode, and refuse what cannot work on that
+/// backend. Nothing is started.
+pub(crate) async fn settle(
+    client: &mut NodeProviderClient,
+    wanted: &Wanted<'_>,
+    provider_config: &serde_json::Value,
+    cancel: &CancellationToken,
+) -> Result<Settled> {
+    // It is asked first, so that a plugin of another version is found out before it starts a Node
+    // in a reply that nobody could read.
+    let info = client.describe_provider(cancel).await?;
+    let (name, mode) = (wanted.backend, wanted.enrollment);
+    let ready = client
+        .enrollment_preflight(name.cloned(), mode, provider_config.clone(), cancel)
+        .await?;
+    let kept = name.is_none_or(|name| *name == ready.backend)
+        && mode.is_none_or(|mode| mode == ready.enrollment);
+    let backend = info
+        .backend(&ready.backend)
+        .filter(|backend| kept && backend.enrollment_modes.contains(&ready.enrollment))
+        .ok_or_else(|| client.contradiction())?;
+    if wanted.space && !can_mount(backend) {
+        return Err(no_space(backend, &info));
+    }
+    Ok(Settled {
+        backend: backend.clone(),
+        enrollment: ready.enrollment,
+        delivery_key: ready.delivery_key,
+    })
+}
+
+/// Whether this kleya can put a Space on a Node of `backend`. It cannot make a local copy yet.
+const fn can_mount(backend: &NodeBackendInfo) -> bool {
+    match backend.spaces {
+        SpacesSupport::Mount => true,
+        SpacesSupport::Copy | SpacesSupport::None => false,
+    }
+}
+
+fn no_space(backend: &NodeBackendInfo, info: &NodeProviderInfo) -> Error {
+    let able = info.backends.iter().filter(|other| can_mount(other));
+    let able: Vec<_> = able.map(|b| format!("--backend {}", b.name)).collect();
+    let other = if able.is_empty() {
+        String::new()
+    } else {
+        format!(", or choose {}", able.join(" or "))
+    };
+    Error::ConfigInvalid {
+        reason: format!(
+            "a Node of the backend '{}' cannot mount a Space, so none was launched: leave out \
+             --space{other}",
+            backend.name
+        ),
+    }
+}
+
+/// The capabilities to install on a Node of `backend`. `spaces` is left out, and stderr says so,
+/// if the configuration enables it but the backend cannot use it.
+pub(crate) fn capabilities(
+    cfg: &ParsedConfig,
+    space: bool,
+    backend: &NodeBackendInfo,
+) -> Vec<String> {
+    assert!(!space || can_mount(backend), "refused before");
+    let configured = cfg.enabled_capabilities.iter();
+    let mut enabled: Vec<_> = configured.map(|c| c.as_str().to_owned()).collect();
+    let named = enabled.iter().any(|name| name == SPACES);
+    if space && !named {
+        enabled.push(SPACES.into());
+    } else if named && !can_mount(backend) {
+        enabled.retain(|name| name != SPACES);
+        output::hint(format_args!(
+            "capability '{SPACES}' is not installed: a Node of the backend '{}' cannot mount a \
+             Space",
+            backend.name
+        ));
+    }
+    enabled
+}
+
+/// The Nodes that were read. stderr names each backend whose Nodes are missing among them.
+pub(crate) fn read_nodes(listed: Listed) -> Vec<ProviderNode> {
+    for unread in &listed.unread {
+        output::hint(format_args!(
+            "the Nodes of the backend '{}' could not be read and are missing here: {}",
+            unread.backend, unread.reason
+        ));
+    }
+    listed.nodes
+}
+
+/// Give a Node that has no name at its provider the one that this host knows it by.
+pub(crate) fn add_local_names(nodes: &mut [ProviderNode]) {
+    if nodes.iter().all(|node| node.name.is_some()) {
+        return;
+    }
+    let store = match BindingStore::open_default() {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::warn!(error = %err, "the names of Nodes on this host cannot be read");
+            return;
+        }
+    };
+    for node in nodes.iter_mut().filter(|node| node.name.is_none()) {
+        let found = store.name_of(&node.provider, node.node_id.as_str());
+        node.name = found.unwrap_or_else(|err| {
+            tracing::warn!(node = %node.node_id, error = %err, "its binding cannot be read");
+            None
+        });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use kleya_core::remote::NodeKind;
+
+    fn backend(name: &str, spaces: SpacesSupport) -> NodeBackendInfo {
+        NodeBackendInfo {
+            name: BackendName::new(name).unwrap(),
+            node_kind: NodeKind::Container,
+            enrollment_modes: vec![Enrollment::Fingerprint],
+            markets: Vec::new(),
+            spaces,
+        }
+    }
+
+    #[test]
+    fn the_refusal_of_a_space_names_the_backends_that_take_one() {
+        let (none, copy) = (SpacesSupport::None, SpacesSupport::Copy);
+        let mut info = NodeProviderInfo {
+            provider: "mock".into(),
+            protocol: node_core::NODE_PROVIDER_PROTOCOL.into(),
+            version: "1".into(),
+            backends: vec![backend("box", none), backend("cell", copy)],
+        };
+        let alone = no_space(&info.backends[0], &info).to_string();
+        assert!(alone.ends_with("leave out --space"), "{alone}");
+        for name in ["vm", "metal"] {
+            info.backends.push(backend(name, SpacesSupport::Mount));
+        }
+        let text = no_space(&info.backends[0], &info).to_string();
+        let way_on = "backend 'box' cannot mount a Space, so none was launched: leave out \
+                      --space, or choose --backend vm or --backend metal";
+        assert!(text.ends_with(way_on), "{text}");
+    }
+
+    #[test]
+    fn spaces_are_installed_where_they_can_be_mounted() {
+        let cfg = |enabled: &[&str]| {
+            let mut raw = kleya_core::Config::default();
+            raw.capabilities.enabled = enabled.iter().map(|&name| name.to_owned()).collect();
+            raw.parse().unwrap()
+        };
+        let (vm, both) = (backend("vm", SpacesSupport::Mount), ["nodes", "spaces"]);
+        assert_eq!(capabilities(&cfg(&both), false, &vm), both);
+        assert_eq!(capabilities(&cfg(&both), true, &vm), both);
+        assert_eq!(capabilities(&cfg(&["nodes"]), true, &vm), both);
+        assert_eq!(capabilities(&cfg(&["nodes"]), false, &vm), ["nodes"]);
+        for spaces in [SpacesSupport::None, SpacesSupport::Copy] {
+            let other = backend("box", spaces);
+            assert_eq!(capabilities(&cfg(&both), false, &other), ["nodes"]);
+        }
+    }
+}

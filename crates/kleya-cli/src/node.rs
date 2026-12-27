@@ -2,6 +2,7 @@
 //! over `node-provider/v1` stdio plugins and `kleyad.sock` bridged streams (zero `iroh`).
 
 use crate::{
+    backend,
     bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
         direct_addrs_from_env, invalid_reply, is_invalid_reply, read_next_frame_from,
@@ -41,8 +42,9 @@ use kleya_ipc::{
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
-    AdapterResult, NodeFrame, NodeLaunchSpec, NodeRequest, Payload, ProviderNode, ProviderNodeId,
-    RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
+    AdapterResult, NodeBackendInfo, NodeFrame, NodeLaunchSpec, NodeRequest, Payload,
+    ProviderNodeId, RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter,
+    TerminalSize,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -168,15 +170,21 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
     let mut statuses = Vec::with_capacity(discovered.len());
     for (plugin, path) in discovered {
         let mut client = NodeProviderClient::spawn(plugin.clone(), &path)?;
-        let info = client.describe_provider(cancel).await?;
+        let described = client.describe_provider(cancel).await;
         let _ = client.shutdown().await;
-        statuses.push(ProviderPluginStatus {
-            provider: plugin,
-            binary_path: path.display().to_string(),
-            protocol: info.protocol,
-            version: Some(info.version),
-            enrollment_modes: info.enrollment_modes,
-        });
+        match described {
+            Ok(info) => statuses.push(ProviderPluginStatus {
+                provider: plugin,
+                binary_path: path.display().to_string(),
+                protocol: info.protocol,
+                version: Some(info.version),
+                enrollment_modes: modes_of(&info.backends),
+                backends: info.backends,
+            }),
+            // One plugin of another version does not hide the others.
+            Err(err) if is_invalid_reply(&err) => output::hint(format_args!("left out: {err}")),
+            Err(err) => return Err(err),
+        }
     }
     if json {
         print_json_list(&statuses)?;
@@ -190,15 +198,28 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
                     Enrollment::Fingerprint => "fingerprint",
                 })
                 .collect();
+            let backends: Vec<_> = s.backends.iter().map(|b| b.name.as_str()).collect();
             output::row(&[
                 &s.provider,
                 &s.version.as_deref().unwrap_or("-"),
                 &modes.join(","),
                 &s.binary_path,
+                &backends.join(","),
             ])?;
         }
     }
     Ok(0)
+}
+
+/// The enrollment modes of all backends, each once.
+fn modes_of(backends: &[NodeBackendInfo]) -> Vec<Enrollment> {
+    let mut modes = Vec::new();
+    for mode in backends.iter().flat_map(|b| &b.enrollment_modes) {
+        if !modes.contains(mode) {
+            modes.push(*mode);
+        }
+    }
+    modes
 }
 
 /// Dispatch `kleya list [--json]`.
@@ -217,8 +238,10 @@ pub async fn run_list(
         cli.profile.as_deref(),
     );
     let mut client = NodeProviderClient::spawn(provider, &binary)?;
-    let nodes = client.list(None, pcfg, cancel).await?;
+    let listed = client.list(None, pcfg, cancel).await?;
     let _ = client.shutdown().await;
+    let mut nodes = backend::read_nodes(listed);
+    backend::add_local_names(&mut nodes);
     if args.json {
         print_json_list(&nodes)?;
     } else {
@@ -227,12 +250,23 @@ pub async fn run_list(
                 &n.node_id,
                 &n.name.as_deref().unwrap_or("-"),
                 &format_args!("{:?}", n.state),
+                &n.backend,
+                &n.instance_type.as_deref().unwrap_or("-"),
+                &n.market.map_or("-", market_name),
                 &n.scope,
-                &n.summary.as_deref().unwrap_or("-"),
+                &n.started_at.as_deref().unwrap_or("-"),
+                &n.expires_at.as_deref().unwrap_or("-"),
             ])?;
         }
     }
     Ok(0)
+}
+
+const fn market_name(market: MarketKind) -> &'static str {
+    match market {
+        MarketKind::Spot => "spot",
+        MarketKind::OnDemand => "on-demand",
+    }
 }
 
 fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
@@ -297,15 +331,24 @@ pub async fn run_launch(
         let _ = Scope::to_enter(args.ws.as_deref(), args.shared_write)?;
     }
 
-    let enrollment = match args.enrollment.unwrap_or(EnrollmentArg::Secret) {
-        EnrollmentArg::Secret => Enrollment::Secret,
-        EnrollmentArg::Fingerprint => Enrollment::Fingerprint,
-    };
     let name = args.name.clone().unwrap_or_else(generate_node_name);
     let nonce = random_digest()?;
 
     let release_artifacts =
         update::first_boot::release_artifacts(&provider, &pcfg, LOCAL_REVISION, cancel).await?;
+
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
+    let wanted = backend::Wanted {
+        backend: args.backend.as_ref(),
+        enrollment: args.enrollment.map(|mode| match mode {
+            EnrollmentArg::Secret => Enrollment::Secret,
+            EnrollmentArg::Fingerprint => Enrollment::Fingerprint,
+        }),
+        space: args.space.is_some(),
+    };
+    let settled = backend::settle(&mut client, &wanted, &pcfg, cancel).await?;
+    let enabled_capabilities = backend::capabilities(cfg, wanted.space, &settled.backend);
+    let (enrollment, delivery_key) = (settled.enrollment, settled.delivery_key);
 
     let paths = resolve_runtime_paths()?;
     let controller = if args.dry_run {
@@ -319,27 +362,12 @@ pub async fn run_launch(
         bus.host_info().await?.endpoint_id
     };
 
-    let mut enabled_capabilities: Vec<String> = cfg
-        .enabled_capabilities
-        .iter()
-        .map(|c| c.as_str().to_owned())
-        .collect();
-    if args.space.is_some() && !enabled_capabilities.iter().any(|c| c == "spaces") {
-        enabled_capabilities.push("spaces".into());
-    }
-
-    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let delivery_key = if enrollment == Enrollment::Secret {
-        let (_scope, key) = client.enrollment_preflight(pcfg.clone(), cancel).await?;
-        Some(key)
-    } else {
-        None
-    };
-
     let spec = NodeLaunchSpec {
         name: name.clone(),
         launch_nonce: nonce.as_str().to_owned(),
         controller: controller.as_str().to_owned(),
+        // The settled one: the configuration cannot mean another one by now.
+        backend: Some(settled.backend.name),
         enrollment,
         delivery_key: delivery_key.clone(),
         instance_type: args.instance_type.clone(),
@@ -374,7 +402,7 @@ pub async fn run_launch(
     ));
 
     let pending = HostBinding {
-        node_kind: infer_node_kind(&provider),
+        node_kind: launched.node_kind,
         provider: provider.clone(),
         scope: launched.scope.clone(),
         host_id: launched.node_id.as_str().to_owned(),
@@ -1926,9 +1954,8 @@ pub(crate) async fn resolve_provider_node_id(
             return Ok(id);
         }
     }
-    let matches: Vec<ProviderNode> = client
-        .list(Some(handle.to_owned()), pcfg.clone(), cancel)
-        .await?;
+    let listed = client.list(Some(handle.to_owned()), pcfg.clone(), cancel);
+    let matches = backend::read_nodes(listed.await?);
     match matches.as_slice() {
         [one] => Ok(one.node_id.clone()),
         [] => Err(Error::InstanceNotFound {
@@ -1965,14 +1992,6 @@ fn load_job_bundle(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         None
     };
     Ok((job_bytes, script_bytes))
-}
-
-fn infer_node_kind(provider: &PluginName) -> NodeKind {
-    match provider.as_str() {
-        "aws" => NodeKind::AwsEc2,
-        "docker" | "podman" => NodeKind::Container,
-        _ => NodeKind::BareMetal,
-    }
 }
 
 fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
@@ -2201,6 +2220,7 @@ mod tests {
     fn launch_rejects_no_wait_bootstrap_with_conflicting_flags() {
         let mut base = LaunchArgs {
             name: None,
+            backend: None,
             instance_type: None,
             market: None,
             disk: None,

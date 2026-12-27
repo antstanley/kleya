@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod backends;
 mod display_text;
 mod on_terminal;
 mod provider_setup;
@@ -105,13 +106,16 @@ fn node_provider_list_list_and_launch_dry_run_via_mock_plugin() {
 while IFS= read -r line; do
   case "$line" in
     *describe-provider*)
-      echo '{"kind":"provider-info","id":1,"info":{"provider":"mock","protocol":"node-provider/v1","version":"0.9.0","node_kinds":["bare-metal"],"enrollment_modes":["fingerprint"]}}'
+      echo '{"kind":"provider-info","id":1,"info":{"provider":"mock","protocol":"node-provider/v1","version":"0.9.0","backends":[{"name":"metal","node_kind":"bare-metal","enrollment_modes":["fingerprint"],"markets":[],"spaces":"mount"}]}}'
+      ;;
+    *enrollment-preflight*)
+      echo '{"kind":"preflight","id":2,"scope":"lab/local","backend":"metal","enrollment":"fingerprint"}'
       ;;
     *list*)
-      echo '{"kind":"nodes","id":1,"nodes":[{"provider":"mock","scope":"lab/local","node_id":"node-01","name":"devbox","state":"running","managed":true,"summary":"arm64"}]}'
+      echo '{"kind":"nodes","id":1,"nodes":[{"provider":"mock","scope":"lab/local","node_id":"node-01","name":"devbox","backend":"metal","node_kind":"bare-metal","state":"running","managed":true,"summary":"arm64"}],"unread":[]}'
       ;;
     *launch*)
-      echo '{"kind":"launched","id":1,"dry_run_summary":"mock dry-run plan ok","node":null}'
+      echo '{"kind":"launched","id":3,"dry_run_summary":"mock dry-run plan ok","node":null}'
       ;;
   esac
 done
@@ -563,10 +567,10 @@ while IFS= read -r line; do
       echo '{"kind":"error","id":1,"code":"not-found","message":"missing"}'
       ;;
     *list*ambig*)
-      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-a","name":"ambig","state":"running","managed":true},{"provider":"mock","scope":"lab","node_id":"node-b","name":"ambig","state":"running","managed":true}]}'
+      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-a","name":"ambig","backend":"metal","node_kind":"bare-metal","state":"running","managed":true},{"provider":"mock","scope":"lab","node_id":"node-b","name":"ambig","backend":"metal","node_kind":"bare-metal","state":"running","managed":true}],"unread":[]}'
       ;;
     *list*foreign*)
-      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-foreign","name":"foreign","state":"running","managed":false}]}'
+      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-foreign","name":"foreign","backend":"metal","node_kind":"bare-metal","state":"running","managed":false}],"unread":[]}'
       ;;
     *terminate*)
       echo '{"kind":"error","id":3,"code":"unmanaged","message":"node-foreign is not managed by kleya"}'
@@ -666,12 +670,32 @@ fn a_launch_without_binaries_for_the_node_ends_before_the_plugin_starts() {
     assert!(!started.exists());
 }
 
+/// What a plugin does first in a launch: it describes itself, with the backend `metal`, and
+/// answers the preflight for `enrollment`.
+fn settles(enrollment: &str) -> String {
+    let info = serde_json::json!({"kind": "provider-info", "id": 0, "info": {
+        "provider": "mock", "protocol": "node-provider/v1", "version": "1.0.0", "backends": [
+            {"name": "metal", "node_kind": "bare-metal", "markets": [], "spaces": "mount",
+             "enrollment_modes": ["secret", "fingerprint"]},
+        ],
+    }});
+    let mut ready = serde_json::json!({
+        "kind": "preflight", "id": 0, "scope": "lab", "backend": "metal",
+        "enrollment": enrollment,
+    });
+    if enrollment == "secret" {
+        ready["delivery_key"] = "key".into();
+    }
+    format!("read -r _; echo '{info}'\nread -r _; echo '{ready}'\n")
+}
+
 /// `kleya launch --dry-run` with a plugin that keeps the request in `request` and gives `reply`.
 fn dry_launch(reply: &str, args: &[&str]) -> (std::process::Output, String) {
     let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
     let request = tmp.path().join("request");
     let script = format!(
-        "read -r line\nprintf '%s' \"$line\" > '{}'\necho '{reply}'\n",
+        "{}read -r line\nprintf '%s' \"$line\" > '{}'\necho '{reply}'\n",
+        settles("fingerprint"),
         request.display()
     );
     write_exec(&bin_dir.join("kleya-node-mock"), &script);
@@ -689,7 +713,7 @@ fn dry_launch(reply: &str, args: &[&str]) -> (std::process::Output, String) {
 
 #[test]
 fn launch_passes_the_disk_on_and_refuses_a_size_out_of_range() {
-    let planned = r#"{"kind":"launched","id":1,"dry_run_summary":"plan","node":null}"#;
+    let planned = r#"{"kind":"launched","id":3,"dry_run_summary":"plan","node":null}"#;
     for (size, sent) in [("1", 1), ("200", 200), ("65536", 65_536)] {
         let (out, request) = dry_launch(planned, &["--disk", size]);
         assert_eq!(out.status.code(), Some(0), "{size}");
@@ -713,7 +737,7 @@ fn launch_passes_the_disk_on_and_refuses_a_size_out_of_range() {
 fn capacity_and_quota_have_exit_codes_of_their_own() {
     for (code, status) in [("capacity", 71), ("quota", 72), ("provider", 70)] {
         let reply =
-            format!(r#"{{"kind":"error","id":1,"code":"{code}","message":"the reason of AWS"}}"#);
+            format!(r#"{{"kind":"error","id":3,"code":"{code}","message":"the reason of AWS"}}"#);
         let (out, _) = dry_launch(&reply, &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(status), "{code}: {stderr}");
@@ -728,7 +752,7 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
     let asked = tmp.path().join("asked");
     let script = format!(
         "read -r line\necho '{}'\nread -r line\ntouch '{}'\nread -r line\n",
-        r#"{"kind":"node","id":1,"node":{"provider":"mock","scope":"lab","node_id":"node-1","name":"one","state":"running","managed":true}}"#,
+        r#"{"kind":"node","id":1,"node":{"provider":"mock","scope":"lab","node_id":"node-1","name":"one","backend":"metal","node_kind":"bare-metal","state":"running","managed":true}}"#,
         asked.display()
     );
     write_exec(&bin_dir.join("kleya-node-mock"), &script);
@@ -760,10 +784,10 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
 #[test]
 fn a_launch_with_binaries_for_every_architecture_needs_no_release_server() {
     let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
-    let planned = r#"{"kind":"launched","id":1,"dry_run_summary":"plan","node":null}"#;
+    let planned = r#"{"kind":"launched","id":3,"dry_run_summary":"plan","node":null}"#;
     write_exec(
         &bin_dir.join("kleya-node-mock"),
-        &format!("read -r line\necho '{planned}'\n"),
+        &format!("{}read -r line\necho '{planned}'\n", settles("fingerprint")),
     );
     let out = Command::new(kleya_bin())
         .env("HOME", tmp.path())
@@ -786,16 +810,16 @@ fn a_plugin_that_cannot_read_the_request_is_said_to_be_of_another_version() {
     let (out, _) = dry_launch(unread, &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
-    for told in ["unknown field", "kleya node provider update mock"] {
+    for told in ["unknown field", "Kleya does not publish this plugin"] {
         assert!(stderr.contains(told), "{stderr}");
     }
 
     // A request that it has read and refuses says nothing about versions.
-    let refused = r#"{"kind":"error","id":1,"code":"config-invalid","message":"bad region"}"#;
+    let refused = r#"{"kind":"error","id":3,"code":"config-invalid","message":"bad region"}"#;
     let (out, _) = dry_launch(refused, &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
-    assert!(!stderr.contains("provider update"), "{stderr}");
+    assert!(!stderr.contains("another version"), "{stderr}");
 }
 
 /// The units of a Node whose `kleyad` may change none of them.

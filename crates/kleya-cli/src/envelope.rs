@@ -5,6 +5,7 @@ use kleya_core::{
     remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, JsonData,
     JsonList, PluginName, Result,
 };
+use node_core::NodeBackendInfo;
 use node_core::{SetupDirection, SetupPlan, SetupStepOutcome};
 use serde::{Deserialize, Serialize};
 use space_core::model::SpaceName;
@@ -31,7 +32,9 @@ pub struct ProviderPluginStatus {
     pub binary_path: String,
     pub protocol: String,
     pub version: Option<String>,
+    /// The modes of all backends, each once.
     pub enrollment_modes: Vec<Enrollment>,
+    pub backends: Vec<NodeBackendInfo>,
 }
 
 /// Action planned for one locally managed binary during `kleya update`.
@@ -158,6 +161,8 @@ pub fn print_json_data<T: Serialize>(data: &T) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use kleya_core::{model::market::MarketKind, remote::NodeKind};
+    use node_core::{BackendName, SpacesSupport};
 
     #[test]
     fn canonical_types_serialize_matching_schema() {
@@ -181,10 +186,18 @@ mod tests {
             protocol: node_core::NODE_PROVIDER_PROTOCOL.into(),
             version: Some("0.1.0-rc.7".into()),
             enrollment_modes: vec![Enrollment::Secret, Enrollment::Fingerprint],
+            backends: vec![NodeBackendInfo {
+                name: BackendName::new("ec2").unwrap(),
+                node_kind: NodeKind::AwsEc2,
+                enrollment_modes: vec![Enrollment::Secret, Enrollment::Fingerprint],
+                markets: vec![MarketKind::Spot, MarketKind::OnDemand],
+                spaces: SpacesSupport::Mount,
+            }],
         };
         let p_val = serde_json::to_value(&plugin).unwrap();
         assert_eq!(p_val["protocol"], "node-provider/v1");
         assert_eq!(p_val["enrollment_modes"][0], "secret");
+        assert_eq!(p_val["backends"][0]["name"], "ec2");
 
         let plan = UpdatePlan {
             current_version: "0.1.0-rc.6".into(),

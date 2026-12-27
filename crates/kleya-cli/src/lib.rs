@@ -7,6 +7,7 @@
     clippy::module_name_repetitions
 )]
 
+mod backend;
 pub mod bindings;
 pub mod bus;
 pub mod cap;
