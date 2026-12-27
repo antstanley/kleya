@@ -351,6 +351,7 @@ pub fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
         run_dir: node.join("run"),
         state_dir: node.join("spaces"),
         home_dir: Some(node.join("home")),
+        config_home: None,
         object_store_override: Some(Arc::clone(&bench.disk) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: None,
         os_mounts: Arc::new(SystemMounts),

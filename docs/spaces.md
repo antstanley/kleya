@@ -281,6 +281,16 @@ With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@sp
 
 This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installed where `kleya-spaced` runs. Older versions of Git refuse the repository of a Space with `unknown repository extension found: relativeworktrees`. A repository with SHA-256 objects or the `reftable` format, and a partial or shallow clone, stay on their host. `status` says why.
 
+### Using `jj` in a Space
+
+`jj` normally hides the commits of a Git branch or tag that is gone, and removes their files from your workspace. In a Space a branch can go because another host has deleted it, so `kleya-spaced` switches that off in each `jj` repository of a workspace that you have attached. It sets `git.abandon-unreachable-commits = false` in [the settings of the repository](https://docs.jj-vcs.dev/latest/config/), which `jj` keeps in your configuration directory on each host. Your other settings stay as they are.
+
+- **Commits of deleted branches stay visible** in `jj log`. Remove those that you no longer need with `jj abandon`.
+- **If `jj` says that the working copy is stale**, another host has rewritten a commit that your work is built on. Run `jj workspace update-stale`. Your edits stay. Until the other host's operations arrive, both versions of the commit can show as divergent.
+- **If you set the value to `true` yourself** in a repository, with `jj config set --repo`, Kleya leaves it, and `jj` can remove files again. A `true` in your own `config.toml` has no effect in a Space.
+- **Setting up a new repository:** the setting is there after the next flush, usually within seconds, and always before anything of another host arrives. In a repository that you make in a subdirectory of a workspace with the Git repository of the Space, run `jj config set --repo git.abandon-unreachable-commits false` yourself.
+- **If the setting cannot be made**, `kleya space status` says [`jj may hide commits`](troubleshooting.md#jj-may-hide-commits-or-files-disappeared-after-a-jj-command).
+
 ### Merging the work of several agents
 
 **Let one agent on a Node of its own merge what the others commit.** The others need access to their own workspace only. The merging agent needs [access to the whole Space](#what-a-node-may-change), because it moves a [branch that all hosts share](#branches-that-all-hosts-share):

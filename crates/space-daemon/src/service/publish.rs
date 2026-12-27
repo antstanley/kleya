@@ -281,6 +281,7 @@ impl SpaceDaemon {
         let mut memory = self.publications.memory.lock().await;
         self.publications.is_asked.store(false, Ordering::Release);
         drop(self.lock_attached().await?);
+        self.keep_unreachable_commits(false).await;
         let _running = self.publications.begin();
         let (keys, stop) = self.flushes.keys().await;
         let began = Instant::now();

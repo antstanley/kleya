@@ -173,6 +173,7 @@ impl Host {
             run_dir,
             state_dir: home.path().join("state"),
             home_dir: None,
+            config_home: None,
             object_store_override: Some(Arc::new(store)),
             cache_max_bytes_override: None,
             os_mounts: Arc::new(SystemMounts),
