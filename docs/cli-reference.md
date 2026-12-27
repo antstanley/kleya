@@ -115,7 +115,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`) |
+| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`). On AWS not one that looks like an instance ID (`i-0abc`) |
 | `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
 | `--disk <GIB>` | Provider default (100 on AWS) | Size of the root disk in GiB. On AWS 8 to 16,384, and not smaller than the AMI |
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
@@ -155,10 +155,12 @@ If paired Nodes of that provider are missing from the answer, stderr names up to
 ### `kleya connect`
 
 ```text
-kleya connect <HANDLE> [--ignore-readiness]
+kleya connect <HANDLE> [--memory <SIZE>] [--ignore-readiness]
 ```
 
 Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleyad` (requires a local TTY). Returns the remote shell's exit code. Resolves local paired bindings first (no compute plugin required for bare-metal/macOS Nodes). `--ignore-readiness` opens the shell also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
+
+`--memory <SIZE>` limits the memory of this session, for example `8GiB` or `512MiB` (from `64MiB` to `16384GiB`), in place of [the usual part](nodes.md#memory). `node apply`, `node exec` and `node harness` have it too. A Node that cannot limit memory refuses it with exit code `2` and starts nothing.
 
 ### `kleya terminate`
 
@@ -166,7 +168,13 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs.
+
+The question shows the ID and the name of the Node as the provider knows it:
+
+```text
+terminate 'dev' (i-0123456789abcdef0)? [y/N]
+```
 
 | Flag | Default | Description |
 |---|---|---|
@@ -181,7 +189,12 @@ If a Space does not confirm within 35 seconds that its edits are stored, `kleya`
 | Exit | When |
 |---|---|
 | `0` | The Node was terminated |
+| `2` | This host knows the Node from another provider. The message names the `--provider` to add |
+| `3` | No Node has this ID or exactly this name |
+| `4` | Several Nodes have this name. Use an ID from the message |
+| `9` | Kleya does not manage the machine |
 | `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |
+| `70` | The provider [did not answer](troubleshooting.md#a-handle-finds-no-node-exit-3-or-70) whether the handle is an ID, or refused something |
 | `130` | Interrupted later. The Node keeps running |
 
 After a no, let a long flush finish, or end the programs that use the mount on the Node, and repeat the command. `kleya space attach` attaches a Space again that was already unmounted. Add `--discard-unflushed` only if the edits may be lost.
@@ -269,15 +282,15 @@ Atomically replaces the Node's persistent `RemoteMachine` JSON configuration (`<
 ### `kleya node apply`
 
 ```text
-kleya node apply <HANDLE> <FILE>
+kleya node apply <HANDLE> <FILE> [--memory <SIZE>]
 ```
 
-Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optional sibling Bash script (`<= 1 MiB`), streaming each step's stdout and stderr separately. Returns the job's exit status.
+Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optional sibling Bash script (`<= 1 MiB`), streaming each step's stdout and stderr separately. Returns the job's exit status. All steps share the limit of `--memory`.
 
 ### `kleya node exec`
 
 ```text
-kleya node exec <HANDLE> [--ignore-readiness] -- <ARGV>...
+kleya node exec <HANDLE> [--memory <SIZE>] [--ignore-readiness] -- <ARGV>...
 ```
 
 Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code. `--ignore-readiness` runs it also on a Node whose [bootstrap has failed or still runs](nodes.md#a-node-that-is-not-ready).
@@ -286,7 +299,7 @@ Runs a single program (`1..=256` literal arguments) on the Node with separate st
 
 ```text
 kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>] [--shared-write] [--site <LABEL>]]
-                   -- <ARGV>...
+                   [--memory <SIZE>] -- <ARGV>...
 ```
 
 Supervises a coding harness on a Node until it exits or disconnects. Returns the child's exit code.
@@ -294,6 +307,7 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | Flag | Default | Description |
 |---|---|---|
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
+| `--memory <SIZE>` | [Usual part](nodes.md#memory) | Memory that the harness may use with everything it starts, for example `8GiB` |
 | `--space <SPACE>` | Unset | Attach and mount `<SPACE>`, and start the harness [in the workspace](spaces.md#programs-in-a-workspace). If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. A new grant lets the Node change no other |
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
@@ -901,7 +915,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 |---|---|---|
 | `0` | — | Success |
 | `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, by `space recover` when records fail, no complete snapshot is left, an access record is lost or a step is left after it was replaced, by `space revoke` and `space rotate-keys` when the change is in force and a step is left, by `node revoke` when the Node was to lose its access to a Space and that is not complete, and by `space members` when it could not read a record that may belong to a member) |
-| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
+| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, a memory limit that the Node cannot keep, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
@@ -914,9 +928,10 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `74` | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
+| `77` | `MemoryExhausted` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
 | `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node |
 
-Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`).
+Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
 
 ---
 
@@ -933,7 +948,7 @@ kleyad [-v|--verbose] [--json-logs] fingerprint [--state-dir <DIR>] [--system-no
 kleyad revision
 ```
 
-- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
+- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds `iroh` to `127.0.0.1` only, without a relay, for offline testing: no other host can connect, and `kleyad` can connect to none.
 - `fingerprint`: Prints the durable 64-hex composite BLAKE3 host fingerprint without creating missing keys.
 - `revision`: Prints the build revision string.
 

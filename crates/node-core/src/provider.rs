@@ -6,7 +6,9 @@ use crate::{
     FRAME_MAX,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::{model::market::MarketKind, remote::Enrollment, Result};
+use kleya_core::{
+    limits::INSTANCE_NAME_BYTES_MAX, model::market::MarketKind, remote::Enrollment, Result,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Protocol version string for stdio JSON-RPC compute provider plugins.
@@ -154,12 +156,19 @@ impl ProviderNode {
             return Err(config_invalid("provider node scope must be nonempty"));
         }
         if let Some(name) = &self.name {
-            if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
+            if !is_node_name(name) {
                 return Err(config_invalid("provider node name must be 1..=63 chars"));
             }
         }
         Ok(())
     }
+}
+
+/// Whether a record of a Node, or a request for a list, can carry `name`: 1 to
+/// [`INSTANCE_NAME_BYTES_MAX`] bytes without control characters. `kleya launch` takes fewer.
+#[must_use]
+pub fn is_node_name(name: &str) -> bool {
+    (1..=INSTANCE_NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control)
 }
 
 /// Static capability advertisement returned by `describe-provider`.
@@ -595,7 +604,7 @@ impl NodeProviderRequest {
                 ..
             } => {
                 if let Some(n) = name {
-                    if n.is_empty() || n.len() > 63 || n.chars().any(char::is_control) {
+                    if !is_node_name(n) {
                         return Err(config_invalid(
                             "list name filter must be 1..=63 non-control chars",
                         ));
@@ -900,6 +909,21 @@ pub fn decode_rpc_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_node_name_has_bounds_and_no_control_characters() {
+        for (length, valid) in [
+            (0, false),
+            (1, true),
+            (INSTANCE_NAME_BYTES_MAX - 1, true),
+            (INSTANCE_NAME_BYTES_MAX, true),
+            (INSTANCE_NAME_BYTES_MAX + 1, false),
+        ] {
+            assert_eq!(is_node_name(&"n".repeat(length)), valid, "{length}");
+        }
+        assert!(is_node_name("My Box, 2*"));
+        assert!(!is_node_name("dev\nbox"));
+    }
 
     #[test]
     fn provider_node_id_bounds() {
