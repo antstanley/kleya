@@ -1,0 +1,34 @@
+---
+source: crates/kleya-node-aws/src/setup/plan_tests.rs
+expression: steps
+---
+[
+  {
+    "id": "enrollment-key",
+    "action": "create",
+    "resource": "kms-key",
+    "name": "alias/kleya-enroll",
+    "detail": "a symmetric key with yearly rotation, for the secrets that pair new Nodes. It costs about 1 US dollar a month, also while no Node runs"
+  },
+  {
+    "id": "node-role",
+    "action": "create",
+    "resource": "iam-role",
+    "name": "kleya-node-eu-west-1",
+    "detail": "the role of every Node, for EC2 alone"
+  },
+  {
+    "id": "enrollment-policy",
+    "action": "create",
+    "resource": "iam-role-policy",
+    "name": "kleya-node-eu-west-1/kleya-enroll",
+    "detail": "allows kms:Decrypt with the enrollment key, for what was sealed for the calling instance"
+  },
+  {
+    "id": "node-profile",
+    "action": "create",
+    "resource": "iam-instance-profile",
+    "name": "kleya-node-eu-west-1",
+    "detail": "gives the role kleya-node-eu-west-1 to an instance"
+  }
+]

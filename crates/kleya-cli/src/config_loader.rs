@@ -70,6 +70,21 @@ pub fn resolved_path(explicit: Option<&str>) -> Option<String> {
     None
 }
 
+/// The file of `cfg` if another command only reads it with `--config`.
+pub(crate) fn unusual_file(cfg: &ParsedConfig) -> Option<&Path> {
+    let usual = resolved_path(None).and_then(|path| std::path::absolute(path).ok());
+    cfg.file.as_deref().filter(|_| cfg.file != usual)
+}
+
+/// The configuration file in which a line can be added: `file`, or the usual one if none was read.
+pub(crate) fn file_to_edit(file: Option<&Path>) -> PathBuf {
+    let usual = || {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        home.unwrap_or_default().join(".config/kleya/config.toml")
+    };
+    file.map_or_else(usual, Path::to_path_buf)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

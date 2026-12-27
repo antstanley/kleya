@@ -322,7 +322,7 @@ async fn wait_ready(
     loop {
         let opened = async {
             let bus = quiet_bus(cfg).await.map_err(WaitEnd::Failed)?;
-            Ok(Box::pin(open_ready_session(bus, cfg, binding)).await)
+            Ok(Box::pin(open_ready_session(bus, binding)).await)
         };
         let opened: Option<std::result::Result<_, WaitEnd>> = progress.attempt(opened).await;
         let refusal = match opened.transpose()? {

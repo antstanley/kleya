@@ -60,6 +60,7 @@ pub(crate) mod enter;
 mod exec;
 mod grants;
 mod init;
+pub(crate) use init::quoted;
 mod lost_record;
 mod mount;
 mod node_access;
@@ -76,7 +77,6 @@ mod unmount;
 pub(crate) use access::Change;
 use access::INTERRUPTED;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
-pub(crate) use init::shell_word;
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub(crate) use place::size;
@@ -176,8 +176,9 @@ pub async fn run_space(
             name,
             ws,
             no_watch,
+            own_variables,
             argv,
-        } => exec::run_space_exec(&name, &ws, &argv, !no_watch).await,
+        } => exec::run_space_exec(&name, &ws, &own_variables, &argv, !no_watch).await,
         SpaceCommand::Gc { name, dry_run } => {
             place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
             run_space_gc(cfg, &name, dry_run, cancel).await

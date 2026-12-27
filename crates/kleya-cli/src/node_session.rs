@@ -6,7 +6,6 @@ use crate::{
     cap::map_core_error,
     node::read_node_frame,
     output,
-    plugin::build_provider_config,
 };
 use kleya_core::{
     limits::NODE_READY_REPLY_SECONDS_MAX, remote::Enrollment, AlpnName, Error, ParsedConfig, Result,
@@ -101,30 +100,30 @@ async fn verify_revision(
     Ok((remote != local).then(|| mismatch(&remote)))
 }
 
+/// The binding of a Node that is paired, which one with a workload secret becomes here.
+pub(crate) async fn paired(cfg: &ParsedConfig, binding: HostBinding) -> Result<HostBinding> {
+    if binding.state == HostBindingState::Paired {
+        return Ok(binding);
+    }
+    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    ensure_paired_for_node_session(cfg, &binding, &mut bus).await
+}
+
 async fn ensure_paired_for_node_session(
-    cfg: &ParsedConfig,
     binding: &HostBinding,
     bus: &mut KleyadBus,
 ) -> Result<HostBinding> {
     refuse_revoked(binding)?;
-    let provider_config = if binding.state == HostBindingState::Pending {
-        if binding.enrollment != Enrollment::Secret {
-            return Err(Error::ConfigInvalid {
-                reason: format!(
-                    "node '{}' is pending fingerprint enrollment; run: \
-                     kleya node enroll {} --fingerprint <64-HEX>",
-                    binding.host_id, binding.host_id
-                ),
-            });
-        }
-        Some(build_provider_config(cfg, &binding.provider, None, None))
-    } else {
-        None
-    };
-    let opts = RemoteCoreOptions {
-        provider_config,
-        ..RemoteCoreOptions::default()
-    };
+    if binding.state == HostBindingState::Pending && binding.enrollment != Enrollment::Secret {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "node '{}' is pending fingerprint enrollment; run: \
+                 kleya node enroll {} --fingerprint <64-HEX>",
+                binding.host_id, binding.host_id
+            ),
+        });
+    }
+    let opts = RemoteCoreOptions::default();
 
     let asked = bus.remote_core_with_options(binding.clone(), CoreFrame::Park, opts);
     let (updated, reply) = asked.await?;
@@ -199,10 +198,9 @@ struct Opened {
 /// Open a session with a Node that is ready.
 pub(crate) async fn open_ready_session(
     bus: KleyadBus,
-    cfg: &ParsedConfig,
     binding: &HostBinding,
 ) -> std::result::Result<NodeSession, Refusal> {
-    let opened = open_node_session(bus, cfg, binding).await?;
+    let opened = open_node_session(bus, binding).await?;
     let (mut bus, id, ctrl) = opened.session;
     if let Some(refusal) = opened.refusal {
         let _ = bus.close_session(&id).await;
@@ -218,7 +216,7 @@ pub(crate) async fn open_verified_node_session(
 ) -> Result<NodeSession> {
     let bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
     // Boxed, because the future is large and part of those of most commands.
-    let opened = Box::pin(open_ready_session(bus, cfg, binding)).await;
+    let opened = Box::pin(open_ready_session(bus, binding)).await;
     opened.map_err(Error::from)
 }
 
@@ -232,7 +230,7 @@ pub(crate) async fn open_session_to_run(
         return open_verified_node_session(cfg, binding).await;
     }
     let bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
-    let opened = Box::pin(open_node_session(bus, cfg, binding)).await?;
+    let opened = Box::pin(open_node_session(bus, binding)).await?;
     if let Some(refusal) = opened.refusal {
         output::hint(refusal);
     }
@@ -276,12 +274,8 @@ fn is_hang_up(error: &Error) -> bool {
 
 /// Open a session and ask whether the Node is ready. The caller drops this at an interrupt, and
 /// `kleyad` closes the session of a client that has left.
-async fn open_node_session(
-    mut bus: KleyadBus,
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-) -> Result<Opened> {
-    let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus).await?;
+async fn open_node_session(mut bus: KleyadBus, binding: &HostBinding) -> Result<Opened> {
+    let active_binding = ensure_paired_for_node_session(binding, &mut bus).await?;
     let peer = active_binding
         .node_endpoint
         .clone()

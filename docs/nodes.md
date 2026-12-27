@@ -68,7 +68,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **Encrypted root EBS volume:** Inspects the AMI via `ec2:DescribeImages` and sets `Encrypted = true` (AWS-managed `aws/ebs`) and `DeleteOnTermination = true` while preserving the AMI's root device name, type, IOPS, and throughput. [Its size](#disk-size) is 100 GiB unless you choose another.
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
-- **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags the instance, its volumes, its network interface and its spot request with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. A new `kleya-service` group gets the same tags with its own name. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
+- **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags the instance, its volumes, its network interface and its spot request with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. A new `kleya-service` group gets the same tags with its own name, and `kleya:setup` and `kleya:region`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
 - **Tools:** The first boot installs zsh, tmux, Git, GitHub CLI, Rust, Node.js, Python, uv, `jj` and the coding harnesses Claude Code and Codex. If Codex cannot be installed, the Node becomes ready without it, and `/var/log/cloud-init-output.log` has a warning. To add another harness, install it with a job (`kleya node apply`) into `~/.local/bin`, which is on the `PATH` of every program that Kleya starts.
 - **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it. All programs together get [85 % of the memory](#memory).
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
@@ -117,7 +117,7 @@ kleya-spaced = { url = "https://<your-host>/kleya-spaced", sha256 = "<64-hex>" }
 
 ### Enrollment modes: `secret` vs. `fingerprint`
 
-#### 1. Zero-setup manual enrollment (`--enrollment fingerprint`)
+#### 1. Manual enrollment (`--enrollment fingerprint`)
 
 No KMS key or IAM instance profile is needed:
 
@@ -134,43 +134,16 @@ kleya node enroll dev --fingerprint <64-HEX>
 
 #### 2. Automatic workload enrollment (`--enrollment secret`, default)
 
-For hands-free bootstrap and pairing:
-
-1. Create a dedicated symmetric `ENCRYPT_DECRYPT` KMS key (`SYMMETRIC_DEFAULT`) in your target AWS account and region.
-2. Create an IAM role trusted by `ec2.amazonaws.com` and an IAM instance profile containing **only that single role**.
-3. Grant the role `kms:Decrypt` restricted to its own EC2 instance ARN and `kleya/enroll/1`:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": "kms:Decrypt",
-      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/KEY-ID",
-      "Condition": {
-        "Null": { "ec2:SourceInstanceArn": "false" },
-        "StringEquals": {
-          "kms:EncryptionContext:instance": "${ec2:SourceInstanceArn}",
-          "kms:EncryptionContext:purpose": "kleya/enroll/1"
-        }
-      }
-    }
-  ]
-}
-```
-
-If hosting binaries in private S3, also allow `s3:GetObject` on those exact object ARNs.
-
-4. Ensure your operator credentials allow EC2 launch/describe/subnet/SG/AMI reads, `ec2:DescribeSpotInstanceRequests` and `ec2:CancelSpotInstanceRequests`, `ssm:GetParameter` on `/aws/service/ami-amazon-linux-latest/*`, `sts:GetCallerIdentity`, `iam:GetInstanceProfile`, `iam:PassRole` for the enrollment role, and `kms:DescribeKey` + `kms:Encrypt` on the enrollment key.
-5. Export the two ARNs and launch:
+For hands-free bootstrap and pairing, let `kleya` make the KMS key, the IAM role and its instance profile, once for each account and region:
 
 ```bash
-export KLEYA_AWS_ENROLLMENT_KEY_ARN="arn:aws:kms:eu-west-1:123456789012:key/..."
-export KLEYA_AWS_ENROLLMENT_PROFILE_ARN="arn:aws:iam::123456789012:instance-profile/kleya-enroll"
-
-kleya launch --name dev --wait-bootstrap
+kleya --region eu-west-1 node provider setup aws
+kleya --region eu-west-1 launch --name dev --wait-bootstrap
 ```
+
+[AWS Setup](aws-setup.md) says what it makes, which permissions setting up and launching need, and how to use a key and profile of your own.
+
+A launch finds these resources by name and checks their tags. If one is missing or not Kleya's, it exits `2` and names the command.
 
 During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound to `purpose=kleya/enroll/1`, `instance=<instance-arn>`, `nonce`, `controller`, and `service` (`node_endpoint`). On the EC2 instance, `kleyad` invokes `kleya-enroll-aws`, which verifies the instance identity via `IMDSv2`, decrypts the secret via `kms:Decrypt`, verifies the returned `key_id`, and zeroizes plaintext memory.
 
@@ -183,6 +156,8 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 3. Apply persistent machine config if `--machine <FILE>` is given.
 4. Run a job snapshot if `--remote-job <FILE>` is given.
 5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 4 runs in its own directory.
+
+`--preset NAME` gives the job and the shell a [secret](credentials.md#secrets-for-one-program). It asks before anything is launched.
 
 ```bash
 kleya launch --name worker \
@@ -343,6 +318,7 @@ Run a versioned, snapshotted job with `kleya node apply HANDLE job.json` (or `kl
 - `script` is a relative path resolved next to the local `job.json` on your workstation and snapshotted before upload. It runs with `bash -e`.
 - Each entry in `commands` is a literal argv array (`1..=256` NUL-free strings, executable first — no shell interpolation).
 - Each step streams stdout and stderr separately and stops on first failure.
+- Never write a secret into a job. `kleya node apply dev job.json --preset npm` gives every step a [stored secret](credentials.md#secrets-for-one-program), after a question.
 
 ## Interactive `exec`, `harness`, and `connect`
 
@@ -359,12 +335,15 @@ kleya node harness dev --pty -- claude
 # Attach and mount a Space, and start the harness in its workspace
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 
+# Give the program a secret that you have stored with `kleya creds store`. It asks first
+kleya node harness dev --pty --preset agent -- claude
+
 # Interactive login shell over PTY
 kleya connect dev
 ```
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly. `node exec` and `node harness` return `77` instead if the program failed after its session [ran out of memory](#memory).
-- A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
+- A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`, and the [secrets](credentials.md#secrets-for-one-program) of `--preset`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
 - If the program does not exist on the Node, the error names it and the directories that were searched: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
@@ -444,7 +423,7 @@ Then start a persistent session on the Node:
 kleya node terminal dev -- claude
 ```
 
-`kleya` prints the session reference (extracted from `{"session_id": "..."}` for `"rex-json"`, or a single line for `"line"`).
+`kleya` prints the session reference (extracted from `{"session_id": "..."}` for `"rex-json"`, or a single line for `"line"`). With `--preset`, the adapter gets the [secrets](credentials.md#secrets-for-one-program) in its environment. A terminal server that it starts keeps them for all later sessions, and one that runs already may not pass them on.
 
 ### Local terminal adapter (`--local-adapter`)
 
@@ -464,7 +443,7 @@ Run:
 kleya node terminal dev --local-adapter desktop.json -- claude
 ```
 
-`kleya` invokes your wrapper with `KLEYA_EXPECTED_ACCOUNT=<scope>` and appends `<kleya-exe> [--provider <p>] --expected-account <scope> node harness --pty <host_id> -- <argv...>`. The wrapper must print one non-empty reference (or `rex-json` payload) on stdout within 30 seconds.
+`kleya` invokes your wrapper with `KLEYA_EXPECTED_ACCOUNT=<scope>` and appends `<kleya-exe> [--provider <p>] --expected-account <scope> node harness --pty [--preset <name[=variable]>]... <host_id> -- <argv...>`. The wrapper must print one non-empty reference (or `rex-json` payload) on stdout within 30 seconds.
 
 ## Resumable BLAKE3 file copy (`kleya node copy`)
 
@@ -504,6 +483,8 @@ kleya node revoke dev
 kleya terminate dev
 kleya terminate dev --yes
 ```
+
+`kleya terminate` ends by naming the [stored secrets](credentials.md#stored-secrets) that the Node had got. They work on until you end them at their issuers.
 
 Commits in a Space are stored too, but stashes [stay on the Node](spaces.md#what-stays-on-a-host) and are lost, and so are tags if the Node is limited to workspaces. If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
 

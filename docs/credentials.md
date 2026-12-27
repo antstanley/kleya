@@ -94,14 +94,17 @@ Both signature halves must verify. Any `kleya-session-v1` signature, bare Ed2551
 
 ## Stored secrets
 
-Many services give you only a token that works until you or they end it: `claude setup-token`, a registry, the key of an MCP server. Store it once on your own machine, and Kleya can give it to the programs in a Space on a Node.
+Many services give you only a token that works until you or they end it: `claude setup-token`, a registry, the key of an MCP server. Store it once on your own machine, and Kleya can give it to a program on a Node.
 
 ```bash
 claude setup-token                            # sign in in the browser and copy the token that it prints
 kleya creds store agent                       # paste it; it is not shown
 kleya creds store npm --variable NPM_TOKEN    # any other secret, under a name that you choose
 
-# Bring them to a Node, for the programs in the Space `work` there. It asks once, valid for 24 hours
+# Give them to one program on a Node. It asks once
+kleya node harness dev --pty --preset agent --preset npm -- claude
+
+# Or bring them to a Node for all programs in the Space `work` there, for 24 hours
 kleya space creds sync work --preset agent --preset npm --node dev
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 
@@ -111,16 +114,43 @@ kleya creds remove npm
 
 - **Type or pipe the value, never put it in the command.** Arguments are in the history of your shell and in the list of processes. In a script, use a pipe: `op read op://dev/npm/token | kleya creds store npm --variable NPM_TOKEN`. A value has 1 to 8,192 printable ASCII characters without spaces.
 - **Names** have 1 to 32 lower-case letters, digits and `-`, a letter first. `agent` is stored as `CLAUDE_CODE_OAUTH_TOKEN`, or as another of its variables with `--variable`. Every other name needs `--variable`. The presets `aws`, `azure`, `cloudflare`, `gcp`, `git` and `github` have sources of their own. Store a permanent token for such a service under another name: `kleya creds store gh-bot --variable GH_TOKEN`.
+- **Which commands.** `kleya node exec`, `harness`, `terminal`, `apply`, `kleya connect` and `kleya launch` take `--preset`, once for each secret or [session preset](#credential-presets-and-allowed-environment-variables). See [Secrets for one program](#secrets-for-one-program).
 - **Another variable for one use:** `--preset npm=NODE_AUTH_TOKEN`.
 - **One login for an agent.** Two secrets for the same variable are refused, and so are two of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`.
-- **All or nothing.** If one secret is missing or refused, none is sent.
+- **All or nothing.** If one secret is missing or refused, none is sent and no program starts.
 - **Where the value is.** On Linux in `~/.config/kleya/creds/secrets/<name>.json` (`0600`), **not encrypted**, so every program that runs as you can read it. On macOS in the Keychain, service `dev.kleya.creds`. macOS can ask before it gives the value to a new version of `kleya`. A Node refuses to store secrets.
 - **How long the copy lives.** `kleya-spaced` wipes it after 24 hours, or after `--ttl-hours` (1 to 168). The secret itself goes on working. If you name an expiring preset in the same command, everything ends with that one.
 - **Not with `--persist-s3`.** Every member of a Space can read what is in the bucket, so a stored secret is refused there.
 
+### Secrets for one program
+
+`--preset` gives a secret to the programs that this command starts, and to no other session:
+
+```text
+$ kleya node exec dev --preset npm=NODE_AUTH_TOKEN -- npm ci
+Programs on the Node can read and keep these secrets, and each works until its issuer ends it:
+  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46
+Send them to node 'dev' (i-0123456789abcdef0) for one program? [y/N]
+```
+
+| Command | Who gets the secret |
+|---|---|
+| `kleya node exec`, `kleya node harness` | The program |
+| `kleya connect` | The shell, and so everything that you start in it |
+| `kleya node apply` | The script and every command of the job |
+| `kleya node terminal` | The [terminal adapter](nodes.md#external-terminals-terminaladapter) on the Node. If it starts a terminal server such as `tmux`, that keeps the secret for all its later sessions. If the server runs already, the program may not get it at all. With `--local-adapter`, the command in the new terminal asks and sends |
+| `kleya launch` | The job of `--remote-job` and the shell of `--connect` |
+
+- **You have to agree at a terminal**, once for each command, whatever the number of stored secrets. Without a terminal nothing is sent, and the exit code is `10`. A session preset such as `github` has a question of its own.
+- **`kleya launch` asks first.** If you decline or a secret is missing, nothing is launched. If a session ends before the Node is ready, the job and the shell are left out, the Node keeps running, and stderr has the commands to go on.
+- **Your secret wins** over a variable of the same name in the machine settings, the job or the credentials of a Space. If it is a login of an agent, the other logins are removed. Start files of a shell on the Node, such as `~/.zshrc`, can still replace it.
+- **A Node with another version of Kleya gets nothing** (exit `74`). Run `kleya node update dev`. With `--space`, the Node also needs a `kleya` of this version, and an older one has to be launched again.
+
 ### What a Node can do with a secret
 
-The programs in the Space inherit the variable, and every other program of the same user on the Node can read it from them. They can store it or send it on. Files in the workspace count too: an `.npmrc` in a repository decides which registry gets your token. Kleya cannot take a secret back. If you do not trust a Node any more, **end the secret at its issuer** and store a new one. `kleya node revoke` and `kleya space revoke` name the secrets that the Node got.
+The program inherits the variable, with everything that it starts, and every other program of the same user on the Node can read it from the running process. That holds for one program as for all programs in a Space, and also for what goes on running after your session has ended. They can store it or send it on. Files in the directory where the program runs count too: an `.npmrc` in a repository decides which registry gets your token. Kleya cannot take a secret back. If you do not trust a Node any more, **end the secret at its issuer** and store a new one. `kleya node revoke`, `kleya space revoke` and `kleya terminate` name the secrets that the Node got.
+
+Kleya puts a value into no command line, log, error message or file on a Node. `kleya-noded` holds it in memory until the program starts, or the last step of a job, and wipes it after a minute if no program asks for it. On Linux no program of the same user can read the memory of `kleyad` and `kleya-noded`, and they write no core dump. macOS has no such protection.
 
 ### Which Nodes got a secret
 
@@ -131,7 +161,7 @@ secret  npm   NPM_TOKEN            8c11d0e2a97b3f46  not approved
 sent    2026-12-26 18:31 UTC  dev  i-0123456789abcdef0  npm  NODE_AUTH_TOKEN  8c11d0e2a97b3f46  asked  copy until 2026-12-27 18:31 UTC
 ```
 
-The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, which this release always does. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
+`one program` in place of `copy until ...` means that a command with `--preset` sent it. The 16 digits are a fingerprint. It says which value was sent, and changes each time you store the secret. `not approved` means that Kleya asks you before each delivery, which this release always does. `kleya creds status npm` shows one secret, also after you have removed it. If a file cannot be used, the rest is printed, and the exit code is `2`.
 
 The list is `~/.config/kleya/creds/deliveries.jsonl`. It contains no values, and Kleya never deletes it.
 

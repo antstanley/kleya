@@ -8,14 +8,14 @@ use super::{
 use std::{os::unix::fs::PermissionsExt as _, time::Instant};
 
 /// No scanner takes it for a real token, and nothing else here contains it.
-const MARKER: &str = "Marker_value.0815";
+pub(super) const MARKER: &str = "Marker_value.0815";
 const SYNC: [&str; 5] = ["space", "creds", "sync", "alpha", "--preset"];
 const TO_NODE: [&str; 2] = ["--node", "studio"];
 const QUESTION: &str = "UTC? [y/N] ";
 
 /// What every part of this process has logged, at every level.
 #[derive(Clone, Default)]
-struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Log(pub(super) Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -28,14 +28,14 @@ impl std::io::Write for Log {
     }
 }
 
-fn holds(bytes: &[u8], text: &str) -> bool {
+pub(super) fn holds(bytes: &[u8], text: &str) -> bool {
     bytes
         .windows(text.len())
         .any(|window| window == text.as_bytes())
 }
 
 /// Files below `dir` that contain `text`.
-fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+pub(super) fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
@@ -50,13 +50,13 @@ fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
 }
 
 /// A Node with the Space attached, and the machine of its owner with a stored secret.
-struct Setting {
-    bench: Bench,
-    node: Node,
+pub(super) struct Setting {
+    pub(super) bench: Bench,
+    pub(super) node: Node,
 }
 
 impl Setting {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let bench = Bench::new().await;
         let node = Node::start(&bench).await;
         node.enroll(&bench.machine).await;
@@ -68,22 +68,22 @@ impl Setting {
         setting
     }
 
-    fn command(&self, args: &[&str]) -> tokio::process::Command {
+    pub(super) fn command(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = self.node.command(&self.bench.machine, args);
         command.env_remove("KLEYA_SESSION_PROVIDER");
         command
     }
 
-    async fn kleya(&self, args: &[&str]) -> Out {
+    pub(super) async fn kleya(&self, args: &[&str]) -> Out {
         super::super::bench::finish(self.command(args).spawn().unwrap()).await
     }
 
-    fn on_terminal(&self, args: &[&str]) -> OnTerminal {
+    pub(super) fn on_terminal(&self, args: &[&str]) -> OnTerminal {
         OnTerminal::start(self.command(args).into_std(), "")
     }
 
     /// Store a secret through a pipe.
-    async fn store(&self, name: &str, variable: &str, value: &str) {
+    pub(super) async fn store(&self, name: &str, variable: &str, value: &str) {
         let (from, mut to) = std::io::pipe().unwrap();
         std::io::Write::write_all(&mut to, value.as_bytes()).unwrap();
         drop(to);
@@ -111,12 +111,12 @@ impl Setting {
         env.get(variable).cloned()
     }
 
-    fn list(&self) -> PathBuf {
+    pub(super) fn list(&self) -> PathBuf {
         let home = self.bench.machine.path(".config/kleya/creds");
         home.join("deliveries.jsonl")
     }
 
-    async fn status(&self, code: i32) -> serde_json::Value {
+    pub(super) async fn status(&self, code: i32) -> serde_json::Value {
         let out = self.kleya(&["creds", "status", "--json"]).await.exits(code);
         let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
         json["data"].clone()
@@ -365,7 +365,7 @@ async fn both_revocations_name_what_the_node_got() {
 }
 
 /// Longest time from an interrupt to the end of the command, on a machine with much to do.
-const INTERRUPT_MAX: Duration = Duration::from_secs(5);
+pub(super) const INTERRUPT_MAX: Duration = Duration::from_secs(5);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupt_ends_the_wait_for_a_provider_and_its_programs() {
@@ -406,7 +406,7 @@ async fn an_interrupt_ends_the_wait_for_a_provider_and_its_programs() {
     setting.node.end().await;
 }
 
-async fn wait_until(is_so: impl Fn() -> bool) {
+pub(super) async fn wait_until(is_so: impl Fn() -> bool) {
     let begun = Instant::now();
     while !is_so() {
         assert!(begun.elapsed() < PATIENCE);

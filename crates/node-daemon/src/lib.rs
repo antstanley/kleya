@@ -11,6 +11,7 @@
 pub mod bus;
 pub mod codec;
 pub mod copy;
+pub mod credentials;
 pub mod groups;
 pub mod process;
 pub mod programs;

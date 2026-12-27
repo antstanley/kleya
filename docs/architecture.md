@@ -84,7 +84,7 @@ Kleya uses defense-in-depth post-quantum hybrids paired with classical primitive
 ### Credential isolation
 
 - **Provisioning credentials** stay strictly inside `kleya-node-<provider>` (for example `kleya-node-aws`).
-- **Operator session grants** are unlocked and interactively approved exclusively in the foreground `kleya` CLI (`kleya space creds sync`), never consulting provisioning profiles, and delivered in memory to `kleya-spaced`.
+- **Operator session grants** are unlocked and interactively approved exclusively in the foreground `kleya` CLI (`kleya space creds sync`, or `--preset` of a command that starts a program), never consulting provisioning profiles, and delivered in memory to `kleya-spaced`, or to `kleya-noded` for the programs of that one command.
 - **Workstation & Node daemons** (`kleyad`, `kleya-noded`, `kleya-spaced`) never unlock operator keychains directly.
 - **Zero SSH:** Cloud Node bootstrap masks all SSH units (`ssh.service`, `sshd.service`, and sockets), verifies port 22 has no listener via `/usr/local/libexec/kleya-check-ssh`, and attaches a zero-ingress `kleya-service` security group.
 
