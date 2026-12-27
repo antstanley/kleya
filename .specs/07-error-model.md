@@ -18,7 +18,7 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 |---|---|---|
 | 0 | None | Dispatch returned successfully |
 | 1 | `UserDataTooLarge` | Input or bootstrap payload exceeded a bound |
-| 2 | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` | Configuration, flag, document, Library, or disabled-capability validation failed, or a Node refused a Library |
+| 2 | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` | Configuration, flag, document, Library, or disabled-capability validation failed, a Node refused a Library, or the name for a new Node is taken |
 | 3 | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Requested Node or resource absent |
 | 4 | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | 6 | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `Running` within the wait budget |

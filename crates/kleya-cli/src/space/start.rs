@@ -1,7 +1,10 @@
 //! Starts the daemon of a Space on this host, and says why if it cannot be started.
 
-use super::{find_trusted_spaced, send_local_space_ipc};
-use crate::bus::{is_invalid_reply, resolve_runtime_paths, KleyadBus};
+use super::{find_trusted_spaced, map_space_err, send_local_space_ipc};
+use crate::{
+    bus::{is_invalid_reply, resolve_runtime_paths, KleyadBus},
+    output,
+};
 use kleya_core::{
     limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX},
     Error, ParsedConfig, Result,
@@ -29,6 +32,10 @@ use tokio_util::sync::CancellationToken;
 /// Limit on the start of a daemon, with the wait for one that still ends.
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
+/// Limit on the wait for an unmount that is under way. Before it ends, it stores what was edited.
+const SPACED_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause between two questions to a daemon that is stopping.
+const SPACED_STOP_POLL: Duration = Duration::from_millis(100);
 /// Pause before the next daemon is started while another one has the lock of the Space.
 const SPACED_LOCKED_PAUSE: Duration = Duration::from_millis(200);
 /// Limit on reading the rest of what a daemon that has ended wrote.
@@ -38,6 +45,9 @@ const SPACED_STDERR_BYTES_MAX: usize = 16 * 1024;
 
 const _: () = assert!(SPACED_AUTOSTART_POLL.as_millis() < SPACED_LOCKED_PAUSE.as_millis());
 const _: () = assert!(SPACED_LOCKED_PAUSE.as_millis() < SPACED_AUTOSTART_TIMEOUT.as_millis());
+
+const _: () = assert!(SPACED_AUTOSTART_TIMEOUT.as_millis() < SPACED_STOP_TIMEOUT.as_millis());
+const _: () = assert!(SPACED_STOP_POLL.as_millis() < SPACED_STOP_TIMEOUT.as_millis());
 
 /// How the daemon begins the line that says why it ends.
 const REASON_PREFIX: &str = "kleya-spaced: ";
@@ -66,6 +76,90 @@ fn serve_command(spaced: &Path, name: &str, run_dir: &Path, has_arenas: bool) ->
         command.env(MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX.to_string());
     }
     command
+}
+
+/// Whether nothing listens on a socket.
+pub(super) fn is_absent(err: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionRefused, NotFound};
+    matches!(err.kind(), NotFound | ConnectionRefused)
+}
+
+/// The wait for an unmount that somebody else has begun.
+pub(super) struct Unmounting<'a> {
+    space: &'a str,
+    /// Set by the first pause.
+    deadline: Option<Instant>,
+}
+
+impl<'a> Unmounting<'a> {
+    pub(super) const fn new(space: &'a str) -> Self {
+        Self {
+            space,
+            deadline: None,
+        }
+    }
+
+    /// Pause before the next question to a daemon that is stopping, or fail after
+    /// [`SPACED_STOP_TIMEOUT`].
+    pub(super) async fn pause(&mut self) -> Result<()> {
+        let space = self.space;
+        let deadline = *self.deadline.get_or_insert_with(|| {
+            output::hint(format_args!(
+                "space '{space}' is being unmounted; waiting for the end of that"
+            ));
+            Instant::now() + SPACED_STOP_TIMEOUT
+        });
+        if Instant::now() + SPACED_STOP_POLL >= deadline {
+            let limit = SPACED_STOP_TIMEOUT.as_secs();
+            return Err(Error::Io(io::Error::other(format!(
+                "the unmount of space '{space}' that is under way did not end within {limit}s; \
+                 repeat the command when it has"
+            ))));
+        }
+        tokio::time::sleep(SPACED_STOP_POLL).await;
+        Ok(())
+    }
+
+    /// [`Self::pause`] until the user interrupts, which is [`Error::UserAborted`].
+    pub(super) async fn pause_unless(&mut self, cancel: &CancellationToken) -> Result<()> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::UserAborted),
+            paused = self.pause() => paused,
+        }
+    }
+}
+
+/// The answer of the daemon of a Space to `request`. A daemon is started if none runs, and one
+/// that is stopping is waited for.
+pub(super) async fn ask_or_start(
+    cfg: &ParsedConfig,
+    name: &str,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    let asked = async {
+        let mut unmounting = Unmounting::new(name);
+        loop {
+            let answer = match send_local_space_ipc(name, request).await {
+                Err(err) if !is_invalid_reply(&err) => {
+                    // A wrong request is found before a program is started for it.
+                    request.validate().map_err(map_space_err)?;
+                    start_local_space(cfg, name, request, cancel).await?
+                }
+                answered => answered?,
+            };
+            if !answer.is_stopping() {
+                return Ok(answer);
+            }
+            unmounting.pause().await?;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::UserAborted),
+        answer = asked => answer,
+    }
 }
 
 /// Start the daemon of a Space, and return its first answer to `request`.
@@ -334,6 +428,27 @@ mod tests {
         let silent = first_answer("work", || shell("kill -9 $$"), unanswered).await;
         let text = silent.unwrap_err().to_string();
         assert!(text.contains("without a reason (signal: 9"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmount_is_waited_for_until_the_limit() {
+        let begun = Instant::now();
+        let mut unmounting = Unmounting::new("work");
+        let failed = loop {
+            if let Err(failed) = unmounting.pause().await {
+                break failed.to_string();
+            }
+        };
+        let took = begun.elapsed();
+        assert!(took <= SPACED_STOP_TIMEOUT, "{took:?}");
+        assert!(took + 2 * SPACED_STOP_POLL >= SPACED_STOP_TIMEOUT);
+        for part in [
+            "unmount of space 'work'",
+            "within 30s",
+            "repeat the command",
+        ] {
+            assert!(failed.contains(part), "{failed}");
+        }
     }
 
     #[tokio::test]

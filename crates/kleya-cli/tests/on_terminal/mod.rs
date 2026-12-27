@@ -1,5 +1,6 @@
 //! Runs a command on a pseudo-terminal, for the tests of its questions.
 
+use crate::own_config::without_config;
 use nix::{
     sys::signal::{kill, Signal},
     unistd::Pid,
@@ -72,8 +73,9 @@ impl OnTerminal {
         }
     }
 
+    /// What is shown, apart from the configuration file of the test.
     pub fn screen(&self) -> String {
-        self.screen.lock().unwrap().clone()
+        without_config(&self.screen.lock().unwrap())
     }
 
     pub async fn wait_for(&self, text: &str) {

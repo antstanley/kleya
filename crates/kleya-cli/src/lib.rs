@@ -9,6 +9,7 @@
 
 pub mod bindings;
 pub mod bus;
+mod caller;
 pub mod cap;
 pub mod clap_args;
 pub mod config_loader;
@@ -26,6 +27,7 @@ pub mod memory;
 mod missing_nodes;
 pub mod node;
 mod node_control;
+mod node_names;
 pub mod node_revoke;
 mod node_secrets;
 mod node_session;

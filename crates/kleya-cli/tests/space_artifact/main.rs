@@ -23,7 +23,10 @@ use nfs_client::{
     volume::{Volume, VOLUME_BYTES},
 };
 use rustix::process::{kill_process, Pid, Signal};
-use space_core::model::{SpaceId, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName};
+use space_core::{
+    artifacts::STAGED_ARTIFACT_PREFIX,
+    model::{SpaceId, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName},
+};
 use space_nfs::{mount_space, MountRequest, NfsEndpoint, NfsServer, NfsServerHandle, SpaceVfs};
 use std::{
     fs::{self, File},
@@ -202,7 +205,7 @@ impl Host {
     /// Wait until a publish writes to a file of its own. By then it handles signals.
     async fn publish_begins(&self) {
         let started = Instant::now();
-        let is_staged = |name: &String| name.starts_with(".kleya-publish-");
+        let is_staged = |name: &String| name.starts_with(STAGED_ARTIFACT_PREFIX);
         while !self.names("artifacts").await.iter().any(is_staged) {
             assert!(started.elapsed() < START_LIMIT, "it does not begin");
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -11,7 +11,8 @@ use crate::{
     limits::{
         ANNOUNCE_TIMEOUT, BUS_RECONNECT_MAX, BUS_RECONNECT_MIN, FETCH_TIMEOUT, HANDSHAKE_TIMEOUT,
         INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, LAST_ANNOUNCEMENTS_TIMEOUT,
-        OUTBOUND_PEERS_MAX, REGISTRATION_END_TIMEOUT, SNAPSHOT_PEER_REST,
+        OUTBOUND_PEERS_MAX, REGISTRATION_AGAIN_TIMEOUT, REGISTRATION_END_TIMEOUT,
+        REGISTRATION_POLL, SNAPSHOT_PEER_REST,
     },
     packlets::lock,
     wire::{
@@ -380,12 +381,42 @@ impl Mesh {
             }
             self.close_refused(self.clock.now_unix()).await;
         }
-        self.route_key.send_if_modified(|current| {
-            let changed = *current != key;
-            *current = key;
-            changed
-        });
+        if detaching {
+            self.route_key.send_replace(key);
+        } else {
+            self.register_as(key).await;
+        }
         Ok(())
+    }
+
+    /// Have the registration loop register under `key`, and wait until it has.
+    ///
+    /// `kleyad` does not list the Space from the end of one registration to the next. A `kleya`
+    /// that asked then would hear that the Space is not attached, and sign a new grant for it.
+    /// Nobody waits for a `kleyad` that did not list the Space before either.
+    async fn register_as(&self, key: [u8; 32]) {
+        let was_registered = self.is_registered();
+        let is_changed = self.route_key.send_if_modified(|current| {
+            let is_changed = *current != key;
+            *current = key;
+            is_changed
+        });
+        if !is_changed || !was_registered {
+            return;
+        }
+        let registered = async {
+            while !self.is_registered() {
+                tokio::time::sleep(REGISTRATION_POLL).await;
+            }
+        };
+        tokio::select! {
+            () = self.leaving.cancelled() => {}
+            waited = timeout(REGISTRATION_AGAIN_TIMEOUT, registered) => {
+                if waited.is_err() {
+                    debug!("kleyad does not list the Space again yet");
+                }
+            }
+        }
     }
 
     /// Explicitly disconnect peers and send `UnregisterCapability` to `kleyad.sock` on unmount.
@@ -1193,6 +1224,62 @@ mod tests {
         assert_eq!(mesh.announce(&heads("d", 1)).await.unwrap(), 0);
         assert!(began.elapsed() < ANNOUNCE_TIMEOUT);
         assert!(lock(&mesh.inbound).is_empty());
+    }
+
+    /// `kleyad` takes `pauses` to answer the registrations, one after another, and then no more.
+    fn registering(pauses: &'static [Duration]) -> (tempfile::TempDir, Arc<Mesh>) {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        kleya_ipc::ensure_private_dir(&run_dir).unwrap();
+        let sockets = KleyadSockets::in_run_dir(&run_dir);
+        let listener = PrivateUnixListener::bind(sockets.control.clone()).unwrap();
+        tokio::spawn(async move {
+            let mut clients = Vec::new();
+            for pause in pauses {
+                let mut stream = listener.accept().await;
+                let _: kleya_ipc::BusHello = read_frame(&mut stream).await.unwrap();
+                let _: kleya_ipc::BusRequest = read_frame(&mut stream).await.unwrap();
+                tokio::time::sleep(*pause).await;
+                let answer = BusResponse::Ok;
+                kleya_ipc::write_frame(&mut stream, &answer).await.unwrap();
+                clients.push(stream);
+            }
+            std::future::pending::<()>().await;
+        });
+        let mesh = Mesh::new(
+            sockets,
+            SpaceName::new("alpha").unwrap(),
+            dir.path().join("alpha.sock"),
+            Arc::new(ContentStore::new()),
+            Arc::new(FakeClock::new(1)),
+        );
+        (dir, mesh.unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_attach_waits_until_kleyad_lists_the_space_under_its_route_key() {
+        const SLOW: Duration = Duration::from_millis(300);
+        let (_dir, mesh) = registering(&[Duration::ZERO, SLOW]);
+        // Without a registration there is nothing to wait for.
+        mesh.register_as([1; 32]).await;
+        assert!(!mesh.is_registered());
+        let cancel = CancellationToken::new();
+        let registration = mesh.spawn_registration(cancel.clone());
+        while !mesh.is_registered() {
+            tokio::time::sleep(REGISTRATION_POLL).await;
+        }
+        mesh.register_as([2; 32]).await;
+        assert!(mesh.is_registered(), "kleyad does not list the Space");
+        assert_eq!(mesh.registration_count(), 2);
+
+        // This time it gives no answer.
+        let began = Instant::now();
+        mesh.register_as([3; 32]).await;
+        assert!(!mesh.is_registered());
+        assert!(began.elapsed() >= REGISTRATION_AGAIN_TIMEOUT);
+        assert!(began.elapsed() < 2 * REGISTRATION_AGAIN_TIMEOUT);
+        cancel.cancel();
+        registration.await.unwrap();
     }
 
     #[tokio::test]

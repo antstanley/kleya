@@ -14,10 +14,12 @@ workspace = true
 async-trait = { workspace = true }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio"] }
 aws-credential-types = "1"
+aws-runtime = { version = "1", default-features = false }
 aws-sdk-s3 = "1"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 aws-types = "1"
+kleya-core = { path = "../kleya-core" }
 space-core = { path = "../space-core" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
@@ -25,5 +27,7 @@ tracing = { workspace = true }
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+aws-config = { version = "1", default-features = false, features = ["default-https-client", "sso"] }
 serde_json = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

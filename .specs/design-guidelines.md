@@ -33,6 +33,7 @@ The rules below consolidate terminal conventions. The evidence section distingui
 | Discover | Keep the command tree navigable through keyboard help and completions. Explain unfamiliar verbs in place. |
 | Launch | Distinguish a running Node from `kleya/core/1` enrollment and `kleya-noded` readiness. A provider `running` state alone proves neither readiness condition. Say what a wait of more than a few seconds is for when it begins, when the reason changes, and at least once a minute. |
 | Inspect | Keep the column order stable. Zero resources yield zero rows. JSON retains an empty items array. |
+| Propose a command | A command that a message proposes for this host begins with the `--config`, `--profile` and `--region` of the caller, so that it sees the same (`Kleya` in `caller.rs`). One for another machine or on a Node has none of them. |
 | Automate | Reserve stdout for results and generated scripts. Route diagnostics to stderr. A JSON result must parse as one document. |
 | Confirm | Include verb and exact target before the default-negative prompt. Flush before reading. Only an explicit affirmative or the documented bypass authorizes the command. A question asked after the command has begun to act states its time limit and lapses to no. |
 | Recover | Identify the failed operation and available handle. Keep private key contents and credentials out of diagnostics. |

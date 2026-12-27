@@ -3,7 +3,7 @@
 //! What the project and the user have set themselves stays in force: `09-host-files.md` has the
 //! rules. When in doubt, a tool gets no settings and works as it does without Kleya.
 
-use crate::output;
+use crate::{caller::Kleya, output};
 use nix::sys::statvfs::statvfs;
 use space_core::{
     limits::{DISK_RESERVE_BYTES_MAX, DISK_RESERVE_PERCENT},
@@ -225,7 +225,7 @@ fn low_disk(dir: &str, space: &SpaceName, free: u64, total: u64) -> Option<Strin
     (free < reserve).then(|| {
         format!(
             "the disk of '{dir}' has {} MiB free, less than the {} MiB that should be; to delete \
-             the packages and build files outside the mount: kleya space scratch clean {space} \
+             the packages and build files outside the mount: {Kleya} space scratch clean {space} \
              --host-files",
             free / MIB,
             reserve / MIB

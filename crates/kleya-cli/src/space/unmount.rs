@@ -1,15 +1,18 @@
 //! `kleya space unmount`, and what an unmounted Space has left on its host.
 
 use super::{
-    confirm_on_terminal,
+    ask_local_space, confirm_on_terminal,
     host_files::left_note,
     local_copy::left_copy,
     map_space_ipc_error,
     place::{explain, hint_counting, may_have_store, missing_place},
-    send_local_space_ipc, start_local_space, unless_interrupted,
+    send_local_space_ipc,
+    start::start_local_space,
+    unless_interrupted,
 };
 use crate::{
     bus::{ask_space, is_invalid_reply},
+    caller::Kleya,
     output,
 };
 use kleya_core::{Error, ParsedConfig, Result};
@@ -159,7 +162,7 @@ fn hint_left_copy(space: &SpaceName, copy: &LocalCopyRecord) {
     ));
     output::hint(format_args!(
         "attach the Space as a local copy again to go on with them, or save what you need of them \
-         and delete them and the local store with `kleya space unmount {space} --discard`"
+         and delete them and the local store with `{Kleya} space unmount {space} --discard`"
     ));
 }
 
@@ -176,7 +179,7 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
             "the local store of space '{space}' is kept: {kept}"
         ));
         output::hint(format_args!(
-            "mount the Space again to go on with it, or delete it with `kleya space unmount \
+            "mount the Space again to go on with it, or delete it with `{Kleya} space unmount \
              {space} --discard`"
         ));
         let areas = kept
@@ -189,7 +192,7 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
         {
             output::hint(format_args!(
                 "it is kept for as long as it has a quarantine; while the Space is mounted, \
-                 `kleya space quarantine list {space}` shows them"
+                 `{Kleya} space quarantine list {space}` shows them"
             ));
         }
     }
@@ -263,9 +266,10 @@ pub(super) async fn run_discard(
     yes: bool,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+    let status = ask_local_space(space, &STATUS, cancel).await;
     let is_running = match &status {
         Ok(_) => true,
+        Err(Error::UserAborted) => return Err(Error::UserAborted),
         Err(err) => is_invalid_reply(err),
     };
     if !is_running && !may_have_left(space)? {

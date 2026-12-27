@@ -6,7 +6,7 @@ use super::{
     access::INTERRUPTED, check_has_files, map_space_err, map_space_ipc_error, mounted_space_root,
     send_local_space_ipc,
 };
-use crate::{clap_args::SpaceArtifactCommand, envelope::print_json_list, output};
+use crate::{caller::Kleya, clap_args::SpaceArtifactCommand, envelope::print_json_list, output};
 use inside::Root;
 use kleya_core::{
     limits::{ARTIFACT_INTERRUPT_SECONDS_MAX, ARTIFACT_UNSTORED_BYTES_MAX, STREAM_COPY_BUF_BYTES},
@@ -44,7 +44,7 @@ pub(super) async fn run(action: SpaceArtifactCommand, cancel: &CancellationToken
         SpaceArtifactCommand::Publish { name, file, key } => {
             let key = key.map_or_else(|| name_of(&file), Ok)?;
             validate_new_artifact_key(&key).map_err(map_space_err)?;
-            let artifacts = mounted_space_root(&name).await?.join(ARTIFACTS_DIR);
+            let artifacts = mounted_space_root(&name, cancel).await?.join(ARTIFACTS_DIR);
             let done = format!("published {ARTIFACTS_DIR}/{key}");
             in_thread(cancel, INTERRUPT_LIMIT, done, move |cancel| {
                 publish(&artifacts, &file, &key, cancel)
@@ -52,7 +52,7 @@ pub(super) async fn run(action: SpaceArtifactCommand, cancel: &CancellationToken
             .await
         }
         SpaceArtifactCommand::List { name, json } => {
-            check_has_files(&name).await?;
+            check_has_files(&name, cancel).await?;
             let files = tokio::select! {
                 files = list(&name) => files?,
                 () = cancel.cancelled() => return Ok(INTERRUPTED),
@@ -62,7 +62,7 @@ pub(super) async fn run(action: SpaceArtifactCommand, cancel: &CancellationToken
         }
         SpaceArtifactCommand::Get { name, key, dest } => {
             validate_artifact_key(&key).map_err(map_space_err)?;
-            let artifacts = mounted_space_root(&name).await?.join(ARTIFACTS_DIR);
+            let artifacts = mounted_space_root(&name, cancel).await?.join(ARTIFACTS_DIR);
             let done = format!("fetched {ARTIFACTS_DIR}/{key} -> {}", dest.display());
             // Nothing has to be removed there, and nobody may ever read from a pipe.
             let limit = if is_stream(&dest) {
@@ -453,7 +453,7 @@ fn show(space: &str, files: &[ArtifactEntry], json: bool) -> Result<()> {
         };
         output::hint(format_args!(
             "'{ARTIFACTS_DIR}/{}' {more} not published, because a program wrote to that path \
-             directly; use: kleya space artifact publish {space} <FILE> --key <KEY>",
+             directly; use: {Kleya} space artifact publish {space} <FILE> --key <KEY>",
             first.key
         ));
     }

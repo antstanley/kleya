@@ -4,11 +4,15 @@
 //! rest of a change of the access record is as in [`super::access`].
 
 use super::{
-    access::{confirm, interrupted, Attempt, Change, Command, Nodes, PublishOptions, Recovered},
+    access::{
+        confirm, interrupted, open_owner, Attempt, Change, Command, Nodes, PublishOptions,
+        Recovered,
+    },
     map_space_err,
-    owner::{overtaken, unexpected, Owner, Query},
+    owner::{overtaken, unexpected, Query},
     utc,
 };
+use crate::caller::Kleya;
 use crate::output;
 use kleya_core::{Error, ParsedConfig, Result};
 use space_core::{
@@ -124,7 +128,9 @@ pub(super) async fn run_lost_record(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     options.validate()?;
-    let owner = Owner::open(cfg, name)?;
+    let Some(owner) = open_owner(cfg, name, cancel).await? else {
+        return Ok(interrupted());
+    };
     let mut recovery = Recovery {
         command: Command::recovery(cfg, owner, Nodes::load()?),
         name,
@@ -383,13 +389,13 @@ impl Recovery<'_> {
             "no lost key generation of Space '{}' was found; nothing changed",
             self.name
         ))?;
-        output::hint(
+        output::hint(format_args!(
             "An access record can be lost without a trace if nothing was stored after it. If a \
-             host should not have access, run `kleya space revoke --member` for it.",
-        );
+             host should not have access, run `{Kleya} space revoke --member` for it."
+        ));
         for lease in &reading.leases {
             output::hint(format_args!(
-                "a member without access holds workspace '{}'; run `kleya space rotate-keys`, \
+                "a member without access holds workspace '{}'; run `{Kleya} space rotate-keys`, \
                  which releases it",
                 lease.workspace
             ));

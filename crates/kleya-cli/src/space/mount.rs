@@ -73,7 +73,7 @@ pub(super) async fn run(
         Compared::OnlyRenews => (None, true),
         Compared::Refused(code) => return Ok(code),
     };
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     // The daemon has another working directory. It creates the mountpoint itself, because only it
     // can tell whether an earlier mount there still has a server.
     let absolute = std::path::absolute(&mountpoint)?;
@@ -87,7 +87,7 @@ pub(super) async fn run(
         ))?;
     }
     // Before the wait for a copy, which can be interrupted: all of this has happened already.
-    let now = status::after_mount(&space).await;
+    let now = status::after_mount(&space, cancel).await;
     if let Some(chosen) = chosen {
         place::report_attached(&space, &setting, &chosen, now.store_dir.as_deref());
     }
