@@ -43,7 +43,10 @@ LITERAL_HEADERS = {
 }
 ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
 WAIT_SECONDS = 45
-LOGIN_NEEDED = "not checked, lists its skills only after a login"
+LOGIN_NEEDED = "not checked, needs a login"
+# Harnesses that show a point only after a login.
+LOGIN_SKILLS = ("antigravity", "kiro")
+LOGIN_SERVERS = ("kiro",)
 # Settings that a user had before, with comments and layout that must survive.
 SETTINGS = {
     "codex": (".codex/config.toml", "# mine\nhide_agent_reasoning = true  # keep\n\n[tui]\n# x\n"),
@@ -53,6 +56,7 @@ SETTINGS = {
     "opencode-2": (".config/opencode/opencode.jsonc",
                    '{\n    // mine\n    "share": "disabled", /* keep */\n}\n'),
     "antigravity": (".gemini/config/mcp_config.json", '{\n   "mcpServers": {}\n}\n'),
+    "kiro": (".kiro/settings/mcp.json", '{\n   "mcpServers": {}\n}\n'),
     # OMP ignores a file with comments.
     "omp": (".omp/agent/mcp.json", '{\n   "disabledServers": ["mine"],\n   "mcpServers": {}\n}\n'),
 }
@@ -96,7 +100,7 @@ cwd = "my work"
 url = "http://127.0.0.1:{port}/credential"
 headers = {{ X-Check-Literal = "literal", X-Check-Key = {token} }}
 bearer = {token}
-harnesses = ["claude-code", "codex", "opencode", "grok", "omp"]
+harnesses = ["claude-code", "codex", "opencode", "grok", "kiro", "omp"]
 
 [mcp.check-literal]
 url = "http://127.0.0.1:{port}/literal"
@@ -143,6 +147,7 @@ class Run:
         self.project.mkdir()
         self.log = self.root / "servers.jsonl"
         self.output = self.root / "output.txt"
+        self.extra = {}  # Points that only this harness has.
         self.http = server.http_server(self.log)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         write_library(self.root / "library", self.log, self.http.server_address[1])
@@ -289,6 +294,15 @@ def antigravity(run):
     return run.call("-p", "hello", "--print-timeout", "20s")
 
 
+def kiro(run):
+    """Only the list of servers works without a login. It shows that Kiro reads the file."""
+    text = run.call("mcp", "list", "global")
+    names = ("check-stdio", "check-http", "check-literal", "check-plugin")
+    missing = [name for name in names if name not in text]
+    run.extra["configuration is read"] = f"not seen: {', '.join(missing)}" if missing else "ok"
+    return []
+
+
 def omp(run):
     # A list of the resources waits for every configured server. It needs no model.
     run.call("read", "mcp://")
@@ -306,6 +320,7 @@ HARNESSES = {
     "opencode-2": opencode_2,
     "grok": grok,
     "antigravity": antigravity,
+    "kiro": kiro,
     "omp": omp,
 }
 
@@ -336,7 +351,7 @@ def verify(run, skills):
     def outcome(server, expected):
         found = [r for r in records if r["server"] == server]
         if not found:
-            return "not seen"
+            return LOGIN_NEEDED if run.name in LOGIN_SERVERS else "not seen"
         wrong = [r for r in found if any(r[key] != value for key, value in expected.items())]
         return f"FAIL {json.dumps(wrong[0])}" if wrong else "ok"
 
@@ -363,7 +378,8 @@ def verify(run, skills):
         }})
     for skill in ("check-skill", "plugin-skill"):
         found = "ok" if skill in skills else "not seen"
-        results[f"skill {skill}"] = LOGIN_NEEDED if run.name == "antigravity" else found
+        results[f"skill {skill}"] = LOGIN_NEEDED if run.name in LOGIN_SKILLS else found
+    results.update(run.extra)
     results["settings after detach"] = detach(run)
     leaked = [str(p) for p in run.root.rglob("pwned")]
     results["no value ran as shell text"] = f"FAIL {leaked}" if leaked else "ok"

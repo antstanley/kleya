@@ -29,7 +29,7 @@ fn everything() -> Library {
                 "url": "https://mcp.example.com/docs",
                 "headers": { "X-Tenant": "public", "X-Api-Key": credential("docs") },
                 "bearer": credential("docs"),
-                "harnesses": ["claude-code", "codex", "opencode", "grok", "omp"],
+                "harnesses": ["claude-code", "codex", "opencode", "grok", "kiro", "omp"],
             },
             "issues": {
                 "command": "npx",
@@ -262,7 +262,7 @@ fn check_names_the_places_that_the_adapters_write() {
 #[test]
 fn a_harness_that_is_not_named_gets_nothing() {
     let skill = tree(&[("SKILL.md", "---\nname: a\ndescription: d\n---\n")]);
-    for (harness, count) in [("codex", 1), ("claude-code", 2)] {
+    for (harness, count) in [("codex", 1), ("claude-code", 2), ("kiro", 2)] {
         let manifest = serde_json::json!({
             "version": 1,
             "name": "team",
@@ -297,6 +297,81 @@ fn antigravity_refuses_a_credential_by_itself() {
     assert!(table(BTreeMap::from([("B".to_owned(), variable)])).is_err());
 }
 
+/// Replace `${NAME}` once in every string, as Kiro does, and leave the names that are not set.
+fn resolve_for_kiro(value: &Value, environment: &[(&str, &str)]) -> Value {
+    match value {
+        Value::String(text) => {
+            let mut parts = text.split("${");
+            let mut resolved = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                let (name, rest) = part.split_once('}').unwrap();
+                match environment.iter().find(|(key, _)| *key == name) {
+                    Some((_, value)) => resolved += value,
+                    None => resolved += &format!("${{{name}}}"),
+                }
+                resolved += rest;
+            }
+            Value::String(resolved)
+        }
+        Value::Array(all) => all
+            .iter()
+            .map(|v| resolve_for_kiro(v, environment))
+            .collect(),
+        Value::Object(all) => {
+            let all = all.iter();
+            all.map(|(key, v)| (key.clone(), resolve_for_kiro(v, environment)))
+                .collect()
+        }
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn kiro_gets_each_value_as_it_is() {
+    let argument = "a 'b' \"c\" $(touch pwned) `touch pwned` $1 *";
+    let manifest = serde_json::json!({
+        "version": 1, "name": "team", "harnesses": ["kiro"], "mcp": {
+            "a": {
+                "command": "sh",
+                "args": ["-c", "printf '%s|' \"$(printenv TOKEN)\" \"$@\"", "sh", argument],
+                "env": { "TOKEN": credential("a"), "NAME": "HOME", "EMPTY": "" },
+            },
+            "b": {
+                "url": "https://b",
+                "headers": { "X-A": "!id", "X-B": "", "X-Key": credential("a") },
+                "bearer": credential("a"),
+            },
+        },
+    });
+    let manifest: LibraryManifest = serde_json::from_value(manifest).unwrap();
+    let (library, _) = assemble(&manifest, LibrarySources::default()).unwrap();
+    let rendered = render(&library, &NodePaths::new("/h", "/s").unwrap()).unwrap();
+    assert_eq!(rendered.tables.len(), 1);
+    let table = &rendered.tables[0];
+    assert!(!table.is_strict_json);
+    let [stdio, http] = ["a", "b"].map(|n| &table.entries[&LibraryServerName::new(n).unwrap()]);
+
+    // The text of another variable in a secret is not replaced again.
+    let secret = "a 'b' \"c\" $(touch pwned) ${KLEYA_MCP_A__TOKEN} !id";
+    let environment = [
+        ("KLEYA_MCP_A__TOKEN", secret),
+        ("KLEYA_MCP_B__X_KEY", secret),
+        ("KLEYA_MCP_B__AUTHORIZATION", "Bearer x"),
+    ];
+    let resolved = resolve_for_kiro(stdio, &environment);
+    assert_eq!(&resolved, stdio, "Kiro replaces nothing in the launcher");
+    assert_eq!(launch(stdio, &environment), format!("{secret}|{argument}|"));
+    let env = serde_json::json!({ "NAME": "HOME", "EMPTY": "" });
+    assert_eq!(stdio["env"], env);
+    let headers = serde_json::json!({
+        "X-A": "!id", "X-B": "", "X-Key": secret, "Authorization": "Bearer x",
+    });
+    assert_eq!(resolve_for_kiro(http, &environment)["headers"], headers);
+    // Without a value, Kiro sends the name, which is no secret.
+    assert_eq!(resolve_for_kiro(http, &[]), *http);
+    assert_eq!(http["headers"]["X-Key"], "${KLEYA_MCP_B__X_KEY}");
+}
+
 #[test]
 fn directories_of_the_node_are_absolute_and_literal() {
     NodePaths::new("/home/my dev", "/s").unwrap();
@@ -321,6 +396,7 @@ fn files_are_grouped_by_what_a_person_knows_them_as() {
     for (path, directory) in [
         (".agents/skills/review/SKILL.md", ".agents/skills/review"),
         (".claude/skills/a/b/c/d", ".claude/skills/a"),
+        (".kiro/skills/a/SKILL.md", ".kiro/skills/a"),
         (".codex/config.toml", ".codex/config.toml"),
         (".omp/agent/mcp.json", ".omp/agent/mcp.json"),
     ] {
@@ -330,6 +406,7 @@ fn files_are_grouped_by_what_a_person_knows_them_as() {
     assert_eq!(names, opencode::FILES);
     assert_eq!(config_names(".codex/config.toml"), Some(codex::FILES));
     assert_eq!(config_names(".omp/agent/mcp.json"), Some(omp::FILES));
+    assert_eq!(config_names(".kiro/settings/mcp.json"), Some(kiro::FILES));
     assert_eq!(config_names(".config/opencode"), None);
     assert!(names.iter().all(|name| rival_keys(name) == Some(&["mcp"])));
     assert_eq!(rival_keys(".codex/config.toml"), None);
@@ -521,6 +598,7 @@ fn only_the_variables_of_a_harness_move_its_directory() {
         "PI_PROFILE",
     ];
     assert_eq!(of(HarnessId::Omp), omp);
+    assert_eq!(of(HarnessId::Kiro), ["KIRO_HOME"]);
     let all: Vec<_> = HarnessId::ALL.into_iter().flat_map(of).collect();
     assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len());
 }

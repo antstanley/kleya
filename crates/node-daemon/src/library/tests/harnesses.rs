@@ -2,8 +2,9 @@
 
 use super::*;
 
-/// Harnesses that the release before OMP knew.
+/// Harnesses that the release before Kiro and OMP knew.
 const BEFORE: [&str; 5] = ["antigravity", "claude-code", "codex", "grok", "opencode"];
+const KIRO: &str = ".kiro/settings/mcp.json";
 const TEXT: &str =
     "{\n  \"theme\": 1,\n  \"mcpServers\": { \"mine\": { \"command\": \"a\" } }\n}\n";
 const ENTRY: &str = ".omp/agent/mcp.json#mcpServers.docs";
@@ -110,6 +111,41 @@ fn a_comment_that_comes_later_stops_only_an_attach() {
 }
 
 #[test]
+fn kiro_keeps_the_comments_and_skills_of_the_user() {
+    let library = docs_for(json!(["kiro"]));
+    let text = "{
+  // mine
+  \"mcpServers\": {
+    \"mine\": { \"command\": \"a\", },
+  },
+}
+";
+    let node = Node::new();
+    node.write(KIRO, text);
+    node.write(".kiro/skills/mine/SKILL.md", "mine");
+    node.attach(&library);
+    let attached = node.read(KIRO);
+    assert!(attached.contains("// mine") && attached.contains("example.com"));
+    for skills in [".kiro/skills", ".agents/skills"] {
+        let skill = node.read(&format!("{skills}/review/SKILL.md"));
+        assert!(skill.contains("one"), "{skill}");
+    }
+    assert_eq!(node.status().items, []);
+    node.detach(Options::default());
+    assert_eq!(node.read(KIRO), text);
+    assert_eq!(node.read(".kiro/skills/mine/SKILL.md"), "mine");
+    assert!(!node.home(".kiro/skills/review").exists());
+
+    // A skill of the same name is the user's, also with `--force`.
+    let node = Node::new();
+    node.write(".kiro/skills/review/SKILL.md", "mine");
+    let report = checked(node.try_attach(&library, FORCE).unwrap());
+    assert_eq!(report.outcome, LibraryOutcome::Refused);
+    assert_eq!(states(&report), [(".kiro/skills/review", State::Conflict)]);
+    assert_eq!(node.read(".kiro/skills/review/SKILL.md"), "mine");
+}
+
+#[test]
 fn each_variable_conflicts_only_with_its_harness() {
     let mut count = 0;
     for harness in HarnessId::ALL {
@@ -137,7 +173,7 @@ fn each_variable_conflicts_only_with_its_harness() {
             assert!(refused.unwrap_err().to_string().contains(name), "{name}");
         }
     }
-    assert!(count >= 8, "{count}");
+    assert!(count >= 9, "{count}");
 }
 
 #[test]
@@ -159,7 +195,13 @@ fn a_library_of_an_earlier_release_stays_until_the_next_attach() {
 
     let updated = node.attach(&now);
     let added = states(&updated);
-    assert!(added.contains(&(ENTRY, State::Create)), "{added:?}");
+    for item in [
+        ENTRY,
+        ".kiro/settings/mcp.json#mcpServers.docs",
+        ".kiro/skills/review",
+    ] {
+        assert!(added.contains(&(item, State::Create)), "{added:?}");
+    }
     assert!(
         added.iter().all(|(_, state)| *state == State::Create),
         "{added:?}"
@@ -186,8 +228,10 @@ fn the_record_keeps_a_form_that_an_earlier_release_reads() {
     let text = fs::read_to_string(node.state().join("library.json")).unwrap();
     let record: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(record["version"], 1);
-    let config = record["configs"][OMP].as_object().unwrap();
-    let fields: Vec<_> = config.keys().map(String::as_str).collect();
-    assert_eq!(fields, ["created", "entries", "format", "kept", "keys"]);
-    assert_eq!(config["format"], "jsonc");
+    for file in [OMP, KIRO] {
+        let config = record["configs"][file].as_object().unwrap();
+        let fields: Vec<_> = config.keys().map(String::as_str).collect();
+        assert_eq!(fields, ["created", "entries", "format", "kept", "keys"]);
+        assert_eq!(config["format"], "jsonc");
+    }
 }

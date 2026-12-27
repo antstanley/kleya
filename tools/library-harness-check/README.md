@@ -19,15 +19,31 @@ python3 tools/library-harness-check/check.py \
   codex="$CHECK/codex/node_modules/.bin/codex"
 ```
 
-`--work` names a new directory outside every mounted Space. Give as many `NAME=BINARY` pairs as you like. The names are `claude-code`, `codex`, `opencode-1`, `opencode-2`, `grok`, `antigravity` and `omp`.
+`--work` names a new directory outside every mounted Space. Give as many `NAME=BINARY` pairs as you like. The names are `claude-code`, `codex`, `opencode-1`, `opencode-2`, `grok`, `antigravity`, `kiro` and `omp`.
 
-The script prints each point as `ok`, `FAIL` with what a server got, or `not seen`, and exits with `1` unless all are `ok`. For `not seen`, look at `<work>/<name>/output.txt`, which has the output of the harness, and at `servers.jsonl` beside it. Antigravity CLI lists its skills only after a login, so they are not checked.
+The script prints each point as `ok`, `FAIL` with what a server got, or `not seen`, and exits with `1` unless all are `ok`. For `not seen`, look at `<work>/<name>/output.txt`, which has the output of the harness, and at `servers.jsonl` beside it. A point that needs a login shows `not checked, needs a login` and does not count as a failure: the skills of Antigravity CLI, and everything of Kiro CLI except its list of servers.
 
 At the end, the script ends the processes that a harness left in the background. It finds them by the home directory of the run.
 
 ## Pinned versions
 
 These were chosen for the last check. Check the digest before you start a program.
+
+### Kiro CLI 3.14.0
+
+One program in an archive. Its installer changes the startup files of the shell, so do not run it. Take the program as it is:
+
+```sh
+mkdir "$CHECK/kiro"
+curl -fsSL -o "$CHECK/kiro/kiro.zip" \
+  "https://prod.download.cli.kiro.dev/stable/3.14.0/kirocli-aarch64-linux.zip"
+echo "e13f4ccd2465034688186ef92f06ff12779227a557e1cd18a8229f3d75f34d4b  $CHECK/kiro/kiro.zip" \
+  | sha256sum --check && unzip -q "$CHECK/kiro/kiro.zip" -d "$CHECK/kiro"
+```
+
+On x86_64, take `kirocli-x86_64-linux.zip` with the digest `71ff4460f103fc482eb5e4a44906e8355b95b3ce6594f26e62f1c93744360c40`. The vendor publishes no digest that we compared these with: they are those of the files as downloaded on 2026-12-27. Then give the script `kiro="$CHECK/kiro/kirocli/bin/kiro-cli"`.
+
+`kiro-cli mcp list global` must name every server, which gives `configuration is read: ok`. `settings after detach` and `no value ran as shell text` must be `ok` too. If the list wants a login after all, the point is `not seen`, and `output.txt` says so. If a server was started although nobody is logged in, its points are compared like those of the other harnesses.
 
 ### OMP 19.8.14
 

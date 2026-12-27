@@ -260,7 +260,11 @@ fn names_that_share_a_variable_are_refused() {
 #[test]
 fn antigravity_gets_no_credential_in_a_header() {
     let secret = json!({ "url": "https://a", "bearer": token() });
-    assert!(own(secret.clone()).is_err(), "all harnesses are meant");
+    // All harnesses are meant. The message names both ways out.
+    let refused = own(secret.clone()).unwrap_err().to_string();
+    let advice = "Leave it out with harnesses, or give it a server with a command, which gets the \
+                  credential in env";
+    assert!(refused.contains(advice), "{refused}");
     let mut without = secret.clone();
     without["harnesses"] = json!(WITHOUT_ANTIGRAVITY);
     own(without).unwrap();

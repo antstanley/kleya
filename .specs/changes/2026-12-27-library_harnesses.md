@@ -205,7 +205,7 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 | Harness | Without a login | Only with a login |
 |---|---|---|
 | OMP | `omp read mcp://` waits for all configured servers, and `omp read skill://<name>` loads a skill. By its source, neither needs a model | A tool call in `omp -p` |
-| Kiro | `kiro-cli mcp list global` shows that the file is read | Values that servers get, skills, both engines: `kiro-cli chat --no-interactive --require-mcp-startup` with `--v3` and with `--v2` |
+| Kiro | `kiro-cli mcp list global` shows that the file is read. The program is taken from its archive, because the installer edits the startup files of the shell | Values that servers get, skills, both engines: `kiro-cli chat --no-interactive --require-mcp-startup` with `--v3` and with `--v2` |
 | Antigravity | As today: `agy mcp list` and `agy -p`, which starts the servers | Skills, and a tool call with and without a permission rule |
 
 `--login NAME` lets one harness keep the variables of its login from the environment of the script, and marks its other points as checked with a login. For Antigravity, it also writes `"modelProvider": "gemini"` to the settings of the test. A person runs it on a throwaway Node through `kleya node harness --preset`, so that the key is never in a file.
@@ -291,8 +291,8 @@ The changes to `08-testing.md` and to the Nodes schema are applied to their page
 
 **Open questions**
 
-- Does Kiro's V2 engine pass its environment to a stdio server, and what does it send for an unset variable? *Recommendation:* find out with the check. If it does not pass it on, `docs/library.md` says that credentials need `--v3`.
-- Does Kiro's V2 engine accept `http://` for `127.0.0.1`? The documentation names only `localhost`. By its package, V3 accepts `localhost`, `127.0.0.1` and `::1`, but no other loopback address, such as `127.0.0.2`. *Recommendation:* find out with the check, and say in `docs/library.md` to use `localhost` if not.
+- Does Kiro's V2 engine pass its environment to a stdio server, and what does it send for an unset variable? *Recommendation:* find out with the check. If it does not pass it on, `docs/library.md` says that credentials need `--v3`. Until then, it lists this as not checked.
+- Does Kiro's V2 engine accept `http://` for `127.0.0.1`? The documentation names only `localhost`. By its package, V3 accepts `localhost`, `127.0.0.1` and `::1`, but no other loopback address, such as `127.0.0.2`. *Recommendation:* `docs/library.md` says to use `localhost`. Find out with the check whether that can go.
 - Does Kiro's V2 engine read an `mcp.json` with comments? V3 does, so Kleya does not refuse such a file. *Recommendation:* find out with the check, and add it to `docs/library.md` if not.
 - Does Antigravity CLI read `GEMINI_HOME`? Its changelog uses the name for the directory, and no page describes a variable. *Recommendation:* find out with the check, and add it to the variables that conflict if so.
 - Does an empty `~/.omp` or `~/.kiro` with only Kleya's files change the first start of the harness? *Recommendation:* look at it in the check before the release.
