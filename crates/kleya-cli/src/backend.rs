@@ -229,7 +229,7 @@ fn former_owners(ended: &[ProviderNode]) -> String {
 }
 
 /// The first [`CHOICES_SHOWN_MAX`] of `nodes`, each as `show` writes it, and how many more.
-fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> String) -> String {
+pub(crate) fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> String) -> String {
     let shown: Vec<_> = nodes.iter().take(CHOICES_SHOWN_MAX).map(show).collect();
     let more = nodes.len() - shown.len();
     let rest = if more == 0 {

@@ -721,6 +721,12 @@ fn a_launch_without_binaries_for_the_node_ends_before_the_plugin_starts() {
 /// What a plugin does first in a launch: it describes itself, with the backend `metal`, and
 /// answers the preflight for `enrollment`.
 fn settles(enrollment: &str) -> String {
+    let answers = settling(enrollment).map(|answer| format!("read -r _; echo '{answer}'\n"));
+    answers.concat()
+}
+
+/// The answers of [`settles`] to `describe-provider` and `enrollment-preflight`.
+fn settling(enrollment: &str) -> [serde_json::Value; 2] {
     let info = serde_json::json!({"kind": "provider-info", "id": 0, "info": {
         "provider": "mock", "protocol": "node-provider/v1", "version": "1.0.0", "backends": [
             {"name": "metal", "node_kind": "bare-metal", "markets": [], "spaces": "mount",
@@ -734,7 +740,7 @@ fn settles(enrollment: &str) -> String {
     if enrollment == "secret" {
         ready["delivery_key"] = "key".into();
     }
-    format!("read -r _; echo '{info}'\nread -r _; echo '{ready}'\n")
+    [info, ready]
 }
 
 /// `kleya launch --dry-run` with a plugin that keeps the request in `request` and gives `reply`.

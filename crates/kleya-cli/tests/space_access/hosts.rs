@@ -820,10 +820,14 @@ async fn a_launch_names_the_steps_after_the_last_one_that_was_done() {
         let kleya = format!("  kleya --config {}", config.display());
         let lines = out.stderr.lines();
         let named: Vec<_> = lines.filter(|line| line.starts_with("  kleya")).collect();
+        // The plugin says `box-2`, but the name that was made up is the one of this host.
+        let name = out.stdout.trim().rsplit_once("name=").unwrap().1;
+        let binding = bench.machine.bindings().resolve(name).unwrap();
+        assert_eq!(binding.unwrap().host_id, "box-2");
         let expected = [
-            format!("{kleya} space attach alpha --node box-2 --ws agent-1"),
-            format!("{kleya} node configure box-2 {machine}"),
-            format!("{kleya} library attach {team} --node box-2"),
+            format!("{kleya} space attach alpha --node {name} --ws agent-1"),
+            format!("{kleya} node configure {name} {machine}"),
+            format!("{kleya} library attach {team} --node {name}"),
         ];
         assert_eq!(named, expected[usize::from(has_space)..], "{out:?}");
     }

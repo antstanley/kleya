@@ -3,7 +3,7 @@
 
 use crate::{
     backend,
-    bindings::{can_be_of, read_bounded_file, refuse_revoked, BindingStore},
+    bindings::{can_be_of, read_bounded_file, refuse_other_endpoint, refuse_revoked, BindingStore},
     bus::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
         resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
@@ -21,7 +21,7 @@ use crate::{
     memory::{SessionEnd, Unsaid},
     missing_nodes,
     node_control::{of_file, Control},
-    node_revoke,
+    node_names, node_revoke,
     node_secrets::{
         ask_for_launch, deliver, or_say_left_out, secrets_for, secrets_named, LaunchSecrets,
     },
@@ -55,9 +55,9 @@ use kleya_ipc::{
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
-    AdapterResult, NodeBackendInfo, NodeFrame, NodeLaunchSpec, NodeProviderInfo, NodeRequest,
-    Payload, ProviderNode, ProviderNodeId, RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum,
-    TerminalAdapter, TerminalSize,
+    is_valid_node_name, AdapterResult, NodeBackendInfo, NodeFrame, NodeLaunchSpec,
+    NodeProviderInfo, NodeRequest, Payload, ProviderNode, ProviderNodeId, RemoteArgv, RemoteJob,
+    RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
 };
 use space_core::model::SiteLabel;
 use std::{
@@ -298,6 +298,17 @@ const fn market_name(market: MarketKind) -> &'static str {
 }
 
 fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
+    // `NodeLaunchSpec` says the same, but only after `kleyad`, the provider and the operator were
+    // asked.
+    if args
+        .name
+        .as_deref()
+        .is_some_and(|name| !is_valid_node_name(name))
+    {
+        return Err(Error::ConfigInvalid {
+            reason: "node name must match ^[a-z0-9][a-z0-9-]{0,62}$".into(),
+        });
+    }
     if args.no_wait_bootstrap
         && (args.wait_bootstrap
             || args.connect
@@ -387,6 +398,7 @@ async fn launch_and_set_up(
     }
 
     let name = args.name.clone().unwrap_or_else(generate_node_name);
+    node_names::refuse_known_here(&name)?;
     // The sources and the consent come before anything that costs money.
     let named = secrets_named(&args.secrets.presets, args.space.as_deref(), cfg)?;
     let plan = named.as_ref().map(Named::plan).transpose()?;
@@ -400,6 +412,11 @@ async fn launch_and_set_up(
     let release_artifacts = wait_or_cancel(&name, cancel, release_artifacts).await?;
 
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
+    // Nobody else types a name that is made up.
+    if args.name.is_some() {
+        let free = node_names::refuse_known_at(&mut client, &provider, &name, &pcfg, cancel).await;
+        free.map_err(|e| told_apart(e, &name, cancel))?;
+    }
     let wanted = backend::Wanted {
         backend: args.backend.as_ref(),
         enrollment: args.enrollment.map(|mode| match mode {
@@ -456,7 +473,8 @@ async fn launch_and_set_up(
         launched.scope
     ));
     if let Some(library) = library {
-        library.node_started(launched.name.as_deref().unwrap_or(&name));
+        // Its ID, until it has a name on this host.
+        library.node_started(launched.node_id.as_str());
     }
 
     let pending = HostBinding {
@@ -475,7 +493,20 @@ async fn launch_and_set_up(
         revoke_acknowledged: false,
     };
     let store = BindingStore::open_default()?;
-    store.save(&pending, launched.name.as_deref().or(Some(&name)))?;
+    // Another launch on this host can have been faster.
+    let handle = if store.save(&pending, Some(&name))? {
+        name
+    } else {
+        output::hint(format_args!(
+            "the name '{name}' was taken on this host while the Node started: it is known here \
+             only as {}",
+            pending.host_id
+        ));
+        pending.host_id.clone()
+    };
+    if let Some(library) = library {
+        library.node_started(&handle);
+    }
     backend::check_launched(&launched, &settled.backend.name, provider.as_str())?;
 
     let running = client
@@ -490,10 +521,7 @@ async fn launch_and_set_up(
 
     let started = Started {
         node: &running,
-        handle: running
-            .name
-            .as_deref()
-            .unwrap_or_else(|| running.node_id.as_str()),
+        handle: &handle,
         since: started,
     };
     if enrollment == Enrollment::Fingerprint {
@@ -968,6 +996,7 @@ async fn run_node_enroll(
     let known = store.resolve(handle)?;
     if let Some(existing) = &known {
         refuse_revoked(existing)?;
+        refuse_other_endpoint(handle, existing, target_endpoint.as_ref())?;
     }
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
@@ -1035,7 +1064,16 @@ async fn run_node_enroll(
             reason: "kleya/core/1 enrollment did not complete into Paired state".into(),
         });
     }
-    store.save(&paired, Some(handle))?;
+    let handle = if store.save_enrolled(&paired, handle)? {
+        handle
+    } else {
+        output::hint(format_args!(
+            "the name '{handle}' was given to another Node on this host meanwhile: this one is \
+             known here only as {}",
+            paired.host_id
+        ));
+        &paired.host_id
+    };
     output::line(format_args!(
         "enrolled node '{}' (host_id={})",
         handle, paired.host_id

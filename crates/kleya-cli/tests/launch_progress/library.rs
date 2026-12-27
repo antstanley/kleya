@@ -82,7 +82,7 @@ impl Desk {
         let mut script = Script::new([NodeFrame::ready()]);
         (script.configures, script.library_says) = (true, Some(library_says));
         let host = Host::new();
-        provide_new_node(&host, true);
+        provide_new_node(&host, "");
         write_library(host.tmp.path(), SERVER);
         let write = |name: &str, text: &str| {
             let path = host.tmp.path().join(name);
@@ -167,7 +167,7 @@ impl Desk {
     async fn launch_until(&self, flags: &[&str], is_time: impl Fn(&Self, &str) -> bool) -> Ended {
         let file = |name: &str| self.host.tmp.path().join(name);
         let (stdout, stderr) = (file("stdout"), file("stderr"));
-        let args = [&["--provider", "mock", "launch"], flags].concat();
+        let args = [&["--provider", "mock", "launch", "--name", "new"], flags].concat();
         let mut command: Command = self.host.command(&args);
         command.stdout(fs::File::create(&stdout).unwrap());
         command.stderr(fs::File::create(&stderr).unwrap());
@@ -331,8 +331,9 @@ async fn nothing_is_launched_with_a_library_that_cannot_be_attached() {
 async fn a_dry_run_checks_the_library_and_promises_nothing() {
     let desk = Desk::new(takes_it).with_default();
     let summary = json!({"kind": "launched", "id": 0, "dry_run_summary": "a plan", "node": null});
+    let nodes = json!({"kind": "nodes", "id": 0, "nodes": [], "unread": []});
     let settles = crate::settles("secret");
-    let script = format!("{settles}read -r _; echo '{summary}'");
+    let script = format!("read -r _; echo '{nodes}'\n{settles}read -r _; echo '{summary}'");
     write_exec(&desk.host.bin_dir.join("kleya-node-mock"), &script);
     let run = desk.launch(&["--dry-run"]).await;
     assert_eq!((run.code, run.stdout.as_str()), (Some(0), "a plan\n"));
@@ -408,7 +409,7 @@ async fn a_launch_that_does_not_wait_names_the_command() {
         &["--enrollment", "fingerprint"],
     ] {
         let desk = Desk::new(takes_it).with_default();
-        provide_new_node(&desk.host, !flags.contains(&"fingerprint"));
+        provide_new_node(&desk.host, "");
         let run = desk.launch(flags).await;
         assert_eq!(run.code, Some(0), "{:?}", run.lines);
         assert!(run.stdout.starts_with("running: "), "{}", run.stdout);
@@ -431,12 +432,25 @@ async fn a_launch_that_does_not_wait_names_the_command() {
     let run = desk.launch(&["--library", "team", "--no-library"]).await;
     assert_eq!(run.code, Some(2), "{:?}", run.lines);
     assert!(!desk.provider_called());
-    provide_new_node(&desk.host, false);
+    provide_new_node(&desk.host, "");
     let run = desk
         .launch(&["--library", "team", "--enrollment", "fingerprint"])
         .await;
     assert_eq!(run.code, Some(0), "{:?}", run.lines);
     Desk::assert_left_out(&run, &[desk.attach()]);
+}
+
+/// The name belongs to the Node of another launch, which would get the Library.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_lost_its_name_is_named_by_its_id() {
+    let desk = Desk::new(takes_it);
+    lose_the_name(&desk.host);
+    let flags = ["--library", "team", "--enrollment", "fingerprint"];
+    let run = desk.launch(&flags).await;
+    assert_eq!(run.code, Some(0), "{:?}", run.lines);
+    let by_id = desk.command("library attach team --node new-1");
+    Desk::assert_left_out(&run, &[by_id]);
+    assert!(!run.contains("--node new "), "{:?}", run.lines);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -447,7 +461,7 @@ async fn a_default_library_that_is_not_attached_cannot_stop_a_launch() {
     ] {
         for is_there in [true, false] {
             let desk = Desk::new(takes_it).with_default();
-            provide_new_node(&desk.host, !flags.contains(&"fingerprint"));
+            provide_new_node(&desk.host, "");
             if is_there {
                 write_library(desk.host.tmp.path(), "[mcp.local]\ncommand = \"npx\"\n");
             } else {
@@ -466,16 +480,16 @@ async fn a_default_library_that_is_not_attached_cannot_stop_a_launch() {
 /// profile of the launch.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_commands_have_the_options_of_the_launch() {
-    let desk = Desk::new(takes_it);
-    let libraries = desk.host.tmp.path().join(".config/kleya/libraries");
-    let own = desk.host.tmp.path().join("it's my own");
-    fs::rename(libraries.join("team"), &own).unwrap();
-    let options = ["--region", "eu-west-1", "--profile", "my lab"];
-    let flags = [&options[..], &["--library", own.to_str().unwrap()]].concat();
     for (says, code, last) in [
         (None, 130, false),
         (Some(refuses_it as fn(&_) -> _), 2, true),
     ] {
+        let desk = Desk::new(takes_it);
+        let libraries = desk.host.tmp.path().join(".config/kleya/libraries");
+        let own = desk.host.tmp.path().join("it's my own");
+        fs::rename(libraries.join("team"), &own).unwrap();
+        let options = ["--region", "eu-west-1", "--profile", "my lab"];
+        let flags = [&options[..], &["--library", own.to_str().unwrap()]].concat();
         desk.script.lock().unwrap().library_says = says;
         let is_attaching = |desk: &Desk, _: &str| !last && !desk.kinds().is_empty();
         let run = desk.launch_until(&flags, is_attaching).await;
@@ -487,7 +501,6 @@ async fn the_commands_have_the_options_of_the_launch() {
             desk.host.tmp.path().display()
         );
         assert!(run.has(GO_ON) && run.has(&expected), "{:?}", run.lines);
-        desk.script.lock().unwrap().requests.clear();
     }
 }
 

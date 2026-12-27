@@ -311,6 +311,14 @@ A record that names only a region was made without an answer about the account, 
 
 `kleya launch` needs to know the account, so that the record of the Node says where it is. Run `aws sts get-caller-identity` with the same profile. If your login has expired, log in again. If a policy denies `sts:GetCallerIdentity`, have it allowed.
 
+### `the name 'dev' is taken` (exit `2`)
+
+`kleya launch` starts no second Node with a name that is [in use](cli-reference.md#names-of-nodes). Choose another `--name`.
+
+- **`is taken on this host by i-...`:** If you no longer need that Node, end it with `kleya terminate dev`. If it is already gone, the same command removes its record. Use the `--region` and `--profile` of its launch.
+- **`is taken on this host by a Node that was enrolled by hand`:** The name stays taken, also after `kleya node revoke`.
+- **`is taken at aws by i-...`:** A Node in this account and region has the name. It can belong to somebody else.
+
 ### `has the form of the ID of a Node` (exit `2`)
 
 `--name` looks like the ID of an EC2 instance, such as `i-0abc`. Somebody who means that instance could end your Node instead. Choose another name. Nothing was started.

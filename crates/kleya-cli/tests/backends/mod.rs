@@ -78,6 +78,7 @@ fn planned() -> Value {
 /// A plugin that settles a launch as `ready` says.
 fn launching(ready: Value) -> Lab {
     Lab::new(&[
+        ("list", nodes(&[], &[])),
         ("describe-provider", info()),
         ("enrollment-preflight", ready),
         ("launch", planned()),
@@ -280,6 +281,7 @@ fn a_name_in_two_backends_is_ambiguous_and_ends_nothing() {
 /// `kleya launch --name dev` on `vm`, with these answers to `launch` and `wait-running`.
 async fn launched(answer: Value, running: Value) -> (Lab, Shown) {
     let lab = Lab::new(&[
+        ("list", nodes(&[], &[])),
         ("describe-provider", info()),
         ("enrollment-preflight", ready("vm", "fingerprint")),
         ("launch", answer),
@@ -393,6 +395,7 @@ fn a_name_is_not_settled_by_a_list_that_was_read_in_part() {
 #[test]
 fn a_dry_run_that_started_a_node_names_it() {
     let lab = Lab::new(&[
+        ("list", nodes(&[], &[])),
         ("describe-provider", info()),
         ("enrollment-preflight", ready("vm", "secret")),
         ("launch", started(&node("n-1", Some("dev"), "vm"))),
@@ -421,5 +424,44 @@ fn a_plugin_that_ends_without_an_answer_hides_no_other() {
     assert_eq!(shown.err.matches("left out").count(), 2, "{}", shown.err);
     for name in ["broken", "refuses"] {
         assert!(shown.err.contains(name), "{}", shown.err);
+    }
+}
+
+/// Who may not use a backend can still launch on another, and is told what was not looked at.
+#[test]
+fn a_backend_that_cannot_be_read_does_not_hide_an_owner_or_stop_a_launch() {
+    let launch = ["launch", "--backend", "box", "--name", "dev", "--dry-run"];
+    let lab = |found: &[Value]| {
+        Lab::new(&[
+            ("list", nodes(found, &["vm"])),
+            ("describe-provider", info()),
+            ("enrollment-preflight", ready("box", "fingerprint")),
+            ("launch", planned()),
+        ])
+    };
+    let mut old = node("n-1", Some("dev"), "box");
+    old["state"] = "terminated".into();
+    for found in [&[][..], &[old]] {
+        let lab = lab(found);
+        let shown = lab.run(&launch);
+        assert_eq!(
+            (shown.code, shown.out.as_str()),
+            (0, "plan\n"),
+            "{}",
+            shown.err
+        );
+        let told = "the backend 'vm' could not be read, so a Node there can have the name 'dev' \
+                    too: access denied\n";
+        assert!(shown.err.starts_with(told), "{}", shown.err);
+    }
+
+    let lab = lab(&[node("n-1", Some("dev"), "box")]);
+    let shown = lab.run(&launch);
+    assert_eq!((shown.code, shown.out.as_str()), (2, ""), "{}", shown.err);
+    let taken = "the name 'dev' is taken at mock by n-1 (Running) in lab";
+    assert!(shown.err.contains(taken), "{}", shown.err);
+    // Nothing is settled for a launch that is refused.
+    for kind in ["describe-provider", "enrollment-preflight", "launch"] {
+        assert_eq!(lab.asked(kind), [] as [Value; 0], "{kind}");
     }
 }

@@ -21,7 +21,7 @@ type Says = fn(&Value) -> Option<Value>;
 const TAKES_ALL: Says = |_| Some(json!({"kind": "ok"}));
 
 fn launch_args<'a>(flags: &[&'a str]) -> Vec<&'a str> {
-    [&["--provider", "mock", "launch"], flags].concat()
+    [&["--provider", "mock", "launch", "--name", "new"], flags].concat()
 }
 
 /// An operator with the stored secret `npm`, a job in a file, and the scripted Node.
@@ -35,7 +35,7 @@ impl Lab {
     fn new(mut script: Script, control_says: Says) -> Self {
         script.control_says = control_says;
         let host = Host::new();
-        provide_new_node(&host, true);
+        provide_new_node(&host, "");
         let (from, mut to) = std::io::pipe().unwrap();
         std::io::Write::write_all(&mut to, VALUE.as_bytes()).unwrap();
         drop(to);
@@ -200,7 +200,9 @@ async fn nothing_is_launched_before_the_operator_has_agreed() {
 
     for interrupted in [false, true] {
         let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
-        let args = launch_args(&["--remote-job", &lab.job, "--preset", "npm"]);
+        let job = ["--remote-job", &lab.job, "--preset", "npm"];
+        // Without a name, `kleya` makes one up.
+        let args = [&["--provider", "mock", "launch"], &job[..]].concat();
         let (mut asked, _serving) = lab.start(&args, &[]);
         asked.wait_for(QUESTION).await;
         assert!(!lab.provider_called());
@@ -242,7 +244,7 @@ async fn a_dry_run_finds_the_sources_and_asks_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_job_and_the_shell_get_the_secret_after_one_question() {
     let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
-    let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
+    let flags = ["--remote-job", &lab.job, "--connect"];
     let args = launch_args(&[&flags[..], &["--preset", "npm=A_KEY"]].concat());
     let (code, screen) = lab.agree(&args, 1).await;
     assert_eq!(code, CANCELLED, "{screen}");
@@ -269,7 +271,7 @@ async fn a_session_that_ends_while_the_node_starts_leaves_out_what_needed_it() {
         lab.session(&format!(
             "echo >> issued; [ $(wc -l < issued) -le {times} ] || exit 1"
         ));
-        let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
+        let flags = ["--remote-job", &lab.job, "--connect"];
         let secrets = ["--preset", "npm", "--preset", "gh"];
         let args = launch_args(&[&flags[..], &secrets].concat());
         let (code, screen) = lab.agree(&args, 2).await;
@@ -293,7 +295,7 @@ async fn a_session_that_ends_while_the_node_starts_leaves_out_what_needed_it() {
 async fn a_launch_whose_node_takes_no_job_any_more_says_how_to_go_on() {
     let busy = NodeFrame::not_ready("it is busy".into(), false);
     let lab = Lab::new(Script::new([NodeFrame::ready(), busy]), TAKES_ALL);
-    let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
+    let flags = ["--remote-job", &lab.job, "--connect"];
     let args = launch_args(&[&flags[..], &["--preset", "npm"]].concat());
     let (code, screen) = lab.agree(&args, 1).await;
     assert_eq!(code, 8, "{screen}");
@@ -314,7 +316,7 @@ async fn no_secret_is_sent_before_the_library_is_attached() {
         lab
     };
     let flags = |job| {
-        let work = ["--name", "new", "--remote-job", job, "--connect"];
+        let work = ["--remote-job", job, "--connect"];
         let with = ["--library", "team", "--preset", "npm"];
         launch_args(&[&work[..], &with].concat())
     };

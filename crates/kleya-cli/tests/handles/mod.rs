@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::PathBuf, process::Command};
 
 mod gone;
+mod taken;
 
 /// `kleya` with a scripted provider plugin called `mock`.
 pub struct Lab {
