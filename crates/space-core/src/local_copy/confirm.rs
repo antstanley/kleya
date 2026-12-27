@@ -9,7 +9,7 @@
 //! A file can move from one tree to another. So each tree is judged together with the others: do
 //! each step for all trees before the next one, and find all removals before the first is made.
 
-use super::{disk::ancestors, Change, Comparison, NotedFiles, Part, TreeRules};
+use super::{disk::ancestors, Change, Comparison, DiskState, NotedFiles, Part, TreeRules};
 use std::collections::BTreeSet;
 
 /// The two comparisons of a pass for one tree, and what became of the second.
@@ -190,22 +190,20 @@ impl<'a> Proof<'a> {
         })
     }
 
-    /// Inode numbers of the files of any tree that cannot be stored at all.
-    fn kept(&self) -> BTreeSet<u64> {
+    /// The files of any tree that cannot be stored at all.
+    fn kept(&self) -> Kept<'a> {
         let all = std::iter::once(self).chain(self.others);
         let both = all.flat_map(|tree| [tree.first, tree.second]);
-        both.flat_map(|listing| &listing.unstorable)
-            .copied()
-            .collect()
+        Kept(both.collect())
     }
 
     /// Whether the file noted at `path`, or a directory that led to it, is one of `kept`. A
     /// directory that was renamed and cannot be read hides the files that moved with it.
-    fn is_kept(&self, kept: &BTreeSet<u64>, path: &str) -> bool {
+    fn is_kept(&self, kept: &Kept<'_>, path: &str) -> bool {
         let mut names = std::iter::once(path).chain(ancestors(path));
         names.any(|name| {
             let noted = self.noted.get(name);
-            noted.is_some_and(|noted| kept.contains(&noted.state.ino))
+            noted.is_some_and(|noted| kept.has(&noted.state))
         })
     }
 
@@ -230,6 +228,20 @@ impl<'a> Proof<'a> {
             }
         }
         gone
+    }
+}
+
+/// Both listings of all trees.
+struct Kept<'a>(Vec<&'a Comparison>);
+
+impl Kept<'_> {
+    /// Whether the file with these noted attributes is in a place where it cannot be stored.
+    fn has(&self, noted: &DiskState) -> bool {
+        self.0.iter().any(|listing| {
+            let there = listing.elsewhere.get(&noted.ino);
+            listing.unstorable.contains(&noted.ino)
+                || there.is_some_and(|now| noted.may_have_moved(now))
+        })
     }
 }
 

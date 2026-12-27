@@ -2102,7 +2102,7 @@ fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
     }
 }
 
-fn random_digest() -> Result<Blake3Digest> {
+pub(crate) fn random_digest() -> Result<Blake3Digest> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)

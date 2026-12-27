@@ -22,6 +22,19 @@ pub const LIBRARY_SERVERS_MAX: usize = 32;
 pub const LIBRARY_PLUGINS_MAX: usize = 32;
 /// Credentials in one Library.
 pub const LIBRARY_CREDENTIAL_VALUES_MAX: usize = 32;
+/// Configuration file of a harness that is edited, before and after, and each file that an adapter
+/// writes, in bytes (1 MiB).
+pub const LIBRARY_CONFIG_BYTES_MAX: usize = 1_048_576;
+/// Attempts to merge into a file that another program changes at the same time.
+pub const LIBRARY_MERGE_ATTEMPTS_MAX: u32 = 4;
+/// Record of what a Library wrote on a Node, and the journal of a change, each, in bytes (64 MiB).
+pub const LIBRARY_RECORD_BYTES_MAX: usize = 67_108_864;
+/// Nodes that one `kleya library status` asks at a time.
+pub const LIBRARY_STATUS_NODES_MAX: usize = 8;
+/// Limit for each Node in `kleya library status`, in seconds.
+pub const LIBRARY_STATUS_TIMEOUT_SECONDS: u64 = 10;
+/// Longest wait for a Node to install or remove a Library, in seconds.
+pub const LIBRARY_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Items named in one report.
 pub const LIBRARY_REPORT_ITEMS_MAX: usize = 64;
 /// Name of an item in a report, in bytes.
@@ -57,6 +70,10 @@ const _: () = assert!(LIBRARY_INDEX_BYTES_MAX < LIBRARY_BUNDLE_BYTES_MAX);
 const _: () = assert!(LIBRARY_MANIFEST_BYTES_MAX < LIBRARY_BUNDLE_BYTES_MAX);
 const _: () = assert!(LIBRARY_BUNDLE_BYTES_MAX <= u32::MAX as usize);
 const _: () = assert!(LIBRARY_FILES_MAX < LIBRARY_ENTRIES_MAX);
+const _: () = assert!(LIBRARY_BUNDLE_BYTES_MAX < LIBRARY_RECORD_BYTES_MAX);
+const _: () = assert!(LIBRARY_CONFIG_BYTES_MAX < LIBRARY_RECORD_BYTES_MAX);
+const _: () = assert!(LIBRARY_MERGE_ATTEMPTS_MAX > 0 && LIBRARY_STATUS_NODES_MAX > 0);
+const _: () = assert!(LIBRARY_STATUS_TIMEOUT_SECONDS < LIBRARY_CHANGE_TIMEOUT_SECONDS);
 const _: () = assert!(LIBRARY_SKILLS_MAX <= LIBRARY_FILES_MAX);
 // `KLEYA_MCP_<SERVER>__<NAME>` holds the longest name of a server and of a variable.
 const _: () = assert!(

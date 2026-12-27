@@ -1,6 +1,6 @@
 # 01 — Protocol, Replay Protection and Readiness
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** nodes
 
 On startup `kleya-noded` connects to `kleyad.sock`, completes `BusHello { ipc_version: 1, client_kind: "capability", revision }`, and sends `RegisterCapability { capability: "nodes", instance: "default", alpn: "kleya/node/1", route_key: null, auth_policy: "paired-controller-only", control_socket: "<run>/caps/nodes/default.sock", revision, ipc_version: 1 }`. If `kleyad` restarts, `kleya-noded` reconnects with jittered backoff (200 ms to 2 s) and re-registers automatically.
 
@@ -8,7 +8,7 @@ On startup `kleya-noded` connects to `kleyad.sock`, completes `BusHello { ipc_ve
 
 ## Stream roles and control framing (`kleya/node/1`)
 
-Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer that `kleyad` has post-quantum-authenticated as this host's controller, against the `paired` `HostBinding` in `binding.json`. The first bidirectional stream (claimed via `BusResponse::StreamReady` on `kleyad-streams.sock`) carries four-byte big-endian length-prefixed UTF-8 JSON `NodeFrame` messages capped at `64 KiB` (carrying `NodeRequest` payloads: `configure`, `apply`, `run`, `shell`, `terminal`, `fetch`, or `store`), preceded by one-byte-length build revision verification (refusing mismatched `kleya` / `kleya-noded` revisions unless `KLEYA_ALLOW_REVISION_MISMATCH=1`). Dedicated unidirectional streams claimed from `kleyad-streams.sock` carry a leading role byte:
+Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer that `kleyad` has post-quantum-authenticated as this host's controller, against the `paired` `HostBinding` in `binding.json`. The first bidirectional stream (claimed via `BusResponse::StreamReady` on `kleyad-streams.sock`) carries four-byte big-endian length-prefixed UTF-8 JSON `NodeFrame` messages capped at `64 KiB` (carrying `NodeRequest` payloads: `configure`, `apply`, `run`, `shell`, `terminal`, `fetch`, `store`, `library-attach`, `library-detach`, or `library-status`), preceded by one-byte-length build revision verification (refusing mismatched `kleya` / `kleya-noded` revisions unless `KLEYA_ALLOW_REVISION_MISMATCH=1`). Dedicated unidirectional streams claimed from `kleyad-streams.sock` carry a leading role byte:
 
 | Role | Direction | Purpose |
 |---|---|---|
@@ -20,6 +20,9 @@ Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer t
 | `6` (`SCRIPT`) | Controller → Node | Optional `RemoteJob` Bash script (`<= 1 MiB`) |
 | `7` (`FETCH`) | Node → Controller | `copy` regular file bytes from Node |
 | `8` (`STORE`) | Controller → Node | `copy` regular file bytes to Node |
+| `9` (`LIBRARY`) | Controller → Node | Bundle of a [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) (`<= 16 MiB`) |
+
+A `library-*` request is answered with `NodeFrame::Library`, which carries a `LibraryReport`, or with `Invalid` or `Failed`. `Invalid` means that the bundle breaks a rule or does not match its size or digest. A request that is refused because of conflicts or changed items gets a `Library` frame with the outcome `refused`, which names them in the state `conflict`, `modified` or `missing`. After a `Library` frame of any outcome, the session can take another request.
 
 **Order of the revision check.** `kleya` sends only the length of its revision, reads that of the Node, and then sends the rest. A Node of any release sends its own before it needs more than that first byte, so `kleya` always learns it. If the two differ, `kleya` fails with `RevisionMismatch` (74), names both and `kleya node update HANDLE`, and closes the session. `kleya-noded` that refuses a revision first waits until the controller has closed the session, for at most `NODE_REVISION_REFUSAL_SECONDS` (3), so that an older `kleya` receives its revision too.
 
@@ -29,7 +32,7 @@ Both ends validate every `NodeFrame` they receive and end the session if one is 
 
 ## Replay protection, start semantics and readiness
 
-- **Readiness and stream-arrival start:** The controller sends `Check` and `Start { id, request }` (where `request` is a `NodeRequest`), and opens a data stream only after the answer to `Check`. `kleya` sends `Start` after that answer too. `kleya-noded` answers `Check` first. If it is not ready, it reads the next frame and closes the session without starting work, unless that frame is a `Start` with `ignore_readiness` and a `Run` or `Shell` request. That operation then follows the same rules for replay and for its first stream as any other. An operation is recorded as begun in the 4,096-entry in-memory op-ID replay ring only when its first controller stream arrives (`MACHINE`, `JOB`, `INPUT`, or `STORE`); `Fetch` changes nothing on the Node and is never recorded as begun, while `Terminal` carries no controller stream and begins on read. A duplicate begun op-ID closes the session.
+- **Readiness and stream-arrival start:** The controller sends `Check` and `Start { id, request }` (where `request` is a `NodeRequest`), and opens a data stream only after the answer to `Check`. `kleya` sends `Start` after that answer too. `kleya-noded` answers `Check` first. If it is not ready, it reads the next frame and closes the session without starting work, unless that frame is a `Start` with `ignore_readiness` and a `Run` or `Shell` request. That operation then follows the same rules for replay and for its first stream as any other. An operation is recorded as begun in the 4,096-entry in-memory op-ID replay ring only when its first controller stream arrives (`MACHINE`, `JOB`, `INPUT`, `STORE`, or `LIBRARY`); `Fetch` and `library-status` start nothing on the Node and are never recorded as begun, while `Terminal` and `library-detach` carry no controller stream and begin on read. A duplicate begun op-ID closes the session.
 - **Pluggable `NodeReadinessProbe`:** `NodeDaemonConfig.readiness` selects how `Check` evaluates readiness for the host's `NodeKind`:
   - `cloud-init`: verifies `cloud-init status` completed successfully and confirms no OpenSSH listener or unmasked SSH activation unit exists (default on `aws-ec2` Nodes).
   - `immediate`: reports `Ready(true)` immediately once `kleya-noded` is initialized (default on `bare-metal`, `macos`, and `container` Nodes).

@@ -704,6 +704,21 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
 
+## `kleya library attach` or `detach` is refused (exit `2`)
+
+Nothing was changed on that Node. Each `conflict` row names the item and the reason:
+
+- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
+- **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
+- **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.
+- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file.
+- **`exists beside another configuration file of the harness`:** Keep only one of `opencode.json` and `opencode.jsonc`.
+- **`is set by the machine settings of the Node`:** Remove the file or variable from the document of `kleya node configure`.
+
+`modified` and `missing` rows are items of Kleya that somebody has changed on the Node. Save what you need, and repeat the command with `--force`.
+
+If a command exits `74` with `the earlier state is not back yet`, or every `kleya library` command for the Node names a file that cannot be parsed, a change was interrupted. Repair the file that is named and run `kleya library status --node <handle>`, which completes or undoes the change. Other commands work meanwhile.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).
