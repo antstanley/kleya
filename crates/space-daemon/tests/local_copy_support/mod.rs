@@ -20,9 +20,13 @@ use space_nfs::{
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::runtime::Runtime;
@@ -227,6 +231,12 @@ impl Copy {
         self.try_pass(PassPurpose::Background).unwrap().0
     }
 
+    /// From now on no reading takes time, so a pass that nobody waits for reads a file again
+    /// whenever it has changed. By the real clock it does not after a slow reading.
+    pub fn read_without_pause(&mut self) {
+        self.paces = Paces::new(set_clock().0);
+    }
+
     /// A pass that leaves nothing out.
     pub fn settled_pass(&mut self) -> Report {
         let report = self.pass();
@@ -423,4 +433,26 @@ pub fn set_clock() -> (Clock, Arc<std::sync::Mutex<Duration>>) {
     let now = Arc::new(std::sync::Mutex::new(Duration::ZERO));
     let read = Arc::clone(&now);
     (Arc::new(move || *read.lock().unwrap()), now)
+}
+
+/// A clock by which every look takes a second, so that reading a file takes long.
+pub fn slow_clock() -> Clock {
+    let looks = AtomicU64::new(0);
+    Arc::new(move || Duration::from_secs(looks.fetch_add(1, Ordering::SeqCst)))
+}
+
+/// A program that adds a line to the file at `path` at every look at `clock`, until the flag is
+/// set. A pass looks before each piece that it reads, so the file changes during every reading,
+/// however fast that is and whatever else the machine does.
+pub fn writes_at_every_look(path: &Path, clock: Clock) -> (Clock, Arc<AtomicBool>) {
+    let log = fs::OpenOptions::new().append(true).open(path).unwrap();
+    let is_done = Arc::new(AtomicBool::new(false));
+    let ends = Arc::clone(&is_done);
+    let clock: Clock = Arc::new(move || {
+        if !ends.load(Ordering::SeqCst) {
+            (&log).write_all(b"line\n").unwrap();
+        }
+        clock()
+    });
+    (clock, is_done)
 }

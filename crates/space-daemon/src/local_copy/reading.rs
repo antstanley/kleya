@@ -10,7 +10,7 @@ use space_core::{
     limits::{COPY_PASS_GAP_FACTOR, COPY_UNSTEADY_SECONDS},
     local_copy::{
         after_reading, may_read_again, AfterReading, Change, CopyProblemReason, DiskKind,
-        DiskState, Noted, PassPurpose,
+        DiskState, Noted, Part, PassPurpose,
     },
     model::Blake3Digest,
     Result, SpaceError,
@@ -96,7 +96,8 @@ pub enum Reading<'v> {
     },
     /// It can never be stored as it is.
     Unstorable(CopyProblemReason),
-    /// It has changed on every attempt, or it is too early to read it again.
+    /// It has changed on every attempt, or it is too early to read it again. It is never too early
+    /// for the state of Git.
     Changing,
     /// The name stands for nothing now, or for something of another type.
     Gone,
@@ -194,7 +195,10 @@ impl<'v> Reader<'_, 'v> {
         let begin = self.paces.now();
         let is_early =
             pace.is_some_and(|pace| !may_read_again(pace.took, begin.saturating_sub(pace.read_at)));
-        if is_early && self.purpose == PassPurpose::Background {
+        // One file that is left out holds up all of the state of Git, also when a pass reads it
+        // again because it has changed. The attempts and the time between passes limit that.
+        let is_git_state = self.walk.rules.part(&listed.path) == Part::GitState;
+        if is_early && !is_git_state && self.purpose == PassPurpose::Background {
             return Ok(Reading::Changing);
         }
         let unsteady_since = pace.and_then(|pace| pace.unsteady_since).unwrap_or(begin);
