@@ -1,7 +1,7 @@
 //! How a copy ends, and what is left of it.
 
 use super::*;
-use space_daemon::service::SpaceDaemon;
+use space_daemon::{ipc::ipc_request, service::SpaceDaemon};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -345,5 +345,46 @@ async fn a_release_that_leaves_a_file_says_what_to_do() {
     assert!(!said.contains("--discard"), "{said}");
     assert_eq!(copied.copy().await.state, LocalCopyState::Ready);
     is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
+}
+
+/// Through the control socket, as `kleya` asks. A copy whose end is refused, also a forced one,
+/// leaves its daemon where commands and other hosts find it. The one that ends it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_end_of_a_copy_takes_its_daemon_away() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+    let lab = Lab::new(0x9E).await;
+    let mut copied = Copied::ready(&lab).await;
+    copied.write_edits();
+    set_mode(&copied.file("agent-1/b.txt"), 0);
+    let socket = copied.host.daemon().control_socket().to_path_buf();
+    let mesh = Arc::clone(copied.host.daemon().daemon().mesh());
+    let registered = || crate::wait_until(PATIENCE, || async { mesh.is_registered() });
+    registered().await;
+    let unmount = |force, discard| {
+        let request = SpaceIpcRequest::Unmount {
+            ipc_version: IPC_VERSION_V1,
+            force,
+            offline: false,
+            discard,
+        };
+        let socket = &socket;
+        async move { ipc_request(socket, &request).await.unwrap() }
+    };
+    for force in [false, true] {
+        let said = io_error(unmount(force, false).await);
+        assert!(said.contains("ws/agent-1/b.txt"), "{said}");
+        assert!(socket.exists(), "the daemon goes on");
+        registered().await;
+    }
+    assert_eq!(copied.copy().await.state, LocalCopyState::Kept);
+
+    assert!(!is_retained(&unmount(true, true).await));
+    assert!(!socket.exists(), "the old daemon can still be reached");
+    assert!(!copied.path().exists());
+    let daemon = copied.host.daemon.take().unwrap();
+    let ended = tokio::time::timeout(PATIENCE, daemon.wait()).await;
+    ended.expect("the daemon ends by itself").unwrap();
+    assert!(!mesh.is_registered());
     copied.stop().await;
 }
