@@ -262,6 +262,20 @@ fn an_answer_that_says_the_same_in_another_form_is_as_specified() {
     expect(&judge(same), SetupAction::Update, "lifecycle");
 }
 
+#[test]
+fn what_somebody_adds_to_a_rule_of_kleya_is_a_difference() {
+    let archive = Transition::builder().days(1);
+    let archive = archive.storage_class(TransitionStorageClass::Glacier);
+    let mut moved = bucket();
+    moved.lifecycle[0].transitions = Some(vec![archive.build()]);
+    expect(&judge(moved), SetupAction::Update, "lifecycle");
+    let early = NoncurrentVersionTransition::builder().noncurrent_days(1);
+    let early = early.storage_class(TransitionStorageClass::Glacier);
+    let mut moved = bucket();
+    moved.lifecycle[1].noncurrent_version_transitions = Some(vec![early.build()]);
+    expect(&judge(moved), SetupAction::Update, "lifecycle");
+}
+
 /// A rule of others with one action, for objects that start with `prefix`.
 fn rule(prefix: &str, damage: impl FnOnce(&mut LifecycleRule)) -> LifecycleRule {
     let filter = LifecycleRuleFilter::builder().prefix(prefix).build();

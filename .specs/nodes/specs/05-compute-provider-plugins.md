@@ -37,7 +37,7 @@ The `name` of a `list` request selects the Nodes with exactly that name and is n
 
 A plugin answers a line that it cannot read with `config-invalid` and `id` 0. A plugin of another release than `kleya` does so if it does not know a field or misses one: `launch` always has `release_artifacts`, so plugins from before that field refuse it, and nothing is started. `kleya` then says that the plugin is probably of another version, and names `kleya node provider update <provider>`. If it is `kleya` that cannot read an answer, because a later plugin knows a state or a field that it does not know, the command fails with `Io` (74), and the message says the same and names `kleya update`.
 
-`SetupSpec.release_artifacts` is for a backend that builds something from the binaries. `kleya` sends an empty list while there is none, so a development build can set up as well. A plan has at most `SETUP_STEPS_MAX` (64) steps, and the plugin shortens `detail` until it fits into one line. [`kleya node provider setup`](../../cli/specs/01-command-tree.md#provider-setup) uses both methods.
+`SetupSpec.release_artifacts` is for a backend that builds something from the binaries. `kleya` sends an empty list while there is none, so a development build can set up as well. A plan has at most `SETUP_STEPS_MAX` (64) steps, and the plugin shortens `detail` until it fits into one line. [`kleya node provider setup` and `teardown`](../../cli/specs/01-command-tree.md#provider-setup) use both methods.
 
 ---
 
@@ -71,7 +71,7 @@ A plugin answers a line that it cannot read with `config-invalid` and `id` 0. A 
 | `space-bucket` | S3 bucket, with `--space` | `kleya-spaces-<region>-<hash>` |
 | `kleya-space-<grant>` | Inline policy on that role, for each `--space` and `--space-access` | `kleya-space-<grant>` |
 
-`--backend` names the backends to set up. The only one is `ec2`, which is also the default. The `kleya-service` security group belongs to a VPC, so the launch creates it, with its tags, in the call that makes it. A group from an earlier version of kleya has no tags. The launch goes on using it if it admits nothing.
+`--backend` names the backends to set up. The only one is `ec2`, which is also the default. The `kleya-service` security group belongs to a VPC, so the launch creates it, with its tags, in the call that makes it. A group from an earlier version of kleya has no tags. The launch goes on using it if it admits nothing, and a teardown names it as kept.
 
 **Spaces.** `--space NAME` makes the bucket if it is missing and gives every Node of the region access to the prefix `NAME/` in it. `--space-access BUCKET/PREFIX` gives access to a bucket that exists already, in any region and from any source, and changes nothing in that bucket. A second Node region that shares the Spaces of the first uses it with the bucket of the first; `--space` there would make a bucket of its own. Without either option nothing in S3 is asked for, and access that was given before stays. `--space-region` is where a new bucket is made, by default the region of the Nodes, and needs `--space`. The plugin asks S3 where an existing bucket lies, so the option is not needed again; one that names another region is a `conflict`.
 
@@ -158,9 +158,27 @@ The role has at most `SPACE_GRANTS_MAX` (16) such policies. IAM allows `ROLE_INL
 - **AWS takes time.** A new key, role or profile can be unknown for some seconds, and KMS can show an alias before the tags of its key. Only the errors that say so are retried, for at most `IAM_PROPAGATION_SECONDS_MAX` (60) in one step. `launch` does the same when `RunInstances` does not know the instance profile or its role yet, with the same client token. It waits up to `SECURITY_GROUP_VISIBLE_SECONDS_MAX` (30) for a new security group.
 - **Partial failure.** The message names what exists by then, also after `cancel`. For a key that has no alias yet, it gives the command that gives up the key, because no later setup looks for it once another key has the alias. A step that fails can be repeated.
 
+### Removing
+
+`kleya node provider teardown aws` removes what a setup and the launches made for the Nodes of a region. The step IDs are those of the setup, with the ID of the resource behind `security-group-` and `enrollment-key-`, because there can be several.
+
+- **Nodes first.** An instance with `kleya:managed=true` in any state but `terminated`, also one that this version does not know, stops the plan with `config-invalid`. So does a spot request with that tag that is not `cancelled`, `closed` or `failed`, unless its instance is already named: a persistent one outlives its instance and starts another. The message has the commands that end both. Each step asks again, because a new Node needs the role and the key. With `--space-access` nothing is asked.
+- **Instances of others.** An instance without that tag that uses the instance profile `kleya-node-<region>` would lose its role, so it stops the plan and each step in the same way, in the same states. The message names it and says that kleya did not start it. The plugin asks `DescribeInstances` for the ARN of the profile, which finds the profile that an instance has now, also if it got that after its launch. No further permission is needed. An instance that a persistent spot request of kleya started later can lack the tag; then both the request and the instance are named. A teardown does not look for instances in other regions, or for launch templates, Auto Scaling groups and spot requests of others that name the profile.
+- **Only with the tags.** What is not kleya's by the [tags](#ownership) stays: the step is `keep` and says why. No message offers to hand such a resource over, because that would delete it. What a newer kleya made is a `conflict`: this one does not know what else belongs to it.
+- **Order.** The policies for the bucket of the setup, the other policies for Spaces, `kleya-enroll`, the instance profile after its role was taken out, the role, the security groups, the bucket, the keys. The policies that name the bucket go first, so that no Node keeps rights to a name that somebody else could take.
+- **Things that others added.** A role with an attached managed policy, with an inline policy whose name is not one of kleya's, or in an instance profile that is not kleya's, is a `conflict`, and so is a profile with another role. The message has the command that removes it.
+- **A policy for a Space** goes if its text still names the bucket and prefix whose hash is its name. Otherwise it is a `conflict`: nobody could give the same access again.
+- **The bucket.** `--delete-space-bucket` takes only the name that a setup of this account and region gives. The plugin reads one page of its versions and of its unfinished uploads. Any object, version, delete marker or upload, or a page that is not the last, is a `conflict`. An empty bucket is deleted with `DeleteBucket`, which S3 refuses if an object has arrived since. Without the option, the plugin does not look into the bucket, and `keep` says that it costs what it stores.
+- **The key.** `--delete-enrollment-key` schedules the deletion after `KMS_DELETION_WINDOW_DAYS` (30) of every key with the three tags that is of the kind that a setup makes, and then deletes the alias if it names that key. Until then, a setup cancels the deletion of one key, the oldest. For any other, the step has the command that does. A kept key costs about one US dollar a month, and the plan says so. How many keys have tags that cannot be read is said at the end.
+- **Security groups.** Something that still uses a group makes EC2 answer `DependencyViolation`, and the step is `pending`. The message has the command that shows what it is.
+- **Check again.** Each step reads its resource again. One that is gone is done. One that is no longer kleya's, holds something, or got something of others is a `conflict`, and nothing is changed. `DeleteConflict`, `ConcurrentModification`, `OperationAborted`, `BucketNotEmpty` and `KMSInvalidStateException` lead to a new reading, for at most `IAM_PROPAGATION_SECONDS_MAX` (60).
+- **The way back.** The last lines name the `setup` command with a `--space-access` for each access that goes, or a `--space` if the bucket goes or is gone. An access to the bucket that `--space` cannot name, such as `team/work`, stands beside a `--space`, or else in a line of its own, because only `--space` makes the bucket. Access to another bucket that does not exist is left out and named, because a setup refuses it. The plugin asks S3 for that whether each bucket exists.
+
+A role of another region can have access to the bucket, given with `--space-access` there. The plugin does not look for it, and the step for the bucket says so.
+
 ### Permissions of the operator
 
-Launching needs far less than setting up. [`docs/aws-setup.md`](../../../docs/aws-setup.md#permissions) has a policy for each.
+Launching needs far less than setting up. [`docs/aws-setup.md`](../../../docs/aws-setup.md#permissions) has a policy for each, and one for tearing down.
 
 **Setup is for administrators.** Whoever may create a role, write its policy and pass it to an instance can give an instance any right in the account. No limit on names changes that. The launch policy has none of these rights: it passes only `role/kleya-node-<region>`, only to EC2.
 
