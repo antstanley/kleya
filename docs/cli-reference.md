@@ -103,13 +103,13 @@ Does the same as `kleya cap enable` for one capability, or for all in `capabilit
 
 ### `kleya launch`
 
-Launch a cloud Node via the active `kleya-node-<provider>` compute plugin (`node-provider/v1`), enroll over `kleya/core/1`, and optionally attach a Space, configure machine settings, run a job, and connect.
+Launch a cloud Node via the active `kleya-node-<provider>` compute plugin (`node-provider/v1`), enroll over `kleya/core/1`, and optionally attach a Space, configure machine settings, attach a [Library](library.md#attach-it-at-launch), run a job, and connect.
 
 ```text
 kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
              [--market spot|on-demand] [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
-             [--enrollment secret|fingerprint] [--machine <FILE>] [--remote-job <FILE>]
-             [--space <SPACE> [--ws <WS>] [--shared-write] [--lease-mode strict|optimistic]
+             [--enrollment secret|fingerprint] [--machine <FILE>] [--library <LIBRARY> | --no-library]
+             [--remote-job <FILE>] [--space <SPACE> [--ws <WS>] [--shared-write] [--lease-mode strict|optimistic]
              [--site <LABEL>]] [--preset <NAME[=VARIABLE]>]...
 ```
 
@@ -121,11 +121,13 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 | `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
 | `--connect` | Off | Open an interactive PTY login shell after bootstrap, with `--space` in the workspace (requires a local TTY) |
 | `--wait-bootstrap` | Off | Wait for authenticated `kleya-noded` readiness even without `--connect` |
-| `--no-wait-bootstrap` | Off | Return immediately after compute state reaches `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`) |
+| `--no-wait-bootstrap` | Off | Return immediately after compute state reaches `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, `--library`, or `--remote-job`) |
 | `--dry-run` | Off | Print one launch plan summary line on stdout without provisioning |
 | `--enrollment <MODE>` | `secret` | `secret` (workload KMS/secret delivery) or `fingerprint` (out-of-band BLAKE3 fingerprint verification) |
 | `--machine <FILE>` | Unset | Apply a `RemoteMachine` JSON document (<= 1 MiB) after readiness |
-| `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` |
+| `--library <LIBRARY>` | [`default_library`](configuration.md#full-annotated-configtoml) | Attach this [Library](library.md#attach-it-at-launch) after `--machine`. A name in `~/.config/kleya/libraries/`, or a path that contains a `/`. It is checked before anything is started |
+| `--no-library` | Off | Attach none, whatever `default_library` says |
+| `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` and the Library |
 | `--space <SPACE>` | Unset | Attach a configured Space to the launched Node and mount it at `~/space/<SPACE>` in a single pass (also enables `"spaces"` on first boot) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. The Node can change no other |
 | `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
@@ -141,7 +143,7 @@ stderr has one line for each stage and says at least once a minute what the laun
 | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 | `--enrollment fingerprint` | `running: id=<id> name=<name>` |
 
-`ready:` is printed before the Space, the machine settings and the job, so it stays if one of them fails. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
+`ready:` is printed before the Space, the machine settings, the Library and the job, so it stays if one of them fails. If the Library was not attached, stderr names the commands that do this and every other step that was left out, with the `--config`, `--profile` and `--region` of the launch. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
 
 ### `kleya list`
 
@@ -222,7 +224,7 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. Then it names the [stored secrets](credentials.md#stored-secrets) that the Node had got, because these work on. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. Then it names the [stored secrets](credentials.md#stored-secrets) that the Node had got, because these work on. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs. A Node that has ended has no name any more, although AWS shows it for about an hour. Its ID still finds it.
 
 The question shows the ID and the name of the Node as the provider knows it:
 
@@ -244,7 +246,7 @@ If a Space does not confirm within 35 seconds that its edits are stored, `kleya`
 |---|---|
 | `0` | The Node was terminated |
 | `2` | This host knows the Node from another provider. The message names the `--provider` to add |
-| `3` | No Node has this ID or exactly this name |
+| `3` | No Node has this ID or exactly this name. stderr says so if the only one with the name has ended |
 | `4` | Several Nodes have this name. Use an ID from the message |
 | `9` | Kleya does not manage the machine |
 | `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |

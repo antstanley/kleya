@@ -167,6 +167,8 @@ If the text came from a Node, treat it as a warning sign. `kleyad` and `kleya-no
 
 An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
 
+An `invalid NodeProviderResponse` comes from the provider plugin on your own host, such as `kleya-node-aws`. It is probably newer than your `kleya`, which then cannot read all of its answers. Run `kleya update`, which brings both to one version. Until then `kleya list` and `kleya terminate` can fail although the Nodes run.
+
 ## AWS EC2 & KMS enrollment errors
 
 ### `secret enrollment needs …` (exit `2`)
@@ -243,6 +245,8 @@ Nothing was started in either case. The message names the instance type, market,
 
 A handle is an ID or an exact name: `dev*`, `Dev` and `dev` are three different names. Take the ID or the name from `kleya list`. On AWS, a Node whose name looks like an instance ID (`i-` and at least 8 hexadecimal digits) is found only by its own ID.
 
+If stderr says `i-... had this name and has ended`, the Node was terminated. AWS still lists it for about an hour, as `Terminating` or `Terminated`, but its name no longer finds it. Its ID does.
+
 Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
 
 If this host knows the Node but its machine is gone, `kleya terminate` exits `3` and keeps its record. Check that `--region` and `--profile` are those of the launch. The plugin of another provider than AWS may accept the end of a machine that is gone: then `kleya terminate <ID> --yes` removes the record.
@@ -259,6 +263,16 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
   - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either. The log of the bootstrap is in the console output of the instance: `aws ec2 get-console-output --latest --output text --region <REGION> --instance-id <ID>`, which needs `ec2:GetConsoleOutput`. If your binaries have `s3://` URLs, look for `fatal error: An error occurred (403) when calling the HeadObject operation`. Then the role of the instance profile lacks [`s3:GetObject`](nodes.md#2-automatic-workload-enrollment---enrollment-secret-default) for them.
 
   Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
+
+### A launch did not attach the Library (exit `2` or `74`)
+
+Unless nothing was started, the Node runs, so do not launch again.
+
+- **`the Node refused the Library '...'`** (exit `2`): the lines before it name what is in conflict. Rename or remove it on the Node, or change the Library, and then run the commands that `kleya` prints under `To go on`.
+- **`the Node does not have the Library '...'`**: the launch ended before this step. Wait until the Node is ready, and run the commands below that line in their order.
+- **`the Library '...' cannot be used`** (exit `2`): nothing was started. The Library is `default_library` in the file that the error names. Correct one of the two, or launch with `--no-library`.
+- **Another reason, or an interrupt:** run the commands under `To go on`. If the Node has the Library already, `kleya library attach` changes nothing.
+- **`the settings of --machine and the Library '...' exclude each other`** (exit `2`): nothing was started. The document manages a file that the Library writes to, or moves the directory of a harness with a variable such as `CODEX_HOME`. Remove that, or launch with `--no-library`.
 
 ### `Node '...' did not answer within 30 s` (exit `74`)
 

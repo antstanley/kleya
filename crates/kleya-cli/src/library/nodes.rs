@@ -91,6 +91,19 @@ struct Message {
     bundle: Option<Arc<Library>>,
 }
 
+impl Message {
+    fn to_attach(library: &Arc<Library>, dry_run: bool, force: bool) -> Self {
+        Self {
+            request: NodeRequest::LibraryAttach {
+                bundle: library.payload(),
+                dry_run,
+                force,
+            },
+            bundle: Some(Arc::clone(library)),
+        }
+    }
+}
+
 /// Ask a Node about its Library.
 async fn ask(cfg: &ParsedConfig, binding: &HostBinding, message: Message) -> Result<LibraryReport> {
     let (mut bus, session, mut control) = open_verified_node_session(cfg, binding).await?;
@@ -163,6 +176,19 @@ async fn ask_within(
     Ok(report)
 }
 
+/// Install `library` on the Node of a launch, and return what the Node reports.
+pub(super) async fn attach_at_launch(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    library: &Arc<Library>,
+    cancel: &CancellationToken,
+) -> Result<LibraryReport> {
+    let dry_run = false;
+    let message = Message::to_attach(library, dry_run, false);
+    let request = (message, Asked::Attach { library, dry_run });
+    ask_within(cfg, binding, request, CHANGE_TIMEOUT, cancel).await
+}
+
 /// Install `library` on one Node after another.
 pub(super) async fn attach(
     cfg: &ParsedConfig,
@@ -172,14 +198,7 @@ pub(super) async fn attach(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let library = Arc::new(library);
-    let message = || Message {
-        request: NodeRequest::LibraryAttach {
-            bundle: library.payload(),
-            dry_run: args.dry_run,
-            force: args.force,
-        },
-        bundle: Some(Arc::clone(&library)),
-    };
+    let message = || Message::to_attach(&library, args.dry_run, args.force);
     let asked = Asked::Attach {
         library: &library,
         dry_run: args.dry_run,

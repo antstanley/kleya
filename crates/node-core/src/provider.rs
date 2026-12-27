@@ -96,14 +96,27 @@ pub enum ProviderNodeState {
     Pending,
     /// Node is running and reachable over the network.
     Running,
-    /// Node is shutting down / stopping.
+    /// Node is being stopped, and can come back.
     Stopping,
-    /// Node is stopped.
+    /// Node is stopped, and can come back.
     Stopped,
+    /// Node is being terminated, and never runs again.
+    Terminating,
     /// Node has been permanently terminated.
     Terminated,
     /// Provider reported an unrecognized or transitional state.
     Unknown,
+}
+
+impl ProviderNodeState {
+    /// Whether the Node never runs again. Its name is then free for another one.
+    #[must_use]
+    pub const fn has_ended(self) -> bool {
+        match self {
+            Self::Terminating | Self::Terminated => true,
+            Self::Pending | Self::Running | Self::Stopping | Self::Stopped | Self::Unknown => false,
+        }
+    }
 }
 
 /// Compute target kind supported by a provider plugin.
@@ -923,6 +936,25 @@ mod tests {
         }
         assert!(is_node_name("My Box, 2*"));
         assert!(!is_node_name("dev\nbox"));
+    }
+
+    #[test]
+    fn only_a_state_from_which_no_node_returns_is_an_end() {
+        use ProviderNodeState as State;
+        for (state, name, ended) in [
+            (State::Pending, "pending", false),
+            (State::Running, "running", false),
+            (State::Stopping, "stopping", false),
+            (State::Stopped, "stopped", false),
+            (State::Terminating, "terminating", true),
+            (State::Terminated, "terminated", true),
+            (State::Unknown, "unknown", false),
+        ] {
+            assert_eq!(state.has_ended(), ended, "{name}");
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+            let read: ProviderNodeState = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(read, state);
+        }
     }
 
     #[test]
