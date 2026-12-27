@@ -13,12 +13,14 @@ use super::{
     bundle::Library,
     literal::{self, Placeholders},
     names::{HarnessId, LibraryLabel, LibraryServerName},
+    server::{split_plugin_cwd, Transport},
 };
 use crate::config_invalid;
 use kleya_core::{model::primitives::LIBRARY_RESERVED_NAME, Blake3Digest, Result};
 use launcher::Resolved;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Directory for skills that most harnesses read, below the home directory.
 pub const SHARED_SKILLS: &str = ".agents/skills";
@@ -88,7 +90,8 @@ pub struct RenderedFile {
 }
 
 /// Syntax of a configuration file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ConfigFormat {
     /// JSON, in which some harnesses allow comments.
     Jsonc,
@@ -141,6 +144,49 @@ impl HarnessId {
             Self::Opencode => opencode::FILES[0],
         }
     }
+
+    /// The environment variable that moves the user configuration of the harness.
+    #[must_use]
+    pub const fn directory_variable(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => None,
+            Self::ClaudeCode => Some("CLAUDE_CONFIG_DIR"),
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Grok => Some("GROK_HOME"),
+            Self::Opencode => Some("XDG_CONFIG_HOME"),
+        }
+    }
+}
+
+/// Every name that the configuration file at `path` can have, or none for another file.
+#[must_use]
+pub fn config_names(path: &str) -> Option<&'static [&'static str]> {
+    let all = [
+        antigravity::FILES,
+        codex::FILES,
+        grok::FILES,
+        opencode::FILES,
+    ];
+    all.into_iter().find(|files| files.contains(&path))
+}
+
+/// Keys of another table in the configuration file at `path` where its harness looks for servers.
+#[must_use]
+pub fn rival_keys(path: &str) -> Option<&'static [&'static str]> {
+    opencode::FILES
+        .contains(&path)
+        .then_some(opencode::RIVAL_KEYS)
+}
+
+/// The directory of a skill or plugin that a rendered file belongs to.
+#[must_use]
+pub fn directory_of(path: &str) -> &str {
+    // `.agents/skills/<name>/…` and `.claude/skills/<name>/…`
+    let end = path
+        .match_indices('/')
+        .nth(2)
+        .map_or(path.len(), |(at, _)| at);
+    &path[..end]
 }
 
 /// Run the adapter of every harness that the Library names.
@@ -177,6 +223,28 @@ pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
     }
     debug_assert!(rendered.tables.len() <= index.harnesses.len());
     Ok(rendered)
+}
+
+/// Directories that the plugins of a Library need below the one for plugin data: one for each
+/// plugin, and each `cwd` that a server has there.
+#[must_use]
+pub fn plugin_data_directories(library: &Library) -> BTreeSet<String> {
+    let index = library.index();
+    let mut needed: BTreeSet<_> = index.plugins.iter().map(ToString::to_string).collect();
+    for entry in index.servers.values() {
+        let (Some(label), Transport::Stdio { cwd: Some(cwd), .. }) =
+            (&entry.plugin, &entry.server.transport)
+        else {
+            continue;
+        };
+        if let Some((literal::PLUGIN_DATA, below)) = split_plugin_cwd(cwd) {
+            if !below.is_empty() {
+                needed.insert(format!("{label}/{below}"));
+            }
+        }
+    }
+    debug_assert!(needed.len() >= index.plugins.len());
+    needed
 }
 
 /// Copy every skill to `directory`. Only some harnesses document that they follow symlinks.
