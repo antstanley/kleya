@@ -974,7 +974,7 @@ Each is a proposal of its own. Of `node_agents`, `exec` that starts in the works
 
 ## Merge plan
 
-1. Since C4, [`08-local-copy.md`](../spaces/specs/08-local-copy.md) describes what C4 has built, and lists at its end what is missing. The other pages have what belongs to it. C5, C5c and C6 put the rest of each block in place.
+1. Since C4, [`08-local-copy.md`](../spaces/specs/08-local-copy.md) describes what C4 has built, and lists at its end what is missing. The other pages have what belongs to it. C5, C5c and C6 put the rest of each block in place. C5c also replaces what the pages say against `jj` until then: the row for `.jj/` on the disk, the section `jj`, the reason `jj`, "Git only" and its Decision.
 2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements.
 3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`. All of them are there since C4.
 4. If `aws_compute_backends` is merged first, change its rows and its Decision on Spaces as [above](#other-change-specs).

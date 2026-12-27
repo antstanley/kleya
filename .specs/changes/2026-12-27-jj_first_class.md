@@ -22,6 +22,7 @@ The other gaps cost work and not data: a new Space has no `jj` repository, commi
 | [`spaces/specs/01-domain-model.md`](../spaces/specs/01-domain-model.md) | Place of contributions |
 | [`spaces/specs/04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | `JJ_CONFIG` in `kleya space exec` |
 | [`spaces/specs/05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Place of the contribution of a quarantine |
+| [`spaces/specs/08-local-copy.md`](../spaces/specs/08-local-copy.md) | Place of contributions |
 | [`05-bootstrap-rendering.md`](../05-bootstrap-rendering.md) | Version of `jj` |
 | [`08-testing.md`](../08-testing.md) | `jj` beside a Git worktree |
 
@@ -162,7 +163,7 @@ Current text:
 
 Becomes:
 
-> For `jj` it sets `JJ_CONFIG` to the files that `jj config path --user` names, or those in a `JJ_CONFIG` that it was given, followed by a file of its own in `<run_dir>`. So all settings of the user stay, and only these are added: `signing.behavior = "drop"`, `signing.backend = "ssh"`, `signing.key`, `signing.backends.ssh.program` with the path of the running `kleya`, `signing.backends.ssh.allowed-signers`, and `revsets.git-sign-on-push = "~signed() & mine()"`. `jj` therefore signs the commits of the user when it pushes them, and `jj sign -r <revisions>` signs at any other time. It does not sign each snapshot: `jj` writes a commit for every command that finds an edit, and with a signature for each, not even `jj status` would work while the daemon cannot sign. Without `jj` on the `PATH`, or without `commit_signing`, `JJ_CONFIG` is not set for this.
+> For `jj` it sets `JJ_CONFIG` to the files that `jj config path --user` names, or those in a `JJ_CONFIG` that it was given, followed by a file of its own in the [runtime directory](../../core/specs/03-capability-bus-ipc.md). So all settings of the user stay, and only these are added: `signing.behavior = "drop"`, `signing.backend = "ssh"`, `signing.key`, `signing.backends.ssh.program` with the path of the running `kleya`, `signing.backends.ssh.allowed-signers`, and `revsets.git-sign-on-push = "~signed() & mine()"`. `jj` therefore signs the commits of the user when it pushes them, and `jj sign -r <revisions>` signs at any other time. It does not sign each snapshot: `jj` writes a commit for every command that finds an edit, and with a signature for each, not even `jj status` would work while the daemon cannot sign. Without `jj` on the `PATH`, or without `commit_signing`, `JJ_CONFIG` is not set for this.
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Decisions (Add)
 
@@ -170,9 +171,9 @@ Becomes:
 > - *Refs before operations.* **A `jj` operation is used only where all refs that it names are.** `jj` treats a missing ref as the deletion of its commits, so half of a change is worse than none.
 > - *`jj` signs at the push.* **Not each snapshot.** Three commits with twelve edits took 15 signatures the other way, 3 more for one rebase, and 3 in all at the push. Commits that are merged inside the Space and never pushed by their author need `jj sign`.
 
-### `.specs/spaces/specs/01-domain-model.md` → table of operations (Modify)
+### `.specs/spaces/specs/01-domain-model.md` → Required query patterns (Modify)
 
-In the row "Show what other hosts contribute" of the table of operations:
+In the row "Show what other hosts contribute":
 
 Current text:
 
@@ -182,7 +183,7 @@ Becomes:
 
 > `refs/space/` lookups
 
-### `.specs/spaces/specs/04-mesh-and-credentials.md` → Consumption (Modify)
+### `.specs/spaces/specs/04-mesh-and-credentials.md` → Space-attached credentials and identities (Modify)
 
 Current text:
 
@@ -191,6 +192,14 @@ Current text:
 Becomes:
 
 > (`KLEYA_SPACE`, `KLEYA_SPACE_WS`, `GIT_CONFIG_*`, `JJ_CONFIG`) for `git` and `jj` when `commit_signing` is enabled
+
+Also, current text:
+
+> while signing `git` commits locally through
+
+Becomes:
+
+> while signing `git` and `jj` commits locally through
 
 ### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` → Restoring and deleting a quarantine (Modify)
 
@@ -202,13 +211,33 @@ Becomes:
 
 > has to be in the history of a ref of this host outside of `refs/space/`;
 
-### `.specs/05-bootstrap-rendering.md` → introduction (Add)
+Also, current text:
+
+> are shown at `refs/remotes/space/<ws>@epoch-<E>/`
+
+Becomes:
+
+> are shown at `refs/space/<ws>@epoch-<E>/`
+
+### `.specs/spaces/specs/08-local-copy.md` → Git (Modify)
+
+Pull request C5b of [`space_without_mount`](2026-12-26-space_without_mount.md) rewrites this section. If it is merged first, change the same name in its text.
+
+Current text:
+
+> - **`refs/remotes/space/`, `refs/remotes/space-shared/` and `kleya-space/`** on the disk
+
+Becomes:
+
+> - **`refs/space/`, `refs/remotes/space-shared/` and `kleya-space/`** on the disk
+
+### `.specs/05-bootstrap-rendering.md` → Template body (Add)
 
 After the paragraph that begins "The [embedded template]":
 
 > `jj` is installed in the version that the tests of Kleya use, `JJ_CLI_VERSION` of `kleya-bootstrap-assets`. CI installs the same one. Its on-disk format and its merging of operations are not a stable interface, so a new version comes with a pull request that runs those tests.
 
-### `.specs/08-testing.md` → coverage list (Add)
+### `.specs/08-testing.md` → Regression coverage (Add)
 
 > - Run each test of `jj` with workspaces that have a Git worktree beside them and with ones that have none. Between two hosts, limited or not: no `jj` command on either side abandons a commit or removes a file that its user did not touch, after contributions were shown and withdrawn, after a bookmark was pushed to a remote and the workspace went to another host, and with a branch that is checked out with `git switch`.
 
@@ -252,7 +281,7 @@ In the order in which they stand in the way. J1 and J2 end a loss of files, so t
 
 J3 and J4 depend on nothing and can start at once. The attribute files of macOS (dogfooding 65 and 67) stay with [`macos_mount_files`](2026-12-26-macos_mount_files.md), whose tests on macOS should include `jj` with a Git worktree.
 
-**J1.** `MANAGED_REMOTE` in [`refs.rs`](../../crates/space-core/src/shared/refs.rs) has the place, and `classify` there needs the new one as managed. [`slices.rs`](../../crates/space-core/src/slices.rs), `local_copy/rules.rs` and the tests name it as text. The names that a snapshot has do not change, so hosts of both versions should read each other's contributions (found by reading).
+**J1.** `MANAGED_REMOTE` in [`refs.rs`](../../crates/space-core/src/shared/refs.rs) has the place, and `class` there needs the new one as managed. [`slices.rs`](../../crates/space-core/src/slices.rs), `local_copy/rules.rs` and the tests name it as text. The names that a snapshot has do not change, so hosts of both versions should read each other's contributions (found by reading).
 
 **J2.** `try_heads` in [`heads.rs`](../../crates/space-daemon/src/publication/heads.rs) already runs the trial and can hold the heads back. It gets the refs to compare from `jj` in the trial copy, with `--at-operation`. `restore_operations` in [`restore.rs`](../../crates/space-daemon/src/contributions/restore.rs) needs the same for a workspace that moves. The remote-tracking refs join the contribution in [`repository.rs`](../../crates/space-daemon/src/contributions/repository.rs), with the objects that they need. How much larger that makes the contribution of an agent that has fetched much was not measured. Measure it, and if it matters, carry only refs that the operation names.
 
@@ -300,7 +329,7 @@ jj status; ls; jj bookmark list --all
 
 ## Merge plan
 
-1. After each pull request, apply its blocks to the canonical pages and set their `**Date:**`: J1 the place `refs/space/` everywhere, J2 the order and the remote-tracking refs, J3 signing and `04`, J4 the bootstrap. The block for `08-testing.md` comes with J1.
+1. After each pull request, apply its blocks to the canonical pages and set their `**Date:**`: J1 the place `refs/space/` on all pages, J2 the order and the remote-tracking refs, J3 signing and `04`, J4 the bootstrap. The block for `08-testing.md` comes with J1.
 2. There are no type changes.
 3. After J4, set `**Status:**` here to `Merged`, add `**Merged:**`, move this file to `.specs/changes/merged/`, and add one `../` to each of its relative links.
 4. Remove this file from the list in `.specs/README.md`, and add it under "Merged".
