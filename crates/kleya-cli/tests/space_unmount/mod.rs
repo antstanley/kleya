@@ -527,7 +527,7 @@ async fn an_interrupt_ends_the_wait_for_a_deletion() {
     let out = ended
         .expect("the command goes on after an interrupt")
         .unwrap();
-    assert_eq!(out.status.code(), Some(10));
+    assert_eq!(out.status.code(), Some(130));
     assert_eq!(out.stdout, b"");
 }
 

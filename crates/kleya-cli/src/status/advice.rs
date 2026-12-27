@@ -83,7 +83,7 @@ pub(super) fn about_absent(node: &str, provider: &PluginName, is_listed: bool) -
     if is_manual(provider) {
         return format!(
             "It may be starting, stopped or gone. Only if it is gone for good, forget it with \
-             'kleya node revoke {node}', which cannot be undone"
+             '{Kleya} node revoke {node}', which cannot be undone"
         );
     }
     let state = if is_listed {
