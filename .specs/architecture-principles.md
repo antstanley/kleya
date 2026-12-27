@@ -1,6 +1,6 @@
 # Architecture Principles
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya` is a multi-crate hexagonal Rust workspace shipping modular core, CLI, capability, and provider binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, and `kleya-enroll-aws`). Shared primitives live in `kleya-core`; the versioned local Unix-socket bus contract lives in `kleya-ipc`; transport and post-quantum peer authentication live in `kleya-net` (`kleyad`); lightweight operator AWS SSO/STS auth lives in `kleya-auth-aws` (`kleya`); Nodes domain and `node-provider/v1` types live in `node-core`; Spaces domain types live in `space-core`; and cloud compute provisioning and workload secret decryption live in out-of-process stdio JSON-RPC plugins (`kleya-node-aws`, `kleya-enroll-aws`) with one-way inward dependencies.
 
@@ -129,7 +129,7 @@ Workspace dependency rules (dev-dependencies for in-process integration harnesse
 2. `kleyad` (`kleya-daemon`) and `kleya-net` import zero cloud SDKs; `kleya-net` is the sole workspace crate depending on `iroh`.
 3. `kleya-cli` links only `kleya-auth-aws` (SSO + STS session auth) and zero compute provisioning SDKs (`aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, `aws-sdk-kms`), zero `iroh`, zero `space-nfs`, zero `redb`, and zero `aws-sdk-s3`.
 4. `kleya-node-aws` isolates AWS EC2/SSM/IAM/KMS provisioning and AL2023 bootstrap rendering as an out-of-process `node-provider/v1` plugin; `kleya-enroll-aws` isolates remote EC2 IMDSv2 + KMS decryption as a tiny `enroll-provider/v1` helper.
-5. `node-core` and `space-core` depend only on `kleya-core` and import zero network, cloud, or OS-mount crates; Spaces never depends on `node-core` or any compute provider plugin.
+5. `node-core` and `space-core` depend only on `kleya-core` and import zero network, cloud, or OS-mount crates. `node_core::health` reads the disk, memory and load of its own host, with `rustix` and, on macOS only, `sysinfo`. Spaces never depends on `node-core` or any compute provider plugin.
 
 ---
 
@@ -156,7 +156,7 @@ Workspace dependency rules (dev-dependencies for in-process integration harnesse
 
 Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `kleya-node-aws`, `kleya-enroll-aws`) wires only the adapters required by its role, communicating across Tier 1 capability boundaries via `kleya-ipc` (`AF_UNIX`) and across Tier 2 provider/auth/enrollment plugin boundaries via versioned stdio JSON-RPC:
 
-- **Shared and capability domain crates** (`kleya-core`, `node-core`, `space-core`) stay pure, deterministic, and SDK-free so unit and state-machine tests run with in-memory fakes.
+- **Shared and capability domain crates** (`kleya-core`, `node-core`, `space-core`) stay SDK-free, and pure and deterministic apart from `node_core::health` and local files, so unit and state-machine tests run with in-memory fakes.
 - **Adapter crates** (`kleya-net`, `kleya-auth-aws`, `space-s3`, `space-nfs`) isolate networking, session auth, S3 HTTP, and ONC-RPC/NFSv3 I/O behind typed ports.
 - **Executable crates** (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `kleya-node-aws`, `kleya-enroll-aws`) compose only the adapters needed for their trust boundary.
 
