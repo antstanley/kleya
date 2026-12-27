@@ -1,9 +1,12 @@
 //! Going on with a copy that an earlier daemon or grant has left.
 
-use super::{LocalCopy, Phase};
-use crate::local_copy::{
-    end::kept_aside,
-    recover::{recover, HeldEpochs},
+use super::{LocalCopy, Phase, Reach};
+use crate::{
+    contributions::tools::MountUse,
+    local_copy::{
+        end::kept_aside,
+        recover::{recover, HeldEpochs},
+    },
 };
 use space_core::{
     model::{LocalCopyRecord, WorkspaceName},
@@ -21,8 +24,9 @@ impl LocalCopy {
         space_dir: PathBuf,
         vfs: Arc<SpaceVfs>,
         wall_clock: Arc<dyn WallClock>,
+        in_use: Arc<MountUse>,
     ) -> Arc<Self> {
-        let copy = Self::new(record, space_dir, vfs, wall_clock);
+        let copy = Self::new(record, space_dir, vfs, wall_clock, in_use);
         copy.shown().phase = Phase::Left;
         copy
     }
@@ -79,7 +83,10 @@ impl LocalCopy {
             let placed = held.keys().filter(|workspace| is_placed(workspace));
             let mut shown = copy.shown();
             shown.placed = placed.cloned().collect();
-            shown.has_repository = engine.trees.contains_key(&DiskTree::Repository);
+            if engine.trees.contains_key(&DiskTree::Repository) {
+                shown.reach = Reach::Workspace;
+                copy.in_use.open();
+            }
             shown.aside = aside;
             shown.phase = Phase::Open;
             Ok(())

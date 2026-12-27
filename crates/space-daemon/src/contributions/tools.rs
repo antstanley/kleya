@@ -1,14 +1,14 @@
 //! Runs Git and `jj` on the repository of the Space.
 //!
-//! Both read through the mount of this daemon. Whoever calls this holds no lock that an NFS call
-//! needs, nor the state of the daemon. They run without the config of the user and without hooks,
-//! and see nothing of the environment of the daemon.
+//! Both read through the mount of this daemon, or in its local copy. Whoever calls this holds no
+//! lock that an NFS call needs, nor the state of the daemon. They run without the config of the
+//! user and without hooks, and see nothing of the environment of the daemon.
 
 use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
 use space_core::{
     limits::REPO_TOOL_OUTPUT_BYTES_MAX,
     model::WorkspaceName,
-    shared::{ConfigKey, Oid},
+    shared::{ConfigKey, Oid, RefName},
     Result, SpaceError,
 };
 use space_nfs::beside_tasks;
@@ -32,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 /// What `jj` prints for its root commit.
 const ROOT_COMMIT: &[u8] = &[b'0'; 40];
+/// What Git takes for the value of a ref that is not there.
+const NO_OBJECT: &str = "0000000000000000000000000000000000000000";
 /// Exit code of `git config --unset-all` for a key that is not there.
 const CONFIG_KEY_MISSING: i32 = 5;
 /// How many objects of a pack are looked for before the others.
@@ -49,6 +51,55 @@ pub struct JjState {
     pub head: Option<Oid>,
     /// Commits of each local bookmark. A conflicted one has several, and a deleted one none.
     pub bookmarks: BTreeMap<String, BTreeSet<Oid>>,
+}
+
+/// What a ref has to be before it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Before {
+    /// Whatever it is. Only the daemon writes the ref.
+    Any,
+    /// It is not there.
+    Missing,
+    /// It has this value.
+    Is(Oid),
+}
+
+/// One change of a ref with [`RepoTools::update_refs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefEdit {
+    /// The ref.
+    pub name: RefName,
+    /// What it has to be before.
+    pub before: Before,
+    /// Its new value, or `None` to delete it.
+    pub to: Option<Oid>,
+}
+
+/// `edits` as the input of `git update-ref --stdin -z`. Refs are deleted in a transaction of their
+/// own if others are written, because Git does not let `a` take the place of `a/b` in one.
+fn ref_commands(edits: &[RefEdit]) -> String {
+    let (deleted, written): (Vec<_>, Vec<_>) = edits.iter().partition(|edit| edit.to.is_none());
+    let mut commands = String::new();
+    for edits in [deleted, written] {
+        if edits.is_empty() {
+            continue;
+        }
+        commands.push_str("start\0");
+        for RefEdit { name, before, to } in edits {
+            let before = match before {
+                Before::Any => String::new(),
+                Before::Missing => NO_OBJECT.to_owned(),
+                Before::Is(oid) => oid.to_string(),
+            };
+            let line = match to {
+                Some(to) => format!("update {name}\0{to}\0{before}\0"),
+                None => format!("delete {name}\0{before}\0"),
+            };
+            commands.push_str(&line);
+        }
+        commands.push_str("commit\0");
+    }
+    commands
 }
 
 /// Knows which commands run in the mount. Their files and directories there would keep the kernel
@@ -658,6 +709,32 @@ impl RepoTools {
         let id = printed.trim_ascii().strip_prefix(b"pack\t");
         let id = id.ok_or_else(|| failed("git index-pack has not named the pack"))?;
         Ok(Ok(parse_oid(id)?.to_string()))
+    }
+
+    /// Delete refs of this repository, and then write others. Of each of the two, Git does all or
+    /// nothing, and a ref changes only while it is what its edit says. The inner error is what Git
+    /// says, for example that a command has locked a ref.
+    ///
+    /// Git makes no reflog for them, and follows no symbolic ref.
+    pub async fn update_refs(&self, edits: &[RefEdit]) -> Result<std::result::Result<(), String>> {
+        if edits.is_empty() {
+            return Ok(Ok(()));
+        }
+        let mut command = self.git();
+        command.args(["-c", "core.logAllRefUpdates=false"]).args([
+            "update-ref",
+            "--no-deref",
+            "--stdin",
+            "-z",
+        ]);
+        let input = ref_commands(edits);
+        let finished = self.run_with(command, input.as_bytes()).await?;
+        if !finished.status.success() && is_about_input(&finished) {
+            return Ok(Err(finished.stderr.trim().to_owned()));
+        }
+        finished
+            .checked("git update-ref")
+            .map(|_| Ok::<(), String>(()))
     }
 
     fn jj(&self, workspace: &WorkspaceName, operation: &str) -> Command {

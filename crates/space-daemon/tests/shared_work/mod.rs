@@ -5,6 +5,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod conflicts;
+#[cfg(target_os = "linux")]
+mod copied;
 mod following;
 mod moves;
 mod narrow;

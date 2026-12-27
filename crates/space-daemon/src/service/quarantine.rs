@@ -217,7 +217,7 @@ impl AttachedSpace {
             store: Arc::clone(&self.store),
             vfs: Arc::clone(&self.vfs),
             host_endpoint: self.host_endpoint,
-            applier: self.mounted_at().map(|_| applier()),
+            applier: self.repository_at().map(|_| applier()),
         }
     }
 

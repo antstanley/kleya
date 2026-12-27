@@ -6,9 +6,12 @@ use space_core::{
     ports::SystemClock,
     SpaceError,
 };
-use space_daemon::local_copy::{
-    keeper::{LocalCopy, Placed},
-    record::{create_root, new_record, write_record},
+use space_daemon::{
+    contributions::tools::MountUse,
+    local_copy::{
+        keeper::{LocalCopy, Placed},
+        record::{create_root, new_record, write_record},
+    },
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::runtime::Runtime;
@@ -23,22 +26,21 @@ fn new_copy(dir: &Path, workspace: &WorkspaceName) -> Arc<LocalCopy> {
     create_root(&record).unwrap();
     let vfs = Arc::new(open_store(dir));
     vfs.activate_workspace_lease(workspace).unwrap();
-    let copy = LocalCopy::new(record, dir.to_path_buf(), vfs, Arc::new(SystemClock));
+    let in_use = Arc::new(MountUse::default());
+    let clock = Arc::new(SystemClock);
+    let copy = LocalCopy::new(record, dir.to_path_buf(), vfs, clock, in_use);
     assert!(copy.add([workspace.clone()]));
     copy
 }
 
-/// A runtime whose only thread for work that blocks is busy until the sender is dropped.
-fn with_busy_thread() -> (Runtime, std::sync::mpsc::Sender<()>) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+/// A runtime with one thread for work that blocks.
+fn small_runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
         .enable_all()
         .build()
-        .unwrap();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    runtime.spawn_blocking(move || released.recv().unwrap_err());
-    (runtime, release)
+        .unwrap()
 }
 
 /// The interrupt comes before the work that it is to end, and nothing repeats it.
@@ -47,7 +49,12 @@ fn a_workspace_that_is_given_up_before_its_files_are_written_is_not_copied_in() 
     let dir = disk_dir();
     let workspace = WorkspaceName::new("dev").unwrap();
     let copy = new_copy(dir.path(), &workspace);
-    let (runtime, release) = with_busy_thread();
+    let runtime = small_runtime();
+    let repository = runtime.block_on(copy.place_next());
+    assert!(matches!(repository, Some(Placed::Repository)));
+    // The thread is busy until the sender is dropped.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    runtime.spawn_blocking(move || released.recv().unwrap_err());
     let placing = Arc::clone(&copy);
     let placing = runtime.spawn(async move { placing.place_next().await });
     let taking = runtime.block_on(async {

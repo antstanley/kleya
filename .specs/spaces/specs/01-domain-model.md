@@ -96,7 +96,7 @@
 | `LISTING_PARTS_MAX` | `1_024` | Parts of one `union-cas` snapshot, or of the contribution in one workspace snapshot |
 | `LISTED_FILES_MAX` / `SHARED_DEPTH_MAX` | `1_000_000` / `64` | Files and directories, and directory levels, that one snapshot of a shared slice lists itself |
 | `SHARED_PASS_GAP` | `1 s` | Least time between two passes over the shared slices (`space-daemon`) |
-| `SHARED_FIRST_TIMEOUT` | `10 s` | Time for which the flush of a workspace waits for the publication of shared data (`space-daemon`) |
+| `SHARED_FIRST_TIMEOUT` | `10 s` | Time for which the flush of a workspace, and the copying in of a repository, wait for the shared data (`space-daemon`) |
 | `NAME_CALLS_MAX` / `NAME_CALLS_UNTOLD_MAX` | `128` / `64` | Changes of names in `shared/` under way at once, and answers kept whose client has gone (`space-daemon`) |
 | `CLAIM_RETRY_PAUSE` | `200 ms` | Pause before a change of a claim is tried again (`space-daemon`) |
 | `CLAIM_REPEAT_LIMIT` | `120 s` | Time for which a claim, or the answer to a change of names in `shared/`, is kept whose client left before it got the answer (`space-daemon`) |
