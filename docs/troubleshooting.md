@@ -443,6 +443,31 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
 
 If `restore` exits `74`, its message says what is missing: the restored files are not in the bucket yet, so keep the quarantine until `kleya space ws flush` succeeds; or its commits and artifacts are not all shown, so repeat the command once the named problem is solved; or the content of a file is gone from the bucket. In that case, look for it in `ws/.quarantine/` on the host that made the edits before you delete anything.
 
+### `jj may hide commits`, or files disappeared after a `jj` command
+
+`kleya-spaced` sets `git.abandon-unreachable-commits = false` in each `jj` repository of a Space. Without that, `jj` prints `Abandoned <n> commits that are no longer reachable` when a branch is gone, and removes the files of these commits. If `last_error` in the `shared` line of `kleya space status <SPACE>` says `jj may hide commits in ws/<ws>`, the setting is missing there. The reason follows:
+
+- **`Permission denied` or `Read-only file system`:** `kleya-spaced` cannot write to `~/.config/jj/`, or to `$XDG_CONFIG_HOME/jj/`. Correct the permissions.
+- **`jj is not installed`:** `kleya-spaced` looks on its own `PATH` and in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install `jj` in one of them. If nobody uses `jj` on this host, you can ignore the line.
+- **`Configuration cannot be parsed`:** correct the file that the message names.
+
+It is tried again within a minute. You can also run this in the workspace yourself:
+
+```bash
+jj config set --repo git.abandon-unreachable-commits false
+```
+
+**To get hidden commits back**, for example those that an earlier version of Kleya has not protected, set the value as above, and then look for the operation `import git refs` that hid them:
+
+```bash
+jj op log                               # find the ID of the operation
+jj op show <operation>                  # lists the commits as (hidden)
+jj bookmark create rescued -r <commit>  # the last one that you need: those before it come along
+jj rebase -s @ -d rescued               # put your current work on top of it
+```
+
+`jj op restore` brings them back too, but it also takes everything out of the workspace that you have done since.
+
 ### `Ref was in a conflicted state from the last import`
 
 Two hosts have changed a branch, and `jj git export` does not write it until you have imported. Nothing is lost. Run `jj git import`, set the bookmark again and export. See [Merging a branch that has diverged](spaces.md#merging-a-branch-that-has-diverged).
