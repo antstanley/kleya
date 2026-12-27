@@ -1,6 +1,7 @@
 //! Provider configuration parsed from `[providers.aws]` (`provider_config`).
 
 use crate::{
+    identity::check_account,
     limits::{DISK_GIB_DEFAULT, EC2_DISK_GIB_MAX, EC2_DISK_GIB_MIN},
     AwsPluginError, Result,
 };
@@ -154,6 +155,15 @@ pub struct AwsProviderConfig {
     /// Optional AWS CLI profile name.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The only account in which this configuration may be used.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// KMS key for `--enrollment secret` that kleya did not make.
+    #[serde(default)]
+    pub enrollment_key_arn: Option<String>,
+    /// Instance profile for `--enrollment secret` that kleya did not make.
+    #[serde(default)]
+    pub instance_profile_arn: Option<String>,
     /// Optional custom AWS endpoint URL (e.g. Floci emulator).
     #[serde(default)]
     pub endpoint_url: Option<String>,
@@ -201,6 +211,9 @@ impl Default for AwsProviderConfig {
         Self {
             region: default_region(),
             profile: None,
+            account_id: None,
+            enrollment_key_arn: None,
+            instance_profile_arn: None,
             endpoint_url: None,
             instance_type: default_instance_type(),
             market: default_market(),
@@ -253,6 +266,16 @@ impl AwsProviderConfig {
             ));
         }
         check_disk_gib(self.disk_gib)?;
+        if let Some(account) = &self.account_id {
+            check_account(account)?;
+        }
+        if self.enrollment_key_arn.is_some() != self.instance_profile_arn.is_some() {
+            return Err(AwsPluginError::ConfigInvalid(
+                "set both enrollment_key_arn and instance_profile_arn, or neither: the role in \
+                 the profile has to be allowed to use that key"
+                    .into(),
+            ));
+        }
         if let Some(ami) = &self.ami_id {
             AmiId::new(ami)?;
         } else if !matches!(
@@ -322,6 +345,25 @@ mod tests {
             let err = AwsProviderConfig::from_value(&json!({ "disk_gib": gib })).unwrap_err();
             assert!(err.to_string().contains("8 to 16384 GiB"), "{err}");
         }
+    }
+
+    #[test]
+    fn an_account_is_checked_and_the_two_arns_belong_together() {
+        let read = |value| AwsProviderConfig::from_value(&value);
+        let cfg = read(json!({"account_id": "111122223333"})).unwrap();
+        assert_eq!(cfg.account_id.as_deref(), Some("111122223333"));
+        for wrong in [
+            json!("11112222333"),
+            json!("1111222233334"),
+            json!(111_122_223_333_u64),
+        ] {
+            assert!(read(json!({ "account_id": wrong })).is_err());
+        }
+        let (key, profile) = ("arn:key", "arn:profile");
+        let both = json!({"enrollment_key_arn": key, "instance_profile_arn": profile});
+        assert!(read(both).is_ok());
+        assert!(read(json!({ "enrollment_key_arn": key })).is_err());
+        assert!(read(json!({ "instance_profile_arn": profile })).is_err());
     }
 
     #[test]

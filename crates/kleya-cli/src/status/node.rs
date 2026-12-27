@@ -10,11 +10,12 @@ use super::{
 };
 use crate::{
     bus::{BusFailure, KleyadBus, RemoteAnswer, RuntimePaths, LOCAL_REVISION},
-    space::{read_space_reply, shell_word},
+    space::read_space_reply,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
     limits::{NODES_ASKED_SECONDS, STATUS_SPACES_MAX},
+    util::shell_word,
     CapabilityName, Error, PluginName, Result,
 };
 use kleya_ipc::{

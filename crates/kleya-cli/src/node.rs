@@ -91,9 +91,10 @@ pub fn manual_enroll_nonce(controller: &IrohEndpointId, host_id: &str) -> Blake3
     Blake3Digest::from_bytes(hasher.finalize().as_bytes())
 }
 
-/// Dispatch `kleya node provider [list | enable | disable | update]`.
+/// Dispatch `kleya node provider [list | enable | disable | update | setup]`.
 pub async fn run_provider(
     action: ProviderCommand,
+    cli: &Cli,
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
@@ -136,6 +137,7 @@ pub async fn run_provider(
             }
             shown.map(|()| 0)
         }
+        ProviderCommand::Setup(args) => crate::setup::run(&args, cli, cfg, cancel).await,
     }
 }
 
@@ -211,12 +213,7 @@ pub async fn run_list(
 ) -> Result<i32> {
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(
-        cfg,
-        &provider,
-        cli.region.as_deref(),
-        cli.profile.as_deref(),
-    );
+    let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let nodes = client.list(None, pcfg, cancel).await?;
     let _ = client.shutdown().await;
@@ -277,12 +274,7 @@ pub async fn run_launch(
     validate_launch_flags(args)?;
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(
-        cfg,
-        &provider,
-        cli.region.as_deref(),
-        cli.profile.as_deref(),
-    );
+    let pcfg = build_provider_config(cfg, &provider);
 
     let machine_bytes = match &args.machine {
         Some(path) => {
@@ -604,7 +596,7 @@ pub async fn run_node(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     match action {
-        NodeCommand::Provider { action } => run_provider(action, cfg, cancel).await,
+        NodeCommand::Provider { action } => run_provider(action, cli, cfg, cancel).await,
         NodeCommand::Enroll {
             handle,
             fingerprint,
@@ -1814,12 +1806,7 @@ async fn resolve_known_binding(
     }
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(
-        cfg,
-        &provider,
-        cli.region.as_deref(),
-        cli.profile.as_deref(),
-    );
+    let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
