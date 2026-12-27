@@ -2,7 +2,7 @@
 
 **Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** spaces, with additions to cli and testing
 
-On a Linux host whose kernel or container allows no NFSv3 mount, `kleya-spaced` will put the repository and the leased workspace on the local disk as ordinary files, a **local copy**. It will look for changes there every few seconds and take them into the encrypted local store that a mount writes to. From there everything stays as it is: flush, encryption in the bucket, leases, epochs, quarantine, and the way in which commits reach other hosts. A copy cannot refuse a write and is not encrypted on the disk, and the spec says what takes the place of each guarantee. Claims and `kleya space artifact publish` and `get` need a mount and do not work on a copy. Hosts that can mount go on to use NFSv3, and nothing changes for them.
+On a Linux host whose kernel or container allows no NFSv3 mount, `kleya-spaced` will put the repository and the leased workspace on the local disk as ordinary files, a **local copy**. It will look for changes there every few seconds and take them into the encrypted local store that a mount writes to. From there everything stays as it is: flush, encryption in the bucket, leases, epochs, quarantine, and the way in which commits reach other hosts. Git and `jj` both work in a copy. A copy cannot refuse a write and is not encrypted on the disk, and the spec says what takes the place of each guarantee. Claims and `kleya space artifact publish` and `get` need a mount and do not work on a copy. Hosts that can mount go on to use NFSv3, and nothing changes for them.
 
 ---
 
@@ -103,15 +103,15 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > | Path | In a copy |
 > |---|---|
-> | `ws/<ws>/` | Every file of each leased workspace. Writable |
+> | `ws/<ws>/` | Every file of each leased workspace, with its `.jj/`. Writable |
 > | `repo/.git/` | The whole repository, with `worktrees/<ws>/` of the leased workspaces. Writable, as Git needs it |
-> | `repo/.jj/`, `ws/<ws>/.jj/` | Not there, see [`jj`](#jj) |
+> | `repo/.jj/` | The whole `jj` repository of the Space, if it has one. Writable, see [`jj`](#jj) |
 > | `shared/` | A read-only view of what the hosts share. `shared/claims/` is not there |
 > | `artifacts/` | Not there |
 > | `ws/.quarantine/` | Only what this copy has lost to another host since it began |
 > | `.kleya/` | Unfinished and ended trees, and `copy-id`, 16 random bytes as hex |
 >
-> The root has mode `0500`, so no other user but root can read anything. `ws/`, `repo/`, and everything in `shared/` have no write permission either (`0555`, `0444`). Git therefore cannot add a worktree in `ws/` that nobody would store, and a program that writes to `shared/` gets `EACCES`. The daemon gives itself the permission for the moment of a change there. These modes stop mistakes. They do not stop root, or a program of the same user that changes them. `status` names files that have appeared where nothing is stored.
+> The root has mode `0500`, so no other user but root can read anything. `ws/`, `repo/`, and everything in `shared/` have no write permission either (`0555`, `0444`). Git and `jj` therefore cannot add a worktree or workspace in `ws/` that nobody would store, and a program that writes to `shared/` gets `EACCES`. The daemon gives itself the permission for the moment of a change there. These modes stop mistakes. They do not stop root, or a program of the same user that changes them. `status` names files that have appeared where nothing is stored.
 >
 > **The record of the copy.** `<state_dir>/<space>/copy.json` ([`LocalCopyRecord`](canonical-types.schema.json)) has the path of the copy, its `copy-id`, and the `boot_id` of the kernel under which it was made. It is written before the first file and removed after the last one. It is not encrypted, so that a daemon without a key can say where files are and `unmount --discard` can delete them. It stays in `<state_dir>` also if [`store_dir`](05-loopback-nfs-and-recovery.md#place-of-the-local-store) has the local store elsewhere, so that it is found while that disk is not there. The daemon reads, changes and deletes files only in a directory whose `copy-id` is the one in the record.
 >
@@ -196,7 +196,7 @@ Links in the quoted text resolve from the page that it goes to.
 > - A submodule whose worktree could not be stored, because the Git state did not keep still.
 > - A new file in the second listing whose name belonged to a file that the first listing still had and the second has not. That one may have been moved during the second listing, and the store has it only under this name.
 >
-> A file that can never be stored, such as one over `FILE_BYTES_MAX`, does not hold up the others. Only its own former name stays in the store, which the inode number tells. The same holds for a file that was moved to where nothing is stored, such as `.jj/`. There its size and modification time have to be the same too, because the number of a deleted file soon belongs to a new one, and `jj` makes many. Without that the deleted file would stay in the store and come back on the next host. Git objects are the exception: a new pack has the content of all that `git repack` has deleted for it. If one of them cannot be stored, all objects stay in the store.
+> A file that can never be stored, such as one over `FILE_BYTES_MAX`, does not hold up the others. Only its own former name stays in the store, which the inode number tells. The same holds for a file that was moved to where nothing is stored, such as the index of `jj`. There its size and modification time have to be the same too, because the number of a deleted file soon belongs to a new one, and `jj` makes many. Without that the deleted file would stay in the store and come back on the next host. Git objects are the exception: a new pack has the content of all that `git repack` has deleted for it. If one of them cannot be stored, all objects stay in the store.
 >
 > Names that `.spaceignore` covers, and that the store has from a mount or from before the pattern was written, leave it only with the directory that led to them.
 >
@@ -209,7 +209,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | Found in a workspace | `ws flush` and a plain end |
 > |---|---|
 > | A socket, a pipe or a device. It has no content | Succeed and name it on stderr |
-> | `.jj/` that a program has made here, a name that is not UTF-8, a submodule whose name ends in `.lock`, a file over `FILE_BYTES_MAX`, a path with more than 128 names, which a mount refuses too, a file or directory that the daemon's user cannot read, another file system that is mounted there | Exit `74` and name it, because content would be lost |
+> | A name that is not UTF-8, a submodule whose name ends in `.lock`, a file over `FILE_BYTES_MAX`, a path with more than 128 names, which a mount refuses too, a file or directory that the daemon's user cannot read, another file system that is mounted there | Exit `74` and name it, because content would be lost |
 >
 > **A full disk.** The copy and the local store share a volume unless `store_dir` names another one, and programs do not see the store's reserve. If the store finds no room, it gives up cached chunks and the extents of flushed files [as under a mount](03-sparse-storage-and-s3.md#flushed-files-and-their-extents). If that is not enough, the pass ends, `status` shows the copy as `failing`, and the edits stay in their files until a later pass has room. Nothing is deleted from the store or the disk. An edit needs its size a second time until it is flushed, so a workspace should not fill more than half of what is free after copying in.
 >
@@ -241,7 +241,34 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > ### `jj`
 >
-> A copy is for Git. `repo/.jj/` and `ws/<ws>/.jj/` stay in the store as they are, are not written to the disk, and do not count as deleted. A workspace that has a Git worktree beside its `.jj/`, as `jj workspace add --colocate` makes it, can be used with Git alone. The next host with a mount goes on with `jj`, whose first command takes over the commits and files that Git has made. A workspace with `.jj/` and without a Git worktree is refused with `Validation`, which says so. A new, empty workspace is not: `git worktree add` can fill it. `status` says that `jj` is not available.
+> **`jj` works in a copy as in a mount**, in workspaces with a Git worktree beside their `.jj/` (`jj workspace add --colocate`) and in those without one. `repo/.jj/` and `ws/<ws>/.jj/` are on the disk, with the relative pointers that they have in the store. The passes take them over in the [same eight steps](#from-the-disk-to-the-store) as Git's files:
+>
+> | Files | Treated like |
+> |---|---|
+> | `op_store/` and the tables in `store/extra/`, which never change | Git objects. They are stored in step 2, and they go only by the rule for deleted objects |
+> | `op_heads/heads/` and `store/extra/heads/` of the repository. `checkout`, `tree_state` and `type` in `ws/<ws>/.jj/working_copy/`, and `ws/<ws>/.jj/repo` | Refs, `HEAD` and the index. Steps 1, 3 and 7 read them, and step 5 stores them in one transaction with those of Git |
+> | The `type` file of every store, and `store/git_target` | Git objects, because no command works without them |
+> | `index/` and `workspace_store/`, except their `type`, `config-id`, the lock files `lock` and `*.lock`, and `.tmp*` | Lock files of Git. They stay on this disk and end with the copy. `jj` makes its index again |
+>
+> `jj` writes in the same order: objects, tables and operations first, and then the names that lead to them. It adds a new head before it removes the old one. So a stored head always has its operation, and that has its commits.
+>
+> **No pass reads while `jj` is in the middle of a command.** In a workspace with a Git worktree, `jj` first moves the `HEAD` of Git and then writes its operation. A state from between the two looks to the next `jj` as if Git had made the commit, and it makes a divergent change of it. So steps 1, 3 and 7 also try for a shared lock (`flock`, without waiting) on `repo/.jj/repo/git_import_export.lock` and on the `working_copy/working_copy.lock` of each leased workspace, and give it back at once. If `jj` has one of them, that counts as a state that did not keep still. A file that nobody has locked, such as one that a killed `jj` has left, counts for nothing. `jj` holds no lock while an editor is open. A background pass leaves the state of Git and `jj` to the next pass after `COPY_READ_ATTEMPTS_MAX` attempts. A pass that a command waits for, and a last pass, try again every `COPY_JJ_LOCK_WAIT_MS` within their own time limit.
+>
+> **Modification times matter to `jj`**, which takes a file for unchanged if its size and time are those in `tree_state`. Copying in sets the times of the store, also that of `tree_state` itself, so `jj` reads no file again and misses no edit. `jj` needs no attribute that a copy does not keep, and no file watcher.
+>
+> **What arrives.** The daemon writes to `repo/.jj/` only while a workspace is [copied in](#copying-in), and it only adds. In this order it writes the Git objects, tables and operations, the heads of the tables, the refs, and the operation heads last. All values that those operations have for a branch must be on the disk before that: the branch itself, or `space-diverged/<branch>-<endpoint_short>` if the disk has another value. Otherwise `jj` would take the commits for abandoned and hide them. The [trial](02-namespace-and-vcs.md#shared-slices) comes first, as on a mount, and has the same outcome if it fails.
+>
+> - **Two heads** are normal after that. The next `jj` command of any program merges them and says `Concurrent modification detected, resolving automatically.` The daemon does not merge, and it does not remove the head that another one contains, because `jj` does that itself. A program that runs `jj` meanwhile is not disturbed and needs no lock of the daemon.
+> - **Shared operations of other hosts** do not arrive while the copy exists, because the daemon moves no branch here. In a workspace with a Git worktree, a shared branch that has moved is the bookmark `<branch>@space-shared` after the next `jj` command, and without one after `jj git import`. `jj rebase -d main@space-shared` is the usual next step. When the workspace goes to another host, `jj` merges the operations there.
+> - **Contributions of others** are at `refs/space/`, where `jj` does not import them. `git branch <name> space/<ws>/<branch>` makes a branch of one, and with it a bookmark.
+>
+> **What is stored and what is lost.** The rules are those of Git. `ws flush` covers the operations, the working-copy commit and the bookmarks. Operations go to other hosts [with the workspace](02-namespace-and-vcs.md#contributions). After a crash of the daemon, passes go on with the files as they are. After a restart of the host, `repo/.jj/` is copied in anew from the store like the rest. A `jj` that was killed can leave a stale working copy, which `jj workspace update-stale` repairs without losing an edit, or an `index.lock` of Git, which the user deletes. Both are the same on a mount.
+>
+> **When another host takes the workspace**, `ws/<ws>/.jj/` moves to the quarantine with it. Its pointer leads nowhere from there, like the one of Git, so `jj` cannot be used in that directory. The pass over the tree stores the last working copy that `jj` has noted. The operations are in the repository, and the host goes on to contribute them with its next workspace. If a grant no longer names a workspace, or ends, the workspace ends as described [below](#the-end), with the same last passes.
+>
+> **Workspaces of `jj` outside of `ws/`** can be made with `jj workspace add` and work. Their commits and operations are stored with the repository. Their files are not stored, and they stop working when the copy ends. A complete repository that a program makes inside a workspace, with a directory instead of a file at `.jj/repo`, is a set of files like any others.
+>
+> Settings that `jj config set --repo` or `--workspace` makes are in the home directory of the user and stay on the host.
 >
 > ---
 >
@@ -366,6 +393,7 @@ Links in the quoted text resolve from the page that it goes to.
 > - `git switch` does not survive a foreign `HEAD.lock`. Measured with Git 2.50: it changes the files and the index first, then fails on the lock and leaves `HEAD` on the old branch.
 > - The times for listings were measured on one machine with 16 processors, with everything in memory. A small task is slower, and the gap between passes follows from that.
 > - `jj` 0.48 goes on in a colocated workspace in which Git alone has committed and edited meanwhile: it moved to the new `HEAD` and showed the edit.
+> - `jj` 0.48 adds an operation head before it removes the old one, merges several heads in its next command, holds `git_import_export.lock` and `working_copy.lock` with `flock` while it moves Git's `HEAD` and writes its operation, and can make its index again. A test with the installed version fails if one of these changes.
 > - The clock of the host does not matter. Times of files are compared only for equality. After the clock was set back, a later write could get exactly the noted time again only by an accident of nanoseconds.
 >
 > **Decisions**
@@ -379,7 +407,8 @@ Links in the quoted text resolve from the page that it goes to.
 > - *Never delete what is not stored.* **Leave the file and fail.** A copy exists because of what programs write there, so the end is where a silent loss would hurt most.
 > - *One boot.* **After a restart of the host the store is the source, and never the disk.** Syncing the file system before each transaction would keep the disk at least as new as the store, but makes every pass wait for all writers of the volume, and one file that is synced too late is enough to lose an edit. A rule for each file would need an order between the two versions, which nothing gives. The cost is small: a Fargate task and a MicroVM never see their disk again after a restart, and on other hosts the few edits that no pass had seen are kept beside the new copy.
 > - *Refuse to end under a writer.* **A second pass takes the place of a busy mountpoint.** Moving the trees away before the flush, and back if it fails, would leave more states after a crash.
-> - *Git only.* **`jj` waits.** Operation heads would have to be merged in both directions while `jj` runs. Agents with Git worktrees do not need that.
+> - *`jj` as on a mount.* **The daemon takes its files over like those of Git, and only adds operations.** A copy that leaves `.jj/` out cannot be used by people who work with `jj`, and a workspace could not move between a mount and a copy. Merging stays with `jj`, which does it in its next command. A daemon that writes operations itself would depend on the format of one version of `jj`.
+> - *Respect the locks of `jj`.* **A pass waits while `jj` holds one.** The order of reading alone keeps every head complete, but it can store a moment in which only Git has moved, and that becomes a divergent change on the next host.
 >
 > **Open questions**
 >
@@ -412,7 +441,7 @@ Current text:
 Becomes:
 
 > | OS mount | Loopback `NFSv3` + `MOUNTv3` over `127.0.0.1` (Linux) or a Unix socket (macOS) | Owner-only access, zero FUSE, zero kexts, `unsafe_code = "forbid"` across workspace |
-> | Hosts without a mount | [Local copy](08-local-copy.md) of the repository and the leased workspaces (Linux) | For Fargate, Lambda MicroVMs and containers; plaintext on the disk, Git only, limited grants only |
+> | Hosts without a mount | [Local copy](08-local-copy.md) of the repository and the leased workspaces (Linux) | For Fargate, Lambda MicroVMs and containers; plaintext on the disk, Git and `jj`, limited grants only |
 
 ### `.specs/spaces/specs/00-overview.md` → Assumptions (Modify)
 
@@ -443,6 +472,7 @@ Becomes:
 > | `COPY_PASS_GAP_MAX_SECONDS` | `30` | Longest time between two passes |
 > | `COPY_SETTLE_SECONDS` | `60` | Shortest time between two write-backs in the background |
 > | `COPY_READ_ATTEMPTS_MAX` | `3` | Readings of a file, or of the Git state, that changes, in one pass |
+> | `COPY_JJ_LOCK_WAIT_MS` | `100` | Time between two attempts of a pass that a command waits for, while `jj` holds a lock |
 > | `COPY_UNSTEADY_SECONDS` | `60` | Time after which a file that never keeps still is stored as it was read |
 > | `COPY_FLUSH_PASS_TIMEOUT_SECONDS` | `600` | Pass of `ws flush`, `ws release` and a plain `unmount` |
 > | `COPY_LAST_PASS_TIMEOUT_SECONDS` | `45` | Both last passes together after a stop signal, at the end of a grant and with `--force` |
@@ -457,7 +487,7 @@ Becomes:
 
 > - **`MountSupport`** — what `EnrollInfo` says of the host: `result` (`yes`, `impossible` or `failed`) and a `reason` for the last two.
 > - **`LocalCopyRecord`** — plaintext `0600` file `<state_dir>/<space>/copy.json` for a [local copy](08-local-copy.md#what-is-on-the-disk), holding `version` (`1`), `space_id`, the absolute `path` of the copy, its random `copy_id`, and the `boot_id` of the kernel under which it was made. After a restart of the host its files are [not read any more](08-local-copy.md#restarts).
-> - **`LocalCopyStatus`** — what `Status` says of a local copy: its `path`, its `state`, the workspaces that are still being copied in, those that could not be, files and bytes so far and in all, the end and length of the last pass, the number of problems with the first of them, and the last error. A `CopyProblem` is a `path` with a `reason`: `no-content`, `unsupported-name`, `too-large`, `unreadable`, `other-mount`, `jj`, `changing`, `not-stored-here` or `kept`.
+> - **`LocalCopyStatus`** — what `Status` says of a local copy: its `path`, its `state`, the workspaces that are still being copied in, those that could not be, files and bytes so far and in all, the end and length of the last pass, the number of problems with the first of them, and the last error. A `CopyProblem` is a `path` with a `reason`: `no-content`, `unsupported-name`, `too-large`, `unreadable`, `other-mount`, `changing`, `not-stored-here` or `kept`.
 >
 >   | `state` | Meaning |
 >   |---|---|
@@ -483,7 +513,7 @@ Becomes:
 
 After the paragraph "`repo/.git` is an empty bare repository":
 
-> **Without a mount.** A host that cannot mount has `repo/.git/`, its leased workspaces and a read-only `shared/` as ordinary files. What differs from a mount is in [`08-local-copy.md`](08-local-copy.md).
+> **Without a mount.** A host that cannot mount has `repo/.git/`, `repo/.jj/`, its leased workspaces and a read-only `shared/` as ordinary files. What differs from a mount is in [`08-local-copy.md`](08-local-copy.md).
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Coordination in `shared/` (Add)
 
@@ -611,7 +641,7 @@ Becomes:
 
 ### `.specs/08-testing.md` → coverage list (Add)
 
-> - Verify local copies of a Space on an ordinary Linux host: each row of the test for a mount; an attach that fails, is stopped or is killed at every step leaves neither a visible part nor, after the next attach, a held lease or a deletion; every kind of change reaches the bucket, also one that keeps size and modification time or goes through a mapping; a file that is renamed once during a pass is in every snapshot, or `ws flush` names it; a tree or disk that is gone deletes nothing; with the daemon killed at each step of a pass, no snapshot has a ref without its objects; Git and the daemon change refs at once, no commit is lost and no branch moves by itself; a takeover, a pause, the end of a grant and `SIGTERM` keep every edit made before them; nothing is deleted that is not in the store. A mount gives the same results in the existing suites, which this feature does not change. The same tests run in a container without `CAP_SYS_ADMIN`.
+> - Verify local copies of a Space on an ordinary Linux host: each row of the test for a mount; an attach that fails, is stopped or is killed at every step leaves neither a visible part nor, after the next attach, a held lease or a deletion; every kind of change reaches the bucket, also one that keeps size and modification time or goes through a mapping; a file that is renamed once during a pass is in every snapshot, or `ws flush` names it; a tree or disk that is gone deletes nothing; with the daemon killed at each step of a pass, no snapshot has a ref without its objects; Git and the daemon change refs at once, no commit is lost and no branch moves by itself; every snapshot that is taken while `jj` runs opens with `jj`, and operations that arrive meanwhile are neither lost nor stop a command; a takeover, a pause, the end of a grant and `SIGTERM` keep every edit made before them; nothing is deleted that is not in the store. A mount gives the same results in the existing suites, which this feature does not change. The same tests run in a container without `CAP_SYS_ADMIN`.
 
 ---
 
@@ -710,7 +740,6 @@ Becomes:
             "too-large",
             "unreadable",
             "other-mount",
-            "jj",
             "changing",
             "not-stored-here",
             "kept"
@@ -848,9 +877,67 @@ Each can be tested on an ordinary Linux host without AWS. The store is `space-co
 | C4a | The engine: copying in, passes for workspaces and repository, settling and the end, as a library of `space-daemon` that nothing calls yet | C1–C3 | [Below](#boundary-and-failure-tests), on real files with real Git and a real local store |
 | C4b | `--copy`, the record with its `boot_id`, `ws flush`, the end, `status`. An attach over a copy that a daemon has left is refused, in the same boot or a later one. So is a workspace that comes with branches and commits of another host, also of an earlier copy on the same one. A copy and the place of a local store, which `store_dir` can name, are never inside one another, and `store move` waits for the end of the copy | C4a | [Below](#boundary-and-failure-tests), with real daemons |
 | C5 | Attaching a workspace again that another host had taken, which C4b refuses while its old files are there, because a pass would take them for edits. Refs and objects of others, with which a workspace can be copied in that has them, fence, pause, narrower grant, expiry, `SIGTERM`, crash and resume, with the rule for [another boot](#restarts) | C4b | Two hosts, one with a mount and one with a copy: commits, index, an unfinished rebase and a contributed pack cross in both directions; Git changes refs while the daemon writes its own 1,000 times; a crash after each step; edits made while no daemon ran; a program that goes on writing |
-| C6 | `attach`, `launch` and `harness` choose the form, `exec` waits and warns, `shared/`, documentation and skill | C5 | `unified_cli` against loopback daemons; the whole path in a container without `CAP_SYS_ADMIN` |
+| C5c | [`jj` in a copy](#jj-in-a-copy-c5c) | C5, and pull requests J1 and J2 of [`jj_first_class`](2026-12-27-jj_first_class.md#pull-requests) | [Below](#jj-in-a-copy-c5c) |
+| C6 | `attach`, `launch` and `harness` choose the form, `exec` waits and warns, `shared/`, documentation and skill | C5c | `unified_cli` against loopback daemons; the whole path in a container without `CAP_SYS_ADMIN` |
 
 C1, C2 and C3 can start at once. Live runs on Fargate and a MicroVM belong to the pull requests of the AWS backends.
+
+### `jj` in a copy (C5c)
+
+**Code.** In `space-core`, `git_part` and `Part` of `local_copy/rules.rs` sort the paths. `Part::Foreign(Jj)` goes, and the files get the parts of the [table](#jj): object, Git state, or skipped. In `space-daemon`, `local_copy/pass/git.rs` reads the additional state and tries the locks, and `local_copy/objects.rs` lists `op_store/` and `store/extra/` with the Git objects. Copying in writes them in the given order. `restore_operations` in `contributions/restore.rs` replaces heads in the store of a mount; on a copy the same decision only adds files. The refusal of a workspace without a Git worktree in `service/copy.rs` goes, and so do the reason `jj` of `CopyProblem` and the line of `status` that `jj` is not available.
+
+If the pull request gets too large, split it: first the disk to the store, with a workspace that only this host has used, and then what arrives from others. Until the second part, a workspace that comes with operations of another host is refused, as C4b did for branches.
+
+**Tests:**
+
+- Everything that C5a and C5b test with Git, also with `jj` 0.48.0: with and without a Git worktree, between a mount and a copy in both directions. Bookmarks, the operation log, a conflict, an unfinished file, and a description that was edited but not committed arrive. `jj status` reads no unchanged file again.
+- Passes without a pause while `jj` commits, moves bookmarks and rebases for 30 s: each snapshot opens with `jj status`, has no divergent change that the source lacks, and passes `git fsck --connectivity-only`. The same with the locks ignored has to fail, or the test proves nothing.
+- A lock that `jj` holds for longer than all attempts; the lock files left by a killed `jj`; a lock held during `ws flush` one below and above `COPY_FLUSH_PASS_TIMEOUT_SECONDS`, with a paused clock.
+- A workspace arrives with operations while `jj` runs in another one, and both have moved a branch: no command fails, and every commit of both sides is visible. The same with a daemon that is killed after each file it writes.
+- `kill -9` of `jj` at random, then a pass, and the workspace goes on elsewhere.
+- Takeover, narrower grant, end of the grant, `SIGTERM`, and a new boot while `jj` runs: every operation that had ended before is in the store or the quarantine.
+- An edit of the same size in the same millisecond as the last snapshot of `jj` is not missed after copying in. `jj util gc`, `jj op abandon`, an empty `repo/.jj/repo/`, a `jj` repository of its own in a workspace, and `jj workspace add` in `ws/` (refused by the mode) and outside.
+
+**What was tried** on 2026-12-27 with `jj` 0.48.0 and Git 2.50.1, on XFS with Linux 6.18. No copy has served `jj` yet: the passes were a script of 45 lines that reads in the order of the spec and writes a second tree.
+
+| Question | Result |
+|---|---|
+| Order of writing: `strace -f` of `jj describe` in a colocated workspace | Locks `git_import_export.lock` and `working_copy.lock`; Git objects; `refs/jj/keep/`; table and its head in `store/extra/`; Git's index; view; operation; index of `jj`; new head added, old one removed; `tree_state`; `checkout`; locks removed. A second transaction writes its commits, refs and tables before it has the lock, and nothing names them yet |
+| 418 passes in two runs of 30 s, while `jj commit` ran without a long pause, in the given order and with the locks | 284 snapshots, all whole. The other 134 passes ended because the state did not keep still, 122 of them with only 0.05 s between two commands |
+| 249 passes without the locks | 8 snapshots with a divergent change |
+| 257 passes that read the state after the objects, with no second reading | 25 broken and 2 stale |
+| Operations arrive while `jj` runs: the script below, with 40 arrivals during 117 commands | No failed command, no lost operation, one head at the end |
+| Operations arrive that name a branch with another value here | Without a ref for that value `jj` hid its three commits. With `space-diverged/` first, all are visible |
+| 77 times `kill -9` of `jj` | No edit lost. 3 stale working copies, repaired by `jj workspace update-stale`. One kill left Git's `index.lock`, after which 10 commands failed until it was deleted |
+| Times | Without the old time of `tree_state`, an edit in the same millisecond was missed. With all times kept, `jj` read no file again |
+| Missing files | Without the index and `workspace_store/index` everything works but `jj workspace root --name`. Without `index/type`, or without `checkout`, no command works |
+
+Not tried: other versions of `jj`, ext4 and overlay, `jj util gc` during a pass, and a power failure.
+
+This is the script for operations that arrive. The first half makes the layout of a Space with two colocated workspaces, and the tests can use it too:
+
+```bash
+#!/bin/bash
+# Usage: doc.sh DIR. Two hosts A and B with the layout of a Space. B runs jj without a pause while operations of A arrive.
+export JJ_USER=T JJ_EMAIL=t@example.com JJ_CONFIG=/dev/null GIT_CONFIG_GLOBAL=/dev/null; R=$1; W=$R/A; J=$W/repo/.jj/repo
+mkdir -p "$W/ws" "$R/seed/.jj/working_copy"; cd "$W" || exit
+git init -q --bare -b main repo/.git; git -C repo/.git config core.repositoryformatversion 1; git -C repo/.git config extensions.relativeWorktrees true
+mkdir first; (cd first; jj git init --quiet --no-colocate --git-repo ../repo/.git; jj workspace forget --quiet)
+mv first/.jj repo/.jj; rm -r first repo/.jj/working_copy; printf ../../../.git > repo/.jj/repo/store/git_target
+cd "$R/seed/.jj"; printf %s "$J" > repo; printf local > working_copy/type; op=$(ls "$J/op_heads/heads" | grep -v lock)
+{ printf '\x12\x40'; printf %s "$op" | xxd -r -p; printf '\x1a\x0akleya-seed'; } > working_copy/checkout
+for w in a b; do (cd "$R/seed"; jj workspace add --quiet --colocate -r 'root()' --name $w "$W/ws/$w"); done
+(cd "$W/ws/a"; echo x > x; jj commit --quiet -m base); cp -a "$W" "$R/B"
+give() { # only adds, and the operation heads come last
+  rsync -a --ignore-existing --exclude '.tmp*' repo/.git/objects "$R/B/repo/.git/"
+  for d in extra extra/heads; do rsync -dt --ignore-existing --exclude lock --exclude '.tmp*' "repo/.jj/repo/store/$d/" "$R/B/repo/.jj/repo/store/$d/"; done
+  heads=$(ls repo/.jj/repo/op_heads/heads | grep -v lock); rsync -a --ignore-existing --exclude '.tmp*' repo/.jj/repo/op_store "$R/B/repo/.jj/repo/"
+  for h in $heads; do : > "$R/B/repo/.jj/repo/op_heads/heads/$h"; done; }
+(cd "$R/B/ws/b"; until [ -e "$R/stop" ]; do echo $((i++)) > n; jj commit --quiet -m "b $i" || echo FAILED; done) > "$R/log" 2>&1 &
+cd "$W"; for i in $(seq 40); do (cd ws/a; echo $i > n; jj commit --quiet -m "a $i"); give; done; touch "$R/stop"; wait
+cd "$R/B/ws/b"; jj status > /dev/null; all() { jj op log --no-graph -T 'id ++ "\n"' | sort; }
+echo "failed: $(grep -c FAILED "$R/log"), lost operations: $(comm -23 <(cd "$W/ws/a"; all) <(all) | wc -l), heads: $(ls ../../repo/.jj/repo/op_heads/heads | grep -vc lock), commits of a: $(jj log --no-graph -r 'description(glob:"a *")' -T '"x\n"' | wc -l)"
+```
 
 ### Boundary and failure tests
 
@@ -876,7 +963,7 @@ Each is a proposal of its own. Of `node_agents`, `exec` that starts in the works
 |---|---|
 | [`aws_compute_backends`](2026-12-26-aws_compute_backends.md) | Says that Spaces work on EC2 only, and has `spaces: false` for `fargate` and `microvm`, a refusal of `--space` with exit `2`, a Decision against copies and pull request B9. With this change, `NodeBackend.spaces` becomes `mount`, `copy` or `none`. The supervisor gets `kleya-spaced` as a unit for each Space, which starts after and stops after `kleya-noded`, and `SUPERVISE_STOP_SECONDS` (90) has to leave the daemon its own 90 s below the 120 s of ECS. The task or execution role needs the policies for the Space's bucket. The unit runs as the same user as the agents, and not as root. AWS calls a `/terminate` hook in a MicroVM before it ends it; the supervisor should answer it and stop its units then, as after `SIGTERM`. The disk has to hold the Space beside the image: 20 GiB on Fargate unless `ephemeralStorage` is set, 32 GB measured on a MicroVM |
 | [`node_agents`](2026-12-26-node_agents.md) | Brings the default mountpoint, `--no-mount`, and `exec` that starts in the workspace. `exec-env` returns `mountpoint`, which for a copy is its path. `--no-mount` and `--copy` exclude each other. Merge it before C6 |
-| [`space_repository`](2026-12-26-space_repository.md) | `import` and `ws attach --branch` run Git in the mount. On a copy `import` needs an unlimited grant and is refused. `--branch` works with `git worktree add` into the empty `ws/<ws>/`, and leaves out `jj` |
+| [`space_repository`](2026-12-26-space_repository.md) | `import` and `ws attach --branch` run Git in the mount. On a copy `import` needs an unlimited grant and is refused. `--branch` works with Git and `jj`, into the empty `ws/<ws>/`. `jj workspace add` writes to `repo/.jj/repo/`, which is on the disk. The repository itself comes from the bucket, because only a host with full access makes one |
 | [`space_command_output`](2026-12-26-space_command_output.md) | Changes the output of `attach` and `status`, which get a line for the copy |
 | [`spaces_cache`](2026-12-26-spaces_cache.md) | Adds `07-build-cache.md`, hence the number 08 here. Its directory lies outside the mount and works beside a copy. It holds only compiled results. `SCCACHE_BASEDIRS` then has the path of the copy in place of the mountpoint |
 | [`packages_outside_the_mount`](2026-12-26-packages_outside_the_mount.md) | Adds `09-host-files.md`. Its settings for pnpm, uv and Cargo are not used on a copy, which is on the local disk already, so `exec` neither creates a directory nor sets their variables there |
@@ -886,7 +973,7 @@ Each is a proposal of its own. Of `node_agents`, `exec` that starts in the works
 
 ## Merge plan
 
-1. Since C4, [`08-local-copy.md`](../spaces/specs/08-local-copy.md) describes what C4 has built, and lists at its end what is missing. The other pages have what belongs to it. C5 and C6 put the rest of each block in place.
+1. Since C4, [`08-local-copy.md`](../spaces/specs/08-local-copy.md) describes what C4 has built, and lists at its end what is missing. The other pages have what belongs to it. C5, C5c and C6 put the rest of each block in place.
 2. Apply each other block to its page, and set that page's `**Date:**` to the merge date. Each pull request may apply the blocks that it implements.
 3. Fold the `$defs` into [`spaces/specs/canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json), and add the optional properties named in [Type changes](#type-changes) to the variants of `SpaceIpcRequest` and `SpaceIpcResponse`. All of them are there since C4.
 4. If `aws_compute_backends` is merged first, change its rows and its Decision on Spaces as [above](#other-change-specs).
@@ -912,6 +999,8 @@ The Decision on NFSv3 and NFSv4 describes what exists and can be merged at once.
 - *Not for speed.* **Other hosts can use `--copy`, and this change does nothing to make it attractive there.** Checkouts and builds on a slow mount are worth their own work, which should not cost encryption and fencing.
 - *Limited grants only.* **`--shared-write` is refused.** Every rule for merging shared data relies on the daemon seeing changes in one store with transactions. The Nodes that need full access are few and can mount.
 - *The smallest form that keeps edits.* **Only the workspace, the repository and a view of `shared/`.** The request was to copy the workspace to the local disk. A smaller form, in which agents push commits to a bare repository, would need no passes. It would lose uncommitted edits, the index and unfinished merges when a task ends, and the fence and the quarantine with them.
+- *`jj` before C6.* **C6 does not make copies the default on any host before they serve `jj`.** The owner decided on 2026-12-27 that `jj` is supported wherever Kleya touches repositories, because Kleya itself is developed with it. This replaces the earlier Decision that left it out.
+- *Shared operations of others stay away from a copy.* **Only a workspace that is copied in brings operations.** They name branches that the daemon does not move here, so `jj` would find its bookmarks and Git's branches apart and hide commits. The shared branches themselves are visible as `<branch>@space-shared`.
 - *Nothing new for claims and artifacts.* **`kleya space claim`, and artifacts that pass through the daemon, are left out.** An earlier draft had both. No agent needs them to work in its worktree, and each adds commands, IPC and rules for failures.
 - *A Node uses a copy without being asked.* **Only where a mount is impossible, and with the lines on stderr.** They say that the files, and the whole history of the repository, are plaintext on that host. An extra flag would be part of every such command and soon mean nothing. If an owner wants to rule copies out, a field `local_copy: never` in `SpaceConfig` can follow.
 
@@ -920,6 +1009,5 @@ The Decision on NFSv3 and NFSv4 describes what exists and can be merged at once.
 - *Should the owner's `kleya space mount` fall back to a copy as well?* **Recommendation:** no. On an own machine an impossible mount is a surprise, and exit `2` with the name of the option is the better answer.
 - *Should agents on a copy take claims themselves?* It needs a command, such as `kleya space claim take`, because a file on the local disk decides nothing. **Recommendation:** a change spec of its own once several agents on such hosts choose their own tasks. Until then the orchestrator claims for them.
 - *Should `artifact publish` and `get` work on a copy?* The daemon would read and write the files that `kleya` names. **Recommendation:** add it when an agent on such a host has to hand over build results. Small ones can be committed.
-- *Is `jj` needed on these Nodes?* **Recommendation:** leave it out until somebody uses `jj` there. It would be one more pull request after C5, for operations and their heads.
 - *Should `quarantine restore` work into a copy?* **Recommendation:** not now. A host with a mount can do it, after the workspace was released.
 - *How long may an attach take before `kleya launch --space` gives up?* Copying a large repository takes minutes. **Recommendation:** no limit as long as bytes arrive, and an interrupt that leaves the daemon copying.
