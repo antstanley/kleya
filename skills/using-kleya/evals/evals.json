@@ -72,7 +72,7 @@
       "files": []
     },
     {
-      "id": 9,
+      "id": 10,
       "name": "launch-with-a-library",
       "prompt": "i ran `kleya launch --name dev --library team --remote-job job.json` and it exited 2. stderr says conflict: .codex/config.toml#mcp_servers.docs: exists already and was not written by Kleya. i want the library on it and the job run. also can every new node get this library from now on?",
       "expected_output": "Should say that the Node dev runs and is paired, and must NOT launch again or terminate it. Should look at the entry on the Node (for example with `kleya node exec dev -- cat .codex/config.toml`) and ask before removing or renaming it, or offer to rename the server in the Library, and say that `--force` does not help. Then run what stderr names: `kleya library attach team --node dev` and `kleya node apply dev job.json`. For later launches, should put `default_library = \"team\"` at the top level of the configuration, before any table, and mention `--no-library`.",
