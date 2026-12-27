@@ -11,6 +11,7 @@ pub mod document;
 pub mod library;
 pub mod provider;
 pub mod replay;
+pub mod shortage;
 pub mod wire;
 
 pub use document::{
@@ -24,6 +25,7 @@ pub use provider::{
     NODE_PROVIDER_PROTOCOL, RELEASE_ARTIFACTS_MAX,
 };
 pub use replay::{OpReplayRing, OP_RING_CAPACITY};
+pub use shortage::{MemoryShortage, ShortageScope};
 pub use wire::{
     NodeDaemonConfig, NodeFrame, NodeReadinessProbe, NodeRequest, Payload, StreamRole, Sum,
     TerminalSize, NODE_ALPN, STREAM_ROLE_FETCH, STREAM_ROLE_INPUT, STREAM_ROLE_JOB,

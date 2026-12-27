@@ -3,12 +3,14 @@
 use crate::{
     channel_error, copy, failure, invalid,
     process::{self, Settings},
+    programs::{Programs, Session},
     protocol, readiness,
     storage::{JobInput, MachineStore},
     terminal, LOCAL_REVISION,
 };
 use kleya_core::{
     limits::{NODE_REVISION_REFUSAL_SECONDS, REMOTE_REASON_CHARS_MAX},
+    remote::MemorySize,
     Error, Result,
 };
 use kleya_ipc::{
@@ -17,7 +19,7 @@ use kleya_ipc::{
 };
 use node_core::{
     blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
-    StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
+    RemoteMachine, StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -44,6 +46,9 @@ const REVISION_OVERRIDE_ENV: &str = "KLEYA_ALLOW_REVISION_MISMATCH";
 pub struct ControlChannel {
     stream: UnixStream,
     frames: FrameReader,
+    /// Whether the controller is of this revision. An older one refuses fields that it does not
+    /// know, and an operator can let it connect nevertheless.
+    same_revision: bool,
 }
 
 impl ControlChannel {
@@ -53,6 +58,7 @@ impl ControlChannel {
         Self {
             stream,
             frames: FrameReader::default(),
+            same_revision: true,
         }
     }
 
@@ -77,7 +83,8 @@ impl ControlChannel {
         })
         .await
         .map_err(|_| failure("node revision handshake timed out"))??;
-        if peer != local && !allow_mismatch {
+        self.same_revision = peer == local;
+        if !self.same_revision && !allow_mismatch {
             self.await_end(REVISION_REFUSAL_LIMIT).await;
             return Err(failure("node revision mismatch"));
         }
@@ -97,12 +104,20 @@ impl ControlChannel {
 
     /// Send one validated [`NodeFrame`].
     ///
+    /// A controller of another revision gets the status of a program without its losses, because
+    /// it might otherwise lose both.
+    ///
     /// # Errors
     ///
     /// Returns framing or I/O errors.
     pub async fn send(&mut self, frame: &NodeFrame) -> Result<()> {
         frame.validate()?;
-        write_frame(&mut self.stream, frame).await
+        match frame {
+            NodeFrame::Finished { status, .. } if !self.same_revision => {
+                write_frame(&mut self.stream, &NodeFrame::finished(*status)).await
+            }
+            _ => write_frame(&mut self.stream, frame).await,
+        }
     }
 
     /// Receive and validate the next [`NodeFrame`].
@@ -164,6 +179,8 @@ pub struct SessionContext {
     pub readiness: NodeReadinessProbe,
     /// Shared 4,096-entry op-ID replay ring across all connections.
     pub replay_ring: Arc<Mutex<OpReplayRing>>,
+    /// How the programs of a session are started.
+    pub programs: Programs,
     /// Why this Node was not ready at the last `Check`, or `None` if it was.
     pub last_refusal: Mutex<Option<String>>,
 }
@@ -433,7 +450,7 @@ pub async fn serve_session(
                 let response = answer_start(&ctx, &mut control, &mut streams, request, &id).await;
                 let failed = !matches!(
                     response,
-                    NodeFrame::Finished { status: 0 } | NodeFrame::Created { .. }
+                    NodeFrame::Finished { status: 0, .. } | NodeFrame::Created { .. }
                 );
                 control.send(&response).await?;
                 if failed {
@@ -555,10 +572,10 @@ async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) ->
         Ok((adapter, settings))
     })
     .await?;
-    let mut cmd = terminal::build_command(&adapter)?;
-    settings.configure(&mut cmd);
-    cmd.args(argv);
-    let reference = terminal::launch(cmd, adapter.result).await?;
+    let session = ctx.programs.begin(op_id, settings.memory)?;
+    let program = session.program(&terminal::command_line(&adapter, argv))?;
+    let launched = terminal::launch(&program, &settings, adapter.result).await;
+    let reference = launched.map_err(|error| session.failed(error))?;
     Ok(NodeFrame::Created { reference })
 }
 
@@ -575,10 +592,16 @@ async fn execute(
                 .receive_payload(StreamRole::Machine, &document)
                 .await?;
             ctx.mark_begun(op_id)?;
+            let memory = RemoteMachine::parse(&bytes)?.memory;
+            ctx.programs.check_limit(memory)?;
             with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
-            Ok(NodeFrame::Finished { status: 0 })
+            Ok(NodeFrame::finished(0))
         }
-        NodeRequest::Apply { document, script } => {
+        NodeRequest::Apply {
+            document,
+            script,
+            memory,
+        } => {
             let doc_bytes = streams.receive_payload(StreamRole::Job, &document).await?;
             ctx.mark_begun(op_id)?;
             let script_bytes = match script {
@@ -589,29 +612,33 @@ async fn execute(
                 document: doc_bytes,
                 script: script_bytes,
             };
-            execute_job(ctx, control, streams, input).await
+            execute_job(ctx, control, streams, input, memory, op_id).await
         }
         NodeRequest::Run {
             argv,
             pty,
             term,
             zstd,
+            memory,
         } => {
-            execute_program(
-                ctx,
-                control,
-                streams,
-                argv.into_vec(),
+            let start = ProgramStart {
+                argv: argv.into_vec(),
                 pty,
                 term,
                 zstd,
-                op_id,
-            )
-            .await
+                memory,
+            };
+            execute_program(ctx, control, streams, start, op_id).await
         }
-        NodeRequest::Shell { size, term } => {
-            let argv = vec![resolve_login_shell(), "-l".into()];
-            execute_program(ctx, control, streams, argv, Some(size), term, false, op_id).await
+        NodeRequest::Shell { size, term, memory } => {
+            let start = ProgramStart {
+                argv: vec![resolve_login_shell(), "-l".into()],
+                pty: Some(size),
+                term,
+                zstd: false,
+                memory,
+            };
+            execute_program(ctx, control, streams, start, op_id).await
         }
         NodeRequest::Terminal { argv } => execute_terminal(ctx, argv.as_slice(), op_id).await,
         NodeRequest::Fetch { path, resume, zstd } => {
@@ -661,48 +688,50 @@ async fn locate_copy_path(ctx: &SessionContext, path: &str) -> Result<PathBuf> {
     copy::resolve_path(&ctx.home_dir, &settings.cwd, path)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_program(
-    ctx: &SessionContext,
-    control: &mut ControlChannel,
-    streams: &mut SessionStreams,
+/// A foreground program and how it is attached to the controller.
+struct ProgramStart {
     argv: Vec<String>,
     pty: Option<TerminalSize>,
     term: Option<String>,
     zstd: bool,
+    memory: Option<MemorySize>,
+}
+
+async fn execute_program(
+    ctx: &SessionContext,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    start: ProgramStart,
     op_id: &str,
 ) -> Result<NodeFrame> {
-    validate_argv(&argv)?;
+    validate_argv(&start.argv)?;
     let mut settings = machine_settings(ctx).await?;
-    let status = if let Some(size) = pty {
-        if let Some(term) = term {
+    let out = streams.open_uni(StreamRole::Output).await?;
+    let err = match start.pty {
+        Some(_) => None,
+        None => Some(streams.open_uni(StreamRole::Stderr).await?),
+    };
+    let input = streams.accept_uni(StreamRole::Input).await?;
+    // This can refuse the limit. The controller waits for the streams before it reads an answer.
+    let session = ctx
+        .programs
+        .begin(op_id, start.memory.or(settings.memory))?;
+    let program = session.program(&start.argv)?;
+    let begin = || ctx.mark_begun(op_id);
+    let ended = if let Some(size) = start.pty {
+        if let Some(term) = start.term {
             settings.env.insert("TERM".into(), term);
         }
-        let out = streams.open_uni(StreamRole::Output).await?;
-        let input = streams.accept_uni(StreamRole::Input).await?;
-        process::run_pty(out, input, control, settings, argv, size, || {
-            ctx.mark_begun(op_id)
-        })
-        .await?
+        process::run_pty(out, input, control, settings, program, size, begin).await
     } else {
-        let out = streams.open_uni(StreamRole::Output).await?;
-        let err = streams.open_uni(StreamRole::Stderr).await?;
-        let input = streams.accept_uni(StreamRole::Input).await?;
-        process::run_pipes(
-            process::PipeStreams {
-                stdout: out,
-                stderr: err,
-                stdin: Some(input),
-            },
-            control,
-            &settings,
-            &argv,
-            zstd,
-            || ctx.mark_begun(op_id),
-        )
-        .await?
+        let attached = process::PipeStreams {
+            stdout: out,
+            stderr: err.ok_or_else(protocol)?,
+            stdin: Some(input),
+        };
+        process::run_pipes(attached, control, &settings, &program, start.zstd, begin).await
     };
-    Ok(NodeFrame::Finished { status })
+    session.end(ended)
 }
 
 fn stage_script(state: &Path, script: &[u8]) -> Result<tempfile::NamedTempFile> {
@@ -716,6 +745,8 @@ async fn execute_job(
     control: &mut ControlChannel,
     streams: &mut SessionStreams,
     input: JobInput,
+    memory: Option<MemorySize>,
+    op_id: &str,
 ) -> Result<NodeFrame> {
     let run_dir = ctx.run_dir.clone();
     let (settings, steps, _temp) = with_machine_store(ctx, move |s| {
@@ -741,8 +772,22 @@ async fn execute_job(
     })
     .await?;
 
+    let session = ctx.programs.begin(op_id, memory.or(settings.memory))?;
+    session.end(run_steps(&session, control, streams, &settings, steps).await)
+}
+
+/// Run the steps of a job until one fails, and return the status of the last one.
+async fn run_steps(
+    session: &Session,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    settings: &Settings,
+    steps: Vec<Vec<String>>,
+) -> Result<i32> {
     for (index, argv) in steps.into_iter().enumerate() {
         let step = u16::try_from(index + 1).map_err(channel_error)?;
+        validate_argv(&argv)?;
+        let program = session.program(&argv)?;
         control.send(&NodeFrame::Step { step }).await?;
         let out = streams.open_uni(StreamRole::Output).await?;
         let err = streams.open_uni(StreamRole::Stderr).await?;
@@ -753,8 +798,8 @@ async fn execute_job(
                 stdin: None,
             },
             control,
-            &settings,
-            &argv,
+            settings,
+            &program,
             false,
             || Ok(()),
         )
@@ -764,15 +809,41 @@ async fn execute_job(
             return Err(protocol());
         }
         if code != 0 {
-            return Ok(NodeFrame::Finished { status: code });
+            return Ok(code);
         }
     }
-    Ok(NodeFrame::Finished { status: 0 })
+    Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use node_core::{MemoryShortage, ShortageScope};
+
+    #[tokio::test]
+    async fn a_controller_of_another_revision_gets_no_field_that_it_may_not_know() -> Result<()> {
+        let memory = Some(MemoryShortage {
+            ended: 1,
+            scope: ShortageScope::Machine,
+            limit_bytes: None,
+        });
+        let last = NodeFrame::Finished { status: 3, memory };
+        for (revision, sent) in [
+            (LOCAL_REVISION, last.clone()),
+            ("older", NodeFrame::finished(3)),
+        ] {
+            let (node, mut controller) = UnixStream::pair()?;
+            let mut control = ControlChannel::new(node);
+            send_revision(&mut controller, revision).await?;
+            // An operator has allowed another one.
+            control.verify_revision_as(LOCAL_REVISION, true).await?;
+            recv_revision(&mut controller).await?;
+            control.send(&last).await?;
+            let read: NodeFrame = kleya_ipc::read_frame(&mut controller).await?;
+            assert_eq!(read, sent, "{revision}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_reason_for_the_controller_is_always_valid() {
@@ -819,9 +890,14 @@ mod tests {
             pty: None,
             term: None,
             zstd: false,
+            memory: None,
         };
         let size = TerminalSize { rows: 1, cols: 1 };
-        let shell = NodeRequest::Shell { size, term: None };
+        let shell = NodeRequest::Shell {
+            size,
+            term: None,
+            memory: None,
+        };
         let terminal = NodeRequest::Terminal { argv: argv() };
         for (request, examines) in [(run, true), (shell, true), (terminal, false)] {
             assert_eq!(Checked::NotReady.admits(&request, true), examines);

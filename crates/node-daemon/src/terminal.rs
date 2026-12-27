@@ -1,9 +1,9 @@
 //! Remote `TerminalAdapter` literal launcher and bounded output parsing.
 
-use crate::failure;
+use crate::{failure, process::Settings, programs::Program};
 use kleya_core::Result;
 use node_core::{AdapterResult, TerminalAdapter, FRAME_MAX};
-use std::{process::Stdio, time::Duration};
+use std::{os::unix::process::ExitStatusExt as _, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,46 +41,26 @@ fn parse_reference(data: Vec<u8>, format: AdapterResult) -> Result<String> {
     Ok(reference)
 }
 
-/// Build the trusted adapter `Command` separately from literal child arguments.
-///
-/// # Errors
-///
-/// Returns an error if the adapter launch argv is empty.
-pub fn build_command(adapter: &TerminalAdapter) -> Result<Command> {
-    let (program, args) = adapter
-        .launch
-        .as_slice()
-        .split_first()
-        .ok_or_else(malformed)?;
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    Ok(cmd)
+/// The command line of the trusted `adapter`, followed by literal child arguments.
+#[must_use]
+pub fn command_line(adapter: &TerminalAdapter, argv: &[String]) -> Vec<String> {
+    [adapter.launch.as_slice(), argv].concat()
 }
 
-/// Name the adapter if its program is missing. Other errors stay as they are.
-fn not_started(command: &Command, error: std::io::Error) -> kleya_core::Error {
-    let command = command.as_std();
-    let path = command.get_envs().find(|(name, _)| *name == "PATH");
-    let path = path.and_then(|(_, value)| value?.to_str());
-    let cwd = command.get_current_dir();
-    match (error.kind(), command.get_program().to_str(), path, cwd) {
-        (
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied,
-            Some(program),
-            Some(path),
-            Some(cwd),
-        ) => crate::process::start_failure(program, path, cwd),
-        _ => error.into(),
-    }
-}
-
-/// Execute `command` within a 30-second bound, reading at most `64 KiB` of stdout
+/// Execute `program` within a 30-second bound, reading at most `64 KiB` of stdout
 /// and parsing a control-free session reference.
 ///
 /// # Errors
 ///
 /// Returns an error on timeout, non-zero exit, oversized output, or malformed reference.
-pub async fn launch(mut command: Command, format: AdapterResult) -> Result<String> {
+pub async fn launch(
+    program: &Program,
+    settings: &Settings,
+    format: AdapterResult,
+) -> Result<String> {
+    let mut command = Command::new(program.executable());
+    settings.configure(&mut command);
+    command.args(program.arguments());
     tokio::time::timeout(LAUNCH_TIMEOUT, async {
         let mut child = command
             .stdin(Stdio::null())
@@ -88,7 +68,7 @@ pub async fn launch(mut command: Command, format: AdapterResult) -> Result<Strin
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| not_started(&command, e))?;
+            .map_err(|error| program.start_error(error, settings))?;
         let mut output = Vec::new();
         let mut stdout = child
             .stdout
@@ -109,6 +89,8 @@ pub async fn launch(mut command: Command, format: AdapterResult) -> Result<Strin
                 }
             }
         };
+        let signalled = || 128 + status.signal().unwrap_or(0);
+        program.outcome(status.code().unwrap_or_else(signalled), settings)?;
         if output.len() > FRAME_MAX || !status.success() {
             return Err(malformed());
         }
@@ -121,15 +103,22 @@ pub async fn launch(mut command: Command, format: AdapterResult) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::programs::Programs;
+    use node_core::RemoteMachine;
+    use std::path::Path;
 
     #[tokio::test]
     async fn literal_adapter_line_and_rex_json() -> Result<()> {
         let adapter = TerminalAdapter::parse(
             br#"{"name":"test","launch":["/usr/bin/printf","%s\\n"],"result":"line"}"#,
         )?;
-        let mut cmd = build_command(&adapter)?;
-        cmd.arg("$HOME");
-        assert_eq!(launch(cmd, adapter.result).await?, "$HOME");
+        let home = tempfile::tempdir()?;
+        let machine = RemoteMachine::parse(br#"{"version":1}"#)?;
+        let settings = Settings::resolve(home.path(), Path::new("/run"), &machine, None)?;
+        let session = Programs::prepare(None, home.path()).begin(&"a".repeat(64), None)?;
+        let program = session.program(&command_line(&adapter, &["$HOME".into()]))?;
+        let reference = launch(&program, &settings, adapter.result).await?;
+        assert_eq!(reference, "$HOME");
 
         assert_eq!(
             parse_reference(
@@ -140,9 +129,10 @@ mod tests {
         );
         let missing =
             TerminalAdapter::parse(br#"{"name":"test","launch":["no-adapter"],"result":"line"}"#)?;
-        let mut cmd = build_command(&missing)?;
-        cmd.current_dir("/").env_clear().env("PATH", "/none");
-        let reason = launch(cmd, missing.result).await.err();
+        let machine = RemoteMachine::parse(br#"{"version":1,"env":{"PATH":"/none"}}"#)?;
+        let settings = Settings::resolve(home.path(), Path::new("/run"), &machine, None)?;
+        let program = session.program(&command_line(&missing, &[]))?;
+        let reason = launch(&program, &settings, missing.result).await.err();
         let reason = reason.map_or_default(|e| e.to_string());
         assert!(
             reason.ends_with("program 'no-adapter' not found in /none"),
