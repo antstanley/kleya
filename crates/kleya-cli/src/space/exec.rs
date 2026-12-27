@@ -56,8 +56,8 @@ impl Lost {
                  on this host, and it can be written to again once the bucket is reached"
             }
             Self::Fenced => {
-                "another host has taken it; edits that are not in the bucket go to \
-                 ws/.quarantine/ of the mount"
+                "another host has taken it; edits that are not in the bucket go to quarantine, or \
+                 stay in the files of a local copy"
             }
         }
     }

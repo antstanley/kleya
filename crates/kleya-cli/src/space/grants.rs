@@ -5,9 +5,12 @@
 //! grant, because it could name more than it was given.
 
 use super::{
-    ask_space_on_node, attach_space, check_can_run_on_node, expect_space_ok, now_unix,
-    parse_space_name, parse_ws_name, quarantine::Unrestored, send_remote_space_ipc, utc,
-    AttachHost, AttachOptions, NodeAnswer, Owner,
+    access::INTERRUPTED,
+    ask_space_on_node, attach_space, check_can_run_on_node, expect_space_ok,
+    local_copy::{Asked, Followed},
+    now_unix, parse_space_name, parse_ws_name,
+    quarantine::Unrestored,
+    send_remote_space_ipc, utc, AttachHost, AttachOptions, NodeAnswer, Owner,
 };
 use crate::{bindings::BindingStore, output};
 use kleya_core::{Error, ParsedConfig, Result};
@@ -82,6 +85,15 @@ impl Scope {
         Self {
             workspaces: workspace.into_iter().collect(),
             shared_write: true,
+        }
+    }
+
+    /// The scope of a local copy. With another one, a mistake about a file that is missing on the
+    /// disk would delete it for every host.
+    pub(super) fn of_copy(workspace: WorkspaceName) -> Self {
+        Self {
+            workspaces: vec![workspace],
+            shared_write: false,
         }
     }
 
@@ -196,6 +208,11 @@ pub(super) async fn run_attach(
     attaching
         .replace_grant(&mut owner, &options, found.ok())
         .await?;
+    if let Some(workspace) = options.scope.attached().filter(|_| options.copy) {
+        if attaching.asked().follow(workspace).await? == Followed::Interrupted {
+            return Ok(INTERRUPTED);
+        }
+    }
     output::line(format_args!("attached space '{space}' to node '{node}'"))?;
     Ok(0)
 }
@@ -255,6 +272,15 @@ impl<'a> Attaching<'a> {
         })
     }
 
+    const fn asked(&self) -> Asked<'_> {
+        Asked {
+            cfg: self.cfg,
+            host: AttachHost::Node(self.binding),
+            space: &self.space,
+            cancel: self.cancel,
+        }
+    }
+
     /// Ask the Node what it has of the Space. The inner error says why it does not tell.
     async fn ask_status(&self) -> Result<std::result::Result<Found, String>> {
         let request = SpaceIpcRequest::Status {
@@ -281,10 +307,12 @@ impl<'a> Attaching<'a> {
                 store_retained,
                 durability,
                 grant,
+                copy,
                 ..
             } => Ok(Found {
                 // One without a mount says that it is as it was asked to be.
-                is_mounted: mounted && mountpoint.is_some(),
+                is_mounted: mounted && mountpoint.is_some()
+                    || copy.is_some_and(|copy| copy.state.is_in_use()),
                 is_suspended: store_retained,
                 held: leased_workspaces,
                 grant: grant.map(|grant| *grant),

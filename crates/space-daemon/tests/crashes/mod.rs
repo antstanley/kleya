@@ -5,6 +5,8 @@
 //! and what is in the bucket must be complete.
 
 mod bucket;
+#[cfg(target_os = "linux")]
+mod copies;
 mod quarantines;
 
 use super::{
@@ -557,6 +559,8 @@ async fn act(what: &str, root: &Path) {
         "seed" => return seed(root).await,
         "contribute" => return contribute(root).await,
         "share" => return share(root).await,
+        #[cfg(target_os = "linux")]
+        "work in a copy" => return copies::work(root).await,
         _ => {}
     }
     let host = Machine::start(root, "a").await;
