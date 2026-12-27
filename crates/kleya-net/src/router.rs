@@ -2395,6 +2395,93 @@ mod tests {
         Ok(())
     }
 
+    /// Revokes in two steps with a wait between them.
+    struct SlowRevocation {
+        begun: tokio::sync::Notify,
+        go_on: tokio::sync::Notify,
+        done: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl CoreSessionHandler for SlowRevocation {
+        async fn handle_incoming_core(&self, _: Source, _: Connection, _: Arc<BusRouter>) {}
+
+        fn prune_incoming_core(&self, _: tokio::time::Instant) {}
+
+        async fn handle_revoke_host(
+            &self,
+            _: HostBinding,
+            _: Arc<BusRouter>,
+        ) -> std::result::Result<RevokedHost, (BusErrorCode, String)> {
+            self.begun.notify_one();
+            self.go_on.notified().await;
+            self.done.notify_one();
+            Err((BusErrorCode::Io, "nobody hears this".into()))
+        }
+
+        async fn handle_remote_core_request(
+            &self,
+            _: HostBinding,
+            _: CoreFrame,
+            _: RemoteCoreOptions,
+            _: Arc<BusRouter>,
+            _: Commitments,
+        ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)> {
+            unreachable!("only a revocation is asked for")
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_is_completed_without_its_client_wherever_it_waits() -> Result<()> {
+        let host = Host::start().await?;
+        let id = host.router.identity().endpoint_id();
+        let binding = HostBinding {
+            node_kind: kleya_ipc::NodeKind::BareMetal,
+            provider: kleya_core::PluginName::new("manual")?,
+            scope: "lab".into(),
+            host_id: "box-1".into(),
+            nonce: Blake3Digest::from_bytes(&[1; 32]),
+            delivery_key: None,
+            controller: id.clone(),
+            node_endpoint: Some(id),
+            node_pqc: Some(Blake3Digest::from_bytes(&[2; 32])),
+            pairing_key: Some(Blake3Digest::from_bytes(&[3; 32])),
+            enrollment: kleya_core::remote::Enrollment::Fingerprint,
+            state: kleya_ipc::HostBindingState::Paired,
+            revoke_acknowledged: false,
+        };
+        let handler = Arc::new(SlowRevocation {
+            begun: tokio::sync::Notify::new(),
+            go_on: tokio::sync::Notify::new(),
+            done: tokio::sync::Notify::new(),
+        });
+        let (mut client, daemon) = UnixStream::pair()?;
+        let core: Arc<dyn CoreSessionHandler> = handler.clone();
+        let serving = tokio::spawn(handle_bus_client(
+            daemon,
+            Arc::clone(&host.router),
+            Some(core),
+        ));
+        let hello = BusHello {
+            ipc_version: IpcVersion::V1,
+            client_kind: BusClientKind::Cli,
+            revision: "testrev".into(),
+        };
+        write_frame(&mut client, &hello).await?;
+        let binding = Box::new(binding);
+        write_frame(&mut client, &BusRequest::RevokeHost { binding }).await?;
+        let begun = tokio::time::timeout(LEFT_LIMIT, handler.begun.notified());
+        assert!(begun.await.is_ok());
+        drop(client);
+        tokio::time::sleep(SILENCE).await;
+        handler.go_on.notify_one();
+        let done = tokio::time::timeout(LEFT_LIMIT, handler.done.notified());
+        assert!(done.await.is_ok(), "the revocation stopped half way");
+        assert!(tokio::time::timeout(LEFT_LIMIT, serving).await.is_ok());
+        host.stop().await;
+        Ok(())
+    }
+
     /// A peer that lets this host open no more streams would otherwise keep the client's session.
     #[tokio::test]
     async fn stream_that_does_not_open_ends_with_its_client() -> Result<()> {

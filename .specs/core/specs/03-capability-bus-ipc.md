@@ -69,7 +69,7 @@ If a client leaves before `kleyad` has answered its request, the request ends wh
 |---|---|
 | `RegisterCapability`, `UnregisterCapability`, `ListCapabilities`, `HostInfo`, `SessionAuthenticated`, `CloseSession` | Never waits, so it is completed. What the client had registered then goes with it |
 | `DialPeer` | Ends. A session that had already opened is closed |
-| `OpenStream` | Ends. The session is closed with its client. A stream that nobody claims is given up after 10 seconds |
+| `OpenStream` | Ends. A session of `kleya` is closed with its client, and a capability daemon closes its own. A stream that nobody claims is given up after 10 seconds |
 | `RevokeHost` | Completed |
 | `RemoteCoreRequest`, until its session with the Node is there | Ends, whatever its frame is, except for the next two rows. It has changed nothing on the Node |
 | `RemoteCoreRequest` that enrolls a Node, or recovers an enrollment | From the moment at which this host stores the pairing, goes on until the Node has confirmed it or the limit of the handshake has passed. Before that it ends |
