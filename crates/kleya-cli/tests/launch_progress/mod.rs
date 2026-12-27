@@ -462,16 +462,22 @@ async fn exec_unready(flags: &[&str]) -> (Option<i32>, String, Vec<bool>) {
     let ended = async {
         while script.lock().unwrap().started.is_empty() {
             tokio::select! {
-                _ = child.wait() => return,
+                _ = child.wait() => return false,
                 () = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
         }
         // It would wait for the output of a program that this Node does not run.
         child.start_kill().unwrap();
+        true
     };
-    tokio::time::timeout(SOON, ended).await.unwrap();
+    let is_killed = tokio::time::timeout(SOON, ended).await.unwrap();
     let done = child.wait_with_output().await.unwrap();
-    served.await.unwrap();
+    if is_killed {
+        // `kleyad` can wait for a stream that nobody claims any more.
+        served.abort();
+    } else {
+        served.await.unwrap();
+    }
     let started = script.lock().unwrap().started.clone();
     let stderr = String::from_utf8(done.stderr).unwrap();
     (done.status.code(), stderr, started)
