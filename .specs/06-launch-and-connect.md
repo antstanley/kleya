@@ -85,7 +85,7 @@ Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (
 
 ## Names of Nodes
 
-**A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts a Node and also with `--dry-run`. It looks in two places:
+**A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts a Node and also with `--dry-run`. A name that no Node can have, such as `Dev` or `dev` with a space at its end, is refused before anything else happens. For the others it looks in two places:
 
 1. **This host.** The name is that of any record here, or the ID in one: `pending`, `paired` or `revoked`, of any provider, account and region, or enrolled by hand.
 2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error. This is left out for a name that `kleya` makes up because `--name` is missing: it is random, and nobody else types it.
@@ -107,7 +107,7 @@ The last message names up to 8 Nodes. It does not suggest to end one, because it
 
 The name on this host is the one that was asked for, whatever name the plugin returns.
 
-**Enrolling by hand.** `kleya node enroll HANDLE --endpoint ID` fails with `ConfigInvalid` (2) if `HANDLE` is already paired with another endpoint: `'mac' is paired with another endpoint on this host. Choose another handle`. A machine that was installed again has a new endpoint and therefore needs a new handle. The command asks no provider, so another host can have launched a Node with the same name. Here the name means the enrolled one.
+**Enrolling by hand.** `kleya node enroll HANDLE --endpoint ID` fails with `ConfigInvalid` (2) if `HANDLE` is already paired with another endpoint: `'mac' is paired with another endpoint on this host. Choose another handle`. A machine that was installed again has a new endpoint and therefore needs a new handle. The command asks no provider, so another host can have launched a Node with the same name. Here the name means the enrolled one. The handle is checked again under the lock with which the record is stored. If another command on this host has taken it meanwhile, for a Node with another endpoint or as the name of a launched one, nothing is stored, and the command fails with `ConfigInvalid` (2). The record of a launched Node is always stored, and without the name if that is taken: stderr then says that it is known only by its ID. The handle is checked again under the lock with which the record is stored. If another command on this host has taken it meanwhile, for a Node with another endpoint or as the name of a launched one, nothing is stored, and the command fails with `ConfigInvalid` (2). The record of a launched Node is always stored, and without the name if that is taken: stderr then says that it is known only as its ID.
 
 ---
 

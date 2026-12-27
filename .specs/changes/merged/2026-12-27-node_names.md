@@ -41,7 +41,7 @@ A new section before "Handle resolution":
 
 > ## Names of Nodes
 >
-> **A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts a Node and also with `--dry-run`. It looks in two places:
+> **A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts a Node and also with `--dry-run`. A name that no Node can have, such as `Dev` or `dev` with a space at its end, is refused before anything else happens. For the others it looks in two places:
 >
 > 1. **This host.** The name is that of any record here, or the ID in one: `pending`, `paired` or `revoked`, of any provider, account and region, or enrolled by hand.
 > 2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](../../06-launch-and-connect.md#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error. This is left out for a name that `kleya` makes up because `--name` is missing: it is random, and nobody else types it.
@@ -63,7 +63,7 @@ A new section before "Handle resolution":
 >
 > The name on this host is the one that was asked for, whatever name the plugin returns.
 >
-> **Enrolling by hand.** `kleya node enroll HANDLE --endpoint ID` fails with `ConfigInvalid` (2) if `HANDLE` is already paired with another endpoint: `'mac' is paired with another endpoint on this host. Choose another handle`. A machine that was installed again has a new endpoint and therefore needs a new handle. The command asks no provider, so another host can have launched a Node with the same name. Here the name means the enrolled one.
+> **Enrolling by hand.** `kleya node enroll HANDLE --endpoint ID` fails with `ConfigInvalid` (2) if `HANDLE` is already paired with another endpoint: `'mac' is paired with another endpoint on this host. Choose another handle`. A machine that was installed again has a new endpoint and therefore needs a new handle. The command asks no provider, so another host can have launched a Node with the same name. Here the name means the enrolled one. The handle is checked again under the lock with which the record is stored. If another command on this host has taken it meanwhile, for a Node with another endpoint or as the name of a launched one, nothing is stored, and the command fails with `ConfigInvalid` (2). The record of a launched Node is always stored, and without the name if that is taken: stderr then says that it is known only by its ID. The handle is checked again under the lock with which the record is stored. If another command on this host has taken it meanwhile, for a Node with another endpoint or as the name of a launched one, nothing is stored, and the command fails with `ConfigInvalid` (2). The record of a launched Node is always stored, and without the name if that is taken: stderr then says that it is known only as its ID.
 
 ### `.specs/06-launch-and-connect.md` → Handle resolution (`connect`, `node`, `terminate`) (Modify)
 
@@ -230,7 +230,7 @@ Becomes:
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
-> - Exercise names with a fake plugin (`handles`): a launch with a name that a record of each state, a record of another provider, an enrolled Node or a Node at the provider has must send no `launch`, also with `--dry-run`; one that only ended Nodes have, or that `kleya` made up, must send it. Save two records with one name at the same time, and check that one of them has it and that the other launch goes on with its ID. Check each condition and each row for a [machine that is gone](../../06-launch-and-connect.md), with and without `--yes`, and that the record is unchanged, byte by byte, wherever it stays.
+> - Exercise names with a fake plugin (`handles`): a launch with a name that a record of each state, a record of another provider, an enrolled Node or a Node at the provider has must send no `launch`, also with `--dry-run`; one that only ended Nodes have, or that `kleya` made up, must send it. Save two records with one name at the same time, and check that one of them has it and that the other launch goes on with its ID. Pair a Node with a handle that another one gets while `kleyad` answers, and check that the record of the first is unchanged. Check each condition and each row for a [machine that is gone](../../06-launch-and-connect.md), with and without `--yes`, and that the record is unchanged, byte by byte, wherever it stays.
 > - Exercise `terminate` of `kleya-node-aws` for an instance that has ended, with and without its tags (`ec2_requests`): an open spot request of kleya is cancelled, a replacement is named, and no `TerminateInstances` is sent. A launch for which STS names no account sends no `RunInstances`.
 
 ### `.specs/cli/specs/03-provisioning-and-orchestration.md` → Cross-capability workflows (Modify)

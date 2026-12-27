@@ -1,7 +1,8 @@
 //! Owner-only local `HostBinding` trust store (`~/.config/kleya/bindings/`).
 
 use kleya_core::{
-    limits::NODE_RECORD_SETTLE_SECONDS, remote::FRAME_MAX, Error, PluginName, Result,
+    limits::NODE_RECORD_SETTLE_SECONDS, remote::FRAME_MAX, Error, IrohEndpointId, PluginName,
+    Result,
 };
 use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding, HostBindingState};
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
@@ -50,6 +51,23 @@ pub(crate) fn refuse_revoked(binding: &HostBinding) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Refuse to enroll the machine behind `asked` as `handle` if `known`, which has that handle, is
+/// paired with another one.
+pub(crate) fn refuse_other_endpoint(
+    handle: &str,
+    known: &HostBinding,
+    asked: Option<&IrohEndpointId>,
+) -> Result<()> {
+    match (asked, &known.node_endpoint) {
+        (Some(asked), Some(paired)) if asked != paired => Err(Error::ConfigInvalid {
+            reason: format!(
+                "'{handle}' is paired with another endpoint on this host. Choose another handle"
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Private local store for [`HostBinding`] records and handle aliases.
@@ -141,6 +159,39 @@ impl BindingStore {
     /// of this host. A name does not move as long as the record of its Node is there.
     pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<bool> {
         let _lock = self.lock()?;
+        self.write_named(binding, alias)
+    }
+
+    /// [`Self::save`] for a Node that was just enrolled as `handle`, which another command can
+    /// have given to another Node since it was looked up.
+    ///
+    /// Then nothing is stored if the record would take the place or the name of that Node. The
+    /// record of a launched Node is stored without the name, and this returns `false`.
+    pub(crate) fn save_enrolled(&self, paired: &HostBinding, handle: &str) -> Result<bool> {
+        assert_eq!(paired.state, HostBindingState::Paired);
+        let _lock = self.lock()?;
+        let id = &paired.host_id;
+        if let Some(known) = self.read_by_id(id)? {
+            refuse_other_endpoint(handle, &known, paired.node_endpoint.as_ref())?;
+        }
+        let known = self.host_ids()?;
+        let owner = self.load_aliases()?.remove(handle);
+        let is_named = owner.is_some_and(|owner| owner != *id && known.contains(&owner));
+        // An ID comes before a name, so that this record would hide the other Node.
+        if handle == id && is_named {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "'{handle}' became the name of another Node on this host meanwhile. Choose \
+                     another handle"
+                ),
+            });
+        }
+        self.write_named(paired, Some(handle))
+    }
+
+    /// Write `binding`, and give it the name `alias` unless that means another Node. The caller
+    /// holds the lock.
+    fn write_named(&self, binding: &HostBinding, alias: Option<&str>) -> Result<bool> {
         self.write(binding)?;
         let id = &binding.host_id;
         let Some(name) = alias.filter(|name| !name.is_empty() && name != id) else {
@@ -653,6 +704,35 @@ mod tests {
         assert_eq!(store.list()?.len(), 8, "no record is lost");
         let owner = store.resolve("dev")?.map(|record| record.host_id);
         assert_eq!(named, owner.into_iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// Each has looked before the other one was there.
+    #[test]
+    fn of_two_enrollments_with_one_handle_the_first_stays() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let store = BindingStore::open_at(tmp.path().join("bindings"))?;
+        let (first, second) = (paired("mac", 'b')?, paired("mac", 'c')?);
+        assert!(store.save_enrolled(&first, "mac")?);
+        let refused = store.save_enrolled(&second, "mac");
+        assert!(matches!(refused, Err(Error::ConfigInvalid { .. })));
+        assert_eq!(store.resolve("mac")?.as_ref(), Some(&first));
+        // The same Node can be enrolled again.
+        assert!(store.save_enrolled(&first, "mac")?);
+
+        // A launch was faster.
+        let launched = paired("n-1", 'd')?;
+        assert!(store.save(&launched, Some("dev"))?);
+        let refused = store.save_enrolled(&paired("dev", 'e')?, "dev");
+        assert!(matches!(refused, Err(Error::ConfigInvalid { .. })));
+        assert_eq!(store.resolve("dev")?.as_ref(), Some(&launched));
+        assert_eq!(store.read_by_id("dev")?, None);
+
+        // The record of a machine that costs money is kept in any case.
+        let other = paired("n-2", 'f')?;
+        assert!(!store.save_enrolled(&other, "dev")?);
+        assert_eq!(store.resolve("n-2")?, Some(other));
+        assert_eq!(store.resolve("dev")?, Some(launched));
         Ok(())
     }
 

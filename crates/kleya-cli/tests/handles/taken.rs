@@ -1,10 +1,14 @@
 //! `kleya launch` and `kleya node enroll` with a name that another Node has.
 
 use super::{ended, in_state, node, nodes, refusal, Lab};
+use crate::own_host_info;
 use kleya_cli::bindings::BindingStore;
-use kleya_ipc::HostBindingState;
+use kleya_ipc::{
+    read_frame, write_frame, BusHello, BusRequest, BusResponse, CoreFrame, HostBindingState,
+    PrivateUnixListener, KLEYAD_SOCKET_NAME,
+};
 use serde_json::{json, Value};
-use std::fs;
+use std::{fs, process::Stdio};
 
 fn planned() -> (&'static str, Value) {
     let plan = json!({"kind": "launched", "id": 0, "dry_run_summary": "plan", "node": null});
@@ -163,4 +167,68 @@ fn a_handle_that_is_paired_with_another_endpoint_is_not_enrolled() {
         assert!(shown.err.contains(&told), "{}", shown.err);
     }
     assert_eq!(lab.records(), before);
+}
+
+/// Two terminals enroll two machines with one handle. Each finds it free.
+#[tokio::test]
+async fn an_enrollment_does_not_replace_one_that_was_faster() {
+    let lab = Lab::new(&[]);
+    let socket = lab.run_dir.join(KLEYAD_SOCKET_NAME);
+    let listener = PrivateUnixListener::bind(socket).unwrap();
+    let (fingerprint, endpoint) = ("1".repeat(64), "c".repeat(64));
+    let enroll = ["node", "enroll", "mac", "--fingerprint", &fingerprint];
+    let mut command = lab.command(&[&enroll[..], &["--endpoint", &endpoint]].concat());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = tokio::process::Command::from(command).spawn().unwrap();
+
+    let mut stream = listener.accept().await;
+    let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+    let _host_info: BusRequest = read_frame(&mut stream).await.unwrap();
+    let info = own_host_info(kleya_cli::bus::LOCAL_REVISION);
+    write_frame(&mut stream, &info).await.unwrap();
+    let asked: BusRequest = read_frame(&mut stream).await.unwrap();
+    let BusRequest::RemoteCoreRequest { binding, .. } = asked else {
+        panic!("{asked:?}");
+    };
+    lab.bind("mac", "mac", "manual");
+    let before = lab.records();
+    let digest = |c: &str| kleya_core::Blake3Digest::new(c.repeat(64)).unwrap();
+    let mut paired = *binding;
+    paired.node_endpoint = Some(kleya_core::IrohEndpointId::new(endpoint).unwrap());
+    (paired.node_pqc, paired.pairing_key) = (Some(digest("6")), Some(digest("7")));
+    paired.state = HostBindingState::Paired;
+    let answer = BusResponse::RemoteCoreReply {
+        frame: CoreFrame::Capabilities {
+            capabilities: Vec::new(),
+        },
+        node_revision: kleya_cli::bus::LOCAL_REVISION.to_owned(),
+        binding: Some(Box::new(paired)),
+    };
+    write_frame(&mut stream, &answer).await.unwrap();
+
+    let out = child.wait_with_output().await.unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(2), &b""[..]),
+        "{said}"
+    );
+    assert!(
+        said.contains("'mac' is paired with another endpoint"),
+        "{said}"
+    );
+    assert_eq!(lab.records(), before);
+}
+
+/// In another case, or with a space, it would look like the name of another Node.
+#[test]
+fn a_name_that_no_node_can_have_is_refused_before_anybody_is_asked() {
+    let lab = Lab::new(&[("list", nodes(&[])), planned()]);
+    for name in ["Dev", "dev ", " dev", "", "dev_1", "-dev"] {
+        let name = format!("--name={name}");
+        let shown = lab.run(&["launch", "--enrollment", "fingerprint", &name]);
+        assert_eq!((shown.code, shown.out.as_str()), (2, ""), "{}", shown.err);
+        assert!(shown.err.contains("node name must match"), "{}", shown.err);
+    }
+    assert!(!lab.tmp.path().join("requests").exists());
 }

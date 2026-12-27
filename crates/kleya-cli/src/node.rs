@@ -2,7 +2,7 @@
 //! over `node-provider/v1` stdio plugins and `kleyad.sock` bridged streams (zero `iroh`).
 
 use crate::{
-    bindings::{can_be_of, read_bounded_file, refuse_revoked, BindingStore},
+    bindings::{can_be_of, read_bounded_file, refuse_other_endpoint, refuse_revoked, BindingStore},
     bus::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
         resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
@@ -48,8 +48,9 @@ use kleya_ipc::{
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
-    AdapterResult, NodeFrame, NodeLaunchSpec, NodeRequest, Payload, ProviderNode, ProviderNodeId,
-    RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
+    is_valid_node_name, AdapterResult, NodeFrame, NodeLaunchSpec, NodeRequest, Payload,
+    ProviderNode, ProviderNodeId, RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum,
+    TerminalAdapter, TerminalSize,
 };
 use space_core::model::SiteLabel;
 use std::{
@@ -243,6 +244,17 @@ pub async fn run_list(
 }
 
 fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
+    // `NodeLaunchSpec` says the same, but only after `kleyad`, the provider and the operator were
+    // asked.
+    if args
+        .name
+        .as_deref()
+        .is_some_and(|name| !is_valid_node_name(name))
+    {
+        return Err(Error::ConfigInvalid {
+            reason: "node name must match ^[a-z0-9][a-z0-9-]{0,62}$".into(),
+        });
+    }
     if args.no_wait_bootstrap
         && (args.wait_bootstrap
             || args.connect
@@ -958,28 +970,21 @@ async fn run_node_enroll(
             reason: "kleya/core/1 enrollment did not complete into Paired state".into(),
         });
     }
-    store.save(&paired, Some(handle))?;
+    let handle = if store.save_enrolled(&paired, handle)? {
+        handle
+    } else {
+        output::hint(format_args!(
+            "the name '{handle}' was given to another Node on this host meanwhile: this one is \
+             known here only as {}",
+            paired.host_id
+        ));
+        &paired.host_id
+    };
     output::line(format_args!(
         "enrolled node '{}' (host_id={})",
         handle, paired.host_id
     ))?;
     Ok(0)
-}
-
-/// Refuse to enroll the machine behind `asked` as `handle` if that is another one here.
-fn refuse_other_endpoint(
-    handle: &str,
-    known: &HostBinding,
-    asked: Option<&IrohEndpointId>,
-) -> Result<()> {
-    match (asked, &known.node_endpoint) {
-        (Some(asked), Some(paired)) if asked != paired => Err(Error::ConfigInvalid {
-            reason: format!(
-                "'{handle}' is paired with another endpoint on this host. Choose another handle"
-            ),
-        }),
-        _ => Ok(()),
-    }
 }
 
 fn zstd_reader<'a, R: AsyncRead + Unpin + Send + 'a>(
