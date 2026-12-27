@@ -35,6 +35,7 @@ use std::{
 mod display_text;
 mod handles;
 mod launch_progress;
+mod library_nodes;
 mod node_session;
 mod on_terminal;
 mod provider_setup;
@@ -758,6 +759,7 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(10), "{stderr}");
+    assert!(!stderr.contains("pass --yes"), "it was given: {stderr}");
     assert!(
         stderr.contains("the Node may be gone all the same") && stderr.contains("kleya list"),
         "{stderr}"
@@ -805,7 +807,7 @@ fn a_plugin_that_cannot_read_the_request_is_said_to_be_of_another_version() {
     assert!(!stderr.contains("provider update"), "{stderr}");
 }
 
-/// The units of a Node whose `kleyad` may change none of them.
+/// The units of a Node whose daemons run already, so its `kleyad` may change none of them.
 struct NoUnits;
 
 #[async_trait::async_trait]
@@ -814,7 +816,7 @@ impl kleya_daemon::supervision::UnitController for NoUnits {
         Err(std::io::Error::other("no unit may be restarted").into())
     }
     async fn is_running(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<bool> {
-        Ok(false)
+        Ok(true)
     }
     async fn enable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
         Err(std::io::Error::other("no unit may be enabled").into())
@@ -1245,6 +1247,9 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
             cmd
         };
         display_text::streams::check(&kleya, &node_home, &work_dir);
+
+        // 9c. A Library is attached, compared and removed.
+        library_nodes::check(&kleya, &home, &node_home);
 
         // 10. `kleya node revoke` revokes the binding here and then on the Node. Once the Node
         // has acknowledged, repeating the command tells it nothing.

@@ -13,6 +13,7 @@
 
 pub mod access;
 pub mod artifacts;
+pub mod attribute_files;
 pub mod authority;
 pub mod chunker;
 pub mod claims;

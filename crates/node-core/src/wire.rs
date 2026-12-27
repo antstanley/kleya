@@ -1,8 +1,9 @@
 //! `kleya/node/1` wire protocol types, stream roles, and `NodeDaemonConfig`.
 
 use crate::{
-    blake3_hex, config_invalid, is_lower_hex_64, MemoryShortage, RemoteArgv, RunCredentialsId,
-    FILE_MAX, FRAME_MAX,
+    blake3_hex, config_invalid, is_lower_hex_64,
+    library::{LibraryPayload, LibraryReport},
+    MemoryShortage, RemoteArgv, RunCredentialsId, FILE_MAX, FRAME_MAX,
 };
 use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Result};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,8 @@ pub const STREAM_ROLE_SCRIPT: u8 = 6;
 pub const STREAM_ROLE_FETCH: u8 = 7;
 /// Unidirectional stream role: Controller -> Node regular file bytes (`copy` upload).
 pub const STREAM_ROLE_STORE: u8 = 8;
+/// Unidirectional stream role: Controller -> Node bundle of a Library (`<= 16 MiB`).
+pub const STREAM_ROLE_LIBRARY: u8 = 9;
 
 /// Role tag byte identifying dedicated unidirectional payload streams on `kleya/node/1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,6 +50,8 @@ pub enum StreamRole {
     Fetch = STREAM_ROLE_FETCH,
     /// Regular file bytes from Controller to Node.
     Store = STREAM_ROLE_STORE,
+    /// Bundle of a Library (`<= 16 MiB`).
+    Library = STREAM_ROLE_LIBRARY,
 }
 
 impl StreamRole {
@@ -68,6 +73,7 @@ impl StreamRole {
             STREAM_ROLE_SCRIPT => Some(Self::Script),
             STREAM_ROLE_FETCH => Some(Self::Fetch),
             STREAM_ROLE_STORE => Some(Self::Store),
+            STREAM_ROLE_LIBRARY => Some(Self::Library),
             _ => None,
         }
     }
@@ -322,6 +328,24 @@ pub enum NodeRequest {
         /// Compress the `STORE` stream as one zstd frame.
         zstd: bool,
     },
+    /// Install a Library in place of the attached one.
+    LibraryAttach {
+        /// Metadata for the `LIBRARY` stream (`<= 16 MiB`).
+        bundle: LibraryPayload,
+        /// Only say what would change.
+        dry_run: bool,
+        /// Overwrite what somebody has changed since Kleya wrote it.
+        force: bool,
+    },
+    /// Remove the attached Library.
+    LibraryDetach {
+        /// Only say what would change.
+        dry_run: bool,
+        /// Remove what somebody has changed since Kleya wrote it, too.
+        force: bool,
+    },
+    /// Compare the attached Library with the files on the Node.
+    LibraryStatus,
 }
 
 impl NodeRequest {
@@ -333,7 +357,12 @@ impl NodeRequest {
             | Self::Run { credentials, .. }
             | Self::Shell { credentials, .. }
             | Self::Terminal { credentials, .. } => credentials.as_ref(),
-            Self::Configure { .. } | Self::Fetch { .. } | Self::Store { .. } => None,
+            Self::Configure { .. }
+            | Self::Fetch { .. }
+            | Self::Store { .. }
+            | Self::LibraryAttach { .. }
+            | Self::LibraryDetach { .. }
+            | Self::LibraryStatus => None,
         }
     }
 
@@ -345,6 +374,8 @@ impl NodeRequest {
     /// path, or permission mode is out of range.
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::LibraryAttach { bundle, .. } => bundle.validate(),
+            Self::LibraryDetach { .. } | Self::LibraryStatus => Ok(()),
             Self::Configure { document } => document.validate(),
             Self::Apply {
                 document, script, ..
@@ -494,6 +525,11 @@ pub enum NodeFrame {
         /// Whole-file byte count and BLAKE3 digest.
         sum: Sum,
     },
+    /// Node answers a request about its Library.
+    Library {
+        /// What the request did, and what is attached now.
+        report: LibraryReport,
+    },
 }
 
 /// Check a reason that one end of a session gives the other.
@@ -557,6 +593,7 @@ impl NodeFrame {
             Self::Drained => "drained",
             Self::File { .. } => "file",
             Self::Sent { .. } => "sent",
+            Self::Library { .. } => "library",
         }
     }
 
@@ -607,6 +644,7 @@ impl NodeFrame {
                 Ok(())
             }
             Self::Sent { sum } => sum.validate(),
+            Self::Library { report } => report.validate(),
         }
     }
 
@@ -658,11 +696,12 @@ mod tests {
             StreamRole::Script,
             StreamRole::Fetch,
             StreamRole::Store,
+            StreamRole::Library,
         ] {
             assert_eq!(StreamRole::from_u8(role.as_u8()), Some(role));
         }
         assert_eq!(StreamRole::from_u8(0), None);
-        assert_eq!(StreamRole::from_u8(9), None);
+        assert_eq!(StreamRole::from_u8(10), None);
     }
 
     #[test]
@@ -924,5 +963,89 @@ mod tests {
             reference: "sess\n1".into(),
         };
         assert!(ctrl_ref.validate().is_err());
+    }
+
+    #[test]
+    fn library_requests_have_the_form_of_the_schema() {
+        let blake3 = kleya_core::Blake3Digest::from_bytes(&[1; 32]);
+        for (size, valid) in [
+            (0, false),
+            (1, true),
+            (16_777_216, true),
+            (16_777_217, false),
+        ] {
+            let request = NodeRequest::LibraryAttach {
+                bundle: LibraryPayload {
+                    size,
+                    blake3: blake3.clone(),
+                },
+                dry_run: false,
+                force: true,
+            };
+            assert_eq!(request.validate().is_ok(), valid, "{size}");
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["kind"], "library-attach");
+            assert_eq!(json["bundle"]["size"], size);
+        }
+        for (json, valid) in [
+            (
+                r#"{"kind":"library-detach","dry_run":true,"force":false}"#,
+                true,
+            ),
+            (r#"{"kind":"library-detach","dry_run":true}"#, false),
+            (r#"{"kind":"library-status"}"#, true),
+            (
+                r#"{"kind":"library-attach","dry_run":true,"force":false}"#,
+                false,
+            ),
+        ] {
+            let request = serde_json::from_str::<NodeRequest>(json);
+            assert_eq!(
+                request.is_ok_and(|request| request.validate().is_ok()),
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn the_largest_report_fits_into_a_frame() {
+        use crate::library::{limits, LibraryCause, LibraryItem, LibraryItemState, LibraryOutcome};
+        use crate::library::{LibraryServerName, LibraryVariable};
+        let item = LibraryItem {
+            // Each byte needs two in JSON.
+            item: "\"".repeat(limits::LIBRARY_REPORT_ITEM_BYTES_MAX),
+            state: LibraryItemState::Conflict,
+            cause: Some(LibraryCause::Ambiguous),
+        };
+        let server = "a".repeat(limits::LIBRARY_SERVER_NAME_BYTES_MAX);
+        let mut variable = "KLEYA_MCP_".to_owned();
+        while variable.len() < limits::LIBRARY_VARIABLE_BYTES_MAX {
+            variable.push('A');
+        }
+        let mut report = LibraryReport {
+            name: Some(kleya_core::LibraryName::new("a".repeat(32)).unwrap()),
+            digest: Some(kleya_core::Blake3Digest::from_bytes(&[1; 32])),
+            outcome: LibraryOutcome::Unchanged,
+            stale: false,
+            items: vec![item; limits::LIBRARY_REPORT_ITEMS_MAX],
+            items_total: u64::MAX,
+            missing_commands: vec![
+                LibraryServerName::new(server).unwrap();
+                limits::LIBRARY_SERVERS_MAX
+            ],
+            credentials_needed: vec![
+                LibraryVariable::new(variable).unwrap();
+                limits::LIBRARY_CREDENTIAL_VALUES_MAX
+            ],
+            credentials_expire: Some(u64::MAX),
+        };
+        let frame = NodeFrame::Library {
+            report: report.clone(),
+        };
+        let bytes = frame.to_json_bytes().unwrap();
+        assert_eq!(NodeFrame::from_json_bytes(&bytes).unwrap(), frame);
+        assert_eq!(frame.kind(), "library");
+        report.items[0].item.clear();
+        assert!(NodeFrame::Library { report }.to_json_bytes().is_err());
     }
 }

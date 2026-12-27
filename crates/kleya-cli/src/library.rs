@@ -2,20 +2,44 @@
 
 mod files;
 mod mounts;
+mod nodes;
 mod show;
+mod status;
 
-use crate::{clap_args::LibraryCommand, envelope};
+use crate::{
+    clap_args::{Cli, LibraryCommand},
+    envelope,
+};
 use files::LibraryDir;
-use kleya_core::{Error, LibraryName, Result};
+use kleya_core::{Error, LibraryName, ParsedConfig, Result};
 use node_core::library::{
     assemble, limits::LIBRARY_MANIFEST_BYTES_MAX, Library, LibraryManifest, LibrarySources, Note,
 };
 use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
 
 const MANIFEST_FILE: &str = "library.toml";
 
 /// Run a `kleya library` command.
-pub fn run(action: &LibraryCommand) -> Result<i32> {
+pub async fn run(
+    action: &LibraryCommand,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    match execute(action, cli, cfg, cancel).await {
+        // No command here asks a question that the operator could decline.
+        Err(Error::UserAborted) if cancel.is_cancelled() => Ok(nodes::INTERRUPTED),
+        done => done,
+    }
+}
+
+async fn execute(
+    action: &LibraryCommand,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     match action {
         LibraryCommand::Check { library, json } => {
             let (library, notes) = load(library)?;
@@ -26,6 +50,35 @@ pub fn run(action: &LibraryCommand) -> Result<i32> {
                 show::print(&library, &check)?;
             }
             Ok(0)
+        }
+        LibraryCommand::Attach { library, change } => {
+            let (library, _) = load(library)?;
+            let nodes = nodes::Nodes::named(&change.nodes, cli, cfg, cancel).await?;
+            nodes::attach(cfg, &nodes, library, change, cancel).await
+        }
+        LibraryCommand::Detach { change } => {
+            let nodes = nodes::Nodes::named(&change.nodes, cli, cfg, cancel).await?;
+            nodes::detach(cfg, &nodes, change, cancel).await
+        }
+        LibraryCommand::Status {
+            library,
+            nodes,
+            json,
+        } => {
+            let library = library.as_deref().map(load).transpose()?;
+            let nodes = if nodes.is_empty() {
+                nodes::Nodes::paired()?
+            } else {
+                nodes::Nodes::named(nodes, cli, cfg, cancel).await?
+            };
+            nodes::status(
+                cfg,
+                &nodes,
+                library.map(|(library, _)| library),
+                *json,
+                cancel,
+            )
+            .await
         }
     }
 }
