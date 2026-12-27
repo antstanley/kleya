@@ -3,7 +3,7 @@
 
 use super::{
     approved_until, can_be_stored, files::invalid, hint_at_sources_of_spaces, is_node, missing,
-    other_source, table, utc_minutes, SecretApproval, SecretInfo, SecretStore,
+    other_source, table, utc_minutes, SecretApproval, SecretInfo, SecretStore, Standing,
 };
 use crate::{
     dispatch::{ask_within, can_ask, Answer},
@@ -14,6 +14,7 @@ use kleya_core::{
     model::primitives::SecretName,
     Error, ParsedConfig, Result,
 };
+use kleya_ipc::forbid_core_dumps;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -61,6 +62,8 @@ pub(super) async fn give(
             "this machine is a Node, which keeps no secrets; approve them on your own machine",
         ));
     }
+    // The file of a secret has its value, and the question keeps this process waiting.
+    forbid_core_dumps()?;
     let store = SecretStore::open_default()?;
     let infos: Result<Vec<_>> = names.iter().map(|it| approvable(&store, it, cfg)).collect();
     let infos = infos?;
@@ -79,7 +82,7 @@ pub(super) async fn give(
     }
     let until = approvals[0].expires;
     ask(&store, &infos, (hours, until), cancel).await?;
-    check_unchanged(&store, &infos, until)?;
+    check_unchanged(&store, &infos, &approvals, session::now_unix()?)?;
     put_in_force(&store, &infos, &approvals)
 }
 
@@ -123,10 +126,16 @@ async fn ask(
     Err(Error::UserAborted)
 }
 
-/// Refuse what the operator has not seen: another value, or an end that has passed while the
-/// machine slept.
-fn check_unchanged(store: &SecretStore, infos: &[SecretInfo], until: u64) -> Result<()> {
-    for info in infos {
+/// Refuse what the operator has not seen: another value, an end that has passed while the machine
+/// slept, or a beginning that is still to come because the clock was set back.
+fn check_unchanged(
+    store: &SecretStore,
+    infos: &[SecretInfo],
+    approvals: &[SecretApproval],
+    now: u64,
+) -> Result<()> {
+    assert_eq!(infos.len(), approvals.len());
+    for (info, approval) in infos.iter().zip(approvals) {
         if store.info(&info.name)?.as_ref() != Some(info) {
             return Err(invalid(format!(
                 "{} has been stored again or removed while the question waited; nothing was \
@@ -134,11 +143,15 @@ fn check_unchanged(store: &SecretStore, infos: &[SecretInfo], until: u64) -> Res
                 info.name
             )));
         }
-    }
-    if session::now_unix()? >= until {
-        return Err(invalid(
-            "the approval has ended before it was given; nothing was approved. Repeat the command",
-        ));
+        let why = match approval.standing(Some(&info.fingerprint), now) {
+            Standing::InForce => continue,
+            Standing::Ended => "the approval has ended before it was given",
+            Standing::NotYet => "the clock was set back while the question waited",
+            Standing::OtherValue => "the approval is for another value",
+        };
+        return Err(invalid(format!(
+            "{why}; nothing was approved. Repeat the command"
+        )));
     }
     Ok(())
 }
@@ -185,4 +198,39 @@ pub(super) fn end(names: &[String]) -> Result<i32> {
          issuer can end it",
     );
     shown.map(|()| 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::creds::store_tests::{name, value, variable};
+
+    #[test]
+    fn a_clock_that_changes_while_the_question_waits_approves_nothing() {
+        const NOW: u64 = 1_000_000;
+        const HOUR: u64 = 3_600;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SecretStore::at(tmp.path().join("creds"), None);
+        let put = |raw| store.store(&name(raw), variable("NPM_TOKEN"), value("marker"), 7);
+        let infos = [put("npm").unwrap(), put("docs").unwrap()];
+        let approvals = infos
+            .each_ref()
+            .map(|it| SecretApproval::new(it, 1, NOW).unwrap());
+        for (now, refusal) in [
+            (NOW - 1, Some("set back")),
+            (NOW, None),
+            (NOW + HOUR - 1, None),
+            (NOW + HOUR, Some("has ended before")),
+        ] {
+            let checked = check_unchanged(&store, &infos, &approvals, now);
+            let text = checked.err().map(|error| error.to_string());
+            assert_eq!(text.is_some(), refusal.is_some(), "{now}: {text:?}");
+            assert!(text
+                .unwrap_or_default()
+                .contains(refusal.unwrap_or_default()));
+        }
+        put("docs").unwrap();
+        let changed = check_unchanged(&store, &infos, &approvals, NOW).unwrap_err();
+        assert!(changed.to_string().contains("docs has been stored again"));
+    }
 }

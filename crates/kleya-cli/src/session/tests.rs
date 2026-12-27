@@ -603,6 +603,17 @@ async fn an_approval_answers_for_nothing_but_its_secret() {
     let outcome = machine.authorize("npm", &mut nobody()).await;
     assert!(matches!(outcome, Err(Error::UserAborted)));
     fs::remove_file(machine.bin().join("kleya-auth-npm")).unwrap();
+    // Neither is what the configuration or the Space names as its own source.
+    let binding = SessionSource {
+        provider: Provider::MacosKeychain,
+        selector: "a".into(),
+        identity: "b".into(),
+    };
+    machine.configured.insert("npm".into(), binding);
+    let outcome = machine.authorize("npm", &mut nobody()).await;
+    assert!(matches!(outcome, Err(Error::UserAborted)));
+    machine.configured = SessionSources::new();
+    assert!(machine.authorize("npm", &mut nobody()).await.is_ok());
     machine.provider = Some(machine.plugin("x", &grant(4_102_444_800, "\"NPM_TOKEN\":\"x\"")));
     let outcome = machine.authorize("npm", &mut nobody()).await;
     assert!(matches!(outcome, Err(Error::UserAborted)));
@@ -667,12 +678,14 @@ async fn what_ends_an_approval_after_the_first_check_stops_the_delivery() {
         host_id: "box-1",
         enrollment: Enrollment::Fingerprint,
     };
-    for case in ["kept", "ended", "ran out", "replaced", "removed", "by hand"] {
+    for case in [
+        "kept", "ended", "ran out", "replaced", "removed", "by hand", "set back",
+    ] {
         machine.put("npm", "NPM_TOKEN", MARKER);
         machine.approve("npm", now, now + HOUR);
         // Docs is not approved, and a person has just agreed to it.
         let mut person = Person::who_answers(&[]);
-        let got = machine.authorize("npm docs", &mut person).await.unwrap();
+        let mut got = machine.authorize("npm docs", &mut person).await.unwrap();
         let mut receiver = launched;
         let npm = store_tests::name("npm");
         match case {
@@ -684,6 +697,8 @@ async fn what_ends_an_approval_after_the_first_check_stops_the_delivery() {
             "replaced" => machine.put("npm", "NPM_TOKEN", MARKER),
             "removed" => machine.store.remove(&npm).unwrap(),
             "by hand" => receiver = by_hand,
+            // As if the packet had been made an hour later than now.
+            "set back" => got.packet.expires += HOUR,
             _ => {}
         }
         match delivery::still_approved(&machine.store, receiver, &got) {

@@ -138,6 +138,7 @@ A command with `--preset` asks before it sends, and there was no terminal to ask
 | The copy would be kept for more than 24 hours | Use a shorter `--ttl-hours`, or repeat the command at a terminal |
 | It comes from another source, such as `gh` or a plugin | Repeat the command at a terminal |
 | The clock shows a time before the approval was given | Set the clock right, or approve again |
+| The clock was set back while the command ran | Repeat the command |
 
 ### `credentials of this run are gone` (exit `74`)
 

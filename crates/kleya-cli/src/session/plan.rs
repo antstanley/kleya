@@ -26,7 +26,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const HOUR_SECONDS: u64 = 60 * 60;
+pub(super) const HOUR_SECONDS: u64 = 60 * 60;
 /// How long the identity of a loaded SSH key counts after consent.
 const GIT_GRANT_SECONDS: u64 = 15 * 60;
 
@@ -262,6 +262,7 @@ impl<'a> Plan<'a> {
         let what = Use {
             enrollment: terms.receiver.enrollment(),
             copy_hours,
+            copy_until: None,
         };
         let covered = approval::check(self.store, &stored, what)?;
         assert_eq!(covered.len(), stored.len());

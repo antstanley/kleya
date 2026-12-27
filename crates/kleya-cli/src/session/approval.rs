@@ -1,6 +1,6 @@
 //! Whether an approval in advance allows one delivery without a question, or why not.
 
-use super::{now_unix, Result};
+use super::{now_unix, plan::HOUR_SECONDS, Result};
 use crate::creds::{utc_minutes, SecretApproval, SecretInfo, SecretStore, Standing};
 use kleya_core::{limits::SECRET_COPY_HOURS, remote::Enrollment, Error};
 use std::fmt;
@@ -12,6 +12,8 @@ pub(super) struct Use {
     pub enrollment: Option<Enrollment>,
     /// Life of the copy in a daemon. `None` for the programs of one command.
     pub copy_hours: Option<u64>,
+    /// Unix time at which that copy ends, once it is settled.
+    pub copy_until: Option<u64>,
 }
 
 /// Why a person has to be asked.
@@ -25,6 +27,8 @@ pub(super) enum Reason {
     NotUsed(String),
     OtherValue,
     NotYet,
+    /// The clock was set back after the end of the copy was settled.
+    SetBack,
     Ended(u64),
 }
 
@@ -57,6 +61,11 @@ impl fmt::Display for Reason {
             Self::NotYet => f.write_str(
                 "the clock of this machine shows a time before that at which it was approved",
             ),
+            Self::SetBack => write!(
+                f,
+                "the clock of this machine was set back while this command ran, and the copy would \
+                 last longer than the {SECRET_COPY_HOURS} hours that an approval covers"
+            ),
             Self::Ended(at) => write!(f, "its approval ended at {}", utc_minutes(*at)),
         }
     }
@@ -74,6 +83,7 @@ impl NotCovered {
                         terminal"
                     .to_owned();
             }
+            Reason::SetBack => return "Repeat the command".to_owned(),
             Reason::NoApproval => "one",
             Reason::NotUsed(_) | Reason::OtherValue | Reason::NotYet | Reason::Ended(_) => {
                 "a new one"
@@ -158,7 +168,11 @@ fn decide(
     if current != Some(&info.fingerprint) {
         return refuse(Reason::OtherValue);
     }
+    let copy_max = now.saturating_add(SECRET_COPY_HOURS * HOUR_SECONDS);
     match approval.standing(current, now) {
+        Standing::InForce if what.copy_until.is_some_and(|until| until > copy_max) => {
+            refuse(Reason::SetBack)
+        }
         Standing::InForce => Ok(approval.expires),
         Standing::OtherValue => refuse(Reason::OtherValue),
         Standing::NotYet => refuse(Reason::NotYet),
@@ -177,6 +191,7 @@ mod tests {
     const TO_LAUNCHED: Use = Use {
         enrollment: Some(Enrollment::Secret),
         copy_hours: None,
+        copy_until: None,
     };
 
     fn info(digit: &str) -> SecretInfo {
@@ -250,6 +265,7 @@ mod tests {
             let what = Use {
                 enrollment,
                 copy_hours,
+                copy_until: None,
             };
             for (found, was_approved) in [(approved(), true), (none(), false)] {
                 let refused = decide(&info("a"), &found, what, GIVEN).unwrap_err();
@@ -267,6 +283,24 @@ mod tests {
             ..TO_LAUNCHED
         };
         assert_eq!(decide(&info("a"), &approved(), covered, GIVEN), Ok(ENDS));
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_does_not_make_a_copy_last_longer() {
+        const COPY: u64 = SECRET_COPY_HOURS * HOUR;
+        for (copy_until, expected) in [
+            (GIVEN + HOUR + COPY - 1, Ok(ENDS)),
+            (GIVEN + HOUR + COPY, Ok(ENDS)),
+            (GIVEN + HOUR + COPY + 1, Err(Reason::SetBack)),
+        ] {
+            let what = Use {
+                copy_hours: Some(SECRET_COPY_HOURS),
+                copy_until: Some(copy_until),
+                ..TO_LAUNCHED
+            };
+            let decided = decide(&info("a"), &approved(), what, GIVEN + HOUR);
+            assert_eq!(decided.map_err(|it| it.reason), expected, "{copy_until}");
+        }
     }
 
     #[test]

@@ -109,6 +109,7 @@ pub(super) fn still_approved(
     let what = Use {
         enrollment: receiver.enrollment(),
         copy_hours: authorized.copy_hours,
+        copy_until: authorized.copy_hours.map(|_| authorized.packet.expires),
     };
     let checked = approval::check(store, &infos, what)?;
     assert_eq!(checked.len(), infos.len());

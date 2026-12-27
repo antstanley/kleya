@@ -441,6 +441,32 @@ async fn an_approval_that_ends_while_the_node_starts_sends_nothing_and_leaves_th
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_is_enrolled_otherwise_while_it_starts_gets_no_approved_secret() {
+    let by_hand = "s/\"enrollment\": \"secret\"/\"enrollment\": \"fingerprint\"/";
+    let anew = "s/\"nonce\": \"[0-9a-f]*\"/\"nonce\": \"'$(printf %064d 7)'\"/";
+    for (change, expected, why) in [
+        (by_hand, ABORTED, "the Node was enrolled by hand"),
+        (anew, 2, "enrolled again in the meantime; nothing was sent"),
+    ] {
+        let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+        approve(&lab);
+        // Comes after the pairing, and before the last look at the binding.
+        let file = "bindings/new-1.json";
+        lab.session(&format!(
+            "sed '{change}' {file} > changed && ! cmp -s changed {file} && cat changed > {file}"
+        ));
+        let flags = ["--name", "new", "--remote-job", &lab.job];
+        let secrets = ["--preset", "npm", "--preset", "gh"];
+        let args = launch_args(&[&flags[..], &secrets].concat());
+        let (code, screen) = lab.agree(&args, 1).await;
+        assert_eq!(code, expected, "{screen}");
+        assert!(screen.contains(why), "{why}: {screen}");
+        assert!(!screen.contains("without asking"), "{screen}");
+        lab.assert_nothing_sent(&screen);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_launch_that_no_approval_covers_contacts_no_provider() {
     let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
     approve(&lab);
