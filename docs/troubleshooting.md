@@ -260,6 +260,30 @@ Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
 
+### `Cannot find module` or `TS2307` in a Space
+
+pnpm and uv keep packages [outside the mount](spaces.md#packages-of-pnpm-and-uv) in `kleya space exec`, and the workspace has links to them.
+
+- **After an unmount, a crash or `scratch clean --host-files`** the packages are gone and the links are left. Run `uv sync`. For pnpm delete `node_modules/` and run `pnpm install`: 11.23 to 11.27 and 12.0 to 12.6 otherwise answer `Already up to date` and repair nothing.
+- **A package imports what it does not declare.** Add the dependency with `packageExtensions` in `pnpm-workspace.yaml`.
+- **A bundler, a development server or a container** does not follow the links, or may not read files outside the project. Allow it the directory in `KLEYA_HOST_DIR`, or set `virtualStoreType: project` in `pnpm-workspace.yaml`.
+
+### `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`
+
+`node_modules/` was installed into the mount before, and pnpm wants to replace it. Without a terminal it cannot ask. Delete `node_modules/` and repeat the command, or keep it with `--no-host-files`.
+
+### ``Failed to parse: `.../config/uv/uv.toml` ``
+
+The `uv` that runs is older than 0.11.22 and does not know a setting that Kleya has written. `kleya space exec` looks at each `uv` in `PATH`, but not at one that the project has installed or that a version manager chooses. Update it, set `UV_NO_CONFIG=1` for the command, or start it with `--no-host-files`.
+
+### `.venv`: `File exists (os error 17)`
+
+`uv` was started outside `kleya space exec`, and `.venv` is a link to an environment that is gone. Run `uv sync` in `kleya space exec`, or delete `.venv`.
+
+### `pnpm keeps its files in the mount` or `uv keeps its files in the mount`
+
+`kleya space exec` could not find out whether you or the project have chosen a place for packages, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a directory in `PATH` in which another host could put a program, such as `.` or one in the Space.
+
 ## Exit code `75` (`LeaseFenced`) recovery
 
 Exit code **`75`** (`Error::LeaseFenced`) means that this host may not write to a Space workspace any more. `kleya space status <SPACE>` says why:

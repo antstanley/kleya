@@ -84,7 +84,7 @@ Links in the quoted text resolve from the page that it goes to.
 > - The directory for caches itself may be a link. It must belong to this user or to root, and must not be writable by every user, unless it has the sticky bit. A volume that ignores who owns a file is refused, and so is a directory in which the local store lies.
 > - The daemon that uses the directory of a Space holds a lock on it (`flock`), so that a second one of the same Space, with another state directory, does not delete at its start what programs of the first are using.
 > - `kleya/workspaces/` is never deleted. A program that goes on after a [deletion](#lifetime-and-disk-space) can make its directories again with an ordinary mode, and other users still cannot enter them.
-> - `uv.toml` is written anew, by a rename, for each `exec-env` that asks for host files.
+> - `uv.toml` is written by a rename, for each `exec-env` that asks for host files and finds other content, so that a full disk does not matter once it is there.
 > - The store and what is installed from it are on one file system, so tools make hard links and store each file once.
 > - **One directory for each workspace.** pnpm and uv reuse what an install script has built. With a common directory, what one workspace has built would run in the others without a further step. A new workspace therefore downloads its packages again, which takes seconds.
 > - `exec` exports the path as `KLEYA_HOST_DIR`. A project can put other files there, such as an environment of `python -m venv`.
@@ -109,7 +109,8 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > - `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program.
 > - The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `CARGO_HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`.
-> - Only regular files are read, without following a link in the last part of the path and without waiting for a pipe. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a choice for its tool. So do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In these cases stderr has one line with the tool and the reason.
+> - Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a choice for its tool. So do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In these cases stderr has one line with the tool and the reason.
+> - `git`, `jj` and `uv` are started in `/`, and none from a relative directory of `PATH` or from inside a mounted Space. A version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
 >
 > **Variables of the caller.** One that is set stays as it is, and `exec` then sets nothing for this tool:
 >
@@ -127,7 +128,7 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > - `XDG_CONFIG_DIRS` keeps its value, or gets `/etc/xdg` first if it was unset or empty, so other programs find what they found before.
 > - uv reads only the first system configuration that it finds. If the host has one, in a directory of `XDG_CONFIG_DIRS` or at `/etc/uv/uv.toml`, `exec` leaves uv alone.
-> - uv before 0.11.22 ends with an error at a file that has `preview-features`, whatever the command is, and up to 0.11.24 it warns each time. So `exec` runs `uv --version` for each `uv` in the directories of `PATH`, because a login shell can change their order. It leaves uv alone if there is none, or if one is older than 0.11.25 or gives no version. It starts none from a relative directory of `PATH` or from inside a mounted Space, where another host can have put it, and leaves uv alone if there is one.
+> - uv before 0.11.22 ends with an error at a file that has `preview-features`, for every command that reads settings, and up to 0.11.24 it warns each time. So `exec` runs `uv --version` for each `uv` in the directories of `PATH`, because a login shell can change their order. It leaves uv alone if there is none, or if one is older than 0.11.25 or gives no version. It starts none from a relative directory of `PATH` or from inside a mounted Space, where another host can have put it, and leaves uv alone if there is one.
 > - A `uv` that `exec` cannot see can still be too old, such as one that a project installs into its own `.venv`. It fails with ``Failed to parse: `…/config/uv/uv.toml` ``. `--no-host-files`, or `UV_NO_CONFIG=1` for this one command, helps.
 >
 > **pnpm.** A `.npmrc` and the field `pnpm` in `package.json` are no choice, because pnpm 11 and later do not read these settings there. A hook `updateConfig` of the project wins over the variables by itself. `nodeLinker: hoisted` makes no links, so `node_modules/` is then in the mount as before. The variable `CI` changes nothing.
@@ -156,7 +157,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | The files are gone and the links are left: after an unmount that has kept the local store, a crash, or `scratch clean --host-files` | `Cannot find module`, or `.venv/bin/python: no such file` | uv: `uv sync` or `uv run`. pnpm: `pnpm install`, but 11.23 to 11.27 and 12.0 to 12.6 answer `Already up to date` and repair nothing. Delete `node_modules/` first there |
 > | `uv cache clean` or `uv cache prune` | The same for `.venv`. Both commands delete all environments | `uv sync` or `uv run` |
 > | `pnpm store prune` | Nothing. pnpm keeps what registered projects use. While the Space is not mounted, pnpm 12 finds no project and deletes everything | `pnpm install` |
-> | An older `node_modules/` or `.venv` in the mount | The next install says that it makes it anew, and deletes the old one, which takes a while for many files. What a user has put into it is gone | |
+> | An older `node_modules/` or `.venv` in the mount | `exec` names it on stderr before it starts the program, because uv and pnpm 12.0 delete it without a word, and 11.23 ends with `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY` without a terminal. The next install, or `pnpm run` from 11.29 on, deletes the old one, which takes a while for many files. What a user has put into it is gone | `--no-host-files`, or the setting of the project |
 > | An older `target/` | The first build compiles everything. The old files stay and take space | Delete `target/` |
 > | uv that starts outside `exec` | It uses `.venv` while the link leads somewhere. With a dead link it ends with `File exists` | Delete `.venv` |
 > | pnpm that starts outside `exec`, for example from an editor | `pnpm install` says `Unexpected store location` and makes `node_modules/` anew in the mount, and the next one under `exec` moves it back | Start it through `exec` |
@@ -537,6 +538,7 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 | uv: since when? | With the system file, 0.9.0 to 0.11.21 end with status 2, also for `uv pip list`, 0.11.22 to 0.11.24 warn and go on, and 0.11.25 to 0.14.0 use it. `UV_PREVIEW_FEATURES` ends 0.9.30 to 0.11.18 with status 2 |
 | uv: what turns it off? | `--no-preview`, `--no-cache`, `UV_NO_CONFIG`, `UV_CONFIG_FILE`, and `preview-features` or `preview = false` of the project. `UV_PREVIEW=0` and `UV_NO_PREVIEW=1` do not |
 | uv: `cache-dir` or `UV_CACHE_DIR` elsewhere | The environment is made there |
+| An environment or `node_modules/` that is in the mount already | uv 0.11.25 and 0.14.0 delete a `.venv` with `pyvenv.cfg` and do not say so, and leave another directory with a warning. pnpm 11.29.1 and 12.31.0 warn and delete, 12.0.0 deletes without a word, and 11.23.0 ends with an error if there is no terminal. `pnpm run` does the same from 11.29.1 on |
 | Dead links | `uv sync` and `uv run` replace them. `pnpm install` does in 11.28 and 11.29 and from 12.7 on. In 11.23 to 11.27 and 12.0 to 12.6 it says `Already up to date`, and an install after `rm -rf node_modules` works. In the mount, uv made links and replaced a dead one and a file with a path |
 | A link as `node_modules/` or `.venv` | `npm install` and `npm ci` replace it by a directory. `python3 -m venv` fails, also with `--clear` |
 
@@ -549,7 +551,7 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 ### Order of the work
 
 1. **Directory and lifetime.** Built on 2026-12-27, without `config/uv/uv.toml`, which comes with part 2. `host_files` in the types, `exec-env`, creation, deletion and the sweep at the start in `kleya-spaced`, `status`, `scratch clean --host-files`, and `.venv` in `info/exclude`.
-2. **pnpm and uv.** The look at settings and versions, the variables, `--no-host-files`, user documentation and the skill.
+2. **pnpm and uv.** Built on 2026-12-27, for these two in the pages, with the lines of `exec` about packages that the next install deletes or that are gone. The look at settings and versions, the variables, `--no-host-files`, user documentation and the skill.
 3. **Cargo**, by itself. `CARGO_BUILD_BUILD_DIR`, the look at `.cargo/config.toml`, and its part of the documentation.
 4. **`.pnpm-store/`**, by itself and at any time. One more entry in `DEFAULT_SPACEIGNORE_PATTERNS`, and the list in `docs/spaces.md`. It works in existing Spaces too, because `space init` stores no patterns in the manifest and each host uses its own defaults. The daemon notices at the attach that the patterns have changed, and marks each workspace that it holds, so the next snapshot leaves out what was uploaded (`use_ignore` in [`durable.rs`](../../crates/space-daemon/src/service/durable.rs)). The files stay on this host and are missing on the next one, also if a project tracks them: Git then shows them as deleted there, and `git restore` brings them back. A host with an older version goes on to upload the directory.
 

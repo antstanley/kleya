@@ -190,6 +190,8 @@ Built-in default `.spaceignore` patterns automatically route heavy build caches 
 **/.env.local
 ```
 
+Packages of pnpm and uv are [outside the mount](#packages-of-pnpm-and-uv) for programs in `kleya space exec`.
+
 Inspect or clean the `<mountpoint>/scratch` helper path if present on disk:
 
 ```bash
@@ -630,6 +632,35 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 `kleya space exec work --ws agent-1 -- <cmd>` starts `<cmd>` in `ws/agent-1` of the mount. If you are in a directory inside that workspace already, it starts there. Without `-- <cmd>` it opens your login shell. If the Space is not mounted, it starts nothing, exits `2` and says which command mounts it.
 
 The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`, the other two are removed, so that a coding agent never finds two logins.
+
+### Packages of pnpm and uv
+
+Installing packages creates tens of thousands of files, which takes minutes in a mount. For programs in `kleya space exec`, `pnpm` and `uv` therefore keep them on the disk of the host, in `~/.cache/kleya/workspaces/<space-id>/<workspace>/`. An install then takes seconds. `node_modules/` and `.venv` in the workspace have links to them. You need pnpm 11.23 or uv 0.11.25, or a later version. With an older one, everything goes on as before.
+
+```bash
+kleya space exec work --ws main -- pnpm install
+kleya space exec work --ws main -- uv sync
+```
+
+What you should know:
+
+- **They are not encrypted,** unlike the files in the mount. Other users of the host cannot read them, but whoever gets the disk can.
+- **They are deleted** when the Space is unmounted or its access ends, and when another host takes the workspace. Install again after the next mount. If the links are left and lead nowhere, `kleya space exec` says so. Delete `node_modules/` before you repeat `pnpm install`, because some versions answer `Already up to date` and repair nothing.
+- **Your own settings win.** If the project, your own configuration or a variable says where packages go, `kleya space exec` leaves that tool alone. If it cannot tell, it does so too and says why.
+- **A directory that you have already is replaced.** The next install deletes a `node_modules/` or `.venv` that is in the mount, with everything that you have put into it. `kleya space exec` names it before it starts the program, and deletes nothing itself.
+- **Start pnpm and uv through `kleya space exec`,** also from an editor. Elsewhere they do not know the place and install into the mount again.
+
+To keep packages in the mount:
+
+| For | Do this |
+|---|---|
+| One command or shell | `kleya space exec work --ws main --no-host-files -- pnpm install` |
+| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]` in `pyproject.toml` |
+| A Space | [`host_files`](configuration.md#per-space-configuration-configkleyaspacesnamejson) in its file |
+
+`npm` and `pip` can only install into the project and stay slow. An environment of `python -m venv "$KLEYA_HOST_DIR/venv"` is outside the mount, and `kleya space exec` sets that variable.
+
+`kleya space status` shows what the packages take for each workspace. There is no limit. `kleya space scratch clean work --host-files` deletes them all without an unmount. Some bundlers and TypeScript projects do not work with links, see [Troubleshooting](troubleshooting.md#cannot-find-module-or-ts2307-in-a-space).
 
 ### Programs in a workspace that was lost
 

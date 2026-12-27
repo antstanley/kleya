@@ -4,17 +4,18 @@
 
 **Read first:** [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#local-scratch-slice-4-and-artifacts-slice-1) and [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md).
 
-Host files are packages and build files that tools keep on the disk of the host while the project itself is in the mount. They can be made again from the project, are never uploaded, and are not encrypted. Losing them costs an install or a build.
+Host files are packages that tools keep on the disk of the host while the project itself is in the mount. They can be made again from the project, are never uploaded, and are not encrypted. Losing them costs an install.
 
-`kleya-spaced` creates and deletes their directories. No tool uses them yet: [a change spec](../../changes/2026-12-26-packages_outside_the_mount.md) describes how `kleya space exec` will give them to pnpm, uv and Cargo.
+`kleya-spaced` creates and deletes their directories, and `kleya space exec` lets pnpm and uv use them. `cargo` has a name in the types and no settings yet: [a change spec](../../changes/2026-12-26-packages_outside_the_mount.md) describes them.
 
 ---
 
 ## Responsibilities
 
-1. Give programs of a workspace a directory outside the mount.
-2. Keep the files of one workspace apart from those of another.
-3. Delete the files when the workspace leaves the host, and show until then what they take.
+1. Give pnpm and uv a directory outside the mount, for programs under `kleya space exec`.
+2. Leave every choice of the project and the user in force, and delete nothing of theirs without a word.
+3. Keep the files of one workspace apart from those of another.
+4. Delete the files when the workspace leaves the host, and show until then what they take.
 
 ---
 
@@ -22,25 +23,125 @@ Host files are packages and build files that tools keep on the disk of the host 
 
 ```text
 $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, mode 0700
-├── pnpm/                 # one directory for each tool
-├── uv/
-└── cargo/
+├── pnpm/                 # store of pnpm, with the installed packages in v*/links/
+├── uv/                   # cache of uv, with the environments in environments-v*/
+└── config/uv/uv.toml     # written by kleya-spaced
 ```
 
 - `kleya-spaced` creates it for the first `exec-env` that asks for host files, in a workspace that this host has mounted, holds, and may change by its grant. `$XDG_CACHE_HOME` is that of the daemon, and counts only if it is an absolute path.
 - The directory for caches itself may be a link or have links in its path. It must belong to this user or to root, and must not be writable by every user, unless it has the sticky bit.
 - Each part of the path from `kleya/` on is created with mode `0700`, or must be a directory of this user, not a link, and gets that mode.
 - A path inside a mounted Space is refused, and so is a volume that ignores who owns a file, as macOS can be told to do for an external disk. A directory in which the local store lies is never used and never deleted.
-- If the directory cannot be used, the answer has the reason in place of a path. Creating it takes at most 5 s, so a volume that hangs keeps no program from starting.
+- If the directory cannot be used, the answer has the reason in place of a path. `exec` then sets no variables, says why and starts the program all the same. Creating it takes at most 5 s, so a volume that hangs keeps no program from starting.
+- `uv.toml` is written by a rename, for each `exec-env` that asks for host files and finds other content. If it is there already, a full disk does not matter.
+- The store and what is installed from it are on one file system, so tools make hard links and store each file once.
 - `kleya/workspaces/` is never deleted. A program that goes on after a [deletion](#lifetime-and-disk-space) can make its directories again with an ordinary mode, and other users still cannot enter them.
-- **One directory for each workspace.** Tools reuse what an install script has built. With a common directory, what one workspace has built would run in the others without a further step.
+- **One directory for each workspace.** Tools reuse what an install script has built. With a common directory, what one workspace has built would run in the others without a further step. A new workspace therefore downloads its packages again, which takes seconds.
 - **One daemon.** The daemon that uses the directory of a Space holds a lock on it (`flock`). A second one of the same Space, with another state directory, creates and deletes nothing there.
+
+---
+
+## Settings of the tools
+
+| Tool | What `exec` sets | Needed version | Older versions |
+|---|---|---|---|
+| uv | `XDG_CONFIG_DIRS`, with `config/` of the directory added at the end | 0.11.25 | `exec` sets nothing |
+| pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE=global`, `PNPM_CONFIG_STORE_DIR` | 11.23 | pnpm 11.0 to 11.22 use only the second one and install into the mount as before. pnpm 9 and 10 ignore both |
+
+`exec` also exports the path of the directory as `KLEYA_HOST_DIR`. A project can put other files there, such as an environment of `python -m venv`.
+
+**The look.** The variables of pnpm override the files of the project and of the user, and `cache-dir` in such a file would move the environments of uv to a place that Kleya does not delete. So `exec` reads these files first. If one of them makes a choice in the table, `exec` sets nothing for this tool, in all projects of the workspace:
+
+| Tool | Files | What counts as a choice |
+|---|---|---|
+| pnpm | `pnpm-workspace.yaml`; of the user `config.yaml` | `virtualStoreType`, `enableGlobalVirtualStore`, `globalVirtualStoreDir`, `virtualStoreDir`, `storeDir` |
+| uv | `uv.toml`, `[tool.uv]` in `pyproject.toml`; of the user `uv.toml` | `cache-dir` |
+
+- `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. Without either, no file is tracked. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program.
+- The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`.
+- Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a doubt, and so do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In doubt, `exec` sets nothing for the tool, and stderr has one line with the tool and the reason.
+- `exec` starts `git`, `jj` and `uv` only for the look, and none from a relative directory of `PATH` or from inside a mounted Space, where another host can have put it. If `PATH` has such a directory with such a program, or a relative one at all, that is a doubt. They are started in `/`: a version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
+
+**Variables of the caller.** One that is set stays as it is, and `exec` then sets nothing for this tool:
+
+| Tool | Variables |
+|---|---|
+| pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE`, `_ENABLE_GLOBAL_VIRTUAL_STORE`, `_GLOBAL_VIRTUAL_STORE_DIR`, `_VIRTUAL_STORE_DIR` and `_STORE_DIR`, in upper or lower case |
+| uv | `UV_PREVIEW`, `UV_NO_PREVIEW`, `UV_PREVIEW_FEATURES`, `UV_CACHE_DIR`, `UV_CONFIG_FILE` |
+
+An `exec` inside another one first takes back what the outer one has set, and then decides anew, also with `--no-host-files`. The outer one names its variables in `KLEYA_HOST_VARIABLES`. One of them counts as set by the caller if it no longer has the value that `exec` gives it for the outer `KLEYA_HOST_DIR`. Of `XDG_CONFIG_DIRS` only the entry of Kleya is removed.
+
+**What the look does not see.** It is made once, when `exec` starts. A file that is written, cloned or checked out later counts from the next `exec` on, and so does one that is not tracked and lies below the start directory. Until then the variables of pnpm win over it. Options on the command line win, except in pnpm 12.0 to 12.7, which puts the variable above `--config.virtualStoreType`: `--config.virtualStoreType=project` and `--store-dir` of pnpm, `--no-preview` and `--cache-dir` of uv.
+
+**uv.** The file has `preview-features = ["centralized-project-envs"]` and `cache-dir`. uv reads it as the configuration of the system, which ranks below that of the user, of the project, of variables and of options. So a choice of preview features wins whenever it is made: if the user or a project has `preview-features` or `preview = false`, that counts alone and unchanged. The environment is then a directory in the mount again, unless the list names `centralized-project-envs` too.
+
+- `XDG_CONFIG_DIRS` keeps its value, or gets `/etc/xdg` first if it was unset or empty, so other programs find what they found before.
+- uv reads only the first system configuration that it finds. If the host has one, in a directory of `XDG_CONFIG_DIRS` or at `/etc/uv/uv.toml`, `exec` leaves uv alone.
+- uv before 0.11.22 ends with an error at a file that has `preview-features`, for every command that reads settings, and up to 0.11.24 it warns each time. So `exec` runs `uv --version` for each `uv` in the directories of `PATH`, because a login shell can change their order. It leaves uv alone if there is none, or if one is older than 0.11.25 or gives no version. A line on stderr says so if the workspace has a `pyproject.toml` or `uv.toml`.
+- A `uv` that `exec` cannot see can still be too old, such as one that a project installs into its own `.venv`, or one that a version manager chooses for the project. It fails with ``Failed to parse: `…/config/uv/uv.toml` ``. `--no-host-files`, or `UV_NO_CONFIG=1` for this one command, helps.
+
+**pnpm.** A `.npmrc` and the field `pnpm` in `package.json` are no choice, because pnpm 11 and later do not read these settings there. A hook `updateConfig` of the project wins over the variables by itself. `nodeLinker: hoisted` makes no links, so `node_modules/` is then in the mount as before. The variable `CI` changes nothing.
+
+**Switching it off:**
+
+| For | How |
+|---|---|
+| One command or shell | `kleya space exec --no-host-files` |
+| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]`, or the list that is wanted |
+| A Space | `host_files.disabled` in its [`SpaceConfig`](01-domain-model.md#entities), with the names of the tools. A host gets it with its next grant. It is a setting and no protection from a Node, which has the keys of the Space and can write anything to its disk |
+
+The next install after that writes into the mount.
+
+---
+
+## Links in the workspace
+
+`.venv` is a link to a directory of uv, and each entry of `node_modules/` is a link into the store of pnpm. Both are [Slice 4](02-namespace-and-vcs.md#local-scratch-slice-4-and-artifacts-slice-1), whose rules go by the name and cover links too. No other host ever sees them.
+
+**Before an install deletes something.** With these settings, pnpm and uv replace what an earlier install has put into the mount. uv does so without a word, and so does pnpm 12.0. pnpm 11.23 ends with `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY` without a terminal, and later versions print a warning while they do it. So `exec` itself looks before it starts the program, and has a line on stderr that names the directories and says how to keep them. It looks at the start directory, those above it in the workspace, and those with a tracked `pnpm-workspace.yaml`, `pnpm-lock.yaml`, `pyproject.toml`, `uv.toml` or `uv.lock`:
+
+| It finds | It says |
+|---|---|
+| `node_modules/.modules.yaml` with another `storeDir`, and pnpm gets its variables | The next install with pnpm 11 or later deletes `node_modules` |
+| A directory `.venv` with `pyvenv.cfg`, uv gets its settings, and neither the project nor the user has chosen other preview features | The next `uv sync` or `uv run` deletes `.venv`. A `.venv` without `pyvenv.cfg` is not deleted by uv |
+| Links to packages or an environment that are gone | How to install them again |
+
+`exec` deletes, moves and changes nothing itself.
+
+| Situation | What a user sees | What helps |
+|---|---|---|
+| Another host takes the workspace, or a Mac and a Node take turns | Neither `.venv` nor `node_modules/`, as before | `uv sync`, `pnpm install` |
+| The files are gone and the links are left: after an unmount that has kept the local store, a crash, or `scratch clean --host-files` | The line of `exec`, then `Cannot find module`, or `.venv/bin/python: no such file` | uv: `uv sync` or `uv run`. pnpm: `pnpm install`, but 11.23 to 11.27 and 12.0 to 12.6 answer `Already up to date` and repair nothing. Delete `node_modules/` first there |
+| `uv cache clean` or `uv cache prune` | The same for `.venv`. Both commands delete all environments | `uv sync` or `uv run` |
+| `pnpm store prune` | Nothing. pnpm keeps what registered projects use. While the Space is not mounted, pnpm 12 finds no project and deletes everything | `pnpm install` |
+| An older `node_modules/` or `.venv` in the mount | The line of `exec`. The next install, or `pnpm run` from pnpm 11.29 on, deletes the old one, which takes a while for many files. What a user has put into it is gone | `--no-host-files`, or the setting of the project |
+| uv that starts outside `exec` | It uses `.venv` while the link leads somewhere. With a dead link it ends with `File exists` | Delete `.venv` |
+| pnpm that starts outside `exec`, for example from an editor | `pnpm install` finds an unexpected store and makes `node_modules/` anew in the mount, and the next one under `exec` moves it back | Start it through `exec` |
+
+If a link cannot be made, uv writes a file `.venv` with the path. The mount supports links, so this does not happen there. uv replaces such a file by a link when it can.
+
+`.venv/` in a `.gitignore` covers directories and not a link, so Git would offer `.venv` for a commit, and `jj` would add it by itself. `info/exclude` of `repo/.git` therefore [names it](02-namespace-and-vcs.md#directory-layout-and-slice-routing).
+
+---
+
+## What does not work
+
+| Tool | What fails | Way out |
+|---|---|---|
+| pnpm | TypeScript reports `TS2307` for a package that imports what it does not declare | `packageExtensions` in `pnpm-workspace.yaml` |
+| pnpm | The same import in an ES module, if `node` is started outside `pnpm run` and `pnpm exec` | The same, or start it through pnpm |
+| pnpm | Bundlers, watchers and development servers that do not follow links, or serve only files below the project | Allow `KLEYA_HOST_DIR` in the tool, or `virtualStoreType: project` |
+| pnpm, uv | A container that mounts only the workspace finds dead links | Install inside the container, or mount `KLEYA_HOST_DIR` at the same path |
+| uv | A `uv` before 0.11.22 that `exec` has not found, see [above](#settings-of-the-tools), fails | `--no-host-files`, or a newer version |
+| uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
+
+**What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.
 
 ---
 
 ## Trust and secrecy
 
-**Not encrypted.** Everything in the directory is readable on the disk. In the mount, ignored files are encrypted, with a key that exists only in memory.
+**Not encrypted.** Everything in the directory is readable on the disk, also packages from private registries. In the mount, ignored files are encrypted, with a key that exists only in memory.
 
 | Who | Mounted Space | Host files |
 |---|---|---|
@@ -51,11 +152,9 @@ $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, m
 
 Who cannot accept the last row encrypts the disk of the host, or switches host files off for the Space.
 
-**Between workspaces.** The directories keep one workspace from using by accident what another has installed. They do not stop a hostile program: it runs as the same user and can write to every workspace that this host holds, in the mount and outside. A workspace that must not be influenced belongs on a Node of its own.
+**Between workspaces.** The directories keep one workspace from using by accident what another has installed. They do not stop a hostile program, such as an install script or a skill that an agent follows: it runs as the same user and can write to every workspace that this host holds, in the mount and outside. A workspace that must not be influenced belongs on a Node of its own.
 
-**Between hosts.** Nothing from here is uploaded, nothing from another host is put here, and no host serves these files to another one. So a stolen grant gives nothing here. The names in the path are a `SpaceId` in hexadecimal digits and a checked `WorkspaceName`, neither of which can lead out of the directory.
-
-**Switching it off for a Space.** `host_files.disabled` in its [`SpaceConfig`](01-domain-model.md#entities) names the tools that keep their files in the mount. A host gets it with its next grant. It is a setting and no protection from a Node, which has the keys of the Space and can write anything to its disk.
+**Between hosts.** Nothing from here is uploaded, nothing from another host is put here, and no host serves these files to another one. So a stolen grant gives nothing here. What another host can write is the project. With it, it decides what is installed, as before, and whether `exec` leaves a tool alone. `exec` starts nothing that the project names. The names in the path are a `SpaceId` in hexadecimal digits and a checked `WorkspaceName`, neither of which can lead out of the directory.
 
 ---
 
@@ -78,14 +177,24 @@ Who cannot accept the last row encrypts the disk of the host, or switches host f
 - **Which Space.** At its start the daemon knows the `SpaceId` from its local store or its lease marks. Without either, for example after somebody has deleted the state directory, it deletes what is left at the next attach.
 - **If no daemon of the Space starts again,** for example after a crash of a laptop, the files stay, readable for whoever gets the disk. `scratch clean --host-files` starts a daemon if there is none, and so deletes them. A daemon that is started with another `$XDG_CACHE_HOME` does not find them.
 
-There is no limit, because no tool can work with a part of its files. `kleya space status` shows the size for each workspace and tool, and counts a file with several names once. `kleya space scratch clean <space> --host-files` deletes the directories without an unmount.
+There is no limit, because no tool can work with a part of its files. `kleya space status` shows the size for each workspace and tool, and counts a file with several names once. `exec` warns on stderr if the volume has less free than the [reserve](03-sparse-storage-and-s3.md#local-cache-reclamation), and `kleya space scratch clean <space> --host-files` deletes the directories without an unmount.
 
 ---
 
 ## Assumptions and open questions
 
+**Assumptions**
+
+- uv calls `centralized-project-envs` a preview, and pnpm calls its global store experimental. Both can change with a release. The versions above were found by trying them, up to uv 0.14.0 and pnpm 12.31.0, and 13.0.0-alpha.0.
+- A project states its choice in files that it tracks, or in the start directory or above it.
+
 **Decisions**
 
+- *A file for uv, not `UV_PREVIEW_FEATURES`.* **The variable replaces the list of the project.** Its other features would be lost without a word. The file is below everything else. The variable is no safer with an old uv either: 0.9.30 to 0.11.18 refuse it as well.
+- *Variables for pnpm, after a look.* **pnpm before 12.23 has no place below the project for this setting.** A pnpm hook file could decide at each install, but pnpm notes its hash in the lockfile of the project.
+- *One variable for the virtual store.* **`PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE` is not set.** It would add pnpm 11.0 to 11.22. But with both, `--config.virtualStoreType=project` has no effect in pnpm 11, and pnpm 13 does not read it any more.
+- *When in doubt, nothing.* **A file that cannot be read keeps a tool in the mount.** The tool then works as it does without Kleya, only slower.
+- *`exec` tells what will be deleted.* **The tools do not all do it, and some only while they delete.** `exec` repeats the line until the directory is gone, because it does not know who has read it.
 - *One directory for each workspace.* **Separate stores, at the price of a second download.** pnpm shares what install scripts have built between all projects of a store.
 - *Delete at every end.* **An unmount that keeps the edits does not keep these files.** They are not encrypted, and an install or a build makes them again.
 - *No limit.* **Show the size.** Deleting parts would break a project while it is used.

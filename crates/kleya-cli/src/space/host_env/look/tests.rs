@@ -290,7 +290,8 @@ fn no_program_comes_from_a_place_that_another_host_can_write() {
     assert!(find(&[&linked]).is_err());
     // What cannot be started is no program.
     put(&host.home.join("plain/uv"), "");
-    assert!(find(&[&host.home.join("plain")]).unwrap().is_empty());
+    let none: Vec<PathBuf> = Vec::new();
+    assert_eq!(find(&[&host.home.join("plain")]).unwrap(), none);
 }
 
 #[tokio::test]

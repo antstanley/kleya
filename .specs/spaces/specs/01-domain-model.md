@@ -200,6 +200,9 @@
 | `STORE_COPY_BUFFER_BYTES` | `1_048_576` | Read at once when a store is copied or compared (1 MiB) |
 | `HOST_FILES_PATH_BYTES_MAX` | `4_096` | Longest path of a directory for [host files](09-host-files.md) |
 | `HOST_FILES_ERROR_CHARS_MAX` | `256` | Longest reason why it cannot be used |
+| `HOST_FILES_PROJECT_FILES_MAX` | `256` | Settings files of projects that `kleya space exec` reads for each tool. With more, it leaves the tool alone |
+| `HOST_FILES_SETTINGS_BYTES_MAX` | `1_048_576` | Largest settings file that it reads (1 MiB). With a larger one, it leaves the tool alone |
+| `HOST_FILES_LOOK_TIMEOUT_MS` | `10_000` | Longest time for the whole look: the versions of uv, the list of tracked files, and reading. On a new Node the files can have to come from the bucket first |
 | `HOST_FILES_COUNT_TIMEOUT_MS` | `2_000` | Time in which `status` adds up sizes. After that it shows what it has as a lower bound |
 | `STORE_MOVE_ANSWER_SECONDS` | `1` | Longest wait for an answer to `MoveStore` |
 | `STORE_MOVE_PROGRESS_SECONDS` | `5` | Time between two lines of progress |
