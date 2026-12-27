@@ -49,6 +49,8 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+#[path = "core_loopback/many_nodes.rs"]
+mod many_nodes;
 #[path = "core_loopback/receive_limits.rs"]
 mod receive_limits;
 #[path = "core_loopback/revocation.rs"]
