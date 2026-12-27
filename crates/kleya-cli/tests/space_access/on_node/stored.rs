@@ -394,6 +394,7 @@ async fn an_interrupt_ends_the_wait_for_a_provider_and_its_programs() {
         sync.interrupt();
         let (code, stdout, screen) = sync.end().await;
         assert_eq!((code, stdout.as_str()), (10, ""), "{silent_at}: {screen}");
+        assert!(!screen.contains("--yes"), "it has no such option: {screen}");
         assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
         let sleeper = fs::read_to_string(&begun).unwrap();
         let sleeper = Path::new("/proc").join(sleeper.trim()).join("cmdline");
@@ -442,6 +443,7 @@ async fn an_interrupt_ends_the_wait_for_the_local_daemon() {
         command.interrupt();
         let (code, stdout, screen) = command.end().await;
         assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+        assert!(!screen.contains("--yes"), "it has no such option: {screen}");
         assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
         let advice = "this machine can have got the credentials. To wipe them there: kleya space \
                       creds revoke alpha";
@@ -474,6 +476,7 @@ async fn an_interrupt_ends_the_wait_for_the_root_key() {
     sync.interrupt();
     let (code, stdout, screen) = sync.end().await;
     assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+    assert!(!screen.contains("--yes"), "it has no such option: {screen}");
     assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
     assert!(!setting.list().exists());
     setting.node.end().await;

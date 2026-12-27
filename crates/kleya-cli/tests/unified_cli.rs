@@ -756,6 +756,7 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(10), "{stderr}");
+    assert!(!stderr.contains("pass --yes"), "it was given: {stderr}");
     assert!(
         stderr.contains("the Node may be gone all the same") && stderr.contains("kleya list"),
         "{stderr}"
