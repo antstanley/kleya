@@ -163,7 +163,13 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > ### From the disk to the store
 >
-> What a pass finds goes into the store as if a client of the mount had changed it: under the same checks, with the same edit marks and names, and with the state of the file on the disk in the same transaction. A crash therefore never leaves a file that counts as stored although its content is not.
+> What a pass finds goes into the store as if a client of the mount had changed it: under the same checks, with the same edit marks and names, and with the state of the file on the disk in the same transaction. A crash therefore never leaves a file that counts as stored although its content is not. A file that is read again and has the same content is no edit, and only its noted state changes.
+>
+> The transaction is durable a moment later and not at once, as for a client that has not asked for `fsync`. A power failure can undo the latest ones, content and noted states together, and the next pass finds the changes again. So the store is synced before a file is deleted from the disk because the store has it.
+>
+> Each copying in of a tree gets a number, and the noted states carry it. So what an earlier copy has noted never counts for a new one, whose directory may be empty, and nothing has to be deleted for that.
+>
+> The repository on the disk can also name worktrees of workspaces that this host does not hold, for example after a takeover, and `kleya-space/`, which only the daemon writes. The store keeps its own version of both, `status` names the worktrees as `not-stored-here`, and the rest of the Git state is stored.
 >
 > The order makes every state in between a safe one:
 >
@@ -203,7 +209,7 @@ Links in the quoted text resolve from the page that it goes to.
 > | Found in a workspace | `ws flush` and a plain end |
 > |---|---|
 > | A socket, a pipe or a device. It has no content | Succeed and name it on stderr |
-> | `.jj/` that a program has made here, a name that is not UTF-8, a submodule whose name ends in `.lock`, a file over `FILE_BYTES_MAX`, a file or directory that the daemon's user cannot read, another file system that is mounted there | Exit `74` and name it, because content would be lost |
+> | `.jj/` that a program has made here, a name that is not UTF-8, a submodule whose name ends in `.lock`, a file over `FILE_BYTES_MAX`, a path with more than 128 names, which a mount refuses too, a file or directory that the daemon's user cannot read, another file system that is mounted there | Exit `74` and name it, because content would be lost |
 >
 > **A full disk.** The copy and the local store share a volume, and programs do not see the store's reserve. If the store finds no room, it gives up cached chunks and the extents of flushed files [as under a mount](03-sparse-storage-and-s3.md#flushed-files-and-their-extents). If that is not enough, the pass ends, `status` shows the copy as `failing`, and the edits stay in their files until a later pass has room. Nothing is deleted from the store or the disk. An edit needs its size a second time until it is flushed, so a workspace should not fill more than half of what is free after copying in.
 >
@@ -796,11 +802,11 @@ No crate and no dependency edge is added. `kleya-cli` learns only the new IPC ty
 | Crate | Reused | New |
 |---|---|---|
 | `space-core` | Everything | Pure decisions: `local_copy.rs` compares a listing with noted states, orders a pass, decides what counts as deleted, and moves a tree from state to state. `mount_support.rs` reads the result of the trial. The limits |
-| `space-nfs` | `EncryptedLocalStore`, `SpaceVfs`, extents, edit marks, capture and quarantine. Not used in a copy: `server.rs`, `rpc.rs`, `peer.rs`, `mount.rs` | `vfs/taken_over.rs`: changes read from a disk, in batches, with the checks and marks of the calls for clients. A field `on_disk` in `StoredInode` for the noted state, and the state of each tree. `mount/trial.rs`: the trial |
+| `space-nfs` | `EncryptedLocalStore`, `SpaceVfs`, extents, edit marks, capture and quarantine. Not used in a copy: `server.rs`, `rpc.rs`, `peer.rs`, `mount.rs` | `vfs/taken_over.rs` and `vfs/taken_over/`: changes read from a disk, in batches, with the checks and marks of the calls for clients. `storage/on_disk.rs`: a field `on_disk` in `StoredInode` for the noted state, and the state and number of each tree. `mount/trial.rs`: the trial |
 | `space-daemon` | Attach, flush, heartbeats, takeover, contributions, publication, teardown | `local_copy/` with `place.rs` (store to disk), `pass.rs` (disk to store) and `refs.rs` |
 
 - **The seam exists.** `OsMounts` in [`os_mount.rs`](../../crates/space-daemon/src/os_mount.rs) has `prepare`, `mount`, `write_back`, `unmount` and `force_unmount`. Contributions, release, fence, pause, narrower grants and teardown all call `write_back` first (`try_write_back` in [`teardown.rs`](../../crates/space-daemon/src/service/teardown.rs)). For a copy that is a pass. `AttachedSpace.nfs` becomes an enum of a mount and a copy, and `mounted_at()` answers for both, because Git commands of the daemon need the path. `UNMOUNT_LIMIT` applies to mounts only.
-- **Changes like those of a client.** `SharedChange` in [`contributed.rs`](../../crates/space-nfs/src/vfs/contributed.rs) shows how to change many names in one transaction. It sets no edit marks and asks no `LeaseGate`. The new code has to set the marks, and to ask the gate only for fenced and released workspaces: a pause does not stop a pass.
+- **Changes like those of a client.** `SharedChange` in [`contributed.rs`](../../crates/space-nfs/src/vfs/contributed.rs) shows how to change many names in one transaction. It sets no edit marks and asks no `LeaseGate`. The new code has to set the marks. It does not ask the gate, which only knows pauses, and a pause does not stop a pass. Whether a workspace is fenced or released, `SpaceVfs` knows itself.
 - **Git commands.** `RepoTools` in [`tools.rs`](../../crates/space-daemon/src/contributions/tools.rs) works on a path. `MountUse::begin` is the place to bring new objects to the disk first. `install_pack` in [`apply.rs`](../../crates/space-daemon/src/contributions/apply.rs) lets Git write a pack through the mount and then marks it in the store, so on a copy the pack has to be taken over in between. `git_command` already runs without hooks, the user's config and the environment of the daemon, and `git update-ref` has to go through it too, because programs can change `repo/.git/hooks/`.
 - **File access.** Walk, write, rename and delete with `openat`, its relatives and `O_NOFOLLOW`, do not leave the device, and set modes on the descriptor so that the `umask` has no effect. `InodeEntry::validate` refuses names with `/`, `.` and `..`. On a mount the kernel stands behind that check. On a copy nothing does, so test it with a hostile snapshot. `nix` is there with the feature `fs`. The daemon must not run as root if programs do not.
 - **Signals.** The unit order on Nodes without systemd belongs to the [AWS backends](#other-change-specs).
