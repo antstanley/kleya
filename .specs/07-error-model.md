@@ -24,14 +24,14 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 6 | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `Running` within the wait budget |
 | 8 | `CloudInitFailed` | Node readiness check failed or exceeded its 900-second budget |
 | 9 | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks required Kleya management ownership |
-| 10 | `UserAborted` | Confirmation or interactive consent declined, or not given in time |
+| 10 | `UserAborted` | Confirmation or interactive consent declined, or not given in time. Also a request to a Node or a provider plugin that SIGINT ended in a command that [SIGINT handling](02-cli-surface.md#sigint-handling) does not list with `130`, such as `kleya node enroll`, `kleya node update` and `kleya cap enable --node` |
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
 | 71 | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started |
 | 72 | `QuotaExceeded` | A quota of the account is reached. Nothing was started, and repeating does not help |
 | 74 | `Io` | Local I/O, IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed |
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; the supervised child was stopped. After a takeover, unflushed edits are quarantined; at the `strict` limit they stay in the local store |
 | 76 | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge the notice. What became of its access to Spaces does not change this code |
-| 130 | `Cancelled`, `NodeWaitCancelled` | A cancellable wait observed SIGINT |
+| 130 | `Cancelled`, `NodeWaitCancelled` | A cancellable wait observed SIGINT. Also a session with a Node that SIGINT ended while a program ran |
 
 Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-<provider>`) return `ConfigInvalid` (2) with the exact `kleya cap enable <cap>` or `kleya node provider enable <provider>` remediation command, or for `kleyad`, which no command installs, the release archive to take it from.
 

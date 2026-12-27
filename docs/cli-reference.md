@@ -794,14 +794,14 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
 | `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll`, `kleya cap enable --node`, `kleya space attach` or a request to a provider plugin interrupted. The Node may go on with a change that it has received |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `71` | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started; try later, or another size, market or zone |
 | `72` | `QuotaExceeded` | A quota of the provider account is reached. Nothing was started, and repeating does not help |
 | `74` | `Io` | Local I/O, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`).
 
