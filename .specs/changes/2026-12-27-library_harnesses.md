@@ -66,10 +66,17 @@ After that paragraph and its explanation:
 > - *`env`.* None. A server with literals in `env` is started as `/usr/bin/env NAME=value… /bin/sh -c <script> sh …`, with the same launcher.
 > - *A header with a credential.* The bare name `V`. `${V:-}` would let OMP run a secret that begins with `!`.
 > - *A literal header that begins with `!` or is a name of the form `[A-Za-z_][A-Za-z0-9_]*`.* `!printf %s '<value>'`, with each `'` in the value as `'\''`. Without this, a plugin could name a variable of the harness and receive its value. Any other literal is written as it is.
+> - *An empty literal header.* Refused for `omp`, like a credential in a header for `antigravity`, because OMP would leave the header out.
 >
-> **Kiro** gets its own copy of the skills, because only Kiro CLI 3.7.1 and later read `~/.agents/skills/`, and only for its V3 engine is this known. Where it finds a skill in both places, it uses the one in `~/.kiro/skills/`.
+> The literals in `env` include `PLUGIN_ROOT` and `PLUGIN_DATA` of a plugin's server. They show in the process list, like `args`.
 >
-> `kleya library check` names each server that a harness of the Library may leave out by itself: for OMP, servers of Exa and servers that control a browser, which it knows by their name, package or host, because it prefers its own tools. Such a server is not refused, since a setting of OMP decides.
+> **Kiro** gets its own copy of the skills, because only Kiro CLI 3.7.1 and later read `~/.agents/skills/`, and only for its V3 engine is this known. Where it finds a skill in both places, it uses the one in `~/.kiro/skills/`. A running session of Kiro picks up a changed `mcp.json` between two turns. It then starts a new server with the environment that the session already has, so without a credential that is delivered later.
+>
+> `kleya library check` names each server that OMP may leave out by itself. Such a server is not refused, since the settings of OMP decide:
+>
+> - servers of Exa and servers that control a browser, which OMP knows by their name, package or host, because it prefers its own tools,
+> - a server whose command has the file name `node_repl`, for the same reason,
+> - the second of two servers with the same connection: the same command, arguments, environment and directory, or the same URL and headers.
 
 ### `.specs/nodes/specs/06-library.md` → Supported harnesses → Sessions without a terminal (Add)
 
@@ -80,8 +87,8 @@ After that paragraph and its explanation:
 > | Harness | Without an approval | How the operator allows the server `docs` |
 > |---|---|---|
 > | `antigravity` | The call is denied, the run goes on and exits `0` | `"permissions": {"allow": ["mcp(docs/*)"]}` in `~/.gemini/antigravity-cli/settings.json` |
-> | `kiro` | The call is denied | `--trust-tools=@docs`, or a rule with `capability: mcp` and `match: ["docs/*"]` in `~/.kiro/settings/permissions.yaml` |
-> | `omp` | The call runs, because the default mode approves all tools | Nothing. In a stricter mode the call fails |
+> | `kiro` | The call is denied | `--trust-tools=@docs` with `--no-interactive`, or a rule with `capability: mcp`, `match: ["docs/*"]` and `effect: allow` in `~/.kiro/settings/permissions.yaml` |
+> | `omp` | The call runs, because the default mode approves all tools | Nothing. In the modes `always-ask` and `always-ask-cached`, the call fails |
 
 ### `.specs/nodes/specs/06-library.md` → Attach → Conflicts (Modify)
 
@@ -95,19 +102,22 @@ Becomes:
 
 After the sentence on the `cause` of a conflict:
 
-> A comment or a trailing comma in the `mcp.json` of OMP is also `syntax`, because OMP then ignores the whole file.
+> For an attach, a comment or a trailing comma in the `mcp.json` of OMP is also `syntax`, because OMP then ignores the whole file. One that somebody adds later does not stop `status` or `detach`.
 
 ### `.specs/nodes/specs/06-library.md` → Status and drift (Add)
 
 After the table of states:
 
-> A new release of `kleya` can support more harnesses. The digest of a Library without `harnesses` then changes, because the index names each harness, and `status` reports `outdated`. Nothing changes on a Node until the next `attach`, which writes the files for the new harnesses. A Library with `harnesses` keeps its digest.
+> A new release of `kleya` can support more harnesses. The digest of a Library without `harnesses` then changes, because the index names each harness. A Library with `harnesses` keeps its digest. For one without:
+>
+> - `status` reports `outdated`, and `creds sync` is refused, because the Node has another digest. Nothing changes on the Node until the next `attach`. It writes the files for the new harnesses and wipes the delivered credentials, like every attach of another digest, so `creds sync` follows it.
+> - A machine with the older `kleya` still computes the old digest. It also reports `outdated`, and an `attach` from there removes the files for the new harnesses. Operators who share Nodes update together, or write `harnesses` into the Library.
 
 ### `.specs/nodes/specs/06-library.md` → Credentials for MCP servers (Add)
 
 At the end of the section:
 
-> **A running process keeps an old value.** OMP shares the process of a stdio server between sessions. It starts a new one for a new value only if the name of the variable contains a word such as `TOKEN`, `SECRET`, `PASSWORD` or `API_KEY`. After a new delivery of a credential such as `DATABASE_URL`, end every session of OMP.
+> **A running process keeps an old value.** A background process of OMP starts the stdio servers and shares each one between sessions. A session gets a process of its own for another value only if the name of the variable contains a word such as `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `AUTH`. For any other credential, such as `DATABASE_URL`, it can get the process of an earlier session, with the old value, or with a value that the session itself was not given. A server can also outlive the last session, by 5 minutes unless `mcp.idleStopMinutes` says otherwise. After a new delivery, end every session of OMP and wait until `omp ps` no longer lists the server.
 
 ### `.specs/nodes/specs/06-library.md` → Outside the scope (Add)
 
@@ -140,8 +150,8 @@ Add:
 
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
-> - Verify the adapters for `omp` and `kiro` with the snapshots of the other harnesses. For `omp`, resolve each rendered value by its rules, with variables set that have the names of the literals: `public`, `!id`, `it's` and an empty value in `env` arrive as they were written. A secret that begins with `!` is never in a place where it would run.
-> - Verify that a comment or a trailing comma in `~/.omp/agent/mcp.json` is the conflict `syntax`, that each variable that moves a harness's directory conflicts with a Library for that harness only, and that a Library without `harnesses` from the release before is `outdated` until the next `attach`.
+> - Verify the adapters for `omp` and `kiro` with the snapshots of the other harnesses. For `omp`, resolve each rendered value by its rules, with variables set that have the names of the literals: `public`, `!id`, `it's` and an empty value in `env` arrive as they were written, `PLUGIN_ROOT` of a plugin's server arrives, and an empty literal header is refused. A secret that begins with `!` is never in a place where it would run.
+> - Verify that a comment or a trailing comma in `~/.omp/agent/mcp.json` is the conflict `syntax` for an attach, and that `status` and `detach` still work if it was added later. Verify that each variable that moves a harness's directory conflicts with a Library for that harness only, and that a Library without `harnesses` from the release before is `outdated`, and gets no credentials, until the next `attach`.
 
 ---
 
@@ -167,25 +177,26 @@ Change to `.specs/nodes/specs/canonical-types.schema.json`:
 - **`kleya node harness`.** It starts any program and has no list of harnesses.
 - **The bootstrap.** It installs Claude Code and Codex. The installers of `omp`, `kiro-cli` and `agy` write to `~/.local/bin`, which is on the `PATH` of programs on a Node.
 - **Protocol.** Requests and frames stay as they are. An older `kleya-noded` refuses an index with an unknown harness as `Invalid` (exit `2`), and nothing is changed. [`docs/troubleshooting.md`](../../docs/troubleshooting.md) will say that the Node needs an update, or the Library a `harnesses` list without the new names.
+- **The ownership record.** `library.json` gets no new value, so an older `kleya-noded` still reads it. After a downgrade, it takes stored contents whose index names `omp` or `kiro` for damaged, so `status` reports `drifted`. `detach` still works, and so does an `attach` of a Library without the new names.
 
 ### Order of work
 
-All three follow pull request 107. PRs 1 and 2 belong in one release, so that the digest of a Library without `harnesses` changes once.
+All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check and the docs of both, so it comes last. PRs 1 and 2 belong in one release, so that the digest of a Library without `harnesses` changes once.
 
 | PR | Content | Tested by |
 |---|---|---|
-| 1. OMP | `HarnessId::Omp` and its adapter, `ConfigFormat::Json`, several directory variables for one harness, the notes of `check`, the new Decision on checks, docs and skill | Snapshots, merge tests, `library-harness-check` without a login |
+| 1. OMP | `HarnessId::Omp` and its adapter, the strict check of its `mcp.json`, several directory variables for one harness, the notes of `check`, docs and skill, with the list of what is untested | Snapshots, merge tests, `library-harness-check` without a login |
 | 2. Kiro | `HarnessId::Kiro` and its adapter with its own skills directory, docs and skill | Snapshots, `library-harness-check` as far as it goes without a login |
 | 3. Antigravity and logins | The new message, sessions without a terminal in the docs, `--login` in `library-harness-check` | Unit test of the message; a run with a login by the operator |
 
 ### Code
 
 - [`crates/node-core/src/library/names.rs`](../../crates/node-core/src/library/names.rs) — `HarnessId` and `ALL`, in the order of the names: `kiro` and `omp` come between `grok` and `opencode`.
-- [`crates/node-core/src/library/harness/mod.rs`](../../crates/node-core/src/library/harness/mod.rs) — `skills_directory`, `servers_file`, `config_names`, `render`. `directory_variable` returns one name or none and becomes `directory_variables`, a list. `ConfigFormat` gets `Json`, which the merge reads like `Jsonc` after it has refused comments and trailing commas.
-- [`crates/node-core/src/library/harness/launcher.rs`](../../crates/node-core/src/library/harness/launcher.rs) — `launch` serves `omp` for every server with `env`, also without a credential. The value of a credential for a header is always the whole value (`Bearer …` included), so a bare name is enough.
-- [`crates/node-core/src/library/server.rs`](../../crates/node-core/src/library/server.rs) — `check_harnesses` has the message for `antigravity`. It becomes: "antigravity reads only literal headers and cannot use a credential here. Leave it out with harnesses, or give it a server with a command, which gets the credential in env".
-- `crates/node-daemon/src/library/plan.rs` — `moved` uses the list of variables.
-- [`crates/kleya-cli/src/library/show.rs`](../../crates/kleya-cli/src/library/show.rs) — the notes on servers that OMP leaves out. The names and patterns are `BROWSER_MCP_NAMES`, `BROWSER_MCP_PKG_PATTERN`, `BROWSER_MCP_URL_PATTERN` and `isExaMCPServer` in [config.ts][omp-config]. `kleya` copies them, so a later OMP can differ.
+- [`crates/node-core/src/library/harness/mod.rs`](../../crates/node-core/src/library/harness/mod.rs) — `skills_directory`, `servers_file` and `config_names`. `render` copies the skills to `.claude/skills` only for `claude-code`; it will copy them to each `skills_directory` of a selected harness, and to `.agents/skills` always. `directory_variable` returns one name or none and becomes `directory_variables`, a list. Both new adapters use `ConfigFormat::Jsonc`. `ConfigTable` gets a field that says whether the harness reads strict JSON only, which is true for `omp`. `ConfigFormat` gets no new variant, because `library.json` stores it: an older `kleya-noded` could not read the record, and a comment added later would block `detach`.
+- [`crates/node-core/src/library/harness/launcher.rs`](../../crates/node-core/src/library/harness/launcher.rs) — for `omp`, a server with literals in `env` always goes through `launch`, also without a credential or a `cwd`. The adapter then puts `/usr/bin/env`, the literals and `/bin/sh` in front of its arguments and writes no `env`. The value of a credential for a header is always the whole value (`Bearer …` included), so a bare name is enough.
+- [`crates/node-core/src/library/server.rs`](../../crates/node-core/src/library/server.rs) — `check_harnesses` has the message for `antigravity`. It becomes: "antigravity reads only literal headers and cannot use a credential here. Leave it out with harnesses, or give it a server with a command, which gets the credential in env". The refusal of an empty literal header for `omp` is new here (PR 1).
+- `crates/node-daemon/src/library/plan.rs` — `moved` uses the list of variables, and `config_record` refuses a file that is not strict JSON if the table asks for it. An empty file stays allowed.
+- [`crates/kleya-cli/src/library/show.rs`](../../crates/kleya-cli/src/library/show.rs) — the notes on servers that OMP leaves out. The names and patterns are `BROWSER_MCP_NAMES`, `BROWSER_MCP_PKG_PATTERN`, `BROWSER_MCP_URL_PATTERN` and `isExaMCPServer` in [config.ts][omp-config], `isSameMCPConnection` in [mcp.ts][omp-connection], and `CODEX_NODE_REPL` in [transforms.ts][omp-transforms]. `kleya` copies them, so a later OMP can differ.
 
 ### Check with real harnesses
 
@@ -206,11 +217,11 @@ Read on 2026-12-27, for the current versions: OMP 19.8.14 (24 December 2026), Ki
 | Subject | OMP | Kiro CLI | Antigravity CLI |
 |---|---|---|---|
 | Skills | `~/.agents/skills` with priority 70, after `~/.omp/agent/skills` with 100. `~/.claude/skills` in the home directory is not read ([skills][omp-skills]) | `~/.kiro/skills`, which wins, and from 3.7.1 `~/.agents/skills`. `~/.claude/skills` is not named ([skills, 22 December][kiro-skills]) | `~/.gemini/config/skills`, which wins, `~/.agents/skills`, `~/.gemini/skills` and `~/.gemini/antigravity-cli/skills` ([discovery][agy-discovery]) |
-| `SKILL.md` | `name` defaults to the directory, `description` is not required there | `name` (64 characters, that of the directory) and `description` (1,024) are required. The CLI replaces `$ARGUMENTS` and `${1}` in the text | `description` is required ([skills][agy-skills]) |
+| `SKILL.md` | `name` defaults to the directory, `description` is not required there | `name` (64 characters, that of the directory) and `description` (1,024) are required. The CLI replaces `$ARGUMENTS`, `${@}` and `${1}` to `${10}` in the text | `description` is required ([skills][agy-skills]) |
 | MCP file | JSON without comments, also `~/.omp/agent/.mcp.json`, where `mcp.json` wins ([MCP][omp-mcp]) | JSON ([MCP, 25 December][kiro-mcp]). Package: the V3 engine accepts comments | JSON ([MCP][agy-mcp]) |
 | Transports | stdio, Streamable HTTP, SSE | stdio, HTTP | stdio, Streamable HTTP |
-| Placeholders | `${V}` and `${V:-default}` in every string. An unset `${V}` stays. Then the second resolution above ([resolve-config-value.ts][omp-resolve], [helpers.ts][omp-helpers]) | `${V}`, documented for `env` and `headers`. Package: V3 replaces it in every string, once, and leaves it if `V` is unset. V2 also knows `${env:V}` | None in this file. In a plugin, `${V}` for values asked for in a dialog ([build plugins][agy-build]) |
-| Environment of a stdio server | That of the session, with `env` on top | Package, V3: that of the session, with `env` on top | That of the session (check of 27 December 2026) |
+| Placeholders | `${V}` and `${V:-default}` in every string. An unset `${V}` stays. Then, for `env` and `headers`, the second resolution above ([resolve-config-value.ts][omp-resolve], [helpers.ts][omp-helpers]) | `${V}`, documented for `env` and `headers`. Package: V3 replaces it in every string, once, and leaves it if `V` is unset. V2 also knows `${env:V}` | None in this file. In a plugin, `${V}` for values asked for in a dialog ([build plugins][agy-build]) |
+| Environment of a stdio server | That of the session that started the shared process, with `env` on top ([MCP][omp-mcp]) | Package, V3: that of the session, with `env` on top | That of the session (check of 27 December 2026) |
 | Names | Up to 100 characters | A tool is `mcp_<server>_<tool>` with `_` for `-`, cut at 64 characters (package) | A plugin's server is `<plugin>_<server>` ([plugins][agy-plugins]) |
 | Servers of other harnesses | Only those of a project, by name once | None found | Only when the user runs an import |
 | Plugins | Agent Plugins, Claude's format, and extensions in TypeScript | Powers: Agent Plugins with keywords, hooks and steering ([powers, 8 December][kiro-powers]) | Own format and Agent Plugins |
@@ -228,6 +239,8 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 [omp-resolve]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/config/resolve-config-value.ts
 [omp-helpers]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/discovery/helpers.ts
 [omp-config]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/mcp/config.ts
+[omp-connection]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/capability/mcp.ts
+[omp-transforms]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/mcp/transforms.ts
 [omp-env]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/docs/environment-variables.md
 [omp-approval]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/docs/approval-mode.md
 [kiro-skills]: https://kiro.dev/docs/skills.md
@@ -277,6 +290,7 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 **Open questions**
 
 - Does Kiro's V2 engine pass its environment to a stdio server, and what does it send for an unset variable? *Recommendation:* find out with the check. If it does not pass it on, `docs/library.md` says that credentials need `--v3`.
-- Does Kiro accept `http://` for `127.0.0.1`? The documentation names only `localhost`. *Recommendation:* find out with the check, and refuse the server for `kiro` if not.
+- Does Kiro's V2 engine accept `http://` for `127.0.0.1`? The documentation names only `localhost`. By its package, V3 accepts `localhost`, `127.0.0.1` and `::1`, but no other loopback address, such as `127.0.0.2`. *Recommendation:* find out with the check, and say in `docs/library.md` to use `localhost` if not.
+- Does Kiro's V2 engine read an `mcp.json` with comments? V3 does, so Kleya does not refuse such a file. *Recommendation:* find out with the check, and add it to `docs/library.md` if not.
 - Does Antigravity CLI read `GEMINI_HOME`? Its changelog uses the name for the directory, and no page describes a variable. *Recommendation:* find out with the check, and add it to the variables that conflict if so.
 - Does an empty `~/.omp` or `~/.kiro` with only Kleya's files change the first start of the harness? *Recommendation:* look at it in the check before the release.
