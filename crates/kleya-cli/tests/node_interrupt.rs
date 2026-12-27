@@ -10,7 +10,7 @@ use kleya_ipc::{
     HostBinding, HostBindingState, NodeKind, PrivateUnixListener, StreamClaimToken,
     StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
-use nix::sys::termios::{tcgetattr, ControlFlags, InputFlags, LocalFlags, OutputFlags};
+use nix::sys::termios::LocalFlags;
 use node_core::{NodeFrame, NodeRequest, StreamRole, Sum};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::json;
@@ -31,6 +31,10 @@ use tokio::{
     process::{Child, Command},
     sync::Notify,
 };
+
+#[path = "on_terminal/settings.rs"]
+mod settings;
+use settings::settings;
 
 const NODE: &str = "box-1";
 /// With binaries for every architecture, a launch does not look for the release of `kleya`.
@@ -621,20 +625,6 @@ async fn an_interrupt_ends_the_hashing_of_a_partial_file() {
     assert_eq!(part.metadata().unwrap().len(), PART_BYTES);
 }
 
-type Settings = (InputFlags, OutputFlags, ControlFlags, LocalFlags, Vec<u8>);
-
-/// What a program can set. macOS sets `PENDIN` by itself when a terminal is no longer raw.
-fn settings(terminal: &OwnedFd) -> Settings {
-    let now = tcgetattr(terminal).unwrap();
-    (
-        now.input_flags,
-        now.output_flags,
-        now.control_flags,
-        now.local_flags - LocalFlags::PENDIN,
-        now.control_chars.to_vec(),
-    )
-}
-
 /// Ctrl-C is an interrupt until the program runs. Then it is a key like any other.
 #[tokio::test]
 async fn the_terminal_is_raw_only_while_the_program_runs() {
@@ -656,10 +646,7 @@ async fn the_terminal_is_raw_only_while_the_program_runs() {
             let serving = tokio::spawn(fake.serve());
             let wait = tokio::time::timeout(LIMIT, silent.notified()).await;
             wait.unwrap_or_else(|_| panic!("{args:?} does not reach step {silent_at}"));
-            let is_raw = |terminal: &OwnedFd| {
-                let now = tcgetattr(terminal).unwrap();
-                !now.local_flags.contains(LocalFlags::ISIG)
-            };
+            let is_raw = |terminal: &OwnedFd| !settings(terminal).3.contains(LocalFlags::ISIG);
             // Six steps of the session and five of the streams come before the program runs.
             if silent_at < 11 {
                 assert!(!is_raw(&pty.slave), "{args:?} at step {silent_at}");
