@@ -404,6 +404,8 @@ The local store is where [`store_dir`](spaces.md#put-the-local-store-on-another-
 
 Exits with status 2 and signs no grant on a machine that [can never mount a Space](troubleshooting.md#this-machine-cannot-mount-a-space).
 
+Ctrl-C while `kleya-spaced` attaches the Space exits `130`. It still completes the mount; `kleya space status` shows the result.
+
 | Flag | Default | Description |
 |---|---|---|
 | `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory. Exits `2` if it has files in it, or if the Space is mounted elsewhere |
@@ -843,7 +845,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `74` | `Io`, `RevisionMismatch` | Local I/O, a Node that does not answer, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node. `kleya-spaced` completes an unmount, a flush, or the attach or release of a workspace that it has begun |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node. `kleya-spaced` completes a mount, an unmount, a flush, or the attach or release of a workspace that it has begun |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`).
 

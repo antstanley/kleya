@@ -740,7 +740,9 @@ async fn deliver(
                 // refuses this request if the Space is unmounted or suspended from here on.
                 place::check_still_mounted(space).await?;
             }
-            send_local_space_ipc(space.as_str(), request).await
+            let answer = send_local_space_ipc(space.as_str(), request);
+            let goes_on = format!("space '{space}' is still being attached");
+            unless_interrupted(answer, goes_on, cancel).await
         }
         AttachHost::Node(binding) => {
             send_remote_space_ipc(cfg, binding, space.as_str(), request, cancel).await

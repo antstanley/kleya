@@ -321,7 +321,10 @@ async fn an_interrupt_ends_only_the_wait_for_the_files() {
     // It may have been there already.
     assert!(matches!(out.code, Some(130 | 0)), "{out:?}");
     if out.code == Some(130) {
-        assert!(out.stderr.contains("still being copied in"), "{out:?}");
+        // The daemon makes the directory before it answers the attach.
+        let says = ["is still being attached", "is still being copied in"];
+        let is_told = says.iter().any(|text| out.stderr.contains(text));
+        assert!(is_told, "{out:?}");
         assert_eq!(out.stdout, "");
     }
     let is_there = async {
