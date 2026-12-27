@@ -179,6 +179,65 @@ fn a_name_of_two_nodes_ends_neither() {
     assert_eq!(lab.ended(), [] as [&str; 0]);
 }
 
+fn in_state(id: &str, name: &str, state: &str) -> Value {
+    let mut node = node(id, Some(name));
+    node["state"] = state.into();
+    node
+}
+
+/// EC2 shows a terminated instance for about an hour, with its name.
+#[test]
+fn a_node_that_has_ended_has_given_up_its_name() {
+    let unknown = ("describe", refusal("not-found", "none"));
+    for end in ["terminating", "terminated"] {
+        // The new one is meant, whatever the order.
+        for old_first in [true, false] {
+            let mut both = [
+                in_state("n-1", "dev", end),
+                in_state("n-2", "dev", "running"),
+            ];
+            if !old_first {
+                both.reverse();
+            }
+            let lab = Lab::new(&[unknown.clone(), ("list", nodes(&both)), ended()]);
+            let shown = lab.run(&["terminate", "dev", "--yes"]);
+            assert_eq!(shown.code, 0, "{}", shown.err);
+            assert_eq!(lab.ended(), ["n-2"]);
+        }
+
+        let gone = [in_state("n-1", "dev", end)];
+        let lab = Lab::new(&[unknown.clone(), ("list", nodes(&gone)), ended()]);
+        lab.bind("n-1", "elsewhere", "mock");
+        for args in COMMANDS {
+            let shown = lab.run(args);
+            assert_eq!(shown.code, 3, "{args:?}: {}", shown.err);
+            let said = "n-1 had this name and has ended\n";
+            assert!(shown.err.contains(said), "{}", shown.err);
+        }
+        assert_eq!(lab.ended(), [] as [&str; 0]);
+    }
+    // Only the end counts: each of these can run again, or nobody knows.
+    for state in ["pending", "stopping", "stopped", "unknown"] {
+        let both = [
+            in_state("n-1", "dev", state),
+            in_state("n-2", "dev", "running"),
+        ];
+        let lab = Lab::new(&[unknown.clone(), ("list", nodes(&both)), ended()]);
+        let shown = lab.run(&["terminate", "dev", "--yes"]);
+        assert_eq!(shown.code, 4, "{state}: {}", shown.err);
+        assert_eq!(lab.ended(), [] as [&str; 0]);
+    }
+}
+
+#[test]
+fn an_id_finds_a_node_that_has_ended() {
+    let gone = described(&in_state("n-1", "dev", "terminated"));
+    let lab = Lab::new(&[("describe", gone), ended()]);
+    let shown = lab.run(&["terminate", "n-1", "--yes"]);
+    assert_eq!(shown.code, 0, "{}", shown.err);
+    assert_eq!(lab.ended(), ["n-1"]);
+}
+
 /// Otherwise a Node whose name looks like the ID would be taken for the one that was meant.
 #[test]
 fn an_id_that_could_not_be_looked_up_is_not_taken_for_a_name() {

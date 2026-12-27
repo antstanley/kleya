@@ -7,7 +7,7 @@
 use super::{
     contents::Contents,
     merge::Sides,
-    plan::{directories_to, follow_names},
+    plan::follow_names,
     record::{parse, ConfigRecord, FileRecord, Journal, Record, Seen, SeenFile, VERSION},
     tree::{Found, Tree},
     FILE_MODE,
@@ -19,6 +19,7 @@ use node_core::library::{
         LIBRARY_BUNDLE_BYTES_MAX, LIBRARY_CONFIG_BYTES_MAX, LIBRARY_MERGE_ATTEMPTS_MAX,
         LIBRARY_RECORD_BYTES_MAX,
     },
+    machine::directories_to,
     LibraryCause,
 };
 use serde::{Deserialize, Serialize};

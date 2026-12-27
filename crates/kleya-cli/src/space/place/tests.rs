@@ -110,10 +110,11 @@ fn a_status_says_how_the_store_is_open() {
         }
         status(changes)
     };
-    for state in ["copying", "ready", "failing", "failed", "ending", "kept"] {
+    for state in [
+        "copying", "ready", "failing", "failed", "ending", "kept", "left",
+    ] {
         assert_eq!(with_copy(state, true), Some(Open::Copied), "{state}");
     }
-    assert_eq!(with_copy("left", true), Some(without_mount));
     // Files of a copy whose daemon has ended, and no store.
     assert_eq!(with_copy("left", false), None);
     // Only found on the disk.

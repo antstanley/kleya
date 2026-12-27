@@ -14,7 +14,9 @@ use crate::{
     },
     envelope::{print_json_list, ProviderPluginStatus},
     interrupt::{give_way, told_apart, wait_or_cancel},
+    launch_rest::Step,
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
+    library::LaunchLibrary,
     memory::{SessionEnd, Unsaid},
     missing_nodes,
     node_control::{of_file, Control},
@@ -253,11 +255,12 @@ fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
             || args.connect
             || args.space.is_some()
             || args.machine.is_some()
+            || args.library.is_some()
             || args.remote_job.is_some())
     {
         return Err(Error::ConfigInvalid {
             reason: "--no-wait-bootstrap cannot be combined with --wait-bootstrap, --connect, \
-                     --space, --machine, or --remote-job"
+                     --space, --machine, --library, or --remote-job"
                 .into(),
         });
     }
@@ -283,7 +286,6 @@ fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
 }
 
 /// Dispatch `kleya launch ...` including optional single-pass `--space` attachment.
-#[allow(clippy::too_many_lines)]
 pub async fn run_launch(
     args: &LaunchArgs,
     cli: &Cli,
@@ -292,6 +294,24 @@ pub async fn run_launch(
 ) -> Result<i32> {
     let started = Instant::now();
     validate_launch_flags(args)?;
+    let library = LaunchLibrary::choose(args, cfg)?;
+    let ended = launch_and_set_up(args, cli, cfg, library.as_ref(), started, cancel).await;
+    if let Some(library) = &library {
+        library.say_if_left_out(args, cfg);
+    }
+    ended
+}
+
+/// Start a Node, and set it up as `args` say.
+#[allow(clippy::too_many_lines)]
+async fn launch_and_set_up(
+    args: &LaunchArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    library: Option<&LaunchLibrary>,
+    started: Instant,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
@@ -299,7 +319,10 @@ pub async fn run_launch(
     let machine_bytes = match &args.machine {
         Some(path) => {
             let data = read_bounded_file(path, FILE_MAX)?;
-            let _ = RemoteMachine::parse(&data)?;
+            let machine = RemoteMachine::parse(&data)?;
+            if let Some(library) = library {
+                library.check_machine(&machine)?;
+            }
             Some(data)
         }
         None => None,
@@ -383,6 +406,9 @@ pub async fn run_launch(
         launched.provider,
         launched.scope
     ));
+    if let Some(library) = library {
+        library.node_started(launched.name.as_deref().unwrap_or(&name));
+    }
 
     let pending = HostBinding {
         node_kind: infer_node_kind(&provider),
@@ -431,9 +457,11 @@ pub async fn run_launch(
     }
     let setup = Setup {
         machine: machine_bytes.as_deref(),
+        library,
         job: job_bundle.as_ref(),
         secrets: LaunchSecrets {
             args,
+            cfg,
             handle: started.handle,
             consented: consented.as_ref(),
         },
@@ -514,6 +542,7 @@ impl Started<'_> {
 /// What a new Node gets when it is ready, apart from a Space.
 struct Setup<'a> {
     machine: Option<&'a [u8]>,
+    library: Option<&'a LaunchLibrary>,
     job: Option<&'a (Vec<u8>, Option<Vec<u8>>)>,
     secrets: LaunchSecrets<'a>,
 }
@@ -560,8 +589,8 @@ async fn finish_launch_bootstrap(
     Ok(0)
 }
 
-/// Attach the Space, apply the machine settings, run the job and open the shell that `args` ask
-/// for, and return the exit code.
+/// Attach the Space, apply the machine settings, attach the Library, run the job and open the
+/// shell that `args` ask for, and return the exit code.
 async fn set_up_node(
     args: &LaunchArgs,
     cfg: &ParsedConfig,
@@ -579,10 +608,18 @@ async fn set_up_node(
         options.lease_mode = Some(mode);
         space::attach_new_node(cfg, space_name, binding, &options, cancel).await?;
     }
+    if let Some(library) = setup.library {
+        library.reached(Step::Machine);
+    }
     if let Some(bytes) = setup.machine {
         output::hint("applying machine settings");
         let configure = run_node_configure(cfg, binding, bytes);
         wait_or_cancel(host_id, cancel, configure).await?;
+    }
+    if let Some(library) = setup.library {
+        library.reached(Step::Library);
+        let node = (setup.secrets.handle, binding);
+        library.attach(args, cfg, node, cancel).await?;
     }
     if let Some((job_bytes, script_bytes)) = setup.job {
         output::hint("running the job");
@@ -1999,17 +2036,25 @@ pub(crate) fn refuse_unmanaged(node: &ProviderNode) -> Result<()> {
     ))
 }
 
-/// The only Node called `handle`, by what the provider answered to a request for that name.
+/// The only Node called `handle` that has not ended, by what the provider answered to a request
+/// for that name.
 ///
 /// A plugin can ignore the name or take it for a pattern, so each Node is compared.
 fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNodeId> {
     nodes.retain(|node| node.name.as_deref() == Some(handle));
+    let (ended, nodes): (Vec<_>, Vec<_>) =
+        nodes.into_iter().partition(|node| node.state.has_ended());
     match nodes.as_slice() {
         [one] => refuse_unmanaged(one).map(|()| one.node_id.clone()),
-        [] => Err(Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "provider".into(),
-        }),
+        [] => {
+            if !ended.is_empty() {
+                output::hint(former_owners(&ended));
+            }
+            Err(Error::InstanceNotFound {
+                name: handle.to_owned(),
+                region: "provider".into(),
+            })
+        }
         many => {
             output::hint(choices(many));
             Err(ambiguous(handle, many))
@@ -2017,21 +2062,31 @@ fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNode
     }
 }
 
-/// The IDs to choose from if several Nodes have the name that was given. The states tell a Node
-/// that has just been ended from one that took its name.
+/// The IDs to choose from if several Nodes have the name that was given.
 fn choices(nodes: &[ProviderNode]) -> String {
     assert!(nodes.len() > 1, "there is something to choose");
-    let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
-    let shown: Vec<_> = shown
-        .map(|node| format!("{} ({:?})", node.node_id, node.state))
-        .collect();
+    let shown = some_of(nodes, |node| format!("{} ({:?})", node.node_id, node.state));
+    format!("name one by its ID: {shown}")
+}
+
+/// Which Nodes had the name that was given until they ended.
+fn former_owners(ended: &[ProviderNode]) -> String {
+    assert!(ended.iter().all(|node| node.state.has_ended()));
+    let shown = some_of(ended, |node| node.node_id.to_string());
+    let have = if ended.len() == 1 { "has" } else { "have" };
+    format!("{shown} had this name and {have} ended")
+}
+
+/// The first [`CHOICES_SHOWN_MAX`] of `nodes`, each as `show` writes it, and how many more.
+fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> String) -> String {
+    let shown: Vec<_> = nodes.iter().take(CHOICES_SHOWN_MAX).map(show).collect();
     let more = nodes.len() - shown.len();
     let rest = if more == 0 {
         String::new()
     } else {
         format!(" and {more} more in `kleya list`")
     };
-    format!("name one by its ID: {}{rest}", shown.join(", "))
+    format!("{}{rest}", shown.join(", "))
 }
 
 fn ambiguous(handle: &str, nodes: &[ProviderNode]) -> Error {
@@ -2303,6 +2358,8 @@ mod tests {
             dry_run: true,
             enrollment: None,
             machine: None,
+            library: None,
+            no_library: false,
             remote_job: None,
             space: None,
             ws: None,
@@ -2334,6 +2391,10 @@ mod tests {
         assert!(validate_launch_flags(&base).is_err());
         base.connect = false;
 
+        base.library = Some("team".into());
+        assert!(validate_launch_flags(&base).is_err());
+        base.library = None;
+
         base.space = Some("demo".into());
         assert!(validate_launch_flags(&base).is_err());
     }
@@ -2360,6 +2421,23 @@ mod tests {
             let text = choices(&nodes);
             assert!(text.ends_with(end), "{text}");
         }
+    }
+
+    #[test]
+    fn nodes_that_had_a_name_are_named_by_their_ids() {
+        let node = |n: usize| -> ProviderNode {
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock", "scope": "lab", "node_id": format!("n-{n}"),
+                "state": "terminated", "managed": true,
+            }))
+            .unwrap()
+        };
+        let text = |count: usize| former_owners(&(0..count).map(node).collect::<Vec<_>>());
+        assert_eq!(text(1), "n-0 had this name and has ended");
+        assert_eq!(text(2), "n-0, n-1 had this name and have ended");
+        let most = text(CHOICES_SHOWN_MAX + 1);
+        let end = "n-7 and 1 more in `kleya list` had this name and have ended";
+        assert!(most.ends_with(end), "{most}");
     }
 
     #[test]

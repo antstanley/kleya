@@ -1,7 +1,10 @@
 //! Shows what another host contributes: objects first, and then the names that lead to them.
 
 use super::{objects::ObjectCheck, tools::RepoTools};
-use crate::{publication::has_shared_config, snapshot_sync::stage_files};
+use crate::{
+    limits::CONTRIBUTION_TOOL_TIMEOUT, local_copy::keeper::LocalCopy,
+    publication::has_shared_config, snapshot_sync::stage_files,
+};
 use space_core::{
     limits::{
         CONTRIBUTED_OBJECT_MEMORY_BYTES, LOCAL_EXTENT_BYTES, REPO_FILE_BYTES_MAX,
@@ -80,6 +83,11 @@ impl HeldPacks {
         turn.lock_owned().await
     }
 
+    /// Ask about all packs again.
+    pub(crate) fn forget_all(&self) {
+        self.packs().clear();
+    }
+
     /// Ask about the packs of a contribution again.
     pub(super) fn forget(&self, linked: &LinkedFiles<'_>) {
         let mut packs = self.packs();
@@ -108,7 +116,7 @@ pub enum Large {
     Leave,
 }
 
-/// Applies contributions to the mounted Space.
+/// Applies contributions to the Space, which is mounted or a local copy.
 #[derive(Clone)]
 pub struct Applier {
     pub(crate) tools: RepoTools,
@@ -118,6 +126,8 @@ pub struct Applier {
     pub(crate) scratch: PathBuf,
     /// Kept by every thread that uses the Space, until it ends.
     guard: Arc<dyn Any + Send + Sync>,
+    /// The local copy in which the commands work, if the Space is not mounted.
+    pub(super) copy: Option<Arc<LocalCopy>>,
 }
 
 /// What a contribution says about the repository, once its objects are here.
@@ -189,7 +199,7 @@ const fn is_refusal(error: &SpaceError) -> bool {
 impl Applier {
     /// Tools for a mounted Space.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         tools: RepoTools,
         held_packs: Arc<HeldPacks>,
         vfs: Arc<SpaceVfs>,
@@ -202,6 +212,30 @@ impl Applier {
             vfs,
             scratch,
             guard,
+            copy: None,
+        }
+    }
+
+    /// The same for a repository in a local copy. What this puts into the store is brought to the
+    /// disk before Git needs it.
+    #[must_use]
+    pub fn in_copy(mut self, copy: Option<Arc<LocalCopy>>) -> Self {
+        self.copy = copy;
+        self
+    }
+
+    /// Have Git see the objects that the store has.
+    async fn bring_objects(&self) -> Result<()> {
+        match &self.copy {
+            Some(copy) => copy.bring_objects().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Say that the store has more objects than before.
+    pub(crate) fn expect_objects(&self) {
+        if let Some(copy) = &self.copy {
+            copy.expect_objects();
         }
     }
 
@@ -324,6 +358,8 @@ impl Applier {
                 |(_, stored): &(Oid, Stored)| stored.size <= CONTRIBUTED_OBJECT_MEMORY_BYTES;
             let large = objects.split_off(objects.partition_point(is_small));
             self.install_small(objects, &mut problem).await?;
+            // The packs are read with what they rely on.
+            self.bring_objects().await?;
             let packs = self.install_packs(bundle, linked, large_ones, &mut problem);
             lacks_large = packs.await? || (large_ones == Large::Leave && !large.is_empty());
             if large_ones == Large::Fetch {
@@ -331,6 +367,7 @@ impl Applier {
                     let installed = self.install_large(&oid, &stored).await;
                     note_refusal(installed, &format!("object {oid}"), &mut problem)?;
                 }
+                self.bring_objects().await?;
             }
         }
         if lacks_large {
@@ -396,7 +433,9 @@ impl Applier {
 
     async fn show_objects(&self, batch: BTreeMap<Oid, Staged>) -> Result<()> {
         let shown = self.blocking(move |vfs| vfs.install_objects(batch));
-        shown.await.map(drop)
+        shown.await?;
+        self.expect_objects();
+        Ok(())
     }
 
     async fn checked_object(&self, oid: &Oid, stored: Stored) -> Result<Staged> {
@@ -444,7 +483,9 @@ impl Applier {
                 }
             }
         })
-        .await
+        .await?;
+        self.expect_objects();
+        Ok(())
     }
 
     /// Append `data` to `object`: whole extents, or its end.
@@ -467,7 +508,7 @@ impl Applier {
         large_ones: Large,
         problem: &mut Option<String>,
     ) -> Result<bool> {
-        let mut lacks_large = false;
+        let (mut lacks_large, mut has_added) = (false, false);
         let mut packs: Vec<_> = linked.packs.iter().collect();
         packs.sort_by_key(|(id, pack)| (pack.pack.size, *id));
         for (id, contributed) in packs {
@@ -496,7 +537,12 @@ impl Applier {
             let installed = self.install_pack(&stored).await;
             if note_refusal(installed, &format!("pack {id}"), problem)?.is_some() {
                 self.held_packs.packs().insert(content);
+                has_added = true;
             }
+        }
+        if let Some(copy) = self.copy.as_ref().filter(|_| has_added) {
+            // Git has written them to the disk. The store needs them before a ref of it does.
+            copy.pass(CONTRIBUTION_TOOL_TIMEOUT).await?;
         }
         Ok(lacks_large)
     }
@@ -570,6 +616,9 @@ impl Applier {
 
     async fn drop_unfinished(&self, begin: &[u8]) -> Result<()> {
         let begin = begin.to_vec();
+        if let Some(copy) = &self.copy {
+            return copy.drop_unfinished_packs(begin).await;
+        }
         let dropped = self.blocking(move |vfs| vfs.drop_unfinished_packs(&begin));
         dropped.await.map(drop)
     }
@@ -579,6 +628,7 @@ impl Applier {
         if refs.is_empty() {
             return Ok((refs, BTreeSet::new()));
         }
+        self.bring_objects().await?;
         let tips = refs.values().copied().collect();
         let complete = self.tools.complete_ones(tips).await?;
         let (refs, rest): (Branches, Branches) = refs
@@ -732,9 +782,14 @@ pub fn create_repository(vfs: &SpaceVfs) -> Result<()> {
 /// since a program may be about to write it. So is one that has lost the settings that this host
 /// shared: with the managed ones it would look as if the others had been deleted. The next pass
 /// over the shared data gives them back.
+///
+/// Once the repository is on the disk of a local copy, only programs change the file.
 pub fn correct_config(vfs: &SpaceVfs) -> Result<()> {
     let path = format!("{GIT_DIR}/config");
     let corrected = vfs.change_shared(|change| {
+        if change.is_copied()? {
+            return Ok(None);
+        }
         let before = change.read(&path)?;
         let Some(before) = before.filter(|content| !content.is_empty()) else {
             return Ok(None);
@@ -776,6 +831,7 @@ fn mark_pack(vfs: &SpaceVfs, id: &str) -> Result<()> {
     vfs.change_shared(|change| {
         for end in ["pack", "idx", "rev"] {
             let path = format!("{GIT_DIR}/objects/pack/pack-{id}.{end}");
+            // On a copy, a pass marks them when it brings them into the store.
             inos.extend(change.ino(&path)?);
         }
         Ok(None::<()>)
@@ -820,7 +876,7 @@ pub(crate) fn is_shown(change: &SharedChange<'_>, place: &str) -> Result<bool> {
         .lines()
         .filter_map(|line| line.split_once(' '))
         .any(|(_, name)| name.starts_with(&format!("{refs}/")));
-    Ok(is_packed
+    Ok(is_packed && !change.is_copied()?
         || change.exists(&format!("{GIT_DIR}/{refs}"))?
         || change.exists(&format!("{CONTRIBUTED_ARTIFACTS}/{place}"))?)
 }
@@ -873,10 +929,7 @@ pub(crate) fn replace_refs(
         .iter()
         .map(|(name, oid)| (name.to_string(), format!("{oid}\n").into_bytes()))
         .collect();
-    unpack_refs(change, |name| {
-        name.strip_prefix(place)
-            .is_some_and(|rest| rest.starts_with('/'))
-    })?;
+    unpack_own_refs(change, place)?;
     if before != after {
         change.remove(&format!("{GIT_DIR}/{place}"))?;
         for (name, content) in after {
@@ -889,8 +942,22 @@ pub(crate) fn replace_refs(
     Ok(())
 }
 
+/// Remove the refs of the daemon below `place` from the list `packed-refs`.
+///
+/// The list of a repository that is on a disk says only what Git has packed there. Those in it do
+/// not count, and Git itself deletes them there.
+pub(super) fn unpack_own_refs(change: &mut SharedChange<'_>, place: &str) -> Result<()> {
+    if change.is_copied()? {
+        return Ok(());
+    }
+    unpack_refs(change, |name| {
+        let below = name.strip_prefix(place);
+        below.is_some_and(|below| below.starts_with('/'))
+    })
+}
+
 /// Remove the refs that `is_removed` names from the list `packed-refs`.
-pub(super) fn unpack_refs(
+pub(crate) fn unpack_refs(
     change: &mut SharedChange<'_>,
     is_removed: impl Fn(&str) -> bool,
 ) -> Result<()> {

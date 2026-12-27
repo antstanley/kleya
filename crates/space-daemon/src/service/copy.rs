@@ -8,9 +8,9 @@ use super::{state::AttachedSpace, teardown::Teardown, ActiveLease, SpaceDaemon, 
 use crate::{
     contributions::{
         apply::{correct_config, create_repository},
-        Unrestored,
+        tools::MountUse,
     },
-    limits::HAND_BACK_TIMEOUT,
+    limits::{HAND_BACK_TIMEOUT, SHARED_FIRST_TIMEOUT},
     local_copy::{
         close::{discard, open_left},
         keeper::{LocalCopy, Placed},
@@ -21,6 +21,7 @@ use crate::{
 use space_core::{
     limits::{
         COPY_FLUSH_PASS_TIMEOUT_SECONDS, COPY_LAST_PASS_TIMEOUT_SECONDS, COPY_PASS_GAP_MAX_SECONDS,
+        COPY_PASS_GAP_MIN_SECONDS,
     },
     local_copy::CopyProblems,
     model::{
@@ -38,10 +39,12 @@ use std::{
 };
 use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const FLUSH_PASS_TIMEOUT: Duration = Duration::from_secs(COPY_FLUSH_PASS_TIMEOUT_SECONDS);
 const LAST_PASS_TIMEOUT: Duration = Duration::from_secs(COPY_LAST_PASS_TIMEOUT_SECONDS);
+/// Passes at the end of a grant. The second one finds what was written during the first.
+const LAST_PASSES: u32 = 2;
 const RETRY_GAP: Duration = Duration::from_secs(COPY_PASS_GAP_MAX_SECONDS);
 
 fn refused(reason: String) -> SpaceError {
@@ -92,8 +95,8 @@ fn kept_files(path: &Path, files: &str) -> SpaceError {
 fn kept_after_release(path: &Path, workspace: &WorkspaceName, files: &str) -> SpaceError {
     failed(format!(
         "workspace '{workspace}' was released, but these files are not in the Space and stay in \
-         the local copy at '{}': {files}; move them away, and unmount the Space before you attach \
-         the workspace here again",
+         the local copy at '{}': {files}; move them away. If you attach the workspace here again \
+         before, they stay below .kleya/ended",
         path.display()
     ))
 }
@@ -119,6 +122,18 @@ impl AttachedSpace {
         self.mounted_at().or(copied_to)
     }
 
+    /// What the store needs before the files of a copy at `path` are written from it or read into
+    /// it.
+    fn prepare_for_copy(&mut self, path: &Path) -> Result<()> {
+        self.use_scope()?;
+        create_repository(&self.vfs)?;
+        self.vfs.set_mount_root(Some(path.display().to_string()));
+        if let Err(error) = correct_config(&self.vfs) {
+            warn!(%error, "the managed settings in repo/.git/config were not checked");
+        }
+        Ok(())
+    }
+
     /// Fail if the disk has files of `workspace`, for which this host has no lease, or is about to
     /// get them. Another host has taken it, or they could not be deleted.
     ///
@@ -127,31 +142,28 @@ impl AttachedSpace {
     pub(super) fn check_no_old_files(&self, workspace: &WorkspaceName) -> Result<()> {
         let tree = DiskTree::Workspace(workspace.clone());
         let copy = self.copy.as_ref();
-        let is_copying = copy.is_some_and(|copy| copy.is_copying(workspace));
-        if !is_copying && !self.vfs.disk_trees()?.contains_key(&tree) {
+        if copy.is_some_and(|copy| copy.is_copying(workspace)) {
+            return Err(refused(format!(
+                "workspace '{workspace}' is still being copied in; repeat the command"
+            )));
+        }
+        if !self.vfs.disk_trees()?.contains_key(&tree) {
             return Ok(());
         }
         Err(refused(format!(
-            "the local copy still has files of workspace '{workspace}' from before; unmount the \
-             Space first"
+            "the local copy still has files of workspace '{workspace}' from before; repeat the \
+             command"
         )))
     }
 
     /// Fail unless the files of `workspace` can be copied in and brought back.
     fn check_may_copy(&self, workspace: &WorkspaceName) -> Result<()> {
-        let store = self.local.store();
         // One that is being copied in is there as soon as it does not wait any more.
         let copy = self.copy.as_ref();
         if copy.is_some_and(|copy| copy.is_copying(workspace) || copy.has(workspace)) {
             return Ok(());
         }
         self.check_no_old_files(workspace)?;
-        if Unrestored::read(store, workspace)? == Some(Unrestored::All) {
-            return Err(refused(format!(
-                "workspace '{workspace}' comes with branches and commits of another host, which a \
-                 local copy cannot take over yet; use a host that can mount the Space"
-            )));
-        }
         let has = |name: &str| -> Result<bool> {
             let found = self
                 .vfs
@@ -185,11 +197,20 @@ impl SpaceDaemon {
         LocalCopyRecord::space_dir(&self.options.state_dir, &self.options.space)
     }
 
+    /// Knows which commands of Git run in the repository.
+    fn repository_use(&self) -> Arc<MountUse> {
+        Arc::clone(&self.contributions.in_use)
+    }
+
     /// The copy that this daemon has in use.
     async fn copy_in_use(&self) -> Option<Arc<LocalCopy>> {
         match &self.state.lock().await.space {
             SpaceState::Attached(attached) => attached.live_copy().cloned(),
-            SpaceState::Suspended(_) | SpaceState::Detached => None,
+            SpaceState::Suspended(suspended) => {
+                let copy = suspended.copy.as_ref().filter(|_| suspended.is_ending());
+                copy.cloned()
+            }
+            SpaceState::Detached => None,
         }
     }
 
@@ -211,10 +232,129 @@ impl SpaceDaemon {
         let space = &self.options.space;
         Err(refused(format!(
             "'{}' has files of space '{space}' from a local copy that was not ended, and edits \
-             in them may be stored nowhere else; save what you need of them, and delete them and \
-             the local store with `kleya space unmount {space} --discard`",
+             in them may be stored nowhere else; attach the Space as a local copy again to go on \
+             with them, or delete them and the local store with `kleya space unmount {space} \
+             --discard`",
             record.path.display()
         )))
+    }
+
+    /// Fail unless the copy that was left can go on at `path`, or a new one can be made there if
+    /// there is none. Changes nothing.
+    pub(super) fn check_copy_place(&self, path: Option<&Path>) -> Result<()> {
+        let Some(record) = self.copy_record()? else {
+            return self.check_new_copy(&self.copy_path(path)?);
+        };
+        if path.is_some_and(|path| path != record.path) {
+            return self.check_no_left_copy();
+        }
+        if self.store_dir.has_store() {
+            return Ok(());
+        }
+        let space = &self.options.space;
+        Err(refused(format!(
+            "'{}' has files of space '{space}' from a local copy whose local store is gone, so \
+             nothing says which of them are stored; save what you need of them, and delete them \
+             with `kleya space unmount {space} --discard`",
+            record.path.display()
+        )))
+    }
+
+    /// The copy that was left, unless this daemon has it in use. Nothing reads its files yet.
+    pub(super) fn find_left_copy(
+        &self,
+        attached: &mut AttachedSpace,
+    ) -> Result<Option<Arc<LocalCopy>>> {
+        if attached.live_copy().is_some_and(|copy| !copy.is_kept()) {
+            return Ok(attached.copy.clone().filter(|copy| copy.is_left()));
+        }
+        let Some(record) = self.copy_record()? else {
+            return Ok(None);
+        };
+        if record.space_id != attached.config.space_id {
+            return Err(refused(format!(
+                "the local copy at '{}' is of another Space with the same name",
+                record.path.display()
+            )));
+        }
+        let (vfs, clock) = (Arc::clone(&attached.vfs), Arc::clone(&self.options.clock));
+        let copy = LocalCopy::left(record, self.space_dir(), vfs, clock, self.repository_use());
+        attached.copy = Some(Arc::clone(&copy));
+        Ok(Some(copy))
+    }
+
+    /// Go on with the files of `copy`, and bring what programs have changed without a daemon into
+    /// the store. This comes before anything else, also before it is known who holds the
+    /// workspaces: what this changes stays on this host.
+    pub(super) async fn recover_copy(&self, copy: &Arc<LocalCopy>) -> Result<()> {
+        let held = {
+            let mut attached = self.lock_attached().await?;
+            attached.prepare_for_copy(copy.path())?;
+            for workspace in attached.leases.keys() {
+                attached.vfs.activate_workspace_lease(workspace)?;
+            }
+            let epoch = |active: &ActiveLease| active.held.lease().epoch;
+            let leases = attached.leases.iter();
+            leases.map(|(name, it)| (name.clone(), epoch(it))).collect()
+        };
+        copy.recover(held).await?;
+        if !copy.is_open() {
+            return Ok(());
+        }
+        // The status says why if this fails, and no flush begins before one has succeeded.
+        if let Err(err) = copy.pass(FLUSH_PASS_TIMEOUT).await {
+            warn!(error = %err, "what was changed without a daemon is not stored yet");
+        }
+        Ok(())
+    }
+
+    /// Take the directory of a workspace that another host has taken away from programs, and
+    /// bring what they have changed there into the store.
+    pub(super) async fn take_from_copy(&self, workspace: &WorkspaceName, epoch: u64) -> Result<()> {
+        match self.copy_in_use().await {
+            // What is left was not read yet, so this fails until that is done.
+            Some(copy) if copy.is_open() || copy.is_left() => {
+                copy.lose(workspace, epoch, FLUSH_PASS_TIMEOUT).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Delete the files of a workspace that this host has given up to another one, whose edits
+    /// here are all in the bucket.
+    pub(super) async fn end_given_up(&self, workspace: &WorkspaceName) {
+        let Some(copy) = self.copy_in_use().await else {
+            return;
+        };
+        match copy.end_workspace(workspace).await {
+            Ok(None) => {}
+            Ok(Some(files)) => warn!(%workspace, files, "files that the store lacks are kept"),
+            Err(err) => warn!(%workspace, error = %err, "the files in the local copy stay"),
+        }
+    }
+
+    /// Delete the worktree of a workspace whose edits are in quarantine now.
+    pub(super) async fn end_worktree_of(&self, workspace: &WorkspaceName) {
+        let Some(copy) = self.copy_in_use().await else {
+            return;
+        };
+        if let Err(err) = copy.end_lost_worktree(workspace).await {
+            warn!(%workspace, error = %err, "the worktree in the local copy stays");
+        }
+    }
+
+    /// Delete what the copy has of `workspace` from before, unless this host holds it.
+    pub(super) async fn clear_of_copy(&self, workspace: &WorkspaceName) -> Result<()> {
+        let copy = {
+            let attached = self.lock_attached().await?;
+            let is_held = attached.leases.contains_key(workspace);
+            attached.live_copy().filter(|_| !is_held).cloned()
+        };
+        match copy {
+            // One that is left has to be read first, so this fails for it.
+            Some(copy) if copy.is_open() || copy.is_left() => copy.clear(workspace).await,
+            _ => Ok(()),
+        }
     }
 
     /// Fail if no copy can be made at `path`. Changes nothing.
@@ -223,6 +363,13 @@ impl SpaceDaemon {
             return Err(refused("local copies are for Linux hosts only".into()));
         }
         self.check_no_left_copy()?;
+        // The store can be elsewhere now. A move back to its usual place clears that place.
+        if resolved(path)?.starts_with(resolved(&self.options.state_dir)?) {
+            return Err(refused(format!(
+                "no local copy at {}: it is in the state directory of Kleya",
+                path.display()
+            )));
+        }
         check_place(path)?;
         self.check_apart(&resolved(path)?, "hold the local copy")
     }
@@ -272,7 +419,9 @@ impl SpaceDaemon {
     }
 
     fn queue_copy(&self, attached: &mut AttachedSpace, path: &Path) -> Result<()> {
-        let held: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
+        // One that another host has taken is about to go.
+        let held = attached.leases.iter().filter(|(_, it)| !it.is_superseded);
+        let held: Vec<WorkspaceName> = held.map(|(name, _)| name.clone()).collect();
         for workspace in &held {
             attached.check_permitted(workspace)?;
             attached.check_may_copy(workspace)?;
@@ -298,14 +447,7 @@ impl SpaceDaemon {
         if !attached.vfs.disk_trees()?.is_empty() {
             return Err(self.lost_copy());
         }
-        attached.use_scope()?;
-        create_repository(&attached.vfs)?;
-        attached
-            .vfs
-            .set_mount_root(Some(path.display().to_string()));
-        if let Err(error) = correct_config(&attached.vfs) {
-            warn!(%error, "the managed settings in repo/.git/config were not checked");
-        }
+        attached.prepare_for_copy(path)?;
         let record = new_record(attached.config.space_id, path.to_path_buf())?;
         let dir = self.space_dir();
         write_record(&dir, &record)?;
@@ -318,7 +460,8 @@ impl SpaceDaemon {
             return Err(err);
         }
         let clock = Arc::clone(&self.options.clock);
-        let copy = LocalCopy::new(record, dir, Arc::clone(&attached.vfs), clock);
+        let vfs = Arc::clone(&attached.vfs);
+        let copy = LocalCopy::new(record, dir, vfs, clock, self.repository_use());
         attached.copy = Some(Arc::clone(&copy));
         Ok(copy)
     }
@@ -367,14 +510,31 @@ impl SpaceDaemon {
         let Some(copy) = copy else {
             return RETRY_GAP;
         };
+        if copy.wants_repository() {
+            // Later, the settings that all hosts share stay as programs have them.
+            match timeout(SHARED_FIRST_TIMEOUT, self.publish_shared()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => debug!(error = %err, "the shared data is not complete yet"),
+                Err(_) => debug!("the shared data takes longer than the local copy waits"),
+            }
+        }
         match copy.place_next().await {
             None => copy.keep_up().await,
-            Some(Placed::Later) => RETRY_GAP,
+            // Whoever has stopped it need not know of the workspaces that still wait.
+            Some(Placed::Later) => Duration::from_secs(COPY_PASS_GAP_MIN_SECONDS),
+            Some(Placed::Repository) => {
+                // Commands of Git can read the repository from now on.
+                self.contributions.wanted.notify_one();
+                self.publications.ask();
+                Duration::ZERO
+            }
+            Some(Placed::Unrestored(workspace)) => {
+                let why = self.restore_for_copy(&workspace).await;
+                // This counts only if it is still not taken over.
+                copy.put_off(&workspace, why, RETRY_GAP);
+                Duration::ZERO
+            }
             Some(Placed::Yes(_)) => {
-                // Commands of Git can read the repository from now on, for contributions.
-                if copy.is_ready() {
-                    self.contributions.in_use.open();
-                }
                 self.flushes.wanted.notify_one();
                 Duration::ZERO
             }
@@ -461,10 +621,14 @@ impl SpaceDaemon {
         };
         // What is being copied in begins again if the teardown fails.
         let _placing = copy.stop_placing().await;
+        let goes_on = teardown.force || teardown.discard;
+        if copy.is_left() && !(goes_on || teardown.offline) {
+            // It says why nothing of it was read.
+            return copy.pass(FLUSH_PASS_TIMEOUT).await.map(drop);
+        }
         if !copy.is_open() {
             return Ok(());
         }
-        let goes_on = teardown.force || teardown.discard;
         let stored = self.store_twice(&copy, teardown, goes_on).await;
         if goes_on {
             // Also if the last pass was not reached. An edit that a later one finds would be in
@@ -478,7 +642,7 @@ impl SpaceDaemon {
     pub(super) async fn go_on_with_copy(&self) {
         if let Some(copy) = self.copy_in_use().await {
             copy.go_on();
-            if copy.is_ready() {
+            if copy.has_repository() {
                 self.contributions.in_use.open();
             }
             self.copy_wanted.notify_one();
@@ -532,6 +696,27 @@ impl SpaceDaemon {
         everything(&report)
     }
 
+    /// What takes the place of the last write-back when a grant ends: bring what programs have
+    /// changed into the local store, and delete the files. Returns what stays on the disk, or why
+    /// that is not known.
+    pub(super) async fn end_with_grant(&self, copy: &Arc<LocalCopy>) -> Option<String> {
+        if !copy.is_there() {
+            return None;
+        }
+        if copy.is_left() {
+            return Some("nothing of it was read since the daemon began".into());
+        }
+        for _ in 0..LAST_PASSES {
+            if let Err(err) = copy.last_pass(LAST_PASS_TIMEOUT).await {
+                warn!(error = %err, "the last pass of the grant has failed");
+            }
+        }
+        match copy.end().await {
+            Ok(files) => files,
+            Err(err) => Some(err.to_string()),
+        }
+    }
+
     /// The last step before the store is closed: delete the files of the copy, except those that
     /// the store does not have. With them left, this fails, and can be repeated.
     pub(super) async fn end_copy(&self, teardown: Teardown) -> Result<()> {
@@ -541,6 +726,8 @@ impl SpaceDaemon {
         }
         match copy {
             Some(copy) if teardown.discard => copy.discard().await,
+            // The next attach goes on with it, as after a crash.
+            Some(copy) if copy.is_left() && teardown.accepts_unflushed() => Ok(()),
             Some(copy) => match copy.end().await? {
                 None => Ok(()),
                 Some(files) => Err(kept_files(copy.path(), &files)),

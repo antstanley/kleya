@@ -327,6 +327,40 @@ impl Disk {
         )?)
     }
 
+    /// Take hold of the file `name` in `dir`, whatever it is, without opening it. While the result
+    /// is there, no other file gets its inode number. `None` if there is none.
+    #[cfg(target_os = "linux")]
+    pub fn pin_at(&self, dir: impl AsFd, name: &std::ffi::CStr) -> io::Result<Option<OwnedFd>> {
+        let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        match openat(dir, name, flags, Mode::empty()) {
+            Ok(file) => Ok(Some(file)),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Copies are made on Linux only.
+    #[cfg(not(target_os = "linux"))]
+    pub fn pin_at(&self, _: impl AsFd, _: &std::ffi::CStr) -> io::Result<Option<OwnedFd>> {
+        Err(Errno::ENOSYS.into())
+    }
+
+    /// Names in the directory `path`, or none if there is no such directory.
+    pub fn names(&self, path: &str) -> io::Result<Vec<String>> {
+        let dir = match self.dir(path) {
+            Err(err) if is_replaced(&err) => return Ok(Vec::new()),
+            dir => dir?,
+        };
+        let mut names = Vec::new();
+        for entry in entries(dir)?.iter() {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !matches!(name.as_str(), "." | "..") {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     /// Delete the file `path`, or a link itself.
     pub fn delete_file(&self, path: &str) -> io::Result<()> {
         let (dir, name, _) = self.place(path)?;
@@ -355,6 +389,27 @@ pub fn c_name(name: &str) -> io::Result<CString> {
         return Err(Errno::EINVAL.into());
     }
     CString::new(name).map_err(|_| Errno::EINVAL.into())
+}
+
+/// Rename `from` to `to`, each a directory and a name in it. Fails with `AlreadyExists` if there is
+/// a file at `to`, which stays.
+#[cfg(target_os = "linux")]
+pub fn rename_new(
+    (from_dir, from): (impl AsFd, &std::ffi::CStr),
+    (to_dir, to): (impl AsFd, &std::ffi::CStr),
+) -> io::Result<()> {
+    use nix::fcntl::{renameat2, RenameFlags};
+    let flags = RenameFlags::RENAME_NOREPLACE;
+    Ok(renameat2(from_dir, from, to_dir, to, flags)?)
+}
+
+/// Copies are made on Linux only.
+#[cfg(not(target_os = "linux"))]
+pub fn rename_new(
+    _: (impl AsFd, &std::ffi::CStr),
+    _: (impl AsFd, &std::ffi::CStr),
+) -> io::Result<()> {
+    Err(Errno::ENOSYS.into())
 }
 
 /// Set the mode of an open file, whatever the `umask` is.
