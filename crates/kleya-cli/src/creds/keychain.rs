@@ -59,6 +59,7 @@ mod mac {
     use kleya_core::Result;
     use security_framework::{
         base::Error,
+        item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult},
         os::macos::keychain::SecKeychain,
         passwords::{delete_generic_password, generic_password, set_generic_password},
         passwords_options::PasswordOptions,
@@ -66,6 +67,8 @@ mod mac {
     use zeroize::Zeroizing;
 
     const ITEM_NOT_FOUND: i32 = -25_300;
+    /// Another program has made the item. Each update of `kleya` is another program to macOS.
+    const INVALID_OWNER_EDIT: i32 = -25_244;
 
     /// The login keychain of the user.
     pub(super) struct Login;
@@ -94,9 +97,38 @@ mod mac {
 
         fn delete(&self, name: &SecretName) -> Result<()> {
             match delete_generic_password(SERVICE, name.as_str()) {
+                Err(error) if error.code() == INVALID_OWNER_EDIT => delete_of_other_program(name),
                 Err(error) if error.code() != ITEM_NOT_FOUND => Err(refusal(error.code())),
                 _ => Ok(()),
             }
+        }
+    }
+
+    /// Delete an item by its reference, as Keychain Access does. That needs no right to its value.
+    fn delete_of_other_program(name: &SecretName) -> Result<()> {
+        for item in references(name)? {
+            if let SearchResult::Ref(Reference::KeychainItem(item)) = item {
+                item.delete();
+            }
+        }
+        // The call above does not say whether it has worked.
+        if references(name)?.is_empty() {
+            return Ok(());
+        }
+        Err(refusal(INVALID_OWNER_EDIT))
+    }
+
+    fn references(name: &SecretName) -> Result<Vec<SearchResult>> {
+        let found = ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(name.as_str())
+            .load_refs(true)
+            .limit(Limit::All)
+            .search();
+        match found {
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(Vec::new()),
+            found => found.map_err(|error| refusal(error.code())),
         }
     }
 }
