@@ -433,7 +433,7 @@ pub(super) fn warn_of_volume(volume: &StoreVolume) {
 }
 
 /// `bytes` in the largest unit of which there is one, with a decimal below 100.
-pub(super) fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     let (name, unit) = unit_of(bytes);
     format!("{} {name}", in_units(bytes, unit))
 }
