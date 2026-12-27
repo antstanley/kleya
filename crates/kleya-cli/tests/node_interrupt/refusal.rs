@@ -232,8 +232,15 @@ async fn an_end_that_arrives_before_the_streams_is_not_lost() {
     }
 }
 
-/// More than the pipe between `kleya` and its reader takes.
-const EARLIER_BYTES: usize = 200_000;
+/// How much a program writes. More than the pipe between `kleya` and its reader takes, but until
+/// all streams are open nobody reads it, and a socket of macOS holds only 8 KiB.
+const fn earlier_bytes(all_open: bool) -> usize {
+    if all_open || cfg!(target_os = "linux") {
+        200_000
+    } else {
+        4_096
+    }
+}
 
 impl Fake {
     /// Serve a program that writes and whose session then ends without its status, after its errors
@@ -257,7 +264,8 @@ impl Fake {
             errors = Some(self.sent_by_node(&mut client.bus, StreamRole::Stderr).await);
         }
         // All but what `kleya` holds has left here once this is over.
-        output.write_all(&vec![b'x'; EARLIER_BYTES]).await.unwrap();
+        let written = vec![b'x'; earlier_bytes(all_open)];
+        output.write_all(&written).await.unwrap();
         let control = self.control.lock().unwrap().take().unwrap();
         end.come(&control).await;
         // The streams stay open, as those of a Node whose network has gone.
@@ -289,7 +297,7 @@ async fn output_that_has_arrived_is_not_cut_off_by_the_end_of_the_session() {
         assert!(said.contains(&reason), "{end:?}: {said}");
         assert_eq!(
             ended.stdout.len(),
-            EARLIER_BYTES,
+            earlier_bytes(all_open),
             "{args:?} {end:?} {all_open}"
         );
     }
