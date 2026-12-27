@@ -6,6 +6,7 @@
 
 use crate::{
     bootstrap::render_encoded_user_data,
+    client::asks_aws_itself,
     config::{check_disk_gib, AwsProviderConfig},
     identity,
     limits::{IAM_PROPAGATION_SECONDS_MAX, SECURITY_GROUP_VISIBLE_SECONDS_MAX},
@@ -52,6 +53,8 @@ pub struct AwsEc2Provider {
     /// The resources that a setup made in this account and region. `None` if AWS does not say
     /// which account that is.
     pub setup: Option<Setup>,
+    /// Whether AWS itself is asked, and not an endpoint in its place.
+    pub is_aws: bool,
 }
 
 /// Where an instance starts.
@@ -284,6 +287,7 @@ impl AwsEc2Provider {
             region: cfg.region.clone(),
             scope,
             setup,
+            is_aws: asks_aws_itself(sdk),
         })
     }
 
@@ -291,6 +295,22 @@ impl AwsEc2Provider {
     /// the region.
     fn verified_scope(&self) -> Option<&str> {
         self.setup.as_ref().map(|_| self.scope.as_str())
+    }
+
+    /// That EC2 does not know `node_id`. Only AWS itself can say so about a scope: an emulator knows
+    /// no instance of the account whose ID it repeats.
+    fn no_instance(&self, node_id: &ProviderNodeId) -> AwsPluginError {
+        let scope = self.verified_scope().filter(|_| self.is_aws);
+        let place = if self.is_aws {
+            ""
+        } else {
+            " at the endpoint that is configured in place of AWS"
+        };
+        AwsPluginError::NoInstance {
+            instance: node_id.to_string(),
+            region: format!("{}{place}", self.region),
+            scope: scope.map(str::to_owned),
+        }
     }
 
     /// Resolve an AMI ID from explicit `ami_id` or SSM parameter alias.
@@ -651,11 +671,7 @@ impl AwsEc2Provider {
             .await
             .map_err(|err| {
                 if has_code(&err, "InvalidInstanceID.NotFound") {
-                    AwsPluginError::NoInstance {
-                        instance: node_id.to_string(),
-                        region: self.region.clone(),
-                        scope: self.verified_scope().map(str::to_owned),
-                    }
+                    self.no_instance(node_id)
                 } else if has_code(&err, "InvalidInstanceID.Malformed") {
                     AwsPluginError::NotFound(format!(
                         "instance {node_id} not found in {}",

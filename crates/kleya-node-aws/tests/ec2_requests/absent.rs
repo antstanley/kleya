@@ -58,3 +58,26 @@ async fn an_absence_is_verified_only_if_ec2_and_sts_have_both_answered() {
         assert_eq!(error.code(), code, "{shown}");
     }
 }
+
+/// An emulator knows no instance of the account whose ID it repeats, and EC2 alone can be
+/// redirected while the real STS names the real account.
+#[tokio::test]
+async fn an_endpoint_in_place_of_aws_proves_nothing() {
+    for service in [Some("EC2"), Some("STS"), None] {
+        let fake = FakeEc2::answering(vec![account(), refused("InvalidInstanceID.NotFound")]);
+        let provider = fake.redirected(service).await;
+        assert_eq!(provider.scope, SCOPE, "a Node there still has a scope");
+        let id = ProviderNodeId::new(NODE).unwrap();
+        let error = provider.describe(&id).await.unwrap_err();
+        assert_eq!(error.code(), ProviderErrorCode::NotFound);
+        assert_eq!(error.verified_absence(), None, "{service:?}");
+        assert!(error.to_string().contains("in place of AWS"), "{error}");
+        assert_eq!(fake.calls().len(), 2);
+    }
+    // Another service says nothing about EC2.
+    let fake = FakeEc2::answering(vec![account(), refused("InvalidInstanceID.NotFound")]);
+    let provider = fake.redirected(Some("S3")).await;
+    let id = ProviderNodeId::new(NODE).unwrap();
+    let error = provider.describe(&id).await.unwrap_err();
+    assert_eq!(error.verified_absence(), Some(SCOPE));
+}

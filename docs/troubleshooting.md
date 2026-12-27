@@ -246,7 +246,7 @@ The provider does not know the machine, but that does not prove that it is gone.
 
 - **`the record of 'dev' is for ..., and the provider looked in ...`:** Repeat the command with the `--region` and `--profile` of the launch. The Node may still run there.
 - **`was written less than 10 min ago`:** AWS can take minutes to show a new instance. Repeat the command later.
-- **`the provider did not say in which account it looked`:** On AWS, check your login with `aws sts get-caller-identity`. The plugin of another provider may not support this.
+- **`the provider did not say in which account it looked`:** On AWS, check your login with `aws sts get-caller-identity`. If the message also says `at the endpoint that is configured in place of AWS`, that endpoint knows nothing about the Nodes in your account. Look for `endpoint_url` in the configuration of `kleya` and in your AWS profile, and for `KLEYA_AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL*` in the environment, and repeat the command without it. With a private endpoint that you cannot do without, the record stays. A plugin that is older than your `kleya` never says where it looked: run `kleya node provider update aws`. The plugin of another provider may not support this.
 - **`was enrolled by hand`:** No provider can end the Node or say that it is gone. If you no longer need it, run `kleya node revoke dev`. That cannot be undone.
 
 A record that names only a region was made without an answer about the account, by an earlier version. `kleya terminate` removes it only while AWS still shows the instance, for about an hour after its end. Otherwise `kleya node revoke` takes the Node out of `kleya list` and `kleya status`.

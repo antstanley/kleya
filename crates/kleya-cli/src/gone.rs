@@ -113,7 +113,9 @@ fn reason(doubt: &Doubt, label: &str, record: &HostBinding) -> String {
     match doubt {
         Doubt::EnrolledByHand => enrolled_by_hand(label),
         Doubt::NoPlace => format!(
-            "the provider did not say in which account it looked, so the record of '{label}' stays"
+            "the provider did not say in which account it looked, so the record of '{label}' \
+             stays. If its plugin is older than this kleya, run: kleya node provider update {}",
+            record.provider
         ),
         Doubt::OtherPlace(asked) => format!(
             "the record of '{label}' is for {}, and the provider looked in {asked}: repeat the \

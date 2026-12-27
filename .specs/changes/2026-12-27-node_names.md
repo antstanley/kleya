@@ -149,7 +149,7 @@ A new section after "Terminate":
 > | Situation | What stderr adds | Exit |
 > |---|---|---|
 > | The scopes differ: another account, region or profile | `the record of 'dev' is for 123456789012/us-west-1, and the provider looked in 123456789012/eu-west-1: repeat the command with the --region and --profile of the launch` | `3` |
-> | The plugin does not say where it looked | `the provider did not say in which account it looked, so the record of 'dev' stays` | `3` |
+> | The plugin does not say where it looked | `the provider did not say in which account it looked, so the record of 'dev' stays. If its plugin is older than this kleya, run: kleya node provider update aws` | `3` |
 > | The record is too new, or its time is in the future | `the record of 'dev' was written less than 10 min ago, and a provider can take minutes to show a new Node: repeat the command later` | `3` |
 > | The login has expired, the network is down, or the provider refuses to answer | The error of the provider | As for every command: `70`, or `74` if the plugin gave no answer |
 > | The Node was enrolled by hand, and the provider does not know it | `'mac' was enrolled by hand, so no provider can end it or say that it is gone. 'kleya node revoke mac' ends the trust of this host in it, which cannot be undone` | `2` or `3` |
@@ -263,7 +263,7 @@ Current text:
 
 Becomes:
 
-> so that a Node that has one all the same is known only by its ID. `not-found` has a `scope` only if EC2 answered `InvalidInstanceID.NotFound` and STS has named the account. EC2's `shutting-down` is `terminating`.
+> so that a Node that has one all the same is known only by its ID. `not-found` has a `scope` only if EC2 answered `InvalidInstanceID.NotFound` and STS has named the account. It has none if EC2 or STS is asked at another endpoint than that of AWS, which the configuration, the environment or the profile can name for one of them alone: an emulator knows no instance of the account whose ID it repeats. EC2's `shutting-down` is `terminating`.
 
 Current text:
 
