@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**A Node that refuses a command says so at once.** If a program could not start on a Node, for example because the `cwd` of its machine settings was gone, `kleya` waited 30 seconds and then reported a stream that did not open. It now ends at once with the reason of the Node. The same holds for `node apply`, `node configure` and `node copy`: a copy that fails half way on the Node now gives the reason of the Node and not a broken stream. If the connection to the Node ends while a program runs, the message says that instead of `early eof`, and the output that has arrived by then is still shown.
+
 **`kleya terminate NAME` ends only a Node with exactly that name.** On AWS, `*` and `?` stood for any characters, so `kleya terminate 'dev*'` ended the Node `devbox`. Every command that takes a Node now wants its ID or its exact name. An ID that cannot be looked up, for example because AWS throttles, ends the command and is no longer taken for a name. The question of `kleya terminate` shows [the ID and the name](docs/cli-reference.md#kleya-terminate) of the Node, and the command refuses a Node that this host knows from another provider, and a machine that Kleya does not manage. `kleya launch` on AWS refuses a `--name` that looks like the ID of an instance. Update `kleya` and `kleya-node-aws` together with `kleya update`.
 
 **You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. If the Space is mounted and you only renew its grant, a changed line is a warning. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. `kleya space store move <name>` moves a store that exists, with every edit in it, to the place that the configuration names. It deletes the old store only after it has compared the copy. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
@@ -45,6 +47,12 @@ Reading a small file over a slow connection no longer takes seconds while other 
 **`--preset NAME` gives one program on a Node a secret that you keep on your own machine**, for example `kleya node harness dev --pty --preset agent -- claude`. `kleya node exec`, `terminal` and `apply`, `kleya connect` and `kleya launch` have it too. `kleya creds store` keeps the secret, `kleya` asks before it sends it, and `kleya creds status` lists the Nodes that got it. See [Secrets for one program](docs/credentials.md#secrets-for-one-program), also for what a Node can do with it. With `--space`, a Node that an earlier release launched refuses it and has to be launched again.
 
 **`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
+
+**`kleya space artifact list` leaves out the files in which macOS keeps extended attributes.** They are named `._<name>`, and macOS makes them by itself. A file of your own with such a name is still listed.
+
+`kleya space attach --node` right after an unmount on that Node no longer ends with exit status 74, because `kleyad` forwarded it to the `kleya-spaced` that was ending. A `kleyad` that hangs no longer keeps an unmounted `kleya-spaced` running, which blocked the next mount.
+
+If a Node never connects and its programs have `s3://` addresses in your configuration, `kleya launch` says that the role of the Node may not be allowed to read them. A command that was declined or interrupted names `--yes` only if it has that option.
 
 **`kleya launch --backend NAME` chooses how a compute provider runs a Node.** `kleya-node-aws` has one backend, `ec2`, and launches as before. `kleya list` now shows the backend, size, market, start and end of each Node, so scripts that read its columns have to be adjusted, or use `--json`.
 

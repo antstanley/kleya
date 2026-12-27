@@ -23,6 +23,8 @@ use node_core::{
     blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
     RemoteMachine, StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
 };
+mod library;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
@@ -334,17 +336,27 @@ impl SessionStreams {
         if payload.size > max {
             return Err(protocol());
         }
+        self.receive_exact(role, payload.size, &payload.blake3)
+            .await?
+            .ok_or_else(|| failure("invalid payload digest or length"))
+    }
+
+    /// Receive a stream of `size` bytes. Returns none if it has another size or digest.
+    async fn receive_exact(
+        &mut self,
+        role: StreamRole,
+        size: usize,
+        blake3: &str,
+    ) -> Result<Option<Vec<u8>>> {
         let stream = self.accept_uni(role).await?;
-        let mut data = Vec::with_capacity(payload.size.min(64 * 1024));
+        // The sender only says how much it is, so memory is used as the bytes arrive.
+        let mut data = Vec::with_capacity(size.min(64 * 1024));
         stream
-            .take(payload.size as u64 + 1)
+            .take(size as u64 + 1)
             .read_to_end(&mut data)
             .await
             .map_err(channel_error)?;
-        if data.len() != payload.size || blake3_hex(&data) != payload.blake3 {
-            return Err(failure("invalid payload digest or length"));
-        }
-        Ok(data)
+        Ok((data.len() == size && blake3_hex(&data) == blake3).then_some(data))
     }
 
     /// Best-effort close of this session on `kleyad`.
@@ -461,7 +473,9 @@ pub async fn serve_session(
                 let response = answer_start(&ctx, &mut control, &mut streams, operation).await;
                 let failed = !matches!(
                     response,
-                    NodeFrame::Finished { status: 0, .. } | NodeFrame::Created { .. }
+                    NodeFrame::Finished { status: 0, .. }
+                        | NodeFrame::Created { .. }
+                        | NodeFrame::Library { .. }
                 );
                 control.send(&response).await?;
                 if failed {
@@ -559,6 +573,7 @@ async fn with_machine_store<T: Send + 'static>(
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(state.join("machine.lock"))?;
         gate.lock()?;
+        library::recover(&home, &state);
         f(&MachineStore {
             home: &home,
             state: &state,
@@ -632,7 +647,7 @@ async fn execute_configure(
     ctx.mark_begun(op_id)?;
     let memory = RemoteMachine::parse(&bytes)?.memory;
     ctx.programs.check_limit(memory)?;
-    with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
+    with_machine_store(ctx, move |s| library::configure(s, &bytes)).await?;
     Ok(NodeFrame::finished(0))
 }
 
@@ -698,6 +713,9 @@ async fn execute(
             )
             .await
         }
+        NodeRequest::LibraryAttach { .. }
+        | NodeRequest::LibraryDetach { .. }
+        | NodeRequest::LibraryStatus => library::execute(ctx, streams, request, op_id).await,
     }
 }
 
@@ -774,8 +792,8 @@ async fn execute_program(
         None => Some(streams.open_uni(StreamRole::Stderr).await?),
     };
     let input = streams.accept_uni(StreamRole::Input).await?;
-    // These can refuse the secrets and the limit. The controller waits for the streams before it
-    // reads an answer.
+    // These can refuse the secrets and the limit. A controller of an earlier revision waits for
+    // the streams before it reads an answer.
     let secrets = start.secrets?;
     let session = ctx
         .programs
