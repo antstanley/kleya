@@ -1,8 +1,8 @@
 # 05 — Loopback NFSv3 Server and Split-Brain Recovery
 
-**Status:** Draft · **Date:** 2026-12-25 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
 
-`space-nfs` exposes the mounted Space to the host kernel through one local endpoint that multiplexes ONC-RPC `MOUNT` version 3 and `NFS` version 3 without contacting `rpcbind`: a TCP socket on `127.0.0.1:<ephemeral>` on Linux, and a `0600` Unix stream socket at `<run>/nfs/<space>.sock` inside a `0700` directory on macOS. It serves the slices and recovery rules from [`01-domain-model.md`](01-domain-model.md) and [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md) to the user running `kleya-spaced` and to no other user.
+`space-nfs` exposes the mounted Space to the host kernel through one local endpoint that multiplexes ONC-RPC `MOUNT` version 3 and `NFS` version 3 without contacting `rpcbind`: a TCP socket on `127.0.0.1:<ephemeral>` on Linux, and a `0600` Unix stream socket at `<run>/nfs/<space>.sock` inside a `0700` directory on macOS. It serves the slices and recovery rules from [`01-domain-model.md`](01-domain-model.md) and [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md) to the user running `kleya-spaced` and to no other user. On a Linux host that cannot mount, a [local copy](08-local-copy.md) can take the place of the mount. The sections on teardown, the retained store and heartbeats hold there too, with the differences named on that page.
 
 ---
 
@@ -307,6 +307,7 @@ A host may delete its own quarantines under any grant that may write the workspa
 
 **Decisions**
 
+- *NFSv3, not NFSv4.* **Serve the older protocol on every host that can mount.** An NFSv3 server keeps no state for its clients: a request carries a handle and an offset. NFSv4 makes the server keep client IDs, leases, open files and locks, and restore them after a restart. NFSv4.1 also requires sessions ([RFC 8881](https://www.rfc-editor.org/rfc/rfc8881.html), sections 2.10, 8 and 9). Kernel-local locks, with which `flock` and `fcntl` cost no request and need no code here, exist only for versions 2 and 3: Linux lists `nolock` and `local_lock` under them in `nfs(5)`, and macOS says the same of `locallocks` in `mount_nfs(8)`. What NFSv4 offers in return, such as compound requests, delegations and one port, helps on a network with latency and through firewalls. This mount has one client on the same host. The cost is that a kernel without an NFSv3 client, such as that of Lambda MicroVMs, cannot mount a Space.
 - *Quarantine over silent discard.* **Preserve fenced split-brain edits under `ws/.quarantine/<ws>@epoch-<E>/`.** Protects uncommitted work when an operator triggers `--takeover` against a partitioned host that subsequently reconnects.
 - *Remote until the commit.* **Let a hydrated file count as local only once the change that needed it is stored.** A refused or failed change then leaves the file as it was, and no flush uploads content that nobody has edited. The cost is that the next change writes the extents again, from cached chunks.
 - *Heartbeats read.* **Check the lease instead of rewriting it.** A rewrite changes the ETag that a long flush depends on, which would make the flush repeat, and moves the lease mark every 20 seconds. The cost is that other hosts cannot see when an idle holder was last alive.
