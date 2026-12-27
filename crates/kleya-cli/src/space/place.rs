@@ -499,6 +499,12 @@ pub(super) fn may_have_store(space: &SpaceName) -> Result<bool> {
     Ok(has_local_store(&state_dir()?, space.as_str()))
 }
 
+/// Whether this host has or had a daemon for `space`.
+pub(super) fn has_state(space: &SpaceName) -> Result<bool> {
+    let known = kleya_ipc::spaces_with_state(&state_dir()?)?;
+    Ok(known.iter().any(|name| name == space.as_str()))
+}
+
 /// Say which store counts after one was given up, if there is one.
 pub(super) fn hint_counting(space: &SpaceName) -> Result<()> {
     let state_dir = state_dir()?;

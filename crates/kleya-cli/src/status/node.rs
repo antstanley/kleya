@@ -361,10 +361,7 @@ impl Asker {
     /// What to do if the Node is not there.
     fn about(&self, paired: &Paired) -> String {
         let provider = &paired.binding.provider;
-        about_absent(
-            &paired.name,
-            self.listing.contains(provider).then_some(provider),
-        )
+        about_absent(&paired.name, provider, self.listing.contains(provider))
     }
 }
 

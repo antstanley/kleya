@@ -249,7 +249,20 @@ If stderr says `i-... had this name and has ended`, the Node was terminated. AWS
 
 Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
 
-If this host knows the Node but its machine is gone, `kleya terminate` exits `3` and keeps its record. Check that `--region` and `--profile` are those of the launch. The plugin of another provider than AWS may accept the end of a machine that is gone: then `kleya terminate <ID> --yes` removes the record.
+### `kleya terminate` keeps the record of a Node (exit `3`)
+
+The provider does not know the machine, but that does not prove that it is gone. stderr says what is missing:
+
+- **`the record of 'dev' is for ..., and the provider looked in ...`:** Repeat the command with the `--region` and `--profile` of the launch. The Node may still run there.
+- **`was written less than 10 min ago`:** AWS can take minutes to show a new instance. Repeat the command later.
+- **`the provider did not say in which account it looked`:** On AWS, check your login with `aws sts get-caller-identity`. If the message also says `at the endpoint that is configured in place of AWS`, that endpoint knows nothing about the Nodes in your account. Look for `endpoint_url` in the configuration of `kleya` and in your AWS profile, and for `KLEYA_AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL*` in the environment, and repeat the command without it. With a private endpoint that you cannot do without, the record stays. A plugin that is older than your `kleya` never says where it looked: run `kleya node provider update aws`. The plugin of another provider may not support this.
+- **`was enrolled by hand`:** No provider can end the Node or say that it is gone. If you no longer need it, run `kleya node revoke dev`. That cannot be undone.
+
+A record that names only a region was made without an answer about the account, by an earlier version. `kleya terminate` removes it only while AWS still shows the instance, for about an hour after its end. Otherwise `kleya node revoke` takes the Node out of `kleya list` and `kleya status`.
+
+### `nothing was started, because AWS did not say to which account` (exit `70`)
+
+`kleya launch` needs to know the account, so that the record of the Node says where it is. Run `aws sts get-caller-identity` with the same profile. If your login has expired, log in again. If a policy denies `sts:GetCallerIdentity`, have it allowed.
 
 ### `has the form of the ID of a Node` (exit `2`)
 
@@ -286,14 +299,14 @@ The session ended without the program's exit status. Most often `kleyad` or `kle
 
 ### A Node is missing from `kleya list`
 
-`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.
+`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, `kleya terminate dev` with that region and profile [removes its record](cli-reference.md#kleya-terminate). It asks first, and it asks before it ends a Node that still runs.
 
 ### `kleya status` says `did not answer`
 
 The Node may be starting, stopped or gone. The other lines are complete all the same.
 
 - If its provider still lists it, start it or wait. `kleya list --provider aws` shows its state.
-- If it was ended without `kleya`, for example a spot instance that was taken back, forget it with `kleya node revoke dev-3`. That cannot be undone. Until then, `kleya status` exits with `74` or `1`.
+- If it was ended without `kleya`, for example a spot instance that was taken back, remove its record with `kleya terminate dev-3` and the `--region` and `--profile` of its launch. For a Node that you enrolled by hand, use `kleya node revoke dev-3`, which cannot be undone. Until then, `kleya status` exits with `74` or `1`.
 - `does not accept this host` means that the Node is paired with another machine, or no longer with this one. Pair it again with [`kleya node enroll`](cli-reference.md#kleya-node-enroll).
 
 ### LAN / loopback peer dialing
@@ -680,6 +693,7 @@ An earlier version of Kleya made a second store, or somebody has copied one. Bot
 - **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
 - **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
 - **It is in the place of a local store.** The directory belongs to the store of another Space, which would delete yours with its own. Name one beside it.
+- **It is among the host files of a Space.** Everything in `~/.cache/kleya/workspaces/<ID>/` is deleted when that Space is unmounted. Name another directory.
 - **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
 
 ### `missing field 'key_id'` when attaching a Space
@@ -729,18 +743,22 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`is writable by its group or by others`:** Git and some archives create such files with a permissive `umask`. Run `chmod -R go-w <directory>`.
 - **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
+- **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
 
 ## `kleya library attach` or `detach` is refused (exit `2`)
 
 Nothing was changed on that Node. Each `conflict` row names the item and the reason:
 
-- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
+- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it. A server in `~/.omp/agent/.mcp.json` counts too, because Kleya's in `mcp.json` would hide it from OMP.
 - **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
+- **`cannot be parsed` for `~/.omp/agent/mcp.json`:** This file must be plain JSON, also if it looks right to you: OMP ignores all of it for a comment or a trailing comma, and part of it for a byte order mark. Remove them.
 - **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.
-- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file.
+- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file. For `~/.omp/agent/.mcp.json`, you can also move its servers to `mcp.json` and remove the link: Kleya cannot see which of them it would hide from OMP.
 - **`exists beside another configuration file of the harness`:** Keep only one of `opencode.json` and `opencode.jsonc`.
 - **`is set by the machine settings of the Node`:** Remove the file or variable from the document of `kleya node configure`.
+
+If the reason is `the index is not valid at column …`, the `kleya-noded` of the Node is older than your `kleya` and does not know a harness of the Library. [Update the Node](nodes.md#updating-revoking-and-terminating-nodes), or write a `harnesses` list without the new names into the Library.
 
 `modified` and `missing` rows are items of Kleya that somebody has changed on the Node. Save what you need, and repeat the command with `--force`.
 

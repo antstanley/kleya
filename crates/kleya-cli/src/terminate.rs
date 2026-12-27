@@ -2,16 +2,17 @@
 //! terminate the Node. `06-launch-and-connect.md` specifies the steps.
 
 use crate::{
-    bindings::{can_be_of, BindingStore},
+    bindings::{can_be_of, is_manual, BindingStore},
     clap_args::{Cli, TerminateArgs},
     creds::{warn_of_deliveries, Parting},
     dispatch::{ask_within, confirm_or_cancel, drop_typed_ahead, Answer},
     exit_code::code_for,
-    node::{refuse_unmanaged, resolve_provider_node_id},
+    gone::{enrolled_by_hand, Missing},
+    node::{refuse_unmanaged, resolve_provider_node},
     node_revoke::same_machine,
     output,
     plugin::{
-        build_provider_config, resolve_active_provider, resolve_node_provider_binary,
+        build_provider_config, resolve_active_provider, resolve_node_provider_binary, Described,
         NodeProviderClient,
     },
     space::{configured_spaces, unmount_remote_space, RemoteUnmount},
@@ -26,7 +27,7 @@ use kleya_core::{
 use kleya_ipc::{HostBinding, HostBindingState};
 use node_core::{ProviderNode, ProviderNodeId};
 use space_core::model::SpaceName;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 /// Longest reason that is printed for one Space, in characters.
@@ -91,76 +92,154 @@ pub async fn run_within(
     let store = BindingStore::open_default()?;
     let known = store.resolve(&args.handle)?;
     if let Some(known) = &known {
-        check_scope(known, cli)?;
+        check_scope(&known.scope, cli)?;
     }
 
     // A plugin or Node that is missing is found before any Space is unmounted.
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(cfg, &provider);
+    if let Some(known) = &known {
+        check_provider(known, &provider)?;
+    }
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
-    let target_id = match &known {
-        Some(known) => ProviderNodeId::new(&known.host_id)?,
-        None => resolve_provider_node_id(&mut client, &args.handle, &pcfg, cancel).await?,
+    let command = Command {
+        args,
+        cli,
+        cfg,
+        cancel,
+        limits,
+        pcfg: build_provider_config(cfg, &provider),
+        provider,
+        store,
     };
-    // The provider can know a paired Node by a name that is no alias on this host.
-    let mut binding = binding_of(&store, &target_id, cli, &provider)?;
-    if !args.yes {
-        let node = client.describe(target_id.clone(), pcfg.clone(), cancel);
-        let question = end_question(&args.handle, &target_id, &node.await?)?;
-        drop_typed_ahead()?;
-        if !confirm_or_cancel(question, cancel).await? {
-            let _ = client.shutdown().await;
-            return Err(Error::UserAborted);
-        }
-        // It can have been paired and given a Space while nobody answered.
-        binding = binding_of(&store, &target_id, cli, &provider)?;
-    }
-
-    if let Some(binding) = &binding {
-        let spaces = spaces_on(binding, args.discard_unflushed)?;
-        let ready = release_spaces(args, cfg, binding, &spaces, limits, cancel).await?;
-        if let Err(kept) = ready {
-            let _ = client.shutdown().await;
-            return Ok(report_kept(&args.handle, kept, limits));
-        }
-    }
-
-    client.terminate(target_id.clone(), pcfg, cancel).await?;
+    let outcome = command.run(&mut client, known).await;
     let _ = client.shutdown().await;
-    // Before the binding goes, which knows the other names of the machine.
-    let host_ids = binding.as_ref().map(same_machine);
-    let removed = store.remove(target_id.as_str());
-    let shown = output::line(format_args!("terminated {target_id}"));
-    let host_ids = host_ids.unwrap_or_else(|| vec![target_id.as_str().to_owned()]);
-    warn_of_deliveries(target_id.as_str(), &host_ids, Parting::Terminated);
-    removed?;
-    shown?;
-    Ok(0)
+    outcome
 }
 
-/// What this host knows now about the machine to end.
-fn binding_of(
-    store: &BindingStore,
-    id: &ProviderNodeId,
-    cli: &Cli,
-    provider: &PluginName,
-) -> Result<Option<HostBinding>> {
-    let binding = store.of_machine(id.as_str())?;
-    if let Some(binding) = &binding {
-        check_scope(binding, cli)?;
-        check_provider(binding, provider)?;
+/// One `kleya terminate`.
+struct Command<'a> {
+    args: &'a TerminateArgs,
+    cli: &'a Cli,
+    cfg: &'a ParsedConfig,
+    cancel: &'a CancellationToken,
+    limits: Limits,
+    provider: PluginName,
+    pcfg: serde_json::Value,
+    store: BindingStore,
+}
+
+impl Command<'_> {
+    /// End the Node of the record `known`, or else the one that the provider knows by the handle.
+    async fn run(
+        &self,
+        client: &mut NodeProviderClient,
+        known: Option<HostBinding>,
+    ) -> Result<i32> {
+        let handle = &self.args.handle;
+        let Some(known) = known else {
+            let node = resolve_provider_node(client, handle, &self.pcfg, self.cancel).await?;
+            // The provider can know a paired Node by a name that is no alias on this host.
+            let record = self.record_of(&node.node_id)?;
+            if record.is_none() {
+                check_scope(&node.scope, self.cli)?;
+            }
+            return self.end(client, &node, record).await;
+        };
+        let id = ProviderNodeId::new(&known.host_id)?;
+        let name = self.store.name_of(&known.host_id)?;
+        // Taken before the question, because a slow answer can be about an earlier time.
+        let asked_at = SystemTime::now();
+        let answer = client.describe(id.clone(), self.pcfg.clone(), self.cancel);
+        match answer.await {
+            Ok(Described::Node(node)) => {
+                check_known(&known, &id, &node)?;
+                self.end(client, &node, Some(known)).await
+            }
+            Ok(Described::Absent(absence)) => {
+                let missing = Missing {
+                    store: &self.store,
+                    record: &known,
+                    name: name.as_deref(),
+                    absence,
+                    asked_at,
+                };
+                missing.settle(self.args.yes, self.cancel).await
+            }
+            Err(err) => {
+                let is_no_id = matches!(err, Error::ConfigInvalid { .. });
+                if is_no_id && is_manual(&known.provider) {
+                    output::hint(enrolled_by_hand(name.as_deref().unwrap_or(id.as_str())));
+                }
+                Err(err)
+            }
+        }
     }
-    Ok(binding)
+
+    /// Ask for consent, unmount the Spaces of `node` if it can still have some, and end it.
+    async fn end(
+        &self,
+        client: &mut NodeProviderClient,
+        node: &ProviderNode,
+        mut record: Option<HostBinding>,
+    ) -> Result<i32> {
+        let Self { args, cancel, .. } = self;
+        if !args.yes {
+            drop_typed_ahead()?;
+            if !confirm_or_cancel(end_question(&args.handle, node), cancel).await? {
+                return Err(Error::UserAborted);
+            }
+            // It can have been paired and given a Space while nobody answered.
+            record = self.record_of(&node.node_id)?;
+        }
+        if let Some(record) = record.as_ref().filter(|_| !node.state.has_ended()) {
+            let spaces = spaces_on(record, args.discard_unflushed)?;
+            let ready = release_spaces(args, self.cfg, record, &spaces, self.limits, cancel);
+            if let Err(kept) = ready.await? {
+                return Ok(report_kept(&args.handle, kept, self.limits));
+            }
+        }
+        let name = self.store.name_of(node.node_id.as_str())?;
+        let ended = client.terminate(node.node_id.clone(), self.pcfg.clone(), cancel);
+        ended.await?;
+        self.forget(node, record.as_ref(), name.as_deref())
+    }
+
+    /// Remove the record of `node`, which has ended, and say what is left.
+    fn forget(
+        &self,
+        node: &ProviderNode,
+        record: Option<&HostBinding>,
+        name: Option<&str>,
+    ) -> Result<i32> {
+        let id = node.node_id.as_str();
+        // Before the record goes, which knows the other names of the machine.
+        let host_ids = record.map_or_else(|| vec![id.to_owned()], same_machine);
+        assert!(!host_ids.is_empty(), "a machine has an ID");
+        let removed = self.store.remove(id);
+        let name = name.or(node.name.as_deref()).unwrap_or("-");
+        let shown = output::line(format_args!("terminated: id={id} name={name}"));
+        warn_of_deliveries(id, &host_ids, Parting::Terminated);
+        removed?;
+        shown.map(|()| 0)
+    }
+
+    /// What this host knows now about the machine to end.
+    fn record_of(&self, id: &ProviderNodeId) -> Result<Option<HostBinding>> {
+        let record = self.store.of_machine(id.as_str())?;
+        if let Some(record) = &record {
+            check_scope(&record.scope, self.cli)?;
+            check_provider(record, &self.provider)?;
+        }
+        Ok(record)
+    }
 }
 
-fn check_scope(binding: &HostBinding, cli: &Cli) -> Result<()> {
+/// Check that `scope`, where the Node is, is the one that the operator expects.
+fn check_scope(scope: &str, cli: &Cli) -> Result<()> {
     match cli.expected_account.as_deref() {
-        Some(expected) if binding.scope != expected => Err(Error::ConfigInvalid {
-            reason: format!(
-                "node scope '{}' does not match expected scope '{expected}'",
-                binding.scope
-            ),
+        Some(expected) if scope != expected => Err(Error::ConfigInvalid {
+            reason: format!("node scope '{scope}' does not match expected scope '{expected}'"),
         }),
         _ => Ok(()),
     }
@@ -182,17 +261,30 @@ fn check_provider(binding: &HostBinding, provider: &PluginName) -> Result<()> {
     })
 }
 
-/// The first question: the ID of the Node, and its name at the provider.
-fn end_question(handle: &str, id: &ProviderNodeId, node: &ProviderNode) -> Result<String> {
+/// Check that `node`, the answer about `id`, is the Node of `record` and that kleya may end it.
+fn check_known(record: &HostBinding, id: &ProviderNodeId, node: &ProviderNode) -> Result<()> {
     if node.node_id != *id {
         return Err(Error::Io(std::io::Error::other(format!(
             "the compute provider plugin was asked about the Node {id} and answered with another"
         ))));
     }
-    refuse_unmanaged(node)?;
+    // A provider can take the marks off a machine that has ended. The record then says that kleya
+    // started it, but not one that was made by hand.
+    if node.state.has_ended() && !is_manual(&record.provider) {
+        return Ok(());
+    }
+    refuse_unmanaged(node)
+}
+
+/// The first question: the ID of the Node, its name at the provider, and whether it has ended.
+fn end_question(handle: &str, node: &ProviderNode) -> String {
+    let id = &node.node_id;
+    let has_ended = node.state.has_ended();
     let name = node.name.as_deref();
-    let node = match name {
+    let shown = match name {
         Some(name) => format!("'{name}' ({id})"),
+        // It can have lost its name with its end.
+        None if has_ended => id.to_string(),
         None => format!("{id}, which has no name"),
     };
     let alias = if handle == id.as_str() || name == Some(handle) {
@@ -201,7 +293,12 @@ fn end_question(handle: &str, id: &ProviderNodeId, node: &ProviderNode) -> Resul
         // A name on this host, or one that the provider has changed since it was asked.
         format!(", given as '{handle}'")
     };
-    Ok(format!("terminate {node}{alias}?"))
+    let end = if has_ended {
+        ", which has already ended"
+    } else {
+        ""
+    };
+    format!("terminate {shown}{alias}{end}?")
 }
 
 /// Spaces that this host may have attached on the Node.

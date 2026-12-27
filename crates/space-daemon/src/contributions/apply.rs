@@ -51,7 +51,11 @@ const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 1\n\tfilemode = tr
                           \tbare = true\n";
 /// `info/exclude` of a new repository. macOS keeps extended attributes of `<name>` on a mount in a
 /// file `._<name>` beside it. They stay with the files of a workspace, but `jj` would commit them.
-const NEW_EXCLUDE: &str = "# Extended attributes of macOS\n._*\n";
+/// `uv` can make `.venv` a link, which a `.gitignore` with `.venv/` does not cover.
+const NEW_EXCLUDE: &str =
+    "# Extended attributes of macOS\n._*\n# Environment of uv, which can be a link\n.venv\n";
+/// What earlier versions have written there.
+const EARLIER_EXCLUDE: &str = "# Extended attributes of macOS\n._*\n";
 
 /// Packs that need not be asked about again, because all of their objects were found here.
 ///
@@ -808,6 +812,20 @@ pub fn correct_config(vfs: &SpaceVfs) -> Result<()> {
         info!("corrected the managed settings in repo/.git/config");
     }
     Ok(())
+}
+
+/// Bring `repo/.git/info/exclude` up to date if it still is what an earlier version has written.
+pub fn renew_exclude(vfs: &SpaceVfs) -> Result<()> {
+    let path = format!("{GIT_DIR}/info/exclude");
+    let renewed = vfs.change_shared(|change| {
+        if change.read(&path)?.as_deref() != Some(EARLIER_EXCLUDE.as_bytes()) {
+            return Ok(None);
+        }
+        let mode = change.inode(&path)?.map_or(FILE_MODE, |inode| inode.mode);
+        let new = Staged::local(mode, NEW_EXCLUDE.as_bytes().to_vec());
+        change.put(&path, new).map(Some)
+    });
+    renewed.map(drop)
 }
 
 /// Whether a contribution of this host needs answers of Git or `jj`, which read the repository

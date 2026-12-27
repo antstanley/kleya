@@ -162,7 +162,7 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
 
 `kleya terminate <handle> [--provider NAME] [--yes] [--discard-unflushed]` ends a cloud Node in four steps:
 
-1. **Confirm the Node.** A handle without a local `HostBinding` is resolved by the provider, and the binding of the Node that it names is then used. A binding of another provider than the active one is refused with `ConfigInvalid` (2), because an ID is unique only at its own provider. A Node that was enrolled by hand belongs to none. Unless `--yes` is given, `kleya` then asks `describe` for the Node and shows its ID and its name at the provider on stderr:
+1. **Confirm the Node.** A handle without a local `HostBinding` is resolved by the provider, and the binding of the Node that it names is then used. A binding of another provider than the active one is refused with `ConfigInvalid` (2), because an ID is unique only at its own provider. A Node that was enrolled by hand belongs to none. `kleya` then asks `describe` for the Node, also with `--yes`, unless the lookup has just described it. `--expected-account` must be the scope of the record or, without a record, the scope in that description; otherwise the command fails with `ConfigInvalid` (2). Unless `--yes` is given, `kleya` shows the ID and the name at the provider on stderr:
 
    ```text
    terminate 'dev' (i-0123456789abcdef0)? [y/N]
@@ -170,7 +170,14 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
    terminate i-0123456789abcdef0, which has no name? [y/N]
    ```
 
-   What was typed at the terminal before the question does not answer it. If the Node cannot be described, for example because it is gone, or is not managed by Kleya, nothing is asked and the command fails with that error. The binding stays. With `--yes` the provider is told to end the Node of the binding all the same, and if it confirms that, the binding goes. After the answer the binding is read again, because the Node can have been paired in the meantime. SIGINT at this question declines it (`10`).
+   What was typed at the terminal before the question does not answer it. For a Node that has ended, the question ends with that, and a name that the provider no longer has is left out:
+
+   ```text
+   terminate 'dev' (i-0123456789abcdef0), which has already ended? [y/N]
+   terminate i-0123456789abcdef0, given as 'dev', which has already ended? [y/N]
+   ```
+
+   Steps 2 and 3 are then left out, because nothing can be unmounted there. Step 4 still runs, so that the plugin can settle what a machine leaves behind, such as a spot request that would start another one. It also runs if this host has a record of the Node from its provider and the provider does not show it as managed any more, because EC2 takes the tags off a terminated instance before it forgets it. If the Node does not exist any more, [A machine that is gone](#a-machine-that-is-gone) says what follows. If it cannot be described for another reason, or is not managed by Kleya and has not ended or has no such record here, nothing is asked and the command fails with that error, also with `--yes`. The binding stays. After the answer the binding is read again, because the Node can have been paired in the meantime. SIGINT at this question declines it (`10`).
 2. **Unmount its Spaces.** If the `HostBinding` is `paired`, `kleya` asks each Space configured on this host to unmount on the Node, through `kleyad` and without `--force`, and waits up to `TERMINATE_UNMOUNT_TIMEOUT_SECONDS` (35) for each. A Space that is not attached there, which the `kleyad` of the Node says with `not-found`, has nothing to confirm. That is asked twice, `TERMINATE_RECHECK_SECONDS` (3) apart, because a Space is unknown there while its daemon registers again, for example after a restart of `kleyad`. A completed unmount confirms that the Space's edits are stored and, if its grant was live, its leases released. A Space without a live grant that may hold unflushed edits, for example after a crash or a restart of the Node, refuses this unmount and is unconfirmed until it is attached again and flushed. If its daemon does not run although it has left a local store, `kleyad` answers `io` and not `not-found`, and the Space is unconfirmed too. The same holds for a contribution that a held workspace could not store, and for a pending shared change. What the Node cannot publish, such as a stash or a tag of a host with a limited grant, does not keep the Space from being confirmed. `kleya` names that data on stderr before it goes on, since it is lost with the Node. A store with edits in quarantine leaves the Space unconfirmed, because only that store can show them. If the daemon has no key and cannot list it, `kleya` says that there may be some. Any other answer, or none, leaves the Space **unconfirmed**. Once the Node cannot be reached, the Spaces not yet asked are unconfirmed as well. A `revoked` Node is not contacted, so every Space configured on this host is unconfirmed. A Node that was never paired holds no Space from this host. If the configured Spaces cannot be listed, the command fails, unless `--discard-unflushed` is given.
 3. **Ask about unconfirmed Spaces.** `kleya` prints each one with the reason and asks on stderr:
 
@@ -191,7 +198,39 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
 | stdin or stderr is not a terminal | Not terminated; the question is not asked and the command ends at once | `10` |
 | SIGINT | Not terminated | `130` (`NodeWaitCancelled`) |
 
-The command has no `--json` output; stdout carries only `terminated <id>`. After that line, stderr names the [stored secrets](11-credentials-and-sso.md#stored-secrets) that the Node had got, because each works until its issuer ends it. When the Node is not terminated, stderr says `node 'dev' was not terminated`, gives the reason, and names both ways on: repeat the command once the Spaces can unmount, or add `--discard-unflushed`. A Space that confirmed stays unmounted with its leases released, and `kleya space attach` attaches it again. An unconfirmed Space is as its failed unmount left it (see [Teardown and grant expiry](spaces/specs/05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry)): still mounted and writable if the mountpoint was busy, or attached but not mounted, with its edits, if the flush failed. A flush that takes longer than the limit goes on after a no, and repeating the command once it has finished finds nothing left to confirm.
+The command has no `--json` output. stdout has one line, `terminated: id=<id> name=<name>`, with the name on this host, or else the one at the provider, or `-`. After that line, stderr names the [stored secrets](11-credentials-and-sso.md#stored-secrets) that the Node had got, because each works until its issuer ends it. When the Node is not terminated, stderr says `node 'dev' was not terminated`, gives the reason, and names both ways on: repeat the command once the Spaces can unmount, or add `--discard-unflushed`. A Space that confirmed stays unmounted with its leases released, and `kleya space attach` attaches it again. An unconfirmed Space is as its failed unmount left it (see [Teardown and grant expiry](spaces/specs/05-loopback-nfs-and-recovery.md#teardown-and-grant-expiry)): still mounted and writable if the mountpoint was busy, or attached but not mounted, with its edits, if the flush failed. A flush that takes longer than the limit goes on after a no, and repeating the command once it has finished finds nothing left to confirm.
+
+## A machine that is gone
+
+A provider forgets a machine some time after its end, EC2 after about an hour. If this host still has a record of it, `kleya terminate` removes the record in place of steps 2 to 4. Without a record, there is nothing to do, and the command exits `3`:
+
+```text
+$ kleya terminate dev
+i-0123456789abcdef0 does not exist any more in 123456789012/eu-west-1. Remove the record of 'dev' from this host? [y/N] y
+gone: id=i-0123456789abcdef0 name=dev
+```
+
+`--yes` answers the question. The exit code is `0`, so a script can end a Node without knowing whether the provider was faster. The name is free again afterwards.
+
+The record holds the pairing key, without which this host cannot reach the Node again, and it is often the only trace of a machine in another region. So a machine counts as gone only if all of this holds:
+
+- `describe` for the ID in the record answers `not-found`, with the scope in which the plugin looked.
+- That scope is the one in the record.
+- The record was last written at least `NODE_RECORD_SETTLE_SECONDS` (600) before `describe` was sent. An answer that takes long says nothing about a record that was written meanwhile.
+
+The record is read again after the question. If another command has changed or removed it, the command exits `3` and changes nothing.
+
+In every other case the record stays, nothing is asked, and stderr says why:
+
+| Situation | What stderr adds | Exit |
+|---|---|---|
+| The scopes differ: another account, region or profile | `the record of 'dev' is for 123456789012/us-west-1, and the provider looked in 123456789012/eu-west-1: repeat the command with the --region and --profile of the launch` | `3` |
+| The plugin does not say where it looked | `the provider did not say in which account it looked, so the record of 'dev' stays. If its plugin is older than this kleya, run: kleya node provider update aws` | `3` |
+| The record is too new, or its time is in the future | `the record of 'dev' was written less than 10 min ago, and a provider can take minutes to show a new Node: repeat the command later` | `3` |
+| The login has expired, the network is down, or the provider refuses to answer | The error of the provider | As for every command: `70`, or `74` if the plugin gave no answer |
+| The Node was enrolled by hand, and the provider does not know it | `'mac' was enrolled by hand, so no provider can end it or say that it is gone. 'kleya node revoke mac' ends the trust of this host in it, which cannot be undone` | `2` or `3` |
+
+A machine that is stopped exists, keeps its record and its name, and can come back. One that has ended cannot. `kleyad` keeps its own copy of the pairing, as it does after every termination.
 
 ---
 
@@ -200,6 +239,7 @@ The command has no `--json` output; stdout carries only `terminated <id>`. After
 **Assumptions**
 
 - Cloud Nodes do not require public DNS or inbound firewall ports; outbound UDP/HTTPS reachability to `iroh` relays and release endpoints suffices.
+- A provider that says `not-found` for the ID of a machine that has existed for ten minutes, and names the account and region in which it looked, is right about that place. AWS documents wrong answers of this kind only for a machine that was started moments ago.
 
 **Decisions**
 
@@ -211,7 +251,11 @@ The command has no `--json` output; stdout carries only `terminated <id>`. After
 - *Unmount Spaces before termination.* **Unmount each Space without force first, and ask if one does not confirm.** A forced unmount would cut off programs that use the mount before the operator has decided. The first attempt also avoids `--takeover` quarantines for a healthy Node.
 - *A separate flag for losing edits.* **`--discard-unflushed`, not `--yes`.** `--yes` says that the right Node was named, and scripts pass it by habit. That edits would be lost is known only after the Spaces have answered.
 - *Silence means no.* **After 60 seconds the Node is kept.** An unattended terminal must not hold the command for ever, and a Node that runs a little longer can still be terminated, while lost edits cannot be recovered.
-
+- *The provider speaks for a gone machine.* **`kleya terminate` removes the record, and there is no command to forget one by hand.** With such a command an operator, or an agent with `--yes`, could throw away the key of a Node that is only stopped, or in a region that was not asked. Whoever wants a Node gone types `terminate` in any case, and the command asks before it ends one that is still there.
+- *What proves that a machine is gone.* **The ID, the place and the age.** Each stands against one way in which `not-found` can be wrong: a name that somebody has reused, another account or region, and a provider that does not show a new machine yet.
+- *No cleaning up unasked.* **`kleya list` names records without a Node and removes none.** It asks about one region of one account.
+- *A Node that has ended is still terminated.* **`kleya` sends `terminate`, and does not only remove the record.** AWS answers the end of a `persistent` spot instance with another one, which lacks kleya's tags and is in no list. Only the plugin can stop that, and only while EC2 still shows the first instance.
+- *The name in the result.* **On stdout, next to the ID.** With `--yes` nobody sees the question, and the line is what remains in a log.
 - *A failed bootstrap ends the wait.* **Yes, for `cloud-init` errors only.** The other findings can end by themselves, for example when `kleya-check-ssh` succeeds on the next try.
 - *A Library that differs from the machine settings.* **Compared on the operator's machine too.** The rules are the same functions on both sides, and a conflict that is certain must not cost a Node.
 - *Provisional results.* **stdout has `ready:` only for a ready Node.** Scripts read it.

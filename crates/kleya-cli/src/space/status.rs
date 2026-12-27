@@ -3,7 +3,7 @@
 use super::{
     ask_local_space,
     grants::describe_access,
-    load_space_config,
+    host_files, load_space_config,
     local_copy::{self, left_copy},
     map_space_ipc_error,
     owner::access_copy_path,
@@ -235,6 +235,7 @@ fn print_status(
         copy,
         store_dir: _,
         quarantines,
+        host_files: outside,
         manifest_missing,
     } = status
     else {
@@ -269,6 +270,7 @@ fn print_status(
             "lost_writes": lost_writes,
             "copy": copy,
             "quarantines": quarantines,
+            "host_files": outside,
             "manifest_missing": manifest_missing,
         }))?;
         return Ok(());
@@ -296,6 +298,9 @@ fn print_status(
     }
     if let Some(hydration) = hydration {
         print_hydration(&hydration)?;
+    }
+    for status in &outside {
+        output::line(host_files::line(status))?;
     }
     hint_each([stuck_mount, lost_writes]);
     if let Some(silent) = silent {

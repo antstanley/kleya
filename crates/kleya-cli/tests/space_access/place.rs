@@ -138,6 +138,7 @@ impl Site {
             heartbeats_on_request: false,
             flushes_in_background: false,
             follows_contributions: false,
+            cache_home: None,
         }
     }
 
@@ -842,6 +843,7 @@ pub fn older_status() -> SpaceIpcResponse {
         store_retained: true,
         durability: None,
         hydration: None,
+        host_files: Vec::new(),
         grant: None,
         stuck_mount: None,
         lost_writes: None,

@@ -938,6 +938,7 @@ mod tests {
             copy: None,
             store_dir: None,
             quarantines: None,
+            host_files: Vec::new(),
             manifest_missing: false,
         }
     }

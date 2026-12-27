@@ -767,7 +767,7 @@ impl SpaceCommand {
                 | SpaceQuarantineCommand::Delete { name, .. } => Some(name),
             },
             Self::Scratch { action } => match action {
-                SpaceScratchCommand::Path { name } | SpaceScratchCommand::Clean { name } => {
+                SpaceScratchCommand::Path { name } | SpaceScratchCommand::Clean { name, .. } => {
                     Some(name)
                 }
             },
@@ -1196,6 +1196,9 @@ pub enum SpaceScratchCommand {
     Clean {
         /// Space handle
         name: String,
+        /// Delete what tools keep outside the mount instead, for every workspace on this host
+        #[arg(long)]
+        host_files: bool,
     },
 }
 

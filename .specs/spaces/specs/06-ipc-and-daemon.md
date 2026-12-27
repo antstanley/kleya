@@ -27,7 +27,8 @@ kleya space attach <name> --node <handle> (--ws <ws>... | --shared-write [--ws <
                    [--mountpoint <path> | --no-mount] [--copy] [--lease-mode strict|optimistic]
                    [--grant-ttl-hours <hours>] [--site <label>]
 kleya space store move <name> [--json]
-kleya space scratch <path|clean> <name>
+kleya space scratch path <name>
+kleya space scratch clean <name> [--host-files]
 kleya space artifact publish <name> <file> [--key <relpath>]
 kleya space artifact list <name> [--json]
 kleya space artifact get <name> <key> <dest>
@@ -218,6 +219,10 @@ shared state=<state> last_published=<time> last_applied=<time> diverged_refs=<re
 While the Space is attached under a live grant, a line shows what the grant allows (`shared-write` or its workspaces), its role and when it ends. `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one.
 
 Then it prints one line for each source of chunks with its site, strategy, running attempts, hits, misses, failures, hedge wins and latency, and one with the site of the host, the reads that a rule has blocked, and the state of the chunk cache. `--json` has the same as `hydration` ([`HydrationStatus`](canonical-types.schema.json)), which is `null` if the daemon does not run or has had no grant since it started. A suspended Space has no sources.
+
+**`scratch clean --host-files`** deletes the [host files](09-host-files.md) of all workspaces of the Space on this host, and nothing in the mount. It asks no question, because everything can be made again. Programs that use them fail. Without a running daemon it starts one, which deletes what an earlier one has left, and then ends it. It exits `74` if something could not be deleted, and `3` if this host has never had the Space.
+
+**`status`** shows a line `host-files ws=<ws> pnpm=<bytes> uv=<bytes> cargo=<bytes> path=<path>` for each workspace that has a directory for host files, with `>` before a size that was not added up within `HOST_FILES_COUNT_TIMEOUT_MS`, and a line `host-files left path=<path>` for what could not be deleted. `--json` has them as `host_files`.
 
 **`artifact publish`** and **`artifact get`** copy through the mount, as [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#local-scratch-slice-4-and-artifacts-slice-1) describes. `get` also writes a new file and renames it, so that `<dest>` has the whole artifact or stays as it was. Its unfinished file is beside `<dest>`, begins with `.kleya-get-`, and stays there only if the command is killed. A `<dest>` that is a pipe or device is written directly, and a directory is refused.
 

@@ -18,6 +18,7 @@ fn space(name: &str) -> (SpaceConfig, KeyEnvelope) {
         credential_sources: SessionSources::new(),
         author_template: None,
         hydration: None,
+        host_files: None,
     };
     (config, root.to_key_envelope(&[0x42; 32]))
 }

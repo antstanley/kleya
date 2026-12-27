@@ -138,6 +138,7 @@ async fn assert_only_the_store_is_reported(t: &Timed, node: &Node, daemon: &Runn
         store_retained: true,
         durability: None,
         hydration: None,
+        host_files: Vec::new(),
         grant: None,
         stuck_mount: None,
         lost_writes: None,
@@ -172,6 +173,7 @@ async fn local_commits_survive_a_clean_unmount_and_the_next_mount() {
         durability: None,
         stuck_mount: None,
         lost_writes: None,
+        host_files_left: None,
     };
     assert_eq!(send(&daemon, &unmount(PLAIN)).await, ended);
     assert!(daemon.wait().await.unwrap().is_some());
@@ -350,6 +352,7 @@ async fn discard_needs_no_key() {
         durability: None,
         stuck_mount: None,
         lost_writes: None,
+        host_files_left: None,
     };
     assert_eq!(send(&daemon, &unmount(DISCARD)).await, ended);
     assert_eq!(daemon.wait().await.unwrap(), None);

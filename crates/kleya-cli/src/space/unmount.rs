@@ -2,6 +2,7 @@
 
 use super::{
     ask_local_space, confirm_on_terminal,
+    host_files::left_note,
     local_copy::left_copy,
     map_space_ipc_error,
     place::{explain, hint_counting, may_have_store, missing_place},
@@ -130,8 +131,9 @@ fn read_answer(space: &str, answer: SpaceIpcResponse) -> Result<Option<Kept>> {
             durability,
             stuck_mount,
             lost_writes,
+            host_files_left,
         } => {
-            hint_each([stuck_mount, lost_writes]);
+            hint_each([stuck_mount, lost_writes, left_note(host_files_left)]);
             Ok(Kept::new(store_retained, durability))
         }
         SpaceIpcResponse::Error { code, reason } => {
@@ -144,7 +146,7 @@ fn read_answer(space: &str, answer: SpaceIpcResponse) -> Result<Option<Kept>> {
 }
 
 /// Say what the daemon has noted about mounts that have ended.
-pub(super) fn hint_each(notes: [Option<String>; 2]) {
+pub(super) fn hint_each<const N: usize>(notes: [Option<String>; N]) {
     for note in notes.into_iter().flatten() {
         output::hint(&note);
     }
@@ -466,6 +468,7 @@ mod tests {
             store_retained,
             durability,
             hydration: None,
+            host_files: Vec::new(),
             grant: None,
             stuck_mount: None,
             lost_writes: None,
