@@ -7,6 +7,7 @@
 
 mod assemble;
 mod bundle;
+pub mod config;
 pub mod harness;
 mod index;
 pub mod limits;
@@ -28,6 +29,6 @@ pub use names::{
     EnvName, HarnessId, HeaderName, LibraryLabel, LibraryServerName, LibraryVariable, SkillName,
 };
 pub use paths::{is_ignored, safe_path, IGNORED_NAMES};
-pub use report::{LibraryItem, LibraryItemState, LibraryOutcome, LibraryReport};
+pub use report::{LibraryCause, LibraryItem, LibraryItemState, LibraryOutcome, LibraryReport};
 pub use server::{CredentialRef, LibraryServer, ServerCredential, Setting, Transport};
 pub use skill::SKILL_FILE;

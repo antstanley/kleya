@@ -60,4 +60,4 @@ pub use vfs::{
     NewObject, OnDiskAs, Reclaimed, RemoteFile, Returned, SharedChange, SpaceVfs, Staged,
     StoredFile, TakeOver, TakenOver, UnflushedContent, WrittenFile, QUARANTINE_PATH,
 };
-pub use volume::{is_out_of_space, VolumeSpace};
+pub use volume::{is_out_of_space, measure_volume, VolumeSpace};

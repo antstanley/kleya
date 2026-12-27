@@ -135,6 +135,7 @@ fn a_daemon_of_an_earlier_version_does_not_say_which_quarantines_there_are() {
         grant: None,
         stuck_mount: None,
         lost_writes: None,
+        copy: None,
         store_dir: None,
         quarantines,
         manifest_missing: false,
@@ -157,6 +158,28 @@ fn a_daemon_of_an_earlier_version_does_not_say_which_quarantines_there_are() {
     ] {
         assert!(Unrestored::of(&nothing).is_none(), "{nothing:?}");
     }
+}
+
+#[test]
+fn a_host_with_a_local_copy_is_not_told_to_restore_there() {
+    let mut unrestored = Unrestored {
+        names: vec!["main@epoch-3".parse().unwrap()],
+        count: Some(1),
+        held: vec![WorkspaceName::new("main").unwrap()],
+        is_copy: true,
+    };
+    let lines = unrestored.lines(&space(), None);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("not restored: 'main@epoch-3'"));
+    assert_eq!(
+        lines[1],
+        "a local copy cannot take them back; run `kleya space quarantine list demo` and `kleya \
+         space quarantine restore demo <QUARANTINE> --host <ID>` on a host that mounts the Space"
+    );
+    unrestored.is_copy = false;
+    let lines = unrestored.lines(&space(), None);
+    let back = "to bring 'main@epoch-3' back: `kleya space quarantine restore demo main@epoch-3`";
+    assert_eq!(lines[1], back);
 }
 
 #[test]

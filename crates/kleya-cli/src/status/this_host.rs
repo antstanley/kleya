@@ -4,12 +4,12 @@ use super::{
     advice::Place,
     health, limited,
     report::{HostStatus, ProblemKind, SpaceReport},
-    spaces::{Judge, SpaceFacts},
+    spaces::{CopyFacts, Judge, SpaceFacts},
     ASKED,
 };
 use crate::{
     bus::{ask_space, is_invalid_reply, KleyadBus, RuntimePaths, LOCAL_REVISION},
-    space::{retained_store, usual_mountpoint},
+    space::{left_copy, retained_store, usual_mountpoint},
 };
 use kleya_core::{
     limits::{NODES_ASKED_SECONDS, STATUS_SPACES_MAX},
@@ -293,6 +293,7 @@ async fn ask_one(runtime_dir: &Path, space: &SpaceName, is_registered: bool) -> 
         Ok(Some(is_flushed)) => Answer::Facts(Box::new(SpaceFacts {
             is_retained: true,
             is_flushed: Some(is_flushed),
+            copy: has_left_copy(space).await.then_some(CopyFacts::LEFT),
             ..SpaceFacts::default()
         })),
         Ok(None) if is_registered => Answer::Unknown("its daemon does not answer".to_owned()),
@@ -328,6 +329,14 @@ async fn is_flushed(space: &SpaceName) -> Result<Option<bool>> {
     Ok(record.map(|record| record.flushed))
 }
 
+/// Whether files of a local copy are here that no daemon has ended. A record that cannot be read
+/// is one of them.
+async fn has_left_copy(space: &SpaceName) -> bool {
+    let space = space.clone();
+    let looked = tokio::task::spawn_blocking(move || !matches!(left_copy(&space), Ok(None)));
+    looked.await.unwrap_or(true)
+}
+
 fn judge_space(host: &mut HostStatus, local: Local, configured: &[SpaceName], now: u64) {
     let Local {
         space,
@@ -356,7 +365,7 @@ fn judge_space(host: &mut HostStatus, local: Local, configured: &[SpaceName], no
         node: None,
         is_configured: configured.contains(&space),
         mountpoint: elsewhere.as_deref(),
-        is_headless: false,
+        form: facts.form(),
     };
     Judge {
         host,

@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     limits::{HOST_FILES_OPEN_ATTEMPTS_MAX, HOST_FILES_OPEN_PAUSE},
+    local_copy::record::copy_around,
     local_store::volume::mount_of,
 };
 use nix::{
@@ -98,6 +99,9 @@ fn check_volume(dir: &File, path: &Path) -> io::Result<()> {
     let mount = mount_of(dir).map_err(|err| refused(path, &err.to_string()))?;
     if is_space(&mount.file_system, &mount.source) {
         return Err(refused(path, "is inside a mounted Space"));
+    }
+    if copy_around(path).is_some() {
+        return Err(refused(path, "is inside the local copy of a Space"));
     }
     if mount.is_remote {
         return Err(refused(path, "is on a volume that other hosts can use too"));

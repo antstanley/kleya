@@ -13,7 +13,7 @@ use super::{
     settle::write_back,
 };
 use space_core::{
-    limits::{COPY_FETCHES_MAX, COPY_FETCH_RETRY_MS, COPY_FILES_MAX},
+    limits::{COPY_ERROR_CHARS_MAX, COPY_FETCHES_MAX, COPY_FETCH_RETRY_MS, COPY_FILES_MAX},
     local_copy::{DiskKind, Noted, TreeState},
     model::{Blake3Digest, WorkspaceName},
     Result, SpaceError,
@@ -24,7 +24,10 @@ use space_nfs::{
 use std::{
     collections::{BTreeSet, VecDeque},
     io::Write,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, PoisonError,
+    },
     time::Duration,
 };
 use tokio::runtime::Handle;
@@ -49,6 +52,39 @@ pub struct Progress {
     pub files_total: AtomicU64,
     /// Bytes in all.
     pub bytes_total: AtomicU64,
+    /// Why a file is not there yet, while the bucket does not give it.
+    waits_for: Mutex<Option<String>>,
+}
+
+impl Progress {
+    /// Begin to count anew, for `plans`.
+    pub fn begin(&self, plans: &[TreePlan]) {
+        let files = plans.iter().map(TreePlan::count).sum();
+        let bytes = plans.iter().map(TreePlan::bytes);
+        let bytes = bytes.fold(0_u64, u64::saturating_add);
+        self.files.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+        self.files_total.store(files, Ordering::Relaxed);
+        self.bytes_total.store(bytes, Ordering::Relaxed);
+        self.set_waits_for(None);
+    }
+
+    fn set_waits_for(&self, why: Option<String>) {
+        let mut waits_for = self
+            .waits_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *waits_for = why;
+    }
+
+    /// Why a file is not there yet, while the bucket does not give it.
+    pub fn waits_for(&self) -> Option<String> {
+        let waits_for = self
+            .waits_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        waits_for.clone()
+    }
 }
 
 /// What has to be written for one tree.
@@ -119,8 +155,8 @@ fn check_count(files: u64) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to copy more than fits. The volume keeps the reserve of the local store, which is on it
-/// as well.
+/// Refuse to copy more than fits. The volume of the copy keeps the reserve of a local store, which
+/// can be on it as well.
 pub fn check_room(plans: &[TreePlan], space: &VolumeSpace) -> Result<()> {
     let files: u64 = plans.iter().map(TreePlan::count).sum();
     check_count(files)?;
@@ -362,19 +398,26 @@ impl Placing<'_> {
     /// is not wanted any more.
     fn read(&self, file: &StoredFile, offset: u64) -> Result<Vec<u8>> {
         let mut has_failed = false;
-        loop {
+        let read = loop {
             match self.tasks.block_on(self.vfs.read_for_disk(file, offset)) {
                 Err(err @ SpaceError::Storage { .. }) => {
-                    self.stop.check((self.clock)())?;
                     if !has_failed {
                         tracing::warn!(error = %err, path = %file.path, "not copied in yet");
                     }
                     has_failed = true;
+                    let why = err.to_string().chars().take(COPY_ERROR_CHARS_MAX).collect();
+                    self.progress.set_waits_for(Some(why));
+                    self.stop.check((self.clock)())?;
                     std::thread::sleep(Duration::from_millis(COPY_FETCH_RETRY_MS));
+                    self.stop.check((self.clock)())?;
                 }
-                read => return read,
+                read => break read,
             }
+        };
+        if has_failed {
+            self.progress.set_waits_for(None);
         }
+        read
     }
 
     /// Give the directories their modes and times, and note every file as it is on the disk. The
@@ -555,6 +598,7 @@ mod tests {
 
     /// The last steps of copying in can fail when the tree is at its path already.
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "there are no local copies here")]
     fn a_tree_that_is_not_to_be_there_after_all_leaves_its_path() {
         let dir = tempfile::tempdir().unwrap();
         let vfs = open_store(dir.path());

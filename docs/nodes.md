@@ -115,6 +115,27 @@ kleya-spaced = { url = "https://<your-host>/kleya-spaced", sha256 = "<64-hex>" }
 - `s3://` URLs are allowed only with `--enrollment secret` (using the instance profile's `s3:GetObject` permission).
 - URLs cannot contain `'`, `@`, `?`, or `#` (no presigned query strings) and must be <= 2,048 bytes.
 
+**From a build to a Node.** Commit first. A build with uncommitted changes names its commit with `-dirty`, which does not say what is in it.
+
+1. On your workstation, build and install `kleya`, `kleyad`, `kleya-node-aws` and, for Spaces, `kleya-spaced` [from the source](getting-started.md#build-from-source) at that commit. `kleya daemon stop` ends the old `kleyad`; the next command starts the new one.
+2. Give Nodes a place to read the binaries from: `kleya node provider setup aws --space-access my-bucket/kleya-dev`.
+3. Check out the same commit on Linux, with the architecture of the Node and glibc 2.34 or older. A Node that you already have will do. There, with credentials that may write to the bucket:
+
+   ```bash
+   cargo build --release --locked
+   base=s3://my-bucket/kleya-dev/$(git rev-parse HEAD)
+   echo '[providers.aws.artifacts.arm64]'
+   for b in kleyad kleya-noded kleya kleya-enroll-aws kleya-spaced; do
+     aws s3 cp --only-show-errors "target/release/$b" "$base/$b" || break
+     sum=$(sha256sum < "target/release/$b" | cut -d' ' -f1)
+     echo "$b = { url = \"$base/$b\", sha256 = \"$sum\" }"
+   done
+   ```
+
+4. For an `x86_64` Node, write `x86_64` for `arm64`. Put the six lines that this prints into `~/.config/kleya/config.toml` in place of an earlier table, and run `kleya launch --name dev`.
+
+Repeat all steps but the second for another commit. A running Node gets a new `kleyad` and `kleya-noded` with [`kleya node update`](cli-reference.md#kleya-node-update), without a bucket. That does not replace `kleya` and `kleya-spaced` on the Node, so changes to these need a new one. Remove the table when you go back to a release.
+
 ### Enrollment modes: `secret` vs. `fingerprint`
 
 #### 1. Manual enrollment (`--enrollment fingerprint`)
@@ -294,6 +315,12 @@ Validation rules enforced strictly by `node-core` (`#[serde(deny_unknown_fields)
 - `env` *(optional)*: map of valid POSIX identifier names (`[A-Za-z_][A-Za-z0-9_]*`) to NUL-free strings; no duplicate keys. Keep secrets out of machine docs (use [Space credentials](credentials.md) instead).
 - `files` *(optional)*: UTF-8 file contents keyed by paths strictly under `.config/` and outside `.config/kleya/` (no path traversal, no NUL bytes, no file/directory path collisions). Unchanged omitted files are removed on reconfiguration; failures roll back to the prior revision.
 - `terminal` *(optional)*: remote `TerminalAdapter` JSON object or `null`.
+
+### Skills and MCP servers
+
+To give the coding harnesses on a Node the same skills and MCP servers as elsewhere, attach a [Library](library.md) with `kleya library attach`. Machine settings and the Library do not depend on each other, with one exception: settings that manage a file of the attached Library, or that set `HOME` or the directory of one of its harnesses (such as `CODEX_HOME`), are refused. To use them, first remove the Library with `kleya library detach --node <handle>`.
+
+---
 
 ## Running jobs (`RemoteJob`)
 

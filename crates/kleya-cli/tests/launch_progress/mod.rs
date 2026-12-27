@@ -200,6 +200,7 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
     }) = read_frame(&mut stream).await
     {
         let is_job = matches!(request, NodeRequest::Apply { .. });
+        let runs = matches!(request, NodeRequest::Run { .. } | NodeRequest::Shell { .. });
         {
             let mut script = script.lock().unwrap();
             script.started.push(ignore_readiness);
@@ -207,6 +208,10 @@ async fn answer_check(mut stream: UnixStream, script: &Mutex<Script>, stdout: &P
         }
         if is_job {
             let _ = write_frame(&mut stream, &NodeFrame::finished(0)).await;
+        }
+        if runs {
+            // A program goes on until `kleya` ends the session.
+            let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
         }
     }
 }
@@ -235,7 +240,10 @@ async fn answer_client(
         } else {
             script.lock().unwrap().answer(request)
         };
-        write_frame(&mut stream, &answer).await.unwrap();
+        // `kleya` can end while it still has a request open, for example if its Node refuses it.
+        if write_frame(&mut stream, &answer).await.is_err() {
+            break;
+        }
         let BusResponse::StreamReady { direction, .. } = answer else {
             continue;
         };

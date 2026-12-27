@@ -181,6 +181,15 @@ The variables `KLEYA_AWS_ENROLLMENT_*` of earlier versions have no effect any mo
 
 A resource with a name that Kleya uses does not have Kleya's tags, or holds something else. Nothing was changed. The `conflict` line says what is wrong and which command resolves it. Hand a resource over to Kleya only if nothing else uses it.
 
+For `s3-bucket`:
+
+- `S3 refuses it to account …` means that another account has a bucket of this name, or that you may not read yours. With the rights [for a setup](aws-setup.md#to-set-up), it is the former. Make a bucket of your own and use `--space-access`.
+- `its lifecycle rule … deletes objects by their age` and the like mean that somebody added a rule that would destroy a Space. Remove or disable that rule.
+
+### `another setup works on it, or AWS has not finished an earlier change to it` (exit `2`)
+
+Two setups ran at the same time, or a bucket of that name was deleted a short while ago. S3 can refuse the name for an hour or more. Run the command again later.
+
 ### A setup step failed (exit `70`, `74` or `2`)
 
 What was made before stays, and the message names it. For `AccessDenied`, compare your rights with [those for a setup](aws-setup.md#to-set-up). Then run the command from the message, which does the rest.
@@ -254,6 +263,12 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
 `kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
+
+### `the connection to Node '...' ended before the program did` (exit `74`)
+
+The session ended without the program's exit status. Most often `kleyad` or `kleya-noded` restarted on the Node, for example during `kleya node update`, or the Node stopped or lost its network. The program was then ended too, and what it had done until then stays. `kleya status` shows whether the Node answers. If it does, read `journalctl -u kleyad -u kleya-noded` there before you start long work again: [a lack of memory](#all-programs-on-a-node-ended-at-once) can be the cause.
+
+`node configure`, `node copy` and `node terminal` say `ended before it answered`. The Node may have carried out the request all the same, so check that before you repeat it.
 
 ### A Node is missing from `kleya list`
 
@@ -725,6 +740,21 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
+
+## `kleya library attach` or `detach` is refused (exit `2`)
+
+Nothing was changed on that Node. Each `conflict` row names the item and the reason:
+
+- **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
+- **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
+- **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.
+- **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file.
+- **`exists beside another configuration file of the harness`:** Keep only one of `opencode.json` and `opencode.jsonc`.
+- **`is set by the machine settings of the Node`:** Remove the file or variable from the document of `kleya node configure`.
+
+`modified` and `missing` rows are items of Kleya that somebody has changed on the Node. Save what you need, and repeat the command with `--force`.
+
+If a command exits `74` with `the earlier state is not back yet`, or every `kleya library` command for the Node names a file that cannot be parsed, a change was interrupted. Repair the file that is named and run `kleya library status --node <handle>`, which completes or undoes the change. Other commands work meanwhile.
 
 ## `kleya update` issues
 
