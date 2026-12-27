@@ -65,14 +65,14 @@ fn a_repository_is_found_with_its_id() {
 fn a_file_that_is_too_large_is_no_pointer() {
     let dir = tempfile::tempdir().unwrap();
     for (len, is_read) in [
-        (REPO_FILE_BYTES_MAX - 1, true),
-        (REPO_FILE_BYTES_MAX, true),
-        (REPO_FILE_BYTES_MAX + 1, false),
+        (JJ_POINTER_BYTES_MAX - 1, true),
+        (JJ_POINTER_BYTES_MAX, true),
+        (JJ_POINTER_BYTES_MAX + 1, false),
     ] {
         let file = fs::File::create(dir.path().join("file")).unwrap();
-        file.set_len(u64::try_from(len).unwrap()).unwrap();
+        file.set_len(len).unwrap();
         let entry = entry_on_disk(dir.path(), "file").unwrap();
-        let read = matches!(entry, Some(Entry::File(content)) if content.len() == len);
+        let read = matches!(entry, Some(Entry::File(content)) if content.len() as u64 == len);
         assert_eq!(read, is_read, "{len}");
     }
 }

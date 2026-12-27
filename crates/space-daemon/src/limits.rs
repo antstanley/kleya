@@ -10,8 +10,8 @@ use space_core::limits::{
     ACCESS_POLL_SECONDS, ARTIFACT_HEADS_SECONDS, CHUNK_MAX_BYTES, CLAIMS_PER_WORKSPACE_MAX,
     CLAIM_TIMEOUT_SECONDS, COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX,
     COPY_PROBE_TIMEOUT_SECONDS, HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS,
-    HYDRATION_PREFETCH_INFLIGHT_MAX, HYDRATION_PREFETCH_QUEUED_MAX, LEASE_HEARTBEAT_SECONDS,
-    PEER_REFRESH_SECONDS, RECLAIM_QUIET_SECONDS, SHARED_POLL_SECONDS,
+    HYDRATION_PREFETCH_INFLIGHT_MAX, HYDRATION_PREFETCH_QUEUED_MAX, INLINE_FILE_BYTES_MAX,
+    LEASE_HEARTBEAT_SECONDS, PEER_REFRESH_SECONDS, RECLAIM_QUIET_SECONDS, SHARED_POLL_SECONDS,
 };
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
@@ -118,6 +118,10 @@ pub const JJ_VERSION_MIN: (u32, u32, u32) = (0, 39, 0);
 /// Time for all `jj` commands of one look that makes the managed setting. Flushes and clients wait
 /// for them.
 pub const JJ_SETTING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Largest `.jj/repo` or `config-id` that is read for that setting (1 KiB). So small a file comes
+/// with its entry, and reading it never waits for the bucket.
+pub const JJ_POINTER_BYTES_MAX: u64 = 1_024;
 
 /// How long a repository in which that has failed is left alone.
 pub const JJ_SETTING_RETRY: Duration = Duration::from_secs(SHARED_POLL_SECONDS);
@@ -397,6 +401,7 @@ const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs())
 const _: () = assert!(
     2 * (JJ_SETTING_TIMEOUT.as_secs() + ATTACH_RESTORE_WAIT.as_secs()) < IPC_TIMEOUT.as_secs()
 );
+const _: () = assert!(JJ_POINTER_BYTES_MAX <= INLINE_FILE_BYTES_MAX as u64);
 const _: () = assert!(2 * TEARDOWN_PUBLISH_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 // A trial whether the host can mount fits into the answer that waits for it.
 const _: () = assert!(2 * COPY_PROBE_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());

@@ -12,8 +12,8 @@ use super::{
     repository::{find, SmallFiles},
     tools::{RepoTools, UserConfig},
 };
-use crate::limits::{JJ_SETTING_RETRY, JJ_SETTING_TIMEOUT};
-use space_core::{limits::REPO_FILE_BYTES_MAX, model::WorkspaceName, Result, SpaceError};
+use crate::limits::{JJ_POINTER_BYTES_MAX, JJ_SETTING_RETRY, JJ_SETTING_TIMEOUT};
+use space_core::{model::WorkspaceName, Result, SpaceError};
 use space_nfs::{proto::FType3, storage::StoreView, SpaceVfs};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,6 +74,7 @@ impl Reader<'_> {
                 };
                 Ok(match inode.ftype {
                     FType3::Dir => Some(Entry::Dir),
+                    FType3::Reg if !is_pointer(inode.size) => None,
                     FType3::Reg => {
                         let small = SmallFiles { vfs, view };
                         Some(Entry::File(small.read(path, &inode)?))
@@ -84,6 +85,12 @@ impl Reader<'_> {
             Self::Disk(root) => entry_on_disk(root, path),
         }
     }
+}
+
+/// Whether a file of `bytes` can be one that `jj` has written. Another host may have put a large one
+/// there, and flushes wait for what is read here.
+const fn is_pointer(bytes: u64) -> bool {
+    bytes <= JJ_POINTER_BYTES_MAX
 }
 
 fn entry_on_disk(root: &Path, path: &str) -> Result<Option<Entry>> {
@@ -102,8 +109,7 @@ fn entry_on_disk(root: &Path, path: &str) -> Result<Option<Entry>> {
     if found.is_dir() {
         return Ok(Some(Entry::Dir));
     }
-    let is_small = usize::try_from(found.len()).is_ok_and(|len| len <= REPO_FILE_BYTES_MAX);
-    if !found.is_file() || !is_small {
+    if !found.is_file() || !is_pointer(found.len()) {
         return Ok(None);
     }
     Ok(Some(Entry::File(fs::read(&at)?)))
