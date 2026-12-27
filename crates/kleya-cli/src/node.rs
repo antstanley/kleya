@@ -17,7 +17,9 @@ use crate::{
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     memory::{SessionEnd, Unsaid},
     missing_nodes, node_revoke,
-    node_secrets::{ask_for_launch, deliver, secrets_for, secrets_named, LaunchSecrets},
+    node_secrets::{
+        ask_for_launch, deliver, or_say_left_out, secrets_for, secrets_named, LaunchSecrets,
+    },
     node_session::{mismatch_allowed, open_session_to_run, open_verified_node_session},
     node_update::{self, UpdateFiles},
     output,
@@ -1111,7 +1113,8 @@ async fn run_node_apply(
     memory: Option<MemorySize>,
     secrets: Option<ForRun<'_>>,
 ) -> Result<SessionEnd> {
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
+    let session = open_verified_node_session(cfg, binding).await;
+    let (mut bus, session_id, mut ctrl) = or_say_left_out(session, secrets.as_ref())?;
     let credentials = deliver(secrets, &mut bus).await?;
     let op_id = random_digest()?;
     let script_payload = script_bytes.map(Payload::from_bytes).transpose()?;
@@ -1205,8 +1208,8 @@ async fn run_node_shell(
 ) -> Result<SessionEnd> {
     terminal_dimensions()?;
     let term = std::env::var("TERM").ok();
-    let session = open_session_to_run(cfg, binding, ignore_readiness).await?;
-    let (mut bus, session_id, mut ctrl) = session;
+    let session = open_session_to_run(cfg, binding, ignore_readiness).await;
+    let (mut bus, session_id, mut ctrl) = or_say_left_out(session, secrets.as_ref())?;
     let credentials = deliver(secrets, &mut bus).await?;
     let op_id = random_digest()?;
     let size = terminal_dimensions()?;
@@ -1255,8 +1258,8 @@ async fn run_node_exec(
         terminal_dimensions()?;
     }
     let zstd = !pty && std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
-    let session = open_session_to_run(cfg, binding, ignore_readiness).await?;
-    let (mut bus, session_id, mut ctrl) = session;
+    let session = open_session_to_run(cfg, binding, ignore_readiness).await;
+    let (mut bus, session_id, mut ctrl) = or_say_left_out(session, secrets.as_ref())?;
     let credentials = deliver(secrets, &mut bus).await?;
     let op_id = random_digest()?;
     let size = pty.then(terminal_dimensions).transpose()?;

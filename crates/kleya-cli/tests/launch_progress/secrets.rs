@@ -276,6 +276,21 @@ async fn a_session_that_ends_while_the_node_starts_leaves_out_what_needed_it() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_whose_node_takes_no_job_any_more_says_how_to_go_on() {
+    let busy = NodeFrame::not_ready("it is busy".into(), false);
+    let lab = Lab::new(Script::new([NodeFrame::ready(), busy]), TAKES_ALL);
+    let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
+    let args = launch_args(&[&flags[..], &["--preset", "npm"]].concat());
+    let (code, screen) = lab.agree(&args, 1).await;
+    assert_eq!(code, 8, "{screen}");
+    let apply = format!("kleya node apply new {} --preset npm", lab.job);
+    for command in [apply.as_str(), "kleya connect new --preset npm"] {
+        assert_eq!(screen.matches(command).count(), 1, "{screen}");
+    }
+    lab.assert_nothing_sent(&screen);
+}
+
 const EXEC: [&str; 7] = ["node", "exec", "new", "--preset", "npm", "--", "true"];
 
 #[tokio::test(flavor = "multi_thread")]

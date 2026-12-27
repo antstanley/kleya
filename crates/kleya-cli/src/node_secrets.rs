@@ -4,7 +4,7 @@ use crate::{
     bus::KleyadBus,
     clap_args::LaunchArgs,
     interrupt::wait_or_cancel,
-    node_session,
+    node_session::{self, NodeSession},
     session::{
         say_how_to_go_on, AtTerminal, Consented, ForRun, Named, Plan, Purpose, Receiver, Terms,
     },
@@ -54,6 +54,18 @@ pub(crate) async fn secrets_for<'a>(
     };
     let consented = plan.ask(&terms, &mut AtTerminal { cancel }).await?;
     ForRun::issue(&consented, handle, binding).map(Some)
+}
+
+/// The session in which `secrets` were to be sent. Without one, a launch says what does the rest.
+pub(crate) fn or_say_left_out(
+    session: Result<NodeSession>,
+    secrets: Option<&ForRun<'_>>,
+) -> Result<NodeSession> {
+    session.inspect_err(|_| {
+        if let Some(secrets) = secrets {
+            secrets.say_left_out();
+        }
+    })
 }
 
 /// Send `secrets`, if there are any, and return what the request has to name.

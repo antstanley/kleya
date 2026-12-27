@@ -189,11 +189,13 @@ impl<'a> ForRun<'a> {
     /// The session is open by then, so a Node of another revision has refused it before.
     pub(crate) async fn deliver(mut self, bus: &mut KleyadBus) -> Result<RunCredentialsId> {
         let go_on = std::mem::take(&mut self.go_on);
-        self.send(bus).await.inspect_err(|_| {
-            if !go_on.is_empty() {
-                say_how_to_go_on(&go_on);
-            }
-        })
+        let sent = self.send(bus).await;
+        sent.inspect_err(|_| say_how_to_go_on(&go_on))
+    }
+
+    /// Say what does the rest, because there is no session in which the program could start.
+    pub(crate) fn say_left_out(&self) {
+        say_how_to_go_on(&self.go_on);
     }
 
     async fn send(self, bus: &mut KleyadBus) -> Result<RunCredentialsId> {
@@ -258,7 +260,11 @@ async fn ask_noded(
 }
 
 /// Say that a new Node goes on although a part of the launch was left out, and what does the rest.
+/// Nothing without `commands`, which only a launch has.
 pub(crate) fn say_how_to_go_on(commands: &[String]) {
+    if commands.is_empty() {
+        return;
+    }
     output::hint("the Node keeps running, and what needed the secrets was left out. To go on:");
     for command in commands {
         output::hint(format_args!("  {command}"));
