@@ -1,6 +1,6 @@
 # Change: Keep a lack of memory inside one session
 
-**Status:** Proposed · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, with additions to core, cli, bootstrap and the error model
+**Status:** Accepted · **Date:** 2026-12-26 · **Owner:** Kleya maintainers · **Target:** nodes, with additions to core, cli, bootstrap and the error model
 
 On a launched Node, `kleya-noded` will put every session into a control group of its own. If memory runs out, the kernel will end a process of a session, and `kleya-noded`, `kleyad`, `kleya-spaced` and the other programs of the Node will go on. All programs together will get 85 % of the memory of the Node, and one session at most 80 % of that, so that a single build that grows without end reaches its own limit and not that of the others. `--memory SIZE` will set another limit for one session, and `memory` in the machine settings for every session. `kleya` will say that memory ran out and which limit was reached, and will exit with the new code `77` if the program then failed. An interactive shell keeps its own status.
 
@@ -53,7 +53,7 @@ A new section after this one:
 >     └── session-<op-ID>
 > ```
 >
-> **How it gets there.** `Delegate=memory` lets the unprivileged `kleya-noded` make groups below its own and set their limits. It needs no `sudo` and no call to systemd. At its start it moves itself into `daemon`, because a group with processes of its own cannot divide memory among its children. A program is started through `kleya-noded` itself, which enters the group of the session and then replaces itself by the program. No process of the session is therefore ever outside the group.
+> **How it gets there.** `Delegate=memory` lets the unprivileged `kleya-noded` make groups below its own and set their limits. It needs no `sudo` and no call to systemd. At its start it moves itself into `daemon`, because a group with processes of its own cannot divide memory among its children. It does so only if the group was delegated to it: the group has the mark of systemd (`user.delegate`), or belongs to the user of `kleya-noded` below one that does not. Write access alone is not enough, because systemd takes back what it has not delegated. A program is started through `kleya-noded` itself, which enters the group of the session and then replaces itself by the program. No process of the session is therefore ever outside the group.
 >
 > **When memory runs out.** The kernel ends one process, the one that uses the most. It does not end the whole session, so an agent whose build lost its linker goes on and can read the error. An agent that itself uses more than each compiler of its build can be the one that is ended. A build in a session of its own rules that out.
 >
@@ -63,26 +63,29 @@ A new section after this one:
 > | The 85 % for all programs of the Node | In all sessions. It takes at least two that use much, because one alone reaches its own limit first. The process that is ended is usually of the session that grew, but can be of another with a larger process. Only limits that together stay below the 85 % rule that out |
 > | The memory of the whole machine | Everywhere, but programs of sessions first |
 >
-> The last row holds because each program starts with an `oom_score_adj` of at least `SESSION_OOM_SCORE_ADJ` (500), and the daemons of Kleya with 0. It also applies where there are no control groups. The 15 % outside of the slice are for the kernel, `kleyad`, `kleya-spaced` and the system. Edits in a Space depend on the two daemons, and a program that writes to the mount can only go on if `kleya-spaced` has memory.
+> The last row holds because each program starts with an `oom_score_adj` of at least `SESSION_OOM_SCORE_ADJ` (500), and the daemons of Kleya with 0. On Linux it also applies where there are no control groups. The 15 % outside of the slice are for the kernel, `kleyad`, `kleya-spaced` and the system. Edits in a Space depend on the two daemons, and a program that writes to the mount can only go on if `kleya-spaced` has memory.
 >
-> **Limits.** Without a setting, a session may use `SESSION_MEMORY_PERCENT` (80) percent of the tightest `memory.max` above it, or of the memory of the machine if there is none. On a launched Node that is 68 % of the memory, and at least 17 % stay for the other sessions. `kleya-noded` computes it when the session starts. `--memory` replaces it for a session, and `memory` in `RemoteMachine` for each session without `--memory`. The size is a whole number with `MiB` or `GiB`, from `SESSION_MEMORY_BYTES_MIN` (64 MiB) to `SESSION_MEMORY_BYTES_MAX` (16 TiB). A limit above the 85 % is accepted, and then only the 85 % count. The page cache counts as memory, but the kernel gives it up before it ends a process.
+> **Limits.** Without a setting, a session may use `SESSION_MEMORY_PERCENT` (80) percent of the tightest `memory.max` above it, or of the memory of the machine if that is less. On a launched Node that is 68 % of the memory, and at least 17 % stay for the other sessions. `kleya-noded` computes it when the session starts. `--memory` replaces it for a session, and `memory` in `RemoteMachine` for each session without `--memory`. The size is a whole number with `MiB` or `GiB`, from `SESSION_MEMORY_BYTES_MIN` (64 MiB) to `SESSION_MEMORY_BYTES_MAX` (16 TiB). A limit above the 85 % is accepted, and then only the 85 % count. The page cache counts as memory, but the kernel gives it up before it ends a process.
 >
 > **Files in memory.** Files in `/tmp` count as memory where that is a `tmpfs`, as on Amazon Linux 2023. Ending a process does not free them, so a session that fills `/tmp` can lose one process after the other. The limit of the session keeps that inside it. The files stay after the session, and then count for all programs together until somebody deletes them.
 >
-> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently.
+> **Without control groups.** macOS, most containers, and Linux hosts whose unit does not have these settings start programs as before, and `kleya-noded` logs the reason once. A request with a limit is refused there with `Invalid`, for example `this Node cannot limit memory: kleya-noded has no control group of its own`, and so is a machine document with `memory`. A limit is never ignored silently. `kleya-noded` opens the streams of a program before it refuses one, because `kleya` waits for them before it reads the answer. If the group of one session cannot be made although others could, a session without `--memory` and `memory` starts without one and `kleya-noded` logs why: a Node on which nothing starts could not be repaired. A request whose operation ID belongs to a session that has not ended is refused.
 >
 > **What the caller is told.** `kleya-noded` reads how many processes of the session the kernel has ended when the program has ended, and sends that in `Finished` as `memory`. `kleya` prints one line on stderr:
 >
 > ```text
 > memory ran out: the kernel ended 1 process of this session, which reached its limit of 8 GiB. The program ended with status 101
 > memory ran out: the kernel ended 1 process of this session, because all programs on the Node together reached 26.1 GiB. The program ended with status 137
+> memory ran out: the kernel ended 1 process of this session, because the machine had no memory left. The program ended with status 137
 > ```
 >
-> The line names a loss in this session only. A session that lost nothing gets none, whoever used up the memory.
+> The line names a loss in this session only. A session that lost nothing gets none, whoever used up the memory. If the command fails with `77`, the line is its error message. If the output of the program ended within a line, `kleya` ends that first. Processes in groups that the programs made below that of the session count as well. If one of those reached a limit that a program had set there, the line says `which reached its limit` without a size.
 >
-> For `kleya node exec`, `kleya node harness` and `kleya node apply`, a status other than `0` becomes `77`. With `0` the program has coped with the loss, and the command exits `0`. A status of `75` stays, because [a lost workspace](../07-error-model.md#exit-code-mapping) needs another answer. For `Apply` this holds for the job as a whole. `kleya connect` prints the line and keeps the status of the shell, which is that of the last command in it.
+> For `kleya node exec`, `kleya node harness` and `kleya node apply`, a status other than `0` becomes `77`. With `0` the program has coped with the loss, and the command exits `0`. A status of `75` stays, because [a lost workspace](../07-error-model.md#exit-code-mapping) needs another answer. For `Apply` this holds for the job as a whole. `kleya connect` and the shell of `kleya launch --connect` print the line and keep the status of the shell, which is that of the last command in it.
 >
-> **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. A stop or restart of `kleya-noded.service` ends everything that is left.
+> A request that fails without a status, for example because the next step of a job names a program that was never built, returns `Failed` as usual (74), and its reason ends with `(the kernel had ended 1 process of this session for lack of memory)`. If the program ended with `0` but some of its output was lost, the command prints the line and returns `Io` (74). If SIGINT ends `kleya` after `Finished` has arrived, for example while the rest of the output is on its way, it prints the line and exits `130`. A long reason is cut so that the note about the loss stays. A controller of another revision, which only `KLEYA_ALLOW_REVISION_MISMATCH=1` admits, gets `Finished` without `memory`: an older one would refuse the frame and lose the status too.
+>
+> **End of a session.** Signals go to the process group, as described above. A program that has left it, such as the server of `tmux` or a build daemon, goes on in the control group and stays under the limit of the session that started it. `kleya-noded` tries to remove the group of a session when that ends, and those that were not empty then whenever another session begins or ends. Groups that the programs made below it go with it, once no program is left in any of them. A stop or restart of `kleya-noded.service` ends everything that is left.
 
 ### `.specs/nodes/specs/03-process-io-and-terminals.md` → Pipe and PTY rules (Add)
 
@@ -177,7 +180,7 @@ Becomes:
 {
   "$defs": {
     "MemorySize": {
-      "description": "From 64MiB to 16TiB. The code checks the range.",
+      "description": "From 64MiB to 16384GiB (16 TiB). The code checks the range.",
       "type": "string",
       "pattern": "^[1-9][0-9]{0,7}(MiB|GiB)$"
     },
@@ -204,8 +207,10 @@ Becomes:
       "properties": {
         "ended": { "type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Processes of the session that the kernel ended." },
         "scope": { "enum": ["session", "node", "machine"] },
-        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine." }
-      }
+        "limit_bytes": { "type": "integer", "minimum": 1, "description": "Absent for machine, or if it is not known or a program set it." }
+      },
+      "if": { "properties": { "scope": { "const": "machine" } } },
+      "then": { "properties": { "limit_bytes": false } }
     },
     "NodeFrameFinished": {
       "$comment": "The variant finished in NodeFrame.oneOf, not a definition of its own.",
@@ -241,7 +246,10 @@ On 2026-12-26 on Amazon Linux 2023 (systemd 252, kernel 6.18), with transient un
 
 ### Pull requests
 
-1. **Interrupt and end of a session.** After the branch `feat/launch-progress`, which changes the same functions. Useful alone and needs no change of the specs apart from the bullet **End without a result**. In `pump_interactive_session` of [`node.rs`](../../crates/kleya-cli/src/node.rs), opening `INPUT` and waiting for `OUTPUT` and `STDERR` do not look at the token, so Ctrl-C has no effect for up to 30 seconds if the Node closes the session right after `Start`. They get the same `select!` as `follow_process`, which also reads the control stream meanwhile, so that an `Invalid` or an end of the stream is seen at once. `run_node_apply` waits for its streams in the same way. *The interrupt is done meanwhile, for every wait of these commands (see [SIGINT handling](../02-cli-surface.md#sigint-handling)). What is left is to read the control stream while waiting for the others.*
+1. **End of a session while its streams open.** Useful alone and needs no change of the specs apart from the bullet **End without a result**. Pull request 102 has done the part about the interrupt, for every wait of these commands (see [SIGINT handling](../02-cli-surface.md#sigint-handling)): `wait_or_cancel` drops the work of the command, and `kleyad` then closes its session. What is left is that nothing reads the control stream while `kleya` opens `INPUT` and waits for `OUTPUT` and `STDERR` in `pump_interactive_session` of [`node.rs`](../../crates/kleya-cli/src/node.rs), or for the streams of a step in `follow_job`. If the Node refuses a program before it opens them, for example because the `cwd` of the machine settings is gone, its `Invalid` is not seen, and the command ends after 30 seconds with an error about the stream.
+   - Both waits get a `select!` with the control stream. `Invalid`, `Failed` and the end of the stream end them at once. A `Finished` that is read early is kept until the streams are there, because `kleyad` announces those over another connection.
+   - The read of a frame can be dropped half way, so one `FrameReader` has to serve these waits and `follow_process`.
+   - The end of the stream becomes the message of **End without a result** wherever a session waits for `Finished`. It is still `io: early eof`.
 2. **A shortage no longer stops everything.** `SESSION_OOM_SCORE_ADJ`, the slice and the three settings of the unit in `append_systemd_units` of [`bootstrap.rs`](../../crates/kleya-node-aws/src/bootstrap.rs), the snapshots, and the control groups without `--memory`. `docs/nodes.md` gets the files for hosts that were set up by hand or launched earlier, because `kleya node update` replaces binaries and not units:
 
    ```ini
@@ -260,9 +268,9 @@ On 2026-12-26 on Amazon Linux 2023 (systemd 252, kernel 6.18), with transient un
 3. **Say it.** `MemoryShortage` in `Finished`, the line on stderr and `77`.
 4. **`--memory` and `memory`.**
 
-- A new `crates/node-daemon/src/groups.rs` finds the own group from `/proc/self/cgroup`, moves `kleya-noded`, and makes, reads and removes the groups of sessions. If any step at the start fails, there are no groups for as long as the daemon runs, and the reason is kept for refusals.
+- A new `crates/node-daemon/src/groups.rs` finds the own group from `/proc/self/cgroup`, moves `kleya-noded`, and makes, reads and removes the groups of sessions. If any step at the start fails, `kleya-noded` goes back to where it was, there are no groups for as long as the daemon runs, and the reason is kept for refusals. Two cases need more than an error of the kernel, because writing works there: root in a unit without `Delegate=`, and a unit of the user's own service manager.
 - `unsafe_code` is forbidden, so neither `pre_exec` nor `clone3` can be used, and moving a program after its start could miss what it has started by then. The helper is a hidden subcommand, `kleya-noded enter --group <path> --report <file> -- <argv>`, which writes `0` to `cgroup.procs`, raises `oom_score_adj`, and calls `CommandExt::exec`. It is started as `/proc/self/exe`, which still works after an update has replaced the file. `spawn_piped`, `spawn_pty` and `terminal::launch` put it in front of the argv. Without groups it is used on Linux for `oom_score_adj` alone.
-- If `exec` fails, the helper writes the error kind to the empty file that `--report` names in the state directory, so that `program not found` and `program is not executable` stay as they are.
+- If `exec` fails, the helper writes the error kind to the empty file that `--report` names in the state directory, so that `program not found` and `program is not executable` stay as they are. In PTY mode, which had one message for every reason, they are new. The file is only a help: if the disk is full, the program starts without it, and the helper writes the error to stderr and ends with 127 or 126 like a shell. The helper is given to `run_node_daemon` as an option, because `/proc/self/exe` is another program in tests that run the daemon in their own process.
 - The size is a type `MemorySize` in `kleya-core::remote`, parsed once for the option, the document and the frame.
 - Constants in `limits.rs` of `kleya-core`: `NODE_PROGRAMS_MEMORY_PERCENT`, `SESSION_MEMORY_PERCENT`, `SESSION_MEMORY_BYTES_MIN`, `SESSION_MEMORY_BYTES_MAX`, `SESSION_OOM_SCORE_ADJ`. Compile-time assertions: both percentages are from 50 to 95, the minimum is below the maximum, and the score is from 1 to 1,000.
 
@@ -275,7 +283,7 @@ On 2026-12-26 on Amazon Linux 2023 (systemd 252, kernel 6.18), with transient un
 - `oom_score_adj` of a program is 500, that of the daemon is unchanged, and one of a daemon with 700 stays 700.
 - Without groups: a program runs, `--memory` is `2` with the reason and starts nothing, and so is `node configure` with `memory`.
 - `program not found`, `program is not executable`, exit status, signals, PTY size and arguments through the helper, with the helper's file replaced meanwhile.
-- `kleya` against a fake Node: `memory` with status 0, 1, 75 and 137 gives 0, 77, 75 and 77, and for `kleya connect` 0, 1, 75 and 137; `ended` 0 and an unknown `scope` are an invalid frame (`74`); a Node that closes the session after `Start` ends the command at once, and Ctrl-C while the Node opens no stream does so within a second.
+- `kleya` against a fake Node: `memory` with status 0, 1, 75 and 137 gives 0, 77, 75 and 77, and for `kleya connect` 0, 1, 75 and 137; `ended` 0 and an unknown `scope` are an invalid frame (`74`); Ctrl-C after `Finished` with `memory` gives 130 and the line, once and on a restored terminal. For pull request 1: a Node that refuses a program or closes the session after `Start` ends the command at once. Ctrl-C while the Node opens no stream is covered by `node_interrupt` since pull request 102.
 - `docs/e2e-aws.md`: on a launched Node, a session with `--memory 256MiB` that uses more, beside `kleya connect`.
 
 ---
@@ -286,8 +294,8 @@ On 2026-12-26 on Amazon Linux 2023 (systemd 252, kernel 6.18), with transient un
 2. Fold the Type changes into both schemas. The two definitions with a `$comment` become variants.
 3. Set the status here to `Merged`, move this file to `merged/`, adjust its links, and update `.specs/README.md`.
 
-- **Order.** Pull request 1 comes after `feat/launch-progress`. The others are independent of the other change specs. `Finished`, `RemoteMachine` and the helper are the base of [agents that go on without the caller](2026-12-26-node_agent_jobs.md).
-- **Other change specs.** [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds `credentials` to the same requests and the section "Environment of programs" after the same heading. [Library](2026-12-26-node_library.md) adds `library_env` to `run`. [Say what a launch waits for](2026-12-26-launch_progress.md) changes other bullets of the same pages. Whichever is merged second keeps both.
+- **Order.** The pull requests are independent of each other and of the other change specs. `Finished`, `RemoteMachine` and the helper are the base of [agents that go on without the caller](2026-12-26-node_agent_jobs.md).
+- **Other change specs.** [Start an agent on a Node in one step](2026-12-26-node_agents.md) adds `credentials` to the same requests and the section "Environment of programs" after the same heading. [Library](2026-12-26-node_library.md) adds `library_env` to `run`. [Say what a launch waits for](2026-12-26-launch_progress.md) has changed other bullets of the same pages and added `ignore_readiness` to `Start`, beside `memory` in its request. Whichever is merged second keeps both.
 - **Containers of AWS.** The Nodes on Fargate and MicroVMs of [More AWS compute backends](2026-12-26-aws_compute_backends.md) have no systemd, so they behave as described under "Without control groups". The supervisor in `kleyad` restarts `kleya-noded` if it ends and does not stop the others, so it needs no counterpart to `OOMPolicy`.
 
 ---
