@@ -15,7 +15,7 @@ const GO_ON: &str =
     "the Node keeps running, and nothing after this step was done. To go on, run again:";
 
 /// Write the Library `team` below `home`.
-fn write_library(home: &std::path::Path, manifest: &str) {
+pub fn write_library(home: &std::path::Path, manifest: &str) {
     let root = home.join(".config/kleya/libraries/team");
     fs::create_dir_all(&root).unwrap();
     let text = format!("version = 1\nname = \"team\"\nharnesses = [\"codex\"]\n{manifest}");
@@ -25,7 +25,7 @@ fn write_library(home: &std::path::Path, manifest: &str) {
     }
 }
 
-const SERVER: &str =
+pub const SERVER: &str =
     "[mcp.local]\ncommand = \"serve\"\nenv = { A_KEY = { credential = \"docs\" } }\n";
 
 fn report(digest: Option<&Blake3Digest>, outcome: &str) -> serde_json::Value {
@@ -36,13 +36,13 @@ fn report(digest: Option<&Blake3Digest>, outcome: &str) -> serde_json::Value {
     })
 }
 
-fn frame(report: serde_json::Value) -> Option<NodeFrame> {
+fn frame(report: serde_json::Value) -> NodeFrame {
     let report = serde_json::from_value(report).unwrap();
-    Some(NodeFrame::Library { report })
+    NodeFrame::Library { report }
 }
 
-fn takes_it(digest: &Blake3Digest) -> Option<NodeFrame> {
-    frame(report(Some(digest), "changed"))
+pub fn takes_it(digest: &Blake3Digest) -> Option<NodeFrame> {
+    Some(frame(report(Some(digest), "changed")))
 }
 
 pub fn refuses_it(_: &Blake3Digest) -> Option<NodeFrame> {
@@ -50,11 +50,11 @@ pub fn refuses_it(_: &Blake3Digest) -> Option<NodeFrame> {
     let item = ".codex/config.toml#mcp_servers.local";
     report["items"] = json!([{"item": item, "state": "conflict", "cause": "exists"}]);
     report["items_total"] = 3.into();
-    frame(report)
+    Some(frame(report))
 }
 
 /// An operator with the Library `team`, a job, machine settings, and the scripted Node.
-pub struct Desk {
+struct Desk {
     host: Host,
     script: Arc<Mutex<Script>>,
     job: String,
@@ -197,7 +197,7 @@ async fn a_library_comes_after_the_machine_settings_and_before_the_job() {
         let mut report = report(Some(digest), "changed");
         report["missing_commands"] = json!(["local"]);
         report["credentials_needed"] = json!(["KLEYA_MCP_LOCAL__A_KEY"]);
-        frame(report)
+        Some(frame(report))
     });
     let work = ["--machine", &desk.machine, "--remote-job", &desk.job];
     let run = desk
@@ -335,7 +335,7 @@ async fn a_node_that_refuses_the_library_stays_and_the_rest_is_named() {
             reason: "no space left".into(),
         })
     };
-    let lies: fn(&Blake3Digest) -> _ = |_| frame(report(None, "changed"));
+    let lies: fn(&Blake3Digest) -> _ = |_| Some(frame(report(None, "changed")));
     for (says, code, reason) in [
         (
             refuses_it as fn(&Blake3Digest) -> _,
