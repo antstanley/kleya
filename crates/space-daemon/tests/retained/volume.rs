@@ -7,7 +7,7 @@
 //! ```
 
 use super::{
-    moves::{begun, follow, move_to, with_large_store},
+    moves::{copying, follow, move_to, with_store, HeldCopy},
     places::{chosen, disk, invalid},
     *,
 };
@@ -147,8 +147,10 @@ async fn a_volume_that_vanishes_during_a_move_leaves_the_old_store() {
     let volume = Volume::new(&dir);
     let to = volume.at.join("kleya");
     fs::create_dir(&to).unwrap();
-    let (t, daemon) = with_large_store(0x92, &node).await;
+    let (t, daemon) = with_store(0x92, &node).await;
     let request = move_to(Some(&to), false);
+    let held = HeldCopy::new(&node);
+    copying(daemon.control_socket(), &to).await;
     let failed = async {
         loop {
             match send(&daemon, &request).await {
@@ -161,8 +163,8 @@ async fn a_volume_that_vanishes_during_a_move_leaves_the_old_store() {
         }
     };
     let ((code, reason), ()) = tokio::join!(failed, async {
-        begun(daemon.control_socket()).await;
         tokio::task::block_in_place(|| volume.pull_out());
+        drop(held);
     });
     assert_eq!(code, SpaceIpcErrorCode::Io, "{reason}");
     let below = fs::read_dir(&volume.at).unwrap().count();

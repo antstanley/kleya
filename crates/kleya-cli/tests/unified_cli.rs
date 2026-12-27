@@ -757,6 +757,7 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(10), "{stderr}");
+    assert!(!stderr.contains("pass --yes"), "it was given: {stderr}");
     assert!(
         stderr.contains("the Node may be gone all the same") && stderr.contains("kleya list"),
         "{stderr}"
@@ -804,7 +805,7 @@ fn a_plugin_that_cannot_read_the_request_is_said_to_be_of_another_version() {
     assert!(!stderr.contains("provider update"), "{stderr}");
 }
 
-/// The units of a Node whose `kleyad` may change none of them.
+/// The units of a Node whose daemons run already, so its `kleyad` may change none of them.
 struct NoUnits;
 
 #[async_trait::async_trait]
@@ -813,7 +814,7 @@ impl kleya_daemon::supervision::UnitController for NoUnits {
         Err(std::io::Error::other("no unit may be restarted").into())
     }
     async fn is_running(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<bool> {
-        Ok(false)
+        Ok(true)
     }
     async fn enable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
         Err(std::io::Error::other("no unit may be enabled").into())
