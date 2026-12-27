@@ -804,7 +804,7 @@ fn a_plugin_that_cannot_read_the_request_is_said_to_be_of_another_version() {
     assert!(!stderr.contains("provider update"), "{stderr}");
 }
 
-/// The units of a Node whose `kleyad` may change none of them.
+/// The units of a Node whose daemons run already, so its `kleyad` may change none of them.
 struct NoUnits;
 
 #[async_trait::async_trait]
@@ -813,7 +813,7 @@ impl kleya_daemon::supervision::UnitController for NoUnits {
         Err(std::io::Error::other("no unit may be restarted").into())
     }
     async fn is_running(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<bool> {
-        Ok(false)
+        Ok(true)
     }
     async fn enable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
         Err(std::io::Error::other("no unit may be enabled").into())
