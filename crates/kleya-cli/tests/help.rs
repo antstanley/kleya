@@ -44,6 +44,7 @@ fn complete_tree_before_setup() {
             "cap",
             "launch",
             "list",
+            "status",
             "connect",
             "terminate",
             "node",
