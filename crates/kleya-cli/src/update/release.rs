@@ -5,11 +5,11 @@
 //! refused. An artifact is accepted only if its BLAKE3 digest is the one the
 //! release publishes in `blake3.sum`. A release without that file is refused:
 //! nothing falls back to another digest or to no check.
-use kleya_core::{Blake3Digest, Error, Result};
+use kleya_core::{limits::RELEASE_SUMS_BYTES_MAX, Blake3Digest, Error, Result};
 use semver::Version;
 use serde::Deserialize;
 use std::{
-    io::Write as _,
+    io::{self, Write as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -20,6 +20,8 @@ pub const REPOSITORY: &str = "antstanley/kleya";
 pub const ENDPOINT: &str = "KLEYA_UPDATE_API_URL";
 /// The release asset that lists the BLAKE3 digest of every other asset.
 pub const SUMS: &str = "blake3.sum";
+/// The release asset that lists the SHA-256 digest of every other asset, for `sha256sum`.
+pub const SHA256_SUMS: &str = "SHA256SUMS";
 /// The targets a release is built for, as `dist` is configured. Intel
 /// macOS is not one: a `kleya` built for it from source cannot update.
 pub const TARGETS: [&str; 3] = [
@@ -57,7 +59,6 @@ pub const RELEASE_BINARIES: [ReleaseBinary; 6] = [
 pub const KLEYA: &str = "kleya";
 const API: &str = "https://api.github.com";
 const JSON_MAX: u64 = 4 * 1024 * 1024;
-const SUMS_MAX: u64 = 64 * 1024;
 /// No artifact is anywhere near this. A larger one is not downloaded.
 pub const ARTIFACT_MAX: u64 = 256 * 1024 * 1024;
 const REDIRECTS: usize = 5;
@@ -243,7 +244,7 @@ pub fn newest<'a>(all: &'a [Release], current: &Version, pre: bool) -> Option<&'
         .max_by(|a, b| a.version.cmp(&b.version))
 }
 
-/// The digest `blake3.sum` gives for one file, in the form `b3sum` writes:
+/// The digest that `blake3.sum` or `SHA256SUMS` gives for one file, in the form both tools write:
 /// 64 hexadecimal digits, then the name after two spaces or a space and `*`.
 #[must_use]
 pub fn listed(sums: &str, name: &str) -> Option<String> {
@@ -342,7 +343,8 @@ impl Source {
             .map_err(|e| transport(&e))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(failed(format!("{what} was not found")));
+            let reason = format!("{what} was not found");
+            return Err(Error::Io(io::Error::new(io::ErrorKind::NotFound, reason)));
         }
         if !status.is_success() {
             return Err(failed(format!(
@@ -409,13 +411,23 @@ impl Source {
 
     /// Fetch and return the full `blake3.sum` text for this release.
     pub async fn fetch_sums(&self, release: &Release) -> Result<String> {
-        let tag = &release.tag;
-        let sums = release.sums()?;
-        let what = format!("{SUMS} of release {tag}");
-        let body = self
-            .get(&sums.url, "application/octet-stream", &what, SUMS_MAX)
-            .await?;
-        String::from_utf8(body).map_err(|_| failed(format!("{what} is not text")))
+        self.fetch_list(release, release.sums()?).await
+    }
+
+    /// Fetch and return the full `SHA256SUMS` text for this release.
+    pub async fn fetch_sha256_sums(&self, release: &Release) -> Result<String> {
+        let sums = release.asset(SHA256_SUMS).ok_or_else(|| {
+            let tag = &release.tag;
+            failed(format!("release {tag} publishes no {SHA256_SUMS}"))
+        })?;
+        self.fetch_list(release, sums).await
+    }
+
+    async fn fetch_list(&self, release: &Release, list: &Asset) -> Result<String> {
+        let what = format!("{} of release {}", list.name, release.tag);
+        let accept = "application/octet-stream";
+        let body = self.get(&list.url, accept, &what, RELEASE_SUMS_BYTES_MAX);
+        String::from_utf8(body.await?).map_err(|_| failed(format!("{what} is not text")))
     }
 
     /// Download an archive of `release` into `dir` and keep it only if its

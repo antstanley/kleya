@@ -5,7 +5,7 @@ use crate::{
     bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
-        resolve_runtime_paths, KleyadBus,
+        resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
     cap::map_core_error,
     clap_args::{
@@ -308,6 +308,9 @@ pub async fn run_launch(
     let name = args.name.clone().unwrap_or_else(generate_node_name);
     let nonce = random_digest()?;
 
+    let release_artifacts = update::first_boot::release_artifacts(&provider, &pcfg, LOCAL_REVISION);
+    let release_artifacts = wait_or_cancel(&name, cancel, release_artifacts).await?;
+
     let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
     let controller = launch_controller(cfg, args.dry_run, waits);
     let controller = wait_or_cancel(&name, cancel, controller).await?;
@@ -342,6 +345,7 @@ pub async fn run_launch(
         }),
         disk_gib: args.disk,
         enabled_capabilities,
+        release_artifacts,
         dry_run: args.dry_run,
         provider_config: pcfg.clone(),
     };

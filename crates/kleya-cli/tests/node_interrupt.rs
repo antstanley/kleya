@@ -1,7 +1,7 @@
 //! Ctrl-C while a command waits for a Node, against a scripted local `kleyad` with a Node behind
 //! it. The two fall silent at one step after another, so that each wait of a command is met.
 
-#![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
 use kleya_core::{remote::Enrollment, AlpnName, Blake3Digest, IrohEndpointId, PluginName};
@@ -28,12 +28,14 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::UnixStream,
+    net::{TcpListener, UnixStream},
     process::{Child, Command},
     sync::Notify,
 };
 
 const NODE: &str = "box-1";
+/// With binaries for every architecture, a launch does not look for the release of `kleya`.
+const MOCK_ARTIFACTS: &str = "[providers.mock]\nartifacts = { arm64 = {}, x86_64 = {} }\n";
 const SESSION: &str = "s1";
 /// Less than the limits of 15 and 30 seconds after which a command gives up by itself, and far
 /// more than an interrupted command needs, also on a slow machine.
@@ -78,7 +80,7 @@ impl User {
             fs::set_permissions(user.path(dir), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let config = format!(
-            "[capabilities]\nbin_dir = \"{}\"\n",
+            "{MOCK_ARTIFACTS}[capabilities]\nbin_dir = \"{}\"\n",
             user.path("bin").display()
         );
         fs::write(user.path("config.toml"), config).unwrap();
@@ -512,6 +514,35 @@ async fn an_interrupt_ends_a_launch_wherever_it_waits() {
             return;
         }
     }
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_the_look_for_the_release_before_anything_is_launched() {
+    // A build with uncommitted changes has no release, so it does not look for one.
+    if !LOCAL_REVISION.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let user = User::new();
+    let config = fs::read_to_string(user.path("config.toml")).unwrap();
+    let config = config.strip_prefix(MOCK_ARTIFACTS).unwrap();
+    fs::write(user.path("config.toml"), config).unwrap();
+    let provider = user.path("bin/kleya-node-mock");
+    fs::write(&provider, "#!/bin/sh\n: > started\n").unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("https://{}", server.local_addr().unwrap());
+    let mut launch = user.kleya(&["--provider", "mock", "launch", "--name", NODE]);
+    let child = launch.env("KLEYA_UPDATE_API_URL", api).spawn().unwrap();
+    // The server says nothing.
+    let asked = tokio::time::timeout(LIMIT, server.accept()).await;
+    let _silent = asked.expect("does not ask for the release").unwrap();
+    interrupt(&child);
+    let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+    let ended = ended.expect("goes on").unwrap();
+    let said = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(130), "{said}");
+    assert!(said.contains("cancelled: box-1"), "{said}");
+    assert!(!user.path("started").exists(), "the provider was started");
 }
 
 #[tokio::test]

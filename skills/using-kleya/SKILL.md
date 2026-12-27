@@ -59,7 +59,7 @@ kleya launch --name worker \
 ```
 
 - stdout has `ready: id=... name=...` only when the Node is ready. `running: ...` (with `--no-wait-bootstrap` or `--enrollment fingerprint`) says nothing about its bootstrap. stderr says what the launch waits for.
-- Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN`, `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and pinned `kleya-enroll-aws`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
+- Default enrollment is `--enrollment secret` (requires `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`). Use `--enrollment fingerprint` when KMS/IAM is not configured.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
   kleya node enroll studio --endpoint <64-HEX> --fingerprint <64-HEX> --node-kind macos
@@ -260,18 +260,15 @@ market = "spot"
 spot_type = "one-time"
 ami_alias = "amazon-linux-2023-arm64"
 install_ghostty_terminfo = true
-
-[providers.aws.artifacts.arm64]
-kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
-kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 ```
+
+A launched Node downloads the binaries of the same release as `kleya`, and `kleya` finds their digests itself: do not add `[providers.aws.artifacts]` or copy digests. Only a `kleya` built from source needs that table, with Linux binaries of the same commit. Without it, `kleya launch` exits `2` and says "development build". A table left from an earlier version should be removed, because it makes Nodes start with old binaries.
 
 Use `kleya config show` and `kleya config path` to inspect effective settings. Never put secrets in `config.toml`.
 
 ### Picking AWS instance types
 
-AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"` and pin `[providers.aws.artifacts.x86_64]`):
+AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Graviton types unless x86 is needed (when switching to x86, set `ami_alias = "amazon-linux-2023-x86_64"`):
 - Light editing / cheap: `t4g.medium` or `t4g.large`
 - General-purpose dev: `m7g.xlarge` or `m8g.xlarge` (default)
 - CPU-heavy builds/tests: `c7g.2xlarge`, `c7g.4xlarge`, or `c7g.8xlarge`
@@ -319,7 +316,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | The instance was started and may still run. Check `kleya list` before launching another |
-| `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, verify pinned artifact URLs/SHA-256 and outbound access, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
+| `8` | The Node is not ready: its bootstrap runs, has failed, or took longer than 15 minutes. stderr has the reason | `cloud-init is running`: wait and repeat. `cloud-init failed`: waiting does not help; read the log with `kleya node exec <handle> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`, check that the Node can reach `https://dl.kleya.dev`, and the URLs and SHA-256 in `[providers.aws.artifacts]` if the config has any, and report the cause. The Node keeps running and costs money: ask the user before `kleya terminate`. Use `--ignore-readiness` only to examine a Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
 | `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update`, `kleya node enroll` or `kleya cap enable --node` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error. If it says that a Node may have been started, was not terminated or still runs, tell the user and check `kleya list`: it costs money. `kleya list` does not show an instance for which stderr gives an `aws ec2 terminate-instances` command; ask before you run that |
