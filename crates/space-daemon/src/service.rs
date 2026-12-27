@@ -205,8 +205,8 @@ pub struct DaemonOptions {
     /// Check leases only when [`SpaceDaemon::heartbeat`] is called (used by integration tests that
     /// decide on the order of all requests).
     pub heartbeats_on_request: bool,
-    /// Whether workspaces are flushed, and a local copy is copied in and kept in step, without being
-    /// asked to. A test that decides about each flush itself turns this off, and calls
+    /// Whether workspaces are flushed, and a local copy is copied in and kept in step, without
+    /// being asked to. A test that decides about each flush itself turns this off, and calls
     /// [`SpaceDaemon::tend_local_copy`].
     pub flushes_in_background: bool,
     /// Whether shared data and contributions of other hosts are looked for without being asked to,

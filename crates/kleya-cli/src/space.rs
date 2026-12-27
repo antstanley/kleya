@@ -113,40 +113,14 @@ pub async fn run_space(
             lease_mode,
             site,
         } => {
-            let space_cfg = load_space_config(&name)?;
-            let mp = match mountpoint {
-                Some(p) => p,
-                None => default_mountpoint(&space_cfg.space_name)?,
-            };
-            let ws_name = ws.as_deref().map(parse_ws_name).transpose()?;
-            // A host that gives up a mount may not be able to tell for long that it lost a lease.
-            let usual = if copy {
-                LeaseModeArg::Strict
-            } else {
-                LeaseModeArg::Optimistic
-            };
-            let mode = map_lease_mode(lease_mode.unwrap_or(usual));
-            let form = Form {
-                mountpoint: &mp,
+            let options = MountOptions {
+                mountpoint,
+                ws,
                 copy,
+                lease_mode,
+                site,
             };
-            let mounted = mount_local_space(cfg, &name, form, ws_name, mode, site, cancel);
-            if mounted.await? == Followed::Interrupted {
-                return Ok(INTERRUPTED);
-            }
-            let done = if copy {
-                "copied space"
-            } else {
-                "mounted space"
-            };
-            let preposition = if copy { "to" } else { "at" };
-            output::line(format_args!(
-                "{done} '{}' {preposition} {}",
-                space_cfg.space_name,
-                mp.display()
-            ))?;
-            status::warn_of_ended_mounts(&space_cfg.space_name).await;
-            Ok(0)
+            run_mount(cfg, &name, options, cancel).await
         }
         SpaceCommand::Unmount {
             name,
@@ -283,6 +257,41 @@ pub async fn run_space(
             }
         },
     }
+}
+
+/// Options of `kleya space mount`.
+struct MountOptions {
+    mountpoint: Option<PathBuf>,
+    ws: Option<String>,
+    /// Copy the workspace in `ws` instead.
+    copy: bool,
+    lease_mode: Option<LeaseModeArg>,
+    site: Option<SiteLabel>,
+}
+
+/// Dispatch `kleya space mount NAME`.
+async fn run_mount(
+    cfg: &ParsedConfig,
+    name: &str,
+    options: MountOptions,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let space = load_space_config(name)?.space_name;
+    let mountpoint = match &options.mountpoint {
+        Some(mountpoint) => mountpoint.clone(),
+        None => default_mountpoint(&space)?,
+    };
+    if mount_local_space(cfg, name, &mountpoint, &options, cancel).await? == Followed::Interrupted {
+        return Ok(INTERRUPTED);
+    }
+    let done = if options.copy {
+        format!("copied space '{space}' to {}", mountpoint.display())
+    } else {
+        format!("mounted space '{space}' at {}", mountpoint.display())
+    };
+    output::line(done)?;
+    status::warn_of_ended_mounts(&space).await;
+    Ok(0)
 }
 
 async fn run_verify_commit(
@@ -663,49 +672,42 @@ fn local_site(flag: Option<SiteLabel>, config: &SpaceConfig) -> Option<SiteLabel
     flag.or_else(configured)
 }
 
-/// How this host gets the files of a Space, and where.
-#[derive(Clone, Copy)]
-struct Form<'a> {
-    mountpoint: &'a Path,
-    copy: bool,
-}
-
-/// Mount a Space on this host, or copy a workspace of it, for which `kleya-spaced` is started if it does not run.
+/// Mount a Space on this host, or copy a workspace of it. `kleya-spaced` is started if it does not
+/// run.
 async fn mount_local_space(
     cfg: &ParsedConfig,
     name: &str,
-    form: Form<'_>,
-    workspace: Option<WorkspaceName>,
-    lease_mode: LeaseMode,
-    site: Option<SiteLabel>,
+    mountpoint: &Path,
+    asked: &MountOptions,
     cancel: &CancellationToken,
 ) -> Result<Followed> {
+    let workspace = asked.ws.as_deref().map(parse_ws_name).transpose()?;
     let mut owner = Owner::open(cfg, name)?;
     // The daemon has another working directory. It creates the mountpoint itself, because only it
     // can tell whether an earlier mount there still has a server.
-    let mountpoint = std::path::absolute(form.mountpoint)?;
-    let scope = match (form.copy, workspace.clone()) {
-        (true, Some(workspace)) => Scope::of_copy(workspace),
-        (_, workspace) => Scope::of_owner(workspace),
+    let mountpoint = std::path::absolute(mountpoint)?;
+    let (scope, usual_mode) = match workspace.clone().filter(|_| asked.copy) {
+        Some(workspace) => (Scope::of_copy(workspace), LeaseMode::Strict),
+        None => (Scope::of_owner(workspace.clone()), LeaseMode::Optimistic),
     };
     let options = AttachOptions {
         mountpoint: Some(mountpoint.display().to_string()),
         headless: false,
-        copy: form.copy,
+        copy: asked.copy,
         scope,
-        lease_mode: Some(lease_mode),
+        lease_mode: Some(asked.lease_mode.map_or(usual_mode, map_lease_mode)),
         grant_ttl_hours: GRANT_TTL_HOURS,
-        site: local_site(site, &owner.config),
+        site: local_site(asked.site.clone(), &owner.config),
     };
     attach_space(cfg, &mut owner, AttachHost::Local, &options, cancel).await?;
-    let asked = Asked {
+    let copied = Asked {
         cfg,
         host: AttachHost::Local,
         space: &owner.config.space_name,
         cancel,
     };
-    match workspace.filter(|_| form.copy) {
-        Some(workspace) => asked.follow(&workspace).await,
+    match workspace.filter(|_| asked.copy) {
+        Some(workspace) => copied.follow(&workspace).await,
         None => Ok(Followed::There),
     }
 }

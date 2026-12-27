@@ -98,12 +98,7 @@ fn print_kept(space: &SpaceName, space_id: SpaceId, kept: &KeptHere, json: bool)
         }))?;
         return Ok(0);
     }
-    let store = flushed.map_or_else(String::new, |flushed| {
-        format!(
-            " store=retained unflushed_edits={}",
-            unflushed_edits(flushed)
-        )
-    });
+    let store = store_note(flushed.is_some(), flushed);
     output::line(format_args!(
         "space={space} id={space_id} mounted=false mountpoint=- peers=0 leased=0{store}"
     ))?;
@@ -132,6 +127,18 @@ fn grant_line(grant: &SpaceGrant) -> String {
         grant.role.as_str(),
         utc(grant.expires_at)
     )
+}
+
+/// What the first line says of a retained store, whose record may be unreadable.
+fn store_note(is_retained: bool, flushed: Option<bool>) -> String {
+    match flushed {
+        _ if !is_retained => String::new(),
+        Some(flushed) => format!(
+            " store=retained unflushed_edits={}",
+            unflushed_edits(flushed)
+        ),
+        None => " store=retained".to_owned(),
+    }
 }
 
 fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Result<i32> {
@@ -182,14 +189,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         }))?;
         return Ok(0);
     }
-    let store = match flushed {
-        _ if !store_retained => String::new(),
-        Some(flushed) => format!(
-            " store=retained unflushed_edits={}",
-            unflushed_edits(flushed)
-        ),
-        None => " store=retained".to_owned(),
-    };
+    let store = store_note(store_retained, flushed);
     output::line(format_args!(
         "space={space_name} id={space_id} mounted={mounted} mountpoint={} peers={online_peers} \
          leased={}{store}",
