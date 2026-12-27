@@ -45,6 +45,48 @@ pub enum LibraryItemState {
     Conflict,
 }
 
+/// Why an item is in conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LibraryCause {
+    /// It exists, and Kleya did not write it.
+    Exists,
+    /// The path leads through a symlink, or to something that is no regular file.
+    Path,
+    /// The file belongs to another user.
+    Owner,
+    /// The configuration file cannot be parsed or has duplicate keys.
+    Syntax,
+    /// The configuration file cannot be written back without changing its layout.
+    Layout,
+    /// The configuration file has something other than a table where the servers belong.
+    Shape,
+    /// The configuration file is too large, or would become so.
+    Size,
+    /// Two configuration files exist of which the harness should have one.
+    Ambiguous,
+    /// The machine settings manage the file or move the directory of the harness.
+    Machine,
+}
+
+impl LibraryCause {
+    /// What a person can do something about.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Exists => "exists already and was not written by Kleya",
+            Self::Path => "leads through a symlink or is no regular file",
+            Self::Owner => "belongs to another user",
+            Self::Syntax => "cannot be parsed or has duplicate keys",
+            Self::Layout => "has mixed line endings or scattered dotted keys",
+            Self::Shape => "has something other than a table where the servers belong",
+            Self::Size => "is larger than 1 MiB, or would become so",
+            Self::Ambiguous => "exists beside another configuration file of the harness",
+            Self::Machine => "is set by the machine settings of the Node",
+        }
+    }
+}
+
 /// The directory of a skill, or an entry of a configuration file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +95,9 @@ pub struct LibraryItem {
     pub item: String,
     /// Its state.
     pub state: LibraryItemState,
+    /// Why it is in conflict. Only a conflict has a cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<LibraryCause>,
 }
 
 /// Answer to a request about the Library of a Node.
@@ -102,6 +147,7 @@ impl LibraryReport {
         let valid = |item: &LibraryItem| {
             (1..=LIBRARY_REPORT_ITEM_BYTES_MAX).contains(&item.item.len())
                 && item.item.bytes().all(|b| matches!(b, b' '..=b'~'))
+                && item.cause.is_some() == (item.state == LibraryItemState::Conflict)
         };
         if !self.items.iter().all(valid) {
             return Err(config_invalid("an item in the Library report is invalid"));
@@ -118,6 +164,7 @@ mod tests {
         let item = LibraryItem {
             item: "a".repeat(length),
             state: LibraryItemState::Create,
+            cause: None,
         };
         LibraryReport {
             name: Some(LibraryName::new("team").unwrap()),
@@ -166,7 +213,11 @@ mod tests {
         nameless.name = None;
         let mut hidden = report(1, 1);
         hidden.items[0].item = "a\u{1b}[2J".into();
-        for bad in [more, nameless, hidden] {
+        let mut causeless = report(1, 1);
+        causeless.items[0].state = LibraryItemState::Conflict;
+        let mut caused = report(1, 1);
+        caused.items[0].cause = Some(LibraryCause::Exists);
+        for bad in [more, nameless, hidden, causeless, caused] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         let json = serde_json::to_value(report(1, 1)).unwrap();
