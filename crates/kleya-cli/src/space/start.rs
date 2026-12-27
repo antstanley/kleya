@@ -166,8 +166,7 @@ impl Started {
         let read = timeout(SPACED_REASON_TIMEOUT, &mut self.stderr).await;
         let written = read.ok().and_then(std::result::Result::ok);
         let written = written.unwrap_or_default();
-        let reason = reason_in(&String::from_utf8_lossy(&written))
-            .unwrap_or_else(|| format!("it ended without a reason ({status})"));
+        let reason = reason_in(&String::from_utf8_lossy(&written), status);
         Ok(Some(Ended { status, reason }))
     }
 }
@@ -214,14 +213,18 @@ async fn last_bytes(mut stream: impl AsyncRead + Unpin) -> Vec<u8> {
 }
 
 /// The line that says why the daemon has ended. Without one, for example if the system could not
-/// run the program, it is the first line that says anything.
-fn reason_in(stderr: &str) -> Option<String> {
+/// run the program, it is the first line that says anything, with the `status`, because that line
+/// can be one of the log.
+fn reason_in(stderr: &str, status: ExitStatus) -> String {
     let lines = || stderr.lines().map(str::trim);
     let mut own = lines().filter_map(|line| line.strip_prefix(REASON_PREFIX));
-    let reason = own
-        .next_back()
-        .or_else(|| lines().find(|line| !line.is_empty()));
-    reason.map(str::to_owned)
+    if let Some(reason) = own.next_back() {
+        return reason.to_owned();
+    }
+    match lines().find(|line| !line.is_empty()) {
+        Some(line) => format!("{line} ({status})"),
+        None => format!("it ended without a reason ({status})"),
+    }
 }
 
 #[cfg(test)]
@@ -280,18 +283,16 @@ mod tests {
     #[test]
     fn the_reason_is_the_last_line_of_the_daemon_itself() {
         for (stderr, reason) in [
-            ("", None),
-            ("\n \n", None),
-            (
-                "INFO a\nkleya-spaced: one\nkleya-spaced: two\n",
-                Some("two"),
-            ),
+            ("", "it ended without a reason (signal: 9 (SIGKILL))"),
+            ("\n \n", "it ended without a reason (signal: 9 (SIGKILL))"),
+            ("INFO a\nkleya-spaced: one\nkleya-spaced: two\n", "two"),
             (
                 "\ndyld: no library\n  Referenced from: x\n",
-                Some("dyld: no library"),
+                "dyld: no library (signal: 9 (SIGKILL))",
             ),
         ] {
-            assert_eq!(reason_in(stderr).as_deref(), reason, "{stderr:?}");
+            let killed = std::os::unix::process::ExitStatusExt::from_raw(9);
+            assert_eq!(reason_in(stderr, killed), reason, "{stderr:?}");
         }
     }
 

@@ -148,37 +148,40 @@ impl Job {
     }
 }
 
-/// Names of the trees in the quarantine directory of this host.
+/// Names of the trees in the quarantine directory of this host. This only reads, so a full volume
+/// or a long change does not hold it up.
 fn local_names(vfs: &SpaceVfs) -> Result<BTreeSet<QuarantineName>> {
-    let mut names = BTreeSet::new();
-    vfs.change_shared(|change| {
-        names = names_in(change)?;
-        Ok(None::<()>)
-    })?;
-    Ok(names)
+    let Some(directory) = vfs.lookup_rel_path(QUARANTINE_PATH)? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(names_of(vfs.store().get_dirents(directory)?.keys()))
 }
 
-fn names_in(change: &SharedChange<'_>) -> Result<BTreeSet<QuarantineName>> {
-    let names = change.names(QUARANTINE_PATH)?;
-    Ok(names.iter().filter_map(|name| name.parse().ok()).collect())
+fn names_of<'n>(names: impl IntoIterator<Item = &'n String>) -> BTreeSet<QuarantineName> {
+    let names = names.into_iter();
+    names.filter_map(|name| name.parse().ok()).collect()
 }
 
 /// The quarantines that [`note_restored`] has noted.
-fn read_restored(stored: Option<Vec<u8>>) -> Result<BTreeSet<QuarantineName>> {
+///
+/// A note that cannot be read counts as none. Quarantines are then named once more, which is no
+/// reason to refuse a status.
+fn read_restored(stored: Option<Vec<u8>>) -> BTreeSet<QuarantineName> {
     let names = stored.map(|bytes| ciborium::from_reader(bytes.as_slice()));
-    let names = names.transpose().map_err(|err| SpaceError::Serialization {
-        reason: format!("the note of restored quarantines is damaged: {err}"),
-    })?;
-    Ok(names.unwrap_or_default())
+    let names = names.transpose().unwrap_or_else(|error| {
+        warn!(%error, "the note of restored quarantines is damaged");
+        None
+    });
+    names.unwrap_or_default()
 }
 
 /// Note that everything in the quarantine `name` of this host has been restored, so that nobody is
 /// told to do that. The note of one that is deleted goes with the next.
 fn note_restored(vfs: &SpaceVfs, name: &QuarantineName) -> Result<()> {
     vfs.change_shared(|change| {
-        let mut restored = read_restored(change.meta(RESTORED)?)?;
+        let mut restored = read_restored(change.meta(RESTORED)?);
         restored.insert(name.clone());
-        let local = names_in(change)?;
+        let local = names_of(&change.names(QUARANTINE_PATH)?);
         restored.retain(|name| local.contains(name));
         change.put_meta(RESTORED, &canonical_cbor(&restored)?)?;
         Ok(Some(()))
@@ -225,7 +228,7 @@ impl AttachedSpace {
         if !store.edits()?.unpublished().contains(&quarantine) {
             return Ok(UnrestoredQuarantines::default());
         }
-        let restored = read_restored(store.get_meta(RESTORED)?)?;
+        let restored = read_restored(store.get_meta(RESTORED)?);
         let mut names = local_names(&self.vfs)?;
         names.retain(|name| !restored.contains(name));
         Ok(UnrestoredQuarantines::of(names))
@@ -491,10 +494,8 @@ impl SpaceDaemon {
         tree: &QuarantinedTree,
         restore: &Restore<'_>,
     ) -> Result<BTreeSet<String>> {
-        let mut paths = restore.edits.changed.clone();
-        let here = beside_tasks(|| restore.find_here(&paths))?;
-        paths.retain(|path| !here.contains_key(path));
-        let wanted = tree.chunks(Some(&paths));
+        let paths = &restore.edits.changed;
+        let wanted = tree.chunks(Some(paths));
         let mut missing = self.hydrator.missing_in_store(&wanted).await?;
         beside_tasks(|| {
             missing.retain(|digest| !job.vfs.store().has_cached_chunk(digest));
@@ -503,7 +504,8 @@ impl SpaceDaemon {
             let file = tree.files.get(*path);
             file.is_some_and(|file| file.chunks().iter().any(|chunk| missing.contains(chunk)))
         };
-        Ok(paths.iter().filter(is_missing).cloned().collect())
+        let lost = paths.iter().filter(is_missing).cloned().collect();
+        beside_tasks(|| restore.not_here(lost, &missing))
     }
 
     /// Bring the content here, and then give all files their names. That can take long, so other

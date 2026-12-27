@@ -281,9 +281,9 @@ pub const TEARDOWN_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Files of a quarantine that are fetched at the same time.
 pub const RESTORE_FETCHES_MAX: usize = 8;
 
-/// Chunks of a quarantine that are asked for ahead by all files together, the one that is needed
-/// included. Several wait for each place for prefetch, so that one request can bring small ones
-/// together, and all fit into the smallest cache with room for what programs read.
+/// Chunks of a quarantine that all files together ask for ahead of those that they need. Several
+/// wait for each place for prefetch, so that one request can bring small ones together, and all fit
+/// into the smallest cache with room for what programs read.
 pub const RESTORE_CHUNKS_AHEAD: usize = 64;
 
 /// How often a restore looks again at files that programs change meanwhile.

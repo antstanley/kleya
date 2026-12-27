@@ -103,6 +103,22 @@ async fn a_mount_right_after_an_unmount_waits_for_the_old_daemon() {
     assert_eq!(read(&site, "ws/main/edit.txt").await, b"mine");
 }
 
+/// Each starts daemons until one has the lock, and then both use that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_mounts_right_after_an_unmount_share_one_daemon() {
+    let (mut site, ending) = just_unmounted().await;
+    let programs = Programs::of(&site).await;
+    let ending = async {
+        tokio::time::sleep(LAST_STEPS).await;
+        ending.wait().await.unwrap();
+    };
+    let (one, other, ()) = tokio::join!(site.mount(), site.mount(), ending);
+    one.exits(0);
+    other.exits(0);
+    site.daemon = programs.serving.lock().unwrap().take();
+    assert_eq!(read(&site, "ws/main/edit.txt").await, b"mine");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lock_that_nobody_gives_up_is_named_after_the_limit() {
     let (site, _ending) = just_unmounted().await;

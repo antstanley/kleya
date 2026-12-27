@@ -26,10 +26,8 @@ use space_nfs::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    ops::Range,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::task::JoinSet;
 use tracing::debug;
@@ -382,7 +380,7 @@ impl Restore<'_> {
 
     /// Those of `paths` whose content is in the tree of the quarantine on this host, and the
     /// inodes there. Whoever reads them checks the content.
-    pub(crate) fn find_here(&self, paths: &BTreeSet<String>) -> Result<BTreeMap<String, u64>> {
+    fn find_here(&self, paths: &BTreeSet<String>) -> Result<BTreeMap<String, u64>> {
         let mut here = BTreeMap::new();
         let Some(tree) = &self.tree_here else {
             return Ok(here);
@@ -398,6 +396,26 @@ impl Restore<'_> {
             Ok(None::<()>)
         })?;
         Ok(here)
+    }
+
+    /// Those of `paths` whose `missing` chunks the tree of the quarantine on this host has not
+    /// either. They are read, because the disk may have lost or damaged them.
+    pub(crate) fn not_here(
+        &self,
+        mut paths: BTreeSet<String>,
+        missing: &BTreeSet<Blake3Digest>,
+    ) -> Result<BTreeSet<String>> {
+        let here = self.find_here(&paths)?;
+        for (path, ino) in here {
+            let chunks = self.file(&path)?.chunk_refs();
+            let mut chunks = chunks
+                .iter()
+                .filter(|chunk| missing.contains(&chunk.blake3));
+            if chunks.all(|chunk| matches!(self.vfs.read_chunk_here(ino, chunk), Ok(Some(_)))) {
+                paths.remove(&path);
+            }
+        }
+        Ok(paths)
     }
 
     /// Bring the content of the files at `paths` to where the workspace has its own.
@@ -420,7 +438,11 @@ impl Restore<'_> {
             }
             files.push((path, file, source));
         }
-        let fetcher = Fetcher::new(self.vfs, self.progress, &elsewhere);
+        let fetcher = Fetcher {
+            vfs: Arc::clone(self.vfs),
+            progress: Arc::clone(self.progress),
+            ahead: Mutex::new(Ahead::new(&elsewhere)),
+        };
         self.fetch_all(&Arc::new(fetcher), files, contents).await
     }
 
@@ -497,25 +519,70 @@ enum Source {
     Elsewhere(usize),
 }
 
+/// What has become of a chunk that is not in the tree of the quarantine here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Not,
+    /// Its file has not come to it yet.
+    Ahead,
+    /// Its file waits for it, has it, or has been given up.
+    Settled,
+}
+
+/// Decides which chunks are asked for ahead of those that are needed.
+///
+/// All files share [`RESTORE_CHUNKS_AHEAD`]. If each had as many, the cache could drop chunks
+/// before they are used, and they would be fetched twice.
+struct Ahead {
+    /// In the order in which they are needed.
+    chunks: Vec<(Blake3Digest, Asked)>,
+    /// How many are [`Asked::Ahead`].
+    count: usize,
+}
+
+impl Ahead {
+    fn new(chunks: &[Blake3Digest]) -> Self {
+        Self {
+            chunks: chunks.iter().map(|digest| (*digest, Asked::Not)).collect(),
+            count: 0,
+        }
+    }
+
+    /// Note that nobody has to ask for the chunks at `range` any more.
+    fn settle(&mut self, range: Range<usize>) {
+        for (_, asked) in &mut self.chunks[range] {
+            let before = std::mem::replace(asked, Asked::Settled);
+            self.count -= usize::from(before == Asked::Ahead);
+        }
+    }
+
+    /// Note that the chunk at `at` is needed now, and return those behind it to ask for.
+    fn need(&mut self, at: usize) -> Vec<Blake3Digest> {
+        self.settle(at..at + 1);
+        let free = RESTORE_CHUNKS_AHEAD - self.count;
+        let behind = self.chunks[at + 1..].iter_mut().take(RESTORE_CHUNKS_AHEAD);
+        let open = behind.filter(|(_, asked)| *asked == Asked::Not);
+        let mut new = Vec::new();
+        for (digest, asked) in open.take(free) {
+            *asked = Asked::Ahead;
+            new.push(*digest);
+        }
+        self.count += new.len();
+        assert!(self.count <= RESTORE_CHUNKS_AHEAD);
+        new
+    }
+}
+
 /// Brings the content of files to objects without a name.
 struct Fetcher {
     vfs: Arc<SpaceVfs>,
     progress: Arc<Progress>,
-    /// Chunks that are not in the tree of the quarantine here, in the order in which they are
-    /// needed, and whether each was asked for ahead.
-    elsewhere: Vec<(Blake3Digest, AtomicBool)>,
+    ahead: Mutex<Ahead>,
 }
 
 impl Fetcher {
-    fn new(vfs: &Arc<SpaceVfs>, progress: &Arc<Progress>, elsewhere: &[Blake3Digest]) -> Self {
-        let elsewhere = elsewhere.iter();
-        Self {
-            vfs: Arc::clone(vfs),
-            progress: Arc::clone(progress),
-            elsewhere: elsewhere
-                .map(|digest| (*digest, AtomicBool::new(false)))
-                .collect(),
-        }
+    fn ahead(&self) -> MutexGuard<'_, Ahead> {
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Bring the content of `file` here. `None` says that a part of it is nowhere.
@@ -526,6 +593,10 @@ impl Fetcher {
         let mut object = beside_tasks(|| self.vfs.begin_object())?;
         let copied = self.copy_chunks(file, source, &mut object).await;
         if !matches!(copied, Ok(true)) {
+            if let Source::Elsewhere(first) = source {
+                // Or the other files could ask for fewer.
+                self.ahead().settle(first..first + file.chunks().len());
+            }
             beside_tasks(|| self.vfs.drop_object(&object))?;
         }
         Ok(copied?.then_some(Fetched::Object(object)))
@@ -589,22 +660,13 @@ impl Fetcher {
                     Err(error) => debug!(%error, "a chunk of a quarantine cannot be read here"),
                 }
             }
-            Source::Elsewhere(first) => self.ask_ahead(first + at),
+            Source::Elsewhere(first) => {
+                let new = self.ahead().need(first + at);
+                self.vfs.flights().prefetch(&new);
+            }
         }
         let read = self.vfs.flights().read_for_flush(&chunk.blake3).await;
         read.map_err(|error| SpaceError::Io(std::io::Error::other(error)))
-    }
-
-    /// Ask for the chunk with the number `at` and those behind it, each once.
-    fn ask_ahead(&self, at: usize) {
-        let ahead = self
-            .elsewhere
-            .iter()
-            .skip(at + 1)
-            .take(RESTORE_CHUNKS_AHEAD);
-        let new = ahead.filter(|(_, was_asked)| !was_asked.swap(true, Ordering::Relaxed));
-        let new: Vec<Blake3Digest> = new.map(|(digest, _)| *digest).collect();
-        self.vfs.flights().prefetch(&new);
     }
 }
 

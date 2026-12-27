@@ -2,14 +2,19 @@
 //! is left once one is deleted.
 
 use super::{costs::setting, orders::Random, *};
+use crate::nfs_client::{
+    kernel::can_mount,
+    volume::{fill, Volume},
+};
 use space_core::{
     limits::HYDRATION_PREFETCH_INFLIGHT_MAX,
     model::{
-        QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome, RestoreReport,
-        RestoreState, RestoredFile,
+        InodePayload, QuarantineContent, QuarantineId, QuarantineInfo, RestoreOutcome,
+        RestoreReport, RestoreState, RestoredFile,
     },
 };
-use space_daemon::limits::RESTORE_FETCHES_MAX;
+use space_daemon::limits::{RESTORE_CHUNKS_AHEAD, RESTORE_FETCHES_MAX};
+use space_nfs::NewFile;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -1146,4 +1151,115 @@ fn delay_requests(host: &Host, delay: Duration) -> Arc<AtomicUsize> {
         }
     });
     most
+}
+
+/// The disk can have lost or damaged what the tree of a quarantine has. That is neither restored nor
+/// taken for the content of the edit, by a dry run either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_is_damaged_in_the_quarantine_comes_from_the_bucket() {
+    let (lab, a, b) = fenced(0xFB).await;
+    let listed = a.listed().await;
+    b.stop().await;
+    a.hold(true).await;
+    let vfs = a.daemon().daemon().vfs().await.unwrap();
+    for name in ["new", "ours"] {
+        // The size is the same.
+        let path = format!("ws/.quarantine/{}/{name}", listed.id.name);
+        let new = NewFile {
+            mode: 0o644,
+            mtime_ns: 1,
+            payload: InodePayload::SingleChunk {
+                blake3: Blake3Digest::hash(&content(99)),
+            },
+            manifest: None,
+        };
+        let mut damaged = vfs.begin_object().unwrap();
+        vfs.append_object(&mut damaged, &content(99)).unwrap();
+        vfs.change_shared(|change| {
+            change.remove(&path)?;
+            change.put_object(&path, &damaged, new)?;
+            Ok(Some(()))
+        })
+        .unwrap();
+    }
+    // While the bucket has lost the edits, those that are whole here come back.
+    let packlet = lab.packlet_with(&content(26)).await;
+    let stored = lab.disk.get(&packlet).await.unwrap().unwrap().bytes;
+    lab.delete(&packlet).await;
+    let preview = a.restore(&listed, true).await;
+    let done = a.restore(&listed, false).await;
+    assert_eq!((&done.files, done.missing), (&preview.files, 2));
+    let missing = [("new", "missing"), ("ours", "missing")];
+    let missing = missing.map(|(path, outcome)| (path.to_owned(), outcome.to_owned()));
+    assert!(missing.iter().all(|one| outcomes(&done).contains(one)));
+    assert_eq!(a.unrestored().await, [listed.id.name.to_string()]);
+
+    let any = PutCondition::Unconditional;
+    lab.disk.put(&packlet, stored, any).await.unwrap();
+    let done = a.restore(&listed, false).await;
+    assert_eq!((done.missing, done.is_complete()), (0, true));
+    let files = a.files().await;
+    for seed in [22, 23, 26, 27] {
+        assert!(files.values().any(|file| *file == content(seed)), "{seed}");
+    }
+    assert!(files.values().all(|file| *file != content(99)));
+    a.stop().await;
+}
+
+/// Ahead of what they need, all files together ask for so many chunks and no more, or the cache
+/// drops some before they are used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_files_share_the_chunks_that_are_asked_for_ahead() {
+    const FILES: usize = 4;
+    let lab = Lab::new(0xFC).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.hold(false).await;
+    a.write("agent-1/first", b"1").await;
+    a.flush().await.unwrap();
+    b.hold(true).await;
+    let mut random = Random(11);
+    for number in 0..FILES {
+        let words = (0..5 << 17).flat_map(|_| random.below(u64::MAX).to_le_bytes());
+        a.write(&format!("agent-1/{number}"), &words.collect::<Vec<u8>>())
+            .await;
+    }
+    a.flush().await.unwrap_err();
+    a.stop().await;
+    let listed = b.listed().await;
+    delay_requests(&b, Duration::from_millis(50));
+    let vfs = b.daemon().daemon().vfs().await.unwrap();
+    let most = AtomicUsize::new(0);
+    let looking = async {
+        loop {
+            most.fetch_max(vfs.flights().len(), Ordering::SeqCst);
+            sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let report = tokio::select! {
+        report = b.restore(&listed, false) => report,
+        () = looking => unreachable!(),
+    };
+    assert_eq!((report.written, report.is_complete()), (FILES as u64, true));
+    let (most, ahead) = (most.load(Ordering::SeqCst), RESTORE_CHUNKS_AHEAD);
+    assert!(most <= ahead + RESTORE_FETCHES_MAX, "{most} of {ahead}");
+    assert!(most >= ahead / 2, "{most} of {ahead}");
+    b.stop().await;
+}
+
+/// Whoever has to make room asks for the status first, and that changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_names_a_quarantine_although_the_volume_is_full() {
+    if !can_mount() {
+        return;
+    }
+    let volume = Volume::mounted().await;
+    let lab = Lab::new(0xFD).await;
+    let (mut a, b) = (lab.idle_host().await, lab.host().await);
+    std::os::unix::fs::symlink(volume.path(), a.node.state_dir()).unwrap();
+    a.start().await;
+    fence(&lab, &a, &b).await;
+    fill(&volume.path().join("other"));
+    assert_eq!(a.unrestored().await, ["agent-1@epoch-1"]);
+    a.stop().await;
+    b.stop().await;
 }
