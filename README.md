@@ -4,7 +4,7 @@ Kleya gives you and your coding agents remote machines to work on, without SSH, 
 
 - **[Nodes](docs/nodes.md)** are remote machines. Start one in AWS when you need it, or connect a Linux or Mac machine that you have. Then run commands, coding agents and builds on it from your own machine.
 - **[Spaces](docs/spaces.md)** are encrypted folders that several machines share. You open the same repository on your laptop and on every Node. The files are stored in your own S3 bucket.
-- **[Library](docs/library.md)** is one list of the skills, MCP servers and plugins that your coding agents should have. Kleya sets them up on your Nodes for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI and OMP.
+- **[Library](docs/library.md)** is one list of the skills, MCP servers and plugins that your coding agents should have. Kleya sets them up on your Nodes for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP.
 
 All connections between your machines are encrypted, also against a future quantum computer. [Networking & Encryption](docs/networking.md) says how.
 
