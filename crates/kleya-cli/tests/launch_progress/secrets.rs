@@ -463,7 +463,7 @@ const SENDING: &str = "to node 'new' (new-1) without asking: approved until ";
 async fn an_approved_secret_goes_to_the_job_and_the_shell_of_a_launch_without_a_question() {
     let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
     approve(&lab);
-    let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
+    let flags = ["--remote-job", &lab.job, "--connect"];
     let args = launch_args(&[&flags[..], &["--preset", "npm=A_KEY"]].concat());
     let (code, screen) = lab.agree(&args, 0).await;
     assert_eq!(code, CANCELLED, "{screen}");
@@ -486,7 +486,7 @@ async fn an_approval_that_ends_while_the_node_starts_sends_nothing_and_leaves_th
     approve(&lab);
     // This source is asked for its value once the Node is ready.
     lab.session("rm .config/kleya/creds/approvals/npm.json");
-    let flags = ["--name", "new", "--remote-job", &lab.job];
+    let flags = ["--remote-job", &lab.job];
     let secrets = ["--preset", "npm", "--preset", "gh"];
     let args = launch_args(&[&flags[..], &secrets].concat());
     let (code, screen) = lab.agree(&args, 1).await;
@@ -517,7 +517,7 @@ async fn a_node_that_is_enrolled_otherwise_while_it_starts_gets_no_approved_secr
         lab.session(&format!(
             "sed '{change}' {file} > changed && ! cmp -s changed {file} && cat changed > {file}"
         ));
-        let flags = ["--name", "new", "--remote-job", &lab.job];
+        let flags = ["--remote-job", &lab.job];
         let secrets = ["--preset", "npm", "--preset", "gh"];
         let args = launch_args(&[&flags[..], &secrets].concat());
         let (code, screen) = lab.agree(&args, 1).await;
@@ -533,7 +533,7 @@ async fn a_launch_that_no_approval_covers_contacts_no_provider() {
     let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
     approve(&lab);
     lab.session(":");
-    let args = launch_args(&["--name", "new", "--remote-job", &lab.job]);
+    let args = launch_args(&["--remote-job", &lab.job]);
     let out = lab.output(&[&args[..], &["--preset", "npm", "--preset", "gh"]].concat());
     assert_eq!(out.status.code(), Some(ABORTED), "{out:?}");
     let stderr = String::from_utf8(out.stderr).unwrap();
