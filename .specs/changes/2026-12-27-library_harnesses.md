@@ -201,7 +201,7 @@ All three follow pull request 107. PRs 1 and 2 belong in one release, so that th
 
 ### Behaviour of the harnesses
 
-Read on 2026-12-27, for the current versions: OMP 19.8.14 (24 December 2026), Kiro CLI 3.14.0 (22 December 2026) and Antigravity CLI 1.6.4 (its [manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json); the changelog on the website ends at 1.5.30). Statements with "package" come from the published [Kiro CLI 3.14.0 for Linux arm64](https://prod.download.cli.kiro.dev/stable/3.14.0/kirocli-aarch64-linux.zip), read as a file and not run. The pages of Antigravity have no date.
+Read on 2026-12-27, for the current versions: OMP 19.8.14 (24 December 2026), Kiro CLI 3.14.0 (22 December 2026) and Antigravity CLI 1.6.4 (the version that its [install script](https://antigravity.google/cli/install.sh) finds; the changelog on the website ends at 1.5.30). Statements with "package" come from the published [Kiro CLI 3.14.0 for Linux arm64](https://prod.download.cli.kiro.dev/stable/3.14.0/kirocli-aarch64-linux.zip), read as a file and not run. The pages of Antigravity have no date.
 
 | Subject | OMP | Kiro CLI | Antigravity CLI |
 |---|---|---|---|
