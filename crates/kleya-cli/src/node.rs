@@ -46,6 +46,7 @@ use node_core::{
 };
 use std::{
     fs::{self, File, OpenOptions},
+    future::Future,
     io::{self, ErrorKind, IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
@@ -56,9 +57,12 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
     net::UnixStream,
     process::Command,
+    signal::unix::{signal, Signal, SignalKind},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+/// Status of a process that a signal ended, without the number of the signal.
+const SIGNAL_STATUS_BASE: i32 = 128;
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
 const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_mins(15);
 const BOOTSTRAP_POLL_MIN: Duration = Duration::from_millis(200);
@@ -1225,6 +1229,13 @@ async fn pump_interactive_session(
         )
     };
 
+    let killed = pty.then(told_to_end).transpose()?;
+    let killed = async {
+        match killed {
+            Some(killed) => killed.await,
+            None => std::future::pending().await,
+        }
+    };
     let _raw = pty.then(RawTerminal::enter).transpose()?;
     let stdin_task = spawn_stdin_pump(input_raw, zstd);
     let ended = CancellationToken::new();
@@ -1232,23 +1243,42 @@ async fn pump_interactive_session(
     let copying = AbortOnDropHandle::new(copying);
 
     let resized = if pty {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok()
+        signal(SignalKind::window_change()).ok()
     } else {
         None
     };
-    let status = follow_process(ctrl, resized).await;
-
-    drop(stdin_task);
-    let status = finish_output(copying, &ended, status).await;
+    let work = async {
+        let status = follow_process(ctrl, resized).await;
+        drop(stdin_task);
+        finish_output(copying, &ended, status).await
+    };
+    let status = tokio::select! {
+        biased;
+        status = work => status,
+        // Returned like the status of a process, so that the terminal is restored on the way.
+        status = killed => return Ok(status),
+    };
     let _ = bus.close_session(session_id).await;
     status
 }
 
+/// Ends with the status `128 + signal` once SIGTERM or SIGHUP arrives, which from now on do not
+/// end `kleya` by themselves. They would leave a raw terminal behind. Without one they keep their
+/// effect, because `nohup` has a command ignore SIGHUP.
+fn told_to_end() -> Result<impl Future<Output = i32>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        let kind = tokio::select! {
+            _ = terminate.recv() => SignalKind::terminate(),
+            _ = hangup.recv() => SignalKind::hangup(),
+        };
+        SIGNAL_STATUS_BASE + kind.as_raw_value()
+    })
+}
+
 /// Wait for the end of a remote process, and pass on each new size of the terminal until then.
-async fn follow_process(
-    ctrl: &mut UnixStream,
-    mut resized: Option<tokio::signal::unix::Signal>,
-) -> Result<i32> {
+async fn follow_process(ctrl: &mut UnixStream, mut resized: Option<Signal>) -> Result<i32> {
     // A new size drops the read below, which may have taken a part of a frame.
     let mut frames = FrameReader::default();
     loop {
@@ -2021,14 +2051,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_resize_while_a_frame_arrives_does_not_break_the_session() {
-        let kind = tokio::signal::unix::SignalKind::window_change();
+        let kind = SignalKind::window_change();
         let json = serde_json::to_vec(&NodeFrame::Finished { status: 3 }).unwrap();
         let length = u32::try_from(json.len()).unwrap().to_be_bytes();
         let sent = [&length[..], &json].concat();
         for cut in 1..sent.len() {
             let (mut ctrl, mut node) = UnixStream::pair().unwrap();
-            let resized = tokio::signal::unix::signal(kind).unwrap();
-            let mut seen = tokio::signal::unix::signal(kind).unwrap();
+            let resized = signal(kind).unwrap();
+            let mut seen = signal(kind).unwrap();
             let follow = follow_process(&mut ctrl, Some(resized));
             let resize = async {
                 node.write_all(&sent[..cut]).await.unwrap();

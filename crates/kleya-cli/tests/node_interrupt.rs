@@ -477,6 +477,65 @@ async fn the_terminal_is_raw_only_while_the_program_runs() {
     }
 }
 
+/// A program runs in a raw terminal, and somebody ends `kleya` itself.
+#[tokio::test]
+async fn the_terminal_is_restored_if_kleya_is_told_to_end() {
+    let user = User::new();
+    for signal in [Signal::TERM, Signal::HUP] {
+        for silent_at in [11, 12] {
+            let pty = nix::pty::openpty(None, None).unwrap();
+            let end = || Stdio::from(pty.slave.try_clone().unwrap());
+            let before = tcgetattr(&pty.slave).unwrap();
+            let fake = Fake::new(&user, silent_at);
+            let mut command = user.kleya(&["connect", NODE]);
+            let mut child = command.stdin(end()).stdout(end()).spawn().unwrap();
+            let serving = tokio::spawn(fake.serve());
+            let raw = async {
+                while tcgetattr(&pty.slave).unwrap() == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(LIMIT, raw).await.unwrap();
+            let pid = i32::try_from(child.id().unwrap()).unwrap();
+            kill_process(Pid::from_raw(pid).unwrap(), signal).unwrap();
+            let status = tokio::time::timeout(LIMIT, child.wait()).await.unwrap();
+            let status = status.unwrap();
+            assert_eq!(tcgetattr(&pty.slave).unwrap(), before, "{signal:?}");
+            assert_eq!(status.code(), Some(128 + signal.as_raw()));
+            end_serving(serving).await;
+        }
+    }
+}
+
+/// Without a terminal to restore, a signal that the caller has `kleya` ignore stays ignored.
+#[tokio::test]
+async fn a_program_without_a_terminal_survives_a_hangup_under_nohup() {
+    let user = User::new();
+    let fake = Fake::new(&user, 15);
+    let silent = Arc::clone(&fake.silent);
+    let kleya = user.kleya(&["node", "exec", NODE, "--", "true"]);
+    let mut command = Command::new("nohup");
+    let kleya = kleya.as_std();
+    command.arg(kleya.get_program()).args(kleya.get_args());
+    for (name, value) in kleya.get_envs() {
+        command.env(name, value.unwrap());
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    command.stderr(Stdio::null()).kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let serving = tokio::spawn(fake.serve());
+    let wait = tokio::time::timeout(LIMIT, silent.notified()).await;
+    wait.unwrap();
+    let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap();
+    kill_process(pid, Signal::HUP).unwrap();
+    let ended = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+    assert!(ended.is_err(), "{ended:?}");
+    interrupt(&child);
+    let status = tokio::time::timeout(LIMIT, child.wait()).await.unwrap();
+    assert_eq!(status.unwrap().code(), Some(130));
+    end_serving(serving).await;
+}
+
 /// `kleyad` is started for the command and never answers.
 #[tokio::test]
 async fn an_interrupt_ends_the_wait_for_kleyad() {
