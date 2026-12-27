@@ -62,7 +62,7 @@ struct Script {
     /// Whether machine settings are applied. Otherwise the stream is closed.
     configures: bool,
     /// What the Node says to a Library with this digest. `None` if it says nothing.
-    library_says: fn(&Blake3Digest) -> Option<NodeFrame>,
+    library_says: Option<fn(&Blake3Digest) -> NodeFrame>,
     /// Everything that came on streams of its own.
     received: Vec<Vec<u8>>,
 }
@@ -80,7 +80,7 @@ impl Script {
             control: Vec::new(),
             control_says: |_| panic!("nobody has secrets to send"),
             configures: false,
-            library_says: |_| panic!("nobody has a Library to attach"),
+            library_says: Some(|_| panic!("nobody has a Library to attach")),
             received: Vec::new(),
         }
     }
@@ -244,7 +244,7 @@ async fn answer_start(request: &NodeRequest, script: &Mutex<Script>) -> Answer {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let says = script.lock().unwrap().library_says;
-            says(&bundle.blake3).map_or(Answer::Silence, Answer::Frame)
+            says.map_or(Answer::Silence, |says| Answer::Frame(says(&bundle.blake3)))
         }
         _ => Answer::Close,
     }

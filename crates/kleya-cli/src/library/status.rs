@@ -255,7 +255,8 @@ impl LibraryNodeStatus {
         }
         for server in &report.missing_commands {
             output::hint(format_args!(
-                "the command of the server '{server}' is not on the Node, so no harness can start it"
+                "the command of the server '{server}' is not on the Node, so no harness can start \
+                 it"
             ));
         }
         self.advise();

@@ -302,7 +302,7 @@ async fn a_launch_whose_node_takes_no_job_any_more_says_how_to_go_on() {
 async fn no_secret_is_sent_before_the_library_is_attached() {
     let lab_with = |library_says| {
         let mut script = Script::new([NodeFrame::ready()]);
-        script.library_says = library_says;
+        script.library_says = Some(library_says);
         let lab = Lab::new(script, TAKES_ALL);
         write_library(lab.host.tmp.path(), SERVER);
         lab

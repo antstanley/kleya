@@ -41,16 +41,16 @@ fn frame(report: serde_json::Value) -> NodeFrame {
     NodeFrame::Library { report }
 }
 
-pub fn takes_it(digest: &Blake3Digest) -> Option<NodeFrame> {
-    Some(frame(report(Some(digest), "changed")))
+pub fn takes_it(digest: &Blake3Digest) -> NodeFrame {
+    frame(report(Some(digest), "changed"))
 }
 
-pub fn refuses_it(_: &Blake3Digest) -> Option<NodeFrame> {
+pub fn refuses_it(_: &Blake3Digest) -> NodeFrame {
     let mut report = report(None, "refused");
     let item = ".codex/config.toml#mcp_servers.local";
     report["items"] = json!([{"item": item, "state": "conflict", "cause": "exists"}]);
     report["items_total"] = 3.into();
-    Some(frame(report))
+    frame(report)
 }
 
 /// An operator with the Library `team`, a job, machine settings, and the scripted Node.
@@ -78,9 +78,9 @@ impl Ended {
 }
 
 impl Desk {
-    fn new(library_says: fn(&Blake3Digest) -> Option<NodeFrame>) -> Self {
+    fn new(library_says: fn(&Blake3Digest) -> NodeFrame) -> Self {
         let mut script = Script::new([NodeFrame::ready()]);
-        (script.configures, script.library_says) = (true, library_says);
+        (script.configures, script.library_says) = (true, Some(library_says));
         let host = Host::new();
         provide_new_node(&host, true);
         write_library(host.tmp.path(), SERVER);
@@ -197,7 +197,7 @@ async fn a_library_comes_after_the_machine_settings_and_before_the_job() {
         let mut report = report(Some(digest), "changed");
         report["missing_commands"] = json!(["local"]);
         report["credentials_needed"] = json!(["KLEYA_MCP_LOCAL__A_KEY"]);
-        Some(frame(report))
+        frame(report)
     });
     let work = ["--machine", &desk.machine, "--remote-job", &desk.job];
     let run = desk
@@ -330,12 +330,10 @@ async fn a_node_gets_the_library_that_was_checked_although_it_changes_meanwhile(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_refuses_the_library_stays_and_the_rest_is_named() {
-    let failed: fn(&Blake3Digest) -> _ = |_| {
-        Some(NodeFrame::Failed {
-            reason: "no space left".into(),
-        })
+    let failed: fn(&Blake3Digest) -> _ = |_| NodeFrame::Failed {
+        reason: "no space left".into(),
     };
-    let lies: fn(&Blake3Digest) -> _ = |_| Some(frame(report(None, "changed")));
+    let lies: fn(&Blake3Digest) -> _ = |_| frame(report(None, "changed"));
     for (says, code, reason) in [
         (
             refuses_it as fn(&Blake3Digest) -> _,
@@ -440,7 +438,8 @@ async fn an_interrupt_names_what_the_node_does_not_have() {
     assert_eq!(desk.state(), Some(HostBindingState::Paired));
 
     // While the Node writes the Library, which it then completes on its own.
-    let desk = Desk::new(|_| None);
+    let desk = Desk::new(takes_it);
+    desk.script.lock().unwrap().library_says = None;
     let flags = ["--library", "team", "--remote-job", &desk.job];
     let is_attaching = |desk: &Desk, _: &str| !desk.kinds().is_empty();
     let run = desk.launch_until(&flags, is_attaching).await;
