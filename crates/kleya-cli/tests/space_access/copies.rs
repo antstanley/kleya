@@ -245,16 +245,28 @@ async fn what_an_ended_daemon_has_left_is_shown_without_one() {
     assert_eq!(status["copy"]["state"], "left");
     assert_eq!(status["store_flushed"], false);
     owner.serve();
-    let out = owner.mount().await.exits(2);
-    assert!(out.stderr.contains("--discard"), "{out:?}");
-    assert!(owner.dir.copy().exists());
-    // It leaves the files, says so, and names the command that works.
+    // It leaves the files, says so, and names the commands that work.
     let out = owner.run(&["unmount", "alpha", "--force"]).await.exits(0);
     let said = format!("local copy at '{}' are left", owner.dir.copy().display());
     assert!(out.stderr.contains(&said), "{out:?}");
     assert!(out.stderr.contains("unmount alpha --discard"), "{out:?}");
+    assert!(
+        out.stderr
+            .contains("attach the Space as a local copy again"),
+        "{out:?}"
+    );
     assert!(!out.stderr.contains("mount the Space again"), "{out:?}");
     assert!(owner.dir.copy().exists());
+    // The next daemon keeps them beside a new copy, and says where.
+    owner.space.take().unwrap().shutdown().await.unwrap();
+    owner.serve();
+    owner.mount().await.exits(0);
+    let status = owner.status().await;
+    let kept = status["copy"]["problems"][0]["path"].as_str().unwrap();
+    assert!(kept.starts_with(".kleya/ended/kept-"), "{status}");
+    let kept = owner.dir.copy().join(kept);
+    set_mode(&kept, 0o600);
+    assert_eq!(fs::read(&kept).unwrap(), b"mine");
     owner.end().await;
 }
 

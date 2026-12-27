@@ -253,7 +253,7 @@ async fn check_lost(root: PathBuf) {
         let end = format!("/{name}");
         let mut aside = aside.iter();
         let is_aside = aside.any(|(path, it)| path.ends_with(&end) && it == bytes);
-        assert!(is_stored || is_aside, "'{name}' is lost: {:?}", aside);
+        assert!(is_stored || is_aside, "'{name}' is lost: {aside:?}");
     }
 
     assert_ok(&host.attach(true).await);

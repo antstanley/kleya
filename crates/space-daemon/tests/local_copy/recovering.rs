@@ -89,12 +89,12 @@ fn held() -> HeldEpochs {
     HeldEpochs::from([(WorkspaceName::new("dev").unwrap(), EPOCH)])
 }
 
-fn only(path: &str) -> Option<BTreeMap<DiskTree, String>> {
-    Some(BTreeMap::from([(dev(), path.to_owned())]))
+fn only(path: &str) -> BTreeMap<DiskTree, String> {
+    BTreeMap::from([(dev(), path.to_owned())])
 }
 
-fn nothing() -> Option<BTreeMap<DiskTree, String>> {
-    Some(BTreeMap::new())
+fn nothing() -> BTreeMap<DiskTree, String> {
+    BTreeMap::new()
 }
 
 const PLACED: Option<TreeState> = Some(TreeState::Placed);
@@ -104,7 +104,7 @@ const ENDED_STATE: Option<TreeState> = Some(TreeState::Ended);
 #[test]
 fn files_that_are_in_their_place_are_read_from_there() {
     let left = Left::new();
-    assert_eq!(left.recover().unwrap(), only("ws/dev"));
+    assert_eq!(left.recover().unwrap(), Some(only("ws/dev")));
     assert_eq!(left.copy.state(&dev()), PLACED);
     assert_eq!(fs::read(left.at("ws/dev/edit")).unwrap(), b"edit");
 }
@@ -113,7 +113,7 @@ fn files_that_are_in_their_place_are_read_from_there() {
 fn files_that_were_not_yet_in_their_place_are_written_again() {
     let left = Left::with(&[ENDED_STATE, None, Some(TreeState::New)]);
     left.rename("ws/dev", NEW);
-    assert_eq!(left.recover().unwrap(), nothing());
+    assert_eq!(left.recover().unwrap(), Some(nothing()));
     assert_eq!(left.copy.state(&dev()), None);
     assert!(!left.at(NEW).exists());
     assert_eq!(left.copy.stored(&dev())["a"], Stored::text("stored"));
@@ -122,17 +122,17 @@ fn files_that_were_not_yet_in_their_place_are_written_again() {
 #[test]
 fn a_rename_that_was_the_last_step_is_noted() {
     let left = Left::with(&[ENDED_STATE, None, Some(TreeState::New)]);
-    assert_eq!(left.recover().unwrap(), only("ws/dev"));
+    assert_eq!(left.recover().unwrap(), Some(only("ws/dev")));
     assert_eq!(left.copy.state(&dev()), PLACED);
 }
 
 #[test]
 fn a_lost_workspace_goes_to_quarantine_and_is_read_there() {
     let left = Left::with(&[LOST_STATE]);
-    assert_eq!(left.recover().unwrap(), only(LOST));
+    assert_eq!(left.recover().unwrap(), Some(only(LOST)));
     assert!(!left.at("ws/dev").exists());
     // The next daemon finds it there.
-    assert_eq!(left.recover().unwrap(), only(LOST));
+    assert_eq!(left.recover().unwrap(), Some(only(LOST)));
     assert_eq!(fs::read(left.at(LOST).join("edit")).unwrap(), b"edit");
     assert_eq!(left.copy.state(&dev()), LOST_STATE);
 }
@@ -141,7 +141,10 @@ fn a_lost_workspace_goes_to_quarantine_and_is_read_there() {
 fn a_workspace_that_this_host_does_not_hold_any_more_ends() {
     for states in [&[][..], &[LOST_STATE], &[ENDED_STATE]] {
         let left = Left::with(states);
-        assert_eq!(left.recover_with(&HeldEpochs::new()).unwrap(), nothing());
+        assert_eq!(
+            left.recover_with(&HeldEpochs::new()).unwrap(),
+            Some(nothing())
+        );
         left.assert_only_edit_is_kept();
         assert_eq!(left.copy.state(&dev()), None);
     }
@@ -154,14 +157,14 @@ fn an_end_that_was_cut_short_goes_on_from_each_place() {
         if place != "ws/dev" {
             left.rename("ws/dev", place);
         }
-        assert_eq!(left.recover().unwrap(), nothing(), "{place}");
+        assert_eq!(left.recover().unwrap(), Some(nothing()), "{place}");
         left.assert_only_edit_is_kept();
         assert_eq!(left.copy.state(&dev()), None);
     }
     // Only the note was still to be removed.
     let left = Left::with(&[ENDED_STATE]);
     left.rename("ws/dev", "ws/other");
-    assert_eq!(left.recover().unwrap(), nothing());
+    assert_eq!(left.recover().unwrap(), Some(nothing()));
     assert_eq!(left.copy.state(&dev()), None);
 }
 
@@ -170,7 +173,7 @@ fn files_that_were_deleted_meanwhile_delete_nothing_from_the_store() {
     for states in [&[][..], &[LOST_STATE]] {
         let left = Left::with(states);
         left.rename("ws/dev", "ws/other");
-        assert_eq!(left.recover().unwrap(), nothing());
+        assert_eq!(left.recover().unwrap(), Some(nothing()));
         assert_eq!(left.copy.state(&dev()), None);
         assert_eq!(left.copy.stored(&dev())["a"], Stored::text("stored"));
     }
@@ -198,7 +201,7 @@ fn a_workspace_in_two_places_is_not_touched() {
     })
     .unwrap();
     left.rename(LOST, "ws/dev");
-    assert_eq!(left.recover().unwrap(), only("ws/dev"));
+    assert_eq!(left.recover().unwrap(), Some(only("ws/dev")));
 }
 
 #[test]
@@ -220,7 +223,7 @@ fn after_another_boot_every_tree_is_copied_in_anew_and_what_differs_stays() {
             ..was.clone()
         };
         let found = recover(&left.copy.vfs, left.dir.path(), &old, &held());
-        assert_eq!(found.unwrap(), nothing(), "{place}");
+        assert_eq!(found.unwrap(), Some(nothing()), "{place}");
         assert!(is_edit(&left.at(".kleya/ended/kept-1/edit")));
         assert!(!left.at("ws/dev").exists());
         assert_eq!(left.copy.state(&dev()), None);
@@ -250,7 +253,7 @@ fn a_directory_of_workspaces_that_is_gone_is_made_again() {
     let left = Left::with(&[ENDED_STATE]);
     left.rename("ws/dev", ENDED);
     with_open_dir(&left.copy.disk(), "", || fs::remove_dir(left.at("ws"))).unwrap();
-    assert_eq!(left.recover().unwrap(), nothing());
+    assert_eq!(left.recover().unwrap(), Some(nothing()));
     let mode = fs::metadata(left.at("ws")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o555);
 }
