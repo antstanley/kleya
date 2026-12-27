@@ -260,7 +260,7 @@ Apply a full atomic replacement of persistent machine settings with `kleya node 
 }
 ```
 
-`memory` limits [the memory of each session](#memory) that starts from then on. Leave it out, or use `null`, for the usual part. A Node that cannot limit memory refuses the document with exit code `2`.
+`memory` limits [the memory of each session](#memory) that starts from then on. It is a whole number with `MiB` or `GiB`, from `64MiB` to `16384GiB`. Leave it out, or use `null`, for the usual part. A Node that cannot limit memory refuses the document with exit code `2`.
 
 Validation rules enforced strictly by `node-core` (`#[serde(deny_unknown_fields)]`):
 - `version`: must be `1`.

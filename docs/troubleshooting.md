@@ -492,7 +492,7 @@ If a session loses processes although its programs are small, look for large fil
 
 ### `this Node cannot limit memory`
 
-The Node has no control groups for sessions, so `--memory` and `memory` in the machine settings are refused and nothing was started. If the reason is `kleya-noded has no control group of its own`, [add the units](nodes.md#nodes-that-you-set-up-or-launched-earlier). macOS and most containers cannot limit memory. Leave the setting out there.
+The Node has no control groups for sessions, so `--memory` and `memory` in the machine settings are refused and nothing was started. If the reason is `kleya-noded has no control group of its own`, [add the units](nodes.md#nodes-that-you-set-up-or-launched-earlier). macOS and most containers cannot limit memory. Leave the setting out there. If every session is refused, also without `--memory`, the machine settings have a `memory` from a time when the Node could limit it: [replace them](nodes.md#persistent-machine-settings-remotemachine) with the same document without `memory`.
 
 ## `kleya node revoke` exits `1`
 

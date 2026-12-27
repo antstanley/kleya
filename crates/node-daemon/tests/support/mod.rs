@@ -176,7 +176,8 @@ impl Host {
         input.write_u8(StreamRole::Input.as_u8()).await.unwrap();
         let mut outputs = Vec::new();
         for _ in 0..if terminal { 1 } else { 2 } {
-            let mut stream = connection.accept_uni().await.unwrap();
+            let opened = tokio::time::timeout(STEP_LIMIT, connection.accept_uni()).await;
+            let mut stream = opened.expect("the Node opens no stream").unwrap();
             let role = StreamRole::from_u8(stream.read_u8().await.unwrap()).unwrap();
             let read = async move {
                 let bytes = stream.read_to_end(OUTPUT_BYTES_MAX).await.unwrap();

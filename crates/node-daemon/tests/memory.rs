@@ -16,7 +16,7 @@
 
 mod support;
 
-use node_core::{MemoryShortage, NodeFrame, ShortageScope, TerminalSize};
+use node_core::{MemoryShortage, NodeFrame, NodeRequest, ShortageScope, TerminalSize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -208,8 +208,7 @@ async fn a_session_that_grows_loses_a_process_and_the_others_go_on() {
         group.contains(&format!("{}/session-", service.unit)),
         "{group}"
     );
-    let show = "cat \"/sys/fs/cgroup/$(cut -d/ -f2- /proc/self/cgroup)/memory.max\"";
-    let limit: u64 = host.sh(show).await.stdout.trim().parse().unwrap();
+    let limit: u64 = host.sh(SHOW_LIMIT).await.stdout.trim().parse().unwrap();
     assert_eq!(limit, SESSION_BYTES);
 
     // The kernel ends the process that grows, and the shell that started it can say so.
@@ -277,6 +276,7 @@ async fn a_session_gets_the_limit_that_it_or_the_machine_settings_ask_for() {
     assert_eq!(host.run(&grow).await.frame, session(0, 70));
     assert_eq!(host.apply(&[&grow], None).await, session(0, 70));
     assert_eq!(host.limited(GROW, "80MiB").await.frame, session(0, 80));
+    assert_eq!(host.apply(&[&grow], Some("80MiB")).await, session(0, 80));
     // Above the common limit, only that counts.
     let common = lost_one(0, ShortageScope::Node, SLICE_BYTES);
     assert_eq!(host.limited(GROW, "1GiB").await.frame, common);
@@ -285,6 +285,41 @@ async fn a_session_gets_the_limit_that_it_or_the_machine_settings_ask_for() {
     assert_eq!(host.configure(usual).await, finished(0));
     assert_eq!(host.run(&grow).await.frame, lost_at_usual_limit(0));
     assert_eq!(other.ended().await.frame, finished(0));
+}
+
+/// Prints the limit of the session that it runs in.
+const SHOW_LIMIT: &str = "cat \"/sys/fs/cgroup/$(cut -d/ -f2- /proc/self/cgroup)/memory.max\"";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_shell_and_a_terminal_server_get_their_limit() {
+    if !has_groups() {
+        return;
+    }
+    let service = Service::start().await;
+    let host = &service.host;
+    let settings = r#"{"version":1,"memory":"70MiB","terminal":
+        {"name":"t","launch":["/bin/bash","-c"],"result":"line"}}"#;
+    assert_eq!(host.configure(settings).await, finished(0));
+    let reference = (70 * MIB).to_string();
+    let created = host.terminal(&[SHOW_LIMIT]).await;
+    assert_eq!(created, NodeFrame::Created { reference });
+
+    // Whichever shell this host has, it ends before it asks anything.
+    for profile in [".zprofile", ".bash_profile", ".profile"] {
+        let path = host.path("home").join(profile);
+        fs::write(path, format!("echo \"limit $({SHOW_LIMIT})\"\nexit 0\n")).unwrap();
+    }
+    for (memory, mib) in [(None, 70), (Some("65MiB".parse().unwrap()), 65)] {
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let term = None;
+        let ended = host.begin(NodeRequest::Shell { size, term, memory }).await;
+        let ended = ended.ended().await;
+        assert_eq!(ended.frame, finished(0));
+        // The files of the system can print more, before and after it.
+        let expected = format!("limit {}", mib * MIB);
+        let mut lines = ended.stdout.lines().map(str::trim);
+        assert!(lines.any(|line| line == expected), "{}", ended.stdout);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
