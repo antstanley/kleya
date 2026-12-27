@@ -282,6 +282,8 @@ impl Host {
         self.begin(request).await.ended().await
     }
 
+    /// Run a shell script to its end.
+    #[allow(dead_code)] // Not every test file does.
     pub async fn sh(&self, script: &str) -> Ended {
         self.run(&["/bin/sh", "-c", script]).await
     }

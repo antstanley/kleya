@@ -53,6 +53,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [Keep a lack of memory inside one session](changes/2026-12-26-node_session_limits.md)
 - [Let agents on a Node go on without the caller](changes/2026-12-26-node_agent_jobs.md)
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
+- [One name, one Node, and an end for the record of a machine that is gone](changes/2026-12-27-node_names.md)
 
 ### Merged
 

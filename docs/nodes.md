@@ -556,9 +556,9 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `describe-provider` → reply `provider-info` (`provider`, `protocol`, `version`, `node_kinds`, `enrollment_modes`).
   - `enrollment-preflight` (`provider_config`) → reply `preflight` (`scope`, `delivery_key`).
   - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`). `spec` has `disk_gib` only with `--disk`. Refuse a size that you cannot give with `config-invalid`.
-  - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node`.
-  - `list` (`name`, `provider_config`) → reply `nodes`.
-  - `describe` (`node_id`, `provider_config`) → reply `node`.
+  - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node` with the same `node_id`.
+  - `list` (`name`, `provider_config`) → reply `nodes`. With `name`, answer with the Nodes that have exactly this name: `kleya` ignores others, also those without a name.
+  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
   - `find-by-nonce` (`launch_nonce`, `provider_config`) → reply `nodes`.
   - `terminate` (`node_id`, `provider_config`) → reply `ok`.
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).

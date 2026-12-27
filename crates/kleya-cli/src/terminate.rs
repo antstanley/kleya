@@ -2,12 +2,12 @@
 //! terminate the Node. `06-launch-and-connect.md` specifies the steps.
 
 use crate::{
-    bindings::BindingStore,
+    bindings::{can_be_of, BindingStore},
     clap_args::{Cli, TerminateArgs},
     creds::{warn_of_deliveries, Parting},
-    dispatch::{ask_within, confirm_or_cancel, Answer},
+    dispatch::{ask_within, confirm_or_cancel, drop_typed_ahead, Answer},
     exit_code::code_for,
-    node::resolve_provider_node_id,
+    node::{refuse_unmanaged, resolve_provider_node_id},
     node_revoke::same_machine,
     output,
     plugin::{
@@ -21,10 +21,10 @@ use kleya_core::{
         TERMINATE_PROMPT_TIMEOUT_SECONDS, TERMINATE_RECHECK_SECONDS,
         TERMINATE_UNMOUNT_TIMEOUT_SECONDS,
     },
-    Error, ParsedConfig, Result,
+    Error, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{HostBinding, HostBindingState};
-use node_core::ProviderNodeId;
+use node_core::{ProviderNode, ProviderNodeId};
 use space_core::model::SpaceName;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -88,16 +88,10 @@ pub async fn run_within(
     cancel: &CancellationToken,
     limits: Limits,
 ) -> Result<i32> {
-    if !args.yes {
-        let question = format!("terminate '{}'?", args.handle);
-        if !confirm_or_cancel(question, cancel).await? {
-            return Err(Error::UserAborted);
-        }
-    }
     let store = BindingStore::open_default()?;
-    let mut binding = store.resolve(&args.handle)?;
-    if let Some(binding) = &binding {
-        check_scope(binding, cli)?;
+    let known = store.resolve(&args.handle)?;
+    if let Some(known) = &known {
+        check_scope(known, cli)?;
     }
 
     // A plugin or Node that is missing is found before any Space is unmounted.
@@ -105,17 +99,23 @@ pub async fn run_within(
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let (region, profile) = (cli.region.as_deref(), cli.profile.as_deref());
     let pcfg = build_provider_config(cfg, &provider, region, profile);
-    let mut client = NodeProviderClient::spawn(provider, &binary)?;
-    let target_id = match &binding {
-        Some(binding) => ProviderNodeId::new(&binding.host_id)?,
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
+    let target_id = match &known {
+        Some(known) => ProviderNodeId::new(&known.host_id)?,
         None => resolve_provider_node_id(&mut client, &args.handle, &pcfg, cancel).await?,
     };
-    if binding.is_none() {
-        // The provider can know a paired Node by a name that is no alias on this host.
-        binding = store.resolve(target_id.as_str())?;
-        if let Some(binding) = &binding {
-            check_scope(binding, cli)?;
+    // The provider can know a paired Node by a name that is no alias on this host.
+    let mut binding = binding_of(&store, &target_id, cli, &provider)?;
+    if !args.yes {
+        let node = client.describe(target_id.clone(), pcfg.clone(), cancel);
+        let question = end_question(&args.handle, &target_id, &node.await?)?;
+        drop_typed_ahead()?;
+        if !confirm_or_cancel(question, cancel).await? {
+            let _ = client.shutdown().await;
+            return Err(Error::UserAborted);
         }
+        // It can have been paired and given a Space while nobody answered.
+        binding = binding_of(&store, &target_id, cli, &provider)?;
     }
 
     if let Some(binding) = &binding {
@@ -140,6 +140,21 @@ pub async fn run_within(
     Ok(0)
 }
 
+/// What this host knows now about the machine to end.
+fn binding_of(
+    store: &BindingStore,
+    id: &ProviderNodeId,
+    cli: &Cli,
+    provider: &PluginName,
+) -> Result<Option<HostBinding>> {
+    let binding = store.of_machine(id.as_str())?;
+    if let Some(binding) = &binding {
+        check_scope(binding, cli)?;
+        check_provider(binding, provider)?;
+    }
+    Ok(binding)
+}
+
 fn check_scope(binding: &HostBinding, cli: &Cli) -> Result<()> {
     match cli.expected_account.as_deref() {
         Some(expected) if binding.scope != expected => Err(Error::ConfigInvalid {
@@ -150,6 +165,44 @@ fn check_scope(binding: &HostBinding, cli: &Cli) -> Result<()> {
         }),
         _ => Ok(()),
     }
+}
+
+/// Refuse a Node of another provider. An ID is unique only at its own, and another provider could
+/// end some other machine by it.
+fn check_provider(binding: &HostBinding, provider: &PluginName) -> Result<()> {
+    if can_be_of(binding, provider) {
+        return Ok(());
+    }
+    let known = &binding.provider;
+    Err(Error::ConfigInvalid {
+        reason: format!(
+            "this host knows '{}' as a Node of the compute provider '{known}', not of \
+             '{provider}'; to terminate that Node, add --provider {known}",
+            binding.host_id
+        ),
+    })
+}
+
+/// The first question: the ID of the Node, and its name at the provider.
+fn end_question(handle: &str, id: &ProviderNodeId, node: &ProviderNode) -> Result<String> {
+    if node.node_id != *id {
+        return Err(Error::Io(std::io::Error::other(format!(
+            "the compute provider plugin was asked about the Node {id} and answered with another"
+        ))));
+    }
+    refuse_unmanaged(node)?;
+    let name = node.name.as_deref();
+    let node = match name {
+        Some(name) => format!("'{name}' ({id})"),
+        None => format!("{id}, which has no name"),
+    };
+    let alias = if handle == id.as_str() || name == Some(handle) {
+        String::new()
+    } else {
+        // A name on this host, or one that the provider has changed since it was asked.
+        format!(", given as '{handle}'")
+    };
+    Ok(format!("terminate {node}{alias}?"))
 }
 
 /// Spaces that this host may have attached on the Node.
@@ -192,7 +245,7 @@ async fn release_spaces(
         output::hint(format_args!("space '{space}': {reason}"));
     }
     if !args.discard_unflushed {
-        let question = loss_question(&args.handle, &unconfirmed);
+        let question = loss_question(&args.handle, &binding.host_id, &unconfirmed);
         let kept = match ask_within(&question, limits.answer, cancel).await? {
             Answer::Yes => None,
             Answer::No => Some(Kept::Declined),
@@ -312,8 +365,13 @@ fn shortened(reason: &str) -> String {
     reason.chars().take(REASON_CHARS_MAX).collect()
 }
 
-fn loss_question(handle: &str, unconfirmed: &[Unconfirmed]) -> String {
+fn loss_question(handle: &str, id: &str, unconfirmed: &[Unconfirmed]) -> String {
     assert!(!unconfirmed.is_empty());
+    let node = if handle == id {
+        format!("'{id}'")
+    } else {
+        format!("'{handle}' ({id})")
+    };
     let names: Vec<String> = unconfirmed
         .iter()
         .map(|space| format!("'{}'", space.space))
@@ -321,7 +379,7 @@ fn loss_question(handle: &str, unconfirmed: &[Unconfirmed]) -> String {
     let kind = if names.len() == 1 { "Space" } else { "Spaces" };
     let names = names.join(", ");
     format!(
-        "terminate '{handle}' although edits in {kind} {names} may not be stored and would be lost?"
+        "terminate {node} although edits in {kind} {names} may not be stored and would be lost?"
     )
 }
 
@@ -363,9 +421,12 @@ mod tests {
 
     #[test]
     fn the_question_names_the_node_and_every_space() {
-        let one = loss_question("dev", &unconfirmed(&["docs"]));
-        assert!(one.contains("terminate 'dev'") && one.contains("in Space 'docs' may"));
-        let two = loss_question("dev", &unconfirmed(&["docs", "work"]));
+        let one = loss_question("dev", "n-1", &unconfirmed(&["docs"]));
+        assert!(
+            one.contains("terminate 'dev' (n-1) although") && one.contains("in Space 'docs' may")
+        );
+        let two = loss_question("n-1", "n-1", &unconfirmed(&["docs", "work"]));
+        assert!(two.starts_with("terminate 'n-1' although"), "{two}");
         assert!(two.contains("in Spaces 'docs', 'work' may"), "{two}");
     }
 

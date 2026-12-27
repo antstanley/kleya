@@ -2,7 +2,7 @@
 //! over `node-provider/v1` stdio plugins and `kleyad.sock` bridged streams (zero `iroh`).
 
 use crate::{
-    bindings::{read_bounded_file, refuse_revoked, BindingStore},
+    bindings::{can_be_of, read_bounded_file, refuse_revoked, BindingStore},
     bus::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
         resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
@@ -70,6 +70,8 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+/// Most Nodes that are named if a name fits several.
+const CHOICES_SHOWN_MAX: usize = 8;
 /// Status of a process that a signal ended, without the number of the signal.
 const SIGNAL_STATUS_BASE: i32 = 128;
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
@@ -1970,11 +1972,12 @@ async fn resolve_known_binding(
         cli.region.as_deref(),
         cli.profile.as_deref(),
     );
-    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
     let binding = store
-        .resolve(node_id.as_str())?
+        .of_machine(node_id.as_str())?
+        .filter(|binding| can_be_of(binding, &provider))
         .ok_or_else(|| Error::InstanceNotFound {
             name: handle.to_owned(),
             region: "local-bindings".into(),
@@ -1991,38 +1994,74 @@ pub(crate) async fn resolve_provider_node_id(
 ) -> Result<ProviderNodeId> {
     if let Ok(id) = ProviderNodeId::new(handle) {
         match client.describe(id.clone(), pcfg.clone(), cancel).await {
-            Ok(_) => return Ok(id),
-            // The provider has ended, so there is nobody to ask for a list.
-            Err(Error::UserAborted) => return Err(Error::UserAborted),
-            Err(_) => {}
+            Ok(node) if node.node_id == id => return refuse_unmanaged(&node).map(|()| id),
+            // It is not the ID of a Node, so it can be a name.
+            Ok(_) | Err(Error::InstanceNotFound { .. } | Error::ConfigInvalid { .. }) => {}
+            // It can be one. A Node with that text as its name would be the wrong one.
+            Err(err) => return Err(err),
         }
     }
-    let matches: Vec<ProviderNode> = client
-        .list(Some(handle.to_owned()), pcfg.clone(), cancel)
-        .await?;
-    match matches.as_slice() {
-        [one] => Ok(one.node_id.clone()),
+    let listed = client.list(Some(handle.to_owned()), pcfg.clone(), cancel);
+    only_named(listed.await?, handle)
+}
+
+/// Refuse a machine that `kleya` did not start. A plugin can show one, and need not refuse to end
+/// it.
+pub(crate) fn refuse_unmanaged(node: &ProviderNode) -> Result<()> {
+    if node.managed {
+        return Ok(());
+    }
+    let id = node.node_id.as_str();
+    Err(InstanceId::new(id).map_or_else(
+        |_| Error::UnmanagedNode { node: id.into() },
+        |instance| Error::UnmanagedInstance { instance },
+    ))
+}
+
+/// The only Node called `handle`, by what the provider answered to a request for that name.
+///
+/// A plugin can ignore the name or take it for a pattern, so each Node is compared.
+fn only_named(mut nodes: Vec<ProviderNode>, handle: &str) -> Result<ProviderNodeId> {
+    nodes.retain(|node| node.name.as_deref() == Some(handle));
+    match nodes.as_slice() {
+        [one] => refuse_unmanaged(one).map(|()| one.node_id.clone()),
         [] => Err(Error::InstanceNotFound {
             name: handle.to_owned(),
             region: "provider".into(),
         }),
         many => {
-            let aws_ids: Option<Vec<InstanceId>> = many
-                .iter()
-                .map(|n| InstanceId::new(n.node_id.as_str()).ok())
-                .collect();
-            if let Some(candidates) = aws_ids {
-                Err(Error::AmbiguousHandle {
-                    name: handle.to_owned(),
-                    candidates,
-                })
-            } else {
-                Err(Error::AmbiguousNodeHandle {
-                    name: handle.to_owned(),
-                    candidates: many.iter().map(|n| n.node_id.as_str().to_owned()).collect(),
-                })
-            }
+            output::hint(choices(many));
+            Err(ambiguous(handle, many))
         }
+    }
+}
+
+/// The IDs to choose from if several Nodes have the name that was given. The states tell a Node
+/// that has just been ended from one that took its name.
+fn choices(nodes: &[ProviderNode]) -> String {
+    assert!(nodes.len() > 1, "there is something to choose");
+    let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
+    let shown: Vec<_> = shown
+        .map(|node| format!("{} ({:?})", node.node_id, node.state))
+        .collect();
+    let more = nodes.len() - shown.len();
+    let rest = if more == 0 {
+        String::new()
+    } else {
+        format!(" and {more} more in `kleya list`")
+    };
+    format!("name one by its ID: {}{rest}", shown.join(", "))
+}
+
+fn ambiguous(handle: &str, nodes: &[ProviderNode]) -> Error {
+    let ids = nodes.iter().map(|node| node.node_id.as_str());
+    let name = handle.to_owned();
+    match ids.clone().map(InstanceId::new).collect() {
+        Ok(candidates) => Error::AmbiguousHandle { name, candidates },
+        Err(_) => Error::AmbiguousNodeHandle {
+            name,
+            candidates: ids.map(str::to_owned).collect(),
+        },
     }
 }
 
@@ -2311,6 +2350,30 @@ mod tests {
 
         base.space = Some("demo".into());
         assert!(validate_launch_flags(&base).is_err());
+    }
+
+    #[test]
+    fn at_most_eight_nodes_are_named_to_choose_from() {
+        let node = |n: usize| -> ProviderNode {
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock", "scope": "lab", "node_id": format!("n-{n}"),
+                "state": "running", "managed": true,
+            }))
+            .unwrap()
+        };
+        for (count, end) in [
+            (2, "n-0 (Running), n-1 (Running)"),
+            (CHOICES_SHOWN_MAX - 1, "n-6 (Running)"),
+            (CHOICES_SHOWN_MAX, "n-7 (Running)"),
+            (
+                CHOICES_SHOWN_MAX + 1,
+                "n-7 (Running) and 1 more in `kleya list`",
+            ),
+        ] {
+            let nodes: Vec<_> = (0..count).map(node).collect();
+            let text = choices(&nodes);
+            assert!(text.ends_with(end), "{text}");
+        }
     }
 
     #[test]

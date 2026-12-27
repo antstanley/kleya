@@ -10,6 +10,8 @@ use support::{noded, terminal_request, wait_for, Host};
 
 struct Noded {
     host: Host,
+    // Only Linux has a score that says whom the kernel ends first.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     daemon: tokio::process::Child,
 }
 

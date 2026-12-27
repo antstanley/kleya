@@ -28,6 +28,8 @@ use tokio::{
     net::UnixStream,
 };
 
+// Not on macOS, where a secret would go to the Keychain of whoever runs the tests.
+#[cfg(not(target_os = "macos"))]
 mod secrets;
 
 const TOKEN: [u8; 32] = [7; 32];
