@@ -343,6 +343,8 @@ The first message ends with the reason that `kleya-spaced` itself has given, for
 
 The second one says `kleya-spaced is already running` if another `kleya-spaced` still has the Space but does not answer. Usually it is about to end after an unmount, and `kleya` has waited for it for five seconds. Repeat the command. If the message stays, look for the process with `pgrep -fl kleya-spaced`.
 
+If the unmount itself is still storing edits, `kleya` waits for up to 30 seconds and then says `the unmount of space '...' that is under way did not end within 30s`. Repeat the command once the unmount has ended.
+
 ### `name each workspace that the node may change with --ws`
 
 `kleya space attach --node` exits `2` without `--ws` and `--shared-write`. Name each workspace, for example `--ws agent-1 --ws agent-2`, or give the Node [full access](spaces.md#what-a-node-may-change) with `--shared-write`. The message names the workspaces that the Node says it holds. Check that list before you use it.

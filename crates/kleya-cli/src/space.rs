@@ -82,7 +82,7 @@ use owner::{overtaken, CurrentAccess, Owner};
 pub(crate) use place::size;
 pub(crate) use quarantine::has_unrestored;
 pub use sign_commit::with_shim_command;
-use start::start_local_space;
+use start::{ask_or_start, is_absent, start_local_space, Unmounting};
 pub(crate) use status::retained_store;
 pub(crate) use unmount::unmount_at;
 
@@ -606,24 +606,10 @@ async fn attach_space(
         start_remote_space(cfg, binding, &name, cancel).await?;
     }
     let mut has_warned = false;
-    for _ in 0..ACCESS_ATTEMPTS_MAX {
-        let enrolled = match host {
-            AttachHost::Local { .. } => enroll_local_space(cfg, name.as_str(), cancel).await?,
-            AttachHost::Node(binding) => {
-                let request = SpaceIpcRequest::EnrollInfo {
-                    ipc_version: IPC_VERSION_V1,
-                };
-                send_remote_space_ipc(cfg, binding, name.as_str(), &request, cancel).await?
-            }
-        };
-        let paired = match host {
-            AttachHost::Local { .. } => None,
-            AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
-        };
-        check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
-        if matches!(host, AttachHost::Local { .. }) {
-            check_can_mount_here(&name, &enrolled)?;
-        }
+    let mut unmounting = Unmounting::new(name.as_str());
+    let mut attempts = 0;
+    while attempts < ACCESS_ATTEMPTS_MAX {
+        let enrolled = enroll(cfg, host, &name, cancel).await?;
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
         if current.state.revocations().names(&grant.member) && !has_warned {
             let member = &grant.member;
@@ -632,7 +618,19 @@ async fn attach_space(
             ));
             has_warned = true;
         }
-        let reply = deliver(cfg, host, &name, &request, cancel).await?;
+        let reply = deliver(cfg, host, &name, &request, cancel).await;
+        if matches!(host, AttachHost::Local { .. }) && has_ended(&reply) {
+            // The next daemon has other keys, so the grant is made again for it. The record may
+            // be the same, and this was no attempt.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Error::UserAborted),
+                paused = unmounting.pause() => paused?,
+            }
+            continue;
+        }
+        attempts += 1;
+        let reply = reply?;
         let refused = matches!(
             reply,
             SpaceIpcResponse::Error {
@@ -652,6 +650,37 @@ async fn attach_space(
         current = now;
     }
     Err(overtaken())
+}
+
+/// Whether the daemon that was just enrolled has begun to end since, or has ended.
+fn has_ended(reply: &Result<SpaceIpcResponse>) -> bool {
+    match reply {
+        Ok(reply) => reply.is_stopping(),
+        Err(Error::Io(err)) => is_absent(err),
+        Err(_) => false,
+    }
+}
+
+/// Ask the daemon of a Space on `host` for its keys, and check that it can be given a grant.
+async fn enroll(
+    cfg: &ParsedConfig,
+    host: AttachHost<'_>,
+    space: &SpaceName,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    let AttachHost::Node(binding) = host else {
+        let enrolled = enroll_local_space(cfg, space.as_str(), cancel).await?;
+        check_enrolled(None, &enrolled)?;
+        check_can_mount_here(space, &enrolled)?;
+        return Ok(enrolled);
+    };
+    let request = SpaceIpcRequest::EnrollInfo {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let enrolled = send_remote_space_ipc(cfg, binding, space.as_str(), &request, cancel).await?;
+    let paired = binding.node_endpoint.as_ref();
+    check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
+    Ok(enrolled)
 }
 
 /// Send an `attach-grant` to the daemon that was just enrolled.
@@ -772,11 +801,7 @@ async fn enroll_local_space(
     let request = SpaceIpcRequest::EnrollInfo {
         ipc_version: IPC_VERSION_V1,
     };
-    let running = send_local_space_ipc(name, &request).await;
-    if running.as_ref().map_or_else(is_invalid_reply, |_| true) {
-        return running;
-    }
-    start_local_space(cfg, name, &request, cancel).await
+    ask_or_start(cfg, name, &request, cancel).await
 }
 
 /// Mint a signed `SpaceGrant` and wrap the current keys under the daemon's `ML-KEM-768`

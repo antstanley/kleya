@@ -399,10 +399,8 @@ async fn an_attach_that_the_end_of_the_daemon_overtakes_leaves_no_presence() {
     let reply = host.ipc(request).await;
     host.line.clear();
     assert!(*has_ended.lock().unwrap());
-    let SpaceIpcResponse::Error { reason, .. } = reply else {
-        panic!("expected a refusal, got {reply:?}");
-    };
-    assert!(reason.contains("is stopping"), "{reason}");
+    // By this `kleya` knows that the next daemon can do it.
+    assert!(reply.is_stopping(), "{reply:?}");
     assert_eq!(lab.keys(s3_keys::PEERS_PREFIX).await, Vec::<String>::new());
     Arc::into_inner(host).unwrap().stop().await;
 }

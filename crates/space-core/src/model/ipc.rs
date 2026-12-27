@@ -441,6 +441,11 @@ fn validate_path(field: &str, path: &str, bytes_max: usize) -> Result<()> {
     Ok(())
 }
 
+/// What a daemon answers to a request that would use a Space while it is being unmounted, or has
+/// been. The next daemon can answer it, or this one if the unmount fails. Earlier versions say the
+/// same.
+pub const DAEMON_STOPPING_REASON: &str = "kleya-spaced is stopping; repeat the command";
+
 /// Local `0600` Unix-socket control response returned by `kleya-spaced`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -627,6 +632,12 @@ pub enum SpaceIpcResponse {
 }
 
 impl SpaceIpcResponse {
+    /// Whether the daemon has refused because of an unmount, with [`DAEMON_STOPPING_REASON`].
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        matches!(self, Self::Error { reason, .. } if reason.ends_with(DAEMON_STOPPING_REASON))
+    }
+
     /// Validate structural invariants on outgoing/incoming IPC responses.
     pub fn validate(&self) -> Result<()> {
         match self {

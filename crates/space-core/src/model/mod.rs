@@ -40,7 +40,7 @@ pub use identifiers::{
 pub use init_state::{InitState, LayoutName};
 pub use ipc::{
     validate_store_dir, RestoreState, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-    StoreMoveState, StorePlaceState, StoreVolume,
+    StoreMoveState, StorePlaceState, StoreVolume, DAEMON_STOPPING_REASON,
 };
 pub use lease_mark::LeaseMark;
 pub use mount_support::MountSupport;

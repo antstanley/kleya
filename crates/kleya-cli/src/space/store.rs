@@ -6,7 +6,7 @@ use super::{
     load_space_config,
     place::{self, both_places, Setting, OLDER_REASON},
     send_local_space_ipc,
-    start::{start_local_space, SPACED_AUTOSTART_POLL},
+    start::{start_local_space, Unmounting, SPACED_AUTOSTART_POLL},
 };
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
@@ -116,7 +116,21 @@ pub(super) async fn run_move(
         Err(Error::UserAborted) => return Ok(INTERRUPTED),
         begun => begun?,
     };
+    let mut unmounting = Unmounting::new(space.as_str());
     loop {
+        // The move waits for an unmount, and then only the next daemon can make it.
+        if answer.is_stopping() {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(INTERRUPTED),
+                paused = unmounting.pause() => paused?,
+            }
+            answer = match begin(cfg, space, &setting, cancel).await {
+                Err(Error::UserAborted) => return Ok(INTERRUPTED),
+                begun => begun?,
+            };
+            continue;
+        }
         let now = match answer {
             SpaceIpcResponse::StoreMove {
                 state,

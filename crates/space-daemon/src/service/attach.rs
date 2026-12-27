@@ -31,7 +31,7 @@ use space_core::{
     limits::CLAIM_TIMEOUT_SECONDS,
     model::{
         IrohEndpointId, LeaseMode, ReaderIdentity, SpaceConfig, SpaceGrant, SpaceIpcResponse,
-        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName, DAEMON_STOPPING_REASON,
     },
     ports::{Moment, ObjectStore},
     record_time::StoreTime,
@@ -985,9 +985,7 @@ async fn withdraw_presence(access: &Access) {
 }
 
 pub(super) fn daemon_is_stopping() -> SpaceError {
-    SpaceError::Io(io::Error::other(
-        "kleya-spaced is stopping; repeat the command",
-    ))
+    SpaceError::Io(io::Error::other(DAEMON_STOPPING_REASON))
 }
 
 fn other_space() -> SpaceError {

@@ -2,7 +2,7 @@
 
 use super::{
     author, enter, map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc,
-    sign_commit,
+    sign_commit, start::is_absent,
 };
 use crate::output;
 use kleya_core::{secrets::other_logins, Error, Result};
@@ -150,12 +150,6 @@ async fn stop(child: &mut Child) -> io::Result<()> {
         return Ok(());
     }
     child.kill().await
-}
-
-/// Whether nothing listens on a socket.
-fn is_absent(err: &io::Error) -> bool {
-    use io::ErrorKind::{ConnectionRefused, NotFound};
-    matches!(err.kind(), NotFound | ConnectionRefused)
 }
 
 impl Target {

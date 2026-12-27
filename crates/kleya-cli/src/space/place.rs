@@ -3,9 +3,9 @@
 //! The daemon decides, because it holds the lock of the Space. What is here asks it, and explains
 //! the answer.
 
-use super::{map_space_ipc_error, send_local_space_ipc, start_local_space, utc};
+use super::{map_space_ipc_error, send_local_space_ipc, start::ask_or_start, utc};
 use crate::{
-    bus::{is_invalid_reply, resolve_runtime_paths},
+    bus::resolve_runtime_paths,
     config_loader::{self, unusual_file},
     exit_code, output,
 };
@@ -157,22 +157,7 @@ pub(super) async fn compare(
     cancel: &CancellationToken,
 ) -> Result<Compared> {
     let request = setting.request()?;
-    let asked = async {
-        match send_local_space_ipc(space.as_str(), &request).await {
-            Err(err) if !is_invalid_reply(&err) => {
-                // A wrong setting is found before a program is started for it.
-                request.validate().map_err(super::map_space_err)?;
-                start_local_space(cfg, space.as_str(), &request, cancel).await
-            }
-            answered => answered,
-        }
-    };
-    let answer = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        answer = asked => answer?,
-    };
-    match answer {
+    match ask_or_start(cfg, space.as_str(), &request, cancel).await? {
         SpaceIpcResponse::StorePlace {
             state: StorePlaceState::Ready,
             store_dir,

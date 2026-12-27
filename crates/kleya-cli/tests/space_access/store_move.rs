@@ -340,6 +340,26 @@ async fn an_interrupted_command_ends_the_move() {
     }
 }
 
+/// The move waits for an unmount, and the daemon that has ended the Space cannot make it any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_during_an_unmount_is_made_by_the_next_daemon() {
+    let mut site = Site::new().await;
+    stop(&mut site).await;
+    let (daemon, asked) = fake_daemon(&site, |before, _| match before {
+        0 => at(StoreMoveState::Checking, None),
+        1 | 2 => SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::Io,
+            reason: "io: kleya-spaced is stopping; repeat the command".into(),
+        },
+        _ => at(StoreMoveState::Done, None),
+    });
+    let out = site.run(&MOVE).await.exits(0);
+    assert_eq!(asked.load(Ordering::SeqCst), 4, "{out:?}");
+    has(&out, &["space 'alpha' is being unmounted; waiting"]);
+    daemon.abort();
+    assert!(daemon.await.unwrap_err().is_cancelled());
+}
+
 /// The daemon tells the end once, and then knows of no move that could be cancelled.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_end_that_is_on_its_way_during_an_interrupt_is_not_lost() {

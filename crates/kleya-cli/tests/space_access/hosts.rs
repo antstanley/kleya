@@ -292,6 +292,60 @@ async fn a_grant_is_made_again_only_if_a_newer_record_does_not_end_it() {
     assert!(!bench.is_ended(&bob).await);
 }
 
+/// An unmount can begin before the first question of a mount, and before its grant arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_during_an_unmount_waits_for_the_next_daemon() {
+    let bench = Bench::new().await;
+    // Each daemon has a key of its own.
+    let (old, next) = (bench.member().await, bench.member().await);
+    let machine = &bench.machine;
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let stopping = || SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: "io: kleya-spaced is stopping; repeat the command".into(),
+    };
+    let (mut asked, mut grants) = (0, Vec::new());
+    let daemon = async {
+        loop {
+            let mut stream = listener.accept().await;
+            let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { .. } => {
+                    asked += 1;
+                    if asked <= 3 {
+                        stopping()
+                    } else {
+                        ready_place(machine)
+                    }
+                }
+                SpaceIpcRequest::EnrollInfo { .. } if grants.is_empty() => old.enroll_info(),
+                SpaceIpcRequest::EnrollInfo { .. } => next.enroll_info(),
+                SpaceIpcRequest::AttachGrant { grant, .. } => {
+                    grants.push(grant.member);
+                    if grants.len() == 1 {
+                        stopping()
+                    } else {
+                        SpaceIpcResponse::Ok
+                    }
+                }
+                _ => refused(),
+            };
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    };
+    let mountpoint = machine.path("mount").display().to_string();
+    let args = ["mount", "alpha", "--mountpoint", &mountpoint];
+    let out = tokio::select! {
+        out = machine.run(&args) => out.exits(0),
+        () = daemon => unreachable!(),
+    };
+    assert_eq!((asked, grants), (4, vec![old.endpoint, next.endpoint]));
+    let waits = "space 'alpha' is being unmounted; waiting";
+    // Once for each step that had to wait.
+    assert_eq!(out.stderr.matches(waits).count(), 2, "{out:?}");
+}
+
 /// The user hears how to store a manifest, unless only `init` with the first keys could.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mount_without_a_manifest_says_so() {
