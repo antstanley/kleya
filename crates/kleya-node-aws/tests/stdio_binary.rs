@@ -113,6 +113,8 @@ async fn binary_speaks_node_provider_v1_on_stdio() {
 async fn answers(requests: &[serde_json::Value]) -> Vec<NodeProviderResponse> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kleya-node-aws"))
         .env_clear()
+        // Without its environment a coverage build writes its data where it runs.
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
