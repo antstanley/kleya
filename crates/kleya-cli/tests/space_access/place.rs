@@ -325,6 +325,24 @@ async fn edits_that_a_mount_finds_in_quarantine_are_named_until_they_are_back() 
     assert_eq!(site.status().await["quarantines"]["count"], 0);
 }
 
+/// Something in a daemon that has ended can still be running, for example a thread that waits for a
+/// disk that was pulled out. The next daemon gets the store of an earlier version all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_has_ended_gives_up_the_place_of_an_earlier_version() {
+    let mut site = Site::new().await;
+    site.leave_store().await;
+    stop(&mut site).await;
+    let below = as_earlier_version(&site).join("kleya/spaces");
+    site.set_dir(&below);
+    site.serve();
+    let out = site.mount().await.exits(0);
+    has(&out, &["goes on with what an earlier version"]);
+    let rest = Arc::clone(site.daemon.as_ref().unwrap().daemon());
+    site.unmount_offline().await;
+    site.mount().await.exits(0);
+    drop(rest);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_difference_stops_a_mount() {
     let mut site = Site::new().await;
