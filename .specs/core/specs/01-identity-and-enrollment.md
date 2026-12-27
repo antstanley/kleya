@@ -1,6 +1,6 @@
 # 01 — Host Identity and Post-Quantum Enrollment
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** core
 
 Every machine running `kleyad` maintains one durable composite host identity (`Ed25519` + `ML-DSA-65`) and authenticates controller-to-Node trust relationships over ALPN `kleya/core/1` before routing any `paired-controller-only` capability traffic. See [`canonical-types.schema.json`](canonical-types.schema.json) for `HostBinding`, `NodeKind`, `CoreFrame`, `EnrollOpenRequest`, and `EnrollOpenResponse`.
 
@@ -78,7 +78,7 @@ Step 2 closes every kind of session with that peer:
 **Decisions**
 
 - *Out-of-process `enroll-provider/v1` helper.* **Run cloud workload secret decryption in a tiny standalone helper (`kleya-enroll-aws`) invoked once by `kleyad` on first boot.** Removes all AWS SDK dependencies from `kleyad` while keeping AWS IMDSv2 + KMS decrypt isolated from `kleya-node-aws`'s workstation-only EC2 SDKs.
-- *Provider-neutral `HostBinding`.* **Generalize `RemoteBinding` into `HostBinding` carrying `node_kind` (`NodeKind`: `aws-ec2`, `bare-metal`, `macos`, `container`) and optional provider coordinates.** Allows bare-metal Linux servers, Mac Studios, and non-AWS cloud VMs to enroll into `kleyad` using identical post-quantum trust semantics.
+- *Provider-neutral `HostBinding`.* **Generalize `RemoteBinding` into `HostBinding` carrying `node_kind` (`NodeKind`: `aws-ec2`, `aws-fargate`, `aws-microvm`, `bare-metal`, `macos`, `container`) and optional provider coordinates.** Allows bare-metal Linux servers, Mac Studios, and non-AWS cloud VMs to enroll into `kleyad` using identical post-quantum trust semantics.
 - *Zero legacy `ProofMode::Upgrade` in `kleya/core/1`.* **Require `node_pqc` and `pairing_key` on every paired `HostBinding` under `kleya/core/1`.** Early-stage development imposes no obligation to preserve bare-`Ed25519` upgrade paths.
 - *Handshake bound to its connection.* **Include the TLS exporter value in the signed transcript.** Frames after the handshake are protected by TLS, whose peer identity is `Ed25519` alone. Without the binding, a break of `Ed25519` would let a genuine handshake authorize someone else's frames.
 - *Revocation order.* **Store, close, then tell the Node.** The Node being removed may be the one that is compromised, so the controller must not depend on its reply.

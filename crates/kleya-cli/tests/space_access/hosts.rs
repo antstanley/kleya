@@ -609,9 +609,18 @@ impl FakeNode {
         let node = json!({
             "provider": "mock", "scope": "lab", "node_id": "box-2", "name": "box-2",
             "state": "running", "managed": true,
+            "backend": "metal", "node_kind": "bare-metal",
         });
         let answers = [
-            json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"}),
+            json!({"kind": "provider-info", "id": 0, "info": {
+                "provider": "mock", "protocol": "node-provider/v1", "version": "1",
+                "backends": [{
+                    "name": "metal", "node_kind": "bare-metal", "markets": [],
+                    "enrollment_modes": ["secret"], "spaces": "mount",
+                }],
+            }}),
+            json!({"kind": "preflight", "id": 0, "scope": "lab", "backend": "metal",
+                "enrollment": "secret", "delivery_key": "key"}),
             json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node}),
             json!({"kind": "node", "id": 0, "node": node}),
         ];
@@ -871,10 +880,14 @@ async fn a_launch_names_the_steps_after_the_last_one_that_was_done() {
         assert_eq!(asked.grants.len(), usize::from(has_space));
         let lines = out.stderr.lines();
         let named: Vec<_> = lines.filter(|line| line.starts_with("  kleya")).collect();
+        // The plugin says `box-2`, but the name that was made up is the one of this host.
+        let name = out.stdout.trim().rsplit_once("name=").unwrap().1;
+        let binding = bench.machine.bindings().resolve(name).unwrap();
+        assert_eq!(binding.unwrap().host_id, "box-2");
         let expected = [
-            "  kleya space attach alpha --node box-2 --ws agent-1".to_owned(),
-            format!("  kleya node configure box-2 {machine}"),
-            format!("  kleya library attach {team} --node box-2"),
+            format!("  kleya space attach alpha --node {name} --ws agent-1"),
+            format!("  kleya node configure {name} {machine}"),
+            format!("  kleya library attach {team} --node {name}"),
         ];
         assert_eq!(named, expected[usize::from(has_space)..], "{out:?}");
     }

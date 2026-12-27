@@ -5,10 +5,16 @@ use node_core::{ProviderErrorCode, ProviderNodeId};
 const NODE: &str = "i-0123456789abcdef0";
 
 async fn missing(script: Vec<(&'static str, Answer)>) -> AwsPluginError {
-    let fake = FakeEc2::answering(script);
     let id = ProviderNodeId::new(NODE).unwrap();
-    let error = fake.connected().await.describe(&id).await.unwrap_err();
+    let fake = FakeEc2::answering(script.clone());
+    let direct = fake.connected().await.describe(&id).await.unwrap_err();
     assert_eq!(fake.calls().len(), 2);
+    // The plugin asks through the trait, and has to say the same.
+    let fake = FakeEc2::answering(script);
+    let error = fake.backend().describe(&id).await.unwrap_err();
+    assert_eq!(fake.calls().len(), 2);
+    assert_eq!(error.verified_absence(), direct.verified_absence());
+    assert_eq!(error.sanitized_message(), direct.sanitized_message());
     error
 }
 
@@ -73,6 +79,13 @@ async fn an_endpoint_in_place_of_aws_proves_nothing() {
         assert_eq!(error.verified_absence(), None, "{service:?}");
         assert!(error.to_string().contains("in place of AWS"), "{error}");
         assert_eq!(fake.calls().len(), 2);
+
+        let fake = FakeEc2::answering(vec![account(), refused("InvalidInstanceID.NotFound")]);
+        let backend = fake.redirected_backend(service);
+        let error = backend.describe(&id).await.unwrap_err();
+        assert_eq!(error.verified_absence(), None, "{service:?}");
+        assert!(error.to_string().contains("in place of AWS"), "{error}");
+        assert_eq!(fake.calls().len(), 2);
     }
     // Another service says nothing about EC2.
     let fake = FakeEc2::answering(vec![account(), refused("InvalidInstanceID.NotFound")]);
@@ -80,4 +93,7 @@ async fn an_endpoint_in_place_of_aws_proves_nothing() {
     let id = ProviderNodeId::new(NODE).unwrap();
     let error = provider.describe(&id).await.unwrap_err();
     assert_eq!(error.verified_absence(), Some(SCOPE));
+    let fake = FakeEc2::answering(vec![account(), refused("InvalidInstanceID.NotFound")]);
+    let error = fake.redirected_backend(Some("S3")).describe(&id).await;
+    assert_eq!(error.unwrap_err().verified_absence(), Some(SCOPE));
 }

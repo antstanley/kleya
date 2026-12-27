@@ -1,6 +1,6 @@
 # 03 — Configuration
 
-**Status:** Draft · **Date:** 2026-12-26 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya loads one optional provider-neutral configuration file. Serde fills omitted defaults. Command overrides apply separately during invocation.
 
@@ -73,6 +73,7 @@ github = { provider = "gh", selector = "github.com", identity = "alice" }
 region = "eu-west-1"
 profile = "default"
 account_id = "111122223333"  # optional; every command refuses another account
+backend = "ec2"              # the only one
 instance_type = "m8g.xlarge"
 disk_gib = 100               # 8-16384
 market = "spot"

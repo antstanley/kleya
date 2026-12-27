@@ -13,6 +13,7 @@ mod space;
 mod teardown;
 
 use crate::{
+    backend::Backend,
     config::AwsProviderConfig,
     identity::{self, Identity},
     limits::{IAM_PROPAGATION_SECONDS_MAX, VERSIONING_PROPAGATION_MINUTES},
@@ -27,9 +28,6 @@ use plan::{check_owner, compare, KeyReading, KeyState, NotOwn, Now, Planned, Rea
 use space::{BucketReading, Wanted};
 use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
-
-/// The backend that this version can set up.
-pub const BACKEND_EC2: &str = "ec2";
 
 /// The account and region that a setup is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,10 +188,8 @@ fn check_spec(spec: &SetupSpec, cfg: &AwsProviderConfig) -> Result<()> {
     if spec.space_access.iter().any(|access| directory(&access)) {
         return refused("Spaces cannot use an S3 directory bucket");
     }
-    if let Some(other) = spec.backends.iter().find(|name| *name != BACKEND_EC2) {
-        return Err(AwsPluginError::ConfigInvalid(format!(
-            "this kleya-node-aws does not know the backend '{other}', only '{BACKEND_EC2}'"
-        )));
+    for name in &spec.backends {
+        Backend::named(name)?;
     }
     match (&spec.account, &cfg.account_id) {
         (Some(asked), Some(configured)) if asked != configured => {

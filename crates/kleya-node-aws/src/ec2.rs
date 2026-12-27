@@ -5,20 +5,24 @@
 //! launches, and zero legacy SSH keypairs or launch templates.
 
 use crate::{
+    backend::{Backend, ComputeBackend, LaunchOutcome, Verified},
     bootstrap::render_encoded_user_data,
     client::asks_aws_itself,
     config::{check_disk_gib, AwsProviderConfig},
+    enrollment::{self, SealRequest},
     identity,
     limits::{IAM_PROPAGATION_SECONDS_MAX, SECURITY_GROUP_VISIBLE_SECONDS_MAX},
     mapping::{map_instance, name_tag},
     patience::Patience,
     purchase::Purchase,
     refusal::{classify, Wanted},
+    rpc::EnrollmentSealParams,
     run_request::{self, RunPlan},
     setup::{Place, Setup},
     spot::has_ended,
     AwsPluginError, Result,
 };
+use async_trait::async_trait;
 use aws_config::SdkConfig;
 use aws_sdk_ec2::{
     error::{ProvideErrorMetadata, SdkError},
@@ -253,13 +257,97 @@ pub fn build_encrypted_root_block_device_mapping(
         .build())
 }
 
-/// Result of `launch`: either a dry-run summary or a live [`ProviderNode`].
-#[derive(Debug, Clone)]
-pub enum LaunchOutcome {
-    /// Dry-run plan validated without calling `RunInstances`.
-    DryRun(String),
-    /// Live EC2 instance created via `RunInstances`.
-    Created(ProviderNode),
+/// The backend `ec2`: one [`AwsEc2Provider`] for each request.
+pub struct Ec2Backend {
+    sdk: SdkConfig,
+    cfg: AwsProviderConfig,
+}
+
+impl Ec2Backend {
+    /// The backend for the account and region of `sdk`.
+    #[must_use]
+    pub const fn new(sdk: SdkConfig, cfg: AwsProviderConfig) -> Self {
+        Self { sdk, cfg }
+    }
+
+    /// The backend with the credentials that `cfg` names.
+    pub async fn connect(cfg: AwsProviderConfig) -> Self {
+        Self::new(cfg.sdk().await, cfg)
+    }
+
+    async fn provider(&self) -> Result<AwsEc2Provider> {
+        AwsEc2Provider::connect(&self.sdk, &self.cfg).await
+    }
+}
+
+#[async_trait]
+impl ComputeBackend for Ec2Backend {
+    async fn preflight(&self, enrollment: Enrollment) -> Result<Verified> {
+        let (scope, delivery_key) = match enrollment {
+            Enrollment::Secret => {
+                let (scope, key) = enrollment::preflight(&self.sdk, &self.cfg).await?;
+                (scope, Some(key))
+            }
+            // It needs no setup, but the record of the Node has to say in which account it is.
+            Enrollment::Fingerprint => {
+                let provider = self.provider().await?;
+                (provider.known_scope()?.to_owned(), None)
+            }
+        };
+        Ok(Verified {
+            scope,
+            delivery_key,
+        })
+    }
+
+    async fn launch(
+        &self,
+        spec: &NodeLaunchSpec,
+        cancel: &CancellationToken,
+    ) -> Result<LaunchOutcome> {
+        let provider = self.provider().await?;
+        provider.launch(spec, &self.cfg, cancel).await
+    }
+
+    async fn wait_running(
+        &self,
+        node_id: &ProviderNodeId,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<ProviderNode> {
+        let provider = self.provider().await?;
+        provider.wait_running(node_id, timeout, cancel).await
+    }
+
+    async fn list(&self, name: Option<&str>) -> Result<Vec<ProviderNode>> {
+        self.provider().await?.list(name).await
+    }
+
+    async fn describe(&self, node_id: &ProviderNodeId) -> Result<ProviderNode> {
+        self.provider().await?.describe(node_id).await
+    }
+
+    async fn find_by_nonce(&self, launch_nonce: &str) -> Result<Vec<ProviderNode>> {
+        self.provider().await?.find_by_nonce(launch_nonce).await
+    }
+
+    async fn terminate(&self, node_id: &ProviderNodeId) -> Result<()> {
+        self.provider().await?.terminate(node_id).await
+    }
+
+    async fn seal(&self, params: &EnrollmentSealParams<'_>) -> Result<String> {
+        let request = SealRequest {
+            region: &self.cfg.region,
+            account_id: self.cfg.account_id.as_deref(),
+            delivery_key: params.delivery_key,
+            host_id: params.host_id.as_str(),
+            nonce: params.nonce,
+            controller: params.controller,
+            node_endpoint: params.node_endpoint,
+            secret_b64: params.secret_b64,
+        };
+        enrollment::seal(&self.sdk, &request).await
+    }
 }
 
 impl AwsEc2Provider {
@@ -295,6 +383,18 @@ impl AwsEc2Provider {
     /// the region.
     fn verified_scope(&self) -> Option<&str> {
         self.setup.as_ref().map(|_| self.scope.as_str())
+    }
+
+    /// The same for a launch, which is refused without an account.
+    fn known_scope(&self) -> Result<&str> {
+        self.verified_scope().ok_or_else(|| {
+            AwsPluginError::MissingField("sts.account").leaving(
+                "nothing was started, because AWS did not say to which account these credentials \
+                 belong, and the record of the Node would not say where it is. See what \
+                 `aws sts get-caller-identity` says, and launch again"
+                    .into(),
+            )
+        })
     }
 
     /// That EC2 does not know `node_id`. Only AWS itself can say so about a scope: an emulator knows
@@ -539,14 +639,7 @@ impl AwsEc2Provider {
         let purchase = Purchase::resolve(spec.market, cfg)?;
         let disk_gib = check_disk_gib(spec.disk_gib.unwrap_or(cfg.disk_gib))?;
         let user_data_b64 = render_encoded_user_data(spec, cfg)?;
-        if self.verified_scope().is_none() {
-            return Err(AwsPluginError::MissingField("sts.account").leaving(
-                "nothing was started, because AWS did not say to which account these credentials \
-                 belong, and the record of the Node would not say where it is. See what \
-                 `aws sts get-caller-identity` says, and launch again"
-                    .into(),
-            ));
-        }
+        self.known_scope()?;
         let ami_id = self.resolve_ami(cfg).await?;
         let root_mapping = self
             .resolve_encrypted_root_mapping(&ami_id, disk_gib)
@@ -558,10 +651,11 @@ impl AwsEc2Provider {
         if spec.dry_run {
             let root_dev = root_mapping.device_name().unwrap_or("root");
             return Ok(LaunchOutcome::DryRun(format!(
-                "dry-run aws launch name={} region={} zone={} instance_type={instance_type} \
-                 market={} disk_gib={disk_gib} ami={ami_id} subnet={} \
+                "dry-run aws launch name={} backend={} region={} zone={} \
+                 instance_type={instance_type} market={} disk_gib={disk_gib} ami={ami_id} subnet={} \
                  root={root_dev}(encrypted=true,delete_on_termination=true)",
                 spec.name,
+                Backend::Ec2.name(),
                 self.region,
                 placement.zone,
                 purchase.market(),

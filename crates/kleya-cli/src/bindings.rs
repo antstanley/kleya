@@ -314,6 +314,15 @@ impl BindingStore {
         Ok(None)
     }
 
+    /// The name that [`Self::name_of`] gives, if the Node is one of `provider`.
+    pub fn name_at(&self, provider: &str, host_id: &str) -> Result<Option<String>> {
+        let known = self.of_machine(host_id)?;
+        if known.is_none_or(|binding| binding.provider.as_str() != provider) {
+            return Ok(None);
+        }
+        self.name_of(host_id)
+    }
+
     /// Load the [`HostBinding`] of the machine that a provider knows by `id`, and never that of
     /// another one that has this text as its name on this host.
     pub(crate) fn of_machine(&self, id: &str) -> Result<Option<HostBinding>> {
@@ -564,6 +573,23 @@ mod tests {
             state: HostBindingState::Paired,
             revoke_acknowledged: false,
         })
+    }
+
+    #[test]
+    fn a_name_belongs_to_the_provider_of_the_binding() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let store = BindingStore::open_at(tmp.path().join("bindings"))?;
+        let binding = paired("box-1", 'b')?;
+        store.save(&binding, None)?;
+        assert_eq!(store.name_at("manual", "box-1")?, None);
+        store.save(&binding, Some("zoo"))?;
+        store.save(&binding, Some("attic"))?;
+        assert_eq!(store.name_at("manual", "box-1")?.as_deref(), Some("attic"));
+        assert_eq!(store.name_at("aws", "box-1")?, None);
+        for unknown in ["box-2", "", "../aliases", "a/b"] {
+            assert_eq!(store.name_at("manual", unknown)?, None, "{unknown}");
+        }
+        Ok(())
     }
 
     #[test]

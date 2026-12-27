@@ -6,9 +6,10 @@
 
 use kleya_core::{model::market::MarketKind, remote::Enrollment};
 use kleya_node_aws::{
+    backend::LaunchOutcome,
     client::load_sdk_config,
     config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
-    ec2::{AwsEc2Provider, LaunchOutcome},
+    ec2::AwsEc2Provider,
     enrollment, identity,
     setup::{self, Place, Setup, Stepped},
 };
@@ -98,6 +99,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         name: "floci-node-test".into(),
         launch_nonce: nonce.clone(),
         controller: "2".repeat(64),
+        backend: None,
         enrollment: Enrollment::Fingerprint,
         delivery_key: None,
         instance_type: None,
@@ -218,6 +220,7 @@ async fn floci_setup_twice_and_launch_with_a_secret() {
         name: "floci-setup-test".into(),
         launch_nonce: "3".repeat(64),
         controller: "2".repeat(64),
+        backend: None,
         enrollment: Enrollment::Secret,
         delivery_key: Some(key),
         instance_type: None,

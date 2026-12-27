@@ -18,8 +18,9 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::body::SdkBody;
 use aws_types::service_config::{LoadServiceConfig, ServiceConfigKey};
 use kleya_node_aws::{
+    backend::ComputeBackend,
     config::AwsProviderConfig,
-    ec2::AwsEc2Provider,
+    ec2::{AwsEc2Provider, Ec2Backend},
     identity::Identity,
     setup::{Place, Setup},
 };
@@ -32,6 +33,13 @@ const ACCOUNT: &str = "000000000000";
 const REGION: &str = "eu-west-1";
 /// Where [`FakeEc2::provider`] works.
 pub const SCOPE: &str = "000000000000/eu-west-1";
+
+fn config() -> AwsProviderConfig {
+    AwsProviderConfig {
+        region: REGION.into(),
+        ..AwsProviderConfig::default()
+    }
+}
 
 /// The parameters of one request.
 pub type Call = BTreeMap<String, String>;
@@ -103,23 +111,33 @@ impl FakeEc2 {
         Self::connect(self.sdk()).await
     }
 
+    /// The backend behind its trait, as the plugin uses it.
+    pub fn backend(&self) -> Box<dyn ComputeBackend> {
+        Box::new(Ec2Backend::new(self.sdk(), config()))
+    }
+
     /// The same if the endpoint of `service` alone, or of all with `None`, is not that of AWS.
     pub async fn redirected(&self, service: Option<&'static str>) -> AwsEc2Provider {
+        Self::connect(self.redirected_sdk(service)).await
+    }
+
+    /// [`Self::backend`] with the endpoint of [`Self::redirected`].
+    pub fn redirected_backend(&self, service: Option<&'static str>) -> Box<dyn ComputeBackend> {
+        Box::new(Ec2Backend::new(self.redirected_sdk(service), config()))
+    }
+
+    fn redirected_sdk(&self, service: Option<&'static str>) -> SdkConfig {
         const EMULATOR: &str = "http://localhost:4566";
         let sdk = self.sdk().into_builder();
         let sdk = match service {
             Some(service) => sdk.service_config(Redirected(service, EMULATOR)),
             None => sdk.endpoint_url(EMULATOR),
         };
-        Self::connect(sdk.build()).await
+        sdk.build()
     }
 
     async fn connect(sdk: SdkConfig) -> AwsEc2Provider {
-        let cfg = AwsProviderConfig {
-            region: REGION.into(),
-            ..AwsProviderConfig::default()
-        };
-        AwsEc2Provider::connect(&sdk, &cfg).await.unwrap()
+        AwsEc2Provider::connect(&sdk, &config()).await.unwrap()
     }
 
     /// The calls that were made. Fails if one was not expected, or an expected one is missing.

@@ -27,7 +27,7 @@
     "ProviderPluginStatus": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["provider", "binary_path", "protocol", "enrollment_modes"],
+      "required": ["provider", "binary_path", "protocol", "enrollment_modes", "backends"],
       "properties": {
         "provider": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/PluginName" },
         "binary_path": { "type": "string", "minLength": 1 },
@@ -36,7 +36,14 @@
         "enrollment_modes": {
           "type": "array",
           "minItems": 1,
-          "items": { "enum": ["secret", "fingerprint"] }
+          "description": "Those of all backends.",
+          "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/EnrollmentMode" }
+        },
+        "backends": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": { "$ref": "https://kleya.dev/schemas/nodes-canonical-types.schema.json#/$defs/NodeBackendInfo" }
         }
       }
     },

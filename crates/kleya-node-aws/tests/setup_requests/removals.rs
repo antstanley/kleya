@@ -361,6 +361,39 @@ async fn an_instance_of_others_without_the_profile_does_not_stop_a_teardown() {
     check_others(&fake);
 }
 
+/// A teardown leaves a profile without kleya's tags alone, so its instances lose nothing.
+#[tokio::test(start_paused = true)]
+async fn an_instance_with_a_profile_that_only_has_the_name_does_not_stop_a_teardown() {
+    let fake = furnished().await;
+    fake.with(|world| {
+        world.roles.get_mut(NODE).unwrap().tags.clear();
+        world.profiles.get_mut(NODE).unwrap().tags.clear();
+        world.instances.push(foreign("i-batch", "running"));
+    });
+    let plan = fake.tear_down(REGION, |_| {}).await.unwrap();
+    for id in ["node-profile", "node-role"] {
+        assert_eq!(step(&plan, id).action, SetupAction::Keep);
+    }
+    fake.with(|world| assert!(world.profiles.contains_key(NODE) && world.roles.contains_key(NODE)));
+
+    // The role is kleya's: then nothing goes.
+    let fake = furnished().await;
+    fake.with(|world| {
+        world.profiles.get_mut(NODE).unwrap().tags.clear();
+        world.instances.push(foreign("i-batch", "running"));
+    });
+    let spec = teardown(|_| {});
+    let (_, plan) = fake.prepare_for(REGION, &spec).await.unwrap();
+    assert_eq!(step(&plan, "node-role").action, SetupAction::Conflict);
+    // What cannot be read counts as kleya's.
+    fake.with(|world| {
+        let denied = Some(Fault::Refused("AccessDenied"));
+        world.faults.insert("GetInstanceProfile", [denied].into());
+    });
+    assert!(fake.prepare_for(REGION, &spec).await.is_err());
+    assert_eq!(writes(&fake), [] as [String; 0]);
+}
+
 /// The first page of a list says nothing about the last one.
 #[tokio::test(start_paused = true)]
 async fn an_instance_on_the_last_page_stops_a_teardown() {

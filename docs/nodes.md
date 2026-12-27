@@ -216,7 +216,7 @@ This asks your own machine and every Node that you have paired, at the same time
 
 ```text
 problem	dev	space 'work': access ends in 1h 40m. Before that, run kleya space attach work --node dev with the --ws or --shared-write that it should have
-unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
+unknown	dev-3	did not answer within 15 s. It may be starting, stopped or gone. 'kleya list --provider aws' shows its state. 'kleya terminate dev-3 --provider aws' with the --region and --profile of its launch removes the record if it is gone, and asks before it ends one that is not
 host	this-host	ok	disk 61%	memory 48%	load 2.1/10	-
 host	dev	problem	-	-	-	-
 host	dev-3	unknown	-	-	-	-
@@ -584,16 +584,24 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
 - **Transport:** Line-delimited UTF-8 JSON on stdin (requests) and stdout (responses), max **64 KiB** (`FRAME_MAX`) per line, no embedded newlines. Write all diagnostics exclusively to stderr.
 - **Protocol string:** `"node-provider/v1"`. Every request includes monotonic `"id"` (`>= 1`) and `"protocol": "node-provider/v1"`.
 - **Requests (`"kind"` tag, kebab-case):**
-  - `describe-provider` → reply `provider-info` (`provider`, `protocol`, `version`, `node_kinds`, `enrollment_modes`).
-  - `enrollment-preflight` (`provider_config`) → reply `preflight` (`scope`, `delivery_key`).
-  - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`). `spec` has `disk_gib` only with `--disk`. Refuse a size that you cannot give with `config-invalid`.
+  - `describe-provider` → reply `provider-info` (`provider`, `protocol`, `version`, `backends`). A plugin with one kind of machine lists one backend:
+
+    ```json
+    {"name": "vm", "node_kind": "container", "enrollment_modes": ["fingerprint"], "markets": [], "spaces": "mount"}
+    ```
+
+    `name` matches `^[a-z][a-z0-9-]{0,31}$`. The first enrollment mode is the default. `markets` lists `spot` and `on-demand`, or nothing. `spaces` is `mount` if the Node can mount a Space, else `none`: `kleya` then refuses `--space` before it launches.
+  - `enrollment-preflight` (`backend`, `enrollment`, `provider_config`) → reply `preflight` (`scope`, `backend`, `enrollment`, and `delivery_key` for `secret` only). It comes before every launch and dry run. `backend` and `enrollment` are missing if the operator did not choose: use your defaults. Refuse a backend or mode that you do not have with `config-invalid`, and never answer with another one.
+  - `launch` (`spec`: `NodeLaunchSpec`) → reply `launched` (`dry_run_summary` OR `node`). `spec` has the `backend` and `enrollment` of your preflight, and the Node in the reply must have that `backend`. Never start anything if `dry_run` is `true`. It has `disk_gib` only with `--disk`. Refuse a size that you cannot give with `config-invalid`.
   - `wait-running` (`node_id`, `timeout_seconds`, `provider_config`) → reply `node` with the same `node_id`.
-  - `list` (`name`, `provider_config`) → reply `nodes`. With `name`, answer with the Nodes that have exactly this name: `kleya` ignores others, also those without a name. The `state` of a Node is `pending`, `running`, `stopping`, `stopped`, `terminating`, `terminated` or `unknown`. Use `terminating` and `terminated` only for a machine that will never run again: `kleya` then gives its name to another Node.
-  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. With `not-found` you can send `scope`, the account and region in which you looked, as in `node`. `kleya terminate` then removes the record of the Node with its key, so send it only if you have verified both and are sure that no machine there has the ID. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
-  - `find-by-nonce` (`launch_nonce`, `provider_config`) → reply `nodes`.
+  - `list` (`name`, `provider_config`) → reply `nodes` (`nodes`, `unread`). `unread` is `[]`, or names each backend to which access was denied: `{"backend": "vm", "reason": "…"}`. If anything else goes wrong, answer with an error, so that nobody takes a missing Node for a terminated one. With `name`, answer with the Nodes that have exactly this name: `kleya` ignores others, also those without a name. While `unread` is not empty, `kleya` accepts IDs only. The `state` of a Node is `pending`, `running`, `stopping`, `stopped`, `terminating`, `terminated` or `unknown`. Use `terminating` and `terminated` only for a machine that will never run again: `kleya` then gives its name to another Node.
+  - `describe` (`node_id`, `provider_config`) → reply `node` with the same `node_id`. `kleya` asks this first for any handle, also for a name, and before `kleya terminate` asks its question. Answer `not-found` or `config-invalid` if it is not the ID of a Node. After any other error `kleya` does not look for a name. With `not-found` you can send `scope`, the account and region in which you looked, as in `node`. `kleya terminate` then removes the record of the Node with its key, so send it only if you have verified both and are sure that no machine there has the ID. If you could not read the backend that the ID belongs to, answer with an error or leave `scope` out. `kleya` refuses a Node whose `managed` is `false` (exit `9`).
+  - `find-by-nonce` (`launch_nonce`, `provider_config`) → reply `nodes`, as for `list`.
   - `terminate` (`node_id`, `provider_config`) → reply `ok`. It is also sent for a Node that has ended, so that you can settle what it leaves behind.
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
+- **A Node** (`ProviderNode`) has `provider`, `scope`, `node_id`, `backend`, `node_kind`, `state` and `managed`, and if you know them `name`, `instance_type` (your name for its size), `market`, `started_at`, `expires_at` (both RFC 3339) and `summary`. `node_kind` is `bare-metal`, `macos` or `container`.
+- **Plugins from before `backends`:** `kleya launch` exits `74` before it starts anything, and `kleya node provider list` leaves the plugin out with a note, as it does with any that gives no valid answer. A `kleya` from before `backends` sends a `launch` without `backend` and cannot read the reply: refuse it with `config-invalid`, as `kleya-node-aws` does. Add `backends` to `provider-info`, the new fields to `preflight` and each Node, and `unread` to `nodes`.
 - **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), `provider` (exit `70`), `capacity` (exit `71`), or `quota` (exit `72`). Use the last two only if nothing was started.
 - **Text fields:** Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines. `kleya` shows control characters in them [as escapes](cli-reference.md#stream----json-output-contract), a line feed as `\n`.
 - **Stderr** goes directly to the operator's terminal. Escape control characters there yourself, above all in text that came from a cloud API.

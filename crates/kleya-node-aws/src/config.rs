@@ -1,10 +1,13 @@
 //! Provider configuration parsed from `[providers.aws]` (`provider_config`).
 
 use crate::{
+    backend::Backend,
+    client::load_sdk_config,
     identity::check_account,
     limits::{DISK_GIB_DEFAULT, EC2_DISK_GIB_MAX, EC2_DISK_GIB_MIN},
     AwsPluginError, Result,
 };
+use aws_config::SdkConfig;
 use kleya_core::model::{
     market::{MarketKind, SpotType},
     region::{AmiId, Region, SubnetId},
@@ -167,6 +170,9 @@ pub struct AwsProviderConfig {
     /// Optional custom AWS endpoint URL (e.g. Floci emulator).
     #[serde(default)]
     pub endpoint_url: Option<String>,
+    /// The backend of a launch that does not choose one (default `ec2`).
+    #[serde(default)]
+    pub backend: Backend,
     /// Default EC2 instance type (default `m8g.xlarge`).
     #[serde(default = "default_instance_type")]
     pub instance_type: String,
@@ -215,6 +221,7 @@ impl Default for AwsProviderConfig {
             enrollment_key_arn: None,
             instance_profile_arn: None,
             endpoint_url: None,
+            backend: Backend::default(),
             instance_type: default_instance_type(),
             market: default_market(),
             disk_gib: default_disk_gib(),
@@ -308,6 +315,12 @@ impl AwsProviderConfig {
         Ok(())
     }
 
+    /// The settings of the AWS SDK for the region, profile and endpoint of this configuration.
+    pub async fn sdk(&self) -> SdkConfig {
+        let endpoint = self.effective_endpoint_url();
+        load_sdk_config(&self.region, endpoint.as_deref(), self.profile.as_deref()).await
+    }
+
     /// Resolve effective custom endpoint URL (config takes precedence over env).
     #[must_use]
     pub fn effective_endpoint_url(&self) -> Option<String> {
@@ -333,6 +346,21 @@ mod tests {
         assert_eq!(cfg.disk_gib, 100);
         assert_eq!(cfg.ami_alias, "amazon-linux-2023-arm64");
         assert!(cfg.install_ghostty_terminfo);
+    }
+
+    #[test]
+    fn a_configured_backend_has_to_exist() {
+        let read = |value| AwsProviderConfig::from_value(&value);
+        assert_eq!(read(json!({})).unwrap().backend, Backend::Ec2);
+        let named = read(json!({"backend": "ec2"})).unwrap();
+        assert_eq!(named.backend, Backend::Ec2);
+        assert_eq!(serde_json::to_value(&named).unwrap()["backend"], "ec2");
+        for other in ["fargate", "microvm"] {
+            let err = read(json!({ "backend": other })).unwrap_err();
+            assert_eq!(err.code(), node_core::ProviderErrorCode::ConfigInvalid);
+            let told = format!("does not know the backend '{other}', only 'ec2'");
+            assert!(err.to_string().contains(&told), "{err}");
+        }
     }
 
     #[test]

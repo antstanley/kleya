@@ -10,7 +10,7 @@ use crate::{
 };
 use kleya_core::{
     limits::{CLOUD_INIT_TIMEOUT_SECONDS, LAUNCH_PROGRESS_SECONDS, REMOTE_REASON_CHARS_MAX},
-    Error, ParsedConfig, Result,
+    Error, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
 use std::{fmt, future::Future, time::Duration};
@@ -183,7 +183,7 @@ impl From<Error> for WaitEnd {
 /// Say why the launch gave up and what can be done, and return the exit code.
 pub(crate) fn explain(
     error: &Error,
-    handle: &str,
+    (handle, provider): (&str, &PluginName),
     can_examine: bool,
     possible_cause: Option<&str>,
 ) -> i32 {
@@ -198,7 +198,9 @@ pub(crate) fn explain(
              sudo tail -n 50 /var/log/cloud-init-output.log"
         ));
     }
-    output::hint(format_args!("end it with: {Kleya} terminate {handle}"));
+    output::hint(format_args!(
+        "end it with: {Kleya} terminate {handle} --provider {provider}"
+    ));
     let code = code_for(error);
     assert_ne!(code, 0);
     code

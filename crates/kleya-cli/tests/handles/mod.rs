@@ -7,45 +7,47 @@ use std::{collections::BTreeMap, fmt::Write as _, fs, path::PathBuf, process::Co
 mod gone;
 mod taken;
 
-struct Lab {
-    tmp: tempfile::TempDir,
-    run_dir: PathBuf,
+/// `kleya` with a scripted provider plugin called `mock`.
+pub struct Lab {
+    pub tmp: tempfile::TempDir,
+    pub bin_dir: PathBuf,
+    pub run_dir: PathBuf,
     cfg_path: PathBuf,
 }
 
-struct Shown {
-    code: i32,
-    out: String,
-    err: String,
+pub struct Shown {
+    pub code: i32,
+    pub out: String,
+    pub err: String,
 }
 
 fn node(id: &str, name: Option<&str>) -> Value {
     json!({
         "provider": "mock", "scope": "lab", "node_id": id, "name": name, "state": "running",
-        "managed": true,
+        "managed": true, "backend": "vm", "node_kind": "container",
     })
 }
 
 fn nodes(nodes: &[Value]) -> Value {
-    json!({"kind": "nodes", "id": 0, "nodes": nodes})
+    json!({"kind": "nodes", "id": 0, "nodes": nodes, "unread": []})
 }
 
-fn described(node: &Value) -> Value {
+pub fn described(node: &Value) -> Value {
     json!({"kind": "node", "id": 0, "node": node})
 }
 
-fn refusal(code: &str, message: &str) -> Value {
+pub fn refusal(code: &str, message: &str) -> Value {
     json!({"kind": "error", "id": 0, "code": code, "message": message})
 }
 
-fn ended() -> (&'static str, Value) {
+pub fn ended() -> (&'static str, Value) {
     ("terminate", json!({"kind": "ok", "id": 0}))
 }
 
 impl Lab {
     /// A plugin that answers a request of each `kind` with the reply beside it, in which
     /// `"id":0` stands for the ID of the request.
-    fn new(replies: &[(&str, Value)]) -> Self {
+    pub fn new(replies: &[(&str, Value)]) -> Self {
         Self::doing(replies, "")
     }
 
@@ -80,13 +82,14 @@ impl Lab {
         write_exec(&bin_dir.join("kleya-node-mock"), &script);
         Self {
             tmp,
+            bin_dir,
             run_dir,
             cfg_path,
         }
     }
 
     /// Run `kleya` without anything on stdin, so that no question is answered with yes.
-    fn run(&self, args: &[&str]) -> Shown {
+    pub fn run(&self, args: &[&str]) -> Shown {
         let out = self
             .command(args)
             .stdin(std::process::Stdio::null())
@@ -113,7 +116,7 @@ impl Lab {
     }
 
     /// The requests of one kind that the plugin got.
-    fn asked(&self, kind: &str) -> Vec<Value> {
+    pub fn asked(&self, kind: &str) -> Vec<Value> {
         let log = fs::read_to_string(self.tmp.path().join("requests")).unwrap_or_default();
         let all = log
             .lines()
@@ -122,14 +125,14 @@ impl Lab {
     }
 
     /// The IDs of the Nodes that the plugin was told to end.
-    fn ended(&self) -> Vec<String> {
+    pub fn ended(&self) -> Vec<String> {
         let asked = self.asked("terminate");
         let ids = asked.iter().map(|asked| asked["node_id"].as_str().unwrap());
         ids.map(str::to_owned).collect()
     }
 
     /// Know the Node `id` of `provider` as `name`.
-    fn bind(&self, id: &str, name: &str, provider: &str) {
+    pub fn bind(&self, id: &str, name: &str, provider: &str) {
         super::save_paired_binding(&self.tmp.path().join("bindings"));
         let store = kleya_cli::bindings::BindingStore::open_at(self.tmp.path().join("bindings"));
         let store = store.unwrap();
@@ -214,7 +217,7 @@ fn a_name_of_two_nodes_ends_neither() {
     for args in COMMANDS {
         let shown = lab.run(args);
         assert_eq!(shown.code, 4, "{args:?}: {}", shown.err);
-        let choice = "name one by its ID: n-1 (Running), n-2 (Running)";
+        let choice = "name one by its ID: n-1 (vm, Running), n-2 (vm, Running)";
         assert!(shown.err.contains(choice), "{}", shown.err);
     }
     assert_eq!(lab.ended(), [] as [&str; 0]);
@@ -244,6 +247,8 @@ fn a_node_that_has_ended_has_given_up_its_name() {
             let shown = lab.run(&["terminate", "dev", "--yes"]);
             assert_eq!(shown.code, 0, "{}", shown.err);
             assert_eq!(lab.ended(), ["n-2"]);
+            // Who had the name before is of no use to somebody whose Node was found.
+            assert!(!shown.err.contains("had this name"), "{}", shown.err);
         }
 
         let gone = [in_state("n-1", "dev", end)];

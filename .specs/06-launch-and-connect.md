@@ -14,7 +14,7 @@ Legacy SSH launch, `KeyStore` reconciliation, TCP-22 probing, SSH cloud-init wai
 
 ## Zero-config defaults
 
-Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB), while `kleya` enforces shared wait budgets:
+Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `market`, `ami_alias`) belong to each `kleya-node-<provider>` plugin (`[providers.<name>]`; for `kleya-node-aws`: `eu-west-1`, backend `ec2`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB), while `kleya` enforces shared wait budgets:
 
 | Constant | Value | Purpose |
 |---|---|---|
@@ -27,11 +27,11 @@ Provider-specific compute defaults (`region`, `instance_type`, `disk_gib`, `mark
 
 `kleya launch` does **not** auto-attach by default.
 
-Validate local inputs (the Library, `RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, and reports its progress as described in [Progress of a launch](#progress-of-a-launch).
+Validate local inputs (the Library, `RemoteMachine`, `RemoteJob`, `SpaceConfig`, terminal requirement for `--connect`) before spawning provisioning. With `--dry-run`, `kleya-node-<provider>` returns `dry_run_summary` without mutating cloud state or creating bindings. Before that, also with `--dry-run`, `kleya` reads the [backends](nodes/specs/05-compute-provider-plugins.md#backends) of the plugin and lets its enrollment preflight settle backend and enrollment mode. On a real launch, `kleya` generates a 32-byte random `launch_nonce`, invokes `Launch` + `WaitRunning` on `kleya-node-<provider>`, persists the pending `HostBinding`, refuses a reply with another backend than the settled one, starts nothing if SIGINT has come before `Launch`, and reports its progress as described in [Progress of a launch](#progress-of-a-launch).
 
 Machine settings, `--library`, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, attach the [Library](#library-of-a-launch), run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
 
-`--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source and an [approval](11-credentials-and-sso.md#approval-in-advance), or asks once for both. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant or an approval ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
+`--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source. Once the provider has settled backend and enrollment, and before anything is started, it checks that each has an [approval](11-credentials-and-sso.md#approval-in-advance), or asks once for all. So nobody is asked about a launch that is refused. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant or an approval ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
 
 ---
 
@@ -98,7 +98,7 @@ The command after `connect with:` and those on stderr repeat the global options 
 ```text
 the Node is not ready: cloud-init failed in stage 'modules-final': <first error>
 see its log with: kleya node exec dev --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log
-end it with: kleya terminate dev
+end it with: kleya terminate dev --provider aws
 ```
 
 If the Node was never paired, the first line is `the Node did not connect within 15 min: <last error>`, and the line about the log is left out, because `kleya node exec` cannot reach it either. If a program in the `artifacts` of the provider configuration has an `s3://` URL, a line between them says that the role of the instance profile may not be allowed to read it (`s3:GetObject`), and that the console output of the instance shows the error. The Node cannot say so itself, since `kleyad` is one of these programs. `kleya` does not warn before the launch: only rights that a launch does not need, such as `iam:SimulatePrincipalPolicy`, would tell. The line about the log is also left out for a Node of another version, which `kleya node exec` refuses.
@@ -124,10 +124,10 @@ Every command that opens a `kleya/node/1` session fails with `CloudInitFailed` (
 **A name belongs to one Node, and nothing moves it.** `kleya launch` refuses a name that is taken with `ConfigInvalid` (2), before it starts a Node and also with `--dry-run`. A name that no Node can have, such as `Dev` or `dev` with a space at its end, is refused before anything else happens. For the others it looks in two places:
 
 1. **This host.** The name is that of any record here, or the ID in one: `pending`, `paired` or `revoked`, of any provider, account and region, or enrolled by hand.
-2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there. If the provider cannot be asked, the launch fails with that error. This is left out for a name that `kleya` makes up because `--name` is missing: it is random, and nobody else types it.
+2. **The provider.** `list` for the name shows a Node with exactly that name which has not [ended](#handle-resolution-connect-node-terminate). This covers the account and region of the launch, and so the Nodes of other hosts there, in every backend and not only in the one that launches. If the provider cannot be asked, the launch fails with that error. If only a backend of it cannot be read, the launch goes on, because who may not use that backend would otherwise never get a name, and stderr says `the backend 'box' could not be read, so a Node there can have the name 'dev' too: <reason>`. This look comes before the plugin settles the launch and before `kleyad` is started. With `--preset`, `kleya` looks in both places again after the consent, because nobody knows how long the answer took. A MicroVM has no name at AWS, so only the look on this host finds one. This is left out for a name that `kleya` makes up because `--name` is missing: it is random, and nobody else types it.
 
 ```text
-the name 'dev' is taken on this host by i-0123456789abcdef0 (aws, 123456789012/eu-west-1). Choose another --name. If that Node is gone, 'kleya terminate dev' removes its record
+the name 'dev' is taken on this host by i-0123456789abcdef0 (aws, 123456789012/eu-west-1). Choose another --name. If that Node is gone, 'kleya terminate dev --provider aws' with the --region and --profile of its launch removes its record
 the name 'mac' is taken on this host by a Node that was enrolled by hand. Choose another --name
 the name 'dev' is taken at aws by i-0123456789abcdef0 (Running) in 123456789012/eu-west-1. Choose another --name
 ```
@@ -136,7 +136,7 @@ The last message names up to 8 Nodes. It does not suggest to end one, because it
 
 **A launch that fails after the Node was started** keeps the record and the name, because the Node can still run and cost money. This is also so if the Node has ended meanwhile, for example because AWS took a spot instance back. Another launch with the name is refused until `kleya terminate dev` has settled what became of the first one. If the answer of the provider was lost, there is no record, and the second look finds the Node once the provider shows it.
 
-**Two launches at the same moment** can both find the name free, since a provider such as EC2 lets any number of machines have one name.
+**Two launches at the same moment**, or one with a backend that could not be read, can both find the name free, since a provider such as EC2 lets any number of machines have one name.
 
 - *On two hosts*, both Nodes start with the name. On each of these hosts it means the Node that was launched there, because a name on this host comes first. Any other host gets `4` with both IDs.
 - *On one host*, the record that is stored first gets the name. The other launch goes on. stderr says `the name 'dev' was taken on this host while the Node started: it is known here only as i-0fedcba9876543210`, and `ready:`, `running:`, `connect with:` and all hints have the ID in place of the name.
@@ -154,9 +154,10 @@ The name on this host is the one that was asked for, whatever name the plugin re
 - For cloud Nodes, `kleya` queries the active `kleya-node-<provider>` plugin. It asks `describe` for the handle as an ID first. Only if the answer is `not-found`, `config-invalid` or another Node does it ask `list` for the handle as a name. Any other failure ends the command, because a Node whose name looks like that ID would be the wrong one. From the answer to `list` it takes only Nodes with exactly that name that have not ended. A Node has ended if its state is `terminating` or `terminated`, from which none returns:
   - 0 matches → `Error::InstanceNotFound` (3)
   - 1 match → verify `managed == true` (else `Error::UnmanagedInstance` or `Error::UnmanagedNode`, 9), also for a Node found by its ID, and match the local `HostBinding` with that `host_id`. A binding whose name on this host is that ID, or one of another provider, is of another Node
-  - >1 matches → `Error::AmbiguousHandle` or `Error::AmbiguousNodeHandle` (4). stderr names up to 8 of them by ID and state
+  - >1 matches → `Error::AmbiguousHandle` or `Error::AmbiguousNodeHandle` (4). stderr names up to 8 of them by ID, backend and state, because two backends can each have a Node of that name
+  - 0 or 1 matches and a backend in `unread` → `Error::PluginFailed` (70). A backend that was not read can have a Node of that name, so only an ID settles which one is meant
 
-  If every Node with the name has ended, the answer is `InstanceNotFound` (3) as well, and stderr adds `i-0123456789abcdef0 had this name and has ended`. An ID finds a Node in any state.
+  If every Node with the name has ended, the answer is `InstanceNotFound` (3) as well, or `PluginFailed` (70) with a backend in `unread`, and stderr adds `i-0123456789abcdef0 had this name and has ended`. An ID finds a Node in any state.
 - A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke`, `kleya terminate` and `kleya space revoke --node` still accept it. `kleya node revoke` also offers to end the Node's access to Spaces (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
 ---

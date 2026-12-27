@@ -205,7 +205,7 @@ If the message comes during a teardown, somebody launched a Node meanwhile. What
 
 ### `instances that Kleya did not start` in a teardown (exit `2`)
 
-Somebody gave an instance of their own the instance profile of the Nodes, at its launch or later. A teardown would take its role away, so nothing is removed. Ask its owner. If it needs no role, or gets another one, take the profile from it:
+Somebody gave an instance of their own the instance profile of the Nodes, at its launch or later. A teardown would take its role away, so nothing is removed. (A profile of that name without Kleya's tags is not Kleya's: it stays, and its instances stop nothing.) Ask its owner. If it needs no role, or gets another one, take the profile from it:
 
 ```bash
 aws ec2 describe-iam-instance-profile-associations --region <REGION> \
@@ -266,6 +266,22 @@ If the launch exits `74` instead, the release could not be read. Check that `htt
 
 The provider plugin is of another version than your `kleya`. Nothing was started. Run `kleya node provider update aws`. If you built `kleya` yourself, build `kleya-node-aws` from the same commit.
 
+### The provider plugin `is probably of another version` (exit `74`)
+
+The provider plugin is older or newer than your `kleya`. A launch finds this out before it starts anything. A `kleya` that is older than `kleya-node-aws` can get exit `2` and `this kleya names no backend for the launch` instead. If the message says that a Node may have been launched all the same, follow it. Run `kleya update`, which replaces both. Kleya does not publish plugins of others: get a version of yours that lists its `backends` ([wire contract](nodes.md#wire-contract)).
+
+### `not certain which Node is called` (exit `70`)
+
+The provider denied access to one of its backends, so a Node of the same name can be there. Nothing was done. Take the ID from `kleya list` and use it in place of the name, or get the missing permission. The lines above the message name the backend and the reason.
+
+### `started the Node ... on the backend` or `was asked for a plan only and started the Node` (exit `74`)
+
+The provider plugin did not do what it was asked for, and a Node runs and may cost money. End it with the command from the message, and tell the author of the plugin. `kleya-node-aws` does neither.
+
+### `does not know the backend` (exit `2`)
+
+`--backend`, or `backend` in `[providers.aws]`, names a backend that the plugin does not have. The message lists those that it has, and nothing was started. `kleya-node-aws` has only `ec2`, so you can leave the setting out.
+
 ### No capacity (exit `71`) or quota reached (exit `72`)
 
 Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.
@@ -308,7 +324,7 @@ A record that names only a region was made without an answer about the account, 
 
 `kleya launch` starts no second Node with a name that is [in use](cli-reference.md#names-of-nodes). Choose another `--name`.
 
-- **`is taken on this host by i-...`:** If you no longer need that Node, end it with `kleya terminate dev`. If it is already gone, the same command removes its record. Use the `--region` and `--profile` of its launch.
+- **`is taken on this host by i-...`:** If you no longer need that Node, end it with the command from the message. If it is already gone, the same command removes its record. Use the `--region` and `--profile` of its launch.
 - **`is taken on this host by a Node that was enrolled by hand`:** The name stays taken, also after `kleya node revoke`.
 - **`is taken at aws by i-...`:** A Node in this account and region has the name. It can belong to somebody else.
 

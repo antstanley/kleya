@@ -6,7 +6,7 @@ use clap::{
     ArgMatches, Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum,
 };
 use kleya_core::{remote::MemorySize, Error};
-use node_core::NODE_DISK_GIB_MAX;
+use node_core::{BackendName, NODE_DISK_GIB_MAX};
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
 };
@@ -337,6 +337,10 @@ pub struct LaunchArgs {
     /// Set the Node name instead of generating one
     #[arg(long)]
     pub name: Option<String>,
+    /// Way of the provider to run the Node, as `kleya node provider list` names it [default: set
+    /// by the provider, ec2 on AWS]
+    #[arg(long, value_name = "NAME", value_parser = BackendName::from_str)]
+    pub backend: Option<BackendName>,
     /// Override the compute instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
@@ -362,7 +366,8 @@ pub struct LaunchArgs {
     /// Print the provider launch plan without provisioning
     #[arg(long)]
     pub dry_run: bool,
-    /// Enrollment ceremony: workload secret (default) or out-of-band fingerprint
+    /// Enrollment ceremony: workload secret or out-of-band fingerprint [default: set by the
+    /// backend, secret on AWS]
     #[arg(long, value_enum)]
     pub enrollment: Option<EnrollmentArg>,
     /// Apply persistent machine settings from a JSON document

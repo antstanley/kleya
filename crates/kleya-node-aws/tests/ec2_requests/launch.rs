@@ -4,8 +4,8 @@ use kleya_core::{
     remote::Enrollment,
 };
 use kleya_node_aws::{
+    backend::LaunchOutcome,
     config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
-    ec2::LaunchOutcome,
     AwsPluginError,
 };
 use node_core::{ArtifactTarget, NodeLaunchSpec, ProviderErrorCode, ReleaseArtifact};
@@ -81,6 +81,7 @@ fn spec() -> NodeLaunchSpec {
         name: "devbox".into(),
         launch_nonce: "1".repeat(64),
         controller: "2".repeat(64),
+        backend: None,
         enrollment: Enrollment::Fingerprint,
         delivery_key: None,
         instance_type: None,
@@ -214,6 +215,7 @@ async fn a_dry_run_reads_only_and_shows_the_disk() {
     };
     assert_eq!(fake.calls().len(), 2);
     for part in [
+        "backend=ec2",
         "disk_gib=42",
         "market=spot",
         "zone=eu-west-1b",
