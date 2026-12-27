@@ -99,7 +99,7 @@ fn still_paired(asked: &HostBinding) -> Result<HostBinding> {
 /// goes without a question, and until when it is approved.
 ///
 /// A secret about which a person has just answered needs no approval.
-fn still_approved(
+pub(super) fn still_approved(
     store: &SecretStore,
     receiver: Receiver<'_>,
     authorized: &Authorized,

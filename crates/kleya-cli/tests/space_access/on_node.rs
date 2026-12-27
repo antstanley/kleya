@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 mod stored;
 
 #[cfg(not(target_os = "macos"))]
+mod approved;
 mod programs;
 
 /// The daemons run already, so `kleyad` has no unit to change.

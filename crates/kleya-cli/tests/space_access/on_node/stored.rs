@@ -82,6 +82,14 @@ impl Setting {
         OnTerminal::start(self.command(args).into_std(), "")
     }
 
+    /// Trust the Node like one that this machine has launched, or that was enrolled by hand.
+    pub(super) fn enrolled(&self, enrollment: Enrollment) {
+        let bindings = self.bench.machine.bindings();
+        let mut binding = bindings.read_by_id("studio").unwrap().unwrap();
+        binding.enrollment = enrollment;
+        bindings.save(&binding, None).unwrap();
+    }
+
     /// Store a secret through a pipe.
     pub(super) async fn store(&self, name: &str, variable: &str, value: &str) {
         let (from, mut to) = std::io::pipe().unwrap();
@@ -98,7 +106,7 @@ impl Setting {
     }
 
     /// The value of a variable that a program in the Space on the Node would get.
-    async fn on_node(&self, variable: &str) -> Option<String> {
+    pub(super) async fn on_node(&self, variable: &str) -> Option<String> {
         let ask = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: space_core::model::WorkspaceName::new("agent-1").unwrap(),
@@ -197,10 +205,8 @@ async fn without_consent_nothing_is_sent_or_listed() {
     let setting = Setting::new().await;
     let args = [&SYNC[..], &["npm"], &TO_NODE].concat();
     let out = setting.kleya(&args).await.exits(10);
-    assert!(out.stderr.contains("nobody can be asked"), "{out:?}");
-    assert!(out
-        .stderr
-        .contains("nothing was sent to node 'studio' (studio): npm ("));
+    let why = "was not sent to node 'studio' (studio): the Node was enrolled by hand";
+    assert!(out.stderr.contains(why), "{out:?}");
 
     for answer in ["n\n", "\n"] {
         let mut sync = setting.on_terminal(&args);

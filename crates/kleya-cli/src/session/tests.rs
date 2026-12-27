@@ -651,3 +651,51 @@ async fn an_approval_covers_a_copy_for_at_most_24_hours() {
         assert_eq!(outcome.is_ok(), is_covered, "{ttl_hours:?}");
     }
 }
+
+#[tokio::test]
+async fn what_ends_an_approval_after_the_first_check_stops_the_delivery() {
+    let machine = Machine::new();
+    machine.put("docs", "DOCS_TOKEN", "x");
+    let now = now_unix().unwrap();
+    let launched = Receiver::Node {
+        handle: "dev",
+        host_id: "box-1",
+        enrollment: Enrollment::Secret,
+    };
+    let by_hand = Receiver::Node {
+        handle: "dev",
+        host_id: "box-1",
+        enrollment: Enrollment::Fingerprint,
+    };
+    for case in ["kept", "ended", "ran out", "replaced", "removed", "by hand"] {
+        machine.put("npm", "NPM_TOKEN", MARKER);
+        machine.approve("npm", now, now + HOUR);
+        // Docs is not approved, and a person has just agreed to it.
+        let mut person = Person::who_answers(&[]);
+        let got = machine.authorize("npm docs", &mut person).await.unwrap();
+        let mut receiver = launched;
+        let npm = store_tests::name("npm");
+        match case {
+            "ended" => {
+                let approvals = machine.tmp.path().join("creds/approvals/npm.json");
+                fs::remove_file(approvals).unwrap();
+            }
+            "ran out" => machine.approve("npm", now - 2 * HOUR, now),
+            "replaced" => machine.put("npm", "NPM_TOKEN", MARKER),
+            "removed" => machine.store.remove(&npm).unwrap(),
+            "by hand" => receiver = by_hand,
+            _ => {}
+        }
+        match delivery::still_approved(&machine.store, receiver, &got) {
+            Ok(approved) => {
+                assert_eq!(case, "kept");
+                assert_eq!(approved.len(), 1);
+                assert_eq!((&approved[0].0.name, approved[0].1), (&npm, now + HOUR));
+            }
+            Err(error) => {
+                assert_ne!(case, "kept");
+                assert!(matches!(error, Error::UserAborted), "{case}: {error}");
+            }
+        }
+    }
+}
