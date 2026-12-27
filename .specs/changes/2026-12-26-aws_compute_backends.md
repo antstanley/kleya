@@ -8,7 +8,7 @@
 
 ## Motivation
 
-A Node is an EC2 instance today. It takes about two minutes to start, and its root disk has the 8 GB of the AMI, which is too small to build a real repository. EC2 on-demand exists as `--market on-demand`, but a launch that AWS refuses for lack of capacity or quota shows as a general provider error. A persistent spot Node cannot be terminated for good: AWS starts another instance for the open spot request.
+Before this change, every AWS Node was an EC2 instance. It takes about two minutes to start, and its root disk had the 8 GB of the AMI, which is too small to build a real repository. EC2 on-demand existed as `--market on-demand`, but a launch that AWS refused for lack of capacity or quota showed as a general provider error. A persistent spot Node could not be terminated for good: AWS started another instance for the open spot request. B1 has solved these for EC2 ([what is applied](#pull-requests)).
 
 Fargate needs no instance type and no AMI, and has a separate quota. MicroVMs start from a snapshot in which the tools are already installed. Neither has an instance metadata service with a signed identity, a supervisor, or a way for an operator to log in and read a fingerprint. This change supplies what each lacks and says where a backend cannot do what EC2 does. What it says about the behaviour of Fargate and MicroVMs was measured on 2026-12-26 in two regions, unless the text names a document or an [assumption](#assumptions-and-open-questions).
 
@@ -59,9 +59,11 @@ User documentation changes in the same delivery: [`docs/nodes.md`](../../docs/no
 
 ## Proposed changes
 
+A block marked *Applied* is on its canonical page, and its "Current text" is that of before. The other blocks quote the pages as they are now. [Pull requests](#pull-requests) says which part applies what.
+
 ### `nodes/specs/05-compute-provider-plugins.md` → Wire protocol (`node-provider/v1`) (Modify)
 
-Current text:
+*Applied* by B2, without the row `attest`, which B4 adds. Current text:
 
 > | `describe-provider` | Returns `NodeProviderInfo` (`provider`, `protocol`, `version`, `node_kinds`, `enrollment_modes`) | `provider-info` |
 > | `enrollment-preflight` | Verifies cloud prerequisites for `--enrollment secret` and returns pinned `delivery_key` + verified `scope` | `preflight` |
@@ -72,7 +74,7 @@ New text:
 > | `enrollment-preflight` | Resolves the backend and the enrollment mode, verifies the cloud prerequisites of both, and returns them with the verified `scope` and, for `secret`, the pinned `delivery_key` | `preflight` |
 > | `attest` | For a backend with `attested`: waits until the Node has published its fingerprint on the channel that the provider ties to `ProviderNodeId`, and returns it | `attested` |
 
-Current text:
+*Applied* by B2. Current text:
 
 > | `list` | Lists Kleya-managed `ProviderNode` records in the resolved scope | `nodes` |
 
@@ -82,7 +84,7 @@ New text:
 
 ### `nodes/specs/05-compute-provider-plugins.md` → Backends (Add)
 
-A new section after "Wire protocol":
+*Applied* by B2. A new section after "Wire protocol":
 
 > ## Backends
 >
@@ -106,7 +108,7 @@ New text:
 
 > `crates/kleya-node-aws` compiles the AWS compute adapter into a standalone binary (`kleya-node-aws`) installed only on workstations that provision AWS Nodes. It has the backends `ec2`, `fargate` and `microvm`. The bullets below describe `ec2` and what all three share; the others follow in sections of their own.
 
-Current text, in "Provider configuration":
+*Applied* by B1 and B2, without what it says about `microvm`. Current text, in "Provider configuration":
 
 > `market` (`spot` / `on-demand`, default `spot`), `spot_type` (`one-time` / `persistent`),
 
@@ -114,7 +116,7 @@ New text:
 
 > `backend` (default `ec2`), `market` (`spot` / `on-demand`, default `spot`; not used by `microvm`), `disk_gib` (default 100), `spot_type` (`one-time` / `persistent`, default `one-time`, refused in a configuration whose `market` is `on-demand`; `--market on-demand` sets it aside for one launch),
 
-Current text:
+*Applied* by B1. Current text:
 
 > resolves the AMI's `RootDeviceName` and root `Ebs` defaults (`VolumeSize`, `VolumeType`, `Iops`, `Throughput`) via `ec2:DescribeImages` and passes a `BlockDeviceMapping` setting `Encrypted = true`
 
@@ -122,7 +124,7 @@ New text:
 
 > resolves the AMI's `RootDeviceName` and root `Ebs` defaults (`VolumeSize`, `VolumeType`, `Iops`, `Throughput`) via `ec2:DescribeImages` and passes a `BlockDeviceMapping` with the size `disk_gib`, which may not be smaller than that of the AMI, and with `Encrypted = true`
 
-Current text:
+*Applied* by B1. Current text:
 
 > and tags instances with `Name`, `kleya:managed=true`, and `kleya:transport=iroh`.
 
@@ -213,7 +215,7 @@ A new section after "Reference AWS provider":
 
 ### `nodes/specs/05-compute-provider-plugins.md` → AWS resources (Modify)
 
-The section comes from the [setup change](2026-12-26-aws_resource_setup.md) and is not on the canonical page yet. Current text there:
+The section comes from the [setup change](2026-12-26-aws_resource_setup.md), which has put it on the canonical page. Current text there:
 
 > Other backends add components of their own.
 
@@ -247,7 +249,7 @@ Added after "Permissions of the operator":
 
 ### `nodes/specs/00-overview.md` → Goals (Modify)
 
-Current text:
+*Applied* by B2. Current text:
 
 > 4. Support heterogeneous compute targets (`aws-ec2`, `bare-metal`, `macos`, `container`) via
 
@@ -328,7 +330,7 @@ New text:
 
 ### `core/specs/01-identity-and-enrollment.md` → Assumptions and open questions (Modify)
 
-Current text:
+*Applied* by B2. Current text:
 
 > carrying `node_kind` (`NodeKind`: `aws-ec2`, `bare-metal`, `macos`, `container`)
 
@@ -377,19 +379,20 @@ A new section after "Independent unit topology":
 
 Current text:
 
-> 2. Calls `EnrollmentPreflight` (when `--enrollment secret`) and `Launch` + `WaitRunning` on `kleya-node-<p>`,
+> 2. Calls `DescribeProvider`, `EnrollmentPreflight` and `Launch` + `WaitRunning` on `kleya-node-<p>`, and refuses
 
 New text:
 
-> 2. Calls `DescribeProvider`, `EnrollmentPreflight` and `Launch` + `WaitRunning` on `kleya-node-<p>`, and `Attest` when the preflight answers `attested`,
+> 2. Calls `DescribeProvider`, `EnrollmentPreflight` and `Launch` + `WaitRunning` on `kleya-node-<p>`, and `Attest` when the preflight answers `attested`, and refuses
 
 ### `02-cli-surface.md` → Subcommands (Modify)
 
 Current text:
 
 > ```text
-> kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--market spot|on-demand]
->              [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap] [--enrollment secret|fingerprint]
+> kleya launch [--provider NAME] [--backend NAME] [--name NAME] [--instance-type TYPE] [--disk GIB]
+>              [--market spot|on-demand] [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap]
+>              [--enrollment secret|fingerprint]
 > ```
 
 New text:
@@ -404,13 +407,13 @@ New text:
 
 Current text:
 
-> `--enrollment` defaults to `secret`; `--enrollment fingerprint` avoids cloud secret delivery setup.
+> `--enrollment` defaults to the first mode of the backend, `secret` on EC2; `--enrollment fingerprint` avoids cloud secret delivery setup.
 
 New text:
 
 > `--enrollment` defaults to the first mode of the backend: `secret` on EC2, `attested` on Fargate and MicroVMs. `--enrollment fingerprint` avoids cloud secret delivery setup, and needs a backend on which the operator can read the fingerprint.
 
-Current text:
+*Applied* by B2. Current text:
 
 > - `kleya list [--provider NAME] [--json]` lists managed `ProviderNode` records from the selected compute plugin.
 
@@ -463,7 +466,7 @@ A new section after "Template body":
 
 Current text:
 
-> for `kleya-node-aws`: `eu-west-1`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume)
+> for `kleya-node-aws`: `eu-west-1`, backend `ec2`, `m8g.xlarge`, `spot` / `one-time`, `amazon-linux-2023-arm64`, zero-ingress `kleya-service` SG, encrypted root EBS volume of 100 GiB)
 
 New text:
 
@@ -471,13 +474,7 @@ New text:
 
 ### `06-launch-and-connect.md` → Launch ↔ connect chaining (Modify)
 
-Current text:
-
-> On a real launch, `kleya` verifies enrollment preflight (for `--enrollment secret`), generates a 32-byte random `launch_nonce`,
-
-New text:
-
-> On a real launch, `kleya` verifies enrollment preflight, generates a 32-byte random `launch_nonce`,
+*Applied* by B2: `kleya` calls the enrollment preflight before every launch. B4 applies the rest.
 
 Added at the end of that paragraph:
 
@@ -485,7 +482,7 @@ Added at the end of that paragraph:
 
 ### `07-error-model.md` → Exit-code mapping (Modify)
 
-Current text:
+*Applied* by B1. Current text:
 
 > | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
 
@@ -496,6 +493,8 @@ New text:
 > | 72 | `QuotaExceeded` | A quota of the account is reached. Nothing was started, and repeating does not help |
 
 ### `07-error-model.md` → Decisions (Add)
+
+*Applied* by B1:
 
 > - *Separate codes for capacity and quota.* **`71` and `72`, not `70`.** A script can try another size, market or region after the first, and must not after the second.
 
@@ -896,9 +895,16 @@ B7 has to supply:
 | B6 | MicroVM backend and its setup components | S3, B3, B4 | Fake backend |
 | B7 | Spaces as local copies on both | B5, B6, and the change without a mount | Live |
 
-**Applied.** B1 has applied its parts of the blocks above to the canonical pages, without `backend` and the other two backends: the disk, `spot_type`, tags, shutdown behaviour and termination in the reference provider, the EC2 column of the capacity and quota table, `--disk`, `disk_gib`, and exit codes 71 and 72. The "Current text" of those blocks is therefore out of date.
+**Applied.** B1 has applied its parts to the canonical pages, without `backend` and the other two backends: the disk, `spot_type`, tags, shutdown behaviour and termination in the reference provider, the EC2 column of the capacity and quota table, `--disk`, `disk_gib`, and exit codes 71 and 72.
 
-B2 has applied the parts on `node-provider/v1`, `--backend` and `kleya list`, the schemas and the `ComputeBackend` trait, for `ec2` alone. The enrollment modes in the schema stay `secret` and `fingerprint`, and `attest` is missing, until B4. `--node-kind` of `kleya node enroll` does not take the two new kinds, because no Node of them can exist yet. The canonical pages say `ec2` where the blocks above name three backends, and the "Current text" of these blocks is out of date too. A review added how a handle is resolved, and what `kleya` does with a reply to `launch` that does not fit, to [`06-launch-and-connect.md`](../06-launch-and-connect.md#handle-resolution-connect-node-terminate) and [Backends](../nodes/specs/05-compute-provider-plugins.md#backends). What the later parts have to do:
+B2 has applied the parts on `node-provider/v1`, `--backend` and `kleya list`, the schemas and the `ComputeBackend` trait, for `ec2` alone. The enrollment modes in the schema stay `secret` and `fingerprint`, and `attest` is missing, until B4. `--node-kind` of `kleya node enroll` does not take the two new kinds, because no Node of them can exist yet. The canonical pages say `ec2` where the blocks above name three backends. A review added how a handle is resolved, and what `kleya` does with a reply to `launch` that does not fit, to [`06-launch-and-connect.md`](../06-launch-and-connect.md#handle-resolution-connect-node-terminate) and [Backends](../nodes/specs/05-compute-provider-plugins.md#backends). With what `main` got in the meantime:
+
+- An exact name or the ID of the provider names a Node, and nothing else does. `list` by name goes through the same check for every backend, and `kleya` refuses an answer that is not managed or has another name.
+- `kleya list` leaves out its [hint on paired Nodes that are missing](2026-12-26-launch_progress.md) if `unread` names a backend.
+- Ctrl-C ends the waits for `describe-provider` and `enrollment-preflight` with exit 130, because nothing was started.
+
+What the later parts have to do:
+
 
 - **B4** adds `attested` to the mode, the method `attest`, and to `ComputeBackend` a method `attest` whose default refuses it, as `seal` does.
 - **B5 and B6** add a variant to `Backend` with its entry in `Backend::ALL`, the form of its IDs in `Backend::of_node`, and an implementation of `ComputeBackend`. B5, with the first backend that lacks a mode or a market, also checks both before a launch, names a denied backend in `unread`, which is always empty with one backend, and lets `wait-running` answer `provider` on EC2 as well. The setup takes its `--backend` through the same `Backend::named`.
