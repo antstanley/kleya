@@ -581,6 +581,10 @@ async fn act(what: &str, root: &Path) {
         #[cfg(target_os = "linux")]
         "work in a copy" => return copies::work(root).await,
         #[cfg(target_os = "linux")]
+        "commit in a copy" => return copies::commit(root).await,
+        #[cfg(target_os = "linux")]
+        "go on with commits" => return copies::go_on_with_commits(root).await,
+        #[cfg(target_os = "linux")]
         "lose a copy" => return copies::lose(root).await,
         #[cfg(target_os = "linux")]
         "outlive the grant of a copy" => return copies::outlive_the_grant(root).await,

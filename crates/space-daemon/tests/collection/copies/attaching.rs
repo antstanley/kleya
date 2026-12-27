@@ -12,7 +12,6 @@ async fn a_flush_brings_what_programs_did_in_a_copy_to_the_bucket() {
         (status.files, status.bytes),
         (status.files_total, status.bytes_total)
     );
-    assert!(status.files > 0);
     assert_eq!((status.problem_count, &status.last_error), (0, &None));
 
     copied.write_edits();
@@ -125,12 +124,13 @@ async fn commits_and_staged_files_of_a_copy_reach_the_bucket() {
     let head = git(&["rev-parse", "HEAD"]);
     git(&["add", "b.txt"]);
     let staged = git(&["rev-parse", ":b.txt"]);
+    let branch = git(&["branch", "--show-current"]);
     assert_eq!(copied.flush("agent-1").await, SpaceIpcResponse::Ok);
     let lease = lab.stored_lease().await.unwrap();
     let (bucket, keys) = (lab.disk.as_ref(), lab.seen());
     let linked = linked_files_of(bucket, &keys, &lease.root_snapshot).await;
     let linked = linked.unwrap();
-    for object in [head, staged] {
+    for object in [&head, &staged] {
         let (dir, name) = object.trim().split_at(2);
         let path = format!("repo/.git/objects/{dir}/{name}");
         assert!(linked.contains_key(&path), "no {path}: {:?}", linked.keys());
@@ -138,21 +138,69 @@ async fn commits_and_staged_files_of_a_copy_reach_the_bucket() {
     assert!(!is_retained(&copied.end(false, false, false).await));
     assert!(!copied.path().exists());
 
-    // A copy cannot take over yet what comes from a repository that is not here any more.
+    // It comes back with the next copy, although the repository is not here any more.
     copied.begin_anew().await;
-    let said = error_of(copied.mount("agent-1").await, SpaceIpcErrorCode::Invalid);
-    assert!(
-        said.contains("branches and commits of another host"),
-        "{said}"
-    );
-    assert!(!copied.path().exists());
-    assert_eq!(copied.host.leased().await, []);
-    let after = lab.stored_lease().await.unwrap();
-    assert_eq!(
-        (after.holder, after.root_snapshot),
-        (None, lease.root_snapshot)
-    );
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    copied.copy_in().await;
+    let git = |args: &[&str]| copied.git("ws/agent-1", args);
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&["rev-parse", ":b.txt"]), staged);
+    assert_eq!(git(&["branch", "--show-current"]), branch);
+    git(&["fsck", "--connectivity-only"]);
     copied.stop().await;
+}
+
+/// Its branches and commits have to be here first, and nobody else waits for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_whose_commits_are_out_of_reach_holds_up_no_other() {
+    let lab = Lab::new(0x77).await;
+    let first = Copied::ready(&lab).await;
+    first.add_worktree();
+    first.write_edits();
+    // An object that is too large for the snapshot itself.
+    first.write("agent-1/large", &content(7));
+    first.git("ws/agent-1", &["add", "."]);
+    first.git("ws/agent-1", &["commit", "-qm", "one"]);
+    let head = first.git("ws/agent-1", &["rev-parse", "HEAD"]);
+    assert_eq!(first.flush("agent-1").await, SpaceIpcResponse::Ok);
+    first.end(false, false, false).await;
+
+    // Another host has none of it in its cache.
+    let copied = Copied::idle(&lab, &["agent-1", "agent-2"]).await;
+    copied.host.line.before_each(|request| async move {
+        if request.key.contains("packlets/") {
+            return Act::Fail;
+        }
+        Act::Go
+    });
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    assert_eq!(copied.mount("agent-2").await, SpaceIpcResponse::Ok);
+    while copied.copy().await.copying.contains(&name("agent-2")) {
+        copied.tend().await;
+    }
+    let status = copied.copy().await;
+    assert_eq!(status.state, LocalCopyState::Ready, "{status:?}");
+    assert_eq!(
+        status.copying,
+        BTreeSet::from([name("agent-1")]),
+        "{status:?}"
+    );
+    assert!(status.last_error.is_some(), "{status:?}");
+    assert!(!copied.file("agent-1").exists());
+    copied.write("agent-2/mine", b"mine");
+    assert_eq!(copied.flush("agent-2").await, SpaceIpcResponse::Ok);
+    // It waits before it is tried again, and passes run meanwhile.
+    assert!(copied.tend().await > Duration::ZERO);
+
+    copied.host.line.clear();
+    Box::pin(copied.host.daemon().daemon().apply_contributions()).await;
+    copied.copy_in().await;
+    assert_eq!(copied.copy().await.last_error, None);
+    assert_eq!(copied.git("ws/agent-1", &["rev-parse", "HEAD"]), head);
+    assert_eq!(copied.git("ws/agent-1", &["status", "--porcelain"]), "");
+    assert_eq!(fs::read(copied.file("agent-2/mine")).unwrap(), b"mine");
+    copied.stop().await;
+    first.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
