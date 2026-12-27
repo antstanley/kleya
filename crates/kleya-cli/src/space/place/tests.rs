@@ -15,13 +15,6 @@ fn work() -> SpaceName {
     SpaceName::new("work").unwrap()
 }
 
-/// The decision that is still open. `a_difference_stops_a_mount_that_only_renews_a_grant` tests
-/// what it means for a command.
-#[test]
-fn a_renewal_stops_at_a_difference() {
-    assert!(!renewal_goes_on());
-}
-
 #[test]
 fn a_message_names_the_setting_and_repeats_the_option() {
     let set = setting(Some("/it's/config.toml"), true);
@@ -50,17 +43,26 @@ fn a_difference_says_what_a_store_that_is_open_needs_first() {
     let closed = say(None);
     assert!(closed.contains("\nto move it there:      kleya space store move work\n"));
     assert!(closed.ends_with("set spaces.work.store_dir to '/home/kleya'"));
+    assert!(closed.contains(" Nothing was mounted or changed.\n"));
     let mounted = say(Some(Open {
         is_mounted: true,
         grant_ends: Some(1_760_000_000),
     }));
-    assert!(mounted.contains("stays mounted, and its grant ends 2025-10-09T08:53:20Z\n"));
+    assert!(mounted.contains(" stays mounted with it, and only its grant is renewed.\n"));
+    // That end is over with the renewal.
+    assert!(!mounted.contains("Nothing was") && !mounted.contains("2025-10-09"));
     let suspended = say(Some(Open {
+        is_mounted: false,
+        grant_ends: Some(1_760_000_000),
+    }));
+    assert!(suspended.contains(" Nothing was mounted or changed.\n"));
+    assert!(suspended.contains("the Space is suspended, and its grant ends 2025-10-09T08:53:20Z\n"));
+    let without_end = say(Some(Open {
         is_mounted: false,
         grant_ends: None,
     }));
-    assert!(suspended.contains("the Space is suspended\n"));
-    for open in [mounted, suspended] {
+    assert!(without_end.contains("the Space is suspended\n"));
+    for open in [mounted, suspended, without_end] {
         let steps = "  kleya space unmount work --offline\n  kleya space store move work\n";
         assert!(open.contains(steps), "{open}");
     }

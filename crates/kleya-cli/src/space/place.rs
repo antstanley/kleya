@@ -50,14 +50,6 @@ pub(super) fn refuse(reason: String) -> i32 {
     exit_code::code_for(&invalid(reason))
 }
 
-/// Whether a mount that only renews the grant of a mounted Space goes on, with a warning, when
-/// the setting and the record differ. Otherwise it stops like any other mount.
-///
-/// The user has not decided that yet, so this is the one place to change.
-const fn renewal_goes_on() -> bool {
-    false
-}
-
 /// What the configuration of this command says of one Space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Setting {
@@ -245,7 +237,9 @@ fn goes_on_with_older(space: &SpaceName, has_store: bool) -> Result<Compared> {
     Ok(Compared::KeepsStore)
 }
 
-/// Say that the store is not where the setting names it.
+/// Say that the store is not where the setting names it. That stops a mount, unless the Space is
+/// mounted and only its grant is renewed: the store that counts is open then, and a grant that
+/// ends would unmount the Space while programs use it.
 async fn stop_at_difference(
     space: &SpaceName,
     setting: &Setting,
@@ -265,13 +259,12 @@ async fn stop_at_difference(
         }),
         _ => None,
     };
-    let is_mounted = open.is_some_and(|open| open.is_mounted);
     let text = difference(space, setting, places, open);
-    let code = refuse(text);
-    if is_mounted && renewal_goes_on() {
+    if open.is_some_and(|open| open.is_mounted) {
+        text.lines().for_each(output::hint);
         return Compared::KeepsStore;
     }
-    Compared::Refused(code)
+    Compared::Refused(refuse(text))
 }
 
 /// What the daemon says of a store that it has open.
@@ -290,9 +283,15 @@ fn difference(
     let current = Path::new(current);
     let above = current.parent().unwrap_or(current);
     let move_store = setting.command(&format!("store move {space}"));
+    let is_mounted = open.is_some_and(|open| open.is_mounted);
+    let outcome = if is_mounted {
+        "The Space stays mounted with it, and only its grant is renewed."
+    } else {
+        "Nothing was mounted or changed."
+    };
     let mut lines = vec![format!(
-        "the local store of space '{space}' is not where the configuration says. Nothing was \
-         mounted or changed.\n  it is at:            {}\n  it should be at:     {} {}",
+        "the local store of space '{space}' is not where the configuration says. {outcome}\n  \
+         it is at:            {}\n  it should be at:     {} {}",
         quoted(current),
         quoted(Path::new(configured)),
         setting.source()
@@ -300,16 +299,14 @@ fn difference(
     match open {
         None => lines.push(format!("to move it there:      {move_store}")),
         Some(open) => {
-            let state = if open.is_mounted {
-                "stays mounted"
-            } else {
-                "is suspended"
-            };
-            let until = open.grant_ends.map(utc);
-            let until = until.map_or_else(String::new, |end| format!(", and its grant ends {end}"));
+            if !open.is_mounted {
+                let until = open.grant_ends.map(utc);
+                let until =
+                    until.map_or_else(String::new, |end| format!(", and its grant ends {end}"));
+                lines.push(format!("the Space is suspended{until}"));
+            }
             lines.push(format!(
-                "the Space {state}{until}\nto move it there, run these and repeat the command:\n  \
-                 {}\n  {move_store}",
+                "to move it there, run these and repeat the command:\n  {}\n  {move_store}",
                 setting.command(&format!("unmount {space} --offline"))
             ));
         }

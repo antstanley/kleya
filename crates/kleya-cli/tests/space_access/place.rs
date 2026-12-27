@@ -394,19 +394,21 @@ async fn a_difference_stops_a_mount() {
     assert_eq!(site.listing(), before);
 }
 
-/// The open question of the change: a renewal stops, and the present mount goes on.
+/// The store that counts is open, so the grant is renewed, and the next real mount stops.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_difference_stops_a_mount_that_only_renews_a_grant() {
+async fn a_difference_does_not_stop_a_mount_that_only_renews_a_grant() {
     let mut site = Site::new().await;
     site.mount().await.exits(0);
-    let ends = site.status().await["grant"]["expires_at"].clone();
+    let issued = |status: &serde_json::Value| status["grant"]["issued_at"].as_u64().unwrap();
+    let before = issued(&site.status().await);
     site.set_dir(&site.disk(0));
-    let out = site.mount().await.exits(2);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let out = site.mount().await.exits(0);
     let config = quoted(&site.config());
     has(
         &out,
         &[
-            "the Space stays mounted, and its grant ends 2",
+            "The Space stays mounted with it, and only its grant is renewed.",
             "run these and repeat the command:\n",
             &format!("  kleya --config {config} space unmount alpha --offline\n"),
             &format!("  kleya --config {config} space store move alpha\n"),
@@ -414,10 +416,15 @@ async fn a_difference_stops_a_mount_that_only_renews_a_grant() {
     );
     let status = site.status().await;
     assert_eq!(status["mounted"], true);
-    assert_eq!(status["grant"]["expires_at"], ends);
+    assert!(issued(&status) > before);
     // An unmount compares nothing.
     site.unmount_offline().await;
     assert!(has_store(&site.state()) && !site.disk(0).join("alpha").exists());
+    let out = site.mount().await.exits(2);
+    has(
+        &out,
+        &["Nothing was mounted or changed.", "to move it there:"],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

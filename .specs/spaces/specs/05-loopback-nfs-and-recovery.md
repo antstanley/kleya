@@ -225,7 +225,7 @@ If row 2 finds `current` at the path of a recorded `leftover` or `takeover`, two
 
 While a store is open, because the Space is mounted or suspended, only rows 1, 3, 8 and 10 apply, and `MoveStore` is refused instead of moving. An attach that comes without a setting goes by rows 1, 3, 4 and 5. It finishes a recorded `takeover` before it creates a store, because the old store would be hidden otherwise, and fails if it cannot. Then it uses `current`.
 
-A setting that was removed names the default place, and is a difference like any other. A mounted Space is no exception: a second `mount`, for example to renew the grant, stops too, and the present mount goes on under its old grant.
+A setting that was removed names the default place, and is a difference like any other. A second `mount` of a mounted Space, which only renews the grant, goes on: `kleya` prints both places and how to move the store, and the store that is open stays in use. If it stopped, the grant would end and unmount the Space while programs use it. Every mount that opens a store stops, also that of a suspended Space.
 
 **A chosen place** is a directory with mode `0700`. It holds `store/` and `place.json` ([`StorePlaceMarker`](canonical-types.schema.json)) with a random `place_id`, which `store-location.json` has too. The marker stays when a clean unmount deletes the store. It is written as `place.json.tmp` and renamed. A directory with that file alone counts as empty, because a crash can leave it. So a place without a store is told apart from a disk that is not there, and from the place that another host has chosen on the same disk:
 
