@@ -148,6 +148,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@v1
         with: { toolchain: 1.100.1, components: clippy }
       - uses: Swatinem/rust-cache@v2.9.3
+        # Caches from before the lint do not have what it needs, and would not be replaced.
+        with: { key: with-lint }
       # Building nextest takes six minutes here. The digest is that of the release.
       - name: Install nextest
         env:
@@ -173,11 +175,12 @@ jobs:
             -p space-nfs -p space-daemon -p kleya-cli \
             -E 'package(space-nfs) | package(space-daemon) | test(/^terminate::/)
                 | binary(space_artifact) | binary(space_workspace) | test(/^space::artifact::/)'
-      # Linux does not compile the code for macOS, so only this sees its lints. One image is enough
-      # for that, and the features are those of the tests, whose build scripts then need no second
-      # run.
+      # Linux does not compile the code for macOS, so only this sees its lints. The features are
+      # those of the tests, whose build scripts then need no second run. It runs on every image,
+      # because they share one cache: main mostly leaves out macOS 26, and a pull request would
+      # otherwise check every dependency again.
       - name: Lint what only macOS compiles
-        if: ${{ !cancelled() && matrix.image == 'macos-26' }}
+        if: ${{ !cancelled() }}
         run: |
           cargo clippy --locked --all-targets \
             -p space-nfs -p space-daemon -p kleya-cli -- -D warnings
