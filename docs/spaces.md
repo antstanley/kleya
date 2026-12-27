@@ -193,6 +193,8 @@ Built-in default `.spaceignore` patterns automatically route heavy build caches 
 **/.env.local
 ```
 
+Packages of pnpm and uv, and most of what Cargo writes, are [outside the mount](#packages-and-build-files-outside-the-mount) for programs in `kleya space exec`.
+
 Inspect or clean the `<mountpoint>/scratch` helper path if present on disk:
 
 ```bash
@@ -638,6 +640,39 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 The variables of [synced credentials](#space-credentials-kleya-space-creds) replace those that you have set. If the Space has one of `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`, the others are removed, so that a coding agent never finds two logins.
 
 `kleya node harness --space` and `kleya launch --space --connect` also take `--preset`, for a [secret of one program](credentials.md#secrets-for-one-program). It replaces what the Space has for that variable, in this program only.
+
+### Packages and build files outside the mount
+
+Installing packages creates tens of thousands of files, which takes minutes in a mount. For programs in `kleya space exec`, `pnpm` and `uv` therefore keep them on the disk of the host, in `~/.cache/kleya/workspaces/<space-id>/<workspace>/`. An install then takes seconds. `node_modules/` and `.venv` in the workspace have links to them. `cargo` keeps its intermediate files there, and the finished programs in `target/`. You need pnpm 11.23, uv 0.11.25 or Cargo 1.91, or a later version. With an older one, everything goes on as before.
+
+```bash
+kleya space exec work --ws main -- pnpm install
+kleya space exec work --ws main -- uv sync
+kleya space exec work --ws main -- cargo build
+```
+
+What you should know:
+
+- **They are not encrypted,** unlike the files in the mount. That includes your compiled code, and what a build puts into it. Other users of the host cannot read them, but whoever gets the disk can.
+- **`store_dir` does not move them.** They stay in `~/.cache/kleya/workspaces/`, also if the [local store](#put-the-local-store-on-another-disk) is on another disk. `XDG_CACHE_HOME` in the environment of `kleya space mount` moves them.
+- **They are deleted** when the Space is unmounted or its access ends, and when another host takes the workspace. Install and build again after the next mount. If the links are left and lead nowhere, `kleya space exec` says so. Delete `node_modules/` before you repeat `pnpm install`, because some versions answer `Already up to date` and repair nothing.
+- **Your own settings win.** If the project, your own configuration or a variable says where packages or build files go, `kleya space exec` leaves that tool alone. If it cannot tell, it does so too and says why. It also leaves Cargo alone if a build script, or a crate that it uses, seems to start another Cargo, because the two could wait for each other for ever.
+- **A directory that you have already is replaced.** The next install deletes a `node_modules/` or `.venv` that is in the mount, with everything that you have put into it. `kleya space exec` names it before it starts the program, if it is in the directory where you start, in one above it, or beside a lock file or settings file that the project tracks. It deletes nothing itself.
+- **Install global programs outside `kleya space exec`,** or with `--no-host-files`. What `pnpm add -g` installs inside is a link to these packages and stops working at the unmount.
+- **Start pnpm, uv and Cargo through `kleya space exec`,** also from an editor. Elsewhere they do not know the place, and install or build in the mount again.
+- **An old `target/` stays.** The first build compiles everything once more. Delete `target/` before it to free the space. `cargo clean` in `kleya space exec` deletes both parts.
+
+To keep packages and build files in the mount:
+
+| For | Do this |
+|---|---|
+| One command or shell | `kleya space exec work --ws main --no-host-files -- pnpm install` |
+| A project | pnpm: `virtualStoreType: project` in `pnpm-workspace.yaml`. uv: `preview-features = []` under `[tool.uv]` in `pyproject.toml`. Cargo: `target-dir = "target"` under `[build]` in `.cargo/config.toml` |
+| A Space | [`host_files`](configuration.md#per-space-configuration-configkleyaspacesnamejson) in its file |
+
+`npm` and `pip` can only install into the project and stay slow. An environment of `python -m venv "$KLEYA_HOST_DIR/venv"` is outside the mount, and `kleya space exec` sets that variable.
+
+`kleya space status` shows what they take for each workspace and tool. There is no limit. `kleya space scratch clean work --host-files` deletes them all without an unmount. Some bundlers and TypeScript projects do not work with links, and some scripts look for build files in `target/`, see Troubleshooting for [packages](troubleshooting.md#cannot-find-module-or-ts2307-in-a-space) and [Cargo](troubleshooting.md#cargo-hangs-or-build-files-are-missing-in-target).
 
 ### Programs in a workspace that was lost
 

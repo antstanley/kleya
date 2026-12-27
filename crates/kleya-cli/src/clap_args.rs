@@ -952,6 +952,9 @@ pub enum SpaceCommand {
         /// Keep this variable of the caller, also if the Space has one of that name; repeatable
         #[arg(long = "own-variable", value_name = "VARIABLE", hide = true)]
         own_variables: Vec<String>,
+        /// Keep packages and build files in the mount, as pnpm, uv and Cargo do without Kleya
+        #[arg(long)]
+        no_host_files: bool,
         /// Executable and literal arguments [default: your login shell]
         #[arg(last = true)]
         argv: Vec<String>,

@@ -54,8 +54,13 @@ fn in_space(mount: &Path) -> Error {
     ))
 }
 
+/// Where Spaces are mounted now, also those whose daemon does not answer.
+pub(crate) fn of_spaces() -> Result<Vec<PathBuf>> {
+    Ok(space_mounts(&mount_table()?))
+}
+
 /// Whether `path` is `directory` or below it.
-fn is_below(path: &Path, directory: &Path) -> bool {
+pub(crate) fn is_below(path: &Path, directory: &Path) -> bool {
     if cfg!(target_os = "linux") {
         path.starts_with(directory)
     } else {

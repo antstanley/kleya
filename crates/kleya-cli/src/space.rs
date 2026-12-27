@@ -66,6 +66,7 @@ mod creds;
 pub(crate) mod enter;
 mod exec;
 mod grants;
+mod host_env;
 mod host_files;
 mod init;
 mod local_copy;
@@ -219,10 +220,12 @@ async fn run_command(
             ws,
             no_watch,
             own_variables,
+            no_host_files,
             argv,
         } => {
             let target = (name.as_str(), ws.as_str());
-            exec::run_space_exec(target, &own_variables, &argv, !no_watch, cancel).await
+            let checks = (!no_watch, !no_host_files);
+            exec::run_space_exec(target, &own_variables, &argv, checks, cancel).await
         }
         SpaceCommand::Gc { name, dry_run } => {
             place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
