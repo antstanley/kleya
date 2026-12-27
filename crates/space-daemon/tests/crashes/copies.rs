@@ -1,6 +1,7 @@
 //! A daemon with a local copy that is killed at each step, from the attach to the unmount.
 
 use super::*;
+use crate::disk_support::git_in;
 use std::os::unix::fs::PermissionsExt;
 
 /// How often the daemon is asked to go on until a workspace has to be there.
@@ -145,6 +146,125 @@ pub(super) async fn outlive_the_grant(root: &Path) {
     host.clock.advance(DAY);
     host.daemon.daemon().evict_ended_grant_if_needed().await;
     assert!(!place_of(root).exists());
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let done = git_in(dir, args);
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{args:?}: {said}");
+    String::from_utf8(done.stdout).unwrap().trim().to_owned()
+}
+
+/// What Git has in the workspace and of its branches.
+fn git_state(path: &Path) -> String {
+    let there = path.join("ws/dev");
+    let refs = [
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/heads",
+    ];
+    let asked: [&[&str]; 4] = [
+        &["symbolic-ref", "HEAD"],
+        &["rev-parse", "HEAD"],
+        &refs,
+        &["ls-files", "--stage"],
+    ];
+    asked.map(|args| git(&there, args)).join("\n")
+}
+
+/// Leave a workspace with two branches, a commit on each, and a staged file.
+pub(super) async fn commit(root: &Path) {
+    let host = Machine::start(root, "a").await;
+    let path = place_of(root);
+    let _leftovers = Leftovers(path.clone());
+    attach(&host, &path).await;
+    let there = path.join("ws/dev");
+    git(
+        &path.join("repo"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--orphan",
+            "-b",
+            "one",
+            "../ws/dev",
+        ],
+    );
+    for branch in ["one", "two"] {
+        if branch == "two" {
+            git(&there, &["switch", "-qc", branch]);
+        }
+        fs::write(there.join("file"), branch).unwrap();
+        git(&there, &["add", "file"]);
+        git(&there, &["commit", "-qm", branch]);
+    }
+    fs::write(there.join("staged"), chunk(3)).unwrap();
+    git(&there, &["add", "staged"]);
+    fs::write(root.join("before"), git_state(&path)).unwrap();
+    assert_ok(&host.flush_copy().await);
+    assert!(!is_retained(&host.unmount(false, false).await));
+}
+
+/// Copy that workspace in, and commit once more.
+pub(super) async fn go_on_with_commits(root: &Path) {
+    let host = Machine::start(root, "a").await;
+    let path = place_of(root);
+    attach(&host, &path).await;
+    let there = path.join("ws/dev");
+    git(&there, &["commit", "-qm", "three"]);
+    fs::write(root.join("after"), git_state(&path)).unwrap();
+    assert_ok(&host.flush_copy().await);
+    mark(root, "flushed");
+}
+
+/// Every branch, the index and the commits are as they were, no second copy of a branch was made,
+/// and the next host gets the same.
+async fn check_commits(root: PathBuf) {
+    let path = place_of(&root);
+    let _leftovers = Leftovers(path.clone());
+    let state = |name: &str| fs::read_to_string(root.join(name)).ok();
+    let wanted = state("after").or_else(|| state("before")).unwrap();
+    let mut host = Machine::start(&root, "a").await;
+    for _ in 0..2 {
+        attach(&host, &path).await;
+        assert_eq!(git_state(&path), wanted);
+        git(&path.join("ws/dev"), &["fsck", "--connectivity-only"]);
+        assert_eq!(git(&path.join("ws/dev"), &["diff", "--stat"]), "");
+        assert_ok(&host.flush_copy().await);
+        assert!(!is_retained(&host.unmount(false, false).await));
+        host.stop().await;
+        assert!(!path.exists(), "something of the copy is left");
+        host = Machine::start(&root, "b").await;
+    }
+    host.stop().await;
+}
+
+mod a_crash_while_commits_come_to_a_copy_loses_none_and_makes_no_second_branch {
+    use super::*;
+
+    const PARTS: u64 = 4;
+    const BEFORE: [&str; 1] = ["commit in a copy"];
+
+    #[test]
+    fn part_1() {
+        at_steps(&BEFORE, "go on with commits", (0, PARTS), check_commits);
+    }
+
+    #[test]
+    fn part_2() {
+        at_steps(&BEFORE, "go on with commits", (1, PARTS), check_commits);
+    }
+
+    #[test]
+    fn part_3() {
+        at_steps(&BEFORE, "go on with commits", (2, PARTS), check_commits);
+    }
+
+    #[test]
+    fn part_4() {
+        at_steps(&BEFORE, "go on with commits", (3, PARTS), check_commits);
+    }
 }
 
 /// Copy the workspace in, or go on with the copy, until its files are there.
