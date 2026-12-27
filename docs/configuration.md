@@ -27,7 +27,7 @@ kleya config show   # prints loaded config + defaults as canonical TOML (before 
 
 ## Full annotated `config.toml`
 
-`kleya-core` strictly validates top-level keys (`default_provider`, `capabilities`, `credentials`, `providers`). Each `[providers.<name>]` table is passed verbatim to `kleya-node-<name>`, which validates its own schema strictly.
+`kleya-core` strictly validates top-level keys (`default_provider`, `capabilities`, `spaces`, `credentials`, `providers`). Each `[providers.<name>]` table is passed verbatim to `kleya-node-<name>`, which validates its own schema strictly.
 
 ```toml
 # Optional default compute provider plugin for `kleya launch`, `list`, and `terminate`.
@@ -48,6 +48,16 @@ auto_install = false
 # `kleya-node-<provider>`, and `kleya-auth-<name>`.
 # Supports leading `~/`. Default: directory containing the `kleya` binary (fallback `~/.local/bin`).
 bin_dir = "~/.local/bin"
+
+[spaces]
+# Existing directory for the local stores of all Spaces on this host. Each gets <store_dir>/<name>/.
+# Absolute or with a leading `~/`. Default: ~/.config/kleya/spaces.
+# Changing it does not move a store that exists.
+store_dir = "/Volumes/usb/kleya"
+
+[spaces.docs]
+# The same for the Space "docs" alone.
+store_dir = "~/kleya-stores"
 
 [credentials]
 # Public, non-secret session credential source bindings (preset -> { provider, selector, identity }).
@@ -139,7 +149,7 @@ kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.8/kleya-spaced-a
 | `author_template` | From the options of `space init` or your Git settings | Optional `{ author_name, author_email }` for [commits](spaces.md#author-of-commits). `{workspace}` in them becomes the name of the workspace |
 | `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
 
-When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory). `kleya space init` creates the configuration and the key and never replaces them, so edit this file to change a setting.
+When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory). `kleya space init` creates the configuration and the key and never replaces them, so edit this file to change a setting. It accepts an existing file only to finish a Space whose `init` was interrupted, and only if the options agree with the file.
 
 ### Hydration rules
 
@@ -182,7 +192,8 @@ New rules take effect on a host the next time you mount or attach the Space ther
 | `~/.config/kleya/daemon/` | `0700` | `kleyad` (workstation) | Durable `identity`, `pqc_identity`, `lock`, and `bindings/`, the paired and revoked Nodes |
 | `/var/lib/kleya/` | `0700` | `kleyad --system-node` | Remote Node `identity`, `pqc_identity`, `lock`, `binding.json` |
 | `~/.config/kleya/bindings/` | `0700` | `kleya` | Paired and revoked `<host_id>.json` (`0600`) records, `aliases.json`, and `lock` |
-| `~/.config/kleya/spaces/` | `0700` | `kleya` / `kleya-spaced` | `<space>.json`, `<space>.key` (`0600`), and default local Space state. `<space>/store/` is the encrypted [local store](spaces.md#what-stays-on-a-host), which can have edits that are stored nowhere else. `kleya space unmount <space> --discard` deletes it |
+| `~/.config/kleya/spaces/` | `0700` | `kleya` / `kleya-spaced` | `<space>.json`, `<space>.key` (`0600`), and default local Space state. `<space>/store/` is the encrypted [local store](spaces.md#what-stays-on-a-host), which can have edits that are stored nowhere else. `kleya space unmount <space> --discard` deletes it. With [`store_dir`](spaces.md#put-the-local-store-on-another-disk), only `store/` is elsewhere, and `<space>/store-location.json` records where |
+| `<store_dir>/<space>/` | `0700` | `kleya-spaced` | The local store of a Space whose place you have chosen, and `place.json`, by which Kleya recognizes the disk |
 | `/var/lib/kleya/spaces/` | `0700` | `kleya-spaced --system-node` | Local Space state on a Node |
 | `~/.config/kleya/session/` | `0700` | `kleya` | Dedicated session issuer pins (`<preset>.pub`, `<preset>.sig`) and WSL bridge files |
 | `~/.config/kleya/run/` (or `$XDG_RUNTIME_DIR/kleya`, `/run/kleya`, or `/tmp/kleya-<uid>`) | `0700` | `kleyad` | `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` (`0600`) |
@@ -227,7 +238,7 @@ New rules take effect on a host the next time you mount or attach the Space ther
 |---|---|---|
 | `HOME` | All binaries | Base directory for config, daemon state, bindings, Spaces, and default mountpoints |
 | `XDG_RUNTIME_DIR` | `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced` | Preferred base for `<run_dir>` (`$XDG_RUNTIME_DIR/kleya`) when absolute, non-symlink, owned by you, and mode `0700` |
-| `XDG_STATE_HOME` | `kleya`, `kleya-spaced` | Preferred user-mode Space state directory (`$XDG_STATE_HOME/kleya/spaces`) |
+| `XDG_STATE_HOME` | `kleya` | No longer moves the local stores of Spaces; [`store_dir`](spaces.md#put-the-local-store-on-another-disk) does. If an earlier version has left something in `$XDG_STATE_HOME/kleya/spaces`, `kleya` says how to use it |
 | `XDG_CONFIG_HOME` | `kleya` (`gh` adapter) | Fallback location for GitHub CLI `hosts.yml` (`$XDG_CONFIG_HOME/gh/hosts.yml`) |
 | `GH_CONFIG_DIR` | `kleya` (`gh` adapter) | Explicit GitHub CLI config directory |
 | `SSH_AUTH_SOCK` | `kleya` (`ssh-agent` adapter) | SSH agent socket for `git` session preset |

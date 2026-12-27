@@ -383,7 +383,8 @@ impl Entry {
         false
     }
 
-    #[allow(clippy::unused_async)] // Linux waits.
+    // The second name is that of the lint for functions in an `impl`.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)] // Linux waits.
     async fn stays_in_use(&self) -> bool {
         self.is_in_use()
     }

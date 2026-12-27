@@ -213,14 +213,18 @@ impl Host {
         rx.read_exact(&mut revision).await.unwrap();
         write_frame(&mut tx, &NodeFrame::Check).await.unwrap();
         let ready: NodeFrame = read_frame(&mut rx).await.unwrap();
-        assert_eq!(ready, NodeFrame::Ready { ready: true });
+        assert_eq!(ready, NodeFrame::ready());
         (connection, tx, rx)
     }
 
     fn start_frame(&self, request: NodeRequest) -> NodeFrame {
         let number = self.operations.fetch_add(1, Ordering::Relaxed);
         let id = format!("{number:064x}");
-        NodeFrame::Start { id, request }
+        NodeFrame::Start {
+            id,
+            request,
+            ignore_readiness: false,
+        }
     }
 
     /// Send `argv` without the input that it waits for.

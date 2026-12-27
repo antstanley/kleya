@@ -1,8 +1,8 @@
 //! Lists, restores and deletes single quarantines.
 //!
 //! The record in the bucket decides what a quarantine is, whichever host has made it. The tree in
-//! `ws/.quarantine/` is only shown, and is never the source of a restore: the record says which
-//! files were edited, and the tree does not.
+//! `ws/.quarantine/` does not say which files were edited. A restore takes from it the chunks that
+//! the snapshot of the record names, which saves reading them from the bucket.
 //!
 //! None of these requests locks the state of the daemon for longer than it takes to copy what they
 //! need, or to look at a newer access record.
@@ -16,7 +16,9 @@ use crate::{
     contributions::apply::{hide, is_shown, Applier},
     limits::{QUARANTINE_REFS_ATTEMPTS_MAX, QUARANTINE_REFS_PAUSE, RESTORE_ATTEMPTS_MAX},
     quarantine::{
-        is_gone, key_of, read_records,
+        is_gone, key_of,
+        progress::Running,
+        read_records,
         restore::{Contents, Restore},
         QuarantinedTree, Records, TreeReader,
     },
@@ -25,12 +27,12 @@ use commits::{check_commits_are_kept, show_contribution, shown_commits};
 use space_core::{
     access::KnownAccess,
     authority::{Accepted, RecordAuthority},
-    crypto::AttachSubkeys,
+    crypto::{canonical_cbor, AttachSubkeys},
     model::{
         short_reason, Blake3Digest, IrohEndpointId, QuarantineContent, QuarantineId,
         QuarantineInfo, QuarantineName, QuarantinePage, QuarantineRecord, RestoreReport,
         ShownCommits, SpaceConfig, SpaceIpcResponse, StoreCopyWindow, StoredQuarantine,
-        WorkspaceName,
+        UnpublishedArea, UnrestoredQuarantines, WorkspaceName,
     },
     ports::ObjectStore,
     Result, SpaceError,
@@ -46,14 +48,33 @@ use tracing::{info, warn};
 
 mod commits;
 
+/// Name of the note in the local store that says which quarantines of this host are restored.
+const RESTORED: &str = "restored-quarantines";
+
 /// What a client asks to be restored.
 pub(super) struct RestoreRequest {
-    pub(super) id: QuarantineId,
+    id: QuarantineId,
     /// The snapshot that the client was shown.
-    pub(super) snapshot: Blake3Digest,
+    snapshot: Blake3Digest,
     /// The workspace that gets the files.
-    pub(super) workspace: WorkspaceName,
-    pub(super) dry_run: bool,
+    workspace: WorkspaceName,
+    dry_run: bool,
+}
+
+impl RestoreRequest {
+    pub(super) const fn new(
+        id: QuarantineId,
+        snapshot: Blake3Digest,
+        workspace: WorkspaceName,
+        dry_run: bool,
+    ) -> Self {
+        Self {
+            id,
+            snapshot,
+            workspace,
+            dry_run,
+        }
+    }
 }
 
 /// What these requests use of an attachment while the state of the daemon is not locked.
@@ -118,18 +139,54 @@ impl Job {
 
     /// Trees in the quarantine directory of this host.
     fn local_trees(&self) -> Result<BTreeSet<QuarantineId>> {
-        let mut names = Vec::new();
-        self.vfs.change_shared(|change| {
-            names = change.names(QUARANTINE_PATH)?;
-            Ok(None::<()>)
-        })?;
-        let names = names.iter().filter_map(|name| name.parse().ok());
+        let names = local_names(&self.vfs)?.into_iter();
         let own = |name: QuarantineName| QuarantineId {
             name,
             host: self.host_endpoint,
         };
         Ok(names.map(own).collect())
     }
+}
+
+/// Names of the trees in the quarantine directory of this host. This only reads, so a full volume
+/// or a long change does not hold it up.
+fn local_names(vfs: &SpaceVfs) -> Result<BTreeSet<QuarantineName>> {
+    let Some(directory) = vfs.lookup_rel_path(QUARANTINE_PATH)? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(names_of(vfs.store().get_dirents(directory)?.keys()))
+}
+
+fn names_of<'n>(names: impl IntoIterator<Item = &'n String>) -> BTreeSet<QuarantineName> {
+    let names = names.into_iter();
+    names.filter_map(|name| name.parse().ok()).collect()
+}
+
+/// The quarantines that [`note_restored`] has noted.
+///
+/// A note that cannot be read counts as none. Quarantines are then named once more, which is no
+/// reason to refuse a status.
+fn read_restored(stored: Option<Vec<u8>>) -> BTreeSet<QuarantineName> {
+    let names = stored.map(|bytes| ciborium::from_reader(bytes.as_slice()));
+    let names = names.transpose().unwrap_or_else(|error| {
+        warn!(%error, "the note of restored quarantines is damaged");
+        None
+    });
+    names.unwrap_or_default()
+}
+
+/// Note that everything in the quarantine `name` of this host has been restored, so that nobody is
+/// told to do that. The note of one that is deleted goes with the next.
+fn note_restored(vfs: &SpaceVfs, name: &QuarantineName) -> Result<()> {
+    vfs.change_shared(|change| {
+        let mut restored = read_restored(change.meta(RESTORED)?);
+        restored.insert(name.clone());
+        let local = names_of(&change.names(QUARANTINE_PATH)?);
+        restored.retain(|name| local.contains(name));
+        change.put_meta(RESTORED, &canonical_cbor(&restored)?)?;
+        Ok(Some(()))
+    })?;
+    Ok(())
 }
 
 /// Fail unless `record` names the snapshot that the user has seen.
@@ -162,6 +219,19 @@ impl AttachedSpace {
             host_endpoint: self.host_endpoint,
             applier: self.mounted_at().map(|_| applier()),
         }
+    }
+
+    /// Quarantines of this host whose edits no restore has brought back completely.
+    pub(super) fn unrestored_quarantines(&self) -> Result<UnrestoredQuarantines> {
+        let store = self.vfs.store();
+        let quarantine = UnpublishedArea::Quarantine;
+        if !store.edits()?.unpublished().contains(&quarantine) {
+            return Ok(UnrestoredQuarantines::default());
+        }
+        let restored = read_restored(store.get_meta(RESTORED)?);
+        let mut names = local_names(&self.vfs)?;
+        names.retain(|name| !restored.contains(name));
+        Ok(UnrestoredQuarantines::of(names))
     }
 
     /// Fail unless the grant permits files in `workspace`, and this host still holds it.
@@ -330,6 +400,7 @@ impl SpaceDaemon {
         request: &RestoreRequest,
     ) -> Result<SpaceIpcResponse> {
         let workspace = &request.workspace;
+        let running = self.restores.begin(&request.id, workspace);
         let mounted_at = {
             let mut attached = self.lock_attached().await?;
             self.prepare_write(&mut attached).await?;
@@ -343,13 +414,14 @@ impl SpaceDaemon {
         let restored = tokio::select! {
             biased;
             () = stop.cancelled() => Err(super::stopped("the restore")),
-            restored = self.restore_files(request, mounted_at, &keys) => restored,
+            restored = self.restore_files(request, mounted_at, &keys, &running) => restored,
         };
         drop(keys);
         let (job, tree, mut report, turn) = restored?;
         if request.dry_run {
             report.commits = shown_commits(&request.id, &tree);
         } else {
+            running.progress().begin_storing();
             if let Some(mut turn) = turn.filter(|_| !report.changes_nothing()) {
                 let flushed = self.flush_by_turn(&mut turn.progress, workspace);
                 match Box::pin(flushed).await {
@@ -359,6 +431,12 @@ impl SpaceDaemon {
                 }
             }
             report.commits = self.show_commits(&request.id, &job, &tree).await;
+            if job.is_own(&request.id) && report.is_complete() {
+                let noted = beside_tasks(|| note_restored(&job.vfs, &request.id.name));
+                if let Err(error) = noted {
+                    warn!(%error, "a restored quarantine goes on being named as if it were not");
+                }
+            }
             info!(quarantine = %request.id, %workspace, "restored a quarantine");
         }
         Ok(SpaceIpcResponse::QuarantineRestored {
@@ -373,6 +451,7 @@ impl SpaceDaemon {
         request: &RestoreRequest,
         mounted_at: Option<PathBuf>,
         keys: &HasKeys,
+        running: &Running<'_>,
     ) -> Result<(Job, QuarantinedTree, RestoreReport, Option<FlushTurn>)> {
         let job = {
             let attached = self.lock_attached().await?;
@@ -389,9 +468,11 @@ impl SpaceDaemon {
             files: &tree.files,
             base: tree.base.as_ref(),
             edits: &edits,
+            tree_here: job.is_own(&request.id).then(|| tree_path(&request.id.name)),
+            progress: running.progress(),
         };
         if request.dry_run {
-            let missing = self.missing_files(&job, &tree, &edits.changed).await?;
+            let missing = self.missing_files(&job, &tree, &restore).await?;
             let report = beside_tasks(|| restore.preview(&missing))?;
             return Ok((job, tree, report, None));
         }
@@ -406,13 +487,14 @@ impl SpaceDaemon {
         Ok((job, tree, report, Some(turn)))
     }
 
-    /// Those of `paths` whose content is neither on this host nor in the bucket.
+    /// Edited files whose content is neither on this host nor in the bucket.
     async fn missing_files(
         &self,
         job: &Job,
         tree: &QuarantinedTree,
-        paths: &BTreeSet<String>,
+        restore: &Restore<'_>,
     ) -> Result<BTreeSet<String>> {
+        let paths = &restore.edits.changed;
         let wanted = tree.chunks(Some(paths));
         let mut missing = self.hydrator.missing_in_store(&wanted).await?;
         beside_tasks(|| {
@@ -422,7 +504,8 @@ impl SpaceDaemon {
             let file = tree.files.get(*path);
             file.is_some_and(|file| file.chunks().iter().any(|chunk| missing.contains(chunk)))
         };
-        Ok(paths.iter().filter(is_missing).cloned().collect())
+        let lost = paths.iter().filter(is_missing).cloned().collect();
+        beside_tasks(|| restore.not_here(lost, &missing))
     }
 
     /// Bring the content here, and then give all files their names. That can take long, so other
@@ -600,11 +683,16 @@ async fn delete_tree(job: &Job, id: &QuarantineId) -> Result<bool> {
     })
 }
 
+/// Where the tree of a quarantine of this host is in the Space.
+fn tree_path(name: &QuarantineName) -> String {
+    format!("{QUARANTINE_PATH}/{name}")
+}
+
 /// Number of files in the tree of a quarantine, and their size.
 fn local_size(vfs: &SpaceVfs, name: &QuarantineName) -> Result<(u64, u64)> {
     let (mut files, mut bytes) = (0, 0);
     let count = |change: &mut SharedChange<'_>| {
-        for path in change.files(&format!("{QUARANTINE_PATH}/{name}"))? {
+        for path in change.files(&tree_path(name))? {
             files += 1;
             bytes += change.inode(&path)?.map_or(0, |inode| inode.size);
         }

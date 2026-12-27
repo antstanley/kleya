@@ -1,13 +1,16 @@
-//! One-shot, unmounted `kleya-spaced worker` operations (`init`, `gc`, `recover`, `members`,
-//! `revoke`, `rotate-keys`, `verify-commit`).
+//! One-shot, unmounted `kleya-spaced worker` operations (`init-check`, `init`, `gc`, `recover`,
+//! `members`, `revoke`, `rotate-keys`, `verify-commit`).
 //!
 //! Reads one [`WorkerRequest`] JSON document from stdin and writes one [`WorkerResponse`]
 //! JSON document to stdout so the `kleya` CLI never links `aws-sdk-s3` or `redb`.
 
+use crate::local_store::place_err;
 use crate::{
     gc::run_gc,
+    prefix::{first_in_use, state_for},
     records::{
-        put_sealed, read_commit_object, verify_commit_object, S3CommitRecords, MANIFEST_AAD,
+        open_manifest, put_sealed, read_commit_object, verify_commit_object, S3CommitRecords,
+        MANIFEST_AAD,
     },
     recover::{recover_check, recover_copied},
     repair::{plan_lease_repair, repair_lease, RepairRequest},
@@ -18,10 +21,12 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_ipc::spaces_state_dir_beside;
 use space_core::{
     crypto::{s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair},
-    limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
+    limits::{
+        ED25519_SEED_BYTES, INIT_READ_BACK_SECONDS, INIT_UPLOAD_SECONDS, ML_DSA_65_SEED_BYTES,
+    },
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
-        SpaceConfig, SpaceManifest,
+        InitState, SpaceConfig, SpaceManifest,
     },
     ports::{ObjectStore, PutCondition},
     Result, SpaceError,
@@ -30,6 +35,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
@@ -73,12 +79,10 @@ pub async fn run_stdio_worker() -> Result<()> {
             return Err(err);
         }
     };
-    let res = execute_worker(
-        req,
-        None,
-        &state_dir_for(std::env::var_os("KLEYA_RUNTIME_DIR")),
-    )
-    .await;
+    let res = match state_dir_for(std::env::var_os("KLEYA_RUNTIME_DIR")) {
+        Ok(state_dir) => execute_worker(req, None, &state_dir).await,
+        Err(err) => Err(err),
+    };
     match res {
         Ok(resp) => {
             write_worker_response(&resp).await?;
@@ -92,8 +96,8 @@ pub async fn run_stdio_worker() -> Result<()> {
 }
 
 /// Where the daemon of the Space keeps its lease marks. `kleya` hands on its `KLEYA_RUNTIME_DIR`.
-fn state_dir_for(runtime_dir: Option<OsString>) -> PathBuf {
-    spaces_state_dir_beside(Path::new(&runtime_dir.unwrap_or_default()))
+fn state_dir_for(runtime_dir: Option<OsString>) -> Result<PathBuf> {
+    spaces_state_dir_beside(Path::new(&runtime_dir.unwrap_or_default())).map_err(place_err)
 }
 
 async fn write_worker_response(resp: &WorkerResponse) -> Result<()> {
@@ -125,11 +129,9 @@ pub async fn execute_worker(
     req.validate()?;
     let store = store_override.as_ref();
     match req {
-        WorkerRequest::Init {
-            config,
-            manifest,
-            subkeys,
-        } => run_init(&config, &manifest, &subkeys, store).await,
+        WorkerRequest::InitCheck { .. } | WorkerRequest::Init { .. } => {
+            run_init_request(&req, store).await
+        }
         WorkerRequest::AccessRead {
             config,
             subkeys,
@@ -248,13 +250,51 @@ async fn run_opened(
                 Some(plan) => repair_roots(&context, &request, authority, plan).await,
             }
         }
-        WorkerRequest::Init { .. }
+        WorkerRequest::InitCheck { .. }
+        | WorkerRequest::Init { .. }
         | WorkerRequest::AccessRead { .. }
         | WorkerRequest::AccessSearch { .. }
         | WorkerRequest::AccessReplace { .. } => Err(SpaceError::Validation {
             reason: "this request does not start from the current access record".into(),
         }),
     }
+}
+
+/// Execute a request of `kleya space init`, which begins without an access record.
+async fn run_init_request(
+    req: &WorkerRequest,
+    store: Option<&Arc<dyn ObjectStore>>,
+) -> Result<WorkerResponse> {
+    let (config, subkeys) = req.space();
+    match req {
+        WorkerRequest::InitCheck { is_repeat, .. } => {
+            run_init_check(config, subkeys, *is_repeat, store).await
+        }
+        WorkerRequest::Init { manifest, .. } => run_init(config, manifest, subkeys, store).await,
+        _ => Err(SpaceError::Validation {
+            reason: "this request is not one of `kleya space init`".into(),
+        }),
+    }
+}
+
+/// Say what is in the prefix, without a change to it.
+async fn run_init_check(
+    config: &SpaceConfig,
+    subkeys: &AttachSubkeys,
+    is_repeat: bool,
+    store_override: Option<&Arc<dyn ObjectStore>>,
+) -> Result<WorkerResponse> {
+    check_root_key(config, subkeys)?;
+    let store = build_object_store(config, subkeys, store_override).await?;
+    let (state, found) = if is_repeat {
+        state_for(store.as_ref(), &config.space_id, subkeys).await?
+    } else {
+        let found = first_in_use(store.as_ref()).await?;
+        let state = found.map_or(InitState::Empty, |_| InitState::Occupied);
+        (state, found)
+    };
+    assert!(state.fits(found));
+    Ok(WorkerResponse::InitState { state, found })
 }
 
 async fn run_init(
@@ -272,16 +312,67 @@ async fn run_init(
     }
     verify_space_manifest(manifest, &config.space_id, &subkeys.domain_keys)?;
     let store = build_object_store(config, subkeys, store_override).await?;
-    put_sealed(
-        store.as_ref(),
+    let store = store.as_ref();
+    let put = put_sealed(
+        store,
         &subkeys.domain_keys,
         s3_keys::manifest(),
         MANIFEST_AAD,
         manifest,
         PutCondition::IfNoneMatchStar,
-    )
-    .await?;
-    Ok(WorkerResponse::Ok)
+    );
+    let put = tokio::time::timeout(Duration::from_secs(INIT_UPLOAD_SECONDS), put);
+    let failure = match put.await {
+        Ok(Ok(_)) => return Ok(WorkerResponse::Ok),
+        Ok(Err(err)) => err,
+        Err(_) => unconfirmed(format!(
+            "the upload took longer than {INIT_UPLOAD_SECONDS} s"
+        )),
+    };
+    let look = after_unconfirmed(store, manifest, subkeys);
+    let look = tokio::time::timeout(Duration::from_secs(INIT_READ_BACK_SECONDS), look);
+    let read_back = match look.await {
+        Ok(Ok(Some(answer))) => return Ok(answer),
+        Ok(Ok(None)) if matches!(failure, SpaceError::Storage { .. }) => return Err(failure),
+        Ok(Ok(None)) => return Err(unconfirmed(failure.to_string())),
+        Ok(Err(err)) => format!("also failed: {err}"),
+        Err(_) => format!("took longer than {INIT_READ_BACK_SECONDS} s"),
+    };
+    let reason = format!("{failure}; reading it back {read_back}");
+    Err(unconfirmed(reason))
+}
+
+/// The error of an upload of which nobody knows whether it is stored.
+fn unconfirmed(reason: String) -> SpaceError {
+    SpaceError::storage("object-store", std::io::Error::other(reason))
+}
+
+/// What is stored after an upload of `sent` that the store did not confirm: nothing, or a
+/// manifest that decides the answer.
+///
+/// The store can have refused the repetition of a request that had succeeded, so a manifest of
+/// the same root key counts as stored.
+async fn after_unconfirmed(
+    store: &dyn ObjectStore,
+    sent: &SpaceManifest,
+    subkeys: &AttachSubkeys,
+) -> Result<Option<WorkerResponse>> {
+    let Some(object) = store.get(s3_keys::manifest()).await? else {
+        return Ok(None);
+    };
+    let stored = open_manifest(&subkeys.domain_keys, &sent.space_id, &object.bytes);
+    if stored.is_ok_and(|stored| has_same_settings(&stored, sent)) {
+        return Ok(Some(WorkerResponse::Ok));
+    }
+    let (state, found) = state_for(store, &sent.space_id, subkeys).await?;
+    let is_there = matches!(state, InitState::Complete | InitState::Occupied);
+    Ok(is_there.then_some(WorkerResponse::InitState { state, found }))
+}
+
+/// Whether two manifests differ at most in when they were made.
+fn has_same_settings(one: &SpaceManifest, other: &SpaceManifest) -> bool {
+    let settings = |manifest: &SpaceManifest| (manifest.vcs, manifest.default_ignore.clone());
+    settings(one) == settings(other)
 }
 
 async fn run_verify_commit(
@@ -378,10 +469,13 @@ mod tests {
 
     #[test]
     fn lease_marks_are_those_of_the_daemons_that_kleya_uses() {
-        let node = state_dir_for(Some("/run/kleya".into()));
+        let node = state_dir_for(Some("/run/kleya".into())).unwrap();
         assert_eq!(node, Path::new("/var/lib/kleya/spaces"));
         for other in [None, Some("".into()), Some("/tmp/run".into())] {
-            assert_eq!(state_dir_for(other), spaces_state_dir(false));
+            assert_eq!(
+                state_dir_for(other).unwrap(),
+                spaces_state_dir(false).unwrap()
+            );
         }
     }
 }

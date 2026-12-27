@@ -5,6 +5,7 @@ use super::{
     kleya_bin, node_answers, on_terminal::OnTerminal, save_paired_binding, setup_env_dir,
     UPDATED_NODE,
 };
+use kleya_cli::bus::LOCAL_REVISION;
 use kleya_core::{Blake3Digest, IrohEndpointId};
 use kleya_ipc::{
     read_frame, write_frame, BusHello, BusRequest, BusResponse, CoreFrame, PrivateUnixListener,
@@ -168,15 +169,17 @@ fn stream_ready(role: Option<u8>) -> BusResponse {
 
 /// Say on the control stream that the Node is ready.
 async fn ready_node(mut control: UnixStream) -> UnixStream {
+    // `kleya` sends the rest of its revision once it has read that of the Node.
     let mut revision = vec![0; usize::from(control.read_u8().await.unwrap())];
-    control.read_exact(&mut revision).await.unwrap();
-    let length = u8::try_from(revision.len()).unwrap();
+    let length = u8::try_from(LOCAL_REVISION.len()).unwrap();
     control.write_all(&[length]).await.unwrap();
-    control.write_all(&revision).await.unwrap();
+    control.write_all(LOCAL_REVISION.as_bytes()).await.unwrap();
+    control.read_exact(&mut revision).await.unwrap();
     let check: NodeFrame = read_frame(&mut control).await.unwrap();
     assert_eq!(check, NodeFrame::Check);
-    let ready = NodeFrame::Ready { ready: true };
-    write_frame(&mut control, &ready).await.unwrap();
+    write_frame(&mut control, &NodeFrame::ready())
+        .await
+        .unwrap();
     control
 }
 
