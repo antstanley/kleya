@@ -102,7 +102,7 @@ Operators who drive agentic coding sessions across disposable cloud boxes, bare-
 |---|---|---|
 | Cloud provider | Out-of-process `node-provider/v1` stdio JSON-RPC plugins (`kleya-node-aws` first) | AWS EC2/SSM/IAM/KMS isolated inside `kleya-node-aws`; bare-metal/macOS/container Nodes need zero compute plugin |
 | Platforms | Unix binaries on Linux (x86_64 and aarch64) and macOS (aarch64) | Windows support is confined to the native credential helper invoked through WSL interoperability |
-| Configuration | TOML / YAML / JSON / JSONC | Provider-neutral `Config` (`default_provider`, `capabilities`, `credentials`, opaque `providers`) validated identically across formats |
+| Configuration | TOML / YAML / JSON / JSONC | Provider-neutral `Config` (`default_provider`, `default_library`, `capabilities`, `credentials`, opaque `providers`) validated identically across formats |
 | Bootstrap | Embedded AL2023 Node script + `kleya-bootstrap-assets` rendered inside `kleya-node-aws` | Installs `/opt/kleya/bin/{kleyad,kleya-noded,kleya}`, optional `kleya-enroll-aws`, optional `kleya-spaced` + `nfs-utils`, Ghostty terminfo, masks OpenSSH |
 | Key storage | Durable `Ed25519` + `ML-DSA-65` host keys in `kleyad`; Spaces `KeyEnvelope` in operator native stores | Legacy SSH keypair storage (`FsKeyStore`) and attachment removed |
 | Concurrency | `tokio` runtimes per daemon (`current_thread` in `kleya`/`kleyad`, multi-thread in `kleya-spaced`) | SIGINT propagates via `CancellationToken` → `Error::Cancelled` / `NodeWaitCancelled` (exit 130) |
