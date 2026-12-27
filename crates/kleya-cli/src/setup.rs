@@ -4,7 +4,7 @@
 use crate::{
     clap_args::{Cli, SetupArgs, TeardownArgs},
     config_loader::{file_to_edit, unusual_file},
-    dispatch::{can_ask, confirm_or_cancel, discard_typed_ahead},
+    dispatch::{ask_person, Answer},
     envelope::{print_json_data, SetupReport, SetupResult},
     output::{self, Results},
     plugin::{build_provider_config, resolve_node_provider_binary, NodeProviderClient},
@@ -374,14 +374,6 @@ async fn consent(
 ) -> Result<()> {
     let changes = report.outcomes.len();
     assert!(changes > 0, "there is nothing to ask about");
-    if !can_ask() {
-        return Err(refused(
-            "nothing was changed: without a terminal nobody can be asked. Look at the plan, and \
-             add --yes and --account ID",
-        ));
-    }
-    // An answer to something else is no consent to this.
-    discard_typed_ahead()?;
     let what = match asked.spec.direction {
         SetupDirection::Setup => format!("make {}", counted(changes, "change")),
         SetupDirection::Teardown => format!("remove {}", counted(changes, "resource")),
@@ -391,19 +383,20 @@ async fn consent(
         "{what} in {} with provider '{provider}'?",
         report.plan.scope
     );
-    match confirm_or_cancel(question, cancel).await {
-        Ok(true) if !cancel.is_cancelled() => Ok(()),
-        Ok(false) => {
+    match ask_person(&question, cancel).await? {
+        Answer::Yes if !cancel.is_cancelled() => Ok(()),
+        Answer::Yes | Answer::Cancelled => {
+            report.result = SetupResult::Cancelled;
+            Err(interrupted(Error::UserAborted, provider, direction))
+        }
+        Answer::No | Answer::Late => {
             report.result = SetupResult::Declined;
             Err(Error::UserAborted)
         }
-        Ok(true) | Err(Error::UserAborted) => {
-            report.result = SetupResult::Cancelled;
-            // The cursor is still behind the question.
-            output::hint("");
-            Err(interrupted(Error::UserAborted, provider, direction))
-        }
-        Err(err) => Err(err),
+        Answer::NotAsked => Err(refused(
+            "nothing was changed: without a terminal nobody can be asked. Look at the plan, and \
+             add --yes and --account ID",
+        )),
     }
 }
 

@@ -4,6 +4,7 @@
 use crate::{
     bindings::BindingStore,
     bus::{resolve_runtime_paths, KleyadBus},
+    creds,
     dispatch::can_ask,
     envelope::{print_json_data, NodeRevocation, SpaceRevocation},
     exit_code::code_for,
@@ -106,6 +107,7 @@ pub async fn run_within(
         }),
         Err(err) => Some(show_failure(err)),
     };
+    creds::warn_of_deliveries(&node.host_id, &same_machine(&node));
     let report = see_to_spaces(cfg, &node, options, cancel, limits).await;
     let is_left = report.as_ref().is_some_and(Report::is_left);
     let (spaces, spaces_shown) = report.map_or((None, Ok(())), |r| (r.spaces, r.shown));
@@ -123,6 +125,20 @@ pub async fn run_within(
         None if is_left => Ok(SPACES_LEFT),
         None => shown.map(|()| 0),
     }
+}
+
+/// Every host ID under which this user knows the machine of `node`.
+fn same_machine(node: &HostBinding) -> Vec<String> {
+    let known = BindingStore::open_default().and_then(|store| store.list());
+    let mut host_ids = vec![node.host_id.clone()];
+    for binding in known.unwrap_or_default() {
+        let is_same =
+            binding.node_endpoint.is_some() && binding.node_endpoint == node.node_endpoint;
+        if is_same && binding.host_id != node.host_id {
+            host_ids.push(binding.host_id);
+        }
+    }
+    host_ids
 }
 
 /// Print an error as `main` does, and return its exit code.
