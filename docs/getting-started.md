@@ -337,7 +337,7 @@ Launch a Node with the Space, and open a shell in a workspace of its own:
 kleya launch --name worker --space work --ws agent-1 --connect
 ```
 
-Or open the Space on a Node that you have. The Node needs `kleya-spaced`, which the first command brings if your machine has the same system and processor type as the Node:
+Or open the Space on a Node that you have. The Node needs `kleya-spaced`, which the first command brings if your machine has the same operating system and processor type as the Node:
 
 ```bash
 kleya cap enable spaces --node studio

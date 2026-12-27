@@ -64,7 +64,7 @@ kleya cap enable spaces --node dev
 kleya cap update --node dev
 ```
 
-- **`enable`** sends the program from your machine, if it was built for the system and processor type of the Node. Otherwise it says so, sends nothing, and enables the program that is already there.
+- **`enable`** sends the program from your machine, if it was built for the operating system of the Node. Otherwise, for example from a Mac to a Linux Node, it says so, sends nothing, and enables the program that is already there. The processor type has to match too: a Node refuses a program that it cannot run.
 - **`update`** sends the capabilities that are listed under `enabled` in the configuration of **your own machine**. By default that is only `nodes`. To update another one, name it: `kleya cap update spaces --node dev`. If your machine lacks a program that the Node can run, for example because it is a Mac, nothing is sent and the command fails.
 - **`disable`** cannot stop a service on a launched Node, because `kleyad` there may only restart services. The command exits `74` and names the command to run on the Node.
 
