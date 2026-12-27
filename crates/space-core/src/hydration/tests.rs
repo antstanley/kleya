@@ -12,6 +12,7 @@ use crate::{
         HYDRATION_COOLDOWN_SECONDS, HYDRATION_EXPLORE_INTERVAL, HYDRATION_EXPLORE_INTERVAL_UNKNOWN,
         HYDRATION_FAILURES_MAX, HYDRATION_SAMPLES_MAX, HYDRATION_SAMPLES_MIN,
         HYDRATION_SAMPLE_TTL_SECONDS, HYDRATION_SOURCE_CONCURRENCY_DEFAULT,
+        HYDRATION_SOURCE_CONCURRENCY_MAX,
     },
     model::{
         ChunkSourceId, HydrationPolicy, HydrationRule, HydrationSourceStatus, HydrationStrategy,
@@ -1055,6 +1056,135 @@ fn only_one_place_is_not_kept_for_reads_when_the_limit_falls() {
     for (still_running, for_reads) in [(0, 1), (1, 0)] {
         let mut at = halved_during_prefetch(3, still_running + 1);
         assert_eq!(free_places(&mut at), for_reads, "{still_running}");
+    }
+}
+
+#[test]
+fn a_read_waits_for_no_more_than_one_prefetch_when_the_limit_falls_to_one() {
+    for (still_running, for_reads) in [(0, 1), (1, 0), (2, 1), (3, 1), (7, 1)] {
+        let mut at = halved_during_prefetch(16, still_running + 1);
+        for halved in 1..=3 {
+            let now = ms((1 + halved) * HYDRATION_ATTEMPT_TIMEOUT_MS);
+            at.slow_down(now, &A, now);
+        }
+        assert_eq!(free_places(&mut at), for_reads, "{still_running}");
+        assert_eq!(at.carry(&A), still_running == 0, "{still_running}");
+    }
+}
+
+/// Numbers that look random and are the same every time.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005);
+        self.0 = self.0.wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.0 >> 33).unwrap() % end
+    }
+}
+
+/// Flights and requests that go on for other chunks, which begin and end in any order.
+struct Crowd {
+    at: Selector,
+    now: Duration,
+    flights: Vec<(FlightPlan, Vec<ChunkSourceId>)>,
+    carried: Vec<(ChunkSourceId, Duration)>,
+    flights_max: usize,
+}
+
+impl Crowd {
+    fn step(&mut self, dice: &mut Dice) {
+        self.now += ms([0, 1, 50, 2_000][dice.below(4)]);
+        let (now, at) = (self.now, &mut self.at);
+        let source = [A, S3][dice.below(2)];
+        match dice.below(6) {
+            0 | 1 if self.flights.len() < self.flights_max => {
+                let mut flight = FlightPlan::new(at, dice.below(2) == 0);
+                if dice.below(4) == 0 {
+                    flight.ride(now, at, source, now);
+                }
+                self.flights.push((flight, Vec::new()));
+            }
+            2 if at.carry(&source) => self.carried.push((source, now)),
+            3 if !self.carried.is_empty() => {
+                let (id, began) = self.carried.swap_remove(dice.below(self.carried.len()));
+                let answer = [None, Some(Answer::Failed), Some(Answer::TimedOut)][dice.below(3)];
+                at.carried(now, &id, began, 1, answer);
+            }
+            4 | 5 if !self.flights.is_empty() => {
+                let index = dice.below(self.flights.len());
+                let (flight, asked) = &mut self.flights[index];
+                let is_over = match (dice.below(4), asked.pop()) {
+                    (0, _) => true,
+                    (1, id) => {
+                        asked.extend(id);
+                        flight.raise(now, at);
+                        flight.ride_over();
+                        false
+                    }
+                    (_, Some(id)) => {
+                        let answers = [Answer::Chunk, Answer::Chunk, Answer::Missing];
+                        let failures = [Answer::Failed, Answer::TimedOut];
+                        let answer = [&answers[..], &failures[..]].concat()[dice.below(5)];
+                        flight.answered(now, at, id, answer);
+                        answer == Answer::Chunk
+                    }
+                    _ => false,
+                };
+                if is_over {
+                    self.flights.swap_remove(index).0.close(now, at);
+                }
+            }
+            _ => {}
+        }
+        for (flight, asked) in &mut self.flights {
+            while let Step::Ask(id) = flight.next(now, at, true) {
+                asked.push(id);
+            }
+        }
+    }
+}
+
+#[test]
+fn requests_never_exceed_the_configured_limit_and_every_place_comes_back() {
+    let largest = HYDRATION_SOURCE_CONCURRENCY_MAX;
+    for places in [1, 2, 3, HYDRATION_SOURCE_CONCURRENCY_DEFAULT, largest] {
+        let rule = |id| (id, HydrationStrategy::Adaptive, Some(places));
+        let mut crowd = Crowd {
+            at: selector(&[A, S3], &[rule(A), rule(S3)]),
+            now: ms(0),
+            flights: Vec::new(),
+            carried: Vec::new(),
+            // Enough to fill both sources and to wait for them.
+            flights_max: usize::try_from(3 * places).unwrap(),
+        };
+        let mut dice = Dice(u64::from(places));
+        let mut most = 0;
+        for _ in 0..1_500 {
+            crowd.step(&mut dice);
+            for id in [A, S3] {
+                most = most.max(report(&crowd.at, id).inflight);
+            }
+        }
+        assert!(most <= u64::from(places), "{most} of {places}");
+        let Crowd {
+            mut at,
+            now,
+            flights,
+            carried,
+            ..
+        } = crowd;
+        for (mut flight, _) in flights {
+            flight.close(now, &mut at);
+        }
+        for (id, began) in carried {
+            at.carried(now, &id, began, 0, None);
+        }
+        for id in [A, S3] {
+            assert_eq!(report(&at, id).inflight, 0);
+            assert!(at.carry(&id), "{places}");
+        }
+        assert!(!at.is_awaited());
     }
 }
 

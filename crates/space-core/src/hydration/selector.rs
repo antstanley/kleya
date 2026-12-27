@@ -93,12 +93,16 @@ impl SourceState {
     }
 
     /// Places for chunks that somebody waits for. After the limit was reduced, more requests for
-    /// prefetch may run than may begin now. They take no more places than these would, or a read
-    /// would wait for several of them to end.
+    /// prefetch may run than may begin now. Then they leave one place, also if it is the only one,
+    /// or a read would wait for several of them to end.
     fn free_for_reads(&self) -> u32 {
         assert!(self.prefetching <= self.inflight);
         let reads = self.inflight - self.prefetching;
-        let prefetching = self.prefetching.min(self.places_for_prefetch());
+        let prefetching = if self.prefetching > self.places_for_prefetch() {
+            self.limit.saturating_sub(1)
+        } else {
+            self.prefetching
+        };
         self.limit.saturating_sub(reads + prefetching)
     }
 
