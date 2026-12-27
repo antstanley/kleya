@@ -11,4 +11,5 @@
 | [`specs/04-mesh-and-credentials.md`](specs/04-mesh-and-credentials.md) | End-to-end `kleya/space/1` tunnel over `kleyad`, serverless discovery, client-side encryption, and Space-attached credentials |
 | [`specs/05-loopback-nfs-and-recovery.md`](specs/05-loopback-nfs-and-recovery.md) | Loopback `NFSv3` + `MOUNTv3` server, offline behavior, split-brain fencing, and quarantine |
 | [`specs/06-ipc-and-daemon.md`](specs/06-ipc-and-daemon.md) | Local `kleya-spaced` IPC, daemon lifecycle, `kleya-spaced@<space>.service`, and `kleya space` dispatch |
+| [`specs/08-local-copy.md`](specs/08-local-copy.md) | Ordinary files on the disk in place of a mount: copying in, passes, what a flush promises, and the end |
 | [`specs/canonical-types.schema.json`](specs/canonical-types.schema.json) | JSON Schema (Draft 2020-12) for every Spaces entity, wire frame, and local IPC message |
