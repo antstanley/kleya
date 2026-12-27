@@ -1,6 +1,7 @@
 //! The store on real directories, with programs and people that interfere.
 
 mod conflicts;
+mod harnesses;
 mod interrupted;
 mod reports;
 
@@ -24,6 +25,7 @@ use tempfile::TempDir;
 
 const CODEX: &str = ".codex/config.toml";
 const OPENCODE: &str = ".config/opencode/opencode.jsonc";
+const OMP: &str = ".omp/agent/mcp.json";
 const SKILL: &str = ".agents/skills/review/SKILL.md";
 const FORCE: Options = Options {
     dry_run: false,
@@ -184,6 +186,17 @@ fn skill(name: &str, body: &str) -> LibraryTree {
 /// A Library with these skills and servers for each harness that has a file of its own.
 #[allow(clippy::needless_pass_by_value)] // Called with `json!`.
 fn library(name: &str, skills: &[(&str, &str)], servers: Value) -> Library {
+    library_for(
+        json!(["claude-code", "codex", "opencode"]),
+        name,
+        skills,
+        servers,
+    )
+}
+
+/// A Library for these harnesses.
+#[allow(clippy::needless_pass_by_value)] // Called with `json!`.
+fn library_for(harnesses: Value, name: &str, skills: &[(&str, &str)], servers: Value) -> Library {
     let mut sources = LibrarySources::default();
     let mut entries = serde_json::Map::new();
     for (skill_name, body) in skills {
@@ -194,7 +207,7 @@ fn library(name: &str, skills: &[(&str, &str)], servers: Value) -> Library {
     let manifest = json!({
         "version": 1,
         "name": name,
-        "harnesses": ["claude-code", "codex", "opencode"],
+        "harnesses": harnesses,
         "skills": entries,
         "mcp": servers,
     });

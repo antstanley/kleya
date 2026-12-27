@@ -467,3 +467,31 @@ fn a_new_value_stays_at_the_place_of_the_old_one() {
         assert_eq!(after, text.replace("old", "new"));
     }
 }
+
+#[test]
+fn only_json_that_every_parser_takes_is_strict() {
+    for strict in [
+        "",
+        " \n\t\r",
+        "{}",
+        "{\"a\": [1, 1e999, \"// \u{e4}\"]}\r\n",
+        "[]",
+    ] {
+        assert!(is_strict_json(strict.as_bytes()), "{strict:?}");
+    }
+    for loose in [
+        "{} // a",
+        "/* a */ {}",
+        "{\"a\": 1,}",
+        "[1,]",
+        "\u{feff}{}",
+        "\u{feff}",
+        "// a",
+        "{} {}",
+        "{",
+        "\u{a0}{}",
+        "{\"a\": \"\t\"}",
+    ] {
+        assert!(!is_strict_json(loose.as_bytes()), "{loose:?}");
+    }
+}

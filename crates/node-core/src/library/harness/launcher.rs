@@ -5,11 +5,14 @@ use crate::config_invalid;
 use crate::library::{
     index::IndexedServer,
     literal::{self, PLUGIN_ROOT},
-    names::{LibraryServerName, LibraryVariable},
+    names::{HarnessId, LibraryServerName, LibraryVariable},
     server::{split_plugin_cwd, Setting, Transport},
 };
 use kleya_core::{Blake3Digest, Result};
 use std::collections::BTreeMap;
+
+/// Runs the script of the launcher.
+pub(super) const SHELL: &str = "/bin/sh";
 
 /// A server with the absolute paths of a Node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +44,10 @@ impl PluginPaths {
     }
 }
 
+/// Resolve a server for one harness. OMP gets the launcher for every server with literals in
+/// `env`, because its adapter sets them in front of it.
 pub(super) fn resolve(
+    harness: HarnessId,
     name: &LibraryServerName,
     entry: &IndexedServer,
     digest: &Blake3Digest,
@@ -85,9 +91,10 @@ pub(super) fn resolve(
                 directory = Some(plugin_directory(plugin, cwd.as_deref())?);
             }
             let secrets: Vec<_> = credentials.iter().map(|c| (c.name, &c.variable)).collect();
-            if !secrets.is_empty() || directory.is_some() {
+            let has_prefix = harness == HarnessId::Omp && !env.is_empty();
+            if !secrets.is_empty() || directory.is_some() || has_prefix {
                 args = launch(&secrets, directory, command, args);
-                command = "/bin/sh".into();
+                command = SHELL.into();
             }
             Ok(Resolved::Stdio {
                 command,

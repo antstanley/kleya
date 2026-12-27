@@ -10,6 +10,9 @@ import json
 import os
 import sys
 
+# Recorded, whatever case a client sends them in.
+LITERAL_HEADERS = ("X-Check-Literal", "X-Check-Name", "X-Check-Command")
+
 
 def record(log, entry):
     line = json.dumps(entry) + "\n"
@@ -45,8 +48,12 @@ def answer(message):
 
 
 def serve_stdio(log, name, args):
-    names = ("CHECK_TOKEN", "CHECK_LITERAL", "PLUGIN_ROOT", "PLUGIN_DATA")
-    env = {key: os.environ[key] for key in names if key in os.environ}
+    names = ("CHECK_TOKEN", "PLUGIN_ROOT", "PLUGIN_DATA")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in names or key.startswith("CHECK_LITERAL")
+    }
     record(log, {"server": name, "args": args, "cwd": os.getcwd(), "env": env})
     for line in sys.stdin:
         if line.strip():
@@ -65,7 +72,7 @@ def http_server(log):
         def do_POST(self):
             size = int(self.headers.get("Content-Length", "0"))
             message = json.loads(self.rfile.read(size) or b"null")
-            names = ("Authorization", "X-Check-Key", "X-Check-Literal")
+            names = ("Authorization", "X-Check-Key", *LITERAL_HEADERS)
             # http.server decodes the bytes of a header as Latin-1.
             headers = {
                 name: self.headers[name].encode("latin-1").decode("utf-8", "replace")
