@@ -15,6 +15,7 @@ mod names;
 mod reclaim;
 mod rename;
 mod replaced;
+mod taken_over;
 
 pub use {
     capture::{Capture, HeldFile},
@@ -24,6 +25,7 @@ pub use {
     marks::UnflushedContent,
     reclaim::{Carrier, FlushedFile, Reclaimed},
     replaced::Returned,
+    taken_over::{DiskContent, DiskFile, OnDiskAs, TakeOver, TakenOver, WrittenFile},
 };
 
 use crate::{
@@ -31,7 +33,7 @@ use crate::{
     flights::{in_order, ChunkFlights, ChunkHydrator, ColdReadPolicy, Unavailable},
     gate::{LeaseGate, Writes},
     inode_locks::{ExclusiveInodeLock, InodeLocks},
-    limits::CREATE_ATTEMPTS_MAX,
+    limits::{CREATE_ATTEMPTS_MAX, PATH_DEPTH_MAX},
     names::{dir_mode, link_mode, NameStore},
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     readahead::ReadAhead,
@@ -79,6 +81,9 @@ enum WriteKind {
     ModifyInPlace,
     /// No change yet. The answer is not to depend on what the [`LeaseGate`] says at the moment.
     Permission,
+    /// A change on the disk of a local copy, which cannot be held up any more. The [`LeaseGate`]
+    /// only says whether the lease has been checked, and the change stays on this host.
+    TakenOver,
 }
 
 fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
@@ -228,9 +233,6 @@ pub struct ReadDirResult {
 /// First cookie of an entry with a name of its own. Those below are for `.`, `..` and
 /// `allowed_signers`.
 const NAME_COOKIE_MIN: u64 = 4;
-
-/// Directories that a path is followed through. Deeper ones are read-only.
-const PATH_DEPTH_MAX: usize = 128;
 
 /// Cookie of a directory entry. It is below 2^63, because clients keep it as a signed offset.
 fn name_cookie(name: &str) -> u64 {
@@ -738,7 +740,7 @@ impl SpaceVfs {
             return Err(NfsStat3::RoFs);
         }
         let gate = self.gate.as_ref();
-        let gate = gate.filter(|_| kind != WriteKind::Permission);
+        let gate = gate.filter(|_| !matches!(kind, WriteKind::Permission | WriteKind::TakenOver));
         let writes = gate.map(|gate| gate.writes(ws));
         match writes.unwrap_or(Writes::Allowed) {
             Writes::Allowed => Ok(()),

@@ -1,7 +1,7 @@
 //! The bucket for Spaces, and the access of the Nodes to it.
 
 use crate::{
-    buckets::{inner, tagging, Bucket},
+    buckets::{inner, tagging, Bucket, MINIMUM},
     fake::{FakeAws, Until, REGION},
     world::{is_write, own_tags, Fault, Tags, World, ACCOUNT},
 };
@@ -201,9 +201,17 @@ async fn settings_of_others_survive_an_update() {
         settings.insert("policy", r#"{"Statement":{"Sid":"Audit"}}"#.into());
         let kms = settings["encryption"].replace("AES256", "aws:kms");
         settings.insert("encryption", kms);
+        world.calls.clear();
     });
     fake.setup_for(REGION, &space("work", None)).await.unwrap();
     fake.with(|world| {
+        let mut calls = world.calls.iter();
+        let rules = calls.find(|(action, _)| action == "PutBucketLifecycleConfiguration");
+        assert_eq!(
+            rules.unwrap().1["Minimum"],
+            MINIMUM,
+            "it is written as a whole"
+        );
         let settings = &own_bucket(world).settings;
         assert!(
             settings["lifecycle"].contains("<ID>team</ID>"),
@@ -467,4 +475,109 @@ async fn too_many_spaces_change_nothing() {
     };
     assert!(why.contains("17 Spaces"), "{why}");
     assert_eq!(fake.with(|world| world.writes()), [] as [String; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn versioning_that_may_not_be_read_is_said_and_any_other_failure_stops_the_plan() {
+    let fake = FakeAws::default();
+    let mine = Bucket::new(ACCOUNT, REGION);
+    fake.with(|world| world.buckets.all.insert("mine".into(), mine));
+    for (code, planned) in [("AccessDenied", true), ("ExpiredToken", false)] {
+        let refused = Some(Fault::Refused(code));
+        fake.with(|world| world.faults.insert("GetBucketVersioning", [refused].into()));
+        let plan = fake.prepare_for(REGION, &access("mine", "work")).await;
+        assert_eq!(plan.is_ok(), planned, "{code}");
+        if let Ok((_, plan)) = plan {
+            let detail = &plan.steps.last().unwrap().detail;
+            assert!(detail.contains("has versioning on"), "{detail}");
+        }
+    }
+}
+
+/// S3 refuses the second of two missing settings for a moment. The first is written by then.
+#[tokio::test(start_paused = true)]
+async fn an_update_goes_on_after_s3_was_busy_part_way() {
+    let fake = FakeAws::default();
+    fake.setup_for(REGION, &space("work", None)).await.unwrap();
+    fake.with(|world| {
+        let settings = &mut own_bucket(world).settings;
+        settings.remove("policy");
+        settings.remove("versioning");
+        world.calls.clear();
+        let busy = Some(Fault::Refused("OperationAborted"));
+        world.faults.insert("PutBucketVersioning", [busy].into());
+    });
+    fake.setup_for(REGION, &space("work", None)).await.unwrap();
+    check_space(&fake, REGION, "work");
+    let writes = fake.with(|world| world.writes());
+    let versioning = "PutBucketVersioning";
+    assert_eq!(writes, ["PutBucketPolicy", versioning, versioning]);
+}
+
+/// Another setup, or an administrator, has done a part of what was shown.
+#[tokio::test(start_paused = true)]
+async fn an_update_does_what_is_left_and_nothing_that_was_not_shown() {
+    for (also_wrong, allowed) in [(None, true), (Some("encryption"), false)] {
+        let fake = FakeAws::default();
+        fake.setup_for(REGION, &space("work", None)).await.unwrap();
+        let whole = fake.with(|world| {
+            let settings = &mut own_bucket(world).settings;
+            settings.remove("versioning");
+            settings.remove("policy").unwrap()
+        });
+        let wanted = space("work", None);
+        let (prepared, _) = fake.prepare_for(REGION, &wanted).await.unwrap();
+        fake.with(|world| {
+            let settings = &mut own_bucket(world).settings;
+            settings.insert("policy", whole);
+            if let Some(setting) = also_wrong {
+                settings.remove(setting);
+            }
+            world.calls.clear();
+        });
+        let done = prepared
+            .step("space-bucket", &CancellationToken::new())
+            .await;
+        assert_eq!(done.is_ok(), allowed, "{also_wrong:?}: {done:?}");
+        let expected: &[&str] = if allowed {
+            &["PutBucketVersioning"]
+        } else {
+            &[]
+        };
+        assert_eq!(fake.with(|world| world.writes()), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bucket_from_elsewhere_that_changed_hands_after_the_plan_gets_no_access() {
+    let fake = FakeAws::default();
+    let mut mine = Bucket::new(ACCOUNT, REGION);
+    let versioned = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+    mine.settings.insert("versioning", versioned.into());
+    let name = "bucket-of-mine";
+    fake.with(|world| world.buckets.all.insert(name.into(), mine));
+    fake.setup(REGION).await.unwrap();
+    let wanted = access(name, "work");
+    let (prepared, plan) = fake.prepare_for(REGION, &wanted).await.unwrap();
+    fake.with(|world| {
+        world.calls.clear();
+        let theirs = Bucket::new(OTHER, REGION);
+        world.buckets.all.insert(name.into(), theirs);
+    });
+    let id = &plan.steps.last().unwrap().id;
+    let refused = prepared.step(id, &CancellationToken::new()).await;
+    assert_eq!(refused.unwrap_err().code(), ProviderErrorCode::Conflict);
+    assert_eq!(fake.with(|world| world.writes()), [] as [String; 0]);
+}
+
+/// S3 can answer `404` for what was just written until versioning is on everywhere.
+#[tokio::test(start_paused = true)]
+async fn the_next_step_names_the_wait_only_after_versioning_was_turned_on() {
+    let fake = FakeAws::default();
+    let wanted = space("work", None);
+    let waits = |plan: &SetupPlan| plan.next.iter().any(|line| line.contains("15 minutes"));
+    assert!(waits(&fake.setup_for(REGION, &wanted).await.unwrap()));
+    assert!(!waits(&fake.setup_for(REGION, &wanted).await.unwrap()));
+    fake.with(|world| own_bucket(world).settings.remove("versioning"));
+    assert!(waits(&fake.setup_for(REGION, &wanted).await.unwrap()));
 }

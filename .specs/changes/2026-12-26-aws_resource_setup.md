@@ -571,6 +571,7 @@ Target: `nodes/specs/canonical-types.schema.json`. `NodeLaunchSpec` also gains `
 | `KMS_DELETION_WINDOW_DAYS` | 30 | `kleya-node-aws` |
 | `MULTIPART_ABORT_DAYS` | 7 | `kleya-node-aws` |
 | `SPACE_VERSION_DAYS` | 14 | `kleya-node-aws` |
+| `VERSIONING_PROPAGATION_MINUTES` | 15 | `kleya-node-aws` |
 | `ROLE_INLINE_POLICY_CHARS_MAX` | 10,240 | `kleya-node-aws` |
 
 A plan of 64 steps at the maximum length of each string would exceed `FRAME_MAX` (65,536). The plugin measures the encoded plan and shortens `detail`, never `name`.
@@ -620,6 +621,9 @@ These were settled while S3 was built:
 - `--space-access` to a bucket that does not exist is a `conflict`.
 - `--space-region` without `--space` is `config-invalid`.
 - Nothing in S3 is read without `--space` or `--space-access`, so EC2 alone needs no right in S3.
+- An `update` of the bucket goes on if only some of the settings that were shown are still missing.
+- Access to a bucket from elsewhere is a `conflict` if S3 no longer says about it what it said for the plan.
+- After versioning was turned on, the plan says to wait 15 minutes before the first `kleya space init`, because S3 can answer `404` for new objects until then.
 
 These were settled while S4 was built:
 
@@ -662,7 +666,7 @@ These were settled while S4 was built:
 - The operator who runs `setup` may create IAM roles. Where that is not allowed, an administrator runs it, or creates the resources and gives the two ARNs.
 - `SHA256SUMS` is an asset of the GitHub release, and the same file as on `dl.kleya.dev`. It lists the raw Linux executables, as the release workflow writes it today.
 - No other program uses the names `kleya-*` in the account.
-- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
+- With the condition on `s3:prefix`, a Node still gets `404` and not `403` for an object that does not exist. S3 answers `404` only to callers with `s3:ListBucket`, AWS does not say how it evaluates the condition there, and `kleya-spaced` takes only `404` for "missing". Another project [reports](https://github.com/superdurable/dex/pull/864) `404` from S3 with the same kind of condition. Pull request S3 checks this live before it is merged. If it is wrong, the condition becomes `StringLikeIfExists`. A Node could then list the names of all objects in the bucket, which say nothing about content.
 - `BLAKE3` of an account ID is not secret. The bucket name lets someone who already guesses the account confirm it, which AWS does not treat as a secret either.
 
 **Decisions**

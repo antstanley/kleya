@@ -303,6 +303,19 @@ impl<'s> StoreTx<'s> {
         Ok(())
     }
 
+    /// Give the file `to`, which has no extents, the content that the extents of `from` hold.
+    pub fn copy_extents(&mut self, from: u64, to: u64, size: u64) -> Result<()> {
+        assert!(from != to && size <= FILE_BYTES_MAX);
+        self.store.cache.make_room(size)?;
+        for index in 0..size.div_ceil(EXTENT) {
+            // One that is missing reads as zeros in the copy, too.
+            if let Some(content) = self.read_extent(from, index)? {
+                self.replace_extent(to, index, &content)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drop the extents of a file beyond `new_size`, and return how many were removed.
     ///
     /// Only stored extents are visited, so the cost follows the data stored and not the logical

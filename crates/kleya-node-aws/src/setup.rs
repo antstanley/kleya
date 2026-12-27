@@ -15,7 +15,7 @@ mod teardown;
 use crate::{
     config::AwsProviderConfig,
     identity::{self, Identity},
-    limits::IAM_PROPAGATION_SECONDS_MAX,
+    limits::{IAM_PROPAGATION_SECONDS_MAX, VERSIONING_PROPAGATION_MINUTES},
     patience::Patience,
     AwsPluginError, Result,
 };
@@ -215,8 +215,17 @@ fn wanted(place: &Place, spec: &SetupSpec) -> Wanted {
 }
 
 /// The commands that make the Spaces, in at most `room` lines.
-fn space_lines(place: &Place, region: &str, spec: &SetupSpec, room: usize) -> Vec<String> {
+fn space_lines(
+    place: &Place,
+    bucket: Option<&BucketReading>,
+    spec: &SetupSpec,
+    room: usize,
+) -> Vec<String> {
     assert!(room >= 3, "a line for each kind of advice");
+    let (region, versioned) = match bucket {
+        Some(BucketReading::Found(bucket)) => (&bucket.region, bucket.versioned),
+        _ => (spec.space_region.as_ref().unwrap_or(&place.region), false),
+    };
     let bucket = place.space_bucket();
     let init = |name: &str| {
         format!("  kleya space init {name} --bucket {bucket} --prefix {name} --region {region}")
@@ -232,7 +241,14 @@ fn space_lines(place: &Place, region: &str, spec: &SetupSpec, room: usize) -> Ve
             "commands for Spaces take the profile from the shell: export AWS_PROFILE={profile}"
         ));
     }
-    lines.push("to make each new Space, run:".to_owned());
+    lines.push(if versioned {
+        "to make each new Space, run:".to_owned()
+    } else {
+        format!(
+            "S3 can take {VERSIONING_PROPAGATION_MINUTES} minutes to turn versioning on \
+             everywhere. Wait that long, and then make each new Space with:"
+        )
+    });
     if spec.spaces.len() + lines.len() <= room {
         lines.extend(spec.spaces.iter().map(|name| init(name)));
     } else {
@@ -298,12 +314,9 @@ pub async fn prepare(
     }
     let steps = planned.iter().map(|step| plan::shown(step, &setup.place));
     let mut next = next_lines(&setup.place, cfg);
-    let bucket_region = match &readings.bucket {
-        Some(BucketReading::Found(bucket)) => &bucket.region,
-        _ => wanted.region.as_ref().unwrap_or(&setup.place.region),
-    };
     let room = SETUP_NEXT_MAX - next.len();
-    next.extend(space_lines(&setup.place, bucket_region, spec, room));
+    let bucket = readings.bucket.as_ref();
+    next.extend(space_lines(&setup.place, bucket, spec, room));
     let shown = SetupPlan {
         scope: setup.place.scope(),
         caller: identity.arn,

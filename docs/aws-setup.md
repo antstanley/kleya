@@ -30,13 +30,13 @@ Each resource has the tags `kleya:managed=true`, `kleya:setup=v1` and `kleya:reg
 kleya --region eu-west-1 node provider setup aws --space work
 ```
 
-This makes the bucket if it is missing, and gives every Node of the region access to the prefix `work/` in it. Running Nodes have it at once. At the end it prints the command that makes the Space:
+This makes the bucket if it is missing, and gives every Node of the region access to the prefix `work/` in it. Running Nodes get it too, usually within a minute. At the end it prints the command that makes the Space:
 
 ```bash
 kleya space init work --bucket kleya-spaces-eu-west-1-<hash> --prefix work --region eu-west-1
 ```
 
-`kleya space` commands do not use `--profile`. Set `AWS_PROFILE` for them. Wait 15 minutes after the bucket was made before you store anything important: S3 can take that long to [turn versioning on](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html) everywhere.
+`kleya space` commands do not use `--profile`. Set `AWS_PROFILE` for them. After the bucket was made, wait 15 minutes before you make the Space: S3 can take that long to [turn versioning on](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html) everywhere, and until then it can say that a new object does not exist. The setup reminds you.
 
 - **More Spaces** share the bucket. Repeat `--space`, or run the command again with another name. A region can have 16.
 - **Another region for the bucket:** add `--space-region us-east-1` when it is made. A bucket cannot move later.
@@ -349,7 +349,7 @@ In the China and GovCloud partitions, replace `arn:aws:` with `arn:aws-cn:` or `
 
 ### Who may write the tags
 
-The tags say what is Kleya's. A setup and a launch use a key, role and instance profile with these names and tags, whoever made them, and do not look at the policy of the key or at other policies on the role. So give `kms:TagResource`, `kms:CreateAlias`, `kms:UpdateAlias`, `iam:TagRole` and `iam:TagInstanceProfile` only to people whom you trust with your Nodes. Look at a plan that says `update` or `keep` before the first setup of an account: nobody should have made these resources yet.
+The tags say what is Kleya's. A setup and a launch use a key, role, instance profile and bucket with these names and tags, whoever made them, and do not look at the policy of the key or at other policies on the role. A setup says if the policy of the bucket has statements of others, but not what else others arranged there, such as replication or access points. So give `kms:TagResource`, `kms:CreateAlias`, `kms:UpdateAlias`, `iam:TagRole`, `iam:TagInstanceProfile`, `s3:TagResource` and `s3:PutBucketTagging` only to people whom you trust with your Nodes. Look at a plan that says `update` or `keep` before the first setup of an account: nobody should have made these resources yet.
 
 ## Without setup
 

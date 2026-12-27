@@ -9,6 +9,11 @@ use aws_smithy_types::body::SdkBody;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt::Write as _};
 
+/// Setting of a lifecycle as a whole, which S3 answers and takes in this header.
+const MINIMUM_HEADER: &str = "x-amz-transition-default-minimum-object-size";
+/// A value that is not the default.
+pub const MINIMUM: &str = "varies_by_storage_class";
+
 /// Settings of a bucket: the word in the query, the name in actions, and the error without one.
 const SETTINGS: [(&str, &str, &str); 7] = [
     ("tagging", "BucketTagging", "NoSuchTagSet"),
@@ -221,6 +226,7 @@ pub fn request(request: &HttpRequest) -> Option<(String, String, Value)> {
     for (name, value) in [
         ("Owner", header("x-amz-expected-bucket-owner")),
         ("Ownership", header("x-amz-object-ownership")),
+        ("Minimum", header(MINIMUM_HEADER)),
         ("Body", Some(std::str::from_utf8(body).unwrap())),
     ] {
         if let Some(value) = value.filter(|value| !value.is_empty()) {
@@ -261,6 +267,9 @@ pub fn response(action: &str, reply: &Reply, lies: Option<&str>) -> HttpResponse
     };
     let status = StatusCode::try_from(status).unwrap();
     let mut response = HttpResponse::new(status, SdkBody::from(body));
+    if action == "GetBucketLifecycleConfiguration" && reply.is_ok() {
+        response.headers_mut().insert(MINIMUM_HEADER, MINIMUM);
+    }
     if let Some(region) = lies {
         let headers = response.headers_mut();
         headers.insert("x-amz-bucket-region", region.to_owned());
