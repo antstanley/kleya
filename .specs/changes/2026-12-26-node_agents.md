@@ -171,7 +171,7 @@ Six new sections after this one:
 > Send them without asking to every Node that this machine has launched or launches, for 12 hours, until 2026-12-27 06:30 UTC? [y/N] (60 s, then no)
 > ```
 >
-> stdin and stderr must both be terminals, and what was typed before the question does not count. There is no `--yes`, no variable and no configuration key that gives an approval. Each secret has at most one approval, and a new one replaces it. If one is in force, a line before the question says until when, so a no shows it and leaves it as it is. `--end` ends the approvals of the names, or all without a name. It asks nothing, needs no terminal, and succeeds if there is none.
+> stdin and stderr must both be terminals, and what was typed before the question does not count. There is no `--yes`, no variable and no configuration key that gives an approval. Each secret has at most one approval, and a new one replaces it. If one is in force, a line before the question says until when, so a no shows it and leaves it as it is. If a secret is stored again or removed while the question waits, nothing is approved (`2`). stdout has a line for each approval, and stderr says that every program of the user can use it. If a Space has a source of its own for a name, stderr says that the approval does not count there. `--end` ends the approvals of the names, or all without a name. It asks nothing, needs no terminal, and succeeds if there is none.
 >
 > **What it covers.** A secret goes without a question if all of this is true:
 >
@@ -181,7 +181,7 @@ Six new sections after this one:
 > - The copy on the Node ends after at most `SECRET_COPY_HOURS`. A longer `--ttl-hours` needs a person.
 > - The approval has not ended.
 >
-> Storing or removing a secret therefore ends its approval. Each `store` makes a new fingerprint, so the approval does not come back when the same value is stored again.
+> Storing or removing a secret therefore ends its approval, and `store` says so on stderr. Each `store` makes a new fingerprint, so the approval does not come back when the same value is stored again.
 >
 > Nothing is sent unless a command or `required_presets` names the secret. If a command names others too, those still ask. Each secret that goes without a question writes a line to stderr before anything is sent:
 >
@@ -241,7 +241,7 @@ Six new sections after this one:
 > | `RUN_CREDENTIALS_MAX` | 16 | Packets that wait in `kleya-noded` |
 > | `RUN_CREDENTIALS_BYTES_MAX` | 32,768 | Serialized packet of a run |
 >
-> If no approval covers a delivery, a command on a terminal says why and asks. Otherwise nothing is sent, and stderr has the reason and the command that helps:
+> If no approval covers a delivery, a command on a terminal asks. If there is an approval that does not cover it, a line before the question says why. Without a terminal nothing is sent, and stderr has the reason and the command that helps. In place of `No program was started` it says `Nothing was sent` or `Nothing was launched` where that is what is true. A reason that no approval changes, such as a Node that was enrolled by hand, is named first and without `kleya creds approve`:
 >
 > ```text
 > npm (8c11d0e2a97b3f46) was not sent to node 'dev-2' (i-0123456789abcdef0): its approval ended at 2026-12-27 06:30 UTC. No program was started. The operator can give a new one at a terminal: kleya creds approve npm
@@ -254,7 +254,7 @@ Six new sections after this one:
 > | Nobody can be asked, and there is no approval, or it has ended, is for another value, does not cover this Node, use or `--ttl-hours`, or the clock was set back | `10` |
 > | A question that was declined, interrupted or, for `approve`, not answered in time; `approve` without a terminal | `10` |
 > | A name without a source; a name or variable that is not allowed; two secrets for one variable or two logins; a grant that has ended; more than a limit allows | `2` |
-> | `approve` on a Node, for a name that is not stored or that a plugin or binding supplies, or without a name; `--hours` outside its range or with `--end` | `2` |
+> | `approve` on a Node, for a name that is not stored or that a plugin or binding supplies, or without a name; `--hours` outside its range or with `--end`; a secret that was stored again or removed while the question of `approve` waited | `2` |
 > | A file that is not used, as described under Storage and Deliveries | `2` |
 > | An approval cannot be stored or deleted, or a delivery cannot be recorded or sent; a Node that does not take a packet, or no longer has it when the program is to start | `74` |
 > | Interrupted after the question, while the command waits for the Node or the program | `130` |

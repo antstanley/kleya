@@ -20,7 +20,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--mountpoint PATH \| --no-mount]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
-| **Stored secrets** | `kleya creds store\|remove\|status` | No | None |
+| **Stored secrets** | `kleya creds store\|remove\|approve\|status` | No | None |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |
 
 ---

@@ -790,22 +790,25 @@ Inspects the per-Space local `kleya-spaced` process like `kleya space status`, o
 
 ## `kleya creds`
 
-Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on Nodes, and says which Nodes got one. It needs no daemon and no provider plugin. No command prints a value.
+Keeps [secrets](credentials.md#stored-secrets) on this machine for programs on Nodes, can allow in advance that they are sent, and says which Nodes got one. It needs no daemon and no provider plugin. No command prints a value.
 
 ```text
 kleya creds store <NAME> [--variable <VARIABLE>]
 kleya creds remove <NAME>
+kleya creds approve <NAME>... [--hours <HOURS>]
+kleya creds approve --end [<NAME>...]
 kleya creds status [<NAME>] [--json]
 ```
 
 - `store`: asks for the value on the terminal without showing it, or reads one line from stdin if that is not a terminal. Replaces a secret of the same name. `--variable` is the environment variable that programs get. Only `agent` has a default, `CLAUDE_CODE_OAUTH_TOKEN`. Prints the name, the variable and the fingerprint. Refused on a Node.
 - `remove`: deletes the secret from this machine, and succeeds if there is none. Nodes that got it keep it.
-- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
+- `approve`: asks once, and then lets Kleya send these stored secrets without a question to the Nodes that this machine has launched or launches, for `--hours` (1 to 168, 12 without it). See [Approving secrets in advance](credentials.md#approving-secrets-in-advance). Needs a terminal, and no option answers the question. Prints one line for each secret with the end. `--end` ends the approvals of these names, or all of them, and needs no terminal.
+- `status`: one line for each stored secret (`secret`, name, variable, fingerprint, `approved until ...` or `not approved`), then one for each delivery to a Node, the newest first (`sent`, time, Node, host ID, name, variable, fingerprint, `asked` or `approved`, and `copy until ...` or `one program`). `--json` emits `JsonData` with `secrets`, `deliveries` and `complete`, which is `false` if a part of the list of deliveries cannot be read.
 
 | Exit | Meaning |
 |---|---|
-| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` on a Node, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
-| `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access |
+| `2` | A name, variable or value that is not allowed, more than 64 secrets, `store` or `approve` on a Node, `approve` for a secret that is not stored here or that a plugin or binding supplies, `--hours` outside 1 to 168, or a file below `~/.config/kleya/creds/` that is not used. `status` prints the rest first |
+| `10` | You interrupted the question for the value or the wait for another `kleya creds` command, or the Keychain did not give access. For `approve`: you declined, did not answer within 60 seconds, or there is no terminal |
 | `74` | A file or the Keychain cannot be read or written |
 
 A usage error of these commands does not repeat what was typed, because it can be the secret.

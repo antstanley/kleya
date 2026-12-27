@@ -184,7 +184,7 @@ During enrollment, `kleya-node-aws` seals a 32-byte random secret with KMS bound
 4. Run a job snapshot if `--remote-job <FILE>` is given.
 5. Open an interactive PTY login shell if `--connect` is given (requires a local TTY). With `--space` it is in the [workspace](spaces.md#programs-in-a-workspace), with the credentials and the author of the Space. The job of step 4 runs in its own directory.
 
-`--preset NAME` gives the job and the shell a [secret](credentials.md#secrets-for-one-program). It asks before anything is launched.
+`--preset NAME` gives the job and the shell a [secret](credentials.md#secrets-for-one-program). It asks before anything is launched, unless you have [approved the secret in advance](credentials.md#approving-secrets-in-advance).
 
 ```bash
 kleya launch --name worker \
@@ -335,7 +335,8 @@ kleya node harness dev --pty -- claude
 # Attach and mount a Space, and start the harness in its workspace
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 
-# Give the program a secret that you have stored with `kleya creds store`. It asks first
+# Give the program a secret that you have stored with `kleya creds store`. It asks first,
+# unless you have allowed it with `kleya creds approve agent`
 kleya node harness dev --pty --preset agent -- claude
 
 # Interactive login shell over PTY
