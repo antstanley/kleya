@@ -140,6 +140,7 @@ async fn start_on_terminal(
         term: None,
         zstd: false,
         memory: None,
+        credentials: None,
     };
     let start = NodeFrame::Start {
         id: op_id(id),
@@ -228,7 +229,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         .unwrap();
     let ctrl_reply = forward_capability_control(
         std::path::Path::new(&cap_desc.control_socket),
-        br#"{"ping":true}"#,
+        br#"{"kind":"health"}"#,
     )
     .await
     .unwrap();
@@ -301,6 +302,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                 id: op_id(2),
                 request: NodeRequest::Terminal {
                     argv: RemoteArgv::new(vec!["session:42".into()]).unwrap(),
+                    credentials: None,
                 },
                 ignore_readiness: false,
             },
@@ -322,6 +324,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                 id: op_id(1),
                 request: NodeRequest::Terminal {
                     argv: RemoteArgv::new(vec!["dup".into()]).unwrap(),
+                    credentials: None,
                 },
                 ignore_readiness: false,
             },
@@ -356,6 +359,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     term: None,
                     zstd: false,
                     memory: None,
+                    credentials: None,
                 },
                 ignore_readiness: false,
             },
@@ -385,6 +389,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     term: None,
                     zstd: true,
                     memory: None,
+                    credentials: None,
                 },
                 ignore_readiness: false,
             },
@@ -436,6 +441,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     document: Payload::from_bytes(job_doc).unwrap(),
                     script: Some(Payload::from_bytes(script_bytes).unwrap()),
                     memory: None,
+                    credentials: None,
                 },
                 ignore_readiness: false,
             },
@@ -499,6 +505,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     term: Some("xterm-256color".into()),
                     zstd: false,
                     memory: None,
+                    credentials: None,
                 },
                 ignore_readiness: false,
             },

@@ -26,11 +26,23 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 **A restore of a quarantine is faster, and says how far it is.** `kleya space quarantine restore` read every file from the bucket, also on the host that had them all in `ws/.quarantine/`. It now reads them from the disk there. Other hosts ask for more at once. Progress is on stderr.
 
+**`kleya status` shows at a glance how your machine and all paired Nodes are.** It asks them at the same time, needs no cloud login and changes nothing. Problems come first, each with what helps: access to a Space that ends within two hours, edits that are not stored, a bucket that a Space no longer reaches, a daemon of another build, and a disk or memory of your own machine that is nearly full. It exits with `0` if all is well, `1` for a problem and `74` if something could not be asked. See [See how all Nodes are](docs/nodes.md#see-how-all-nodes-are).
+
+**`last_applied` of a host that is limited to workspaces no longer hides a failure.** `kleya space status` showed the later of two times there: when the host last had the shared data, and when it last had what others contribute. It now shows the earlier one.
+
 `kleya space mount` now says at once, with exit status 2, if a Linux machine [can never mount a Space](docs/troubleshooting.md#this-machine-cannot-mount-a-space), for example in a container, and signs no grant.
+
+**One command makes what EC2 Nodes need in an AWS account.** `kleya node provider setup aws` makes the KMS key, the IAM role and the instance profile with which a new Node pairs by itself. It shows a plan and asks first. See [AWS Setup](docs/aws-setup.md). With `account_id` in `[providers.aws]`, every command refuses to work in another account.
+
+**Breaking change.** `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` have no effect any more. To go on using the key and instance profile that you made yourself, set `enrollment_key_arn` and `instance_profile_arn` in `[providers.aws]` to the same values. Without them, `kleya launch` looks for those of a setup, and exits `2` if there are none.
+
+**`--region` and `--profile` count for every command.** `kleya node exec` and other commands that had to pair a launched Node first asked the provider without them, so the pairing used the wrong profile or failed. `kleya cap … --node` and `kleya space … --node` did not even use the table of the provider in `config.toml`.
 
 Reading a small file over a slow connection no longer takes seconds while other files of its directory are fetched ahead. When a source turned out to be slow, `kleya-spaced` asked it for fewer chunks at once, and a read then had to wait until several of the requests that were already running had ended.
 
 **Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there or shows its status. It also refuses a configuration that has `[spaces]`, so add that after the update.
+
+**`--preset NAME` gives one program on a Node a secret that you keep on your own machine**, for example `kleya node harness dev --pty --preset agent -- claude`. `kleya node exec`, `terminal` and `apply`, `kleya connect` and `kleya launch` have it too. `kleya creds store` keeps the secret, `kleya` asks before it sends it, and `kleya creds status` lists the Nodes that got it. See [Secrets for one program](docs/credentials.md#secrets-for-one-program), also for what a Node can do with it. With `--space`, a Node that an earlier release launched refuses it and has to be launched again.
 
 **`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
 

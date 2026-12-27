@@ -1,7 +1,9 @@
 //! `kleya/node/1` authenticated session loop over `kleyad-streams.sock` bridges.
 
 use crate::{
-    channel_error, copy, failure, invalid,
+    channel_error, copy,
+    credentials::{RunCredentials, Secrets},
+    failure, invalid,
     process::{self, Settings},
     programs::{Programs, Session},
     protocol, readiness,
@@ -183,6 +185,8 @@ pub struct SessionContext {
     pub replay_ring: Arc<Mutex<OpReplayRing>>,
     /// How the programs of a session are started.
     pub programs: Programs,
+    /// Secrets that wait for the request that names them.
+    pub credentials: Arc<RunCredentials>,
     /// Why this Node was not ready at the last `Check`, or `None` if it was.
     pub last_refusal: Mutex<Option<String>>,
 }
@@ -459,7 +463,14 @@ pub async fn serve_session(
                 }
                 let is_upload = matches!(request, NodeRequest::Store { .. });
                 had_terminal = runs_on_terminal(&request);
-                let response = answer_start(&ctx, &mut control, &mut streams, request, &id).await;
+                // At once, so that the wait for a stream cannot outlive them.
+                let secrets = ctx.credentials.claim(&request);
+                let operation = Operation {
+                    id: &id,
+                    request,
+                    secrets,
+                };
+                let response = answer_start(&ctx, &mut control, &mut streams, operation).await;
                 let failed = !matches!(
                     response,
                     NodeFrame::Finished { status: 0, .. }
@@ -486,15 +497,22 @@ pub async fn serve_session(
     Ok(())
 }
 
+/// A request that may start.
+struct Operation<'a> {
+    id: &'a str,
+    request: NodeRequest,
+    /// Refuses the request if they are gone, once the controller listens for the answer.
+    secrets: Result<Secrets>,
+}
+
 /// Execute a request and turn its failure into an answer.
 async fn answer_start(
     ctx: &SessionContext,
     control: &mut ControlChannel,
     streams: &mut SessionStreams,
-    request: NodeRequest,
-    op_id: &str,
+    operation: Operation<'_>,
 ) -> NodeFrame {
-    match execute(ctx, control, streams, request, op_id).await {
+    match execute(ctx, control, streams, operation).await {
         Ok(response) => response,
         Err(e @ Error::ConfigInvalid { .. }) => NodeFrame::Invalid {
             reason: sanitize_reason(&e),
@@ -513,7 +531,7 @@ const fn runs_on_terminal(request: &NodeRequest) -> bool {
     )
 }
 
-fn sanitize_reason(error: &Error) -> String {
+pub(crate) fn sanitize_reason(error: &Error) -> String {
     let text = match error {
         Error::ConfigInvalid { reason } => reason.clone(),
         Error::Io(e) if e.kind() == std::io::ErrorKind::Other => e.to_string(),
@@ -574,8 +592,14 @@ async fn machine_settings(ctx: &SessionContext) -> Result<Settings> {
     .await
 }
 
-async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) -> Result<NodeFrame> {
+async fn execute_terminal(
+    ctx: &SessionContext,
+    argv: &[String],
+    secrets: Result<Secrets>,
+    op_id: &str,
+) -> Result<NodeFrame> {
     validate_argv(argv)?;
+    let secrets = secrets?;
     ctx.mark_begun(op_id)?;
     let run_dir = ctx.run_dir.clone();
     let (adapter, settings) = with_machine_store(ctx, move |s| {
@@ -588,74 +612,77 @@ async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) ->
     })
     .await?;
     let session = ctx.programs.begin(op_id, settings.memory)?;
-    let program = session.program(&terminal::command_line(&adapter, argv))?;
-    let launched = terminal::launch(&program, &settings, adapter.result).await;
+    let program = session.program(&terminal::command_line(&adapter, argv), secrets)?;
+    let launched = terminal::launch(program, &settings, adapter.result).await;
     let reference = launched.map_err(|error| session.failed(error))?;
     Ok(NodeFrame::Created { reference })
+}
+
+/// Receive the document of a job and its script, if it has one.
+async fn receive_job(
+    ctx: &SessionContext,
+    streams: &mut SessionStreams,
+    document: &Payload,
+    script: Option<Payload>,
+    op_id: &str,
+) -> Result<JobInput> {
+    let document = streams.receive_payload(StreamRole::Job, document).await?;
+    ctx.mark_begun(op_id)?;
+    let script = match script {
+        Some(meta) => Some(streams.receive_payload(StreamRole::Script, &meta).await?),
+        None => None,
+    };
+    Ok(JobInput { document, script })
+}
+
+async fn execute_configure(
+    ctx: &SessionContext,
+    streams: &mut SessionStreams,
+    document: &Payload,
+    op_id: &str,
+) -> Result<NodeFrame> {
+    let bytes = streams
+        .receive_payload(StreamRole::Machine, document)
+        .await?;
+    ctx.mark_begun(op_id)?;
+    let memory = RemoteMachine::parse(&bytes)?.memory;
+    ctx.programs.check_limit(memory)?;
+    with_machine_store(ctx, move |s| library::configure(s, &bytes)).await?;
+    Ok(NodeFrame::finished(0))
 }
 
 async fn execute(
     ctx: &SessionContext,
     control: &mut ControlChannel,
     streams: &mut SessionStreams,
-    req: NodeRequest,
-    op_id: &str,
+    operation: Operation<'_>,
 ) -> Result<NodeFrame> {
-    match req {
+    let Operation {
+        id: op_id,
+        request,
+        secrets,
+    } = operation;
+    match request {
         NodeRequest::Configure { document } => {
-            let bytes = streams
-                .receive_payload(StreamRole::Machine, &document)
-                .await?;
-            ctx.mark_begun(op_id)?;
-            let memory = RemoteMachine::parse(&bytes)?.memory;
-            ctx.programs.check_limit(memory)?;
-            with_machine_store(ctx, move |s| library::configure(s, &bytes)).await?;
-            Ok(NodeFrame::finished(0))
+            execute_configure(ctx, streams, &document, op_id).await
         }
         NodeRequest::Apply {
             document,
             script,
             memory,
+            ..
         } => {
-            let doc_bytes = streams.receive_payload(StreamRole::Job, &document).await?;
-            ctx.mark_begun(op_id)?;
-            let script_bytes = match script {
-                Some(meta) => Some(streams.receive_payload(StreamRole::Script, &meta).await?),
-                None => None,
-            };
-            let input = JobInput {
-                document: doc_bytes,
-                script: script_bytes,
-            };
-            execute_job(ctx, control, streams, input, memory, op_id).await
+            let input = receive_job(ctx, streams, &document, script, op_id).await?;
+            let secrets = secrets?;
+            execute_job(ctx, control, streams, input, memory, secrets, op_id).await
         }
-        NodeRequest::Run {
-            argv,
-            pty,
-            term,
-            zstd,
-            memory,
-        } => {
-            let start = ProgramStart {
-                argv: argv.into_vec(),
-                pty,
-                term,
-                zstd,
-                memory,
-            };
+        NodeRequest::Run { .. } | NodeRequest::Shell { .. } => {
+            let start = ProgramStart::of(request, secrets)?;
             execute_program(ctx, control, streams, start, op_id).await
         }
-        NodeRequest::Shell { size, term, memory } => {
-            let start = ProgramStart {
-                argv: vec![resolve_login_shell(), "-l".into()],
-                pty: Some(size),
-                term,
-                zstd: false,
-                memory,
-            };
-            execute_program(ctx, control, streams, start, op_id).await
+        NodeRequest::Terminal { argv, .. } => {
+            execute_terminal(ctx, argv.as_slice(), secrets, op_id).await
         }
-        NodeRequest::Terminal { argv } => execute_terminal(ctx, argv.as_slice(), op_id).await,
         NodeRequest::Fetch { path, resume, zstd } => {
             let resolved = locate_copy_path(ctx, &path).await?;
             copy::serve_fetch(control, resolved, resume, zstd, || {
@@ -688,7 +715,7 @@ async fn execute(
         }
         NodeRequest::LibraryAttach { .. }
         | NodeRequest::LibraryDetach { .. }
-        | NodeRequest::LibraryStatus => library::execute(ctx, streams, req, op_id).await,
+        | NodeRequest::LibraryStatus => library::execute(ctx, streams, request, op_id).await,
     }
 }
 
@@ -713,6 +740,41 @@ struct ProgramStart {
     term: Option<String>,
     zstd: bool,
     memory: Option<MemorySize>,
+    secrets: Result<Secrets>,
+}
+
+impl ProgramStart {
+    /// The program of a `Run`, or the login shell of a `Shell`.
+    fn of(request: NodeRequest, secrets: Result<Secrets>) -> Result<Self> {
+        match request {
+            NodeRequest::Run {
+                argv,
+                pty,
+                term,
+                zstd,
+                memory,
+                ..
+            } => Ok(Self {
+                argv: argv.into_vec(),
+                pty,
+                term,
+                zstd,
+                memory,
+                secrets,
+            }),
+            NodeRequest::Shell {
+                size, term, memory, ..
+            } => Ok(Self {
+                argv: vec![resolve_login_shell(), "-l".into()],
+                pty: Some(size),
+                term,
+                zstd: false,
+                memory,
+                secrets,
+            }),
+            _ => Err(protocol()),
+        }
+    }
 }
 
 async fn execute_program(
@@ -730,11 +792,13 @@ async fn execute_program(
         None => Some(streams.open_uni(StreamRole::Stderr).await?),
     };
     let input = streams.accept_uni(StreamRole::Input).await?;
-    // This can refuse the limit. The controller waits for the streams before it reads an answer.
+    // These can refuse the secrets and the limit. The controller waits for the streams before it
+    // reads an answer.
+    let secrets = start.secrets?;
     let session = ctx
         .programs
         .begin(op_id, start.memory.or(settings.memory))?;
-    let program = session.program(&start.argv)?;
+    let program = session.program(&start.argv, secrets)?;
     let begin = || ctx.mark_begun(op_id);
     let ended = if let Some(size) = start.pty {
         if let Some(term) = start.term {
@@ -747,7 +811,7 @@ async fn execute_program(
             stderr: err.ok_or_else(protocol)?,
             stdin: Some(input),
         };
-        process::run_pipes(attached, control, &settings, &program, start.zstd, begin).await
+        process::run_pipes(attached, control, &settings, program, start.zstd, begin).await
     };
     session.end(ended)
 }
@@ -764,6 +828,7 @@ async fn execute_job(
     streams: &mut SessionStreams,
     input: JobInput,
     memory: Option<MemorySize>,
+    secrets: Secrets,
     op_id: &str,
 ) -> Result<NodeFrame> {
     let run_dir = ctx.run_dir.clone();
@@ -791,7 +856,7 @@ async fn execute_job(
     .await?;
 
     let session = ctx.programs.begin(op_id, memory.or(settings.memory))?;
-    session.end(run_steps(&session, control, streams, &settings, steps).await)
+    session.end(run_steps(&session, control, streams, &settings, steps, secrets).await)
 }
 
 /// Run the steps of a job until one fails, and return the status of the last one.
@@ -801,11 +866,19 @@ async fn run_steps(
     streams: &mut SessionStreams,
     settings: &Settings,
     steps: Vec<Vec<String>>,
+    mut secrets: Secrets,
 ) -> Result<i32> {
+    let last = steps.len().saturating_sub(1);
     for (index, argv) in steps.into_iter().enumerate() {
         let step = u16::try_from(index + 1).map_err(channel_error)?;
         validate_argv(&argv)?;
-        let program = session.program(&argv)?;
+        // The last step takes them along, so that none is left here while it runs.
+        let secrets = if index == last {
+            secrets.take()
+        } else {
+            secrets.clone()
+        };
+        let program = session.program(&argv, secrets)?;
         control.send(&NodeFrame::Step { step }).await?;
         let out = streams.open_uni(StreamRole::Output).await?;
         let err = streams.open_uni(StreamRole::Stderr).await?;
@@ -817,7 +890,7 @@ async fn run_steps(
             },
             control,
             settings,
-            &program,
+            program,
             false,
             || Ok(()),
         )
@@ -909,14 +982,19 @@ mod tests {
             term: None,
             zstd: false,
             memory: None,
+            credentials: None,
         };
         let size = TerminalSize { rows: 1, cols: 1 };
         let shell = NodeRequest::Shell {
             size,
             term: None,
             memory: None,
+            credentials: None,
         };
-        let terminal = NodeRequest::Terminal { argv: argv() };
+        let terminal = NodeRequest::Terminal {
+            argv: argv(),
+            credentials: None,
+        };
         for (request, examines) in [(run, true), (shell, true), (terminal, false)] {
             assert_eq!(Checked::NotReady.admits(&request, true), examines);
             assert!(!Checked::NotReady.admits(&request, false));

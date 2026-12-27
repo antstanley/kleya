@@ -75,6 +75,14 @@ export const DOC_MAP = Object.freeze({
       "Session presets, built-in providers, detached kleya-session-v2 mldsa65-ed25519 issuer pins, interactive consent, and custom kleya-auth-<name> plugins.",
     order: 6,
   },
+  "aws-setup.md": {
+    dest: "guides/aws-setup.md",
+    route: "/guides/aws-setup/",
+    title: "AWS Setup",
+    description:
+      "Make the KMS key, IAM role and instance profile for EC2 Nodes with one command, the rights it needs, what it changes, and how to remove it.",
+    order: 7,
+  },
   "configuration.md": {
     dest: "reference/configuration.md",
     route: "/reference/configuration/",

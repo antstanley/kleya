@@ -21,6 +21,7 @@ pub mod remote;
 pub mod secrets;
 pub mod sources;
 pub mod util;
+pub mod volume;
 
 pub use config::{CapabilitiesCfg, Config, ProviderConfigMap};
 pub use error::{Error, Result};
@@ -29,4 +30,4 @@ pub use model::primitives::{
     AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId, LibraryName, PluginName,
     SecretName,
 };
-pub use parsed_config::ParsedConfig;
+pub use parsed_config::{ParsedConfig, ProviderOverrides};

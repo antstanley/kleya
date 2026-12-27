@@ -16,7 +16,7 @@ Kleya separates extensions into two tiers based on lifetime and security boundar
 | **Tier 1** | `kleya-<cap>d` | `kleya-spaced` (`spaces`) | `kleya/space/1` (`capability-e2e`, `route_key`) | Per-Space loopback NFSv3 mount, encrypted `redb` cache, FastCDC `.spack` S3 sync, and end-to-end PQ peer mesh. |
 | **Tier 2** | `kleya-node-<provider>` | `kleya-node-aws` (`aws`) | `node-provider/v1` (stdio JSON-RPC) | Workstation-side cloud compute lifecycle (EC2, SSM, IAM, KMS, STS). |
 | **Tier 2** | `kleya-enroll-<provider>` | `kleya-enroll-aws` (`aws`) | `enroll-provider/v1` (one-shot stdio JSON) | Node-side workload identity verification and secret decryption on first boot (`--enrollment secret`). |
-| **Tier 2** | `kleya-auth-<preset>` | Built-in `kleya-auth-aws` + adapters | Two-phase CLI (`describe` / `issue`) | Operator session credential brokers for `kleya space creds sync`. |
+| **Tier 2** | `kleya-auth-<preset>` | Built-in `kleya-auth-aws` + adapters | Two-phase CLI (`describe` / `issue`) | Operator session credential brokers for `kleya space creds sync` and `--preset`. |
 
 ### Why process isolation matters
 

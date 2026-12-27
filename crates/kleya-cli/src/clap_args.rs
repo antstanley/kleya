@@ -119,6 +119,12 @@ pub enum Cmd {
     Launch(LaunchArgs),
     /// List Kleya-managed Nodes from the active compute provider
     List(ListArgs),
+    /// Show how this host and all paired Nodes are, and what needs attention
+    ///
+    /// Asks the hosts themselves, at the same time, and needs no provider. It changes nothing.
+    /// Exits with 0 if all is well, 1 if something needs attention, and 74 if nothing does but
+    /// something could not be asked.
+    Status(StatusArgs),
     /// Open an interactive shell on a paired Node over kleyad
     Connect(ConnectArgs),
     /// Gracefully release Spaces and terminate a Node
@@ -348,6 +354,8 @@ pub struct LaunchArgs {
         value_parser = SiteLabel::from_str
     )]
     pub site: Option<SiteLabel>,
+    #[command(flatten)]
+    pub secrets: ProgramSecrets,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -394,6 +402,16 @@ pub enum VcsModeArg {
 }
 
 #[derive(Args, Debug)]
+pub struct StatusArgs {
+    /// Paired Nodes to show [default: this host and every paired Node]
+    #[arg(value_name = "HANDLE")]
+    pub handles: Vec<String>,
+    /// Print a versioned JSON envelope instead of rows
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct ListArgs {
     /// Print a versioned JSON envelope instead of rows
     #[arg(long)]
@@ -406,6 +424,15 @@ pub struct SessionLimit {
     /// Memory that this session may use, for example 8GiB or 512MiB, in place of the usual part
     #[arg(long, value_name = "SIZE", value_parser = parse_memory)]
     pub memory: Option<MemorySize>,
+}
+
+/// Secrets for the programs that a command starts on a Node.
+#[derive(Args, Debug, Default)]
+pub struct ProgramSecrets {
+    /// Secret for the program as an environment variable, sent after a question: a preset (aws,
+    /// github, agent, gcp, azure, cloudflare, git) or a name stored with kleya creds; repeatable
+    #[arg(long = "preset", value_name = "NAME[=VARIABLE]")]
+    pub presets: Vec<String>,
 }
 
 fn parse_memory(text: &str) -> Result<MemorySize, String> {
@@ -421,6 +448,8 @@ pub struct ConnectArgs {
     pub handle: String,
     #[command(flatten)]
     pub limit: SessionLimit,
+    #[command(flatten)]
+    pub secrets: ProgramSecrets,
     /// Open the shell although the Node is not ready, to examine a failed or unfinished bootstrap
     #[arg(long)]
     pub ignore_readiness: bool,
@@ -460,6 +489,8 @@ pub enum NodeCommand {
         file: PathBuf,
         #[command(flatten)]
         limit: SessionLimit,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
     },
     /// Run one program on a Node with separate stdin, stdout, and stderr
     Exec {
@@ -467,6 +498,8 @@ pub enum NodeCommand {
         handle: String,
         #[command(flatten)]
         limit: SessionLimit,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
         /// Run it although the Node is not ready, to examine a failed or unfinished bootstrap
         #[arg(long)]
         ignore_readiness: bool,
@@ -483,6 +516,8 @@ pub enum NodeCommand {
         pty: bool,
         #[command(flatten)]
         limit: SessionLimit,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
         /// Optional Space name to enter before starting the harness
         #[arg(long)]
         space: Option<String>,
@@ -512,6 +547,8 @@ pub enum NodeCommand {
         /// Launch in a local terminal using this adapter JSON file
         #[arg(long)]
         local_adapter: Option<PathBuf>,
+        #[command(flatten)]
+        secrets: ProgramSecrets,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -594,6 +631,29 @@ pub enum ProviderCommand {
         /// Optional provider plugin name (updates all if omitted)
         provider: Option<String>,
     },
+    /// Create what Nodes need in your cloud account, after showing the plan and asking
+    Setup(SetupArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct SetupArgs {
+    /// Provider plugin name (e.g. aws)
+    pub provider: String,
+    /// Set up this compute backend instead of the provider's default (repeat for several)
+    #[arg(long = "backend", value_name = "NAME")]
+    pub backends: Vec<String>,
+    /// Refuse to work in any other cloud account than this one
+    #[arg(long, value_name = "ID")]
+    pub account: Option<String>,
+    /// Print the plan and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Apply the plan without asking. Needs --account, or account_id in the configuration
+    #[arg(long)]
+    pub yes: bool,
+    /// Print a versioned JSON envelope with the plan and the outcome of each step
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Options of `kleya space init`.
@@ -801,6 +861,9 @@ pub enum SpaceCommand {
         /// Let the program go on if this host loses the workspace. Its writes then fail
         #[arg(long)]
         no_watch: bool,
+        /// Keep this variable of the caller, also if the Space has one of that name; repeatable
+        #[arg(long = "own-variable", value_name = "VARIABLE", hide = true)]
+        own_variables: Vec<String>,
         /// Executable and literal arguments [default: your login shell]
         #[arg(last = true)]
         argv: Vec<String>,

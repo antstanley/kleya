@@ -1253,6 +1253,18 @@
       "type": "string",
       "maxLength": 161,
       "pattern": "^[a-z][a-z0-9-]{0,31}(=(?!(DYLD|GIT|JJ|KLEYA|LD|SSH)_)[A-Z][A-Z0-9_]*(TOKEN|KEY|SECRET|PASSWORD)|=(DATABASE_URL|MONGODB_URI|MYSQL_PWD|POSTGRES_URL|REDIS_URL))?$"
+    },
+    "VolumeSpace": {
+      "type": "object",
+      "description": "How full a volume is, by one directory on it.",
+      "additionalProperties": false,
+      "required": ["path", "device", "total_bytes", "free_bytes"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/", "maxLength": 1024, "description": "The directory that was measured. At most 1,024 bytes, which the code checks." },
+        "device": { "type": "integer", "minimum": 0, "description": "Tells whether two paths are on one volume." },
+        "total_bytes": { "type": "integer", "minimum": 1 },
+        "free_bytes": { "type": "integer", "minimum": 0, "description": "What an unprivileged user can still write. At most total_bytes, which the code checks." }
+      }
     }
   }
 }

@@ -50,6 +50,13 @@ pub const PRESETS_MAX: usize = 16;
 pub const SECRET_COPY_HOURS: u64 = 24;
 /// Longest life that the operator can give the copy of a secret in a daemon, in hours.
 pub const SECRET_COPY_HOURS_MAX: u64 = 168;
+/// How long a Node waits for the request that names the secrets of a run, before it wipes them.
+pub const RUN_CREDENTIALS_SECONDS: u64 = 60;
+/// Packets with secrets of runs that wait on a Node at the same time.
+pub const RUN_CREDENTIALS_MAX: usize = 16;
+/// Longest packet with the secrets of one run, in bytes of JSON (32 KiB). It has to fit a frame
+/// after base64, beside the binding of the Node.
+pub const RUN_CREDENTIALS_BYTES_MAX: usize = 32_768;
 /// Size at which the list of deliveries takes no more entries (64 MiB). With one entry each
 /// minute, it is reached after some four months.
 pub const DELIVERIES_BYTES_MAX: u64 = 64 * 1024 * 1024;
@@ -165,6 +172,14 @@ pub const REVOKE_SPACE_CHECK_TIMEOUT_SECONDS: u64 = 60;
 pub const REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS: u64 = 60;
 /// CLI: end of a revoked Node's access to one Space, from the first read to the last notice.
 pub const REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS: u64 = 300;
+/// Steps of one plan of `kleya node provider setup`.
+pub const SETUP_STEPS_MAX: usize = 64;
+/// CLI: pause before a setup step that is not finished is asked for again.
+pub const SETUP_STEP_POLL_SECONDS: u64 = 5;
+/// CLI: wait for one setup step in all.
+pub const SETUP_STEP_WAIT_SECONDS_MAX: u64 = 1_800;
+/// Spaces that the role of the Nodes of one region can reach.
+pub const SPACE_GRANTS_MAX: usize = 16;
 /// Longest reason in a `NodeFrame` or `CoreFrame`, in characters.
 pub const REMOTE_REASON_CHARS_MAX: usize = 200;
 /// Node: `kleya-noded` that refuses the revision of a controller waits so long for its end of the
@@ -179,6 +194,32 @@ pub const LAUNCH_PROGRESS_SECONDS: u64 = 60;
 pub const NODE_WAIT_HINT_SECONDS: u64 = 3;
 /// CLI: paired Nodes that `kleya list` names because the answer of the provider lacks them.
 pub const LIST_MISSING_NODES_MAX: usize = 10;
+
+/// `kleya status`: a volume with a smaller share free than this, in percent, and less than
+/// [`STATUS_DISK_FREE_BYTES_MIN`] is a problem.
+pub const STATUS_DISK_FREE_PERCENT_MIN: u64 = 10;
+/// `kleya status`: a volume with more free than this is never a problem (20 GiB).
+pub const STATUS_DISK_FREE_BYTES_MIN: u64 = 20 * 1024 * 1024 * 1024;
+/// `kleya status`: a smaller share of free memory than this, in percent, is a problem on Linux.
+pub const STATUS_MEMORY_FREE_PERCENT_MIN: u64 = 10;
+/// `kleya status`: access to a Space that ends sooner than this is a problem (2 h).
+pub const STATUS_END_SECONDS: u64 = 7_200;
+/// `kleya status`: a Space that has taken in nothing from its bucket for this long, although it
+/// looks every 30 s, does not reach it (5 min).
+pub const STATUS_BUCKET_SILENT_SECONDS: u64 = 300;
+/// `kleya status`: a Space that stores shared changes for this long, and takes in nothing from its
+/// bucket meanwhile, may hang (1 h). Until then it may only have much to store.
+pub const STATUS_PUBLISHING_SECONDS_MAX: u64 = 3_600;
+/// `kleya status`: Spaces of one host that are asked.
+pub const STATUS_SPACES_MAX: usize = 16;
+/// `kleya status`: names of workspaces in one line. The others are counted.
+pub const STATUS_WORKSPACES_SHOWN: usize = 8;
+/// CLI: Nodes that one command asks at the same time.
+pub const NODES_ASKED_AT_ONCE: usize = 16;
+/// CLI: time that one Node has for all answers to one command.
+pub const NODES_ASKED_SECONDS: u64 = 15;
+/// Time in which a host measures its volumes. What is not there by then is not known.
+pub const HEALTH_MEASURE_SECONDS: u64 = 3;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -196,6 +237,8 @@ const _: () = assert!(SECRET_VARIABLE_BYTES_MAX > "DATABASE_URL".len());
 const _: () = assert!(SECRET_BYTES_MAX < IPC_FRAME_BYTES_MAX && PRESETS_MAX <= SECRETS_MAX);
 const _: () = assert!(0 < SECRET_COPY_HOURS && SECRET_COPY_HOURS <= SECRET_COPY_HOURS_MAX);
 const _: () = assert!(DELIVERIES_BYTES_MAX == 67_108_864);
+const _: () = assert!(RUN_CREDENTIALS_SECONDS > 0 && RUN_CREDENTIALS_MAX > 0);
+const _: () = assert!(RUN_CREDENTIALS_BYTES_MAX > SECRET_BYTES_MAX);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(NODE_PROGRAMS_MEMORY_PERCENT >= 50 && NODE_PROGRAMS_MEMORY_PERCENT <= 95);
@@ -236,12 +279,22 @@ const _: () = assert!(FAILED_DIALS_PERIOD_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS
 const _: () = assert!(BUS_WRITE_TIMEOUT_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS > 0);
 const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
+const _: () = assert!(SETUP_STEP_POLL_SECONDS > 0);
+const _: () = assert!(SETUP_STEP_WAIT_SECONDS_MAX.is_multiple_of(SETUP_STEP_POLL_SECONDS));
+const _: () = assert!(SPACE_GRANTS_MAX < SETUP_STEPS_MAX);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
 const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
 const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS);
 const _: () = assert!(LAUNCH_PROGRESS_SECONDS < CLOUD_INIT_TIMEOUT_SECONDS);
 const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODE_READY_REPLY_SECONDS_MAX);
 const _: () = assert!(LIST_MISSING_NODES_MAX > 0);
+const _: () = assert!(STATUS_DISK_FREE_PERCENT_MIN < 100 && STATUS_MEMORY_FREE_PERCENT_MIN < 100);
+const _: () = assert!(STATUS_BUCKET_SILENT_SECONDS < STATUS_PUBLISHING_SECONDS_MAX);
+const _: () = assert!(STATUS_SPACES_MAX > 0 && STATUS_WORKSPACES_SHOWN > 0);
+// Another command finds a place while `kleya status` waits for Nodes that are gone.
+const _: () = assert!(NODES_ASKED_AT_ONCE > 0 && NODES_ASKED_AT_ONCE < CORE_SETUPS_MAX);
+const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODES_ASKED_SECONDS);
+const _: () = assert!(HEALTH_MEASURE_SECONDS < NODES_ASKED_SECONDS);
 
 #[cfg(test)]
 mod tests {

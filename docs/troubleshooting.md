@@ -129,7 +129,19 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 
 ### `nothing was sent to node ...: ... nobody can be asked` (exit `10`)
 
-`kleya space creds sync` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+A command with `--preset` asks before it sends, so stdin and stderr must be a terminal. Repeat the command yourself. No option answers the question.
+
+### `credentials of this run are gone` (exit `74`)
+
+The Node wipes secrets that no program has taken within a minute, for example after a break in the connection. No program was started. Repeat the command.
+
+### `kleya-noded on this Node cannot take secrets for a program` (exit `74`)
+
+You have allowed another version with `KLEYA_ALLOW_REVISION_MISMATCH=1`, and the one on the Node is too old for `--preset`. Nothing was sent. Run `kleya node update HANDLE`.
+
+### A program does not have the secret of `--preset`
+
+A start file of the shell on the Node, such as `~/.zshrc`, may set the same variable. With `kleya node terminal`, a terminal server that ran already keeps its old environment: end it on the Node, or use `kleya node harness --pty`.
 
 ### A file below `creds/` `is not used` (exit `2`)
 
@@ -157,15 +169,29 @@ An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that
 
 ## AWS EC2 & KMS enrollment errors
 
-### Missing `KLEYA_AWS_ENROLLMENT_KEY_ARN` or `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` (exit `2`)
+### `secret enrollment needs …` (exit `2`)
 
-`kleya launch` defaults to `--enrollment secret`, which requires both environment variables. Either:
-- Export `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` matching the selected AWS account and region, **or**
-- Use zero-setup manual enrollment: `kleya launch --enrollment fingerprint` followed by `kleya node enroll <HANDLE> --fingerprint <64-HEX>`.
+`kleya launch` defaults to `--enrollment secret`, which needs a KMS key and an instance profile in the account and region. Nothing was started. Either:
+- Run the `kleya node provider setup aws` command from the message. It shows [a plan](aws-setup.md) and asks, **or**
+- Launch with `--enrollment fingerprint`, and pair with `kleya node enroll <HANDLE> --fingerprint <64-HEX>`.
+
+The variables `KLEYA_AWS_ENROLLMENT_*` of earlier versions have no effect any more. To go on using those resources, set `enrollment_key_arn` and `instance_profile_arn` in [`[providers.aws]`](configuration.md).
+
+### `the plan has 1 conflict` in a setup (exit `2`)
+
+A resource with a name that Kleya uses does not have Kleya's tags, or holds something else. Nothing was changed. The `conflict` line says what is wrong and which command resolves it. Hand a resource over to Kleya only if nothing else uses it.
+
+### A setup step failed (exit `70`, `74` or `2`)
+
+What was made before stays, and the message names it. For `AccessDenied`, compare your rights with [those for a setup](aws-setup.md#to-set-up). Then run the command from the message, which does the rest.
+
+### `the AWS credentials belong to account …` (exit `2`)
+
+The command is pinned to another account by `--account` or `account_id`. Choose the right `--profile`.
 
 ### KMS / IAM preflight failures (exit `2` or `70`)
 
-`kleya-node-aws` validates all prerequisites before launching:
+With `enrollment_key_arn` and `instance_profile_arn` in the configuration, `kleya-node-aws` checks both before a launch:
 - **Account or region mismatch:** The KMS key ARN must match `arn:<partition>:kms:<region>:<account>:key/<id>` for the active STS caller account and target region.
 - **Key spec / usage:** The KMS key must be enabled, `SYMMETRIC_DEFAULT`, and `ENCRYPT_DECRYPT`.
 - **Instance profile:** Must match `arn:<partition>:iam::<account>:instance-profile/...` and attach **exactly one** IAM role.
@@ -232,6 +258,14 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 ### A Node is missing from `kleya list`
 
 `kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.
+
+### `kleya status` says `did not answer`
+
+The Node may be starting, stopped or gone. The other lines are complete all the same.
+
+- If its provider still lists it, start it or wait. `kleya list --provider aws` shows its state.
+- If it was ended without `kleya`, for example a spot instance that was taken back, forget it with `kleya node revoke dev-3`. That cannot be undone. Until then, `kleya status` exits with `74` or `1`.
+- `does not accept this host` means that the Node is paired with another machine, or no longer with this one. Pair it again with [`kleya node enroll`](cli-reference.md#kleya-node-enroll).
 
 ### LAN / loopback peer dialing
 
@@ -325,7 +359,20 @@ Something has written to the directory while the Space was not mounted there, fo
 
 Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint`. For a Space on a Node, which is mounted at the same place again, run `kleya space attach <NAME> --node <HANDLE>` with a `--ws` for each workspace that the Node had, or with `--shared-write` if it had that. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
 
+[`kleya status`](cli-reference.md#kleya-status) shows for all your hosts when access ends, before it does.
+
 A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
+
+### `nothing complete from its bucket since ...`
+
+`kleya status` says this about a Space that has not heard from its bucket for five minutes or longer. Until that is over, edits stay on this host, and nothing arrives from other hosts. `kleya space status` can show `state=clean` meanwhile, because there is nothing to store.
+
+- **On your own machine**, the usual cause is a login that has expired. The error is then often no more than `dispatch failure`. With AWS IAM Identity Center, run `aws sso login` with the profile of the Space. `kleya-spaced` tries again by itself within a minute.
+- **Otherwise** check the network, and whether the bucket and its access keys still exist.
+- **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
+- **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.
+
+If the line begins with `unknown` and says that no reason is known, the machine has probably just woken up. Run `kleya status` again after a minute.
 
 ### Commits of another host do not appear
 
