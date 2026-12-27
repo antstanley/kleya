@@ -167,6 +167,7 @@ async fn a_name_with_the_form_of_an_id_is_refused_before_any_call() {
         let spec = json!({
             "name": name, "launch_nonce": "1".repeat(64), "controller": "2".repeat(64),
             "enrollment": "fingerprint", "enabled_capabilities": [], "dry_run": false,
+            "release_artifacts": [],
         });
         let (code, message) = refused(json!({ "kind": "launch", "spec": spec })).await;
         let told = format!("'{name}' has the form of the ID of a Node");
