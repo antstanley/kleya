@@ -48,8 +48,6 @@ struct Engine {
     gate: FlushGate,
     /// When files were settled last.
     settled_at: Duration,
-    /// Workspaces whose worktree this has copied to a repository that was there already.
-    worktrees: BTreeSet<WorkspaceName>,
 }
 
 /// The turn, with which no pass begins.
@@ -153,7 +151,6 @@ impl LocalCopy {
             paces: Paces::new(Arc::clone(&clock)),
             gate: FlushGate::default(),
             settled_at: clock(),
-            worktrees: BTreeSet::new(),
         };
         Arc::new(Self {
             record,
@@ -556,20 +553,19 @@ impl LocalCopy {
     }
 
     fn place(&self, workspace: &WorkspaceName, tasks: &Handle) -> Result<()> {
-        let tree = DiskTree::Workspace(workspace.clone());
-        let has_repository = {
-            let engine = self.engine.blocking_lock();
-            engine.trees.contains_key(&DiskTree::Repository)
-        };
-        let plan = TreePlan::new(&self.vfs, tree.clone(), &BTreeSet::new())?;
-        let before = if has_repository {
-            TreePlan::of_worktree(&self.vfs, workspace)?
+        let has_repository =
+            self.vfs.disk_trees()?.get(&DiskTree::Repository).copied() == Some(TreeState::Placed);
+        // Every worktree comes with its own workspace, also that of the first one. So it does not
+        // matter after which of these steps an earlier try has ended, and for which workspace.
+        let repository = if has_repository {
+            None
         } else {
-            let held = BTreeSet::from([workspace.clone()]);
-            Some(TreePlan::new(&self.vfs, DiskTree::Repository, &held)?)
+            Some(TreePlan::new(&self.vfs, DiskTree::Repository)?)
         };
-        let mut plans: Vec<TreePlan> = before.into_iter().collect();
-        plans.push(plan);
+        let worktree = TreePlan::of_worktree(&self.vfs, workspace)?;
+        let tree = DiskTree::Workspace(workspace.clone());
+        let plan = TreePlan::new(&self.vfs, tree)?;
+        let plans: Vec<&TreePlan> = repository.iter().chain(&worktree).chain([&plan]).collect();
         check_room(&plans, &measure_volume(&self.record.path)?)?;
         self.progress.begin(&plans);
         let disk = self.disk()?;
@@ -584,20 +580,15 @@ impl LocalCopy {
             },
             clock: &self.clock,
         };
-        for plan in &plans {
-            if plan.tree != DiskTree::Repository {
-                placing.place(plan)?;
-            } else if has_repository {
-                // A pass must not see half of it.
-                let mut engine = self.engine.blocking_lock();
-                if !engine.worktrees.contains(workspace) {
-                    placing.place_worktree(plan, workspace)?;
-                    engine.worktrees.insert(workspace.clone());
-                }
-            } else if !self.vfs.disk_trees()?.contains_key(&plan.tree) {
-                placing.place(plan)?;
-            }
+        if let Some(repository) = &repository {
+            placing.place(repository)?;
         }
+        if let Some(worktree) = &worktree {
+            // A pass must not see half of it.
+            let _engine = self.engine.blocking_lock();
+            placing.bring_worktree(worktree, workspace)?;
+        }
+        placing.place(&plan)?;
         self.use_placed(workspace);
         Ok(())
     }
@@ -610,7 +601,6 @@ impl LocalCopy {
             engine.trees.insert(tree, place);
         }
         engine.gate.begin();
-        engine.worktrees.remove(workspace);
         {
             let mut shown = self.shown();
             shown.waiting.remove(workspace);
@@ -644,12 +634,10 @@ impl LocalCopy {
         if !is_empty {
             let name = workspace.clone();
             let cleaned = self.beside(move |copy| {
-                let mut engine = copy.engine.blocking_lock();
+                let _engine = copy.engine.blocking_lock();
                 let repository = DiskTree::Repository;
-                if engine.worktrees.remove(&name) {
-                    let left = end_worktree(&copy.vfs, &copy.disk()?, &repository.path(), &name)?;
-                    copy.note_kept(repository, left);
-                }
+                let left = end_worktree(&copy.vfs, &copy.disk()?, &repository.path(), &name)?;
+                copy.note_kept(repository, left);
                 Ok(())
             });
             if let Err(err) = cleaned.await {

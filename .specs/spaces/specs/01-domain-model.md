@@ -120,6 +120,7 @@
 | `COPY_PROBLEMS_MAX` / `COPY_PROBLEMS_BYTES_MAX` | `64` / `8_192` | Files that `Status` names, and the length of their paths together. It counts all, and names those whose content would be lost before others |
 | `COPY_ERROR_CHARS_MAX` | `1_024` | Characters of the last error in the status of a copy |
 | `COPY_RECORD_BYTES_MAX` | `32_768` | Largest `copy.json` that is read |
+| `COPY_KEPT_ASIDE_MAX` | `10_000` | Names `kept-<n>` for files that stay in `.kleya/ended/` and cannot keep their path |
 | `RESTORED_PATHS_BYTES_MAX` | `32_768` | Files that the answer to `restore-quarantine` names, as it encodes them (32 KiB). It counts all |
 | `RESTORE_FETCHES_MAX` / `RESTORE_CHUNKS_AHEAD` | `8` / `8` | Files that a restore fetches at the same time, and chunks of each that it asks for ahead (`space-daemon`) |
 | `RESTORE_ATTEMPTS_MAX` | `5` | How often a restore looks again at files that programs change meanwhile (`space-daemon`) |

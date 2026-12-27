@@ -121,20 +121,8 @@ impl Copy {
     }
 
     pub fn place(&mut self, tree: &DiskTree) -> Result<()> {
-        self.place_for(tree, &[])
-    }
-
-    /// Place `tree` in a copy that also gets `others`.
-    pub fn place_for(&mut self, tree: &DiskTree, others: &[DiskTree]) -> Result<()> {
         self.lease(tree);
-        let mut trees = self.trees.clone();
-        trees.insert(tree.clone(), tree.path());
-        let mut held = pass::held(&trees);
-        held.extend(others.iter().filter_map(|tree| match tree {
-            DiskTree::Workspace(workspace) => Some(workspace.clone()),
-            DiskTree::Repository => None,
-        }));
-        let plan = TreePlan::new(&self.vfs, tree.clone(), &held)?;
+        let plan = TreePlan::new(&self.vfs, tree.clone())?;
         assert!(plan.count() < COPY_FILES_MAX);
         let (disk, progress) = (self.disk(), Progress::default());
         let placing = Placing {
@@ -148,16 +136,12 @@ impl Copy {
         if let (DiskTree::Workspace(workspace), true) =
             (tree, self.trees.contains_key(&DiskTree::Repository))
         {
-            let is_there = self
-                .at(&format!("repo/.git/worktrees/{workspace}"))
-                .exists();
-            let worktree = TreePlan::of_worktree(&self.vfs, workspace)?;
-            if let Some(worktree) = worktree.filter(|_| !is_there) {
-                placing.place_worktree(&worktree, workspace)?;
+            if let Some(worktree) = TreePlan::of_worktree(&self.vfs, workspace)? {
+                placing.bring_worktree(&worktree, workspace)?;
             }
         }
         placing.place(&plan)?;
-        self.trees = trees;
+        self.trees.insert(tree.clone(), tree.path());
         Ok(())
     }
 

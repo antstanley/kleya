@@ -4,7 +4,7 @@
 
 use super::{
     disk::{at, entries, is_replaced, Disk, COPY_ID_FILE, OWN_DIR},
-    end::{delete_all, delete_but},
+    end::{delete_all, delete_but, keep_leaving},
     place::with_open_dir,
 };
 use space_core::{
@@ -92,6 +92,7 @@ fn names_in(disk: &Disk, dir: &str) -> io::Result<Vec<String>> {
 /// it, that is returned, and the copy stays.
 pub fn close(disk: &Disk, path: &Path) -> Result<Vec<CopyProblem>> {
     delete_all(disk, &format!("{OWN_DIR}/new"))?;
+    keep_leaving(disk)?;
     let mut kept = Vec::new();
     for dir in EMPTY_DIRS {
         let above = dir.rsplit_once('/').map_or("", |(above, _)| above);
