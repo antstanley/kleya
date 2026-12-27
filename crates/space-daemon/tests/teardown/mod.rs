@@ -711,6 +711,23 @@ async fn the_daemon_ends_after_an_unmount_whose_client_has_gone() {
     node.kleyad.stop().await;
 }
 
+/// Whoever has the answer to an unmount may start the next daemon at once, so it must not reach
+/// the old one any more. That one would only say that it is stopping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_reaches_a_daemon_that_has_answered_an_unmount() {
+    const ROUNDS: usize = 100;
+    let t = Timed::plain(0xBC);
+    let node = Node::new().await;
+    for round in 0..ROUNDS {
+        let daemon = t.spawn(&node);
+        let answer = unmount(&daemon, false, false).await;
+        assert!(!daemon.control_socket().exists(), "round {round}");
+        assert!(matches!(answer, SpaceIpcResponse::Unmounted { .. }));
+        timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
+    }
+    node.kleyad.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attach_that_waited_for_the_last_unmount_mounts_nothing() {
     let node = Node::new().await;
