@@ -50,7 +50,7 @@ Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns 
 
 Nothing can be created in the mount root and in `ws/` either (`NFS3ERR_ROFS`). The mode and the times of these directories, `repo/`, `repo/.git/`, `repo/.git/worktrees/`, `repo/.jj/` and `repo/.jj/repo/` can be set all the same, because `cp` sets those of the directory that it copies into and fails if it cannot. They stay on the host and decide nothing.
 
-`repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any. Its `info/exclude` has the pattern `._*`.
+`repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any. Its `info/exclude` has the patterns `._*` and `.venv`. The second one is for `uv`, which can make `.venv` a link, and a `.gitignore` with `.venv/` covers only a directory. A mount adds it to a repository whose `info/exclude` is still the one that an earlier version of Kleya wrote. A file that somebody has changed stays as it is.
 
 **Without a mount.** A host with a [local copy](08-local-copy.md) has `repo/.git/` and its leased workspaces as ordinary files, and nothing else of the Space. So programs there can neither take nor see claims. Commits of other hosts reach its disk by [rules of their own](08-local-copy.md#git), and so do the branches that [come with a workspace](08-local-copy.md#copying-in).
 

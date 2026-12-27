@@ -622,10 +622,12 @@ The new grant replaces the one that the Node has, with the options you give this
 
 ```text
 kleya space scratch path <NAME>
-kleya space scratch clean <NAME>
+kleya space scratch clean <NAME> [--host-files]
 ```
 
 Prints or empties `<mountpoint>/scratch` for a mounted Space.
+
+`--host-files` deletes what tools of the Space keep outside the mount on this host, in `~/.cache/kleya/workspaces/`, and nothing in the mount. It also works while the Space is not mounted, for example after a crash. It waits until everything is deleted, which can take minutes. Ctrl-C ends the command with status `10`, and a daemon that serves the Space goes on with the deletion. It exits `74` if something could not be deleted, and names the directory.
 
 ### `kleya space quarantine`
 

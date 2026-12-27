@@ -678,6 +678,7 @@ An earlier version of Kleya made a second store, or somebody has copied one. Bot
 - **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
 - **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
 - **It is in the place of a local store.** The directory belongs to the store of another Space, which would delete yours with its own. Name one beside it.
+- **It is among the host files of a Space.** Everything in `~/.cache/kleya/workspaces/<ID>/` is deleted when that Space is unmounted. Name another directory.
 - **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
 
 ### `missing field 'key_id'` when attaching a Space

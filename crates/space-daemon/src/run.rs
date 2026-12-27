@@ -108,7 +108,9 @@ impl RunningDaemon {
         let retained = self.daemon.retained_store();
         // The next daemon starts as soon as the instance lock is free, and needs both.
         self.daemon.release_place();
+        self.daemon.release_host_files().await;
         drop(self.instance_lock);
+        self.daemon.delete_last_host_files().await;
         res.map(|()| retained)
     }
 }
@@ -221,6 +223,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let daemon = SpaceDaemon::new(options, control_socket.clone())?;
     daemon.remove_scratch();
     daemon.tidy_place();
+    daemon.delete_earlier_host_files();
     let registration_task = daemon.mesh().spawn_registration(shutdown.clone());
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
     let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());
