@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the real output of the Library adapters in real harnesses.
 
-Each harness gets an empty home directory, written by `render_library`, and a clean environment.
+Each harness gets a home directory with settings of a user, into which `attach_library` attaches a
+Library as `kleya-noded` does, and a clean environment. At the end the Library is removed again.
 Two servers record how they are started and called. Nothing logs in, and nothing outside the
 directory of --work is changed. See README.md.
 """
@@ -29,6 +30,16 @@ HEADER_SECRET = "a 'b' `touch pwned` }()[]<>|;&*?#%=~+/,.:!@^_- z"
 ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
 WAIT_SECONDS = 45
 LOGIN_NEEDED = "not checked, lists its skills only after a login"
+# Settings that a user had before, with comments and layout that must survive.
+SETTINGS = {
+    "codex": (".codex/config.toml", "# mine\nhide_agent_reasoning = true  # keep\n\n[tui]\n# x\n"),
+    "grok": (".grok/config.toml", "# mine\n[ui]\n  # keep\n"),
+    "opencode-1": (".config/opencode/opencode.jsonc",
+                   '{\n    // mine\n    "share": "disabled", /* keep */\n}\n'),
+    "opencode-2": (".config/opencode/opencode.jsonc",
+                   '{\n    // mine\n    "share": "disabled", /* keep */\n}\n'),
+    "antigravity": (".gemini/config/mcp_config.json", '{\n   "mcpServers": {}\n}\n'),
+}
 VARIABLES = {
     "KLEYA_MCP_CHECK_STDIO__CHECK_TOKEN": SECRET,
     "KLEYA_MCP_CHECK_PLUGIN__CHECK_TOKEN": SECRET,
@@ -113,7 +124,11 @@ class Run:
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         write_library(self.root / "library", self.log, self.http.server_address[1])
         self.state = self.root / "state"
-        subprocess.run([options.render, self.root / "library", self.home, self.state], check=True)
+        self.settings, self.before = SETTINGS.get(name, (None, None))
+        if self.settings:
+            write(self.home / self.settings, self.before)
+        self.store = [options.attach, self.home, self.state]
+        subprocess.run([*self.store, self.root / "library"], check=True)
         path = [str(pathlib.Path(self.binary).parent), options.path, "/usr/bin", "/bin"]
         self.env = {
             "HOME": str(self.home),
@@ -251,6 +266,25 @@ HARNESSES = {
 }
 
 
+def detach(run):
+    """Remove the Library. What the harness wrote beside it is not Kleya's to judge."""
+    done = subprocess.run(run.store, stderr=subprocess.PIPE, text=True)
+    if done.returncode:
+        return f"FAIL {done.stderr.strip()}"
+    left = [str(p) for p in run.home.rglob("SKILL.md") if p.parent.name.endswith("-skill")]
+    if left:
+        return f"FAIL {left}"
+    if not run.settings:
+        return "ok"
+    text = (run.home / run.settings).read_text()
+    if text == run.before:
+        return "ok"
+    lost = [line for line in run.before.splitlines() if line not in text.splitlines()]
+    if lost or "check-stdio" in text:
+        return f"FAIL {json.dumps(text)}"
+    return "ok"
+
+
 def verify(run, skills):
     """The outcome of each point: ok, FAIL with a reason, or 'not seen'."""
     records = run.records()
@@ -286,6 +320,7 @@ def verify(run, skills):
     for skill in ("check-skill", "plugin-skill"):
         found = "ok" if skill in skills else "not seen"
         results[f"skill {skill}"] = LOGIN_NEEDED if run.name == "antigravity" else found
+    results["settings after detach"] = detach(run)
     leaked = [str(p) for p in run.root.rglob("pwned")]
     results["no value ran as shell text"] = f"FAIL {leaked}" if leaked else "ok"
     return results
@@ -303,12 +338,12 @@ def check(name, binary, options):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--render", required=True, help="the built example render_library")
+    parser.add_argument("--attach", required=True, help="the built example attach_library")
     parser.add_argument("--work", required=True, help="new directory for homes, logs and output")
     parser.add_argument("--path", default="", help="directory of node, if needed")
     parser.add_argument("harness", nargs="+", metavar="NAME=BINARY", help=", ".join(HARNESSES))
     options = parser.parse_args()
-    options.render = shutil.which(options.render) or parser.error("--render is not executable")
+    options.attach = shutil.which(options.attach) or parser.error("--attach is not executable")
     options.work = str(pathlib.Path(options.work).absolute())
     pathlib.Path(options.work).mkdir(mode=0o700)
     chosen = dict(item.split("=", 1) for item in options.harness)

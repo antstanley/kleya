@@ -1,18 +1,17 @@
 //! `kleya` unified CLI entry point.
 
-use clap::Parser as _;
 use std::{ffi::OsString, process::ExitCode};
 use tokio_util::sync::CancellationToken;
 
 use kleya_cli::{clap_args, dispatch, exit_code, logging, output, space};
-use kleya_core::display_text;
+use kleya_core::{display_text, Error};
 
 fn main() -> ExitCode {
     display_text::escape_panics(logging::log_writer);
     let arguments = space::with_shim_command(std::env::args_os().collect());
     let can_hold_secret = can_hold_secret(&arguments);
-    let cli = match clap_args::Cli::try_parse_from(arguments) {
-        Ok(cli) => cli,
+    let (cli, lacks_yes) = match clap_args::Cli::parse_line(arguments) {
+        Ok(parsed) => parsed,
         Err(answer) => return show_usage(&answer, can_hold_secret),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -20,7 +19,7 @@ fn main() -> ExitCode {
         .build();
     match runtime {
         Ok(runtime) => {
-            let status = runtime.block_on(run(cli));
+            let status = runtime.block_on(run(cli, lacks_yes));
             // A read of stdin or a write to a full pipe cannot be cancelled. Do not wait until
             // somebody presses a key or reads on. A copy of an artifact has had time to end.
             runtime.shutdown_background();
@@ -61,17 +60,28 @@ fn show_usage(answer: &clap::Error, can_hold_secret: bool) -> ExitCode {
     ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 
-async fn run(cli: clap_args::Cli) -> ExitCode {
+async fn run(cli: clap_args::Cli, lacks_yes: bool) -> ExitCode {
     logging::init(
         cli.verbose,
         matches!(cli.log_format, clap_args::LogFormat::Json),
     );
-    match dispatch::run(cli, cancelled_by_interrupt()).await {
+    let cancel = cancelled_by_interrupt();
+    match dispatch::run(cli, cancel.clone()).await {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
         Err(e) => {
-            tracing::error!(error = %e);
+            let could_agree = lacks_yes && !cancel.is_cancelled();
+            tracing::error!(error = %what_failed(&e, could_agree));
             ExitCode::from(u8::try_from(exit_code::code_for(&e)).unwrap_or(1))
         }
+    }
+}
+
+/// The message for `error`. A command that was not told to go on, but `could_agree` with `--yes`,
+/// names that option.
+fn what_failed(error: &Error, could_agree: bool) -> String {
+    match error {
+        Error::UserAborted if could_agree => format!("{error} (pass --yes to confirm)"),
+        _ => error.to_string(),
     }
 }
 
@@ -99,6 +109,38 @@ fn cancelled_by_interrupt() -> CancellationToken {
 mod tests {
     use super::*;
     use nix::sys::signal::{raise, Signal};
+
+    #[test]
+    fn only_a_command_that_has_yes_names_it() {
+        for (line, lacks_yes) in [
+            ("terminate dev", true),
+            ("terminate dev --yes", false),
+            ("terminate dev --discard-unflushed", true),
+            ("update", true),
+            ("update -y", false),
+            ("space unmount work --discard", true),
+            ("space unmount work --discard --yes", false),
+            ("space rotate-keys work", true),
+            ("space quarantine delete work main@epoch-3", true),
+            ("space creds sync work --preset git", false),
+            ("space recover work --ws main", false),
+            ("creds store npm --variable NPM_TOKEN", false),
+            ("node enroll dev --fingerprint 00", false),
+            ("list", false),
+        ] {
+            let words = std::iter::once("kleya").chain(line.split(' '));
+            let parsed = clap_args::Cli::parse_line(words.map(OsString::from).collect());
+            assert_eq!(parsed.unwrap().1, lacks_yes, "{line}");
+        }
+        let said = |error: &Error, could_agree| what_failed(error, could_agree);
+        assert_eq!(said(&Error::UserAborted, false), "aborted by user");
+        let named = "aborted by user (pass --yes to confirm)";
+        assert_eq!(said(&Error::UserAborted, true), named);
+        let other = Error::CloudInitFailed {
+            status: "failed".into(),
+        };
+        assert_eq!(said(&other, true), "failed");
+    }
 
     #[tokio::test]
     async fn an_interrupt_cancels_before_any_task_has_run() {

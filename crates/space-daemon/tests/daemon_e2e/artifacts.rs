@@ -49,6 +49,11 @@ async fn a_client_gets_all_artifacts_in_parts() {
             let _ = vfs.rename(root, name, root, key).unwrap();
         }
     }
+    // macOS keeps the attributes of a file like this.
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let attributes = vfs.create(root, "._050", how).await.unwrap();
+    let written = vfs.write(attributes.ino, 0, b"\x00\x05\x16\x07\x00").await;
+    let _ = written.unwrap();
     drop(vfs);
     let (mut found, mut pages): (Vec<ArtifactEntry>, _) = (Vec::new(), 0);
     loop {

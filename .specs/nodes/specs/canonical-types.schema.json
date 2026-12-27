@@ -150,7 +150,29 @@
             "force": { "type": "boolean" },
             "zstd": { "type": "boolean" }
           }
-        }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "bundle", "dry_run", "force"],
+          "properties": {
+            "kind": { "const": "library-attach" },
+            "bundle": { "$ref": "#/$defs/LibraryPayload" },
+            "dry_run": { "type": "boolean" },
+            "force": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "dry_run", "force"],
+          "properties": {
+            "kind": { "const": "library-detach" },
+            "dry_run": { "type": "boolean" },
+            "force": { "type": "boolean" }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "library-status" } } }
       ]
     },
     "RunCredentialsId": {
@@ -254,7 +276,8 @@
             "kind": { "const": "sent" },
             "sum": { "$ref": "#/$defs/Sum" }
           }
-        }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "report"], "properties": { "kind": { "const": "library" }, "report": { "$ref": "#/$defs/LibraryReport" } } }
       ]
     },
     "ProviderNodeId": {
@@ -575,14 +598,18 @@
       }
     },
     "LibraryItem": {
-      "description": "item is the directory of a skill or the configuration file, below the home directory, and for an entry also # and its key.",
+      "description": "item is the directory of a skill or the configuration file, below the home directory, and for an entry also # and its key. It can also be a variable of the machine settings, or the stored contents. cause says why it is in conflict.",
       "type": "object",
       "additionalProperties": false,
       "required": ["item", "state"],
       "properties": {
         "item": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[ -~]+$"},
-        "state": {"enum": ["create", "update", "remove", "modified", "missing", "conflict"]}
-      }
+        "state": {"enum": ["create", "update", "remove", "modified", "missing", "conflict"]},
+        "cause": {"enum": ["exists", "path", "owner", "syntax", "layout", "shape", "size", "ambiguous", "machine"]}
+      },
+      "if": {"properties": {"state": {"const": "conflict"}}},
+      "then": {"required": ["cause"]},
+      "else": {"not": {"required": ["cause"]}}
     },
     "LibraryReport": {
       "description": "name and digest are those of the Library that is attached when the request ends, and both are null if there is none. planned answers a dry run. stale: this kleya-noded would render the attached Library differently. missing_commands names servers. credentials_needed lists the variables that have no value now.",

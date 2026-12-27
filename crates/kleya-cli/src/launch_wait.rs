@@ -168,6 +168,8 @@ pub(crate) enum WaitEnd {
         error: Error,
         /// Whether `kleya node exec` can reach the Node.
         can_examine: bool,
+        /// What else can be the reason, which nobody on this host can find out.
+        possible_cause: Option<String>,
     },
 }
 
@@ -178,9 +180,17 @@ impl From<Error> for WaitEnd {
 }
 
 /// Say why the launch gave up and what can be done, and return the exit code.
-pub(crate) fn explain(error: &Error, handle: &str, can_examine: bool) -> i32 {
+pub(crate) fn explain(
+    error: &Error,
+    handle: &str,
+    can_examine: bool,
+    possible_cause: Option<&str>,
+) -> i32 {
     // The reason comes first, so it is not left to `main`.
     tracing::error!(error = %error);
+    if let Some(cause) = possible_cause {
+        output::hint(cause);
+    }
     if can_examine {
         output::hint(format_args!(
             "see its log with: kleya node exec {handle} --ignore-readiness -- \
@@ -211,6 +221,7 @@ pub(crate) async fn pair_and_wait(
         return Err(WaitEnd::GaveUp {
             error: revision_mismatch("kleyad", &binding.host_id, &revision, LOCAL_REVISION),
             can_examine: false,
+            possible_cause: None,
         });
     }
     progress.node_is_paired();
@@ -236,7 +247,7 @@ async fn pair(
     let mut pause = Pause(POLL_MIN);
     loop {
         let Some(bus) = progress.attempt(quiet_bus(cfg)).await else {
-            return Err(never_connected(progress.last_reason()));
+            return Err(never_connected(progress.last_reason(), provider_config));
         };
         let mut bus = bus?;
         let options = RemoteCoreOptions {
@@ -247,7 +258,7 @@ async fn pair(
         };
         let asked = bus.try_remote_core(pending.clone(), CoreFrame::Park, options);
         let Some(answer) = progress.attempt(asked).await else {
-            return Err(never_connected(progress.last_reason()));
+            return Err(never_connected(progress.last_reason(), provider_config));
         };
         let reason = match answer {
             Ok(Ok(answer)) => match paired(answer) {
@@ -273,12 +284,32 @@ fn paired(answer: RemoteAnswer) -> std::result::Result<(HostBinding, String), St
     }
 }
 
-fn never_connected(last: &str) -> WaitEnd {
+fn never_connected(last: &str, provider_config: &serde_json::Value) -> WaitEnd {
     let status = format!("the Node did not connect within {BUDGET_MINUTES} min: {last}");
     WaitEnd::GaveUp {
         error: Error::CloudInitFailed { status },
         can_examine: false,
+        possible_cause: program_in_s3(provider_config).map(unreadable_programs),
     }
+}
+
+/// A program that the Node downloads from a bucket with its own rights, before it can connect.
+fn program_in_s3(provider_config: &serde_json::Value) -> Option<&str> {
+    let systems = provider_config.get("artifacts")?.as_object()?;
+    let programs = systems.values().filter_map(serde_json::Value::as_object);
+    let mut urls = programs.flat_map(|it| it.values().filter_map(|pin| pin.get("url")?.as_str()));
+    urls.find(|url| url.starts_with("s3://"))
+}
+
+/// The Node cannot say this, because its `kleyad` is one of these programs. This host would need
+/// more rights to know it. It does not know the architecture of the Node either, and `url` can be
+/// for the other one.
+fn unreadable_programs(url: &str) -> String {
+    format!(
+        "the configuration names programs in S3, such as {url}. If this Node needs one that the \
+         role of its instance profile may not read (s3:GetObject), its bootstrap has failed. The \
+         console output of the instance shows the error"
+    )
 }
 
 /// Ask the paired Node until it is ready.
@@ -317,6 +348,7 @@ fn keep_waiting(refusal: Refusal) -> std::result::Result<String, WaitEnd> {
         Refusal::Failed(error @ Error::RevisionMismatch { .. }) => Err(WaitEnd::GaveUp {
             error,
             can_examine: false,
+            possible_cause: None,
         }),
         Refusal::Failed(error) => Ok(error.to_string()),
     }
@@ -330,6 +362,7 @@ fn never_ready(reason: String) -> WaitEnd {
     WaitEnd::GaveUp {
         error: Refusal::NotReady(refusal).into(),
         can_examine: true,
+        possible_cause: None,
     }
 }
 
@@ -435,9 +468,9 @@ mod tests {
         };
         assert_eq!(not_ready(false).unwrap(), "stage 'final'");
         let gave_up = |end| match end {
-            WaitEnd::GaveUp { error, can_examine } => {
-                (error.to_string(), code_for(&error), can_examine)
-            }
+            WaitEnd::GaveUp {
+                error, can_examine, ..
+            } => (error.to_string(), code_for(&error), can_examine),
             WaitEnd::Failed(error) => panic!("{error}"),
         };
         let text = "the Node is not ready: stage 'final'".to_owned();
@@ -451,6 +484,37 @@ mod tests {
             .unwrap()
             .contains("lost"));
         let text = "the Node did not connect within 15 min: no route".to_owned();
-        assert_eq!(gave_up(never_connected("no route")), (text, 8, false));
+        let ended = never_connected("no route", &serde_json::json!({}));
+        assert_eq!(gave_up(ended), (text, 8, false));
+    }
+
+    #[test]
+    fn a_node_that_never_connects_may_not_have_been_able_to_read_its_programs() {
+        let cause = |config: serde_json::Value| match never_connected("no route", &config) {
+            WaitEnd::GaveUp { possible_cause, .. } => possible_cause,
+            WaitEnd::Failed(error) => panic!("{error}"),
+        };
+        let pins = |kleyad: &str, kleya: &str| {
+            let pin = |url: &str| serde_json::json!({ "url": url, "sha256": "00" });
+            let programs = serde_json::json!({ "kleyad": pin(kleyad), "kleya": pin(kleya) });
+            serde_json::json!({ "artifacts": { "arm64": programs } })
+        };
+        let (public, private) = ("https://host/kleya", "s3://bucket/kleya");
+        for (kleyad, kleya) in [(private, private), (private, public), (public, private)] {
+            let said = cause(pins(kleyad, kleya)).unwrap();
+            assert!(said.contains(private), "{said}");
+            assert!(said.contains("s3:GetObject") && said.contains("console output"));
+            assert!(said.contains("If this Node needs one"), "{said}");
+        }
+        for config in [
+            pins(public, public),
+            serde_json::json!({}),
+            serde_json::json!({ "artifacts": {} }),
+            serde_json::json!({ "artifacts": "s3://bucket", "region": "s3://bucket" }),
+            serde_json::json!({ "artifacts": { "arm64": { "kleyad": { "url": 1 } } } }),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(cause(config.clone()), None, "{config}");
+        }
     }
 }

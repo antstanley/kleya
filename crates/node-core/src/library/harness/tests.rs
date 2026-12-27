@@ -315,3 +315,26 @@ fn directories_of_the_node_are_absolute_and_literal() {
         assert!(NodePaths::new("/h", bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn files_are_grouped_by_what_a_person_knows_them_as() {
+    for (path, directory) in [
+        (".agents/skills/review/SKILL.md", ".agents/skills/review"),
+        (".claude/skills/a/b/c/d", ".claude/skills/a"),
+        (".codex/config.toml", ".codex/config.toml"),
+    ] {
+        assert_eq!(directory_of(path), directory);
+    }
+    let names = config_names(".config/opencode/opencode.jsonc").unwrap();
+    assert_eq!(names, opencode::FILES);
+    assert_eq!(config_names(".codex/config.toml"), Some(codex::FILES));
+    assert_eq!(config_names(".config/opencode"), None);
+    assert!(names.iter().all(|name| rival_keys(name) == Some(&["mcp"])));
+    assert_eq!(rival_keys(".codex/config.toml"), None);
+}
+
+#[test]
+fn plugins_get_the_data_directories_that_their_servers_start_in() {
+    let needed = plugin_data_directories(&everything());
+    assert_eq!(needed.iter().collect::<Vec<_>>(), ["deploy", "deploy/work"]);
+}
