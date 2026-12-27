@@ -1,0 +1,145 @@
+//! A Node that refuses a request or loses its session while `kleya` waits for something else.
+
+use super::*;
+use std::{io::Write as _, net::Shutdown, ops::RangeInclusive};
+
+const REASON: &str = "the working directory is gone";
+/// Steps of the session, before the Node has read `Start`.
+const FIRST: usize = 6;
+/// Between the two parts of a frame.
+const PAUSE: Duration = Duration::from_millis(20);
+
+const EXEC: &[&str] = &["node", "exec", NODE, "--", "true"];
+const HARNESS: &[&str] = &["node", "harness", NODE, "--", "true"];
+const APPLY: &[&str] = &["node", "apply", NODE, "job.json"];
+const CONNECT: &[&str] = &["connect", NODE];
+const ON_TERMINAL: &[&str] = &["node", "harness", "--pty", NODE, "--", "true"];
+
+/// How the Node ends a session.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Invalid,
+    Failed,
+    Closed,
+}
+
+impl End {
+    async fn come(self, mut control: &ControlStream) {
+        let reason = REASON.to_owned();
+        let frame = match self {
+            Self::Invalid => NodeFrame::Invalid { reason },
+            Self::Failed => NodeFrame::Failed { reason },
+            Self::Closed => return control.shutdown(Shutdown::Both).unwrap(),
+        };
+        let mut sent = Vec::new();
+        write_frame(&mut sent, &frame).await.unwrap();
+        let (first, rest) = sent.split_at(sent.len() / 2);
+        control.write_all(first).unwrap();
+        tokio::time::sleep(PAUSE).await;
+        control.write_all(rest).unwrap();
+    }
+
+    /// The exit code and what is said, for a request that `runs` a program or not.
+    fn expected(self, runs: bool) -> (i32, String) {
+        let lost = format!("io: the connection to Node '{NODE}' ended before");
+        match self {
+            Self::Invalid => (2, REASON.into()),
+            Self::Failed => (74, format!("io: {REASON}")),
+            Self::Closed if runs => (74, format!("{lost} the program did. ")),
+            Self::Closed => (74, format!("{lost} it answered. ")),
+        }
+    }
+}
+
+/// Run `command`, whose Node falls silent at the step `silent_at` and then ends the session.
+/// Return the exit code and what was said.
+async fn ended_at(
+    user: &User,
+    mut command: Command,
+    silent_at: usize,
+    end: End,
+) -> (Option<i32>, String) {
+    let fake = Fake::new(user, silent_at);
+    let (silent, control) = (Arc::clone(&fake.silent), Arc::clone(&fake.control));
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let mut stderr = child.stderr.take().unwrap();
+    let serving = tokio::spawn(fake.serve());
+    let wait = tokio::time::timeout(LIMIT, silent.notified()).await;
+    wait.unwrap_or_else(|_| panic!("the command does not reach step {silent_at}"));
+    let control = control.lock().unwrap().take().unwrap();
+    end.come(&control).await;
+    let status = tokio::time::timeout(LIMIT, child.wait()).await;
+    let status = status.unwrap_or_else(|_| panic!("goes on after {end:?} at step {silent_at}"));
+    let mut said = String::new();
+    stderr.read_to_string(&mut said).await.unwrap();
+    end_serving(serving).await;
+    (status.unwrap().code(), said)
+}
+
+/// End the session of `args` in each way at each of `steps`.
+async fn end_everywhere(user: &User, args: &[&str], steps: RangeInclusive<usize>, runs: bool) {
+    for silent_at in steps {
+        for end in [End::Invalid, End::Failed, End::Closed] {
+            let (code, said) = ended_at(user, user.kleya(args), silent_at, end).await;
+            let (expected, reason) = end.expected(runs);
+            assert_eq!(code, Some(expected), "{args:?} {silent_at} {end:?}: {said}");
+            assert!(said.contains(&reason), "{args:?} {silent_at}: {said}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_a_node_refuses_ends_the_command_at_once() {
+    let user = User::new();
+    // Two steps for the input, three for each output, and one for the end of the program.
+    for args in [EXEC, HARNESS] {
+        end_everywhere(&user, args, FIRST..=FIRST + 8, true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_shell_that_a_node_refuses_ends_the_command_at_once() {
+    let user = User::new();
+    for args in [CONNECT, ON_TERMINAL] {
+        // The last one is on a raw terminal.
+        for silent_at in FIRST..=FIRST + 5 {
+            for end in [End::Invalid, End::Failed, End::Closed] {
+                let pty = nix::pty::openpty(None, None).unwrap();
+                let side = || Stdio::from(pty.slave.try_clone().unwrap());
+                let before = settings(&pty.slave);
+                let mut command = user.kleya(args);
+                command.stdin(side()).stdout(side());
+                let (code, said) = ended_at(&user, command, silent_at, end).await;
+                let (expected, reason) = end.expected(true);
+                assert_eq!(code, Some(expected), "{args:?} {silent_at} {end:?}: {said}");
+                assert!(said.contains(&reason), "{args:?} {silent_at}: {said}");
+                assert_eq!(settings(&pty.slave), before);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_a_node_refuses_ends_the_command_at_once() {
+    let user = User::new();
+    // The document, the step and its streams.
+    end_everywhere(&user, APPLY, FIRST..=FIRST + 8, true).await;
+    // The end of the step and that of the job, which follow the end of the output.
+    end_everywhere(&user, APPLY, FIRST + 10..=FIRST + 11, true).await;
+}
+
+#[tokio::test]
+async fn a_node_that_refuses_settings_a_copy_or_a_terminal_ends_the_command_at_once() {
+    let user = User::new();
+    let configure = ["node", "configure", NODE, "machine.json"];
+    end_everywhere(&user, &configure, FIRST..=FIRST + 2, false).await;
+    let terminal = ["node", "terminal", NODE, "--", "true"];
+    end_everywhere(&user, &terminal, FIRST..=FIRST, false).await;
+    // Also while the Node reads nothing of an upload, and at each part of a download.
+    let upload = ["node", "copy", NODE, "large", ":there"];
+    end_everywhere(&user, &upload, FIRST..=FIRST + 4, false).await;
+    let download = ["node", "copy", NODE, ":there", "files/here"];
+    end_everywhere(&user, &download, FIRST..=FIRST + 7, false).await;
+    assert_eq!(names(&user.path("files")), Vec::<String>::new());
+}

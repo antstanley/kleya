@@ -16,7 +16,9 @@ use crate::{
     interrupt::{give_way, told_apart, wait_or_cancel},
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     memory::{SessionEnd, Unsaid},
-    missing_nodes, node_revoke,
+    missing_nodes,
+    node_control::Control,
+    node_revoke,
     node_secrets::{
         ask_for_launch, deliver, or_say_left_out, secrets_for, secrets_named, LaunchSecrets,
     },
@@ -43,8 +45,8 @@ use kleya_core::{
     Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
-    write_frame, CoreFrame, FrameReader, HostBinding, HostBindingState, NodeKind,
-    RemoteCoreOptions, StreamDirection,
+    CoreFrame, FrameReader, HostBinding, HostBindingState, NodeKind, RemoteCoreOptions,
+    StreamDirection,
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
@@ -1042,16 +1044,15 @@ async fn copy_output(
     Ok((stdout? && on_one_terminal) | stderr?)
 }
 
-/// Wait for the rest of the output of a process whose session had this `end`. If the session
-/// failed instead, only stop copying. Dropping this stops it too.
+/// Wait for the rest of the output of a process whose session had this `end`. Dropping this stops
+/// copying.
 ///
 /// Success is not reported if some of the output was lost.
 async fn finish_output(
     copying: AbortOnDropHandle<Result<bool>>,
     ended: &CancellationToken,
-    end: Result<SessionEnd>,
+    mut end: SessionEnd,
 ) -> Result<SessionEnd> {
-    let mut end = end?;
     ended.cancel();
     let copied = copying.await;
     match copied.map_err(|e| Error::Io(io::Error::other(e)))? {
@@ -1067,37 +1068,36 @@ async fn run_node_configure(
     binding: &HostBinding,
     machine_bytes: &[u8],
 ) -> Result<()> {
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
-    let op_id = random_digest()?;
-    let start = NodeFrame::Start {
-        id: op_id.as_str().to_owned(),
-        request: NodeRequest::Configure {
-            document: Payload::from_bytes(machine_bytes)?,
-        },
-        ignore_readiness: false,
+    let (mut bus, session_id, ctrl) = open_verified_node_session(cfg, binding).await?;
+    let request = NodeRequest::Configure {
+        document: Payload::from_bytes(machine_bytes)?,
     };
-    write_frame(&mut ctrl, &start).await?;
-    let (_, _, mut stream) = bus
-        .open_and_claim_stream(
-            &session_id,
-            StreamDirection::Uni,
-            Some(StreamRole::Machine.as_u8()),
-        )
-        .await?;
-    stream.write_all(machine_bytes).await?;
-    stream.shutdown().await?;
-
-    let reply: NodeFrame = read_node_frame(&mut ctrl).await?;
+    let mut ctrl = Control::start(ctrl, &binding.host_id, request, false).await?;
+    let sending = send_document(&mut bus, &session_id, StreamRole::Machine, machine_bytes);
+    ctrl.beside(sending).await?;
+    let reply = ctrl.receive().await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Finished { status: 0, .. } => Ok(()),
-        NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
-        NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
         other => Err(Error::Io(io::Error::other(format!(
             "unexpected node configure reply: {}",
             other.kind()
         )))),
     }
+}
+
+/// Send a whole document on a stream of its own.
+async fn send_document(
+    bus: &mut KleyadBus,
+    session_id: &str,
+    role: StreamRole,
+    bytes: &[u8],
+) -> Result<()> {
+    let opened = bus.open_and_claim_stream(session_id, StreamDirection::Uni, Some(role.as_u8()));
+    let (_, _, mut stream) = opened.await?;
+    stream.write_all(bytes).await?;
+    stream.shutdown().await?;
+    Ok(())
 }
 
 async fn run_node_apply(
@@ -1108,43 +1108,23 @@ async fn run_node_apply(
     secrets: Option<ForRun<'_>>,
 ) -> Result<SessionEnd> {
     let session = open_verified_node_session(cfg, binding).await;
-    let (mut bus, session_id, mut ctrl) = or_say_left_out(session, secrets.as_ref())?;
+    let (mut bus, session_id, ctrl) = or_say_left_out(session, secrets.as_ref())?;
     let credentials = deliver(secrets, &mut bus).await?;
-    let op_id = random_digest()?;
-    let script_payload = script_bytes.map(Payload::from_bytes).transpose()?;
-    let start = NodeFrame::Start {
-        id: op_id.as_str().to_owned(),
-        request: NodeRequest::Apply {
-            document: Payload::from_bytes(job_bytes)?,
-            script: script_payload,
-            memory,
-            credentials,
-        },
-        ignore_readiness: false,
+    let request = NodeRequest::Apply {
+        document: Payload::from_bytes(job_bytes)?,
+        script: script_bytes.map(Payload::from_bytes).transpose()?,
+        memory,
+        credentials,
     };
-    write_frame(&mut ctrl, &start).await?;
-
-    let (_, _, mut job_stream) = bus
-        .open_and_claim_stream(
-            &session_id,
-            StreamDirection::Uni,
-            Some(StreamRole::Job.as_u8()),
-        )
-        .await?;
-    job_stream.write_all(job_bytes).await?;
-    job_stream.shutdown().await?;
-
-    if let Some(script) = script_bytes {
-        let (_, _, mut script_stream) = bus
-            .open_and_claim_stream(
-                &session_id,
-                StreamDirection::Uni,
-                Some(StreamRole::Script.as_u8()),
-            )
-            .await?;
-        script_stream.write_all(script).await?;
-        script_stream.shutdown().await?;
-    }
+    let mut ctrl = Control::start(ctrl, &binding.host_id, request, false).await?;
+    let sending = async {
+        send_document(&mut bus, &session_id, StreamRole::Job, job_bytes).await?;
+        if let Some(script) = script_bytes {
+            send_document(&mut bus, &session_id, StreamRole::Script, script).await?;
+        }
+        Ok(())
+    };
+    ctrl.beside(sending).await?;
     follow_job(&mut bus, &session_id, &mut ctrl).await
 }
 
@@ -1152,25 +1132,26 @@ async fn run_node_apply(
 async fn follow_job(
     bus: &mut KleyadBus,
     session_id: &str,
-    ctrl: &mut UnixStream,
+    ctrl: &mut Control,
 ) -> Result<SessionEnd> {
     let mut within_line = false;
     loop {
-        let frame: NodeFrame = read_node_frame(ctrl).await?;
-        match frame {
+        match ctrl.receive().await? {
             NodeFrame::Step { step } => {
                 output::hint(format_args!("step {step}"));
-                let out_stream = bus
-                    .accept_uni_stream(session_id, StreamRole::Output.as_u8())
-                    .await?;
-                let err_stream = bus
-                    .accept_uni_stream(session_id, StreamRole::Stderr.as_u8())
-                    .await?;
+                let opening = async {
+                    let output = StreamRole::Output.as_u8();
+                    let output = bus.accept_uni_stream(session_id, output).await?;
+                    let errors = StreamRole::Stderr.as_u8();
+                    let errors = bus.accept_uni_stream(session_id, errors).await?;
+                    Ok((output, errors))
+                };
+                let (out_stream, err_stream) = ctrl.beside(opening).await?;
                 // The Node ends both streams before it says that the step is done.
                 let ended = CancellationToken::new();
                 within_line = copy_output(out_stream, Some(err_stream), false, ended).await?;
             }
-            NodeFrame::StepDone => write_frame(ctrl, &NodeFrame::Drained).await?,
+            NodeFrame::StepDone => ctrl.send(&NodeFrame::Drained).await?,
             NodeFrame::Finished { status, memory } => {
                 let end = SessionEnd::new(status, memory);
                 let end = SessionEnd { within_line, ..end };
@@ -1179,14 +1160,6 @@ async fn follow_job(
                 let _ = bus.close_session(session_id).await;
                 unsaid.release();
                 return Ok(end);
-            }
-            NodeFrame::Invalid { reason } => {
-                let _ = bus.close_session(session_id).await;
-                return Err(Error::ConfigInvalid { reason });
-            }
-            NodeFrame::Failed { reason } => {
-                let _ = bus.close_session(session_id).await;
-                return Err(Error::Io(io::Error::other(reason)));
             }
             _ => {}
         }
@@ -1203,24 +1176,15 @@ async fn run_node_shell(
     terminal_dimensions()?;
     let term = std::env::var("TERM").ok();
     let session = open_session_to_run(cfg, binding, ignore_readiness).await;
-    let (mut bus, session_id, mut ctrl) = or_say_left_out(session, secrets.as_ref())?;
+    let (mut bus, session_id, ctrl) = or_say_left_out(session, secrets.as_ref())?;
     let credentials = deliver(secrets, &mut bus).await?;
-    let op_id = random_digest()?;
-    let size = terminal_dimensions()?;
-    write_frame(
-        &mut ctrl,
-        &NodeFrame::Start {
-            id: op_id.as_str().to_owned(),
-            request: NodeRequest::Shell {
-                size,
-                term,
-                memory,
-                credentials,
-            },
-            ignore_readiness,
-        },
-    )
-    .await?;
+    let request = NodeRequest::Shell {
+        size: terminal_dimensions()?,
+        term,
+        memory,
+        credentials,
+    };
+    let mut ctrl = Control::start(ctrl, &binding.host_id, request, ignore_readiness).await?;
     pump_interactive_session(&mut bus, &session_id, &mut ctrl, true, false).await
 }
 
@@ -1253,26 +1217,17 @@ async fn run_node_exec(
     }
     let zstd = !pty && std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
     let session = open_session_to_run(cfg, binding, ignore_readiness).await;
-    let (mut bus, session_id, mut ctrl) = or_say_left_out(session, secrets.as_ref())?;
+    let (mut bus, session_id, ctrl) = or_say_left_out(session, secrets.as_ref())?;
     let credentials = deliver(secrets, &mut bus).await?;
-    let op_id = random_digest()?;
-    let size = pty.then(terminal_dimensions).transpose()?;
-    write_frame(
-        &mut ctrl,
-        &NodeFrame::Start {
-            id: op_id.as_str().to_owned(),
-            request: NodeRequest::Run {
-                argv,
-                pty: size,
-                term,
-                zstd,
-                memory,
-                credentials,
-            },
-            ignore_readiness,
-        },
-    )
-    .await?;
+    let request = NodeRequest::Run {
+        argv,
+        pty: pty.then(terminal_dimensions).transpose()?,
+        term,
+        zstd,
+        memory,
+        credentials,
+    };
+    let mut ctrl = Control::start(ctrl, &binding.host_id, request, ignore_readiness).await?;
     pump_interactive_session(&mut bus, &session_id, &mut ctrl, pty, zstd).await
 }
 
@@ -1293,6 +1248,25 @@ fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> AbortOnDropHandle<()> 
     }))
 }
 
+/// Open the streams of a process: its input, its output and, without a terminal, its errors.
+async fn open_process_streams(
+    bus: &mut KleyadBus,
+    session_id: &str,
+    pty: bool,
+) -> Result<(UnixStream, UnixStream, Option<UnixStream>)> {
+    let input = Some(StreamRole::Input.as_u8());
+    let opened = bus.open_and_claim_stream(session_id, StreamDirection::Uni, input);
+    let (_, _, input) = opened.await?;
+    let output = StreamRole::Output.as_u8();
+    let output = bus.accept_uni_stream(session_id, output).await?;
+    if pty {
+        return Ok((input, output, None));
+    }
+    let errors = StreamRole::Stderr.as_u8();
+    let errors = bus.accept_uni_stream(session_id, errors).await?;
+    Ok((input, output, Some(errors)))
+}
+
 /// Connect the streams of a process on the Node with those of `kleya` until it ends.
 ///
 /// The terminal becomes raw only once the process runs. While `kleya` waits for the Node, Ctrl-C
@@ -1300,27 +1274,14 @@ fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> AbortOnDropHandle<()> 
 async fn pump_interactive_session(
     bus: &mut KleyadBus,
     session_id: &str,
-    ctrl: &mut UnixStream,
+    ctrl: &mut Control,
     pty: bool,
     zstd: bool,
 ) -> Result<SessionEnd> {
-    let (_, _, input_raw) = bus
-        .open_and_claim_stream(
-            session_id,
-            StreamDirection::Uni,
-            Some(StreamRole::Input.as_u8()),
-        )
-        .await?;
-    let out_raw = bus
-        .accept_uni_stream(session_id, StreamRole::Output.as_u8())
-        .await?;
-    let err_raw = if pty {
-        None
-    } else {
-        Some(
-            bus.accept_uni_stream(session_id, StreamRole::Stderr.as_u8())
-                .await?,
-        )
+    let opening = open_process_streams(bus, session_id, pty);
+    let (input_raw, out_raw, err_raw) = match ctrl.beside(opening).await {
+        Ok(streams) => streams,
+        Err(error) => return ctrl.end_without_output(error),
     };
 
     let killed = pty.then(told_to_end).transpose()?;
@@ -1345,12 +1306,13 @@ async fn pump_interactive_session(
     let work = async {
         let end = follow_process(ctrl, resized).await;
         drop(stdin_task);
-        let end = end.inspect(|end| unsaid.hold(*end));
-        finish_output(copying, &ended, end).await
+        let end = end?;
+        unsaid.hold(end);
+        Ok::<_, Error>(finish_output(copying, &ended, end).await)
     };
     let end = tokio::select! {
         biased;
-        end = work => end,
+        end = work => end?,
         // Returned like the status of a process, so that the terminal is restored on the way.
         status = killed => return Ok(SessionEnd::new(status, None)),
     };
@@ -1374,9 +1336,7 @@ fn told_to_end() -> Result<impl Future<Output = i32>> {
 }
 
 /// Wait for the end of a remote process, and pass on each new size of the terminal until then.
-async fn follow_process(ctrl: &mut UnixStream, mut resized: Option<Signal>) -> Result<SessionEnd> {
-    // A new size drops the read below, which may have taken a part of a frame.
-    let mut frames = FrameReader::default();
+async fn follow_process(ctrl: &mut Control, mut resized: Option<Signal>) -> Result<SessionEnd> {
     loop {
         tokio::select! {
             biased;
@@ -1387,16 +1347,13 @@ async fn follow_process(ctrl: &mut UnixStream, mut resized: Option<Signal>) -> R
                 }
             } => {
                 if let Ok(size) = terminal_dimensions() {
-                    let _ = write_frame(ctrl, &NodeFrame::Resize { size }).await;
+                    ctrl.resize(size).await;
                 }
             }
-            frame = read_next_node_frame(&mut frames, ctrl) => match frame? {
-                NodeFrame::Finished { status, memory } => {
+            frame = ctrl.receive() => {
+                if let NodeFrame::Finished { status, memory } = frame? {
                     return Ok(SessionEnd::new(status, memory));
                 }
-                NodeFrame::Invalid { reason } => return Err(Error::ConfigInvalid { reason }),
-                NodeFrame::Failed { reason } => return Err(Error::Io(io::Error::other(reason))),
-                _ => {}
             }
         }
     }
@@ -1408,27 +1365,17 @@ async fn run_remote_terminal(
     argv: RemoteArgv,
     secrets: Option<ForRun<'_>>,
 ) -> Result<i32> {
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
+    let (mut bus, session_id, ctrl) = open_verified_node_session(cfg, binding).await?;
     let credentials = deliver(secrets, &mut bus).await?;
-    let op_id = random_digest()?;
-    write_frame(
-        &mut ctrl,
-        &NodeFrame::Start {
-            id: op_id.as_str().to_owned(),
-            request: NodeRequest::Terminal { argv, credentials },
-            ignore_readiness: false,
-        },
-    )
-    .await?;
-    let reply = read_node_frame(&mut ctrl).await?;
+    let request = NodeRequest::Terminal { argv, credentials };
+    let mut ctrl = Control::start(ctrl, &binding.host_id, request, false).await?;
+    let reply = ctrl.receive().await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Created { reference } => {
             output::line(&reference)?;
             Ok(0)
         }
-        NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
-        NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
         other => Err(Error::Io(io::Error::other(format!(
             "unexpected terminal response: {}",
             other.kind()
@@ -1654,32 +1601,15 @@ async fn download_file(
     let resume_sum = part_state
         .as_ref()
         .and_then(|(_, _, p)| p.as_ref().map(|(_, s)| s.clone()));
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
-    let op_id = random_digest()?;
-    write_frame(
-        &mut ctrl,
-        &NodeFrame::Start {
-            id: op_id.as_str().to_owned(),
-            request: NodeRequest::Fetch {
-                path: remote.to_owned(),
-                resume: resume_sum,
-                zstd,
-            },
-            ignore_readiness: false,
-        },
-    )
-    .await?;
-
-    let (mode, offset) = match read_node_frame(&mut ctrl).await? {
+    let (mut bus, session_id, ctrl) = open_verified_node_session(cfg, binding).await?;
+    let request = NodeRequest::Fetch {
+        path: remote.to_owned(),
+        resume: resume_sum,
+        zstd,
+    };
+    let mut ctrl = Control::start(ctrl, &binding.host_id, request, false).await?;
+    let (mode, offset) = match ctrl.receive().await? {
         NodeFrame::File { mode, offset, .. } => (mode, offset),
-        NodeFrame::Invalid { reason } => {
-            let _ = bus.close_session(&session_id).await;
-            return Err(Error::ConfigInvalid { reason });
-        }
-        NodeFrame::Failed { reason } => {
-            let _ = bus.close_session(&session_id).await;
-            return Err(Error::Io(io::Error::other(reason)));
-        }
         other => {
             let _ = bus.close_session(&session_id).await;
             return Err(Error::Io(io::Error::other(format!(
@@ -1689,9 +1619,8 @@ async fn download_file(
         }
     };
 
-    let raw_stream = bus
-        .accept_uni_stream(&session_id, StreamRole::Fetch.as_u8())
-        .await?;
+    let opening = bus.accept_uni_stream(&session_id, StreamRole::Fetch.as_u8());
+    let raw_stream = ctrl.beside(opening).await?;
     let mut reader = zstd_reader(raw_stream, zstd);
 
     let (mut staged_tmp, mut sink_file, mut hasher, mut total) =
@@ -1714,17 +1643,20 @@ async fn download_file(
             (Some(t), f, blake3::Hasher::new(), 0u64)
         };
 
-    let mut buf = vec![0u8; COPY_BUF_BYTES];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    let receiving = async {
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            sink_file.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            total += n as u64;
+            give_way().await;
         }
-        sink_file.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        total += n as u64;
-        give_way().await;
-    }
+    };
+    ctrl.beside(receiving).await?;
     // This can take long. An interrupt ends the wait for it and leaves the destination alone.
     let synced = tokio::task::spawn_blocking(move || sink_file.sync_all()).await;
     synced.map_err(io::Error::other)??;
@@ -1733,11 +1665,11 @@ async fn download_file(
         blake3: hasher.finalize().to_hex().to_string(),
     };
 
-    let NodeFrame::Sent { sum: expected } = read_node_frame(&mut ctrl).await? else {
+    let NodeFrame::Sent { sum: expected } = ctrl.receive().await? else {
         let _ = bus.close_session(&session_id).await;
         return Err(Error::Io(io::Error::other("missing Sent frame from node")));
     };
-    let last = read_node_frame(&mut ctrl).await;
+    let last = ctrl.receive().await;
     let _ = bus.close_session(&session_id).await;
     if let Some(e) = last.err().filter(is_invalid_reply) {
         return Err(e);
@@ -1804,34 +1736,17 @@ async fn upload_file(
 ) -> Result<i32> {
     let (mut file, name, mode) = open_upload_source(source)?;
 
-    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding).await?;
-    let op_id = random_digest()?;
-    write_frame(
-        &mut ctrl,
-        &NodeFrame::Start {
-            id: op_id.as_str().to_owned(),
-            request: NodeRequest::Store {
-                path: remote.to_owned(),
-                name,
-                mode,
-                force,
-                zstd,
-            },
-            ignore_readiness: false,
-        },
-    )
-    .await?;
-
-    match read_node_frame(&mut ctrl).await? {
+    let (mut bus, session_id, ctrl) = open_verified_node_session(cfg, binding).await?;
+    let request = NodeRequest::Store {
+        path: remote.to_owned(),
+        name,
+        mode,
+        force,
+        zstd,
+    };
+    let mut ctrl = Control::start(ctrl, &binding.host_id, request, false).await?;
+    match ctrl.receive().await? {
         NodeFrame::File { offset: 0, .. } => {}
-        NodeFrame::Invalid { reason } => {
-            let _ = bus.close_session(&session_id).await;
-            return Err(Error::ConfigInvalid { reason });
-        }
-        NodeFrame::Failed { reason } => {
-            let _ = bus.close_session(&session_id).await;
-            return Err(Error::Io(io::Error::other(reason)));
-        }
         other => {
             let _ = bus.close_session(&session_id).await;
             return Err(Error::Io(io::Error::other(format!(
@@ -1841,34 +1756,33 @@ async fn upload_file(
         }
     }
 
-    let (_, _, raw_stream) = bus
-        .open_and_claim_stream(
-            &session_id,
-            StreamDirection::Uni,
-            Some(StreamRole::Store.as_u8()),
-        )
-        .await?;
-    let mut writer = zstd_writer(raw_stream, zstd);
-    let mut hasher = blake3::Hasher::new();
-    let mut total = 0u64;
-    let mut buf = vec![0u8; COPY_BUF_BYTES];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let sending = async {
+        let role = Some(StreamRole::Store.as_u8());
+        let opened = bus.open_and_claim_stream(&session_id, StreamDirection::Uni, role);
+        let (_, _, raw_stream) = opened.await?;
+        let mut writer = zstd_writer(raw_stream, zstd);
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0u64;
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).await?;
+            hasher.update(&buf[..n]);
+            total += n as u64;
+            give_way().await;
         }
-        writer.write_all(&buf[..n]).await?;
-        hasher.update(&buf[..n]);
-        total += n as u64;
-        give_way().await;
-    }
-    writer.shutdown().await?;
-    let sum = Sum {
-        size: total,
-        blake3: hasher.finalize().to_hex().to_string(),
+        writer.shutdown().await?;
+        Ok(Sum {
+            size: total,
+            blake3: hasher.finalize().to_hex().to_string(),
+        })
     };
-    write_frame(&mut ctrl, &NodeFrame::Sent { sum: sum.clone() }).await?;
-    let reply = read_node_frame(&mut ctrl).await?;
+    let sum = ctrl.beside(sending).await?;
+    ctrl.send(&NodeFrame::Sent { sum: sum.clone() }).await?;
+    let reply = ctrl.receive().await?;
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Finished { status: 0, .. } => {
@@ -1878,8 +1792,6 @@ async fn upload_file(
             ))?;
             Ok(0)
         }
-        NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
-        NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
         other => Err(Error::Io(io::Error::other(format!(
             "unexpected upload completion frame: {}",
             other.kind()
@@ -1893,7 +1805,7 @@ pub(crate) async fn read_node_frame(ctrl: &mut UnixStream) -> Result<NodeFrame> 
 }
 
 /// The same for a read that may be dropped before its end and is then repeated with `frames`.
-async fn read_next_node_frame(
+pub(crate) async fn read_next_node_frame(
     frames: &mut FrameReader,
     ctrl: &mut UnixStream,
 ) -> Result<NodeFrame> {
@@ -2079,7 +1991,7 @@ fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
     }
 }
 
-fn random_digest() -> Result<Blake3Digest> {
+pub(crate) fn random_digest() -> Result<Blake3Digest> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -2202,7 +2114,8 @@ mod tests {
         let length = u32::try_from(json.len()).unwrap().to_be_bytes();
         let sent = [&length[..], &json].concat();
         for cut in 1..sent.len() {
-            let (mut ctrl, mut node) = UnixStream::pair().unwrap();
+            let (ctrl, mut node) = UnixStream::pair().unwrap();
+            let mut ctrl = Control::new(ctrl, "box-1", true);
             let resized = signal(kind).unwrap();
             let mut seen = signal(kind).unwrap();
             let follow = follow_process(&mut ctrl, Some(resized));
@@ -2245,7 +2158,7 @@ mod tests {
             }
         });
         let started = tokio::time::Instant::now();
-        let end = finish_output(copying, &ended, Ok(SessionEnd::new(0, None))).await;
+        let end = finish_output(copying, &ended, SessionEnd::new(0, None)).await;
         assert_eq!(end.unwrap().status, 0);
         // Not before the reader has taken all but the last piece.
         assert!(started.elapsed() > 20 * STREAM_DRAIN_TIMEOUT);
@@ -2265,7 +2178,7 @@ mod tests {
             tokio::time::sleep(3 * STREAM_DRAIN_TIMEOUT).await;
             assert!(!copying.is_finished());
             let started = tokio::time::Instant::now();
-            let end = Ok(SessionEnd::new(status, None));
+            let end = SessionEnd::new(status, None);
             let outcome = finish_output(copying, &ended, end).await;
             assert_eq!(started.elapsed(), STREAM_DRAIN_TIMEOUT);
             let outcome = outcome.map_or_else(|e| code_for(&e), |end| end.status);

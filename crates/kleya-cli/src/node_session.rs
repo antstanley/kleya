@@ -266,7 +266,7 @@ async fn ask_readiness(ctrl: &mut UnixStream) -> Result<Option<NotReady>> {
 
 /// Whether the other end closed the session, as a Node does that refuses a revision. An answer
 /// that comes late or is not understood is no refusal.
-fn is_hang_up(error: &Error) -> bool {
+pub(crate) fn is_hang_up(error: &Error) -> bool {
     use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
     matches!(error, Error::Io(e)
         if matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof))

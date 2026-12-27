@@ -659,7 +659,7 @@ async fn hint_if_slow<T>(answer: impl Future<Output = T>, hints: bool, hint: imp
 }
 
 /// How the operator names the Node `host_id`.
-fn name_of_node(host_id: &str) -> String {
+pub(crate) fn name_of_node(host_id: &str) -> String {
     let store = BindingStore::open_default();
     let name = store.and_then(|store| store.name_of(host_id));
     name.ok().flatten().unwrap_or_else(|| host_id.to_owned())
