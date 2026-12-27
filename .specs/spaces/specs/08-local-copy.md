@@ -250,6 +250,8 @@ A grant for a copy is always limited to workspaces. `--shared-write` is refused,
 
 The daemon treats what the local store has as on a mount: it uploads the edits to quarantine and gives the workspace up. It runs no pass before that. Edits that no pass had seen are only in the directory, which stays at its path. The [end](#the-end) keeps each file there that is not as the store has noted it.
 
+The store then shows the files of the new holder. A pass would take the old ones on the disk for edits, and replace newer content by them. So passes change nothing in a workspace without a lease, and attaching the workspace again is refused with `Validation`, also with `--takeover`, before a lease is asked for. The copy has to be unmounted first.
+
 `kleya space quarantine list` and `delete` work. `restore` into a workspace that is a copy is refused with exit `2`: it would have to put files in the place of those that a program may be writing. It runs on a host with a mount.
 
 ---

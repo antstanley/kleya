@@ -57,7 +57,7 @@ async fn copying_in_waits_for_a_bucket_that_does_not_answer() {
         SpaceIpcResponse::Unmounted { .. }
     ));
 
-    let copied = Copied::idle(&lab, &["agent-1"]).await;
+    let copied = Copied::idle(&lab, &["agent-1", "agent-2"]).await;
     assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
     copied.host.line.before_each(|_| async { Act::Fail });
     let daemon = Arc::clone(copied.host.daemon().daemon());
@@ -67,6 +67,19 @@ async fn copying_in_waits_for_a_bucket_that_does_not_answer() {
     }
     assert_eq!(copied.copy().await.state, LocalCopyState::Copying);
     assert!(!copied.file("agent-1").exists());
+
+    // Only the content is still missing. The same command again goes on waiting for it, and so
+    // does one for a further workspace.
+    copied.host.line.before_each(|request| async move {
+        if request.key.contains("packlets/") {
+            return Act::Fail;
+        }
+        Act::Go
+    });
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    assert_eq!(copied.mount("agent-2").await, SpaceIpcResponse::Ok);
+    let both = BTreeSet::from([name("agent-1"), name("agent-2")]);
+    assert_eq!(copied.copy().await.copying, both);
     copied.host.line.clear();
     copying.await.unwrap();
     copied.copy_in().await;

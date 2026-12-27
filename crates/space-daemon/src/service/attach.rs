@@ -783,6 +783,7 @@ impl SpaceDaemon {
                 ),
             });
         }
+        attached.check_no_old_files(workspace)?;
         let mode = mode.unwrap_or(LeaseMode::Strict);
         let asked = self.options.clock.moment();
         let lease = self.take_lease(attached, workspace, mode, takeover).await?;

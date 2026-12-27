@@ -172,3 +172,89 @@ async fn a_daemon_that_ends_without_a_bucket_keeps_the_edits_in_its_store() {
     assert_eq!(fs::read(copied.file("agent-1/b.txt")).unwrap(), b"two");
     copied.stop().await;
 }
+
+/// What the daemon does with a workspace that another host has taken is the same as on a mount.
+/// Edits that no pass has seen are on the disk only, and stay there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_deletes_no_edit_that_no_pass_has_seen() {
+    let lab = Lab::new(0x99).await;
+    let copied = Copied::ready(&lab).await;
+    copied.write_edits();
+    copied.tend().await;
+    copied.write("agent-1/a.txt", b"unseen");
+
+    let other = lab.host().await;
+    other.hold(true).await;
+    lab.clock.advance(60);
+    copied.host.heartbeat().await;
+    let _ = copied.tend().await;
+    assert_eq!(fs::read(copied.file("agent-1/a.txt")).unwrap(), b"unseen");
+    error_of(copied.flush("agent-1").await, SpaceIpcErrorCode::Fenced);
+    assert_eq!(committed(&lab).await, Files::new());
+
+    let said = io_error(copied.end(true, false, false).await);
+    assert!(said.contains(".kleya/ended/ws/agent-1/a.txt"), "{said}");
+    let kept = copied.path().join(".kleya/ended/ws/agent-1/a.txt");
+    assert_eq!(fs::read(&kept).unwrap(), b"unseen");
+    assert_eq!(copied.copy().await.state, LocalCopyState::Kept);
+    is_retained(&copied.end(true, false, true).await);
+    assert!(!copied.path().exists());
+    copied.stop().await;
+    other.stop().await;
+}
+
+/// The store then shows the files of the other host, and the disk still has the old ones. A pass
+/// would take those for edits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_that_was_taken_is_not_attached_over_its_old_files() {
+    let lab = Lab::new(0x9a).await;
+    let copied = Copied::ready(&lab).await;
+    copied.write_edits();
+    assert_eq!(copied.flush("agent-1").await, SpaceIpcResponse::Ok);
+
+    let other = lab.host().await;
+    other.hold(true).await;
+    other.write("agent-1/a.txt", b"newer").await;
+    other.flush().await.unwrap();
+    lab.clock.advance(60);
+    copied.host.heartbeat().await;
+    for takeover in [true, false] {
+        let again = copied.host.attach(&lab.ws, takeover).await;
+        let said = error_of(again, SpaceIpcErrorCode::Invalid);
+        assert!(said.contains("unmount"), "{said}");
+    }
+    error_of(copied.mount("agent-1").await, SpaceIpcErrorCode::Invalid);
+    copied.tend().await;
+    copied.flush("agent-1").await;
+    // The other host has the workspace and its files as before.
+    let wanted = files(&[("a.txt", b"newer"), EDITS[1]]);
+    assert_eq!(committed(&lab).await, wanted);
+    other.write("agent-1/b.txt", b"later").await;
+    other.flush().await.unwrap();
+    assert_eq!(fs::read(copied.file("agent-1/a.txt")).unwrap(), b"one");
+
+    is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
+    other.stop().await;
+}
+
+/// What is copied in was planned from the files that this host had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_that_was_taken_while_it_waits_is_not_attached_again() {
+    let lab = Lab::new(0x9b).await;
+    let copied = Copied::idle(&lab, &["agent-1"]).await;
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    let other = lab.host().await;
+    other.hold(true).await;
+    other.write("agent-1/a.txt", b"newer").await;
+    other.flush().await.unwrap();
+    lab.clock.advance(60);
+    copied.host.heartbeat().await;
+    let again = copied.host.attach(&lab.ws, true).await;
+    let said = error_of(again, SpaceIpcErrorCode::Invalid);
+    assert!(said.contains("unmount"), "{said}");
+    assert_eq!(committed(&lab).await, files(&[("a.txt", b"newer")]));
+    is_retained(&copied.end(true, false, true).await);
+    copied.stop().await;
+    other.stop().await;
+}

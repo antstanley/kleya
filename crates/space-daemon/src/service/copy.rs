@@ -94,19 +94,33 @@ impl AttachedSpace {
         self.mounted_at().or(copied_to)
     }
 
+    /// Fail if the disk has files of `workspace`, for which this host has no lease, or is about to
+    /// get them. Another host has taken it, or they could not be deleted.
+    ///
+    /// The store is about to get the files of the last holder. A pass would take the old ones on
+    /// the disk for edits, and replace newer content by them.
+    pub(super) fn check_no_old_files(&self, workspace: &WorkspaceName) -> Result<()> {
+        let tree = DiskTree::Workspace(workspace.clone());
+        let copy = self.copy.as_ref();
+        let is_copying = copy.is_some_and(|copy| copy.is_copying(workspace));
+        if !is_copying && !self.vfs.disk_trees()?.contains_key(&tree) {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "the local copy still has files of workspace '{workspace}' from before; unmount the \
+             Space first"
+        )))
+    }
+
     /// Fail unless the files of `workspace` can be copied in and brought back.
     fn check_may_copy(&self, workspace: &WorkspaceName) -> Result<()> {
         let store = self.local.store();
-        if self.copy.as_ref().is_some_and(|copy| copy.has(workspace)) {
+        // One that is being copied in is there as soon as it does not wait any more.
+        let copy = self.copy.as_ref();
+        if copy.is_some_and(|copy| copy.is_copying(workspace) || copy.has(workspace)) {
             return Ok(());
         }
-        let tree = DiskTree::Workspace(workspace.clone());
-        if self.vfs.disk_trees()?.contains_key(&tree) {
-            return Err(refused(format!(
-                "the local copy still has files of workspace '{workspace}' from before; unmount \
-                 the Space first"
-            )));
-        }
+        self.check_no_old_files(workspace)?;
         if Unrestored::read(store, workspace)? == Some(Unrestored::All) {
             return Err(refused(format!(
                 "workspace '{workspace}' comes with branches and commits of another host, which a \
