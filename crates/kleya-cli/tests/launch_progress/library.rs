@@ -59,6 +59,7 @@ struct Desk {
     script: Arc<Mutex<Script>>,
     job: String,
     machine: String,
+    _serving: AbortOnDrop,
 }
 
 struct Ended {
@@ -89,11 +90,17 @@ impl Desk {
             fs::write(&path, text).unwrap();
             path.to_str().unwrap().to_owned()
         };
+        let script = Arc::new(Mutex::new(script));
+        // Once for all launches of a test: a listener that ends removes the socket at its path,
+        // also if that is already the one of its successor.
+        let stdout = host.tmp.path().join("stdout");
+        let serving = serve(&host, Arc::clone(&script), stdout);
         Self {
             job: write("job.json", r#"{"version":1,"commands":[["true"]]}"#),
             machine: write("machine.json", r#"{"version":1,"env":{"A":"b"}}"#),
             host,
-            script: Arc::new(Mutex::new(script)),
+            script,
+            _serving: AbortOnDrop(tokio::spawn(serving)),
         }
     }
 
@@ -142,11 +149,6 @@ impl Desk {
         let mut command: Command = self.host.command(&args);
         command.stdout(fs::File::create(&stdout).unwrap());
         command.stderr(fs::File::create(&stderr).unwrap());
-        let _serving = AbortOnDrop(tokio::spawn(serve(
-            &self.host,
-            Arc::clone(&self.script),
-            stdout.clone(),
-        )));
         let mut child = command.spawn().unwrap();
         let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
         let (began, mut is_told) = (Instant::now(), false);
@@ -165,10 +167,6 @@ impl Desk {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        // The next launch of a test binds the sockets again.
-        for socket in [KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME] {
-            let _ = fs::remove_file(self.host.run_dir.join(socket));
-        }
         let shown = fs::read_to_string(&stderr).unwrap();
         assert_safe(&shown);
         Ended {
