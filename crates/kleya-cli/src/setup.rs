@@ -2,6 +2,7 @@
 //! account of the operator, ask, and do it. `cli/specs/01-command-tree.md` specifies the steps.
 
 use crate::{
+    caller::{self, Kleya},
     clap_args::{Cli, SetupArgs, TeardownArgs},
     config_loader::shown_file,
     dispatch::{ask_person, Answer},
@@ -159,7 +160,7 @@ pub async fn run(
     }
     let _ = client.shutdown().await;
     if let (Err(_), SetupResult::Failed | SetupResult::Cancelled) = (&ended, report.result) {
-        output::hint(way_on(&asked, cli, &report));
+        output::hint(way_on(&asked, &report));
         // The next plan does not have what is gone, so nothing later could name the way back.
         if direction == SetupDirection::Teardown && may_be_gone(&report) {
             for line in &report.plan.next {
@@ -501,7 +502,7 @@ fn done_steps(report: &SetupReport) -> usize {
 }
 
 /// What is there after a step that did not end well, and the command that goes on.
-fn way_on(asked: &Asked, cli: &Cli, report: &SetupReport) -> String {
+fn way_on(asked: &Asked, report: &SetupReport) -> String {
     let done = done_steps(report);
     let all = report.outcomes.len();
     let what = match report.direction {
@@ -510,29 +511,18 @@ fn way_on(asked: &Asked, cli: &Cli, report: &SetupReport) -> String {
     };
     format!(
         "{done} of {what}. To plan again from what exists and go on, run: {}",
-        repeated(asked, cli)
+        repeated(asked)
     )
 }
 
 /// This command once more, for a shell.
-fn repeated(asked: &Asked, cli: &Cli) -> String {
-    let mut words = vec!["kleya".to_owned()];
-    let mut add = |flag: &str, value: Option<&String>| {
-        if let Some(value) = value {
-            // Otherwise the value would be taken for another option.
-            let joint = if value.starts_with('-') { '=' } else { ' ' };
-            words.push(format!("{flag}{joint}{}", shell_word(value)));
-        }
-    };
-    add("--config", cli.config.as_ref());
-    add("--profile", cli.profile.as_ref());
-    add("--region", cli.region.as_ref());
+fn repeated(asked: &Asked) -> String {
+    let mut words = vec![Kleya.to_string()];
     let command = format!("node provider {}", verb(asked.spec.direction));
     words.extend([command, shell_word(asked.provider.as_str())]);
     let account = asked.account.clone().map(|id| ("--account", Some(id)));
     for (flag, value) in asked.options.iter().cloned().chain(account) {
-        words.push(flag.to_owned());
-        words.extend(value.as_deref().map(shell_word));
+        words.push(value.map_or_else(|| flag.to_owned(), |value| caller::option(flag, &value)));
     }
     for (flag, given) in [("--yes", asked.yes), ("--json", asked.json)] {
         if given {

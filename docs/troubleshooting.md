@@ -449,6 +449,8 @@ The first message ends with the reason that `kleya-spaced` itself has given, for
 
 The second one says `kleya-spaced is already running` if another `kleya-spaced` still has the Space but does not answer. Usually it is about to end after an unmount, and `kleya` has waited for it for five seconds. Repeat the command. If the message stays, look for the process with `pgrep -fl kleya-spaced`.
 
+If the unmount itself is still storing edits, `kleya` waits for up to 30 seconds and then says `the unmount of space '...' that is under way did not end within 30s`. Repeat the command once the unmount has ended.
+
 ### `name each workspace that the node may change with --ws`
 
 `kleya space attach --node` exits `2` without `--ws` and `--shared-write`. Name each workspace, for example `--ws agent-1 --ws agent-2`, or give the Node [full access](spaces.md#what-a-node-may-change) with `--shared-write`. The message names the workspaces that the Node says it holds. Check that list before you use it.
@@ -473,7 +475,7 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 `kleya status` says this about a Space that has not heard from its bucket for five minutes or longer. Until that is over, edits stay on this host, and nothing arrives from other hosts. `kleya space status` can show `state=clean` meanwhile, because there is nothing to store.
 
-- **On your own machine**, the usual cause is a login that has expired. The error is then often no more than `dispatch failure`. With AWS IAM Identity Center, run `aws sso login` with the profile of the Space. `kleya-spaced` tries again by itself within a minute.
+- **On your own machine**, the usual cause is a login that has expired. The line then says `the AWS login has expired` and names the command that renews it, for example `aws sso login --sso-session corp`. `kleya-spaced` tries again by itself within a minute. `there are no AWS credentials` means that nobody has logged in, or that `kleya-spaced` was started without the `AWS_PROFILE` that you use. `the clock of this host is wrong` means that its time is too far from that of the bucket. Set the clock; no login helps.
 - **Otherwise** check the network, and whether the bucket and its access keys still exist.
 - **On a Node**, its network may be gone, or its credentials have expired. Run `kleya space attach <NAME> --node <HANDLE>` again, with the `--ws` or `--shared-write` that it had.
 - **If the error is not about the network or the login**, the bucket may be reached all the same. A host whose access is limited to workspaces is also named here if it cannot apply what another host has contributed. The error says why, for example a lock file that Git has left, or `large objects are still being fetched`, which ends by itself.

@@ -2,6 +2,7 @@
 
 use crate::{
     bindings::BindingStore,
+    caller::Kleya,
     node::refuse_unmanaged,
     output,
     plugin::{Listed, NodeProviderClient},
@@ -235,7 +236,7 @@ pub(crate) fn some_of(nodes: &[ProviderNode], show: impl Fn(&ProviderNode) -> St
     let rest = if more == 0 {
         String::new()
     } else {
-        format!(" and {more} more in `kleya list`")
+        format!(" and {more} more in `{Kleya} list`")
     };
     format!("{}{rest}", shown.join(", "))
 }

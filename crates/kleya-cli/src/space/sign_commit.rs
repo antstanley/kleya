@@ -4,7 +4,7 @@
 //! itself, and [`with_shim_command`] adds the name of this command.
 
 use super::{
-    map_space_ipc_error, parse_space_name, parse_ws_name, read_bounded_file, send_local_space_ipc,
+    ask_local_space, map_space_ipc_error, parse_space_name, parse_ws_name, read_bounded_file,
 };
 use crate::{clap_args::SignCommitArgs, output};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -21,6 +21,7 @@ use std::{
     process::Stdio,
 };
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 /// Option with which Git begins every call of its signing program.
 const OPERATION_OPTION: &str = "-Y";
@@ -51,9 +52,9 @@ pub(super) fn program() -> Result<String> {
 }
 
 /// Dispatch `kleya space sign-commit -Y <sign|verify|check-novalidate|find-principals>`.
-pub(super) async fn run(args: &SignCommitArgs) -> Result<i32> {
+pub(super) async fn run(args: &SignCommitArgs, cancel: &CancellationToken) -> Result<i32> {
     match args.operation.as_str() {
-        "sign" => sign(args).await,
+        "sign" => sign(args, cancel).await,
         "verify" | "check-novalidate" | "find-principals" => check(args).await,
         other => Err(Error::ConfigInvalid {
             reason: format!("unsupported ssh-keygen -Y operation '{other}'"),
@@ -78,7 +79,7 @@ fn refuse_option(is_given: bool, option: &str, operation: &str) -> Result<()> {
 }
 
 /// Sign the payload with the key that `kleya-spaced` has for the workspace, in its memory only.
-async fn sign(args: &SignCommitArgs) -> Result<i32> {
+async fn sign(args: &SignCommitArgs, cancel: &CancellationToken) -> Result<i32> {
     refuse_option(!args.options.is_empty(), "-O", "sign")?;
     refuse_option(args.revocation_file.is_some(), "-r", "sign")?;
     let space = args.space.as_deref();
@@ -97,7 +98,7 @@ async fn sign(args: &SignCommitArgs) -> Result<i32> {
         },
         payload_b64: B64.encode(&payload),
     };
-    match send_local_space_ipc(space.as_str(), &request).await? {
+    match ask_local_space(&space, &request, cancel).await? {
         SpaceIpcResponse::CommitSigned { sshsig_pem, .. } => {
             match signature_file {
                 Some(path) => fs::write(path, &sshsig_pem)?,
@@ -231,7 +232,8 @@ mod tests {
             ("verify -n git -U", "-U"),
             ("match-principals -n git", "match-principals"),
         ] {
-            let refused = run(&parsed(&format!("kleya -Y {call}")).unwrap()).await;
+            let args = parsed(&format!("kleya -Y {call}")).unwrap();
+            let refused = run(&args, &CancellationToken::new()).await;
             let refused = refused.unwrap_err();
             assert!(matches!(refused, Error::ConfigInvalid { .. }), "{call}");
             assert!(refused.to_string().contains(option), "{refused}");

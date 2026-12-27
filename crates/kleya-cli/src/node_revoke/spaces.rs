@@ -5,6 +5,7 @@
 
 use super::Limits;
 use crate::{
+    caller::Kleya,
     dispatch::{ask_within, Answer},
     envelope::{SpaceRevocation, SpaceRevocationOutcome as Outcome},
     output::{self, Results},
@@ -111,7 +112,9 @@ fn describe(node: &str, settled: &SpaceRevocation) -> Option<String> {
              to end it, run"
         ),
     };
-    Some(format!("{said}: kleya space revoke {space} --node {node}"))
+    Some(format!(
+        "{said}: {Kleya} space revoke {space} --node {node}"
+    ))
 }
 
 impl Offer<'_> {
@@ -128,7 +131,7 @@ impl Offer<'_> {
                 let node = &self.node.host_id;
                 output::hint(format_args!(
                     "the Spaces configured on this host cannot be listed: {err}; for each Space, \
-                     run: kleya space revoke <space> --node {node}"
+                     run: {Kleya} space revoke <space> --node {node}"
                 ));
                 report.spaces = None;
                 return report;

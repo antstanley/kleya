@@ -378,6 +378,60 @@ async fn an_interrupt_ends_the_wait_for_files_that_are_copied_in() {
     assert!(out.stderr.contains(says), "{out:?}");
 }
 
+/// An unmount can begin before the first question of a mount, and before its grant arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_during_an_unmount_waits_for_the_next_daemon() {
+    let bench = Bench::new().await;
+    // Each daemon has a key of its own.
+    let (old, next) = (bench.member().await, bench.member().await);
+    let machine = &bench.machine;
+    let spaces = CapabilityName::new("spaces").unwrap();
+    let path = capability_socket_path(&machine.path("run"), &spaces, "alpha").unwrap();
+    let listener = PrivateUnixListener::bind(path).unwrap();
+    let stopping = || SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: "io: kleya-spaced is stopping; repeat the command".into(),
+    };
+    let (mut asked, mut grants) = (0, Vec::new());
+    let daemon = async {
+        loop {
+            let mut stream = listener.accept().await;
+            let answer = match read_frame(&mut stream).await.unwrap() {
+                SpaceIpcRequest::UseStoreDir { .. } => {
+                    asked += 1;
+                    if asked <= 3 {
+                        stopping()
+                    } else {
+                        ready_place(machine)
+                    }
+                }
+                SpaceIpcRequest::EnrollInfo { .. } if grants.is_empty() => old.enroll_info(),
+                SpaceIpcRequest::EnrollInfo { .. } => next.enroll_info(),
+                SpaceIpcRequest::AttachGrant { grant, .. } => {
+                    grants.push(grant.member);
+                    if grants.len() == 1 {
+                        stopping()
+                    } else {
+                        SpaceIpcResponse::Ok
+                    }
+                }
+                _ => refused(),
+            };
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+    };
+    let mountpoint = machine.path("mount").display().to_string();
+    let args = ["mount", "alpha", "--mountpoint", &mountpoint];
+    let out = tokio::select! {
+        out = machine.run(&args) => out.exits(0),
+        () = daemon => unreachable!(),
+    };
+    assert_eq!((asked, grants), (4, vec![old.endpoint, next.endpoint]));
+    let waits = "space 'alpha' is being unmounted; waiting";
+    // Once for each step that had to wait.
+    assert_eq!(out.stderr.matches(waits).count(), 2, "{out:?}");
+}
+
 /// The user hears how to store a manifest, unless only `init` with the first keys could.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mount_without_a_manifest_says_so() {
@@ -470,6 +524,8 @@ pub struct FakeNode {
     pub statuses: Vec<BusResponse>,
     /// Whether it is no longer ready after its launch has once been told that it is.
     pub gets_busy: bool,
+    /// Its answers to the first requests that need a daemon which does not end.
+    pub ending: Vec<BusResponse>,
 }
 
 /// What a [`FakeNode`] was asked, in order, and what it was given.
@@ -487,6 +543,7 @@ impl FakeNode {
             started: CoreFrame::Ok,
             statuses: vec![status],
             gets_busy: false,
+            ending: Vec::new(),
         }
     }
 
@@ -496,6 +553,11 @@ impl FakeNode {
         request: SpaceIpcRequest,
         asked: &mut Asked,
     ) -> BusResponse {
+        let is_status = matches!(request, SpaceIpcRequest::Status { .. });
+        if !is_status && !self.ending.is_empty() {
+            asked.requests.push("ending");
+            return self.ending.remove(0);
+        }
         match request {
             SpaceIpcRequest::Status { .. } => {
                 asked.requests.push("status");
@@ -816,8 +878,6 @@ async fn a_launch_names_the_steps_after_the_last_one_that_was_done() {
         let (out, asked) = node.launch(&bench, &alice, &flags).await;
         let out = out.exits(if has_space { 8 } else { 74 });
         assert_eq!(asked.grants.len(), usize::from(has_space));
-        let config = bench.machine.path("config.toml");
-        let kleya = format!("  kleya --config {}", config.display());
         let lines = out.stderr.lines();
         let named: Vec<_> = lines.filter(|line| line.starts_with("  kleya")).collect();
         // The plugin says `box-2`, but the name that was made up is the one of this host.
@@ -825,9 +885,9 @@ async fn a_launch_names_the_steps_after_the_last_one_that_was_done() {
         let binding = bench.machine.bindings().resolve(name).unwrap();
         assert_eq!(binding.unwrap().host_id, "box-2");
         let expected = [
-            format!("{kleya} space attach alpha --node {name} --ws agent-1"),
-            format!("{kleya} node configure {name} {machine}"),
-            format!("{kleya} library attach {team} --node {name}"),
+            format!("  kleya space attach alpha --node {name} --ws agent-1"),
+            format!("  kleya node configure {name} {machine}"),
+            format!("  kleya library attach {team} --node {name}"),
         ];
         assert_eq!(named, expected[usize::from(has_space)..], "{out:?}");
     }

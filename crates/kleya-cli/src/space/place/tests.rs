@@ -2,12 +2,11 @@
 
 use super::*;
 
-fn setting(file: Option<&str>, needs_option: bool) -> Setting {
+fn setting(file: Option<&str>) -> Setting {
     Setting {
         dir: Some("/usb".into()),
         key: Some("spaces.store_dir".into()),
         file: file.map(PathBuf::from),
-        needs_option,
     }
 }
 
@@ -16,18 +15,13 @@ fn work() -> SpaceName {
 }
 
 #[test]
-fn a_message_names_the_setting_and_repeats_the_option() {
-    let set = setting(Some("/it's/config.toml"), true);
+fn a_message_names_the_setting_and_its_file() {
+    let set = setting(Some("/it's/config.toml"));
     assert_eq!(
         set.source(),
         r"(spaces.store_dir in '/it'\''s/config.toml')"
     );
-    assert_eq!(
-        set.command("store move work"),
-        r"kleya --config '/it'\''s/config.toml' space store move work"
-    );
-    let mut usual = setting(Some("/config.toml"), false);
-    assert_eq!(usual.command("gc work"), "kleya space gc work");
+    let mut usual = setting(Some("/config.toml"));
     usual.key = None;
     assert_eq!(usual.source(), "(no store_dir in '/config.toml')");
     usual.file = None;
@@ -38,7 +32,7 @@ fn a_message_names_the_setting_and_repeats_the_option() {
 #[test]
 fn a_difference_says_what_a_store_that_is_open_needs_first() {
     let places = ("/home/kleya/work", "/usb/work");
-    let set = setting(Some("/config.toml"), false);
+    let set = setting(Some("/config.toml"));
     let say = |open| difference(&work(), &set, places, open);
     let closed = say(None);
     assert!(closed.contains("\nto move it there:      kleya space store move work\n"));

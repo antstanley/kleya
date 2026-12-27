@@ -31,7 +31,7 @@ Validate local inputs (the Library, `RemoteMachine`, `RemoteJob`, `SpaceConfig`,
 
 Machine settings, `--library`, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node launch require authenticated Core enrollment over `kleya/core/1` and positive readiness reported by `kleya-noded` over `kleya/node/1`. Reject `--no-wait-bootstrap` with these options. Wait up to 900 seconds after `Running` for Core enrollment and Node readiness, then attach any requested Space via `kleyad`, apply `RemoteMachine`, attach the [Library](#library-of-a-launch), run `RemoteJob`, and open the interactive shell in that order, skipping omitted stages. Stopping on failure or cancellation leaves the Node running and preserves confirmed settings.
 
-`--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source and an [approval](11-credentials-and-sso.md#approval-in-advance), or asks once for both. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant or an approval ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
+`--preset NAME[=VARIABLE]` gives [secrets](11-credentials-and-sso.md#secrets-for-programs) to the job and to the shell. Before the provider is contacted, `kleya` checks that each has a source. Once the provider has settled backend and enrollment, and before anything is started, it checks that each has an [approval](11-credentials-and-sso.md#approval-in-advance), or asks once for all. So nobody is asked about a launch that is refused. A missing secret (`2`) or consent (`10`) therefore launches nothing. If a grant or an approval ends before the Node is ready, nothing is sent, the job or shell and everything after it is left out, and stderr names the commands that go on. The Node keeps running. With `--dry-run`, sources are checked, and nothing is asked or sent. Without a job and a shell, and with `--enrollment fingerprint`, no program would get the secrets, and `--preset` is refused (`2`).
 
 ---
 
@@ -90,6 +90,8 @@ stdout gets the result. `ready:` is printed as soon as the Node is ready, before
 | Waited until the Node was ready | `ready: id=<id> name=<name>`, and at the end `connect with: kleya connect <name>` unless `--connect` is given |
 | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 | `--enrollment fingerprint` | `running: id=<id> name=<name>`. The hints for the enrollment stay on stderr |
+
+The command after `connect with:` and those on stderr repeat the global options of the caller, as in [Terminal design guidelines](design-guidelines.md#interaction-and-adaptation): for example `kleya --region eu-west-1 connect dev`.
 
 `kleya` stops waiting when the budget is used up, or at once when `Ready` has `is_final`. Both are `CloudInitFailed` (8). The Node keeps running. stderr then shows the reason and what can be done:
 

@@ -325,7 +325,8 @@ async fn launch(script: Script, flags: &[&str]) -> Launched {
     launch_with(script, flags, &[]).await
 }
 
-/// Let the compute provider launch the Node `new`, and leave a file `called` when it is started.
+/// Let the compute provider launch the Node `new`, and leave a file `called` when it is started, and
+/// `launched` when it is to launch something.
 /// The shell command `meanwhile` runs before a launch is answered.
 fn provide_new_node(host: &Host, meanwhile: &str) {
     let node = json!({
@@ -341,7 +342,7 @@ while read -r line; do case "$line" in
 *'"kind":"describe-provider"'*) echo '{info}' ;;
 *'"kind":"enrollment-preflight"'*'"enrollment":"fingerprint"'*) echo '{fingerprint}' ;;
 *'"kind":"enrollment-preflight"'*) echo '{secret}' ;;
-*'"kind":"launch"'*) {meanwhile}
+*'"kind":"launch"'*) : > launched; {meanwhile}
 echo '{}' ;;
 *) echo '{}' ;;
 esac; done"#,
@@ -400,11 +401,11 @@ async fn launch_on(host: &Host, script: Script, flags: &[&str], env: &[(&str, &s
     let store = BindingStore::open_at(host.tmp.path().join("bindings")).unwrap();
     let binding = store.read_by_id("new-1").unwrap();
     let started = script.lock().unwrap().started.clone();
-    let stderr = String::from_utf8(done.stderr).unwrap();
+    let stderr = crate::own_config::without_config(&String::from_utf8(done.stderr).unwrap());
     assert_safe(&stderr);
     Launched {
         code: done.status.code(),
-        stdout: fs::read_to_string(&stdout).unwrap(),
+        stdout: crate::own_config::without_config(&fs::read_to_string(&stdout).unwrap()),
         stderr,
         state: binding.map(|binding| binding.state),
         started,
@@ -669,7 +670,7 @@ async fn exec_unready(flags: &[&str]) -> (Option<i32>, String, Vec<bool>) {
     tokio::time::timeout(SOON, ended).await.unwrap();
     let done = child.wait_with_output().await.unwrap();
     let started = script.lock().unwrap().started.clone();
-    let stderr = String::from_utf8(done.stderr).unwrap();
+    let stderr = crate::own_config::without_config(&String::from_utf8(done.stderr).unwrap());
     (done.status.code(), stderr, started)
 }
 
@@ -756,7 +757,7 @@ fn list_with(lost: usize, flags: &[&str]) -> (String, String) {
     let args = [&["--provider", "mock", "list"], flags].concat();
     let out = host.command(&args).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let text = |bytes| crate::own_config::without_config(&String::from_utf8(bytes).unwrap());
     (text(out.stdout), text(out.stderr))
 }
 
@@ -826,7 +827,7 @@ async fn list_after(delay: u64, answer: BusResponse) -> (Option<i32>, String, Du
     let child = tokio::process::Command::from(command).spawn().unwrap();
     let done = child.wait_with_output().await.unwrap();
     kleyad.await.unwrap();
-    let stderr = String::from_utf8(done.stderr).unwrap();
+    let stderr = crate::own_config::without_config(&String::from_utf8(done.stderr).unwrap());
     (done.status.code(), stderr, started.elapsed())
 }
 

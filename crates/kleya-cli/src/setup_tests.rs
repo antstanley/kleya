@@ -197,49 +197,38 @@ fn the_two_pins_have_to_agree() {
 
 #[test]
 fn the_command_is_repeated_as_a_shell_reads_it() {
-    let (cli, args) = parsed(&[
+    let (_, args) = parsed(&[
         "aws",
         "--backend=ec2",
+        "--backend=fargate",
         "--space=work",
         "--space=play",
         "--space-region=us-east-1",
         "--space-access=my-bucket/team/work",
-        "--profile=my admin's",
-        "--region=eu-west-1",
         "--account=111122223333",
         "--yes",
         "--json",
     ]);
-    let command = repeated(&args, &cli);
-    let expected = r"kleya --profile 'my admin'\''s' --region eu-west-1 node provider setup aws \
-        --backend ec2 --space work --space play --space-region us-east-1 \
-        --space-access my-bucket/team/work --account 111122223333 --yes --json";
-    let expected: Vec<_> = expected.split_whitespace().filter(|w| *w != r"\").collect();
-    assert_eq!(command, expected.join(" "));
-
-    let (cli, args) = parsed(&["aws", "--profile=-odd"]);
-    let command = repeated(&args, &cli);
-    assert_eq!(command, "kleya --profile=-odd node provider setup aws");
+    let expected = r"kleya node provider setup aws --backend ec2 --backend fargate \
+        --space work --space play --space-region us-east-1 --space-access my-bucket/team/work \
+        --account 111122223333 --yes --json";
+    let expected = expected.replace("\\\n        ", "");
+    assert_eq!(repeated(&args), expected);
 }
 
 #[test]
 fn a_teardown_is_repeated_with_what_it_deletes() {
     let bucket = "kleya-spaces-eu-west-1-0123456789ab";
     let option = format!("--delete-space-bucket={bucket}");
-    let (cli, asked) = parsed(&[
-        "aws",
-        &option,
-        "--delete-enrollment-key",
-        "--region=eu-west-1",
-    ]);
+    let (_, asked) = parsed(&["aws", &option, "--delete-enrollment-key"]);
     assert_eq!(asked.spec.direction, SetupDirection::Teardown);
     assert_eq!(asked.spec.delete_space_bucket.as_deref(), Some(bucket));
     assert!(asked.spec.delete_enrollment_key);
     let expected = format!(
-        "kleya --region eu-west-1 node provider teardown aws --delete-space-bucket {bucket} \
+        "kleya node provider teardown aws --delete-space-bucket {bucket} \
          --delete-enrollment-key"
     );
-    assert_eq!(repeated(&asked, &cli), expected);
+    assert_eq!(repeated(&asked), expected);
 }
 
 #[test]

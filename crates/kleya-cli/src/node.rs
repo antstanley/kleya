@@ -8,6 +8,7 @@ use crate::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
         resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
+    caller::Kleya,
     cap::map_core_error,
     clap_args::{
         Cli, ConnectArgs, EnrollmentArg, LaunchArgs, LeaseModeArg, ListArgs, Market, NodeCommand,
@@ -297,6 +298,14 @@ const fn market_name(market: MarketKind) -> &'static str {
     }
 }
 
+fn no_program_for_secrets() -> Error {
+    Error::ConfigInvalid {
+        reason: "--preset gives secrets to the job of --remote-job and the shell of --connect; \
+                 this launch starts neither"
+            .into(),
+    }
+}
+
 fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
     // `NodeLaunchSpec` says the same, but only after `kleyad`, the provider and the operator were
     // asked.
@@ -326,11 +335,7 @@ fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
     if !args.secrets.presets.is_empty() {
         let by_fingerprint = matches!(args.enrollment, Some(EnrollmentArg::Fingerprint));
         if by_fingerprint || !(args.connect || args.remote_job.is_some()) {
-            return Err(Error::ConfigInvalid {
-                reason: "--preset gives secrets to the job of --remote-job and the shell of \
-                         --connect; this launch starts neither"
-                    .into(),
-            });
+            return Err(no_program_for_secrets());
         }
     }
     if args.connect
@@ -399,16 +404,8 @@ async fn launch_and_set_up(
 
     let name = args.name.clone().unwrap_or_else(generate_node_name);
     node_names::refuse_known_here(&name)?;
-    // The sources and the consent come before anything that costs money.
     let named = secrets_named(&args.secrets.presets, args.space.as_deref(), cfg)?;
     let plan = named.as_ref().map(Named::plan).transpose()?;
-    let consented = match &plan {
-        Some(plan) if !args.dry_run => {
-            let node = (name.as_str(), enrollment);
-            Some(ask_for_launch(plan, args, node, cancel).await?)
-        }
-        _ => None,
-    };
     let nonce = random_digest()?;
 
     let release_artifacts = update::first_boot::release_artifacts(&provider, &pcfg, LOCAL_REVISION);
@@ -432,6 +429,18 @@ async fn launch_and_set_up(
     let settled = settled.map_err(|e| told_apart(e, &name, cancel))?;
     let enabled_capabilities = backend::capabilities(cfg, wanted.space, &settled.backend);
     let (enrollment, delivery_key) = (settled.enrollment, settled.delivery_key);
+    // The plugin can have chosen this mode, after which a launch only says how to enroll the Node.
+    if plan.is_some() && enrollment == Enrollment::Fingerprint {
+        return Err(no_program_for_secrets());
+    }
+    // Nobody is asked about a launch that is refused, but the consent comes before the costs.
+    let consented = match &plan {
+        Some(plan) if !args.dry_run => {
+            let node = (name.as_str(), enrollment);
+            Some(ask_for_launch(plan, args, node, cancel).await?)
+        }
+        _ => None,
+    };
 
     let waits = enrollment == Enrollment::Secret && !args.no_wait_bootstrap;
     let controller = launch_controller(cfg, args.dry_run, waits);
@@ -599,14 +608,17 @@ impl Started<'_> {
             "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
         );
         output::hint(format_args!(
-            "  kleya node enroll {} --fingerprint <64-HEX>",
+            "  {Kleya} node enroll {} --fingerprint <64-HEX>",
             self.handle
         ));
         shown
     }
 
     fn say_how_to_connect(&self) -> Result<()> {
-        output::line(format_args!("connect with: kleya connect {}", self.handle))
+        output::line(format_args!(
+            "connect with: {Kleya} connect {}",
+            self.handle
+        ))
     }
 }
 

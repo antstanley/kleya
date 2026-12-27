@@ -12,8 +12,7 @@ use space_core::{
     access::AccessReading,
     model::{IrohEndpointId, SpaceName, UndeliveredMember, UndeliveredReason},
 };
-use std::{io, time::Duration};
-use tokio::sync::oneshot;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// What a Space's store says about a Node.
@@ -58,7 +57,7 @@ pub(crate) async fn find_node(
     endpoint: IrohEndpointId,
     cancel: &CancellationToken,
 ) -> Result<NodeAccess> {
-    let mut owner = open_owner(cfg, space).await?;
+    let mut owner = Owner::open(cfg, space.as_str(), cancel).await?;
     let nodes = Nodes::load()?;
     let query = Query {
         with_members: true,
@@ -73,18 +72,6 @@ pub(crate) async fn find_node(
         nodes,
         endpoint,
     })))
-}
-
-/// Unlock the root key in a thread of its own. A key store can wait for its user, and the
-/// caller must be able to give up.
-async fn open_owner(cfg: &ParsedConfig, space: &SpaceName) -> Result<Owner> {
-    let (sender, opened) = oneshot::channel();
-    let (cfg, space) = (cfg.clone(), space.clone());
-    std::thread::spawn(move || {
-        let _ = sender.send(Owner::open(&cfg, space.as_str()));
-    });
-    let ended = |_| Error::Io(io::Error::other("the root key could not be unlocked"));
-    opened.await.map_err(ended)?
 }
 
 fn is_member(reading: &AccessReading, endpoint: &IrohEndpointId) -> Result<bool> {

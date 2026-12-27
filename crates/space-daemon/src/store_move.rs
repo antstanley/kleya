@@ -4,7 +4,7 @@
 //! What it does is in `local_store/transfer.rs`.
 
 use crate::{
-    local_store::{Progress, Stop},
+    local_store::{stopped, Progress, Stop},
     service::{error_response, SpaceDaemon},
 };
 use space_core::{
@@ -13,6 +13,7 @@ use space_core::{
     Result, SpaceError,
 };
 use std::{
+    convert::Infallible,
     io,
     path::PathBuf,
     sync::{
@@ -117,17 +118,34 @@ impl Move {
     }
 
     /// Do `work` to its end, and note the answer for whoever asks then.
+    ///
+    /// If the move is stopped while it still waits for its turn, as for an unmount, the answer
+    /// does not wait. `work` then comes to its end without doing anything.
     async fn carry_out(&self, work: impl std::future::Future<Output = Result<()>>) {
         let mut work = std::pin::pin!(work);
-        let worked = tokio::select! {
-            worked = &mut work => worked,
-            () = self.abandoned() => {
-                warn!("nobody waits for the move of the local store any more");
-                self.progress.stop(Stop::Cancelled);
-                work.await
-            }
+        let give_up = async {
+            self.abandoned().await;
+            warn!("nobody waits for the move of the local store any more");
+            self.progress.stop(Stop::Cancelled);
+            std::future::pending::<Infallible>().await
         };
-        let answer = match worked {
+        let worked = tokio::select! {
+            biased;
+            worked = &mut work => Some(worked),
+            () = self.progress.stopped_before_work() => None,
+            never = give_up => match never {},
+        };
+        let goes_on = worked.is_none();
+        let answer = self.answer_to(worked.unwrap_or_else(|| Err(stopped())));
+        self.ended.send_replace(Some(answer));
+        if goes_on {
+            let _ = work.await;
+        }
+    }
+
+    /// The answer after the work has ended with `worked`.
+    fn answer_to(&self, worked: Result<()>) -> SpaceIpcResponse {
+        match worked {
             Ok(()) => {
                 self.progress.show(StoreMoveState::Done);
                 self.progress.answer()
@@ -138,8 +156,7 @@ impl Move {
             }
             Err(_) if self.progress.stopped_by() == Some(Stop::Ending) => error_response(&ending()),
             Err(err) => error_response(&err),
-        };
-        self.ended.send_replace(Some(answer));
+        }
     }
 
     /// The answer to the end of the move, or `None` if that takes longer than a request may.
