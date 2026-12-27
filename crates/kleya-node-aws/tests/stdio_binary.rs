@@ -7,7 +7,7 @@ use node_core::{
     decode_rpc_line, encode_rpc_line, NodeKind, NodeProviderRequest, NodeProviderResponse,
     ProviderErrorCode, SpacesSupport, NODE_PROVIDER_PROTOCOL,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -110,9 +110,15 @@ async fn binary_speaks_node_provider_v1_on_stdio() {
 }
 
 /// The answers of the binary to these requests, without any credentials or network for AWS.
-async fn answers(requests: &[serde_json::Value]) -> Vec<NodeProviderResponse> {
+async fn answers(requests: &[Value]) -> Vec<NodeProviderResponse> {
+    exchange(requests, &[]).await
+}
+
+/// The answers of the binary, which has only `env` as its environment.
+async fn exchange(requests: &[Value], env: &[(&str, &str)]) -> Vec<NodeProviderResponse> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kleya-node-aws"))
         .env_clear()
+        .envs(env.iter().copied())
         // Without its environment a coverage build writes its data where it runs.
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -133,7 +139,7 @@ async fn answers(requests: &[serde_json::Value]) -> Vec<NodeProviderResponse> {
         .collect()
 }
 
-fn launch(backend: Option<&str>, config: &serde_json::Value) -> serde_json::Value {
+fn launch(backend: Option<&str>, config: &Value) -> Value {
     let mut spec = json!({
         "name": "devbox", "launch_nonce": "1".repeat(64), "controller": "2".repeat(64),
         "enrollment": "fingerprint", "enabled_capabilities": [], "release_artifacts": [],
@@ -149,7 +155,7 @@ fn launch(backend: Option<&str>, config: &serde_json::Value) -> serde_json::Valu
 async fn a_backend_that_is_not_built_is_refused_before_any_call() {
     for other in ["fargate", "microvm"] {
         let configured = json!({ "backend": other });
-        let preflight = |fields: serde_json::Value| {
+        let preflight = |fields: Value| {
             let mut request = json!({
                 "id": 1, "protocol": NODE_PROVIDER_PROTOCOL, "kind": "enrollment-preflight",
                 "provider_config": {},
@@ -217,18 +223,84 @@ async fn version_is_printed_without_reading_a_request() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
 }
 
+/// The answer of the binary to one request. A call to AWS cannot connect, so it is an error of
+/// the kind `provider`.
+async fn answer(mut request: Value) -> NodeProviderResponse {
+    let nowhere = json!({ "endpoint_url": "http://127.0.0.1:1" });
+    if request["kind"] == "launch" {
+        request["spec"]["provider_config"] = nowhere;
+    } else {
+        request["provider_config"] = nowhere;
+    }
+    request["id"] = 1.into();
+    request["protocol"] = NODE_PROVIDER_PROTOCOL.into();
+    let credentials = [
+        ("AWS_ACCESS_KEY_ID", "test"),
+        ("AWS_SECRET_ACCESS_KEY", "test"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+    ];
+    let mut answers = exchange(&[request], &credentials).await;
+    assert_eq!(answers.len(), 1);
+    answers.remove(0)
+}
+
+/// The code and message of a refusal.
+async fn refused(request: Value) -> (ProviderErrorCode, String) {
+    match answer(request).await {
+        NodeProviderResponse::Error { code, message, .. } => (code, message),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 /// Whoever ends the instance with that ID would otherwise end the Node with that name.
 #[tokio::test]
 async fn a_name_with_the_form_of_an_id_is_refused_before_any_call() {
-    for name in ["i-0123456789abcdef0", "i-dead"] {
+    for (name, refuses) in [
+        ("i-0123456789abcdef0", true),
+        ("i-dead", true),
+        // These look like none. The launch fails later.
+        ("i-", false),
+        ("i-devbox", false),
+        ("xi-dead", false),
+    ] {
         let mut request = launch(None, &json!({}));
         request["spec"]["name"] = name.into();
-        let [NodeProviderResponse::Error { code, message, .. }] = &answers(&[request]).await[..]
-        else {
-            panic!("{name} was not refused");
-        };
-        assert_eq!(*code, ProviderErrorCode::ConfigInvalid);
+        let (code, message) = refused(request).await;
         let told = format!("'{name}' has the form of the ID of a Node");
-        assert!(message.contains(&told), "{message}");
+        assert_eq!(message.contains(&told), refuses, "{message}");
+        assert!(!refuses || code == ProviderErrorCode::ConfigInvalid);
     }
+}
+
+/// `kleya` then looks for a Node of that name, also while AWS does not answer.
+#[tokio::test]
+async fn what_is_no_id_is_not_looked_up_as_one() {
+    for (handle, code) in [
+        ("devbox", ProviderErrorCode::ConfigInvalid),
+        ("dev*", ProviderErrorCode::ConfigInvalid),
+        ("My Box", ProviderErrorCode::ConfigInvalid),
+        ("i-", ProviderErrorCode::ConfigInvalid),
+        ("i-0123456789abcdef0", ProviderErrorCode::Provider),
+    ] {
+        let (got, message) = refused(json!({ "kind": "describe", "node_id": handle })).await;
+        assert_eq!(got, code, "{handle}: {message}");
+    }
+}
+
+/// A `kleya` from before the exact names asks for this after a failed lookup of an ID.
+#[tokio::test]
+async fn no_node_is_found_by_a_name_that_has_the_form_of_an_id() {
+    let named = |name: &str| json!({ "kind": "list", "name": name });
+    let NodeProviderResponse::Nodes { nodes, .. } = answer(named("i-0123456789abcdef0")).await
+    else {
+        panic!("there is nothing to ask AWS for");
+    };
+    assert_eq!(nodes, []);
+    // No instance has an ID this short, so an earlier Node keeps its name.
+    for name in ["devbox", "i-ada", "i-0123456"] {
+        let (code, message) = refused(named(name)).await;
+        assert_eq!(code, ProviderErrorCode::Provider, "{name}: {message}");
+    }
+    let shortest = answer(named("i-01234567")).await;
+    assert!(matches!(shortest, NodeProviderResponse::Nodes { nodes, .. } if nodes.is_empty()));
 }

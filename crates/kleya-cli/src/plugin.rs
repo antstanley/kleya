@@ -794,6 +794,25 @@ done
         Ok(())
     }
 
+    /// `kleya launch` would otherwise go on with a Node that it did not start.
+    #[tokio::test]
+    async fn an_answer_about_another_node_ends_the_wait() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let reply = r#"{"kind":"node","id":0,"node":{"provider":"mock","scope":"lab","node_id":"node-2","backend":"metal","node_kind":"bare-metal","state":"running","managed":true}}"#;
+        let body = format!("while read -r line; do echo '{reply}'; done");
+        let mock = write_mock_plugin(tmp.path(), "kleya-node-mock", &body);
+        let mut client = NodeProviderClient::spawn(PluginName::new("mock")?, &mock)?;
+        let cancel = CancellationToken::new();
+        let settings = || serde_json::json!({});
+        let own = ProviderNodeId::new("node-2")?;
+        let node = client.wait_running(own, 1, settings(), &cancel).await?;
+        assert_eq!(node.node_id.as_str(), "node-2");
+        let other = ProviderNodeId::new("node-1")?;
+        let refused = client.wait_running(other, 1, settings(), &cancel).await;
+        assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
+        client.shutdown().await
+    }
+
     #[test]
     fn missing_provider_returns_actionable_enable_command() {
         let tmp = tempfile::tempdir_in("/tmp").unwrap();

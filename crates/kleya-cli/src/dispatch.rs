@@ -156,6 +156,15 @@ pub(crate) fn can_ask() -> bool {
     io::stdin().is_terminal() && output::stderr_is_terminal()
 }
 
+/// Drop what was typed at the terminal before a question that nobody can have seen yet. Input from
+/// a pipe or a file stays.
+pub(crate) fn drop_typed_ahead() -> Result<()> {
+    if io::stdin().is_terminal() {
+        tcflush(io::stdin(), FlushArg::TCIFLUSH).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
 /// Ask `question`, which means no unless it is answered within `limit`.
 ///
 /// What was typed before the question appeared does not count. The mode of the terminal is
@@ -169,7 +178,7 @@ pub async fn ask_within(
     if !can_ask() {
         return Ok(Answer::NotAsked);
     }
-    tcflush(io::stdin(), FlushArg::TCIFLUSH).map_err(io::Error::from)?;
+    drop_typed_ahead()?;
     output::prompt(format_args!(
         "{question} [y/N] ({} s, then no) ",
         limit.as_secs()

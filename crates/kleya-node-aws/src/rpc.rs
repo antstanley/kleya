@@ -171,10 +171,23 @@ impl AwsBackend {
     }
 }
 
+/// Fewest characters in the ID of a Node that exists: `i-` and 8 digits on EC2.
+const ID_CHARS_MIN: usize = 10;
+
+/// Whether `text` has the form of the ID of a Node on any backend, whatever its length.
+fn has_id_form(text: &str) -> bool {
+    ProviderNodeId::new(text).is_ok_and(|id| Backend::of_node(&id).is_ok())
+}
+
+/// Whether `text` can be the ID of a Node that exists.
+fn can_be_id(text: &str) -> bool {
+    has_id_form(text) && text.len() >= ID_CHARS_MIN
+}
+
 /// Refuse a name that has the form of an ID. Who ends the Node with that ID would otherwise end
 /// the one with that name.
 fn check_name(name: &str) -> Result<()> {
-    if Backend::of_node(&ProviderNodeId::new(name)?).is_err() {
+    if !has_id_form(name) {
         return Ok(());
     }
     Err(AwsPluginError::ConfigInvalid(format!(
@@ -238,8 +251,14 @@ impl NodeProviderBackend for AwsBackend {
         name: Option<&str>,
         provider_config: &serde_json::Value,
     ) -> Result<Vec<ProviderNode>> {
+        let backends = Self::every_backend(provider_config).await?;
+        if name.is_some_and(can_be_id) {
+            // A `kleya` from before the exact names asks for this if the lookup of an ID failed,
+            // and ends the Node that it gets.
+            return Ok(Vec::new());
+        }
         let mut nodes = Vec::new();
-        for backend in Self::every_backend(provider_config).await? {
+        for backend in backends {
             nodes.extend(backend.list(name).await?);
         }
         Ok(nodes)

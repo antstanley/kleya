@@ -169,7 +169,13 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. If the provider could not read one of its backends, only the first two work, and a name exits [`70`](troubleshooting.md#not-certain-which-node-is-called-exit-70).
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs. If the provider could not read one of its backends, a name that only the provider knows exits [`70`](troubleshooting.md#not-certain-which-node-is-called-exit-70): use the ID.
+
+The question shows the ID and the name of the Node as the provider knows it:
+
+```text
+terminate 'dev' (i-0123456789abcdef0)? [y/N]
+```
 
 | Flag | Default | Description |
 |---|---|---|
@@ -184,7 +190,12 @@ If a Space does not confirm within 35 seconds that its edits are stored, `kleya`
 | Exit | When |
 |---|---|
 | `0` | The Node was terminated |
+| `2` | This host knows the Node from another provider. The message names the `--provider` to add |
+| `3` | No Node has this ID or exactly this name |
+| `4` | Several Nodes have this name. Use an ID from the message |
+| `9` | Kleya does not manage the machine |
 | `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |
+| `70` | The provider [did not answer](troubleshooting.md#a-handle-finds-no-node-exit-3-or-70) whether the handle is an ID, [could not read a backend](troubleshooting.md#not-certain-which-node-is-called-exit-70) while it looked for a name, or refused something |
 | `130` | Interrupted later. The Node keeps running |
 
 After a no, let a long flush finish, or end the programs that use the mount on the Node, and repeat the command. `kleya space attach` attaches a Space again that was already unmounted. Add `--discard-unflushed` only if the edits may be lost.

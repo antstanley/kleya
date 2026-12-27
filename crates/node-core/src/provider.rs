@@ -8,6 +8,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
+    limits::INSTANCE_NAME_BYTES_MAX,
     model::market::MarketKind,
     remote::{Enrollment, NodeKind},
     Result,
@@ -180,11 +181,11 @@ impl ProviderNode {
     }
 }
 
-/// Whether a record of a Node, or a request for a list, can carry `name`: `1..=63` bytes without
-/// control characters. `kleya launch` takes fewer.
+/// Whether a record of a Node, or a request for a list, can carry `name`: 1 to
+/// [`INSTANCE_NAME_BYTES_MAX`] bytes without control characters. `kleya launch` takes fewer.
 #[must_use]
 pub fn is_node_name(name: &str) -> bool {
-    (1..=63).contains(&name.len()) && !name.chars().any(char::is_control)
+    (1..=INSTANCE_NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control)
 }
 
 /// Check the size of a Node, if one is given.
@@ -918,6 +919,21 @@ pub fn decode_rpc_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_node_name_has_bounds_and_no_control_characters() {
+        for (length, valid) in [
+            (0, false),
+            (1, true),
+            (INSTANCE_NAME_BYTES_MAX - 1, true),
+            (INSTANCE_NAME_BYTES_MAX, true),
+            (INSTANCE_NAME_BYTES_MAX + 1, false),
+        ] {
+            assert_eq!(is_node_name(&"n".repeat(length)), valid, "{length}");
+        }
+        assert!(is_node_name("My Box, 2*"));
+        assert!(!is_node_name("dev\nbox"));
+    }
 
     #[test]
     fn provider_node_id_bounds() {

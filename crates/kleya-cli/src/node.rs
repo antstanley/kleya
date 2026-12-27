@@ -3,7 +3,7 @@
 
 use crate::{
     backend,
-    bindings::{read_bounded_file, refuse_revoked, BindingStore},
+    bindings::{can_be_of, read_bounded_file, refuse_revoked, BindingStore},
     bus::{
         invalid_reply, is_invalid_reply, read_next_frame_from, resolve_bin_dir,
         resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
@@ -1806,11 +1806,12 @@ async fn resolve_known_binding(
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
     let pcfg = build_provider_config(cfg, &provider);
-    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
     let binding = store
-        .resolve(node_id.as_str())?
+        .of_machine(node_id.as_str())?
+        .filter(|binding| can_be_of(binding, &provider))
         .ok_or_else(|| Error::InstanceNotFound {
             name: handle.to_owned(),
             region: "local-bindings".into(),
@@ -1827,7 +1828,7 @@ pub(crate) async fn resolve_provider_node_id(
 ) -> Result<ProviderNodeId> {
     if let Ok(id) = ProviderNodeId::new(handle) {
         match client.describe(id.clone(), pcfg.clone(), cancel).await {
-            Ok(node) if node.node_id == id => return Ok(id),
+            Ok(node) if node.node_id == id => return refuse_unmanaged(&node).map(|()| id),
             // It is not the ID of a Node, so it can be a name.
             Ok(_) | Err(Error::InstanceNotFound { .. } | Error::ConfigInvalid { .. }) => {}
             // It can be one. A Node with that text as its name would be the wrong one.
@@ -1836,6 +1837,19 @@ pub(crate) async fn resolve_provider_node_id(
     }
     let listed = client.list(Some(handle.to_owned()), pcfg.clone(), cancel);
     backend::only_named(listed.await?, handle, client.provider())
+}
+
+/// Refuse a machine that `kleya` did not start. A plugin can show one, and need not refuse to end
+/// it.
+pub(crate) fn refuse_unmanaged(node: &ProviderNode) -> Result<()> {
+    if node.managed {
+        return Ok(());
+    }
+    let id = node.node_id.as_str();
+    Err(InstanceId::new(id).map_or_else(
+        |_| Error::UnmanagedNode { node: id.into() },
+        |instance| Error::UnmanagedInstance { instance },
+    ))
 }
 
 fn load_job_bundle(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {

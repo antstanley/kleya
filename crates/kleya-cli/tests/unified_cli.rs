@@ -34,6 +34,7 @@ use std::{
 
 mod backends;
 mod display_text;
+mod handles;
 mod launch_progress;
 mod on_terminal;
 mod provider_setup;

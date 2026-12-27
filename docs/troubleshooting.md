@@ -251,10 +251,6 @@ The provider denied access to one of its backends, so a Node of the same name ca
 
 The provider plugin did not do what it was asked for, and a Node runs and may cost money. End it with the command from the message, and tell the author of the plugin. `kleya-node-aws` does neither.
 
-### `has the form of the ID of a Node` (exit `2`)
-
-`--name` looks like the ID of an EC2 instance, such as `i-0abc`. Somebody who means that instance could end your Node instead. Choose another name. Nothing was started.
-
 ### `does not know the backend` (exit `2`)
 
 `--backend`, or `backend` in `[providers.aws]`, names a backend that the plugin does not have. The message lists those that it has, and nothing was started. `kleya-node-aws` has only `ec2`, so you can leave the setting out.
@@ -273,6 +269,18 @@ Nothing was started in either case. The message names the instance type, market,
 - **`UnauthorizedOperation`:** Allow `ec2:DescribeSpotInstanceRequests` and `ec2:CancelSpotInstanceRequests`, and repeat the command.
 - **The request lacks the tag `kleya:managed=true`:** An earlier version of Kleya made it, or somebody else did. If it is yours, run the `aws ec2 create-tags` command from the message, and repeat `kleya terminate`.
 - **The request had already started another instance:** The Node is gone, but the instance that the message names still costs money. If you do not need it, run the command from the message. That is an `aws ec2` command if the instance lacks Kleya's tags, because `kleya terminate` refuses it then (exit `9`). Afterwards repeat `kleya terminate` for the Node, which also removes its record on this host.
+
+### A handle finds no Node (exit `3` or `70`)
+
+A handle is an ID or an exact name: `dev*`, `Dev` and `dev` are three different names. Take the ID or the name from `kleya list`. On AWS, a Node whose name looks like an instance ID (`i-` and at least 8 hexadecimal digits) is found only by its own ID.
+
+Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
+
+If this host knows the Node but its machine is gone, `kleya terminate` exits `3` and keeps its record. Check that `--region` and `--profile` are those of the launch. The plugin of another provider than AWS may accept the end of a machine that is gone: then `kleya terminate <ID> --yes` removes the record.
+
+### `has the form of the ID of a Node` (exit `2`)
+
+`--name` looks like the ID of an EC2 instance, such as `i-0abc`. Somebody who means that instance could end your Node instead. Choose another name. Nothing was started.
 
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 

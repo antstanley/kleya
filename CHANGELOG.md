@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**`kleya terminate NAME` ends only a Node with exactly that name.** On AWS, `*` and `?` stood for any characters, so `kleya terminate 'dev*'` ended the Node `devbox`. Every command that takes a Node now wants its ID or its exact name. An ID that cannot be looked up, for example because AWS throttles, ends the command and is no longer taken for a name. The question of `kleya terminate` shows [the ID and the name](docs/cli-reference.md#kleya-terminate) of the Node, and the command refuses a Node that this host knows from another provider, and a machine that Kleya does not manage. `kleya launch` on AWS refuses a `--name` that looks like the ID of an instance. Update `kleya` and `kleya-node-aws` together with `kleya update`.
+
 **You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. If the Space is mounted and you only renew its grant, a changed line is a warning. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. `kleya space store move <name>` moves a store that exists, with every edit in it, to the place that the configuration names. It deletes the old store only after it has compared the copy. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
 
 **Breaking change.** `XDG_STATE_HOME` no longer moves the local store of a Space. `store_dir` under `[spaces]` in `config.toml` does. If you have set the variable for `kleya`, also in a shell function or alias:
@@ -33,8 +35,6 @@ Reading a small file over a slow connection no longer takes seconds while other 
 **Update `kleya` before `kleya-spaced`.** A `kleya` from an earlier release cannot read what a newer `kleya-spaced` says about its host, and fails with exit status 74 when it mounts or attaches a Space there or shows its status. It also refuses a configuration that has `[spaces]`, so add that after the update.
 
 **`kleya launch --backend NAME` chooses how a compute provider runs a Node.** `kleya-node-aws` has one backend, `ec2`, and launches as before. `kleya list` now shows the backend, size, market, start and end of each Node, so scripts that read its columns have to be adjusted, or use `--json`.
-
-**`kleya terminate NAME` ends only a Node with exactly that name.** `*` and `?` no longer stand for other characters, and an ID that cannot be looked up is not taken for a name. `kleya launch` on AWS refuses a `--name` that looks like the ID of an instance.
 
 **Update `kleya-node-<provider>` together with `kleya`.** A provider plugin from before this change launches nothing, and exits with status 74. Authors of plugins find what to add in the [wire contract](docs/nodes.md#wire-contract).
 

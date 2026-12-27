@@ -1,26 +1,14 @@
 //! A compute provider with two backends: `vm`, which mounts Spaces, and `box`, which does not.
 
-use super::{kleya_bin, setup_env_dir, write_exec};
+use super::{
+    handles::{described, ended, refusal, Lab, Shown},
+    write_exec,
+};
 use kleya_ipc::{
     read_frame, write_frame, BusHello, BusRequest, PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
 use serde_json::{json, Value};
-use std::{
-    fmt::Write as _, fs, os::unix::fs::PermissionsExt as _, path::PathBuf, process::Command,
-};
-
-struct Lab {
-    tmp: tempfile::TempDir,
-    bin_dir: PathBuf,
-    run_dir: PathBuf,
-    cfg_path: PathBuf,
-}
-
-struct Shown {
-    code: i32,
-    out: String,
-    err: String,
-}
+use std::{fs, os::unix::fs::PermissionsExt as _};
 
 fn info() -> Value {
     let backend = |name: &str, kind: &str, modes: &[&str], spaces: &str| {
@@ -63,60 +51,7 @@ fn nodes(nodes: &[Value], unread: &[&str]) -> Value {
     json!({"kind": "nodes", "id": 0, "nodes": nodes, "unread": unread.collect::<Vec<_>>()})
 }
 
-fn refusal(code: &str, message: &str) -> Value {
-    json!({"kind": "error", "id": 0, "code": code, "message": message})
-}
-
 impl Lab {
-    /// A plugin that answers a request of each `kind` with the reply beside it.
-    fn new(replies: &[(&str, Value)]) -> Self {
-        let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
-        let lab = Self {
-            tmp,
-            bin_dir,
-            run_dir,
-            cfg_path,
-        };
-        let mut cases = String::new();
-        for (kind, reply) in replies {
-            writeln!(cases, "*'\"kind\":\"{kind}\"'*) echo '{reply}' ;;").unwrap();
-        }
-        let log = lab.tmp.path().join("requests").display().to_string();
-        let script = format!(
-            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{log}'\n\
-             case \"$line\" in\n{cases}esac\ndone"
-        );
-        write_exec(&lab.bin_dir.join("kleya-node-mock"), &script);
-        lab
-    }
-
-    fn run(&self, args: &[&str]) -> Shown {
-        let out = Command::new(kleya_bin())
-            .env("HOME", self.tmp.path())
-            .env("KLEYA_RUNTIME_DIR", &self.run_dir)
-            .env("KLEYA_BINDINGS_DIR", self.tmp.path().join("bindings"))
-            .env("KLEYA_SPACES_DIR", self.tmp.path().join("spaces"))
-            .args(["--config", self.cfg_path.to_str().unwrap()])
-            .args(["--provider", "mock"])
-            .args(args)
-            .output()
-            .unwrap();
-        Shown {
-            code: out.status.code().unwrap(),
-            out: String::from_utf8(out.stdout).unwrap(),
-            err: String::from_utf8(out.stderr).unwrap(),
-        }
-    }
-
-    /// The requests of one kind that the plugin got.
-    fn asked(&self, kind: &str) -> Vec<Value> {
-        let log = fs::read_to_string(self.tmp.path().join("requests")).unwrap_or_default();
-        let all = log
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap());
-        all.filter(|request| request["kind"] == kind).collect()
-    }
-
     fn configure_space(&self) {
         let spaces = self.tmp.path().join("spaces");
         fs::create_dir(&spaces).unwrap();
@@ -133,17 +68,6 @@ impl Lab {
         let store = kleya_cli::bindings::BindingStore::open_at(self.tmp.path().join("bindings"));
         let found = store.unwrap().resolve(name).unwrap();
         found.map(|binding| binding.host_id)
-    }
-
-    /// Know the Node `id` of the provider `mock` as `name`.
-    fn bind(&self, id: &str, name: &str) {
-        super::save_paired_binding(&self.tmp.path().join("bindings"));
-        let store = kleya_cli::bindings::BindingStore::open_at(self.tmp.path().join("bindings"));
-        let store = store.unwrap();
-        let mut binding = store.resolve(super::UPDATED_NODE).unwrap().unwrap();
-        binding.host_id = id.into();
-        binding.provider = kleya_core::PluginName::new("mock").unwrap();
-        store.save(&binding, Some(name)).unwrap();
     }
 }
 
@@ -296,9 +220,9 @@ fn a_list_shows_both_backends_local_names_and_what_is_missing() {
         node("n-3", None, "box"),
     ];
     let lab = Lab::new(&[("list", nodes(&both, &["cell"]))]);
-    lab.bind("n-2", "sandbox");
+    lab.bind("n-2", "sandbox", "mock");
     // It can be on the backend that was not read, so nobody is told that it is gone.
-    lab.bind("n-9", "away");
+    lab.bind("n-9", "away", "mock");
     let shown = lab.run(&["list"]);
     assert_eq!(shown.code, 0);
     let rest = "lab\t2026-12-27T08:00:00Z\t2026-12-27T16:00:00Z\n";
@@ -320,7 +244,7 @@ fn a_list_shows_both_backends_local_names_and_what_is_missing() {
     assert_eq!(list["items"][1]["expires_at"], "2026-12-27T16:00:00Z");
 
     let lab = Lab::new(&[("list", nodes(&both, &[]))]);
-    lab.bind("n-9", "away");
+    lab.bind("n-9", "away", "mock");
     let shown = lab.run(&["list"]);
     let gone = "paired, but not in this answer: away (";
     assert!(shown.err.starts_with(gone), "{}", shown.err);
@@ -336,13 +260,13 @@ fn a_name_in_two_backends_is_ambiguous_and_ends_nothing() {
     let lab = Lab::new(&[
         ("describe", unknown.clone()),
         ("list", nodes(&twice, &[])),
-        ("terminate", json!({"kind": "ok", "id": 0})),
+        ended(),
     ]);
     let shown = lab.run(&["terminate", "dev", "--yes"]);
     assert_eq!(shown.code, 4, "{}", shown.err);
-    let choice = "name one by its ID: i-0a (vm), n-2 (box)";
+    let choice = "name one by its ID: i-0a (vm, Running), n-2 (box, Running)";
     assert!(shown.err.contains(choice), "{}", shown.err);
-    assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+    assert_eq!(lab.ended(), [] as [&str; 0]);
 
     // A backend that could not be read may have the Node, and that is said.
     let lab = Lab::new(&[("describe", unknown), ("list", nodes(&[], &["box"]))]);
@@ -350,7 +274,7 @@ fn a_name_in_two_backends_is_ambiguous_and_ends_nothing() {
     assert_ne!(shown.code, 0);
     let missing = "backend 'box' could not be read";
     assert!(shown.err.contains(missing), "{}", shown.err);
-    assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+    assert_eq!(lab.ended(), [] as [&str; 0]);
 }
 
 /// `kleya launch --name dev` on `vm`, with these answers to `launch` and `wait-running`.
@@ -385,14 +309,10 @@ fn started(node: &Value) -> Value {
     json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node})
 }
 
-fn is_node(node: &Value) -> Value {
-    json!({"kind": "node", "id": 0, "node": node})
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_that_does_not_fit_the_launch_never_hides_the_node() {
     let vm = node("n-1", Some("dev"), "vm");
-    let (lab, shown) = launched(started(&vm), is_node(&vm)).await;
+    let (lab, shown) = launched(started(&vm), described(&vm)).await;
     assert_eq!(
         (shown.code, shown.out.as_str()),
         (0, "running: id=n-1 name=dev\n")
@@ -401,7 +321,7 @@ async fn a_reply_that_does_not_fit_the_launch_never_hides_the_node() {
 
     // It runs on another backend than the one that was settled.
     let other = node("n-1", Some("dev"), "box");
-    let (lab, shown) = launched(started(&other), is_node(&other)).await;
+    let (lab, shown) = launched(started(&other), described(&other)).await;
     assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
     for told in ["backend 'box'", "kleya terminate n-1 --provider mock"] {
         assert!(shown.err.contains(told), "{told}: {}", shown.err);
@@ -410,21 +330,17 @@ async fn a_reply_that_does_not_fit_the_launch_never_hides_the_node() {
     assert_eq!(lab.bound("dev"), Some("n-1".into()));
 
     // Nobody asked for a plan, so nobody knows what was done.
-    let (_, shown) = launched(planned(), is_node(&vm)).await;
+    let (_, shown) = launched(planned(), described(&vm)).await;
     assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
     let told = "a Node may have been launched all the same";
     assert!(shown.err.contains(told), "{}", shown.err);
 
     // Another Node runs, and nothing is known of this one.
-    let another = is_node(&node("n-2", Some("dev"), "vm"));
+    let another = described(&node("n-2", Some("dev"), "vm"));
     let (lab, shown) = launched(started(&vm), another).await;
     assert_eq!((shown.code, shown.out.as_str()), (74, ""), "{}", shown.err);
     assert!(shown.err.contains("launched: id=n-1"), "{}", shown.err);
     assert_eq!(lab.bound("dev"), Some("n-1".into()));
-}
-
-fn ended() -> (&'static str, Value) {
-    ("terminate", json!({"kind": "ok", "id": 0}))
 }
 
 /// The other backend can have a Node of the same name, and nothing says that it has not.
@@ -448,61 +364,17 @@ fn a_name_is_not_settled_by_a_list_that_was_read_in_part() {
             let known = shown.err.contains("n-1 (vm)");
             assert_eq!(known, !found.is_empty(), "{}", shown.err);
         }
-        assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
+        assert_eq!(lab.ended(), [] as [&str; 0]);
     }
 
     // The ID needs no list, and a name on this host is settled.
-    let known = json!({"kind": "node", "id": 0, "node": node("n-1", Some("dev"), "vm")});
+    let known = described(&node("n-1", Some("dev"), "vm"));
     let lab = Lab::new(&[("describe", known), ("list", nodes(&[], &["box"])), ended()]);
     assert_eq!(lab.run(&["terminate", "n-1", "--yes"]).code, 0);
-    lab.bind("n-2", "sandbox");
+    lab.bind("n-2", "sandbox", "mock");
     assert_eq!(lab.run(&["terminate", "sandbox", "--yes"]).code, 0);
-    let ended: Vec<_> = lab.asked("terminate");
-    let ended: Vec<_> = ended.iter().map(|request| &request["node_id"]).collect();
-    assert_eq!(ended, ["n-1", "n-2"]);
+    assert_eq!(lab.ended(), ["n-1", "n-2"]);
     assert_eq!(lab.asked("list"), [] as [Value; 0]);
-}
-
-/// A plugin can ignore the name that it is asked for, or take a part of a name for all of it.
-#[test]
-fn a_node_of_another_name_is_never_taken() {
-    let unknown = ("describe", refusal("config-invalid", "that is no ID"));
-    for other in [Some("devbox"), Some("DEV"), None] {
-        let found = nodes(&[node("n-1", other, "vm")], &[]);
-        let lab = Lab::new(&[unknown.clone(), ("list", found), ended()]);
-        let shown = lab.run(&["terminate", "dev", "--yes"]);
-        assert_eq!(shown.code, 3, "{}", shown.err);
-        assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
-    }
-    let both = [
-        node("n-1", Some("devbox"), "vm"),
-        node("n-2", Some("dev"), "box"),
-    ];
-    let lab = Lab::new(&[unknown, ("list", nodes(&both, &[])), ended()]);
-    assert_eq!(lab.run(&["terminate", "dev", "--yes"]).code, 0);
-    assert_eq!(lab.asked("terminate")[0]["node_id"], "n-2");
-}
-
-/// Otherwise a Node whose name looks like the ID would be taken for the one that was meant.
-#[test]
-fn an_id_that_could_not_be_looked_up_is_not_taken_for_a_name() {
-    let named = nodes(&[node("n-9", Some("n-1"), "vm")], &[]);
-    let another = json!({"kind": "node", "id": 0, "node": node("n-7", Some("x"), "vm")});
-    for (described, code) in [
-        (refusal("provider", "throttled"), 70),
-        (refusal("timeout", "slow"), 70),
-        (refusal("unmanaged", "n-1 is of others"), 9),
-        (json!({"kind": "node"}), 74),
-    ] {
-        let lab = Lab::new(&[("describe", described), ("list", named.clone()), ended()]);
-        let shown = lab.run(&["terminate", "n-1", "--yes"]);
-        assert_eq!(shown.code, code, "{}", shown.err);
-        assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
-    }
-    // One that answers with another Node did not take it for an ID.
-    let lab = Lab::new(&[("describe", another), ("list", nodes(&[], &[])), ended()]);
-    assert_eq!(lab.run(&["terminate", "n-1", "--yes"]).code, 3);
-    assert_eq!(lab.asked("terminate"), [] as [Value; 0]);
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 use crate::{
     bindings::BindingStore,
+    node::refuse_unmanaged,
     output,
     plugin::{Listed, NodeProviderClient},
 };
@@ -153,7 +154,7 @@ pub(crate) fn only_named(listed: Listed, handle: &str, provider: &str) -> Result
             output::hint(choices(many));
             Err(ambiguous(handle, many))
         }
-        [one] if whole => Ok(one.node_id.clone()),
+        [one] if whole => refuse_unmanaged(one).map(|()| one.node_id.clone()),
         [] if whole => Err(Error::InstanceNotFound {
             name: handle.to_owned(),
             region: "provider".into(),
@@ -198,12 +199,13 @@ pub(crate) fn read_nodes(listed: Listed) -> Vec<ProviderNode> {
     listed.nodes
 }
 
-/// The IDs to choose from if several Nodes have the name that was given, also in two backends.
+/// The IDs to choose from if several Nodes have the name that was given, also in two backends. The
+/// states tell a Node that has just been ended from one that took its name.
 fn choices(nodes: &[ProviderNode]) -> String {
     assert!(nodes.len() > 1, "there is something to choose");
     let shown = nodes.iter().take(CHOICES_SHOWN_MAX);
     let shown: Vec<_> = shown
-        .map(|node| format!("{} ({})", node.node_id, node.backend))
+        .map(|node| format!("{} ({}, {:?})", node.node_id, node.backend, node.state))
         .collect();
     let more = nodes.len() - shown.len();
     let rest = if more == 0 {
@@ -281,10 +283,13 @@ mod tests {
             .unwrap()
         };
         for (count, end) in [
-            (2, "n-0 (vm), n-1 (vm)"),
-            (7, "n-6 (vm)"),
-            (8, "n-7 (vm)"),
-            (9, "n-7 (vm) and 1 more in `kleya list`"),
+            (2, "n-0 (vm, Running), n-1 (vm, Running)"),
+            (CHOICES_SHOWN_MAX - 1, "n-6 (vm, Running)"),
+            (CHOICES_SHOWN_MAX, "n-7 (vm, Running)"),
+            (
+                CHOICES_SHOWN_MAX + 1,
+                "n-7 (vm, Running) and 1 more in `kleya list`",
+            ),
         ] {
             let nodes: Vec<_> = (0..count).map(node).collect();
             let text = choices(&nodes);
