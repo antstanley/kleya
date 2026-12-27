@@ -6,7 +6,7 @@
 use super::{map_space_ipc_error, send_local_space_ipc, start_local_space, utc};
 use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
-    config_loader::resolved_path,
+    config_loader::{self, unusual_file},
     exit_code, output,
 };
 use kleya_core::{limits::STORE_PLACE_CHECK_TIMEOUT_SECONDS, Error, ParsedConfig, Result};
@@ -66,11 +66,10 @@ impl Setting {
     pub(super) fn of(cfg: &ParsedConfig, space: &SpaceName) -> Result<Self> {
         let setting = cfg.store_dir_of(space.as_str())?;
         let (dir, key) = setting.map(|set| (set.dir, set.key)).unzip();
-        let usual = resolved_path(None).and_then(|path| std::path::absolute(path).ok());
         Ok(Self {
             dir,
             key,
-            needs_option: cfg.file.is_some() && cfg.file != usual,
+            needs_option: unusual_file(cfg).is_some(),
             file: cfg.file.clone(),
         })
     }
@@ -94,10 +93,7 @@ impl Setting {
 
     /// The file in which a line can be added.
     fn file_to_edit(&self) -> PathBuf {
-        self.file.clone().unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            home.unwrap_or_default().join(".config/kleya/config.toml")
-        })
+        config_loader::file_to_edit(self.file.as_deref())
     }
 
     /// The option that another command needs to have the same configuration.

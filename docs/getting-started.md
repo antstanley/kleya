@@ -193,13 +193,14 @@ Retrieve the Node's 64-hex composite BLAKE3 fingerprint out-of-band (for example
 kleya node enroll dev --fingerprint <64-HEX>
 ```
 
-For zero-touch **automatic secret enrollment** (`--enrollment secret`, the default), configure a dedicated KMS key + single-role IAM instance profile, export `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`, and run:
+For zero-touch **automatic secret enrollment** (`--enrollment secret`, the default), let `kleya` make a KMS key and an IAM role in your account first. It shows a plan and asks:
 
 ```bash
+kleya node provider setup aws
 kleya launch --name dev --wait-bootstrap
 ```
 
-See the [Nodes Guide](nodes.md#aws-ec2-provisioning-kleya-node-aws) for exact IAM/KMS policies.
+See [AWS Setup](aws-setup.md) for what it makes and which permissions it needs.
 
 ### Option B: Enroll a bare-metal Linux, macOS, or container Node
 
@@ -233,6 +234,10 @@ kleya node exec dev -- uname -a
 # Run an interactive coding harness over a PTY
 kleya node harness dev --pty -- claude
 
+# Give it a login that you store once on your own machine. It asks before it sends it
+kleya creds store agent
+kleya node harness dev --pty --preset agent -- claude
+
 # Open a login shell
 kleya connect dev
 
@@ -240,6 +245,8 @@ kleya connect dev
 kleya node copy dev ./notes.md :
 kleya node copy dev :build/out.tar.zst ./out.tar.zst --resume
 ```
+
+`kleya creds store agent` takes the token that `claude setup-token` prints. Programs on the Node can read and keep it: see [Secrets for one program](credentials.md#secrets-for-one-program).
 
 ## 5. Create and mount your first Space
 

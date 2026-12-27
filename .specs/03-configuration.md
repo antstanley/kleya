@@ -23,7 +23,7 @@ Operator config remains local. Machine (`RemoteMachine`) and job (`RemoteJob`) f
 
 Clap selects the explicit path from `--config` then `KLEYA_CONFIG`. Otherwise the loader takes the first existing file under `$HOME/.config/kleya/config` in extension order `toml`, `yaml`, `yml`, `json`, `jsonc`. A read or parse error stops selection. Serde supplies missing defaults and rejects unknown fields. No files are merged.
 
-[ParsedConfig](../crates/kleya-core/src/parsed_config.rs) validates the record and retains a raw copy. Dispatch resolves the active compute provider plugin from `--provider`, then `KLEYA_PROVIDER`, then `Config.default_provider`, and forwards `--region` / `KLEYA_REGION` / `--profile` / `KLEYA_PROFILE` overrides to the selected `kleya-node-<provider>` plugin alongside its `[providers.<name>]` table.
+[ParsedConfig](../crates/kleya-core/src/parsed_config.rs) validates the record and retains a raw copy. Dispatch resolves the active compute provider plugin from `--provider`, then `KLEYA_PROVIDER`, then `Config.default_provider`, and forwards `--region` / `KLEYA_REGION` / `--profile` / `KLEYA_PROFILE` overrides to the selected `kleya-node-<provider>` plugin alongside its `[providers.<name>]` table. A command to a Node that is still pending with `secret` enrollment sends the same table and overrides to `kleyad`, for the provider in the binding, because `kleyad` then pairs the Node first.
 
 If no file matches and neither `--config` nor `KLEYA_CONFIG` supplies a path, `Config::default()` is used directly and `Config::validate()` runs against the defaults (it always passes — the defaults are the canonical valid baseline).
 
@@ -69,6 +69,7 @@ github = { provider = "gh", selector = "github.com", identity = "alice" }
 # validated strictly by the plugin itself.
 region = "eu-west-1"
 profile = "default"
+account_id = "111122223333"  # optional; every command refuses another account
 instance_type = "m8g.xlarge"
 disk_gib = 100               # 8-16384
 market = "spot"
