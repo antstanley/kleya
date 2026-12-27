@@ -1,8 +1,13 @@
 //! Which changes by clients exist on this host only, and what a snapshot has covered of them.
 
-use super::SpaceVfs;
+use super::{
+    attribute_files::last_name,
+    containers::{check_beside_containers, is_beside_containers},
+    SpaceVfs,
+};
 use crate::{
     proto::FType3,
+    stability::{note_touched, Touched},
     storage::{EditMark, EditState, StoreTx, StoredInode},
 };
 use space_core::{
@@ -61,7 +66,9 @@ fn repo_mark(path: &str) -> Option<EditMark> {
 /// Whether a path is one of the repository that is no object, so that it can matter for refs.
 fn is_repository_state(rel_path: &str) -> bool {
     let path = rel_path.strip_prefix("repo/").map(classify_repo_path);
-    path.is_some_and(|path| !matches!(path, RepoPath::GitObject(_) | RepoPath::GitPack { .. }))
+    !is_beside_containers(rel_path)
+        && path
+            .is_some_and(|path| !matches!(path, RepoPath::GitObject(_) | RepoPath::GitPack { .. }))
 }
 
 impl SpaceVfs {
@@ -85,16 +92,25 @@ impl SpaceVfs {
     /// Commit what a client has changed at `rel_paths`, together with the marks that say so.
     ///
     /// The change is not durable yet. The server waits for that before it answers, if the client
-    /// has to be told so, and holds no lock meanwhile.
+    /// has to be told so, and holds no lock meanwhile. A change that touched only attribute files
+    /// of macOS is no edit, and marks nothing.
     pub(super) fn commit_edit(
         &self,
         mut tx: StoreTx<'_>,
         rel_paths: &[impl AsRef<str>],
+        touched: Touched,
     ) -> Result<()> {
-        assert!(!rel_paths.is_empty());
+        assert!(!rel_paths.is_empty() && touched != Touched::Nothing);
+        check_beside_containers(rel_paths, touched)?;
+        if touched == Touched::Attributes {
+            tx.commit_unsynced()?;
+            note_touched(touched);
+            return Ok(());
+        }
         let ignore = self.current_ignore();
         let marks: BTreeSet<EditMark> = rel_paths
             .iter()
+            .filter(|path| !is_beside_containers(path.as_ref()))
             .filter(|path| !self.is_foreign_pack(path.as_ref()))
             .filter_map(|path| edit_mark(path.as_ref(), &ignore))
             .filter(|mark| self.is_made_here(mark))
@@ -106,6 +122,7 @@ impl SpaceVfs {
             })?;
         }
         tx.commit_unsynced()?;
+        note_touched(touched);
         self.edit_clock.note(&marks);
         if rel_paths
             .iter()
@@ -142,7 +159,7 @@ impl SpaceVfs {
     }
 
     /// Count the content of a file or tree as changed if it was renamed into a workspace from
-    /// where its snapshots did not contain it.
+    /// where its snapshots did not contain it, or was left out of them as an attribute file.
     pub(super) fn note_moved_content(
         &self,
         tx: &mut StoreTx<'_>,
@@ -153,7 +170,9 @@ impl SpaceVfs {
         let ignore = self.current_ignore();
         let to = edit_mark(to_rel, &ignore);
         let is_new_there = matches!(to, Some(EditMark::Workspace(_)));
-        if !is_new_there || to == edit_mark(from_rel, &ignore) {
+        let was_left_out = tx.is_attribute_file(last_name(from_rel), moved)?
+            && !tx.is_attribute_file(last_name(to_rel), moved)?;
+        if !is_new_there || (to == edit_mark(from_rel, &ignore) && !was_left_out) {
             return Ok(());
         }
         let mut waiting = vec![moved.clone()];
@@ -203,6 +222,7 @@ impl SpaceVfs {
             } else if inode.has_extents
                 && inode.remote_payload.is_none()
                 && inode.content_ns > stored_until
+                && !self.store.is_attribute_file(last_name(&path), ino)
                 && counted.insert(ino)
             {
                 found.files += 1;

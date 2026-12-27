@@ -4,6 +4,8 @@
 //! `space-nfs/tests/support/kernel.rs` says what they need.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[cfg(target_os = "linux")]
+mod attributes;
 mod conflicts;
 #[cfg(target_os = "linux")]
 mod copied;
@@ -14,6 +16,7 @@ mod parts;
 mod publication;
 mod quarantines;
 mod replaced;
+mod tapped;
 mod unmounts;
 
 use super::{
@@ -35,21 +38,29 @@ use space_core::{
     },
     ports::{Clock, ObjectStore},
 };
-use space_daemon::{
-    ipc::ipc_request, os_mount::SystemMounts, run, run::RunningDaemon, worker::execute_worker,
-};
+use space_daemon::{ipc::ipc_request, run, run::RunningDaemon, worker::execute_worker};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tapped::TappedMounts;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 /// Longest time that a kernel may go on by what it knew before a change of the daemon: `acdirmax`
 /// is 3 seconds, and a busy machine needs some more.
 const KNOWN_BEFORE_LIMIT: Duration = Duration::from_secs(20);
+
+/// How long the hosts of a test that makes many commits may last. On macOS each new file waits for
+/// `F_FULLFSYNC` and has a second one for its attributes, so one commit can take a second. The test
+/// runner has the same limit for `parts`.
+const MANY_COMMITS_LIMIT: Duration = if cfg!(target_os = "macos") {
+    Duration::from_mins(12)
+} else {
+    Duration::from_mins(4)
+};
 
 /// A Space in a bucket that is in memory.
 struct Lab {
@@ -135,7 +146,7 @@ impl Lab {
             (&node.kleyad.run_dir, &node.state_dir()),
             Arc::clone(&self.store) as Arc<dyn ObjectStore>,
             Arc::clone(&self.clock) as Arc<dyn Clock>,
-            Arc::new(SystemMounts),
+            Arc::new(TappedMounts::default()),
         );
         options.follows_contributions = follows;
         options.heartbeats_on_request = !follows;
@@ -430,12 +441,12 @@ const ATTRIBUTES: &str = "
 #[cfg(not(target_os = "macos"))]
 const ATTRIBUTES: &str = "
     mkdir ws/agent-1/new
-    echo kept > ws/agent-1/new/._two.txt
+    { printf '\\0\\5\\26\\7'; head -c 4092 /dev/zero; } > ws/agent-1/new/._two.txt
     echo two > ws/agent-1/new/two.txt";
 
-/// macOS keeps the extended attributes of `<name>` in a file `._<name>`.
+/// macOS keeps the extended attributes of `<name>` in a file `._<name>`, which stays on its host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn attributes_of_macos_move_with_a_workspace_and_are_not_committed() {
+async fn attributes_of_macos_stay_on_their_host_and_are_not_committed() {
     if !can_mount() {
         return;
     }
@@ -452,13 +463,17 @@ async fn attributes_of_macos_move_with_a_workspace_and_are_not_committed() {
         let path = "ws/agent-1/new/._two.txt";
         let content = a.served(path).await;
         assert!(content.is_some());
+        // A file of the user can have such a name.
+        a.sh("echo mine > ws/agent-1/new/._mine").await;
         let tracked = a.sh(&format!("cd ws/agent-1; {tracked}")).await;
         assert!(tracked.contains("new/two.txt"), "{tracked}");
         assert!(!tracked.contains("._"), "{tracked}");
         assert_eq!(a.served(path).await, content);
         a.release("agent-1").await;
         b.attach("agent-1", false).await;
-        assert_eq!(b.served(path).await, content);
+        assert_eq!(b.served(path).await, None);
+        b.prints("cd ws/agent-1/new; cat two.txt ._mine", "two\nmine")
+            .await;
         a.stop().await;
         b.stop().await;
     }
@@ -704,22 +719,25 @@ async fn only_artifacts_that_were_renamed_into_place_leave_the_host() {
     a.follow().await;
     a.prints(list, all).await;
 
-    // A file in which macOS keeps attributes is there on every host, and is an artifact on none.
+    // A file in which macOS keeps attributes stays on its host. One of the user can have such a
+    // name, and an empty one is always the user's.
     b.sh(
         "cd artifacts; printf '\\000\\005\\026\\007\\000' > .attributes
-          mv .attributes ._done.txt; echo mine > .mine; mv .mine ._mine",
+          mv .attributes ._done.txt; echo mine > .mine; mv .mine ._mine
+          : > .empty; mv .empty ._empty",
     )
     .await;
     b.publish("agent-1").await;
     a.follow().await;
     a.prints(
         "ls -A artifacts/.ws/agent-1 | grep '^[.]_'",
-        "._done.txt\n._mine",
+        "._empty\n._mine",
     )
     .await;
     let mut listed = a.artifacts().await;
     listed.retain(|(key, _)| key.contains("._"));
-    assert_eq!(listed, [(".ws/agent-1/._mine".to_owned(), true)]);
+    let shown = [".ws/agent-1/._empty", ".ws/agent-1/._mine"];
+    assert_eq!(listed, shown.map(|key| (key.to_owned(), true)));
     a.stop().await;
     b.stop().await;
 }

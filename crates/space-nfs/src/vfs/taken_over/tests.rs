@@ -3,6 +3,7 @@ use crate::{
     crash::{steps_taken, CRASH_AT_VAR},
     flights::{ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator},
     limits::{STORE_BACKLOG_CHANGES_MAX, STORE_BACKLOG_EXTENTS_MAX, TAKEN_MEMORY_BYTES_MAX},
+    proto::{CreateHow3, SAttr3},
     storage::{
         disk::power::{Dice, Recording},
         EditLedger, EncryptedLocalStore,
@@ -511,6 +512,39 @@ fn a_name_goes_only_if_the_disk_had_it() {
     );
 }
 
+/// A mount hides attribute files from Git, so those that are only in the store are not on the disk
+/// either. Whatever else is in a directory keeps it.
+#[tokio::test]
+async fn only_attribute_files_that_git_must_not_see_go_with_their_directory() {
+    const ATTRIBUTES: &[u8] = &[0, 5, 0x16, 7, 0, 2, 0, 0];
+    // The directory, the content of `._x` in it, whether it is on the disk, and whether it goes.
+    let cases = [
+        ("clone/.git/refs", ATTRIBUTES, false, true),
+        ("clone/.git/refs", ATTRIBUTES, true, false),
+        ("clone/.git/refs", b"mine", false, false),
+        ("clone/refs", ATTRIBUTES, false, false),
+    ];
+    for case @ (path, data, is_on_disk, goes) in cases {
+        let (_dir, vfs) = placed();
+        let dirs = ["clone", "clone/.git", path];
+        store(&vfs, main(), dirs.map(dir)).unwrap();
+        let name = format!("{path}/._x");
+        if is_on_disk {
+            put(&vfs, &name, data, 2);
+        } else {
+            let parent = vfs.lookup_rel_path(&format!("ws/main/{path}"));
+            let how = CreateHow3::Unchecked(SAttr3::default());
+            let made = vfs.create(parent.unwrap().unwrap(), "._x", how).await;
+            vfs.write(made.unwrap().ino, 0, data).await.unwrap();
+        }
+        let removed = remove(&vfs, main(), &[path]);
+        assert_eq!(removed.is_ok(), goes, "{case:?}: {removed:?}");
+        assert!(goes || is_invalid(removed), "{case:?}");
+        let left = inode(&vfs, &format!("ws/main/{name}"));
+        assert_eq!(left.is_none(), goes, "{case:?}");
+    }
+}
+
 /// Git deletes `refs/remotes` with the last ref in it. That is no order to delete the refs that the
 /// daemon has put into the store since.
 #[test]
@@ -673,6 +707,24 @@ fn the_state_of_git_does_not_fail_for_a_foreign_worktree() {
     assert_eq!(done.edited, [".git/refs/heads/a"]);
     let areas = vfs.store.edits().unwrap().unpublished();
     assert_eq!(areas, [UnpublishedArea::Repo].into());
+}
+
+/// On the mount only macOS can put a file there. One on the disk is no reason to take nothing over.
+#[test]
+fn the_state_of_git_does_not_fail_for_a_file_beside_the_worktrees() {
+    let (_dir, vfs) = placed();
+    let repo = || DiskTree::Repository;
+    let beside = [".git/worktrees/._mine", ".git/worktrees/._main"];
+    let files = [
+        dir(".git"),
+        dir(".git/worktrees"),
+        file(&vfs, &repo(), beside[0], b"mine", 1),
+        file(&vfs, &repo(), beside[1], &[0, 5, 0x16, 7], 1),
+        file(&vfs, &repo(), ".git/HEAD", b"ref: y\n", 1),
+    ];
+    let done = store(&vfs, repo(), files).unwrap();
+    assert_eq!(done.left_out, beside);
+    assert_eq!(done.edited, [".git/HEAD"]);
 }
 
 #[test]
@@ -1187,14 +1239,6 @@ fn a_crash_leaves_no_file_that_only_seems_to_be_stored() {
     });
 }
 
-/// Record what happens to the files of a store that are on the disk by now.
-fn record(dir: &Path) -> Recording {
-    let extents = std::fs::read_dir(dir.join("upper")).unwrap();
-    let mut files: Vec<_> = extents.map(|file| file.unwrap().path()).collect();
-    files.push(dir.join("meta.redb"));
-    Recording::start(dir, &files)
-}
-
 /// A disk that loses power keeps any part of what was not synced. The store is then as one of the
 /// transactions has left it, with notes that fit the content, and the pass can be repeated.
 #[test]
@@ -1204,7 +1248,7 @@ fn a_power_failure_after_any_transaction_leaves_whole_transactions() {
     // A new database has another name until it is complete.
     let vfs = open(dir.path());
     vfs.store.sync().unwrap();
-    let recording = record(dir.path());
+    let recording = Recording::of_store(dir.path());
     let mut states = vec![whole(&vfs)];
     let mut moments = vec![recording.moment()];
     let mut promises = vec![(recording.moment(), 0)];

@@ -1,7 +1,10 @@
 //! The tree of a workspace at the moment of a capture: what of it is known, and what has to be
 //! read.
 
-use crate::{contributions::repository::is_shared, limits::SNAPSHOT_TREE_DEPTH_MAX};
+use crate::{
+    attribute_files::AttributeFiles, contributions::repository::is_shared,
+    limits::SNAPSHOT_TREE_DEPTH_MAX,
+};
 use space_core::{
     artifacts::is_transient,
     limits::MODE_MASK,
@@ -14,6 +17,7 @@ use space_core::{
 use space_nfs::{
     proto::FType3,
     storage::{ExtentList, StoreView, StoredInode, ROOT_INO},
+    SpaceVfs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,6 +31,8 @@ const ARTIFACTS: &str = "artifacts/";
 /// What decides whether a file has to be read.
 #[derive(Clone)]
 pub(super) struct TreeRules {
+    /// Has the content that decides whether a file is one of the user.
+    pub(super) vfs: Arc<SpaceVfs>,
     pub(super) ignore: SpaceIgnore,
     /// Digests that the snapshot may name without uploading them.
     pub(super) carry: Arc<BTreeSet<Blake3Digest>>,
@@ -149,6 +155,7 @@ pub(super) struct BuiltTree {
 pub(super) struct Walk<'a> {
     pub(super) view: &'a StoreView,
     rules: &'a TreeRules,
+    attribute_files: AttributeFiles<'a>,
     pub(super) tree: WalkedTree,
     /// Index of each file to read by its inode, because it may have several names.
     seen: BTreeMap<u64, usize>,
@@ -224,6 +231,7 @@ impl<'a> Walk<'a> {
         Self {
             view,
             rules,
+            attribute_files: AttributeFiles::new(&rules.vfs, view),
             tree: WalkedTree::default(),
             seen: BTreeMap::new(),
             unpublished: BTreeSet::new(),
@@ -278,7 +286,9 @@ impl<'a> Walk<'a> {
             });
         }
         let mut slots = Vec::new();
-        for (name, ino) in self.view.dirents(dir_ino)? {
+        let entries = self.view.dirents(dir_ino)?;
+        self.attribute_files.prefetch(&entries)?;
+        for (name, ino) in entries {
             if self.rules.stop.is_cancelled() {
                 return Err(super::stopped());
             }
@@ -287,6 +297,9 @@ impl<'a> Walk<'a> {
                 continue;
             }
             let inode = self.view.named_inode(ino)?;
+            if self.attribute_files.has(&name, &inode)? {
+                continue;
+            }
             let is_artifact = path.starts_with(ARTIFACTS);
             if is_artifact && is_transient(&name) {
                 continue;

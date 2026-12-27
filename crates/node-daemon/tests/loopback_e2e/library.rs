@@ -104,10 +104,13 @@ async fn ask(
     };
     write_frame(tx, &start).await?;
     if let Some(bytes) = stream {
-        let mut out = open_role_uni(conn, role).await;
-        // The Node stops reading a stream that is longer than it was said to be.
-        let _ = out.write_all(bytes).await;
-        let _ = out.finish();
+        // The Node closes the connection when it refuses the request, and stops reading a stream
+        // that is longer than it was said to be. Its answer, if any, is what counts.
+        if let Ok(mut out) = conn.open_uni().await {
+            let _ = out.write_u8(role.as_u8()).await;
+            let _ = out.write_all(bytes).await;
+            let _ = out.finish();
+        }
     }
     let answer = tokio::time::timeout(Duration::from_secs(20), read_frame(rx));
     answer.await.expect("the Node answers")
