@@ -45,8 +45,8 @@ using the Library 'team', which is default_library in /home/me/.config/kleya/con
 
 `--no-library` attaches none. Both options together are refused (`2`).
 
-- **Checked first.** The Library is read, checked and packed before `kleya` asks for `--preset` or contacts the provider, also with `--dry-run`. An invalid or missing one ends the launch with `2`, and nothing is started. So do settings of `--machine` with which the Node would refuse the Library (see [Conflicts](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page)). The Node gets what was checked, also if the files change while it starts.
-- **Launches that do not wait.** `--library` counts as one of the options that `--no-wait-bootstrap` excludes. `default_library` does not: it is not attached then. `--enrollment fingerprint` returns before the Node is paired and attaches neither.
+- **Checked first.** The Library is read, checked and packed before `kleya` asks for `--preset` or contacts the provider, also with `--dry-run`. An invalid or missing one ends the launch with `2`, and nothing is started. For `default_library`, the error also names the file with the setting and `--no-library`, because it can have been set long ago. Settings of `--machine` with which the Node would refuse the Library end the launch in the same way (see [Conflicts](changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page)). The Node gets what was checked, also if the files change while it starts.
+- **Launches that do not wait.** `--library` counts as one of the options that `--no-wait-bootstrap` excludes. `--enrollment fingerprint` returns before the Node is paired and attaches none. A launch that attaches none does not read `default_library`, so a mistake in it does not stop the launch, and stderr begins with `this launch does not attach the Library 'team', which is default_library in <file>, because it does not wait for its Node`. A Library that `--library` names is checked.
 - **What the servers lack.** A missing command or credential of an MCP server is a warning on stderr and does not change the exit code.
 - **A failure.** If the Node refuses the Library, for example because of a conflict, the launch stops like at any failed stage and exits with `2`. If it does not answer or cannot write, that is `74`. The Node stays paired and keeps running. stderr names the items, and then the commands that attach the Library, run the job and open the shell:
 
@@ -56,7 +56,16 @@ using the Library 'team', which is default_library in /home/me/.config/kleya/con
     kleya node apply dev job.json
   ```
 
-- **Any other end.** If a launch has started a Node and ends without an attempt to attach the Library, because it does not wait, failed earlier or was interrupted, the last hint on stderr names the `kleya library attach` command.
+- **Any other end.** If a launch has started a Node and ends without an attempt to attach the Library, because it does not wait, failed earlier or was interrupted, stderr names every step that is not done, in the order of the launch:
+
+  ```text
+  the Node does not have the Library 'team'. Once it is paired and ready, run:
+    kleya space attach work --node dev --ws main
+    kleya node configure dev machine.json
+    kleya library attach team --node dev
+  ```
+
+- **Commands to copy.** Each command that a launch names for a step that it left out can be pasted into a shell, whatever names and paths have in them. It has the `--config`, `--profile` and `--region` of the launch, because a Node that is not paired yet is paired with these. `--config` is left out for the file that `kleya` finds by itself. This also holds for the commands that go on [without the secrets](#launch--connect-chaining).
 
 ---
 

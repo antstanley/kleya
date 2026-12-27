@@ -143,7 +143,7 @@ stderr has one line for each stage and says at least once a minute what the laun
 | `--no-wait-bootstrap` | `running: id=<id> name=<name>`, then `connect with: kleya connect <name>` |
 | `--enrollment fingerprint` | `running: id=<id> name=<name>` |
 
-`ready:` is printed before the Space, the machine settings, the Library and the job, so it stays if one of them fails. If the Library was not attached, stderr names the command that does it, and what else was left out. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
+`ready:` is printed before the Space, the machine settings, the Library and the job, so it stays if one of them fails. If the Library was not attached, stderr names the commands that do this and every other step that was left out, with the `--config`, `--profile` and `--region` of the launch. If the bootstrap has failed, the launch ends with `8` without waiting any longer. If `kleyad` or `kleya-noded` on the Node has another revision, it ends with `74`. The Node keeps running.
 
 ### `kleya list`
 

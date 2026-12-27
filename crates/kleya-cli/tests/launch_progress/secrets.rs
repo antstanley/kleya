@@ -122,6 +122,12 @@ impl Lab {
         (code, screen)
     }
 
+    /// How `kleya` names this command, which needs the configuration of the launch.
+    fn command(&self, command: &str) -> String {
+        let config = self.host.tmp.path().join("config.toml");
+        format!("kleya --config {} {command}", config.display())
+    }
+
     fn output(&self, args: &[&str]) -> Output {
         let mut command: Command = self.host.command(args);
         command.output().unwrap()
@@ -270,10 +276,10 @@ async fn a_session_that_ends_while_the_node_starts_leaves_out_what_needed_it() {
         assert_ne!(code, 0, "{screen}");
         assert!(screen.contains(rest), "{screen}");
         let presets = "--preset npm --preset gh";
-        let apply = format!("kleya node apply new {} {presets}", lab.job);
+        let apply = lab.command(&format!("node apply new {} {presets}", lab.job));
         assert_eq!(screen.contains(&apply), times == 0, "{screen}");
         assert!(
-            screen.contains(&format!("kleya connect new {presets}")),
+            screen.contains(&lab.command(&format!("connect new {presets}"))),
             "{screen}"
         );
         assert_eq!(lab.state(), Some(HostBindingState::Paired));
@@ -291,9 +297,9 @@ async fn a_launch_whose_node_takes_no_job_any_more_says_how_to_go_on() {
     let args = launch_args(&[&flags[..], &["--preset", "npm"]].concat());
     let (code, screen) = lab.agree(&args, 1).await;
     assert_eq!(code, 8, "{screen}");
-    let apply = format!("kleya node apply new {} --preset npm", lab.job);
-    for command in [apply.as_str(), "kleya connect new --preset npm"] {
-        assert_eq!(screen.matches(command).count(), 1, "{screen}");
+    let apply = lab.command(&format!("node apply new {} --preset npm", lab.job));
+    for command in [apply, lab.command("connect new --preset npm")] {
+        assert_eq!(screen.matches(&command).count(), 1, "{screen}");
     }
     lab.assert_nothing_sent(&screen);
 }
@@ -327,10 +333,12 @@ async fn no_secret_is_sent_before_the_library_is_attached() {
     let lab = lab_with(refuses_it);
     let (code, screen) = lab.agree(&flags(&lab.job), 1).await;
     assert_eq!(code, 2, "{screen}");
-    let job = format!("  kleya node apply new {} --preset npm", lab.job);
-    let commands = ["  kleya library attach team --node new", &job];
-    for command in [&commands[..], &["  kleya connect new --preset npm"]].concat() {
-        assert_eq!(screen.matches(command).count(), 1, "{screen}");
+    for command in [
+        "library attach team --node new",
+        &format!("node apply new {} --preset npm", lab.job),
+        "connect new --preset npm",
+    ] {
+        assert_eq!(screen.matches(&lab.command(command)).count(), 1, "{screen}");
     }
     assert_eq!((lab.sent().0.len(), lab.recorded()), (0, 0), "{screen}");
     assert_eq!(lab.script.lock().unwrap().requests.len(), 1);

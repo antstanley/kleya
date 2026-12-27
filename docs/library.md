@@ -84,11 +84,12 @@ To use one for every launch, name it in `~/.config/kleya/config.toml`:
 default_library = "team"
 ```
 
-Each launch then says that it uses this Library and why. `--library` replaces it, and `--no-library` leaves it out. Nodes that you have already are not changed.
+Each launch then says that it uses this Library and why. If the Library is missing or not valid, the launch exits `2`, and the error names the file with the setting. `--library` replaces it, and `--no-library` leaves it out. Nodes that you have already are not changed.
 
 - **A program or credential is missing.** That is a warning, and the launch goes on.
 - **The Node does not take the Library.** The launch stops before the job and the shell. The Node keeps running, and stderr names the commands that do the rest. Do not launch again.
-- **`--no-wait-bootstrap` and `--enrollment fingerprint`** end before the Node can take a Library, so stderr names the command for later. `--library` cannot be combined with `--no-wait-bootstrap`.
+- **The launch fails or is interrupted earlier.** stderr names the commands for the Library and for every other step that is not done, in their order.
+- **`--no-wait-bootstrap` and `--enrollment fingerprint`** end before the Node can take a Library, so stderr names the command for later. They do not check `default_library`. `--library` cannot be combined with `--no-wait-bootstrap`.
 
 ### What happens to your own settings
 

@@ -14,6 +14,7 @@ use crate::{
     },
     envelope::{print_json_list, ProviderPluginStatus},
     interrupt::{give_way, told_apart, wait_or_cancel},
+    launch_rest::Step,
     launch_wait::{self, pair_and_wait, Progress, WaitEnd},
     library::LaunchLibrary,
     memory::{SessionEnd, Unsaid},
@@ -291,7 +292,7 @@ pub async fn run_launch(
     let library = LaunchLibrary::choose(args, cfg)?;
     let ended = launch_and_set_up(args, cli, cfg, library.as_ref(), started, cancel).await;
     if let Some(library) = &library {
-        library.say_if_left_out();
+        library.say_if_left_out(args, cfg);
     }
     ended
 }
@@ -452,6 +453,7 @@ async fn launch_and_set_up(
         job: job_bundle.as_ref(),
         secrets: LaunchSecrets {
             args,
+            cfg,
             handle: started.handle,
             consented: consented.as_ref(),
         },
@@ -598,12 +600,16 @@ async fn set_up_node(
         options.lease_mode = Some(mode);
         space::attach_new_node(cfg, space_name, binding, &options, cancel).await?;
     }
+    if let Some(library) = setup.library {
+        library.reached(Step::Machine);
+    }
     if let Some(bytes) = setup.machine {
         output::hint("applying machine settings");
         let configure = run_node_configure(cfg, binding, bytes);
         wait_or_cancel(host_id, cancel, configure).await?;
     }
     if let Some(library) = setup.library {
+        library.reached(Step::Library);
         let node = (setup.secrets.handle, binding);
         library.attach(args, cfg, node, cancel).await?;
     }

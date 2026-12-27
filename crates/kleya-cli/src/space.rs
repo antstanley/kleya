@@ -75,7 +75,7 @@ mod unmount;
 
 pub(crate) use access::Change;
 use access::INTERRUPTED;
-pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
+pub(crate) use grants::{attach_new_node, enter_on_node, Scope, DEFAULT_WORKSPACE};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub(crate) use place::size;

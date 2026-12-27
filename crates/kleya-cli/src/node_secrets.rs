@@ -4,12 +4,13 @@ use crate::{
     bus::KleyadBus,
     clap_args::LaunchArgs,
     interrupt::wait_or_cancel,
+    launch_rest::{commands_from, Step},
     node_session::{self, NodeSession},
     session::{
         say_how_to_go_on, AtTerminal, Consented, ForRun, Named, Plan, Purpose, Receiver, Terms,
     },
 };
-use kleya_core::{util::shell_word, ParsedConfig, Result};
+use kleya_core::{ParsedConfig, Result};
 use kleya_ipc::HostBinding;
 use node_core::RunCredentialsId;
 use tokio_util::sync::CancellationToken;
@@ -105,6 +106,7 @@ const fn programs_of_launch(args: &LaunchArgs) -> &'static str {
 /// What the operator has agreed to send to the job and the shell of a launch.
 pub(crate) struct LaunchSecrets<'a> {
     pub(crate) args: &'a LaunchArgs,
+    pub(crate) cfg: &'a ParsedConfig,
     /// How the operator names the Node.
     pub(crate) handle: &'a str,
     pub(crate) consented: Option<&'a Consented<'a, 'a>>,
@@ -119,39 +121,13 @@ impl<'a> LaunchSecrets<'a> {
         let Some(consented) = self.consented else {
             return Ok(None);
         };
-        let rest = commands_for_rest(self.args, self.handle, for_job);
+        let first = if for_job { Step::Job } else { Step::Shell };
+        let rest = commands_from(first, self.args, self.cfg, self.handle);
+        debug_assert!(!rest.is_empty(), "nobody would get the secrets");
         let secrets = ForRun::issue(consented, self.handle, binding);
         let secrets = secrets.inspect_err(|_| say_how_to_go_on(&rest))?;
         Ok(Some(secrets.or_else_go_on(rest)))
     }
-}
-
-/// The commands that run the job, if this is `with_job`, and open the shell of a launch.
-pub(crate) fn commands_for_rest(args: &LaunchArgs, handle: &str, with_job: bool) -> Vec<String> {
-    // A new Node can have any name, and the operator copies these into a shell.
-    let handle = shell_word(handle);
-    let mut presets = String::new();
-    for preset in &args.secrets.presets {
-        presets.push_str(" --preset ");
-        presets.push_str(preset);
-    }
-    let mut commands = Vec::new();
-    if let Some(job) = args.remote_job.as_ref().filter(|_| with_job) {
-        let job = shell_word(&job.to_string_lossy());
-        commands.push(format!("kleya node apply {handle} {job}{presets}"));
-    }
-    if args.connect {
-        commands.push(match &args.space {
-            None => format!("kleya connect {handle}{presets}"),
-            Some(space) => {
-                let ws = args.ws.iter().map(|ws| format!(" --ws {ws}"));
-                let ws: String = ws.collect();
-                format!("kleya node harness {handle} --pty --space {space}{ws}{presets} -- bash -l")
-            }
-        });
-    }
-    debug_assert!(with_job || args.connect, "nobody would get the secrets");
-    commands
 }
 
 #[cfg(test)]
@@ -170,27 +146,13 @@ mod tests {
     }
 
     #[test]
-    fn the_rest_of_a_launch_is_named_as_commands() {
-        const PRESETS: &str = "--preset npm --preset docs=DOCS_KEY";
-        let both = launch("--connect --remote-job a&b.json");
+    fn the_question_names_the_programs_that_get_the_secrets() {
+        let both = launch("--connect --remote-job job.json");
         assert_eq!(programs_of_launch(&both), "its job and its shell");
-        let connect = format!("kleya connect dev {PRESETS}");
-        let apply = format!("kleya node apply dev 'a&b.json' {PRESETS}");
         assert_eq!(
-            commands_for_rest(&both, "dev", true),
-            [apply, connect.clone()]
+            programs_of_launch(&launch("--remote-job job.json")),
+            "its job"
         );
-        assert_eq!(commands_for_rest(&both, "dev", false), [connect]);
-        let odd = format!("kleya connect 'dev; x' {PRESETS}");
-        assert_eq!(commands_for_rest(&both, "dev; x", false), [odd]);
-
-        let job = launch("--remote-job job.json");
-        assert_eq!(programs_of_launch(&job), "its job");
-        assert_eq!(commands_for_rest(&job, "dev", true).len(), 1);
-        let in_space = launch("--connect --space work --ws a-1");
-        assert_eq!(programs_of_launch(&in_space), "its shell");
-        let expected =
-            format!("kleya node harness dev --pty --space work --ws a-1 {PRESETS} -- bash -l");
-        assert_eq!(commands_for_rest(&in_space, "dev", false), [expected]);
+        assert_eq!(programs_of_launch(&launch("--connect")), "its shell");
     }
 }

@@ -7,10 +7,9 @@ use nix::{
 };
 use std::{fs::Permissions, os::unix::fs::PermissionsExt as _, process::Command};
 
-const ATTACH: &str = "  kleya library attach team --node new";
 const STAGE: &str = "attaching the Library 'team'";
-const LEFT_OUT: &str = "the Node does not have the Library 'team'. Once it is paired and ready, \
-                        run: kleya library attach team --node new";
+const LEFT_OUT: &str =
+    "the Node does not have the Library 'team'. Once it is paired and ready, run:";
 const GO_ON: &str =
     "the Node keeps running, and nothing after this step was done. To go on, run again:";
 
@@ -121,6 +120,29 @@ impl Desk {
             "using the Library 'team', which is default_library in {}; --no-library leaves it out",
             self.config().display()
         )
+    }
+
+    /// The line with this command. Without the configuration, it would look for another `kleyad`,
+    /// and for other settings of the provider and sources of `--preset`.
+    fn command(&self, command: &str) -> String {
+        format!("  kleya --config {} {command}", self.config().display())
+    }
+
+    fn attach(&self) -> String {
+        self.command("library attach team --node new")
+    }
+
+    /// Check that `run` ended with this hint, and with these commands and nothing else.
+    #[track_caller]
+    fn assert_left_out(&self, run: &Ended, commands: &[String]) {
+        let at = run.lines.iter().position(|line| line == LEFT_OUT);
+        let at = at.unwrap_or_else(|| panic!("{:?}", run.lines));
+        let named: Vec<_> = run.lines[at + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("  "))
+            .collect();
+        assert_eq!(named, commands.iter().collect::<Vec<_>>());
+        assert_eq!(run.lines.iter().filter(|line| *line == LEFT_OUT).count(), 1);
     }
 
     fn provider_called(&self) -> bool {
@@ -286,6 +308,18 @@ async fn nothing_is_launched_with_a_library_that_cannot_be_attached() {
                 assert_eq!(run.code, Some(2), "{:?}", run.lines);
                 assert!(run.contains(reason), "{:?}", run.lines);
                 assert_eq!(run.has(&desk.announced()), is_default, "{:?}", run.lines);
+                // The error itself says what somebody can do who has forgotten the setting.
+                let error = run.lines.last().unwrap();
+                assert_eq!(
+                    error.contains("--no-library"),
+                    is_default || !more.is_empty()
+                );
+                let place = format!("default_library in {}", desk.config().display());
+                assert_eq!(
+                    error.contains(&place),
+                    is_default && more.is_empty(),
+                    "{error}"
+                );
                 assert!(!desk.provider_called() && desk.state().is_none());
                 assert!(!run.contains("does not have"), "{:?}", run.lines);
             }
@@ -350,8 +384,8 @@ async fn a_node_that_refuses_the_library_stays_and_the_rest_is_named() {
         assert_eq!(desk.kinds(), ["library-attach"]);
         let at = run.lines.iter().position(|line| line == GO_ON);
         let at = at.unwrap_or_else(|| panic!("{:?}", run.lines));
-        let job = format!("  kleya node apply new {}", desk.job);
-        assert_eq!(run.lines[at + 1..at + 3], [ATTACH.to_owned(), job]);
+        let job = desk.command(&format!("node apply new {}", desk.job));
+        assert_eq!(run.lines[at + 1..at + 3], [desk.attach(), job]);
         assert!(run.lines[at + 3].contains(reason), "{:?}", run.lines);
         assert_eq!((run.lines.len(), run.has(LEFT_OUT)), (at + 4, false));
         if code == 2 {
@@ -378,8 +412,13 @@ async fn a_launch_that_does_not_wait_names_the_command() {
         let run = desk.launch(flags).await;
         assert_eq!(run.code, Some(0), "{:?}", run.lines);
         assert!(run.stdout.starts_with("running: "), "{}", run.stdout);
-        assert_eq!(run.lines[0], desk.announced());
-        assert_eq!(run.lines.last().unwrap(), LEFT_OUT);
+        let why = format!(
+            "this launch does not attach the Library 'team', which is default_library in {}, \
+             because it does not wait for its Node",
+            desk.config().display()
+        );
+        assert_eq!(run.lines[0], why);
+        desk.assert_left_out(&run, &[desk.attach()]);
         assert_eq!(desk.kinds(), [""; 0]);
     }
     // Who names a Library wants it attached.
@@ -397,11 +436,63 @@ async fn a_launch_that_does_not_wait_names_the_command() {
         .launch(&["--library", "team", "--enrollment", "fingerprint"])
         .await;
     assert_eq!(run.code, Some(0), "{:?}", run.lines);
-    assert_eq!(run.lines.last().unwrap(), LEFT_OUT);
+    desk.assert_left_out(&run, &[desk.attach()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_launch_that_ends_before_the_library_names_the_command_once() {
+async fn a_default_library_that_is_not_attached_cannot_stop_a_launch() {
+    for flags in [
+        &["--no-wait-bootstrap"][..],
+        &["--enrollment", "fingerprint"],
+    ] {
+        for is_there in [true, false] {
+            let desk = Desk::new(takes_it).with_default();
+            provide_new_node(&desk.host, !flags.contains(&"fingerprint"));
+            if is_there {
+                write_library(desk.host.tmp.path(), "[mcp.local]\ncommand = \"npx\"\n");
+            } else {
+                let libraries = desk.host.tmp.path().join(".config/kleya/libraries");
+                fs::remove_dir_all(libraries).unwrap();
+            }
+            let run = desk.launch(flags).await;
+            assert_eq!(run.code, Some(0), "{:?}", run.lines);
+            assert_eq!(desk.state(), Some(HostBindingState::Pending));
+            desk.assert_left_out(&run, &[desk.attach()]);
+        }
+    }
+}
+
+/// A Node that is not paired yet is paired by the command that is named, with the region and
+/// profile of the launch.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_commands_have_the_options_of_the_launch() {
+    let desk = Desk::new(takes_it);
+    let libraries = desk.host.tmp.path().join(".config/kleya/libraries");
+    let own = desk.host.tmp.path().join("it's my own");
+    fs::rename(libraries.join("team"), &own).unwrap();
+    let options = ["--region", "eu-west-1", "--profile", "my lab"];
+    let flags = [&options[..], &["--library", own.to_str().unwrap()]].concat();
+    for (says, code, last) in [
+        (None, 130, false),
+        (Some(refuses_it as fn(&_) -> _), 2, true),
+    ] {
+        desk.script.lock().unwrap().library_says = says;
+        let is_attaching = |desk: &Desk, _: &str| !last && !desk.kinds().is_empty();
+        let run = desk.launch_until(&flags, is_attaching).await;
+        assert_eq!(run.code, Some(code), "{:?}", run.lines);
+        let expected = format!(
+            "  kleya --config {} --profile 'my lab' --region eu-west-1 library attach \
+             '{}/it'\\''s my own' --node new",
+            desk.config().display(),
+            desk.host.tmp.path().display()
+        );
+        assert!(run.has(GO_ON) && run.has(&expected), "{:?}", run.lines);
+        desk.script.lock().unwrap().requests.clear();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_ends_before_the_library_names_all_that_is_left() {
     // The settings are not applied, or the Node never gets ready.
     for is_ready in [true, false] {
         let desk = Desk::new(takes_it);
@@ -413,12 +504,19 @@ async fn a_launch_that_ends_before_the_library_names_the_command_once() {
                 script.readiness = [refusal].into();
             }
         }
-        let flags = ["--library", "team", "--machine", &desk.machine];
+        let work = ["--machine", &desk.machine, "--remote-job", &desk.job];
+        let flags = [&["--library", "team"], &work[..]].concat();
         let run = desk.launch(&flags).await;
         let expected = if is_ready { 74 } else { 8 };
         assert_eq!(run.code, Some(expected), "{:?}", run.lines);
-        let count = run.lines.iter().filter(|line| *line == LEFT_OUT).count();
-        assert_eq!((count, run.has(STAGE)), (1, false), "{:?}", run.lines);
+        assert!(!run.has(STAGE), "{:?}", run.lines);
+        // The Library alone would leave the Node without its settings and its job.
+        let left = [
+            desk.command(&format!("node configure new {}", desk.machine)),
+            desk.attach(),
+            desk.command(&format!("node apply new {}", desk.job)),
+        ];
+        desk.assert_left_out(&run, &left);
     }
 }
 
@@ -432,7 +530,7 @@ async fn an_interrupt_names_what_the_node_does_not_have() {
     let is_waiting = |_: &Desk, shown: &str| shown.contains("cloud-init is running");
     let run = desk.launch_until(&flags, is_waiting).await;
     assert_eq!((run.code, run.stdout.as_str()), (Some(130), ""));
-    assert!(run.has(LEFT_OUT), "{:?}", run.lines);
+    desk.assert_left_out(&run, &[desk.attach()]);
     assert_eq!(desk.state(), Some(HostBindingState::Paired));
 
     // While the Node writes the Library, which it then completes on its own.
@@ -442,7 +540,7 @@ async fn an_interrupt_names_what_the_node_does_not_have() {
     let is_attaching = |desk: &Desk, _: &str| !desk.kinds().is_empty();
     let run = desk.launch_until(&flags, is_attaching).await;
     assert_eq!((run.code, run.stdout.as_str()), (Some(130), READY));
-    assert!(run.has(GO_ON) && run.has(ATTACH), "{:?}", run.lines);
+    assert!(run.has(GO_ON) && run.has(&desk.attach()), "{:?}", run.lines);
     assert!(!run.has(LEFT_OUT), "{:?}", run.lines);
     assert_eq!(desk.kinds(), ["library-attach"]);
 }

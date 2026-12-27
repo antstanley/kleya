@@ -24,7 +24,7 @@ use space_core::{
 use tokio_util::sync::CancellationToken;
 
 /// Workspace of a command that enters a Space on a Node without `--ws`.
-pub(super) const DEFAULT_WORKSPACE: &str = "main";
+pub(crate) const DEFAULT_WORKSPACE: &str = "main";
 /// Workspaces that one message lists. A Node could name any number of them.
 const NAMED_WORKSPACES_MAX: usize = 16;
 

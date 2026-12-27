@@ -579,7 +579,7 @@ Becomes:
 
 Append to the paragraph:
 
-> `--library` counts as one of these options. `default_library` does not: with `--no-wait-bootstrap`, it is not attached, and stderr names the `kleya library attach` command. `--enrollment fingerprint` returns before the Node is paired and names that command in both cases. An invalid Library fails before anything is launched, also with `--dry-run`, and so do settings of `--machine` with which the Node would refuse the Library. A conflict stops the launch like any failed stage and exits with `2`. A missing command or credential of an MCP server is a warning here and does not change the exit code.
+> `--library` counts as one of these options. `default_library` does not: with `--no-wait-bootstrap`, it is neither read nor attached, and stderr names the `kleya library attach` command. `--enrollment fingerprint` returns before the Node is paired and names that command in both cases, and does not read `default_library` either. Any other invalid Library fails before anything is launched, also with `--dry-run`, and so do settings of `--machine` with which the Node would refuse the Library. A conflict stops the launch like any failed stage and exits with `2`. A missing command or credential of an MCP server is a warning here and does not change the exit code.
 
 Pull request 3 has applied this as a section of its own, [Library of a launch](../06-launch-and-connect.md#library-of-a-launch), which also says what stderr has when `default_library` is used, and which commands it names if the Library was not attached.
 

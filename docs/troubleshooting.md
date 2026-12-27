@@ -253,10 +253,12 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 
 ### A launch did not attach the Library (exit `2` or `74`)
 
-The Node runs and stays paired, so do not launch again.
+Unless nothing was started, the Node runs, so do not launch again.
 
 - **`the Node refused the Library '...'`** (exit `2`): the lines before it name what is in conflict. Rename or remove it on the Node, or change the Library, and then run the commands that `kleya` prints under `To go on`.
-- **Another reason, or an interrupt:** run the same commands. If the Node has the Library already, `kleya library attach` changes nothing.
+- **`the Node does not have the Library '...'`**: the launch ended before this step. Wait until the Node is ready, and run the commands below that line in their order.
+- **`the Library '...' cannot be used`** (exit `2`): nothing was started. The Library is `default_library` in the file that the error names. Correct one of the two, or launch with `--no-library`.
+- **Another reason, or an interrupt:** run the commands under `To go on`. If the Node has the Library already, `kleya library attach` changes nothing.
 - **`the settings of --machine and the Library '...' exclude each other`** (exit `2`): nothing was started. The document manages a file that the Library writes to, or moves the directory of a harness with a variable such as `CODEX_HOME`. Remove that, or launch with `--no-library`.
 
 ### `Node '...' did not answer within 30 s` (exit `74`)
