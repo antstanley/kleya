@@ -71,7 +71,7 @@ Provider lookup through the selected `kleya-node-<provider>` plugin (`node-provi
 Mapped by each compute provider plugin (`ProviderNodeState` in [`nodes/specs/canonical-types.schema.json`](nodes/specs/canonical-types.schema.json)):
 
 ```text
-   pending ── Launch ──▶ running ── Terminate ──▶ stopping ──▶ terminated
+   pending ── Launch ──▶ running ── Terminate ──▶ terminating ──▶ terminated
                             │
                             ├── stopping ──▶ stopped
                             │

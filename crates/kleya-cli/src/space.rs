@@ -60,6 +60,8 @@ mod creds;
 pub(crate) mod enter;
 mod exec;
 mod grants;
+mod host_env;
+mod host_files;
 mod init;
 mod local_copy;
 mod lost_record;
@@ -77,7 +79,7 @@ mod unmount;
 
 pub(crate) use access::Change;
 use access::INTERRUPTED;
-pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
+pub(crate) use grants::{attach_new_node, enter_on_node, Scope, DEFAULT_WORKSPACE};
 pub(crate) use local_copy::left_copy;
 use local_copy::{Asked, Followed};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
@@ -171,7 +173,7 @@ pub async fn run_space(
             };
             grants::run_attach(cfg, &name, &node, (&ws, shared_write), options, cancel).await
         }
-        SpaceCommand::Scratch { action } => run_space_scratch(action).await,
+        SpaceCommand::Scratch { action } => run_space_scratch(action, cfg, cancel).await,
         SpaceCommand::Artifact { action } => artifact::run(action, cancel).await,
         SpaceCommand::Quarantine { action } => quarantine::run(action, cancel).await,
         SpaceCommand::Creds { action } => creds::run(action, cfg, cancel).await,
@@ -184,8 +186,20 @@ pub async fn run_space(
             ws,
             no_watch,
             own_variables,
+            no_host_files,
             argv,
-        } => exec::run_space_exec(&name, &ws, &own_variables, &argv, !no_watch).await,
+        } => {
+            exec::run_space_exec(
+                &name,
+                &ws,
+                &own_variables,
+                &argv,
+                !no_watch,
+                !no_host_files,
+                cancel,
+            )
+            .await
+        }
         SpaceCommand::Gc { name, dry_run } => {
             place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
             run_space_gc(cfg, &name, dry_run, cancel).await
@@ -520,10 +534,21 @@ async fn list_workspaces(space_name: &SpaceName, json: bool) -> Result<i32> {
     }
 }
 
-async fn run_space_scratch(action: SpaceScratchCommand) -> Result<i32> {
+async fn run_space_scratch(
+    action: SpaceScratchCommand,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
     let (name, clean) = match action {
         SpaceScratchCommand::Path { name } => (name, false),
-        SpaceScratchCommand::Clean { name } => (name, true),
+        SpaceScratchCommand::Clean {
+            name,
+            host_files: true,
+        } => {
+            let space = parse_space_name(&name)?;
+            return host_files::run_clean(cfg, &space, cancel).await;
+        }
+        SpaceScratchCommand::Clean { name, .. } => (name, true),
     };
     let mp = mounted_space_root(&name).await?;
     let scratch = mp.join("scratch");
@@ -1027,8 +1052,9 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
                 durability,
                 stuck_mount: _,
                 lost_writes,
+                host_files_left,
             } => {
-                unmount::hint_each([None, lost_writes]);
+                unmount::hint_each([lost_writes, host_files::left_note(host_files_left)]);
                 match unmount::Kept::new(store_retained, durability) {
                     None => return RemoteUnmount::Confirmed { left: None },
                     Some(kept) if kept.has_every_edit_stored() => {
@@ -1552,6 +1578,7 @@ mod tests {
             durability: status,
             stuck_mount: None,
             lost_writes: None,
+            host_files_left: None,
         }
     }
 
@@ -1691,6 +1718,7 @@ mod tests {
             credential_sources: SessionSources::new(),
             author_template: None,
             hydration: None,
+            host_files: None,
         };
         ensure_private_dir(&spaces_dir)?;
         init::create_in(

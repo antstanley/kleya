@@ -149,6 +149,7 @@ async fn dry_run(fake: &FakeAws) -> Result<LaunchOutcome, AwsPluginError> {
         region: REGION.into(),
         scope: place.scope(),
         setup: Some(Setup::new(&sdk, place)),
+        is_aws: true,
     };
     let cancel = CancellationToken::new();
     provider.launch(&spec, &cfg, &cancel).await

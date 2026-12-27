@@ -259,6 +259,28 @@ fn a_malformed_reply_of_a_provider_is_an_io_error_that_does_not_quote_it() {
     }
 }
 
+/// A plugin that was updated alone can say what this `kleya` cannot read yet.
+#[test]
+fn a_state_or_field_of_a_later_plugin_names_the_update() {
+    let host = Host::new();
+    let node = json!({
+        "provider": "mock", "scope": "lab", "node_id": "n", "state": "resting", "managed": true,
+    });
+    for reply in [
+        json!({"kind": "nodes", "id": 0, "nodes": [node]}),
+        json!({
+            "kind": "error", "id": 0, "code": "not-found", "message": "none", "since": "today",
+        }),
+    ] {
+        host.provider(&reply.to_string());
+        let (code, out, err) = host.ask_provider(&["list"]);
+        assert_eq!((code, out.as_str()), (74, ""), "{err}");
+        assert!(err.contains("kleya-node-mock"), "{err}");
+        assert!(err.contains("another version than this kleya"), "{err}");
+        assert!(err.contains("Run: kleya update"), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() {
     let host = Host::new();
@@ -274,9 +296,14 @@ async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() 
         assert!(err.contains("may have been launched"), "{err}");
         assert!(!err.contains("forged"), "{err}");
     }
+    let node = json!({
+        "provider": "mock", "scope": "lab", "node_id": UPDATED_NODE, "state": "running",
+        "managed": true,
+    });
+    let node = json!({"kind": "node", "id": 0, "node": node});
     write_exec(
         &host.bin_dir.join("kleya-node-mock"),
-        "read -r _; echo forged",
+        &format!("read -r _; echo '{node}'; read -r _; echo forged"),
     );
     let (code, _, err) = host.ask_provider(&["terminate", UPDATED_NODE, "--yes"]);
     assert_eq!(code, 74, "{err}");
@@ -425,6 +452,7 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
             shared: hostile_shared(),
         }),
         hydration: None,
+        host_files: Vec::new(),
         grant: None,
         stuck_mount: None,
         lost_writes: None,
@@ -495,7 +523,11 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     let (_, out, _) = host.ask_space(reported, &args).await;
     let document: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(document["data"]["hydration"], hydration);
+}
 
+#[tokio::test]
+async fn the_author_of_a_verified_commit_is_escaped() {
+    let host = Host::new();
     let author_name = reordering();
     let author = AuthorIdentity::new(author_name, "dev@example.com").unwrap();
     let verified = SpaceIpcResponse::CommitVerified {
@@ -856,6 +888,7 @@ async fn a_program_in_a_workspace_writes_to_the_operators_streams() {
     let answer = value(&SpaceIpcResponse::ExecEnv {
         env: raw.into(),
         mountpoint: Some(mount.display().to_string()),
+        host_files: None,
     });
     for reader in [true, false] {
         let server = host.space(answer.clone());

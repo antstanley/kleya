@@ -3,6 +3,7 @@
 //! Never consults cloud provisioning credential chains. Issued `SessionPacket` payloads are
 //! returned in `Zeroizing` memory for delivery to `kleya-spaced` (never via legacy SSH `SendEnv`).
 
+mod approval;
 mod consent;
 mod delivery;
 mod plan;
@@ -13,7 +14,7 @@ mod tool;
 pub use consent::{AtTerminal, Consent};
 pub(crate) use delivery::{check_fits, prepare_to_send, say_how_to_go_on, ForRun, Named};
 pub use kleya_core::secrets::SessionPacket;
-pub use plan::{Authorized, Consented, Plan, Purpose, Receiver, Sources, Terms};
+pub use plan::{Authorized, Consented, Plan, Purpose, Receiver, Sources, StoredUse, Terms};
 
 use kleya_core::{
     secrets::{SecretVariable, AGENT_VARIABLES},

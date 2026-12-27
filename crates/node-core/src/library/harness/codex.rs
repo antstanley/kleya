@@ -12,6 +12,7 @@ pub(super) fn table(servers: &BTreeMap<LibraryServerName, Resolved>) -> ConfigTa
         harness: HarnessId::Codex,
         files: FILES,
         format: ConfigFormat::Toml,
+        is_strict_json: false,
         keys: &["mcp_servers"],
         entries: entries(servers, entry),
     }

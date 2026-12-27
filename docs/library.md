@@ -2,7 +2,7 @@
 
 A **Library** is one definition of the skills, MCP servers and plugins that your coding harnesses should have. Without it, you repeat the same setup for every harness on every machine, because each one has its own place and format for MCP servers.
 
-You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach`.
+You write a Library once, check it with `kleya library check`, and put it on your Nodes with `kleya library attach` or while you [launch](#attach-it-at-launch) them.
 
 ## Quick start
 
@@ -70,6 +70,27 @@ dev	missing-command	issues
 
 `missing-command` means that the Library is attached, but the program of this server is not on the Node. Kleya installs no programs. `missing-credential` names a value that this release cannot deliver yet. The server starts without it.
 
+### Attach it at launch
+
+```bash
+kleya launch --name dev --library team
+```
+
+`kleya` checks the Library before it starts anything. If it is not valid, or does not go together with the settings of `--machine`, the launch exits `2` and costs nothing. `--dry-run` checks it too. The Node gets the Library as it was at that moment, after the machine settings and before `--remote-job` and `--connect`.
+
+To use one for every launch, name it in `~/.config/kleya/config.toml`:
+
+```toml
+default_library = "team"
+```
+
+Each launch then says that it uses this Library and why. If the Library is missing or not valid, the launch exits `2`, and the error names the file with the setting. `--library` replaces it, and `--no-library` leaves it out. Nodes that you have already are not changed.
+
+- **A program or credential is missing.** That is a warning, and the launch goes on.
+- **The Node does not take the Library.** The launch stops before the job and the shell. The Node keeps running, and stderr names the commands that do the rest. Do not launch again.
+- **The launch fails or is interrupted earlier.** stderr names the commands for the Library and for every other step that is not done, in their order.
+- **`--no-wait-bootstrap` and `--enrollment fingerprint`** end before the Node can take a Library, so stderr names the command for later. They do not check `default_library`. `--library` cannot be combined with `--no-wait-bootstrap`.
+
 ### What happens to your own settings
 
 Harnesses keep MCP servers in the same file as your settings, for example `~/.codex/config.toml`. Kleya adds and removes only its own entries. Your values, comments and layout stay. Only a comment that you write inside an entry of Kleya goes when that entry goes. It records what it wrote and never overwrites anything else:
@@ -100,12 +121,14 @@ If the Node stops in the middle of a change, the next request to it completes th
 |---|---|
 | `version` | `1` |
 | `name` | Lower-case letters, digits and `-`, a letter first, at most 32. Not `kleya-library` |
-| `harnesses` | Harnesses that get the Library. Default: all of `claude-code`, `codex`, `opencode`, `grok` and `antigravity` |
+| `harnesses` | Harnesses that get the Library. Default: all of `claude-code`, `codex`, `opencode`, `grok`, `antigravity` and `omp` |
 | `[skills.<label>]` | `path` to a skill, or to a directory whose children are all skills |
 | `[mcp.<name>]` | One MCP server, see below |
 | `[plugins.<label>]` | `path` to a plugin, see below |
 
 Unknown fields and duplicate keys are errors.
+
+A new release of Kleya can support more harnesses, and a Library without `harnesses` then gets them too. It has another digest from then on, so `status` shows `outdated` until the next `attach`. An older `kleya` on another machine still computes the old digest: it also shows `outdated`, and an `attach` from there takes the new harnesses out again. If you share Nodes with others, update together, or write `harnesses`.
 
 ### MCP servers
 
@@ -122,7 +145,7 @@ cwd = "work"
 url = "https://mcp.example.com/docs"
 headers = { X-Tenant = "public" }
 bearer = { credential = "docs" }
-harnesses = ["claude-code", "codex", "opencode", "grok"]
+harnesses = ["claude-code", "codex", "opencode", "grok", "omp"]
 ```
 
 | Field | Rule |
@@ -151,6 +174,8 @@ Never write a secret into a Library. Write `{ credential = "NAME" }` instead, wh
 
 A literal value is refused if the name of the variable, header or query parameter ends with `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `PRIVATE_KEY`, and for `Authorization`, `Proxy-Authorization` and `Cookie`. `args` are not checked. They show in the list of processes, so keep secrets out of them.
 
+**A running process keeps an old value.** After a credential changes, end every session of the harness. OMP also keeps servers running in the background, see [OMP](#omp).
+
 Antigravity CLI reads only literal headers. Leave it out with `harnesses` for a server that needs a credential in a header.
 
 ### Skills
@@ -168,7 +193,7 @@ omit = ["hooks"]
 
 [plugins.deploy.mcp.deployment-api]
 bearer = { credential = "deploy" }
-harnesses = ["claude-code", "codex", "opencode", "grok"]
+harnesses = ["claude-code", "codex", "opencode", "grok", "omp"]
 ```
 
 What some harness does not support is refused until you leave it out with `omit`:
@@ -182,6 +207,28 @@ What some harness does not support is refused until you leave it out with `omit`
 A table `[plugins.<label>.mcp.<server>]` adds credentials (`env`, `headers`, `bearer`), `harnesses` or `floating` to a server of the plugin. It cannot replace what the plugin sets.
 
 A package that has only `.claude-plugin/plugin.json` is not a neutral plugin. You can use its `skills/` directory in `[skills.<label>]` and declare its servers yourself.
+
+## Differences between the harnesses
+
+### OMP
+
+OMP (`omp`) gets its servers in `~/.omp/agent/mcp.json` and reads the skills in `~/.agents/skills/`.
+
+- **The file must be plain JSON.** OMP ignores all of it for one comment or one trailing comma. With a byte order mark, it forgets which servers you have disabled. `attach` refuses such a file. If you add one of these later, `status` and `detach` still work, but OMP does not read the file as you mean it.
+- **OMP also reads `~/.omp/agent/.mcp.json`.** Of two servers with one name, it takes the one in `mcp.json`, so yours would no longer start. `attach` refuses a Library with a server that you have there. It also refuses one with a new server for OMP if this file is a symlink or larger than 1 MiB, because Kleya does not read it then.
+- **Literal values arrive as you wrote them.** OMP would run a value that begins with `!`, and replace one that is the name of a variable. Kleya writes them so that it does neither. The literals in `env` therefore show in the list of processes, like `args`. A header with an empty value is refused, because OMP leaves it out.
+- **OMP prefers its own tools.** Depending on its settings, it leaves out servers of Exa, servers that control a browser and a server with the command `node_repl`. It also starts only one of two servers that are the same. `kleya library check` has a note for each.
+- **Sessions share servers.** A background process of OMP starts each server and gives it to every session. A session gets a server of its own for another credential only if the variable has a word such as `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `AUTH` in its name. With any other name, such as `DATABASE_URL`, it can get the server of an earlier session, with the old value or one that this session was not given. Choose names with such a word. A server can run on for 5 minutes after the last session. After a credential changes, end every session and wait until `omp ps` no longer lists the server, or run `omp ps stop <name>`.
+- **In your home directory, OMP also reads `~/.codex/config.toml`,** as the file of a project. It then starts servers that are there only for Codex, and resolves their values by its own rules: a literal or a credential that begins with `!` runs as a command. Start OMP in the directory of a project.
+
+### What is not checked yet
+
+Kleya's output for a harness is checked with the real program. A harness that shows something only after a login is listed here until somebody has checked it:
+
+| Harness | Not checked |
+|---|---|
+| Antigravity CLI | That it finds the skills, and a call of a tool |
+| OMP | A call of a tool by a model |
 
 ## Files
 

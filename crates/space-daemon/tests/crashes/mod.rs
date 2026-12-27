@@ -542,6 +542,25 @@ async fn reclaim_all(host: &Machine) -> usize {
     vfs.reclaim_quiet(now_ns, || false).unwrap().files
 }
 
+/// The directory of the workspace outside the mount.
+async fn host_files_of(host: &Machine) -> PathBuf {
+    let request = SpaceIpcRequest::ExecEnv {
+        ipc_version: IPC_VERSION_V1,
+        workspace: workspace(),
+        sign_program: "/opt/kleya/kleya".into(),
+        host_files: true,
+    };
+    let answer = host.ask(request).await;
+    let SpaceIpcResponse::ExecEnv {
+        host_files: Some(place),
+        ..
+    } = answer
+    else {
+        panic!("no host files: {answer:?}");
+    };
+    place.path.unwrap().into()
+}
+
 /// Move a file to where no snapshot contains it.
 async fn hide(host: &Machine) {
     let vfs = host.daemon.daemon().vfs().await.unwrap();
@@ -602,6 +621,13 @@ async fn act(what: &str, root: &Path) {
             assert_eq!(ended, super::unmounted_clean());
             mark(root, "late");
             mark(root, "released");
+        }
+        "delete host files" => {
+            let path = host_files_of(&host).await;
+            fs::create_dir_all(path.join("pnpm/v11")).unwrap();
+            fs::write(path.join("pnpm/v11/file"), "x").unwrap();
+            assert!(is_retained(&host.unmount(true, false).await));
+            assert!(!path.exists());
         }
         "unmount offline" => {
             host.mounts.leave_dirty("dev", "late", b"late");
@@ -937,6 +963,27 @@ fn a_crash_when_the_grant_expires_loses_nothing() {
     at_every_step(&["edit"], "expire", |root| async move {
         fs::write(root.join("clock"), (T0 + DAY).to_string()).unwrap();
         check_kept(root).await;
+    });
+}
+
+/// Whatever the step, the next daemon gives a program a directory with nothing but the settings of
+/// tools, and nothing is left after it.
+#[test]
+fn a_crash_while_host_files_are_made_or_deleted_leaves_none_of_them() {
+    at_every_step(&["edit"], "delete host files", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        assert_ok(&host.mount().await);
+        assert_ok(&host.attach(false).await);
+        let path = host_files_of(&host).await;
+        for (dir, only) in [("", "config"), ("config", "uv"), ("config/uv", "uv.toml")] {
+            let names = fs::read_dir(path.join(dir)).unwrap();
+            let names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(names, [only]);
+        }
+        assert!(is_retained(&host.unmount(true, false).await));
+        host.stop().await;
+        let spaces = fs::read_dir(root.join("a/cache/kleya/workspaces"));
+        assert_eq!(spaces.unwrap().count(), 0);
     });
 }
 

@@ -71,7 +71,7 @@ The root has mode `0500`, so no other user but root can read anything. `ws/` and
 
 **The record of the copy.** `<state_dir>/<space>/copy.json` ([`LocalCopyRecord`](canonical-types.schema.json)) has the path of the copy, its `copy-id`, and the `boot_id` of the kernel under which it was made. It is written before the first file and removed after the last one. It is not encrypted, so that a daemon without a key can say where files are and `unmount --discard` can delete them. It stays in `<state_dir>` also if [`store_dir`](05-loopback-nfs-and-recovery.md#place-of-the-local-store) has the local store elsewhere, so that it is found while that disk is not there. The daemon reads, changes and deletes files only in a directory whose `copy-id` is the one in the record.
 
-The directory must be empty or be the copy in the record. It must not be inside the local copy of any Space, whose passes would store its files for everybody who reads that Space. For the same reason it must neither contain the place of the local store nor lie in it, and no place of a store may be chosen in a copy. It must not be in `<state_dir>` either, also while the store is elsewhere: a move back to the usual place clears that place first. Links on the paths are resolved first. It must be on ext4, XFS, or an overlay file system that is not mounted `volatile`. Others are refused with `Validation`: on `tmpfs`, on network file systems and with `volatile`, the daemon could miss changes ([Changes without a new time](#changes-without-a-new-time)).
+The directory must be empty or be the copy in the record. It must not be inside the local copy of any Space, whose passes would store its files for everybody who reads that Space. For the same reason it must neither contain the place of the local store nor lie in it, and no place of a store may be chosen in a copy. It must not be in `<state_dir>` either, also while the store is elsewhere: a move back to the usual place clears that place first. Nor may it be among the [host files](09-host-files.md) of a Space, which are deleted with it. Links on the paths are resolved first. It must be on ext4, XFS, or an overlay file system that is not mounted `volatile`. Others are refused with `Validation`: on `tmpfs`, on network file systems and with `volatile`, the daemon could miss changes ([Changes without a new time](#changes-without-a-new-time)).
 
 ---
 
@@ -213,9 +213,9 @@ Commits are signed as on a mount, because `kleya space sign-commit` talks to the
 
 A copy is for Git. `repo/.jj/` and `ws/<ws>/.jj/` stay in the store as they are, are not written to the disk, and do not count as deleted. A workspace that has a Git worktree beside its `.jj/`, as `jj workspace add --colocate` makes it, can be used with Git alone. A host with a mount goes on with `jj`, whose first command takes over the commits and files that Git has made. A workspace with `.jj/` and without a Git worktree is refused with `Validation`, which says so. A new, empty workspace is not: `git worktree add` can fill it.
 
-The daemon never asks `jj` about a copy, so it cannot tell which of two operations is newer. If a workspace comes with operations that this host lacks, both stay in the store as concurrent ones, up to `JJ_HEADS_MAX` (16), and the next command of `jj` on a host with a mount merges them. With more, those of the last holder are not used, and `status` says so.
-
 If a program makes a `.jj/` in a copy all the same, it gets the [managed setting](02-namespace-and-vcs.md#jujutsu-jj-workspace-mechanics), because refs of other hosts come and go there too.
+
+Apart from `jj config` for that setting, the daemon never runs `jj` on a copy, so it cannot tell which of two operations is newer. If a workspace comes with operations that this host lacks, both stay in the store as concurrent ones, up to `JJ_HEADS_MAX` (16), and the next command of `jj` on a host with a mount merges them. With more, those of the last holder are not used, and `status` says so.
 
 ---
 

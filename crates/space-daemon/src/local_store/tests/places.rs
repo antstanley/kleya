@@ -913,6 +913,44 @@ fn files_of_somebody_are_not_taken_for_what_is_left_of_a_store() {
     leave_edit(&lab.dir(), b"mine");
 }
 
+/// The daemon of the Space that has them knows only its own store.
+#[test]
+fn a_place_is_not_made_among_the_host_files_of_any_space() {
+    let lab = Lab::new();
+    lab.choose("usb");
+    let space = format!("cache/kleya/workspaces/{}", "0f".repeat(32));
+    private(&lab.at(&space).join("main/pnpm"));
+    symlink(lab.at(&space), lab.at("link")).unwrap();
+    let among = [
+        space.clone(),
+        format!("{space}/main/pnpm"),
+        "link/main".into(),
+    ];
+    let why = "among the host files";
+    for dir in &among {
+        lab.assert_refused(|| lab.wish(Some(dir)), &[why]);
+    }
+    leave_edit(&lab.dir(), b"mine");
+    for dir in &among {
+        let moved = lab
+            .dir()
+            .transfer(Some(&lab.at(dir)), &Progress::new(String::new()));
+        assert!(moved.unwrap_err().to_string().contains(why), "{dir}");
+    }
+    assert_eq!(read_edit(&lab.dir()).unwrap(), b"mine");
+
+    // Nothing is ever deleted in these.
+    for dir in [
+        "cache/kleya".to_owned(),
+        format!("cache/kleya/workspaces/{}", "0f".repeat(31)),
+        format!("cache/workspaces/{}", "0f".repeat(32)),
+    ] {
+        let lab = Lab::new();
+        private(&lab.at(&dir));
+        lab.choose(&dir);
+    }
+}
+
 #[test]
 fn a_place_is_not_made_inside_another_one() {
     let lab = Lab::new();

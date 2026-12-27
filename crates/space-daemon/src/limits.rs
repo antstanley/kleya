@@ -316,6 +316,53 @@ pub const QUARANTINE_LOST_NAMED_MAX: usize = 5;
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
+/// Directories that a deletion or a count of host files has open at the same time, one in the
+/// other.
+pub const HOST_FILES_OPEN_DIRS_MAX: usize = 32;
+
+/// How often a directory of host files is emptied again because a program writes to it.
+pub const HOST_FILES_DELETE_PASSES_MAX: usize = 4;
+
+/// How often a deletion of host files looks for what it has moved up from deep directories. Each
+/// time it gets [`HOST_FILES_OPEN_DIRS_MAX`] directories further down.
+pub const HOST_FILES_DELETE_ROUNDS_MAX: usize = 4_096;
+
+/// How often the directory for host files is tried while another daemon has it.
+pub const HOST_FILES_OPEN_ATTEMPTS_MAX: usize = 3;
+
+/// Pause before it is tried again.
+pub const HOST_FILES_OPEN_PAUSE: Duration = Duration::from_millis(100);
+
+/// How long a request waits for the directory for host files, which can be on a volume that hangs.
+pub const HOST_FILES_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the directory for a workspace is created again because the workspace has changed hands
+/// meanwhile.
+pub const HOST_FILES_ENV_ATTEMPTS_MAX: usize = 3;
+
+/// How much longer than the time to add up sizes a status waits for the disk.
+pub const HOST_FILES_STATUS_SLACK: Duration = Duration::from_secs(1);
+
+/// How long the answer to an unmount waits until the host files are deleted. The daemon goes on
+/// with it afterwards.
+pub const HOST_FILES_UNMOUNT_WAIT: Duration = Duration::from_secs(5);
+
+/// Time since the beginning of an unmount after which its answer no longer waits for that.
+/// `kleyad` gives up a request of another host after [`IPC_TIMEOUT`], and the Space would then
+/// not count as unmounted.
+pub const HOST_FILES_ANSWER_LIMIT: Duration = Duration::from_secs(20);
+
+/// Requests that wait for the disk of the host files at the same time.
+pub const HOST_FILES_TURNS_MAX: usize = 4;
+
+/// How long a daemon that ends waits for that. The next one deletes the rest.
+pub const HOST_FILES_LAST_WAIT: Duration = Duration::from_secs(30);
+
+const _: () = assert!(HOST_FILES_OPEN_DIRS_MAX > 1 && HOST_FILES_DELETE_PASSES_MAX > 1);
+const _: () = assert!(HOST_FILES_UNMOUNT_WAIT.as_secs() < HOST_FILES_ANSWER_LIMIT.as_secs());
+const _: () = assert!(HOST_FILES_ANSWER_LIMIT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(HOST_FILES_TURNS_MAX > 1);
+const _: () = assert!(HOST_FILES_LAST_WAIT.as_secs() < SPACE_STOP_TIMEOUT_SECONDS);
 const _: () = assert!(BUS_RECONNECT_MIN.as_millis() == 200);
 const _: () = assert!(BUS_RECONNECT_MAX.as_millis() == 2_000);
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);

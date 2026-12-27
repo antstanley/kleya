@@ -5,7 +5,7 @@ use super::{
     super::on_terminal::{OnTerminal, PATIENCE},
     *,
 };
-use std::{os::unix::fs::PermissionsExt as _, time::Instant};
+use std::time::Instant;
 
 /// No scanner takes it for a real token, and nothing else here contains it.
 pub(super) const MARKER: &str = "Marker_value.0815";
@@ -57,9 +57,17 @@ pub(super) struct Setting {
 
 impl Setting {
     pub(super) async fn new() -> Self {
+        Self::enrolled(Enrollment::Fingerprint).await
+    }
+
+    /// The same with a Node that was enrolled by hand, or by itself after its launch.
+    pub(super) async fn enrolled(enrollment: Enrollment) -> Self {
         let bench = Bench::new().await;
-        let node = Node::start(&bench).await;
-        node.enroll(&bench.machine).await;
+        let node = Node::start_expecting(&bench, enrollment, |_| {}).await;
+        match enrollment {
+            Enrollment::Fingerprint => node.enroll(&bench.machine).await,
+            Enrollment::Secret => node.launched(&bench.machine).await,
+        }
         let attach = ["space", "attach", "alpha", "--node", "studio"];
         let attach = [&attach[..], &["--ws", "agent-1", "--no-mount"]].concat();
         node.kleya(&bench.machine, &attach).await.exits(0);
@@ -98,11 +106,12 @@ impl Setting {
     }
 
     /// The value of a variable that a program in the Space on the Node would get.
-    async fn on_node(&self, variable: &str) -> Option<String> {
+    pub(super) async fn on_node(&self, variable: &str) -> Option<String> {
         let ask = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: space_core::model::WorkspaceName::new("agent-1").unwrap(),
             sign_program: "/bin/false".into(),
+            host_files: false,
         };
         let answer = ipc_request(self.node.space.control_socket(), &ask).await;
         let SpaceIpcResponse::ExecEnv { env, .. } = answer.unwrap() else {
@@ -197,10 +206,8 @@ async fn without_consent_nothing_is_sent_or_listed() {
     let setting = Setting::new().await;
     let args = [&SYNC[..], &["npm"], &TO_NODE].concat();
     let out = setting.kleya(&args).await.exits(10);
-    assert!(out.stderr.contains("nobody can be asked"), "{out:?}");
-    assert!(out
-        .stderr
-        .contains("nothing was sent to node 'studio' (studio): npm ("));
+    let why = "was not sent to node 'studio' (studio): the Node was enrolled by hand";
+    assert!(out.stderr.contains(why), "{out:?}");
 
     for answer in ["n\n", "\n"] {
         let mut sync = setting.on_terminal(&args);

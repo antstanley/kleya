@@ -10,6 +10,7 @@ use crate::{
     model::{
         copy_status::LocalCopyStatus,
         durability::{DurabilityStatus, WorkspaceLeaseState},
+        host_files::{validate_host_path, HostFilesPlace, HostFilesStatus},
         hydration::HydrationStatus,
         identifiers::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
@@ -222,6 +223,15 @@ pub enum SpaceIpcRequest {
         workspace: WorkspaceName,
         /// Absolute path of the `kleya` that asks, which Git calls to sign and to verify.
         sign_program: String,
+        /// Whether to create the directory for host files, and to answer with it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_files: bool,
+    },
+    /// Delete the host files of every workspace of the Space on this host. Answered with `ok`, or
+    /// with `error` and code `io` if something is left.
+    CleanHostFiles {
+        /// Protocol version (`1`).
+        ipc_version: u32,
     },
     /// Sign a Git or Jujutsu commit payload using the memory-only workspace subkey.
     SignCommit {
@@ -286,6 +296,7 @@ impl SpaceIpcRequest {
             | Self::RestoreProgress { ipc_version, .. }
             | Self::DeleteQuarantine { ipc_version, .. }
             | Self::ExecEnv { ipc_version, .. }
+            | Self::CleanHostFiles { ipc_version }
             | Self::SignCommit { ipc_version, .. }
             | Self::VerifyCommit { ipc_version, .. }
             | Self::InstallCreds { ipc_version, .. }
@@ -514,6 +525,9 @@ pub enum SpaceIpcResponse {
         /// and from a daemon of an earlier version.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quarantines: Option<UnrestoredQuarantines>,
+        /// What each workspace has outside the mount.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        host_files: Vec<HostFilesStatus>,
         /// Whether the Space was attached without `manifest.sealed`, and so has the default
         /// settings. Absent if not, because an older `kleya` does not know it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -567,6 +581,9 @@ pub enum SpaceIpcResponse {
         /// What programs have written before the end of a grant, and could not be stored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lost_writes: Option<String>,
+        /// Directory of the Space in which host files are left that could not be deleted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_files_left: Option<String>,
     },
     /// Answer to [`SpaceIpcRequest::WsLease`].
     WsLease {
@@ -631,6 +648,10 @@ pub enum SpaceIpcResponse {
         /// Absolute path of the mount, unless the Space is not mounted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mountpoint: Option<String>,
+        /// The directory for host files. Absent if it was not asked for, or if this host does not
+        /// have the workspace mounted and writable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_files: Option<HostFilesPlace>,
     },
     /// Structured error response.
     Error {
@@ -664,9 +685,16 @@ impl SpaceIpcResponse {
                 }
             }
             Self::ExecEnv {
-                mountpoint: Some(mountpoint),
+                mountpoint,
+                host_files,
                 ..
-            } => validate_path("mountpoint", mountpoint, MOUNTPOINT_BYTES_MAX)?,
+            } => {
+                if let Some(mountpoint) = mountpoint {
+                    validate_path("mountpoint", mountpoint, MOUNTPOINT_BYTES_MAX)?;
+                }
+                let host_files = host_files.as_ref();
+                host_files.map_or(Ok(()), HostFilesPlace::validate)?;
+            }
             // Who asks for the next files names the last one, and would go on for ever.
             Self::Artifacts { artifacts, more } if *more && artifacts.is_empty() => {
                 return Err(SpaceError::Validation {
@@ -697,22 +725,7 @@ impl SpaceIpcResponse {
                 });
             }
             Self::CommitVerified { author, .. } => author.validate()?,
-            Self::Status {
-                durability,
-                quarantines,
-                copy,
-                ..
-            } => {
-                let durability = durability.as_ref();
-                durability.map_or(Ok(()), DurabilityStatus::validate)?;
-                let quarantines = quarantines.as_ref();
-                quarantines.map_or(Ok(()), UnrestoredQuarantines::validate)?;
-                copy.as_ref().map_or(Ok(()), |copy| copy.validate())?;
-            }
-            Self::Unmounted {
-                durability: Some(durability),
-                ..
-            } => durability.validate()?,
+            Self::Status { .. } | Self::Unmounted { .. } => self.validate_state()?,
             Self::StorePlace {
                 store_dir,
                 configured_store_dir,
@@ -740,6 +753,33 @@ impl SpaceIpcResponse {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The same for an answer that says what this host has.
+    fn validate_state(&self) -> Result<()> {
+        let (Self::Status { durability, .. } | Self::Unmounted { durability, .. }) = self else {
+            return Ok(());
+        };
+        let durability = durability.as_ref();
+        durability.map_or(Ok(()), DurabilityStatus::validate)?;
+        match self {
+            Self::Status {
+                quarantines,
+                host_files,
+                copy,
+                ..
+            } => {
+                host_files.iter().try_for_each(HostFilesStatus::validate)?;
+                copy.as_ref().map_or(Ok(()), |copy| copy.validate())?;
+                let quarantines = quarantines.as_ref();
+                quarantines.map_or(Ok(()), UnrestoredQuarantines::validate)
+            }
+            Self::Unmounted {
+                host_files_left: Some(left),
+                ..
+            } => validate_host_path(left),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -827,6 +867,7 @@ mod tests {
         let answer = |mountpoint: Option<String>| SpaceIpcResponse::ExecEnv {
             env: BTreeMap::new(),
             mountpoint,
+            host_files: None,
         };
         for (bytes, accepted) in [
             (MOUNTPOINT_BYTES_MAX - 1, true),
@@ -850,6 +891,7 @@ mod tests {
             ipc_version: IPC_VERSION_V1,
             workspace: WorkspaceName::new("main").unwrap(),
             sign_program,
+            host_files: false,
         };
         for (bytes, accepted) in [
             (SIGN_PROGRAM_BYTES_MAX - 1, true),

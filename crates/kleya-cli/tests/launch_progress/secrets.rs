@@ -1,8 +1,15 @@
 //! `--preset` with a scripted Node: when `kleya` asks, what it sends, and when it sends nothing.
 
-use super::{super::on_terminal::OnTerminal, *};
+use super::{
+    super::on_terminal::OnTerminal,
+    library::{refuses_it, takes_it, write_library, SERVER},
+    *,
+};
 use serde_json::Value;
-use std::process::{Command, Output};
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    process::{Command, Output},
+};
 
 const VALUE: &str = "marker-value";
 const QUESTION: &str = "[y/N] ";
@@ -101,7 +108,10 @@ impl Lab {
             command.enter("y\n");
         }
         // This Node runs a job at once, and no other program.
-        let runs = |request: &NodeRequest| !matches!(request, NodeRequest::Apply { .. });
+        let runs = |request: &NodeRequest| {
+            use NodeRequest::{Apply, LibraryAttach};
+            !matches!(request, Apply { .. } | LibraryAttach { .. })
+        };
         while command.child.try_wait().unwrap().is_none() {
             if self.script.lock().unwrap().requests.iter().any(runs) {
                 command.interrupt();
@@ -113,6 +123,12 @@ impl Lab {
         assert_eq!(screen.matches(QUESTION).count(), questions, "{screen}");
         assert!(!screen.contains("marker-"), "{screen}");
         (code, screen)
+    }
+
+    /// How `kleya` names this command, which needs the configuration of the launch.
+    fn command(&self, command: &str) -> String {
+        let config = self.host.tmp.path().join("config.toml");
+        format!("kleya --config {} {command}", config.display())
     }
 
     fn output(&self, args: &[&str]) -> Output {
@@ -263,10 +279,10 @@ async fn a_session_that_ends_while_the_node_starts_leaves_out_what_needed_it() {
         assert_ne!(code, 0, "{screen}");
         assert!(screen.contains(rest), "{screen}");
         let presets = "--preset npm --preset gh";
-        let apply = format!("kleya node apply new {} {presets}", lab.job);
+        let apply = lab.command(&format!("node apply new {} {presets}", lab.job));
         assert_eq!(screen.contains(&apply), times == 0, "{screen}");
         assert!(
-            screen.contains(&format!("kleya connect new {presets}")),
+            screen.contains(&lab.command(&format!("connect new {presets}"))),
             "{screen}"
         );
         assert_eq!(lab.state(), Some(HostBindingState::Paired));
@@ -284,11 +300,58 @@ async fn a_launch_whose_node_takes_no_job_any_more_says_how_to_go_on() {
     let args = launch_args(&[&flags[..], &["--preset", "npm"]].concat());
     let (code, screen) = lab.agree(&args, 1).await;
     assert_eq!(code, 8, "{screen}");
-    let apply = format!("kleya node apply new {} --preset npm", lab.job);
-    for command in [apply.as_str(), "kleya connect new --preset npm"] {
-        assert_eq!(screen.matches(command).count(), 1, "{screen}");
+    let apply = lab.command(&format!("node apply new {} --preset npm", lab.job));
+    for command in [apply, lab.command("connect new --preset npm")] {
+        assert_eq!(screen.matches(&command).count(), 1, "{screen}");
     }
     lab.assert_nothing_sent(&screen);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_secret_is_sent_before_the_library_is_attached() {
+    let lab_with = |library_says| {
+        let mut script = Script::new([NodeFrame::ready()]);
+        script.library_says = Some(library_says);
+        let lab = Lab::new(script, TAKES_ALL);
+        write_library(lab.host.tmp.path(), SERVER);
+        lab
+    };
+    let flags = |job| {
+        let work = ["--name", "new", "--remote-job", job, "--connect"];
+        let with = ["--library", "team", "--preset", "npm"];
+        launch_args(&[&work[..], &with].concat())
+    };
+    let is_attach = |request: &NodeRequest| matches!(request, NodeRequest::LibraryAttach { .. });
+
+    let lab = lab_with(takes_it);
+    let (code, screen) = lab.agree(&flags(&lab.job), 1).await;
+    assert_eq!(code, CANCELLED, "{screen}");
+    let attaching = screen.find("attaching the Library 'team'").unwrap();
+    assert!(attaching < screen.find("running the job").unwrap());
+    let (packets, programs) = lab.sent();
+    assert_eq!((packets.len(), programs.len()), (2, 3), "{screen}");
+    assert!(is_attach(&lab.script.lock().unwrap().requests[0]));
+
+    // The operator has agreed, and gets the commands that ask again.
+    let lab = lab_with(refuses_it);
+    let (code, screen) = lab.agree(&flags(&lab.job), 1).await;
+    assert_eq!(code, 2, "{screen}");
+    for command in [
+        "library attach team --node new",
+        &format!("node apply new {} --preset npm", lab.job),
+        "connect new --preset npm",
+    ] {
+        assert_eq!(screen.matches(&lab.command(command)).count(), 1, "{screen}");
+    }
+    assert_eq!((lab.sent().0.len(), lab.recorded()), (0, 0), "{screen}");
+    assert_eq!(lab.script.lock().unwrap().requests.len(), 1);
+
+    // An invalid Library is found before the question.
+    let lab = lab_with(takes_it);
+    write_library(lab.host.tmp.path(), "[mcp.local]\ncommand = \"npx\"\n");
+    let (code, screen) = lab.agree(&flags(&lab.job), 0).await;
+    assert_eq!(code, 2, "{screen}");
+    assert!(!lab.provider_called(), "{screen}");
 }
 
 const EXEC: [&str; 7] = ["node", "exec", "new", "--preset", "npm", "--", "true"];
@@ -372,4 +435,109 @@ async fn an_interrupt_ends_the_wait_for_the_control_socket_of_the_node() {
         // The question whether it knows such requests has no secret.
         assert_eq!(lab.recorded(), usize::from(allowed.is_empty()));
     }
+}
+
+/// The approval of `npm`, given now and for an hour, in place of what the operator would do.
+fn approve(lab: &Lab) {
+    let creds = lab.host.tmp.path().join(".config/kleya/creds");
+    let secret = fs::read(creds.join("secrets/npm.json")).unwrap();
+    let secret: Value = serde_json::from_slice(&secret).unwrap();
+    let now = std::time::SystemTime::now();
+    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let approval = json!({
+        "version": "1", "fingerprint": secret["fingerprint"], "given": now,
+        "expires": now + 3_600,
+    });
+    let dir = creds.join("approvals");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("npm.json"), approval.to_string()).unwrap();
+    fs::set_permissions(dir.join("npm.json"), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+const SENDING: &str = "to node 'new' (new-1) without asking: approved until ";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_secret_goes_to_the_job_and_the_shell_of_a_launch_without_a_question() {
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+    approve(&lab);
+    let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
+    let args = launch_args(&[&flags[..], &["--preset", "npm=A_KEY"]].concat());
+    let (code, screen) = lab.agree(&args, 0).await;
+    assert_eq!(code, CANCELLED, "{screen}");
+    assert_eq!(screen.matches(SENDING).count(), 2, "{screen}");
+    assert!(screen.contains("sending npm as A_KEY ("), "{screen}");
+    let (packets, programs) = lab.sent();
+    assert_eq!((packets.len(), programs.len()), (2, 2), "{screen}");
+    let list = lab
+        .host
+        .tmp
+        .path()
+        .join(".config/kleya/creds/deliveries.jsonl");
+    let list = fs::read_to_string(list).unwrap();
+    assert_eq!(list.matches("\"approved\":true").count(), 2, "{list}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_that_ends_while_the_node_starts_sends_nothing_and_leaves_the_node() {
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+    approve(&lab);
+    // This source is asked for its value once the Node is ready.
+    lab.session("rm .config/kleya/creds/approvals/npm.json");
+    let flags = ["--name", "new", "--remote-job", &lab.job];
+    let secrets = ["--preset", "npm", "--preset", "gh"];
+    let args = launch_args(&[&flags[..], &secrets].concat());
+    let (code, screen) = lab.agree(&args, 1).await;
+    assert_eq!(code, ABORTED, "{screen}");
+    for words in [
+        "was not sent to node 'new' (new-1): there is no approval for it. No program was started",
+        "what needed the secrets was left out",
+        " node apply new ",
+    ] {
+        assert!(screen.contains(words), "{words}: {screen}");
+    }
+    assert_eq!(lab.state(), Some(HostBindingState::Paired));
+    lab.assert_nothing_sent(&screen);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_is_enrolled_otherwise_while_it_starts_gets_no_approved_secret() {
+    let by_hand = "s/\"enrollment\": \"secret\"/\"enrollment\": \"fingerprint\"/";
+    let anew = "s/\"nonce\": \"[0-9a-f]*\"/\"nonce\": \"'$(printf %064d 7)'\"/";
+    for (change, expected, why) in [
+        (by_hand, ABORTED, "the Node was enrolled by hand"),
+        (anew, 2, "enrolled again in the meantime; nothing was sent"),
+    ] {
+        let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+        approve(&lab);
+        // Comes after the pairing, and before the last look at the binding.
+        let file = "bindings/new-1.json";
+        lab.session(&format!(
+            "sed '{change}' {file} > changed && ! cmp -s changed {file} && cat changed > {file}"
+        ));
+        let flags = ["--name", "new", "--remote-job", &lab.job];
+        let secrets = ["--preset", "npm", "--preset", "gh"];
+        let args = launch_args(&[&flags[..], &secrets].concat());
+        let (code, screen) = lab.agree(&args, 1).await;
+        assert_eq!(code, expected, "{screen}");
+        assert!(screen.contains(why), "{why}: {screen}");
+        assert!(!screen.contains("without asking"), "{screen}");
+        lab.assert_nothing_sent(&screen);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_no_approval_covers_contacts_no_provider() {
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+    approve(&lab);
+    lab.session(":");
+    let args = launch_args(&["--name", "new", "--remote-job", &lab.job]);
+    let out = lab.output(&[&args[..], &["--preset", "npm", "--preset", "gh"]].concat());
+    assert_eq!(out.status.code(), Some(ABORTED), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let why = "gh was not sent to the new node 'new': it comes from external, which no approval \
+               covers. Nothing was launched";
+    assert!(stderr.contains(why), "{stderr}");
+    assert!(!lab.provider_called());
+    lab.assert_nothing_sent(&stderr);
 }

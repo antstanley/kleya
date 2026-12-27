@@ -27,7 +27,8 @@ kleya space attach <name> --node <handle> (--ws <ws>... | --shared-write [--ws <
                    [--mountpoint <path> | --no-mount] [--copy] [--lease-mode strict|optimistic]
                    [--grant-ttl-hours <hours>] [--site <label>]
 kleya space store move <name> [--json]
-kleya space scratch <path|clean> <name>
+kleya space scratch path <name>
+kleya space scratch clean <name> [--host-files]
 kleya space artifact publish <name> <file> [--key <relpath>]
 kleya space artifact list <name> [--json]
 kleya space artifact get <name> <key> <dest>
@@ -38,7 +39,7 @@ kleya space creds sync <name> --preset <name[=variable]>... [--ttl-hours <hours>
 kleya space creds revoke <name> [--node <handle>]
 kleya space verify-commit <name> <rev> [--json]
 kleya space sign-commit -Y <sign|verify|check-novalidate|find-principals> [ssh-keygen-args...]
-kleya space exec --ws <ws> [--no-watch] <name> [-- <program> [arg...]]
+kleya space exec --ws <ws> [--no-watch] [--no-host-files] <name> [-- <program> [arg...]]
 kleya space gc <name> [--dry-run]
 kleya space recover <name> [--copied | --ws <ws> [--mark <epoch>:<updated_at>:<root_snapshot>] [--accept-loss]
                            | --shared [--mark <slice>:<seq>:<updated_at>:<root_snapshot>]... [--accept-loss]
@@ -115,7 +116,7 @@ A manifest that is there but cannot be read or does not verify fails the attach.
 
 `kleya node harness --space` and the shell of `kleya launch --space --connect` pass the hidden option `--own-variable VARIABLE` to `exec` on the Node, once for each variable of the [secrets that they deliver](../../11-credentials-and-sso.md#secrets-for-programs). `exec` keeps these variables of its own environment and leaves out those of the packet. If one is of the `agent` preset, it leaves out all of that preset from the packet. `JJ_USER` and `JJ_EMAIL` follow `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`. An operator who names a secret for one program so gets it whatever the Space has. If an own variable is absent from the environment, nothing is started (`74`). A Node whose `kleya` is older refuses the option (`2`) and starts nothing.
 
-When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. With `--no-watch`, `exec` does not ask about the workspace after the start, and the program gets read-only errors from the mount. `kleya node harness --space` and `kleya launch --space --connect` start their program with it, so that a short loss of the network does not end a session.
+When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. With `--no-watch`, `exec` does not ask about the workspace after the start, and the program gets read-only errors from the mount. `kleya node harness --space` and `kleya launch --space --connect` start their program with it, so that a short loss of the network does not end a session. The program gets the settings for [host files](09-host-files.md), unless `--no-host-files` is given. When the directory of a workspace is created, stderr names it once and says that it is not encrypted. stderr also says which packages in the mount the next install will delete. A daemon from before host files gives none, which `exec` says before it starts the program. On Linux, stderr also names a build of Cargo that [waits for itself](09-host-files.md#a-build-that-waits-for-itself).
 
 **What an unmount keeps.** `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a local store is [retained](05-loopback-nfs-and-recovery.md#retained-local-store), `unmount` says so on stderr, names the unflushed workspaces, unpublished areas and edits in quarantine, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
 
@@ -216,6 +217,10 @@ shared state=<state> last_published=<time> last_applied=<time> diverged_refs=<re
 While the Space is attached under a live grant, a line shows what the grant allows (`shared-write` or its workspaces), its role and when it ends. `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one.
 
 Then it prints one line for each source of chunks with its site, strategy, running attempts, hits, misses, failures, hedge wins and latency, and one with the site of the host, the reads that a rule has blocked, and the state of the chunk cache. `--json` has the same as `hydration` ([`HydrationStatus`](canonical-types.schema.json)), which is `null` if the daemon does not run or has had no grant since it started. A suspended Space has no sources.
+
+**`scratch clean --host-files`** deletes the [host files](09-host-files.md) of all workspaces of the Space on this host, and nothing in the mount. It asks no question, because everything can be made again. Programs that use them fail. Without a running daemon it starts one, which deletes what an earlier one has left, and then ends it. It exits `74` if something could not be deleted, and `3` if this host has never had the Space.
+
+**`status`** shows a line `host-files ws=<ws> pnpm=<bytes> uv=<bytes> cargo=<bytes> path=<path>` for each workspace that has a directory for host files, with `>` before a size that was not added up within `HOST_FILES_COUNT_TIMEOUT_MS`, and a line `host-files left path=<path>` for what could not be deleted. `--json` has them as `host_files`.
 
 **`artifact publish`** and **`artifact get`** copy through the mount, as [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#local-scratch-slice-4-and-artifacts-slice-1) describes. `get` also writes a new file and renames it, so that `<dest>` has the whole artifact or stays as it was. Its unfinished file is beside `<dest>`, begins with `.kleya-get-`, and stays there only if the command is killed. A `<dest>` that is a pipe or device is written directly, and a directory is refused.
 

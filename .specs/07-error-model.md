@@ -18,13 +18,13 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 |---|---|---|
 | 0 | None | Dispatch returned successfully |
 | 1 | `UserDataTooLarge` | Input or bootstrap payload exceeded a bound |
-| 2 | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` | Configuration, flag, document, or disabled-capability validation failed |
+| 2 | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` | Configuration, flag, document, Library, or disabled-capability validation failed, or a Node refused a Library |
 | 3 | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Requested Node or resource absent |
 | 4 | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | 6 | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `Running` within the wait budget |
 | 8 | `CloudInitFailed` | The Node is not ready, its bootstrap has failed, or it did not become ready within 900 seconds. The text has the Node's reason |
 | 9 | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks required Kleya management ownership |
-| 10 | `UserAborted` | Confirmation or interactive consent declined, not given in time, or needed where nobody can be asked. The message `aborted by user` names `--yes` only if the command has that option, was called without it and was not interrupted. Also a question of `--preset`, and a request to a Node or a provider plugin, that SIGINT ended in a command that [SIGINT handling](02-cli-surface.md#sigint-handling) does not list with `130`, such as `kleya node enroll`, `kleya node update`, `kleya cap enable --node` and `kleya space creds` |
+| 10 | `UserAborted` | Confirmation or interactive consent declined, not given in time, or needed where nobody can be asked and no [approval in advance](11-credentials-and-sso.md#approval-in-advance) covers it. The message `aborted by user` names `--yes` only if the command has that option, was called without it and was not interrupted. Also a question of `--preset`, and a request to a Node or a provider plugin, that SIGINT ended in a command that [SIGINT handling](02-cli-surface.md#sigint-handling) does not list with `130`, such as `kleya node enroll`, `kleya node update`, `kleya cap enable --node` and `kleya space creds` |
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
 | 71 | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started |
 | 72 | `QuotaExceeded` | A quota of the account is reached. Nothing was started, and repeating does not help |

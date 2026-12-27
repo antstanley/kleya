@@ -9,6 +9,7 @@ use crate::{
     claims::Claims,
     content::ContentStore,
     contributions::reader::RepoReader,
+    host_files::HostFiles,
     hydrate::PackletIndex,
     lease_watch::LeaseWatch,
     limits::{
@@ -141,6 +142,7 @@ mod durable;
 mod flush;
 mod flusher;
 mod heartbeat;
+mod host_files;
 mod jj_setting;
 mod names;
 mod narrow;
@@ -179,6 +181,8 @@ pub struct DaemonOptions {
     pub home_dir: Option<PathBuf>,
     /// `XDG_CONFIG_HOME` of the user, if it is set. `jj` keeps the settings of repositories there.
     pub config_home: Option<PathBuf>,
+    /// Directory for caches of the user who runs this daemon, below which host files are.
+    pub cache_home: Option<PathBuf>,
     /// Paths to `kleyad.sock` and `kleyad-streams.sock`.
     pub sockets: KleyadSockets,
     /// Optional in-memory or custom object store (used by integration tests).
@@ -358,6 +362,8 @@ pub struct SpaceDaemon {
     names: Arc<NameCalls>,
     /// Where the local store is or will be.
     store_dir: StoreDir,
+    /// Files that tools keep outside the mount.
+    host_files: Arc<HostFiles>,
     /// Held while the record of its place is read or changed on another thread. Comes after
     /// `state`, and nothing else is locked after it.
     placing: Mutex<()>,
@@ -412,6 +418,7 @@ impl SpaceDaemon {
         let access = saved_access_path(&options.state_dir, &options.space);
         let access = Arc::new(AccessFollower::new(access));
         let store_dir = StoreDir::new(&options.state_dir, &options.space);
+        let host_files = HostFiles::new(options.cache_home.clone(), store_dir.clone());
         let leases = Arc::new(LeaseWatch::new(Arc::clone(&options.clock)));
         let store_clock = Arc::new(StoreClock::default());
         let claims = Claims::new(
@@ -425,6 +432,7 @@ impl SpaceDaemon {
             claims,
             leases,
             store_dir,
+            host_files: Arc::new(host_files),
             placing: Mutex::new(()),
             moves: Moves::new(Weak::clone(this)),
             restores: Restores::default(),
@@ -630,9 +638,14 @@ impl SpaceDaemon {
         self.moves.end().await
     }
 
+    /// What comes before every request is answered, or refused.
+    async fn prepare_for(&self, request: &SpaceIpcRequest) -> Result<()> {
+        self.end_grant_before(request).await;
+        self.check_not_moving(request)
+    }
+
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
-        self.end_grant_before(&req).await;
-        self.check_not_moving(&req)?;
+        self.prepare_for(&req).await?;
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -658,7 +671,7 @@ impl SpaceDaemon {
                 }))
                 .await
             }
-            SpaceIpcRequest::Status { .. } => self.handle_status().await,
+            SpaceIpcRequest::Status { .. } => self.handle_status_with_host_files().await,
             SpaceIpcRequest::UseStoreDir { dir, .. } => self.handle_use_store_dir(dir).await,
             SpaceIpcRequest::MoveStore { dir, cancel, .. } => self.moves.handle(dir, cancel).await,
             SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
@@ -670,12 +683,12 @@ impl SpaceDaemon {
                 discard,
                 ..
             } => {
-                let how = Teardown {
+                self.handle_unmount(Teardown {
                     force,
                     offline,
                     discard,
-                };
-                self.handle_unmount(how).await
+                })
+                .await
             }
             SpaceIpcRequest::WsAttach {
                 workspace,
@@ -696,7 +709,6 @@ impl SpaceDaemon {
                 dry_run,
                 ..
             } => {
-                self.check_not_copied("restoring a quarantine").await?;
                 let wanted = RestoreRequest::new(id, snapshot, workspace, dry_run);
                 Box::pin(self.handle_restore_quarantine(&wanted)).await
             }
@@ -712,8 +724,10 @@ impl SpaceDaemon {
             SpaceIpcRequest::ExecEnv {
                 workspace,
                 sign_program,
+                host_files,
                 ..
-            } => self.handle_exec_env(&workspace, sign_program).await,
+            } => (self.handle_exec_env(&workspace, sign_program, host_files)).await,
+            SpaceIpcRequest::CleanHostFiles { .. } => self.handle_clean_host_files().await,
             SpaceIpcRequest::SignCommit {
                 workspace,
                 vcs,
@@ -976,6 +990,7 @@ impl SpaceDaemon {
             copy: copy.map(Box::new).or_else(|| self.left_copy_status()),
             store_dir: Some(self.shown_place()),
             quarantines,
+            host_files: Vec::new(),
             manifest_missing,
         })
     }
@@ -1000,6 +1015,7 @@ impl SpaceDaemon {
             store_retained: record.is_some(),
             durability: None,
             hydration: None,
+            host_files: Vec::new(),
             grant: None,
             stuck_mount: self.stuck_mount(),
             lost_writes: self.noted_lost_writes().clone(),
@@ -1250,6 +1266,7 @@ impl SpaceDaemon {
         &self,
         workspace: &WorkspaceName,
         sign_program: String,
+        host_files: bool,
     ) -> Result<SpaceIpcResponse> {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
@@ -1272,7 +1289,17 @@ impl SpaceDaemon {
         }
         let mountpoint = attached.files_at();
         let mountpoint = mountpoint.map(|path| path.display().to_string());
-        Ok(SpaceIpcResponse::ExecEnv { env, mountpoint })
+        drop(guard);
+        let host_files = if host_files {
+            self.host_files_for(workspace).await
+        } else {
+            None
+        };
+        Ok(SpaceIpcResponse::ExecEnv {
+            env,
+            mountpoint,
+            host_files,
+        })
     }
 
     async fn handle_sign_commit(

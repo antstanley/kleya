@@ -301,6 +301,17 @@
           ],
           "default": null
         },
+        "default_library": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/LibraryName"
+            }
+          ],
+          "default": null
+        },
         "capabilities": {
           "$ref": "#/$defs/CapabilitiesCfg"
         },

@@ -246,7 +246,7 @@ kleya node copy dev ./notes.md :
 kleya node copy dev :build/out.tar.zst ./out.tar.zst --resume
 ```
 
-`kleya creds store agent` takes the token that `claude setup-token` prints. Programs on the Node can read and keep it: see [Secrets for one program](credentials.md#secrets-for-one-program).
+`kleya creds store agent` takes the token that `claude setup-token` prints. Programs on the Node can read and keep it: see [Secrets for one program](credentials.md#secrets-for-one-program). To send it to new Nodes without a question for some hours, run [`kleya creds approve agent`](credentials.md#approving-secrets-in-advance).
 
 ## 5. Create and mount your first Space
 

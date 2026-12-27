@@ -131,6 +131,7 @@ fn a_daemon_of_an_earlier_version_does_not_say_which_quarantines_there_are() {
             ..space_core::model::DurabilityStatus::default()
         }),
         hydration: None,
+        host_files: Vec::new(),
         grant: None,
         stuck_mount: None,
         lost_writes: None,
