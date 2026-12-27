@@ -41,7 +41,10 @@ struct KleyadPublicConfig<'a> {
 }
 
 /// The binaries that the launch request names for one target, or nothing if it names none.
-fn release_pins(all: &[ReleaseArtifact], target: ArtifactTarget) -> Result<Option<ArchArtifacts>> {
+pub(crate) fn release_pins(
+    all: &[ReleaseArtifact],
+    target: ArtifactTarget,
+) -> Result<Option<ArchArtifacts>> {
     if all.iter().all(|a| a.target != target) {
         return Ok(None);
     }
@@ -146,34 +149,6 @@ fn append_download_case(
         }
     }
     out.push_str("        ;;\n");
-}
-
-fn append_restore_hooks(out: &mut String) {
-    out.push_str(
-        r#"cat >/usr/local/libexec/kleyad-restore <<'RESTORE'
-#!/usr/bin/env bash
-bin=/opt/kleya/bin/kleyad
-if [ -e "$bin.pending" ]; then
-    if [ -x "$bin.previous" ]; then
-        mv -f -- "$bin.previous" "$bin" && echo 'kleyad: restored the previous daemon'
-    fi
-    rm -f -- "$bin.pending"
-fi
-exit 0
-RESTORE
-chmod 0755 /usr/local/libexec/kleyad-restore
-
-cat >/usr/local/libexec/kleyad-unconfirmed <<'UNCONFIRMED'
-#!/usr/bin/env bash
-if [ -e /opt/kleya/bin/kleyad.pending ]; then
-    echo 'kleyad: the pushed daemon stopped before a controller confirmed it'
-    exit 1
-fi
-exit 0
-UNCONFIRMED
-chmod 0755 /usr/local/libexec/kleyad-unconfirmed
-"#,
-    );
 }
 
 /// The service that runs all programs of the Node, and the slice that limits their memory.
@@ -376,7 +351,7 @@ case "$(uname -m)" in
     if spaces_enabled {
         out.push_str("dnf install -y nfs-utils\n");
     }
-    append_restore_hooks(&mut out);
+    out.push_str(kleya_bootstrap_assets::RESTORE_HOOKS_INSTALL);
     out.push('\n');
     out.push_str(kleya_bootstrap_assets::RESTART_RULE_INSTALL);
     let _ = writeln!(

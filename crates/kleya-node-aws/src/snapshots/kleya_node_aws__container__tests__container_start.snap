@@ -1,0 +1,8 @@
+---
+source: crates/kleya-node-aws/src/container.rs
+expression: start
+---
+#!/usr/bin/env bash
+set -euo pipefail
+/usr/local/libexec/kleya/kleya-enroll-aws identify --backend fargate
+exec /usr/local/libexec/kleya/kleyad supervise --config /etc/kleya/supervise.json

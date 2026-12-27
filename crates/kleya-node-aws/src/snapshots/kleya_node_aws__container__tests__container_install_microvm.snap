@@ -1,0 +1,149 @@
+---
+source: crates/kleya-node-aws/src/container.rs
+expression: microvm
+---
+#!/usr/bin/env bash
+# Runs once, as root, in a container of Amazon Linux 2023 without systemd.
+set -euo pipefail
+if ! command -v dnf >/dev/null; then
+    microdnf swap -y microdnf-dnf dnf
+fi
+dnf install -y findutils gzip procps-ng python3 shadow-utils sudo tar util-linux which xz
+if ! id -u ec2-user >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash ec2-user
+fi
+# The image for EC2 gives the account the same right.
+echo 'ec2-user ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/90-kleya-user
+chmod 0440 /etc/sudoers.d/90-kleya-user
+visudo -cqf /etc/sudoers.d/90-kleya-user
+if [ "$(uname -m)" != aarch64 ]; then
+    echo 'kleya: this script is for aarch64' >&2
+    exit 1
+fi
+
+set +x
+set -euo pipefail
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+# kleyad replaces the binaries in /opt/kleya/bin, so they belong to its account, and root must
+# never run one. What root runs is in /usr/local/libexec/kleya, which only root can change.
+install -d -m 0755 -o ec2-user -g ec2-user /opt/kleya /opt/kleya/bin
+install -d -m 0755 /usr/local/libexec /usr/local/libexec/kleya /etc/kleya
+install -d -m 0700 -o ec2-user -g ec2-user /var/lib/kleya /var/lib/kleya/nodes
+
+kleya_fetch() {
+    curl --proto '=https' --proto-redir '=https' -fsSL --max-time 180 "$2" -o "$work/$1"
+    printf '%s  %s\n' "$3" "$work/$1" | sha256sum -c -
+}
+kleya_for_user() {
+    install -m 0755 -o ec2-user -g ec2-user "$work/$1" "/opt/kleya/bin/$1"
+}
+kleya_for_root() {
+    install -m 0755 "$work/$1" "/usr/local/libexec/kleya/$1"
+}
+kleya_fetch 'kleyad' 'https://dl.kleya.dev/releases/v0.1.0/kleyad-aarch64-unknown-linux-gnu' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+kleya_for_user 'kleyad'
+kleya_for_root 'kleyad'
+kleya_fetch 'kleya-noded' 'https://dl.kleya.dev/releases/v0.1.0/kleya-noded-aarch64-unknown-linux-gnu' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+kleya_for_user 'kleya-noded'
+kleya_fetch 'kleya' 'https://dl.kleya.dev/releases/v0.1.0/kleya-aarch64-unknown-linux-gnu' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+kleya_for_user 'kleya'
+kleya_fetch 'kleya-enroll-aws' 'https://dl.kleya.dev/releases/v0.1.0/kleya-enroll-aws-aarch64-unknown-linux-gnu' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+kleya_for_root 'kleya-enroll-aws'
+ln -sfn /opt/kleya/bin/kleya /usr/local/bin/kleya
+
+cat >/usr/local/libexec/kleyad-restore <<'RESTORE'
+#!/usr/bin/env bash
+bin=/opt/kleya/bin/kleyad
+if [ -e "$bin.pending" ]; then
+    if [ -x "$bin.previous" ]; then
+        mv -f -- "$bin.previous" "$bin" && echo 'kleyad: restored the previous daemon'
+    fi
+    rm -f -- "$bin.pending"
+fi
+exit 0
+RESTORE
+chmod 0755 /usr/local/libexec/kleyad-restore
+
+cat >/usr/local/libexec/kleyad-unconfirmed <<'UNCONFIRMED'
+#!/usr/bin/env bash
+if [ -e /opt/kleya/bin/kleyad.pending ]; then
+    echo 'kleyad: the pushed daemon stopped before a controller confirmed it'
+    exit 1
+fi
+exit 0
+UNCONFIRMED
+chmod 0755 /usr/local/libexec/kleyad-unconfirmed
+
+cat >/etc/kleya/noded.json <<'NODED_CONFIG'
+{"readiness":{"kind":"immediate"},"state_dir":"/var/lib/kleya/nodes","kleyad_socket":"/run/kleya/kleyad.sock"}
+NODED_CONFIG
+cat >/etc/kleya/supervise.json <<'SUPERVISE_CONFIG'
+{
+  "units": [
+    {
+      "argv": [
+        "/opt/kleya/bin/kleyad",
+        "serve",
+        "--system-node",
+        "--supervisor"
+      ],
+      "name": "kleyad",
+      "output": "log",
+      "post_stop": "/usr/local/libexec/kleyad-unconfirmed",
+      "pre_start": "/usr/local/libexec/kleyad-restore",
+      "restart": "on-failure",
+      "stop_seconds": 10
+    },
+    {
+      "argv": [
+        "/opt/kleya/bin/kleya-spaced",
+        "serve",
+        "--system-node",
+        "--space",
+        "%i"
+      ],
+      "environment": {
+        "MALLOC_ARENA_MAX": "4"
+      },
+      "name": "kleya-spaced",
+      "output": "log",
+      "restart": "on-failure",
+      "stop_seconds": 90
+    },
+    {
+      "argv": [
+        "/opt/kleya/bin/kleya-noded",
+        "serve",
+        "--system-node",
+        "--config",
+        "/etc/kleya/noded.json"
+      ],
+      "name": "kleya-noded",
+      "output": "log",
+      "restart": "on-failure",
+      "stop_seconds": 10
+    },
+    {
+      "argv": [
+        "/usr/local/libexec/kleya/kleya-enroll-aws",
+        "attest",
+        "--backend",
+        "microvm"
+      ],
+      "name": "kleya-attest",
+      "output": "log",
+      "restart": "on-failure",
+      "stop_seconds": 0
+    }
+  ],
+  "user": "ec2-user",
+  "version": 1
+}
+SUPERVISE_CONFIG
+chmod 0644 /etc/kleya/noded.json /etc/kleya/supervise.json
+
+dnf clean all
+: >/etc/machine-id
+rm -rf -- "$work"
+trap - EXIT

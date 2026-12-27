@@ -8,6 +8,7 @@
 pub mod bootstrap;
 pub mod client;
 pub mod config;
+pub mod container;
 pub mod ec2;
 pub mod enrollment;
 pub mod error;
