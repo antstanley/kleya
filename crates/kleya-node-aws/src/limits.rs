@@ -35,6 +35,8 @@ pub const SPACE_VERSION_DAYS: i32 = 14;
 pub const VERSIONING_PROPAGATION_MINUTES: u32 = 15;
 /// Most characters without white space that IAM allows in all inline policies of a role.
 pub const ROLE_INLINE_POLICY_CHARS_MAX: usize = 10_240;
+/// Entries that one page of a list of EC2 has at most, which is what EC2 allows.
+pub const EC2_PAGE_ITEMS_MAX: i32 = 1_000;
 /// Most Nodes that a refused teardown names. The rest is counted.
 pub const NODES_NAMED_MAX: usize = 8;
 

@@ -136,6 +136,19 @@ The region has a Node that is not terminated, also one that is stopped or shutti
 
 If the message comes during a teardown, somebody launched a Node meanwhile. What was removed is gone, and that Node can lack its role.
 
+### `instances that Kleya did not start` in a teardown (exit `2`)
+
+Somebody gave an instance of their own the instance profile of the Nodes, at its launch or later. A teardown would take its role away, so nothing is removed. Ask its owner. If it needs no role, or gets another one, take the profile from it:
+
+```bash
+aws ec2 describe-iam-instance-profile-associations --region <REGION> \
+  --filters Name=instance-id,Values=<ID> \
+  --query 'IamInstanceProfileAssociations[].AssociationId' --output text
+aws ec2 disassociate-iam-instance-profile --region <REGION> --association-id <ASSOCIATION>
+```
+
+If nobody needs the instance, terminate it with `aws ec2 terminate-instances`; `kleya terminate` refuses an instance without Kleya's tag. A stopped instance counts too. If a `sir-…` is named beside it, a persistent spot request of a former Node has started it: cancel that request first.
+
 ### `the plan has 1 conflict` in a teardown (exit `2`)
 
 Nothing was removed. The `conflict` line says why:

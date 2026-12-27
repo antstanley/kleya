@@ -75,6 +75,17 @@ pub struct Keys {
     pub unreadable: usize,
 }
 
+/// Whose something is that needs what a teardown removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningKind {
+    /// An instance with kleya's tag.
+    Node,
+    /// A spot request with kleya's tag, and not an instance.
+    Request,
+    /// An instance without the tag, but with the instance profile of the Nodes.
+    Foreign,
+}
+
 /// Something that runs or can start by itself, and needs what a teardown removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Running {
@@ -82,8 +93,7 @@ pub struct Running {
     pub name: String,
     pub id: String,
     pub state: String,
-    /// Whether it is a spot request and not an instance.
-    pub request: bool,
+    pub kind: RunningKind,
 }
 
 /// What was read for a teardown, or for one step of it.
@@ -493,14 +503,46 @@ pub fn judge(place: &Place, asked: &Asked, found: &Found) -> Vec<Judged> {
     all
 }
 
+/// What the first of `all` are, and how many more there are.
+fn named(all: &[&Running], most: usize, name: impl Fn(&Running) -> String) -> String {
+    assert!(!all.is_empty() && most > 0, "there is something to name");
+    let shown: Vec<_> = all.iter().take(most).map(|one| name(one)).collect();
+    let rest = all.len() - shown.len();
+    let shown = shown.join(", ");
+    if rest > 0 {
+        format!("{shown} and {rest} more")
+    } else {
+        shown
+    }
+}
+
+/// An instance of others. Its name can be long and says nothing about kleya.
+fn foreign_name(one: &Running) -> String {
+    format!("{} ({})", one.id, one.state)
+}
+
+/// Why nothing may be removed while the instances `foreign` use the profile of the Nodes.
+fn foreign_left(place: &Place, foreign: &[&Running]) -> String {
+    format!(
+        "{} has instances that Kleya did not start and that use the instance profile {}. They \
+         would lose its role, so nothing more is removed. Give each another instance profile or \
+         none, or terminate it: {}",
+        place.scope(),
+        place.node_role(),
+        named(foreign, NODES_NAMED_MAX, foreign_name)
+    )
+}
+
 /// Why nothing may be removed while `running` is there, or `None` if there is nothing.
 ///
-/// The end of a long message is cut, so the names come last.
+/// The end of a long message is cut, so the names of Nodes come last.
 pub fn nodes_left(place: &Place, running: &[Running]) -> Option<String> {
-    if running.is_empty() {
-        return None;
+    let is_foreign = |one: &&Running| one.kind == RunningKind::Foreign;
+    let (foreign, nodes): (Vec<_>, Vec<_>) = running.iter().partition(is_foreign);
+    if nodes.is_empty() {
+        return (!foreign.is_empty()).then(|| foreign_left(place, &foreign));
     }
-    let shown = running.iter().take(NODES_NAMED_MAX).map(|one| {
+    let names = named(&nodes, NODES_NAMED_MAX, |one| {
         let name = if one.name.is_empty() {
             "without a name"
         } else {
@@ -508,12 +550,8 @@ pub fn nodes_left(place: &Place, running: &[Running]) -> Option<String> {
         };
         format!("{name} ({}, {})", one.id, one.state)
     });
-    let mut names = shown.collect::<Vec<_>>().join(", ");
-    if running.len() > NODES_NAMED_MAX {
-        names = format!("{names} and {} more", running.len() - NODES_NAMED_MAX);
-    }
     let (region, profile) = (&place.region, place.profile_option());
-    let requests = if running.iter().any(|one| one.request) {
+    let requests = if nodes.iter().any(|one| one.kind == RunningKind::Request) {
         format!(
             ". For a spot request: aws ec2 cancel-spot-instance-requests{profile} --region \
              {region} --spot-instance-request-ids ID"
@@ -521,9 +559,16 @@ pub fn nodes_left(place: &Place, running: &[Running]) -> Option<String> {
     } else {
         String::new()
     };
+    let others = if foreign.is_empty() {
+        String::new()
+    } else {
+        let one = named(&foreign, 1, foreign_name);
+        format!(". Kleya did not start {one}, but it uses their instance profile")
+    };
     Some(format!(
         "{} still has Nodes of kleya. Nothing more is removed before all are terminated: kleya \
-         terminate NAME --provider aws --region {region}{profile}{requests}. They are: {names}",
+         terminate NAME --provider aws --region {region}{profile}{requests}{others}. They are: \
+         {names}",
         place.scope()
     ))
 }

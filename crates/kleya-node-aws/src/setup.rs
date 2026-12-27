@@ -82,6 +82,16 @@ impl Place {
         format!("kleya-node-{}", self.region)
     }
 
+    /// ARN of that instance profile, as EC2 shows it for an instance.
+    #[must_use]
+    pub fn node_profile_arn(&self) -> String {
+        let (partition, account) = (&self.partition, &self.account);
+        format!(
+            "arn:{partition}:iam::{account}:instance-profile/{}",
+            self.node_role()
+        )
+    }
+
     /// Name of the bucket for the Spaces of these Nodes. The names of buckets are global, so it
     /// has a hash of the account, which says nothing to somebody who does not know the account.
     #[must_use]

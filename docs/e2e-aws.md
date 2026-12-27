@@ -114,6 +114,27 @@ nodes() { kleya --provider aws --profile launch --region $region "$@"; }
    ```
 
    Run that command with `--profile admin` in place of `--profile teardown`. `teardown --dry-run` exits `0` again.
+   Then an instance of somebody else, which gets the profile after its launch. It costs less than a cent if you terminate it at once:
+
+   ```bash
+   image=$(aws --profile admin ssm get-parameter --region $region --output text --query Parameter.Value \
+     --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64)
+   other_id=$(aws --profile admin ec2 run-instances --region $region --image-id "$image" \
+     --instance-type t4g.nano --query 'Instances[0].InstanceId' --output text)
+   aws --profile admin ec2 wait instance-running --region $region --instance-ids "$other_id"
+   teardown --dry-run     # exits 0: it does not use the profile
+   aws --profile admin ec2 associate-iam-instance-profile --region $region \
+     --instance-id "$other_id" --iam-instance-profile Name=kleya-node-$region
+   teardown --dry-run     # exits 2: `Kleya did not start`, the ID and `running`
+   aws --profile admin ec2 stop-instances --region $region --instance-ids "$other_id"
+   aws --profile admin ec2 wait instance-stopped --region $region --instance-ids "$other_id"
+   teardown --dry-run     # exits 2 with `stopped`
+   aws --profile admin ec2 terminate-instances --region $region --instance-ids "$other_id"
+   aws --profile admin ec2 wait instance-terminated --region $region --instance-ids "$other_id"
+   teardown --dry-run     # exits 0
+   ```
+
+   If the second `teardown --dry-run` exits `0`, repeat it after some seconds: EC2 can show the profile late.
 7. **Decline.** `teardown`, answered with `n`, exits `10`. `teardown --dry-run` still prints five `delete` lines.
 8. **Tear down.** `teardown`, answered with `y`, prints `[1/5]` to `[5/5]`, each with `done`, then `5 resources removed`, `not removed:` for the bucket and the key, and the way back. It exits `0`. A line `waiting for security-group …` can come first, for some minutes.
 9. **Repeat.** `teardown` prints two `keep` lines and `there was nothing to remove`, asks nothing, and exits `0`.
@@ -142,7 +163,7 @@ nodes() { kleya --provider aws --profile launch --region $region "$@"; }
 
 If you stop part way, `teardown --dry-run` shows what is left. Nothing here costs money for long but a running Node, a spot request, the key and what the bucket stores.
 
-What AWS does here and the tests cannot show: how long EC2 holds the security group, whether IAM answers `DeleteConflict` for a while after a deletion, and whether the policy is enough.
+What AWS does here and the tests cannot show: how long EC2 holds the security group, whether IAM answers `DeleteConflict` for a while after a deletion, how soon it shows a profile that an instance got after its launch, and whether the policy is enough.
 
 ## Storage for Spaces
 

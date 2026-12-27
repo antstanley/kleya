@@ -36,7 +36,18 @@ fn node(id: &str, state: &'static str) -> Node {
         name: "dev".into(),
         state,
         instance: String::new(),
+        managed: true,
+        profile: String::new(),
     }
+}
+
+/// An instance that somebody else gave the instance profile of the Nodes.
+fn foreign(id: &str, state: &'static str) -> Node {
+    let mut other = node(id, state);
+    other.managed = false;
+    other.name = "batch".into();
+    other.profile = format!("arn:aws:iam::{ACCOUNT}:instance-profile/{NODE}");
+    other
 }
 
 /// Two regions with everything of kleya's, and things of others beside it.
@@ -307,6 +318,112 @@ async fn the_message_on_nodes_has_the_commands_that_end_them() {
     let command = "aws ec2 cancel-spot-instance-requests --region eu-west-1 \
          --spot-instance-request-ids ID";
     assert!(text.contains(command), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_goes_while_an_instance_of_others_uses_the_profile() {
+    for (state, counts) in [
+        ("pending", true),
+        ("running", true),
+        ("shutting-down", true),
+        ("stopping", true),
+        ("stopped", true),
+        ("new-state", true),
+        ("terminated", false),
+    ] {
+        let fake = furnished().await;
+        fake.with(|world| world.instances.push(foreign("i-batch", state)));
+        let done = fake.tear_down(REGION, |_| {}).await;
+        assert_eq!(done.is_err(), counts, "{state}");
+        let Err(err) = done else { continue };
+        assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
+        let text = err.to_string();
+        for part in [&format!("i-batch ({state})"), "Kleya did not start", NODE] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("kleya terminate"), "it would refuse: {text}");
+        assert_eq!(writes(&fake), [] as [String; 0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_instance_of_others_without_the_profile_does_not_stop_a_teardown() {
+    let fake = furnished().await;
+    fake.with(|world| {
+        let mut none = foreign("i-none", "running");
+        none.profile = String::new();
+        let mut other = foreign("i-other", "running");
+        other.profile =
+            format!("arn:aws:iam::{ACCOUNT}:instance-profile/kleya-node-{OTHER_REGION}");
+        world.instances.extend([none, other]);
+    });
+    fake.tear_down(REGION, |_| {}).await.unwrap();
+    check_others(&fake);
+}
+
+/// The first page of a list says nothing about the last one.
+#[tokio::test(start_paused = true)]
+async fn an_instance_on_the_last_page_stops_a_teardown() {
+    for last in [node("i-last", "running"), foreign("i-last", "running")] {
+        let fake = furnished().await;
+        fake.with(|world| {
+            for n in 0..5 {
+                let mut gone = last.clone();
+                (gone.id, gone.state) = (format!("i-gone-{n}"), "terminated");
+                world.instances.push(gone);
+            }
+            world.instances.push(last.clone());
+        });
+        let err = fake.tear_down(REGION, |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("i-last"), "{err}");
+        assert_eq!(writes(&fake), [] as [String; 0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_step_looks_for_instances_of_others_again() {
+    let fake = furnished().await;
+    // It runs before the plan, and gets the profile after it.
+    fake.with(|world| {
+        let mut other = foreign("i-batch", "running");
+        other.profile = String::new();
+        world.instances.push(other);
+    });
+    let bucket = fake.with(|world| own_bucket(world));
+    let spec = teardown(everything(bucket));
+    let (prepared, plan) = fake.prepare_for(REGION, &spec).await.unwrap();
+    fake.with(|world| {
+        let batch = world.instances.iter_mut().find(|node| node.id == "i-batch");
+        batch.unwrap().profile = foreign("", "").profile;
+    });
+    for step in plan.changes() {
+        let ended = prepared.step(&step.id, &CancellationToken::new()).await;
+        let err = ended.unwrap_err();
+        assert_eq!(err.code(), ProviderErrorCode::Conflict, "{err}");
+        assert!(err.to_string().contains("i-batch (running)"), "{err}");
+    }
+    assert_eq!(writes(&fake), [] as [String; 0]);
+}
+
+/// AWS does not give the tags of a persistent spot request to an instance that it starts later.
+#[tokio::test(start_paused = true)]
+async fn a_spot_request_is_named_although_its_untagged_instance_is_too() {
+    let fake = furnished().await;
+    fake.with(|world| {
+        world.instances.push(foreign("i-again", "running"));
+        let mut request = node("sir-1", "active");
+        request.instance = "i-again".into();
+        world.spot_requests.push(request);
+    });
+    let err = fake.tear_down(REGION, |_| {}).await.unwrap_err();
+    let text = err.to_string();
+    for part in [
+        "sir-1",
+        "cancel-spot-instance-requests",
+        "i-again (running)",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
 }
 
 /// The setup that the plan prints, as `kleya` would ask for it.

@@ -242,7 +242,7 @@ kleya node provider teardown <PROVIDER> --space-access <BUCKET/PREFIX>...
 | `--yes` | Off | Apply the plan without asking. Needs `--account` or `account_id`, and stands for neither `--delete-*` flag |
 | `--json` | Off | Emit `JsonData<SetupReport>`, with `direction` `teardown` |
 
-- It exits `2` and names the Nodes while the region has any that are not terminated.
+- It exits `2` and names the Nodes while the region has any that are not terminated, and likewise instances that Kleya did not start but that use the instance profile of the Nodes.
 - What stays is named at the end with its cost, and so is the command that brings everything back.
 - Output, results and exits are otherwise those of [`setup`](#kleya-node-provider-setup).
 

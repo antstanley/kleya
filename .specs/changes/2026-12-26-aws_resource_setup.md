@@ -76,7 +76,7 @@ A new section before "Node revocation":
 >
 > **Interruption and failure.** The first step that fails ends the command. It names the step, says what has been done, and repeats the command that continues. Nothing is rolled back. A repeated `setup` plans again from what exists, so finished steps become `keep`. SIGINT ends the wait and starts no further step. A call that AWS has already accepted takes effect.
 >
-> **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a Space bucket unless `--delete-space-bucket` names it, and never one that holds an object: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and does not accept the two `--delete-*` flags.
+> **What `teardown` does not do.** It refuses with exit `2` while the region has Nodes that kleya manages and that are not `terminated`, and names them. It does the same for an instance that kleya did not start, if that uses the role of the Nodes. If it cannot list them, it fails. A Node that somebody launches during the teardown can come up without its role; `kleya terminate` removes it. Without `--delete-enrollment-key` it keeps the key. It never deletes a Space bucket unless `--delete-space-bucket` names it, and never one that holds an object: the operator empties it first, with other tools. `--yes` stands for neither flag. With `--space-access` it removes only that access and nothing else, also while Nodes run, and does not accept the two `--delete-*` flags.
 >
 > **JSON.** With `--json`, stdout carries one `SetupReport` in a `data` envelope: the plan, and the outcome of each step that changes something. It is printed also after a conflict, a declined question, a failed step and SIGINT, with `not-started` for each step that was not sent. If no plan could be made, stdout stays empty. Everything else goes to stderr.
 
@@ -327,7 +327,7 @@ New text:
 
 After the paragraph on updating binaries:
 
-> `kleya node provider setup` and `teardown` use the existing categories. A plan or step with a conflict, an account that differs from the pinned one, `--yes` without a pinned account, no terminal without `--yes`, and a teardown while Nodes remain return `ConfigInvalid` (2). Declining the question returns `UserAborted` (10). A step that AWS refuses returns `PluginFailed` (70), also if earlier steps succeeded. A step that is not finished within its limit returns `NodeWaitTimeout` (6). SIGINT returns `Cancelled` (130). `0` means that everything in the plan is in place, or for `--dry-run` that a plan without conflicts could be made.
+> `kleya node provider setup` and `teardown` use the existing categories. A plan or step with a conflict, an account that differs from the pinned one, `--yes` without a pinned account, no terminal without `--yes`, and a teardown while Nodes, or instances of others with their role, remain return `ConfigInvalid` (2). Declining the question returns `UserAborted` (10). A step that AWS refuses returns `PluginFailed` (70), also if earlier steps succeeded. A step that is not finished within its limit returns `NodeWaitTimeout` (6). SIGINT returns `Cancelled` (130). `0` means that everything in the plan is in place, or for `--dry-run` that a plan without conflicts could be made.
 
 ### `08-testing.md` → Regression coverage (Add)
 
@@ -631,6 +631,7 @@ These were settled while S4 was built:
 - An inline policy of others on the role is a `conflict`, as an attached managed one is. So is a `kleya-space-…` policy whose text no longer gives the access that its name stands for.
 - A spot request that can still start a Node stops a teardown as a Node does, also a persistent one whose instance is terminated. This needs `ec2:DescribeSpotInstanceRequests`, which the launch policy has already.
 - Each step asks for Nodes again, and not only the plan.
+- An instance without kleya's tag that uses the instance profile of the Nodes stops a teardown too, in every state but `terminated`, and at each step: it would lose its role. The plugin finds it with the filter `iam-instance-profile.arn` of `ec2:DescribeInstances`, which also covers a profile that an instance got after its launch, and needs no further permission. EC2 selects these instances by the ARN of the profile, so a region with many others costs nothing more, and the list is read to its last page. A teardown does not look for instances in other regions, or for launch templates, Auto Scaling groups and spot requests of others that name the profile.
 - `--delete-space-bucket` with any other name than that of the setup is `config-invalid`.
 - A key with the tags that is not of the kind that a setup makes is kept.
 - `kleya` refuses a plan with actions of the other direction.

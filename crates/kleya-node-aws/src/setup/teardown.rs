@@ -227,8 +227,9 @@ impl Teardown {
         if self.asked.access_only() {
             return Ok(None);
         }
-        let running = ec2::read_running(&self.ec2).await?;
-        Ok(removal::nodes_left(&self.setup.place, &running))
+        let place = &self.setup.place;
+        let running = ec2::read_running(&self.ec2, place).await?;
+        Ok(removal::nodes_left(place, &running))
     }
 
     /// The buckets that do not exist, of those to which the plan takes the access.

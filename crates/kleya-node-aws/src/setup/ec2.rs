@@ -2,11 +2,12 @@
 
 use super::{
     plan::Tags,
-    removal::{Group, Running},
+    removal::{Group, Running, RunningKind},
     Place, Stepped,
 };
 use crate::{
     ec2::{filter, has_code, SERVICE_SECURITY_GROUP_NAME},
+    limits::EC2_PAGE_ITEMS_MAX,
     AwsPluginError, Result,
 };
 use aws_sdk_ec2::{types as e, Client};
@@ -23,47 +24,67 @@ fn name_of(tags: &[e::Tag]) -> String {
     tags_of(tags).remove("Name").unwrap_or_default()
 }
 
-/// Every instance of kleya's in the region that is not terminated, and every spot request that
-/// can still start one.
+/// Every instance that `wanted` selects and that is not terminated.
 ///
 /// A state that this version does not know counts as running.
-pub async fn read_running(ec2: &Client) -> Result<Vec<Running>> {
-    let managed = || filter("tag:kleya:managed", "true");
-    let mut running = Vec::<Running>::new();
+async fn read_instances(ec2: &Client, wanted: e::Filter) -> Result<Vec<Running>> {
+    let mut running = Vec::new();
     let mut pages = ec2
         .describe_instances()
-        .filters(managed())
+        .filters(wanted)
         .into_paginator()
+        .page_size(EC2_PAGE_ITEMS_MAX)
         .send();
     while let Some(page) = pages.next().await {
         let page = page.map_err(|err| unlisted(AwsPluginError::sdk(err)))?;
         let reservations = page.reservations().iter();
         for instance in reservations.flat_map(e::Reservation::instances) {
-            let id = instance.instance_id().unwrap_or_default();
             let state = instance.state().and_then(e::InstanceState::name);
-            if state != Some(&e::InstanceStateName::Terminated) {
-                running.push(Running {
-                    name: name_of(instance.tags()),
-                    id: id.to_owned(),
-                    state: state.map_or("unknown", e::InstanceStateName::as_str).into(),
-                    request: false,
-                });
+            if state == Some(&e::InstanceStateName::Terminated) {
+                continue;
             }
+            let id = instance.instance_id();
+            let tags = tags_of(instance.tags());
+            let managed = tags
+                .get("kleya:managed")
+                .is_some_and(|value| value == "true");
+            running.push(Running {
+                name: tags.get("Name").cloned().unwrap_or_default(),
+                id: id
+                    .ok_or(AwsPluginError::MissingField("instance_id"))?
+                    .into(),
+                state: state.map_or("unknown", e::InstanceStateName::as_str).into(),
+                kind: if managed {
+                    RunningKind::Node
+                } else {
+                    RunningKind::Foreign
+                },
+            });
         }
     }
-    let request = ec2.describe_spot_instance_requests().filters(managed());
+    Ok(running)
+}
+
+/// Every spot request of kleya's that can still start an instance, and that none of `nodes`
+/// stands for.
+async fn read_requests(ec2: &Client, nodes: &[Running]) -> Result<Vec<Running>> {
     let mut requests = Vec::new();
-    let mut pages = request.into_paginator().send();
+    let mut pages = ec2
+        .describe_spot_instance_requests()
+        .filters(filter("tag:kleya:managed", "true"))
+        .into_paginator()
+        .send();
     while let Some(page) = pages.next().await {
         let page = page.map_err(|err| unlisted(AwsPluginError::sdk(err)))?;
         requests.extend(page.spot_instance_requests().iter().filter_map(|request| {
             use e::SpotInstanceState::{Cancelled, Closed, Failed};
             let ended = matches!(request.state(), Some(Cancelled | Closed | Failed));
-            // One with an instance is named by that. A persistent one outlives its instance, and
-            // starts another.
-            let known = request
-                .instance_id()
-                .is_some_and(|id| running.iter().any(|node| node.id == id));
+            // `kleya terminate` ends the request of a Node with it. A persistent one outlives its
+            // instance, and starts another, which need not have the tags of a Node.
+            let known = request.instance_id().is_some_and(|id| {
+                let mut nodes = nodes.iter();
+                nodes.any(|node| node.id == id && node.kind == RunningKind::Node)
+            });
             let state = request.state().map_or("unknown", |state| state.as_str());
             (!ended && !known).then(|| Running {
                 name: name_of(request.tags()),
@@ -72,16 +93,37 @@ pub async fn read_running(ec2: &Client) -> Result<Vec<Running>> {
                     .unwrap_or_default()
                     .into(),
                 state: format!("{state} spot request"),
-                request: true,
+                kind: RunningKind::Request,
             })
         }));
     }
+    Ok(requests)
+}
+
+/// Everything in the region that needs what a teardown removes: the instances of kleya's, those
+/// of others with the instance profile of the Nodes, and the spot requests of kleya's that can
+/// still start one.
+///
+/// EC2 shows the profile that an instance has now, also if it got that after its launch.
+pub async fn read_running(ec2: &Client, place: &Place) -> Result<Vec<Running>> {
+    let mut running = read_instances(ec2, filter("tag:kleya:managed", "true")).await?;
+    let profile = filter("iam-instance-profile.arn", &place.node_profile_arn());
+    for user in read_instances(ec2, profile).await? {
+        // A Node has the tag and the profile.
+        if !running.iter().any(|known| known.id == user.id) {
+            running.push(user);
+        }
+    }
+    let requests = read_requests(ec2, &running).await?;
     running.extend(requests);
     Ok(running)
 }
 
 fn unlisted(err: AwsPluginError) -> AwsPluginError {
-    err.leaving("nothing more is removed, because the Nodes of the region cannot be listed".into())
+    err.leaving(
+        "nothing more is removed, because the Nodes and instances of the region cannot be listed"
+            .into(),
+    )
 }
 
 /// Read every security group with the name that a launch uses, in all VPCs of the region.

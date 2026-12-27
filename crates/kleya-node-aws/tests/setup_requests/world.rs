@@ -41,6 +41,10 @@ pub struct Node {
     pub state: &'static str,
     /// The instance of a spot request.
     pub instance: String,
+    /// Whether it has kleya's tag.
+    pub managed: bool,
+    /// ARN of the instance profile that an instance has now, or empty.
+    pub profile: String,
 }
 
 /// A security group with the name `kleya-service`.
@@ -79,7 +83,6 @@ pub struct World {
     pub roles: BTreeMap<String, Role>,
     pub profiles: BTreeMap<String, Profile>,
     pub buckets: Buckets,
-    /// With kleya's tag.
     pub instances: Vec<Node>,
     pub spot_requests: Vec<Node>,
     pub groups: Vec<Group>,
@@ -420,24 +423,49 @@ impl World {
             assert_eq!(params["Filter.1.Name"], name, "{params}");
             assert_eq!(params["Filter.1.Value.1"], value, "{params}");
         };
-        let named = |name: &str| {
-            format!("<tagSet><item><key>Name</key><value>{name}</value></item></tagSet>")
+        let named = |node: &Node| {
+            let managed = if node.managed {
+                "<item><key>kleya:managed</key><value>true</value></item>"
+            } else {
+                ""
+            };
+            let name = &node.name;
+            format!("<tagSet><item><key>Name</key><value>{name}</value></item>{managed}</tagSet>")
         };
         let body = match action {
             "DescribeInstances" => {
-                filtered("tag:kleya:managed", "true");
-                let all = self.instances.iter().filter(|node| node.region == region);
+                let wanted = text(params, "Filter.1.Value.1");
+                let by_tag = params["Filter.1.Name"] == "tag:kleya:managed" && wanted == "true";
+                let by_profile = params["Filter.1.Name"] == "iam-instance-profile.arn";
+                assert!(by_tag || by_profile, "{params}");
+                assert_eq!(params["MaxResults"], "1000", "{params}");
+                let all = self.instances.iter().filter(|node| {
+                    let found = if by_tag {
+                        node.managed
+                    } else {
+                        node.profile == wanted
+                    };
+                    node.region == region && found
+                });
+                let all: Vec<_> = all.collect();
+                let start = text(params, "NextToken").parse().unwrap_or(0);
+                let end = all.len().min(start + PAGE);
+                let token = if end < all.len() {
+                    format!("<nextToken>{end}</nextToken>")
+                } else {
+                    String::new()
+                };
                 let one = |node: &Node| {
                     format!(
                         "<item><instancesSet><item><instanceId>{}</instanceId><instanceState>\
                          <name>{}</name></instanceState>{}</item></instancesSet></item>",
                         node.id,
                         node.state,
-                        named(&node.name)
+                        named(node)
                     )
                 };
-                let all: String = all.map(one).collect();
-                format!("<reservationSet>{all}</reservationSet>")
+                let page: String = all[start..end].iter().copied().map(one).collect();
+                format!("<reservationSet>{page}</reservationSet>{token}")
             }
             "DescribeSpotInstanceRequests" => {
                 filtered("tag:kleya:managed", "true");
@@ -449,7 +477,7 @@ impl World {
                         request.id,
                         request.state,
                         request.instance,
-                        named(&request.name)
+                        named(request)
                     )
                 };
                 let all: String = all.map(one).collect();

@@ -395,7 +395,7 @@ kleya --region eu-west-1 --profile admin node provider teardown aws --dry-run   
 kleya --region eu-west-1 --profile admin node provider teardown aws
 ```
 
-It shows what goes and what stays, and asks before it removes anything. It removes the role with its policies, the instance profile, and the security group `kleya-service` in every VPC of the region. It refuses while the region has a Node that is not terminated, or a spot request that can still start one.
+It shows what goes and what stays, and asks before it removes anything. It removes the role with its policies, the instance profile, and the security group `kleya-service` in every VPC of the region. It refuses while the region has a Node that is not terminated, or a spot request that can still start one. It also refuses while an instance that Kleya did not start uses the instance profile `kleya-node-<region>`, because that instance would lose its role. A teardown does not look for instances in other regions, or for launch templates, Auto Scaling groups and spot requests of others that name the profile. Check those yourself if other people use the role.
 
 ```text
 teardown of provider 'aws' in 111122223333/eu-west-1, as arn:aws:iam::111122223333:user/admin

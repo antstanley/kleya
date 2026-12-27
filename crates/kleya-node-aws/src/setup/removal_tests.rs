@@ -226,7 +226,7 @@ fn the_message_on_nodes_names_as_many_as_it_can() {
         },
         id: format!("i-{n:017}"),
         state: "running".into(),
-        request: false,
+        kind: RunningKind::Node,
     };
     for (count, more) in [
         (NODES_NAMED_MAX - 1, None),
@@ -243,5 +243,39 @@ fn the_message_on_nodes_names_as_many_as_it_can() {
         // What the protocol cuts off are names, and never the command.
         let command = text.find("kleya terminate NAME").unwrap();
         assert!(command < 200, "{text}");
+    }
+}
+
+#[test]
+fn the_message_on_instances_of_others_is_whole() {
+    let one = |n: usize, kind| Running {
+        name: "n".repeat(255),
+        id: format!("i-{n:017}"),
+        state: "running".into(),
+        kind,
+    };
+    for (count, more) in [
+        (NODES_NAMED_MAX - 1, None),
+        (NODES_NAMED_MAX, None),
+        (NODES_NAMED_MAX + 1, Some(" and 1 more")),
+    ] {
+        let mut running: Vec<_> = (0..count).map(|n| one(n, RunningKind::Foreign)).collect();
+        let text = nodes_left(&place(), &running).unwrap();
+        let shown = running.iter().filter(|r| text.contains(&r.id)).count();
+        assert_eq!(shown, count.min(NODES_NAMED_MAX));
+        assert_eq!(more.is_some(), text.ends_with(" more"), "{text}");
+        assert!(more.is_none_or(|more| text.ends_with(more)), "{text}");
+        // The protocol cuts what is longer.
+        assert!(text.chars().count() <= 512, "{}: {text}", text.len());
+
+        // Next to a Node one of them stands for all, before the names that can be cut off.
+        running.push(one(count, RunningKind::Node));
+        let text = nodes_left(&place(), &running).unwrap();
+        let rest = format!("i-{:017} (running) and {} more, but", 0, count - 1);
+        let end = text.find(&rest).unwrap() + rest.len();
+        assert!(
+            end <= 512 && text.contains("kleya terminate NAME"),
+            "{text}"
+        );
     }
 }
