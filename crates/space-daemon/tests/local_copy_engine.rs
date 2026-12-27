@@ -22,6 +22,8 @@ mod ending;
 mod git;
 #[path = "local_copy/large.rs"]
 mod large;
+#[path = "local_copy/losing.rs"]
+mod losing;
 #[path = "local_copy/placing.rs"]
 mod placing;
 #[path = "local_copy/recovering.rs"]

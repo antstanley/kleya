@@ -475,10 +475,39 @@ pub(super) fn kept_aside(disk: &Disk) -> Result<CopyProblems> {
         let before = found.count();
         add_files(disk, path.clone(), &mut found);
         if found.count() == before {
-            delete_all(disk, &path)?;
+            for path in delete_empty(disk, &path)? {
+                found.add(kept(path));
+            }
         }
     }
     Ok(found)
+}
+
+/// Delete the directory `path` and those below it, but no file. A program that is still in one of
+/// them can have created some since they were counted, which are returned.
+fn delete_empty(disk: &Disk, path: &str) -> Result<Vec<String>> {
+    let judge = |_: &str, seen: &Seen| match seen.state.kind {
+        DiskKind::Dir => Fate::Delete,
+        DiskKind::File | DiskKind::Symlink | DiskKind::Special => Fate::Keep,
+    };
+    let mut deleting = Deleting {
+        disk,
+        judge: &judge,
+        is_stored: &|_, _, _| false,
+        kept: Vec::new(),
+        aside: Vec::new(),
+    };
+    let dir = disk.dir(path).map_err(|err| fail(path, &err))?;
+    deleting.run(dir, "")?;
+    assert!(deleting.aside.is_empty(), "no file has left its path");
+    if !deleting.kept.is_empty() {
+        let below = deleting.kept.iter();
+        return Ok(below.map(|name| format!("{path}/{name}")).collect());
+    }
+    match disk.delete_dir(path) {
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(vec![path.to_owned()]),
+        deleted => deleted.map(|()| Vec::new()).map_err(|err| fail(path, &err)),
+    }
 }
 
 /// Add every file at and below `path`. What cannot be read counts as one.

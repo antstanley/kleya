@@ -242,3 +242,25 @@ fn a_directory_that_finds_no_free_name_stays_where_it_is() {
     set_dir_aside(&ending.disk(), ".kleya/ended/ws/dev").unwrap();
     assert!(!ending.at("sub").exists());
 }
+
+/// A program that is still in a kept directory can create a file there at any time.
+#[test]
+fn a_kept_directory_is_deleted_only_while_nothing_is_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(".kleya/ended").join(path);
+    fs::create_dir_all(at("kept-1/empty/below")).unwrap();
+    fs::create_dir_all(at("kept-2/empty")).unwrap();
+    fs::write(at("kept-2/new"), "new").unwrap();
+    symlink("elsewhere", at("kept-2/link")).unwrap();
+    let disk = Disk::open_root(dir.path()).unwrap();
+    let left = |path: &str| delete_empty(&disk, &format!(".kleya/ended/{path}")).unwrap();
+    assert_eq!(left("kept-1"), Vec::<String>::new());
+    assert!(!at("kept-1").exists());
+    let mut kept = left("kept-2");
+    kept.sort_unstable();
+    let wanted = [".kleya/ended/kept-2/link", ".kleya/ended/kept-2/new"];
+    assert_eq!(kept, wanted);
+    assert_eq!(fs::read(at("kept-2/new")).unwrap(), b"new");
+    assert!(at("kept-2/link").is_symlink());
+    assert!(!at("kept-2/empty").exists());
+}

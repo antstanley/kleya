@@ -207,7 +207,11 @@ impl LocalCopy {
             let _alone = alone;
             unpack_own_refs(&copy.vfs)?;
             let plan = TreePlan::new(&copy.vfs, DiskTree::Repository)?;
-            copy.place_trees(&[&plan], &tasks, |placing| placing.place(&plan))?;
+            let stop = Stop {
+                is_wanted: copy.current_stop(),
+                deadline: None,
+            };
+            copy.place_trees(&[&plan], (&tasks, &stop), |placing| placing.place(&plan))?;
             // The store can have got more since they were listed.
             copy.expect_objects();
             let mut engine = copy.engine.blocking_lock();

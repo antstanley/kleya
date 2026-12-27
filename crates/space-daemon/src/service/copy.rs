@@ -313,7 +313,10 @@ impl SpaceDaemon {
     /// bring what they have changed there into the store.
     pub(super) async fn take_from_copy(&self, workspace: &WorkspaceName, epoch: u64) -> Result<()> {
         match self.copy_in_use().await {
-            Some(copy) if copy.is_open() => copy.lose(workspace, epoch, FLUSH_PASS_TIMEOUT).await,
+            // What is left was not read yet, so this fails until that is done.
+            Some(copy) if copy.is_open() || copy.is_left() => {
+                copy.lose(workspace, epoch, FLUSH_PASS_TIMEOUT).await
+            }
             _ => Ok(()),
         }
     }

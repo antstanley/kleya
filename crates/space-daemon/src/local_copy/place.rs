@@ -35,7 +35,7 @@ use tokio::runtime::Handle;
 /// Mode of `repo/` and `ws/`, in which nobody but the daemon creates names.
 pub(super) const CLOSED_DIR_MODE: u32 = 0o555;
 /// The same for the root of the copy, which is for its owner only.
-const CLOSED_ROOT_MODE: u32 = 0o500;
+pub(super) const CLOSED_ROOT_MODE: u32 = 0o500;
 /// What a directory gets in addition while the daemon creates names in it.
 const OWNER_WRITES: u32 = 0o200;
 /// What a directory needs to be moved, because `..` changes, and to be emptied.
