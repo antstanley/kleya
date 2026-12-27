@@ -38,12 +38,16 @@ pub use identifiers::{
     KeyId, KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
 };
 pub use init_state::{InitState, LayoutName};
-pub use ipc::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
+pub use ipc::{
+    validate_store_dir, RestoreState, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+    StoreMoveState, StorePlaceState, StoreVolume,
+};
 pub use lease_mark::LeaseMark;
 pub use mount_support::MountSupport;
 pub use quarantine::{
     short_reason, QuarantineContent, QuarantineId, QuarantineInfo, QuarantineName, QuarantinePage,
     RefusedQuarantine, RestoreOutcome, RestoreReport, RestoredFile, ShownCommits, StoredQuarantine,
+    UnrestoredQuarantines,
 };
 pub use records::{
     ChunkRef, ClaimRecord, ClaimState, CommitAttestation, CommitSigningCert, ControlFrame,
