@@ -469,7 +469,7 @@ fn now() -> u64 {
 }
 
 #[tokio::test]
-async fn a_person_approves_the_named_secrets_and_ends_that() {
+async fn a_person_approves_the_named_secrets_and_nothing_else_does() {
     let home = Home::new();
     for (name, variable) in [
         ("npm", "NPM_TOKEN"),
@@ -526,6 +526,17 @@ async fn a_person_approves_the_named_secrets_and_ends_that() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     typed_ahead.interrupt();
     assert_eq!(typed_ahead.end().await.0, 10);
+    assert_eq!(home.approved("npm"), Some(until));
+}
+
+#[tokio::test]
+async fn an_approval_ends_with_its_value_and_when_the_person_says_so() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    home.store("docs", "DOCS_KEY");
+    let (code, _, screen) = home.answer(&APPROVE, "y\n").await;
+    assert_eq!(code, 0, "{screen}");
+    let until = home.approved("docs").unwrap();
     assert_eq!(home.approved("npm"), Some(until));
 
     // Storing one again, with the same value, ends its approval and no other.
