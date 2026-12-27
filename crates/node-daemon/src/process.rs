@@ -4,13 +4,15 @@
 //! pipe mode optionally wraps streams in zstd level 1, and cancellation escalates
 //! from `SIGTERM` to `SIGKILL` on the child's process group after 5 seconds.
 
-use crate::{channel_error, codec, failure, protocol, session::ControlChannel, storage};
-use kleya_core::Result;
+use crate::{
+    channel_error, codec, failure, programs::Program, protocol, session::ControlChannel, storage,
+};
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, remote::MemorySize, Result};
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
 };
-use node_core::{validate_argv, Environment, NodeFrame, RemoteJob, RemoteMachine, TerminalSize};
+use node_core::{Environment, NodeFrame, RemoteJob, RemoteMachine, TerminalSize};
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use std::{
     io::{self, Read, Write},
@@ -33,6 +35,10 @@ const PTY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// `16 * 16 KiB = 256 KiB` bounded channel queue for blocking PTY I/O bridges.
 const QUEUE_SLOTS: usize = 16;
 
+/// Longest name of a program in a reason, in characters. Of a longer one, the end is kept.
+const PROGRAM_NAME_CHARS_MAX: usize = 100;
+
+const _: () = assert!(PROGRAM_NAME_CHARS_MAX * 2 <= REMOTE_REASON_CHARS_MAX);
 const _: () = assert!(GATHER_BYTES == 256 * 1024);
 const _: () = assert!(CHUNK_BYTES * QUEUE_SLOTS == GATHER_BYTES);
 
@@ -52,6 +58,8 @@ pub struct Settings {
     /// Clean environment overlay (`HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR` +
     /// machine/job env).
     pub env: Environment,
+    /// Memory for a session that has no limit of its own.
+    pub memory: Option<MemorySize>,
 }
 
 impl Settings {
@@ -100,7 +108,13 @@ impl Settings {
         if let Some(job) = job {
             env.extend(job.env.clone());
         }
-        Ok(Self { cwd, env })
+        let memory = machine.memory;
+        Ok(Self { cwd, env, memory })
+    }
+
+    /// The directories in which a program without `/` in its name is sought.
+    pub(crate) fn search_path(&self) -> &str {
+        self.env.get("PATH").map_or("", String::as_str)
     }
 
     /// Apply clean `current_dir` and `env_clear` + `envs` to a `tokio::process::Command`.
@@ -248,12 +262,12 @@ async fn pump_input<R: AsyncRead + Unpin>(
 
 fn spawn_piped(
     settings: &Settings,
-    argv: &[String],
+    program: &Program,
     interactive: bool,
 ) -> Result<tokio::process::Child> {
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = Command::new(program.executable());
     settings.configure(&mut cmd);
-    cmd.args(&argv[1..])
+    cmd.args(program.arguments())
         .process_group(0)
         .stdin(if interactive {
             Stdio::piped()
@@ -263,11 +277,42 @@ fn spawn_piped(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => failure("program not found"),
-            io::ErrorKind::PermissionDenied => failure("program is not executable"),
-            _ => e.into(),
-        })
+        .map_err(|error| program.start_error(error, settings))
+}
+
+/// `program`, or `…` and its end if it has more than `PROGRAM_NAME_CHARS_MAX` characters.
+fn short_name(program: &str) -> std::borrow::Cow<'_, str> {
+    let chars = program.chars().count();
+    if chars <= PROGRAM_NAME_CHARS_MAX {
+        return program.into();
+    }
+    let end = program.chars().skip(chars - PROGRAM_NAME_CHARS_MAX + 1);
+    std::iter::once('…').chain(end).collect::<String>().into()
+}
+
+/// Why `program` did not start, with its name and, if it has no `/`, the `PATH` it was sought in.
+pub(crate) fn start_failure(program: &str, search_path: &str, cwd: &Path) -> kleya_core::Error {
+    use std::os::unix::fs::PermissionsExt as _;
+    debug_assert!(!program.is_empty(), "validate_argv has refused it");
+    let by_path = program.contains('/');
+    let candidates: Vec<PathBuf> = if by_path {
+        vec![cwd.join(program)]
+    } else {
+        let dirs = std::env::split_paths(search_path);
+        dirs.map(|dir| cwd.join(dir).join(program)).collect()
+    };
+    let program = short_name(program);
+    let found = candidates.iter().filter_map(|path| path.metadata().ok());
+    let mut files = found.filter(std::fs::Metadata::is_file).peekable();
+    if files.peek().is_none() {
+        let place = if by_path { "" } else { " in " };
+        let searched = if by_path { "" } else { search_path };
+        return failure(&format!("program '{program}' not found{place}{searched}"));
+    }
+    if files.any(|file| file.permissions().mode() & 0o111 != 0) {
+        return failure(&format!("program '{program}' could not be started"));
+    }
+    failure(&format!("program '{program}' is not executable"))
 }
 
 /// Bridged unidirectional streams for one pipe-mode child process.
@@ -291,7 +336,7 @@ pub async fn run_pipes<W1, W2, R>(
     streams: PipeStreams<W1, W2, R>,
     control: &mut ControlChannel,
     settings: &Settings,
-    argv: &[String],
+    program: &Program,
     zstd: bool,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -305,9 +350,8 @@ where
         stderr: err_stream,
         stdin: in_stream,
     } = streams;
-    validate_argv(argv)?;
     let interactive = in_stream.is_some();
-    let mut child = match begin().and_then(|()| spawn_piped(settings, argv, interactive)) {
+    let mut child = match begin().and_then(|()| spawn_piped(settings, program, interactive)) {
         Ok(child) => child,
         Err(e) => {
             let empty = tokio::io::empty;
@@ -347,7 +391,7 @@ where
         result = wait => {
             let code = result?;
             group.complete();
-            Ok(code)
+            program.outcome(code, settings)
         }
         result = feed => {
             result?;
@@ -417,12 +461,12 @@ struct PtyChild {
     group: ProcessGroup,
 }
 
-fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result<PtyChild> {
+fn spawn_pty(settings: &Settings, program: &Program, size: TerminalSize) -> Result<PtyChild> {
     let pair = portable_pty::native_pty_system()
         .openpty(to_pty_size(size))
         .map_err(channel_error)?;
-    let mut cmd = CommandBuilder::new(&argv[0]);
-    cmd.args(&argv[1..]);
+    let mut cmd = CommandBuilder::new(program.executable());
+    cmd.args(program.arguments());
     cmd.env_clear();
     for (k, v) in &settings.env {
         cmd.env(k, v);
@@ -431,7 +475,7 @@ fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result
     let child = pair
         .slave
         .spawn_command(cmd)
-        .map_err(|_| failure("PTY child failed to start"))?;
+        .map_err(|_| program.start_error(io::ErrorKind::NotFound.into(), settings))?;
     let group = ProcessGroup::new(child.process_id())?;
     Ok(PtyChild {
         master: pair.master,
@@ -451,7 +495,7 @@ pub async fn run_pty<W, R>(
     in_stream: R,
     control: &mut ControlChannel,
     settings: Settings,
-    argv: Vec<String>,
+    program: Program,
     size: TerminalSize,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -459,15 +503,15 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    validate_argv(&argv)?;
     begin()?;
+    let start = move || (spawn_pty(&settings, &program, size), settings, program);
+    let start = tokio::task::spawn_blocking(start);
+    let (started, settings, program) = start.await.map_err(channel_error)?;
     let PtyChild {
         master,
         child,
         mut group,
-    } = tokio::task::spawn_blocking(move || spawn_pty(&settings, &argv, size))
-        .await
-        .map_err(channel_error)??;
+    } = started?;
 
     let pid = group.0.ok_or_else(protocol)?;
     let wait = tokio::task::spawn_blocking(move || {
@@ -525,7 +569,7 @@ where
         result = run => {
             let code = result?;
             group.complete();
-            Ok(code)
+            program.outcome(code, &settings)
         }
         result = feed => {
             result?;
@@ -538,6 +582,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::programs::Programs;
     use std::{io::BufRead as _, os::unix::process::CommandExt as _};
 
     /// A program writes for as long as it may live after it was told to end, and a bit less long
@@ -595,6 +640,74 @@ mod tests {
         let refused = Settings::resolve(home.path(), run, &machine, None);
         let reason = refused.err().map_or_default(|e| e.to_string());
         assert!(reason.contains("invalid runtime directory"), "{reason}");
+        Ok(())
+    }
+
+    fn reason(program: &str, search_path: &str, cwd: &Path) -> String {
+        start_failure(program, search_path, cwd).to_string()
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_is_named_with_the_directories_searched() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("bin/folder"))?;
+        std::fs::write(cwd.join("bin/plain"), "text")?;
+        std::fs::set_permissions(cwd.join("bin/plain"), PermissionsExt::from_mode(0o644))?;
+        std::fs::write(cwd.join("bin/orphan"), "#!/no/such/interpreter\n")?;
+        std::fs::set_permissions(cwd.join("bin/orphan"), PermissionsExt::from_mode(0o755))?;
+
+        for (program, expected) in [
+            ("codex", "program 'codex' not found in /none:bin"),
+            ("folder", "program 'folder' not found in /none:bin"),
+            ("./codex", "program './codex' not found"),
+            ("/none/codex", "program '/none/codex' not found"),
+            ("plain", "program 'plain' is not executable"),
+            ("bin/plain", "program 'bin/plain' is not executable"),
+            ("orphan", "program 'orphan' could not be started"),
+        ] {
+            let got = reason(program, "/none:bin", cwd);
+            assert!(got.ends_with(expected), "{program}: {got}");
+        }
+        Ok(())
+    }
+
+    /// The controller gets `REMOTE_REASON_CHARS_MAX` characters, and the cause is behind the name.
+    #[test]
+    fn a_long_program_name_does_not_hide_why_it_did_not_start() {
+        let long = format!("/none/{}/codex", "é".repeat(REMOTE_REASON_CHARS_MAX));
+        let got = reason(&long, "/none", Path::new("/"));
+        let sent: String = got.chars().take(REMOTE_REASON_CHARS_MAX).collect();
+        assert!(sent.ends_with("é/codex' not found"), "{sent}");
+        assert!(sent.contains("program '…é"), "{sent}");
+        for chars in [PROGRAM_NAME_CHARS_MAX - 1, PROGRAM_NAME_CHARS_MAX] {
+            assert_eq!(short_name(&"é".repeat(chars)), "é".repeat(chars));
+        }
+        let cut = short_name(&"é".repeat(PROGRAM_NAME_CHARS_MAX + 1)).into_owned();
+        assert_eq!(
+            cut,
+            "…".to_owned() + &"é".repeat(PROGRAM_NAME_CHARS_MAX - 1)
+        );
+    }
+
+    #[test]
+    fn both_modes_name_a_missing_program() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let machine = RemoteMachine::parse(br#"{"version":1,"env":{"PATH":"/none"}}"#)?;
+        let settings = Settings::resolve(home.path(), Path::new("/run/kleya"), &machine, None)?;
+        let session = Programs::prepare(None, home.path()).begin(&"a".repeat(64), None)?;
+        let program = session.program(&["codex".to_owned(), "exec".to_owned()])?;
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let piped = spawn_piped(&settings, &program, false).err();
+        let pty = spawn_pty(&settings, &program, size).err();
+        for error in [piped, pty] {
+            let text = error.map_or_default(|e| e.to_string());
+            assert!(
+                text.ends_with("program 'codex' not found in /none"),
+                "{text}"
+            );
+        }
         Ok(())
     }
 

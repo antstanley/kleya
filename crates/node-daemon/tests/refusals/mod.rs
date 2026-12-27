@@ -45,6 +45,7 @@ impl Lab {
             kleyad_socket: Some(server.control_socket_path()),
             run_dir: None,
             system_node: false,
+            helper: Some(env!("CARGO_BIN_EXE_kleya-noded").into()),
         };
         let cancel = CancellationToken::new();
         let (bus, noded) = (cancel.clone(), cancel.clone());
@@ -127,6 +128,7 @@ fn run(script: &str) -> NodeRequest {
         pty: None,
         term: None,
         zstd: false,
+        memory: None,
     }
 }
 
@@ -173,6 +175,7 @@ async fn a_node_that_is_not_ready_only_runs_what_ignores_that() {
             NodeRequest::Apply {
                 document: document(),
                 script: None,
+                memory: None,
             },
             true,
         ),
@@ -210,7 +213,7 @@ async fn a_node_that_is_not_ready_only_runs_what_ignores_that() {
     let (conn, mut tx, mut rx) = start_refused(&lab, run("exit 3"), true, 100).await;
     let _input = open_role_uni(&conn, StreamRole::Input).await;
     let ended: NodeFrame = soon(read_frame(&mut rx)).await.unwrap();
-    assert_eq!(ended, NodeFrame::Finished { status: 3 });
+    assert_eq!(ended, NodeFrame::finished(3));
     write_frame(&mut tx, &NodeFrame::Check).await.unwrap();
     let again: NodeFrame = soon(read_frame(&mut rx)).await.unwrap();
     assert!(matches!(again, NodeFrame::Ready { ready: false, .. }));

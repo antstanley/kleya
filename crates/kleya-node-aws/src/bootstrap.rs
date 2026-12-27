@@ -8,7 +8,7 @@
 //! optional `kleya-spaced@.service`).
 
 use crate::{
-    config::{ArchArtifacts, ArtifactPin, AwsProviderConfig},
+    config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
     AwsPluginError, Result,
 };
 use kleya_core::{
@@ -16,10 +16,15 @@ use kleya_core::{
         encode::encode_user_data,
         render::{render as render_devbox, BootstrapVars},
     },
-    limits::{MALLOC_ARENAS_VARIABLE, SPACE_MALLOC_ARENAS_MAX, SPACE_STOP_TIMEOUT_SECONDS},
+    limits::{
+        MALLOC_ARENAS_VARIABLE, NODE_PROGRAMS_MEMORY_PERCENT, SPACE_MALLOC_ARENAS_MAX,
+        SPACE_STOP_TIMEOUT_SECONDS,
+    },
     remote::Enrollment,
 };
-use node_core::{NodeDaemonConfig, NodeKind, NodeLaunchSpec, NodeReadinessProbe};
+use node_core::{
+    ArtifactTarget, NodeDaemonConfig, NodeKind, NodeLaunchSpec, NodeReadinessProbe, ReleaseArtifact,
+};
 use serde::Serialize;
 use std::fmt::Write as _;
 
@@ -33,6 +38,60 @@ struct KleyadPublicConfig<'a> {
     enrollment: Enrollment,
     delivery_key: Option<&'a str>,
     enabled_capabilities: &'a [String],
+}
+
+/// The binaries that the launch request names for one target, or nothing if it names none.
+fn release_pins(all: &[ReleaseArtifact], target: ArtifactTarget) -> Result<Option<ArchArtifacts>> {
+    if all.iter().all(|a| a.target != target) {
+        return Ok(None);
+    }
+    let pin = |binary: &str| {
+        let found = all
+            .iter()
+            .find(|a| a.target == target && a.binary == binary)?;
+        Some(ArtifactPin {
+            url: found.url.clone(),
+            sha256: found.sha256.clone(),
+        })
+    };
+    let required = |binary: &str| {
+        pin(binary).ok_or_else(|| {
+            let target = target.triple();
+            AwsPluginError::ConfigInvalid(format!("release_artifacts has no {binary} for {target}"))
+        })
+    };
+    Ok(Some(ArchArtifacts {
+        kleyad: required("kleyad")?,
+        kleya_noded: required("kleya-noded")?,
+        kleya: required("kleya")?,
+        kleya_enroll_aws: pin("kleya-enroll-aws"),
+        kleya_spaced: pin("kleya-spaced"),
+    }))
+}
+
+/// The binaries of this launch: for each architecture those of the configuration if it names
+/// any, and otherwise those of the release. The two are never mixed for one architecture,
+/// because all binaries of a Node must have one revision.
+fn artifacts_of(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> Result<ReleaseArtifacts> {
+    let of = |configured: &Option<ArchArtifacts>, target| match configured {
+        Some(pins) => Ok(Some(pins.clone())),
+        None => release_pins(&spec.release_artifacts, target),
+    };
+    let artifacts = ReleaseArtifacts {
+        arm64: of(&cfg.artifacts.arm64, ArtifactTarget::Aarch64)?,
+        x86_64: of(&cfg.artifacts.x86_64, ArtifactTarget::X86_64)?,
+    };
+    if artifacts.arm64.is_none() && artifacts.x86_64.is_none() {
+        return Err(AwsPluginError::ConfigInvalid(
+            "the launch names no release binaries, and [providers.aws.artifacts] has none".into(),
+        ));
+    }
+    let secret_mode = spec.enrollment == Enrollment::Secret;
+    let spaces_enabled = spec.enabled_capabilities.iter().any(|c| c == "spaces");
+    for pins in [&artifacts.arm64, &artifacts.x86_64].into_iter().flatten() {
+        validate_arch_pins(pins, secret_mode, spaces_enabled)?;
+    }
+    Ok(artifacts)
 }
 
 fn validate_arch_pins(arch: &ArchArtifacts, secret_mode: bool, spaces_enabled: bool) -> Result<()> {
@@ -117,6 +176,46 @@ chmod 0755 /usr/local/libexec/kleyad-unconfirmed
     );
 }
 
+/// The service that runs all programs of the Node, and the slice that limits their memory.
+///
+/// With `Delegate=memory`, `kleya-noded` gives each session a control group of its own. A process
+/// that the kernel ends there does not stop the service (`OOMPolicy=continue`).
+fn append_noded_units(out: &mut String) {
+    let _ = write!(
+        out,
+        r"
+cat >/etc/systemd/system/kleya.slice <<'SLICE_UNIT'
+[Unit]
+Description=Programs of the Kleya Node
+
+[Slice]
+MemoryMax={NODE_PROGRAMS_MEMORY_PERCENT}%
+SLICE_UNIT
+
+cat >/etc/systemd/system/kleya-noded.service <<'NODED_UNIT'
+[Unit]
+Description=Kleya remote compute execution capability daemon
+After=network-online.target kleyad.service
+Wants=kleyad.service
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+ExecStart=/opt/kleya/bin/kleya-noded serve --system-node --config /etc/kleya/noded.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+Slice=kleya.slice
+Delegate=memory
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target
+NODED_UNIT
+",
+    );
+}
+
 fn append_systemd_units(out: &mut String, spaces_enabled: bool) {
     out.push_str(
         r"cat >/etc/systemd/system/kleyad.service <<'KLEYAD_UNIT'
@@ -143,26 +242,9 @@ MemoryMax=50%
 [Install]
 WantedBy=multi-user.target
 KLEYAD_UNIT
-
-cat >/etc/systemd/system/kleya-noded.service <<'NODED_UNIT'
-[Unit]
-Description=Kleya remote compute execution capability daemon
-After=network-online.target kleyad.service
-Wants=kleyad.service
-
-[Service]
-User=ec2-user
-WorkingDirectory=/home/ec2-user
-ExecStart=/opt/kleya/bin/kleya-noded serve --system-node --config /etc/kleya/noded.json
-Restart=on-failure
-RestartSec=5s
-TimeoutStopSec=10s
-
-[Install]
-WantedBy=multi-user.target
-NODED_UNIT
 ",
     );
+    append_noded_units(out);
     if spaces_enabled {
         let _ = write!(
             out,
@@ -230,7 +312,7 @@ fi
 
 fn render_install_section(
     spec: &NodeLaunchSpec,
-    cfg: &AwsProviderConfig,
+    artifacts: &ReleaseArtifacts,
     secret_mode: bool,
     spaces_enabled: bool,
 ) -> Result<String> {
@@ -281,10 +363,10 @@ kleya_fetch() {
 case "$(uname -m)" in
 "#,
     );
-    if let Some(arm) = &cfg.artifacts.arm64 {
+    if let Some(arm) = &artifacts.arm64 {
         append_download_case(&mut out, "aarch64", arm, secret_mode, spaces_enabled);
     }
-    if let Some(x86) = &cfg.artifacts.x86_64 {
+    if let Some(x86) = &artifacts.x86_64 {
         append_download_case(&mut out, "x86_64", x86, secret_mode, spaces_enabled);
     }
     out.push_str(
@@ -320,19 +402,9 @@ case "$(uname -m)" in
 pub fn render_node_bootstrap(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> Result<String> {
     spec.validate()?;
     cfg.validate()?;
-    if cfg.artifacts.arm64.is_none() && cfg.artifacts.x86_64.is_none() {
-        return Err(AwsPluginError::ConfigInvalid(
-            "launch requires pinned arm64 or x86_64 artifacts in provider_config.artifacts".into(),
-        ));
-    }
+    let artifacts = artifacts_of(spec, cfg)?;
     let secret_mode = spec.enrollment == Enrollment::Secret;
     let spaces_enabled = spec.enabled_capabilities.iter().any(|c| c == "spaces");
-    if let Some(arm) = &cfg.artifacts.arm64 {
-        validate_arch_pins(arm, secret_mode, spaces_enabled)?;
-    }
-    if let Some(x86) = &cfg.artifacts.x86_64 {
-        validate_arch_pins(x86, secret_mode, spaces_enabled)?;
-    }
 
     let vars = BootstrapVars {
         install_ghostty_terminfo: cfg.install_ghostty_terminfo,
@@ -345,7 +417,7 @@ pub fn render_node_bootstrap(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> 
         extra_post_lines: &[],
     };
     let devbox = render_devbox(&vars)?;
-    let install = render_install_section(spec, cfg, secret_mode, spaces_enabled)?;
+    let install = render_install_section(spec, &artifacts, secret_mode, spaces_enabled)?;
     let full = format!(
         "{}\n{devbox}\n{install}",
         kleya_bootstrap_assets::SERVICE_GUARD
@@ -372,9 +444,9 @@ pub fn render_encoded_user_data(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ReleaseArtifacts;
     use kleya_core::{limits::USER_DATA_BASE64_BYTES_MAX, model::market::MarketKind};
     use serde_json::json;
+    use std::io::Write as _;
 
     fn sample_pin(name: &str, scheme: &str) -> ArtifactPin {
         ArtifactPin {
@@ -413,6 +485,7 @@ mod tests {
             market: Some(MarketKind::Spot),
             disk_gib: None,
             enabled_capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+            release_artifacts: Vec::new(),
             dry_run: false,
             provider_config: json!({}),
         }
@@ -436,6 +509,12 @@ mod tests {
         assert!(script.contains("ExecStart=/opt/kleya/bin/kleyad serve"));
         assert!(script.contains("ExecStart=/opt/kleya/bin/kleya-noded serve"));
         assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
+        let noded = script.split("NODED_UNIT").nth(1).unwrap();
+        assert!(noded.contains("\nSlice=kleya.slice\nDelegate=memory\nOOMPolicy=continue\n"));
+        let slice = script.split("SLICE_UNIT").nth(1).unwrap();
+        assert!(slice.ends_with("\n[Slice]\nMemoryMax=85%\n"), "{slice}");
+        // `kleyad` and the daemons of Spaces stay outside.
+        assert_eq!(script.matches("\nSlice=").count(), 1);
         assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(script.contains("systemctl start --no-block kleyad.service kleya-noded.service"));
 
@@ -452,10 +531,166 @@ mod tests {
         with_ghostty.install_ghostty_terminfo = true;
         assert!(render_encoded_user_data(&spec, &with_ghostty).is_ok());
 
-        let install_only =
-            render_install_section(&spec, &sample_cfg("https", false, false), false, false)
-                .unwrap();
+        let install_only = render_install_section(
+            &spec,
+            &sample_cfg("https", false, false).artifacts,
+            false,
+            false,
+        )
+        .unwrap();
         insta::assert_snapshot!("install_fingerprint_nodes_only", install_only);
+        insta::assert_snapshot!("user_setup", user_setup(&script));
+    }
+
+    /// What the bootstrap runs as the development user.
+    fn user_setup(script: &str) -> &str {
+        script.split("KLEYA_USER_SETUP").nth(1).unwrap()
+    }
+
+    /// Run the steps for the coding harnesses in `home`, as the bootstrap does: from stdin, with
+    /// `-e` and `pipefail`. `claude` and `codex` are what `curl` gives for their installers.
+    fn install_harnesses(home: &std::path::Path, claude: &str, codex: &str) -> (bool, String) {
+        use std::{os::unix::fs::PermissionsExt as _, process::Stdio};
+        let bin = home.join("stubs");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*//claude.ai/*) {claude} ;;\n*//chatgpt.com/*)\n\
+             while [ $# -gt 0 ] && [ \"$1\" != -o ]; do shift; done\n\
+             {{ {codex}; }} >\"${{2:-/dev/stdout}}\" ;;\n*) exit 9 ;;\nesac\n"
+        );
+        // macOS has no `timeout`. On Linux the real one runs, with one second for each limit.
+        let timeout = if cfg!(target_os = "linux") {
+            "#!/bin/sh\n[ \"$1 $2 $3\" = '-k 10 300' ] || { shift; exec /usr/bin/timeout 1 \"$@\"; }\n\
+             shift 3\nexec /usr/bin/timeout -k 1 1 \"$@\"\n"
+        } else {
+            "#!/bin/sh\nshift 3\nexec \"$@\"\n"
+        };
+        for (name, text) in [("curl", curl.as_str()), ("timeout", timeout)] {
+            std::fs::write(bin.join(name), text).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join(name), mode).unwrap();
+        }
+        let cfg = sample_cfg("https", false, false);
+        let spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
+        let script = render_node_bootstrap(&spec, &cfg).unwrap();
+        let steps = user_setup(&script)
+            .split("# Coding harnesses.")
+            .nth(1)
+            .unwrap();
+        let path = std::env::var("PATH").unwrap();
+        // A file and no pipe: the `timeout` of some systems leaves the children of what it kills
+        // behind, and the end of a pipe would wait for them.
+        let log = bin.join("log");
+        let mut bash = std::process::Command::new("/bin/bash")
+            .env("HOME", home)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let input = format!("set -exo pipefail\n#{steps}\ntouch \"$HOME/finished\"\n");
+        bash.stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let status = bash.wait().unwrap();
+        let log = std::fs::read_to_string(&log).unwrap();
+        let finished = status.success() && home.join("finished").exists();
+        (finished, log)
+    }
+
+    /// The settings, which must be whole and readable by their owner only.
+    fn claude_settings(home: &std::path::Path) -> serde_json::Value {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert!(!home.join(".claude.json.kleya").exists());
+        let mode = home.join(".claude.json").metadata().unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+        serde_json::from_slice(&std::fs::read(home.join(".claude.json")).unwrap()).unwrap()
+    }
+
+    const CODEX_WARNING: &str = "\nkleya: warning: Codex was not installed\n";
+    const CLAUDE_WARNING: &str = "\nkleya: warning: Claude Code will show its first start\n";
+
+    #[test]
+    fn the_harnesses_are_installed_and_claude_code_keeps_its_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = r#"echo 'echo "{\"installMethod\":\"native\"}" >~/.claude.json'"#;
+        let codex =
+            r#"echo 'mkdir -p ~/.local/bin; echo "$CODEX_NON_INTERACTIVE" >~/.local/bin/codex'"#;
+        let (finished, log) = install_harnesses(home.path(), claude, codex);
+        assert!(finished, "{log}");
+        assert!(
+            !log.contains(CODEX_WARNING) && !log.contains(CLAUDE_WARNING),
+            "{log}"
+        );
+        let expected = json!({"installMethod": "native", "hasCompletedOnboarding": true});
+        assert_eq!(claude_settings(home.path()), expected);
+        let installed = std::fs::read_to_string(home.path().join(".local/bin/codex")).unwrap();
+        assert_eq!(installed, "1\n");
+    }
+
+    #[test]
+    fn a_codex_installer_that_fails_leaves_a_ready_node() {
+        for codex in ["exit 22", "echo 'exit 1'"] {
+            let home = tempfile::tempdir().unwrap();
+            let (finished, log) = install_harnesses(home.path(), "echo true", codex);
+            assert!(finished && log.contains(CODEX_WARNING), "{codex}: {log}");
+            assert!(!log.contains(CLAUDE_WARNING), "{log}");
+            let expected = json!({"hasCompletedOnboarding": true});
+            assert_eq!(claude_settings(home.path()), expected);
+        }
+    }
+
+    /// The start of the script must not run alone, and it may have been cut anywhere.
+    #[test]
+    fn a_codex_installer_that_arrives_in_part_does_not_run() {
+        let home = tempfile::tempdir().unwrap();
+        let codex = "echo 'touch ~/ran'; exit 28";
+        let (finished, log) = install_harnesses(home.path(), "echo true", codex);
+        assert!(finished && log.contains(CODEX_WARNING), "{log}");
+        assert!(!home.path().join("ran").exists(), "{log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_installer_that_hangs_is_killed_and_leaves_nothing_large() {
+        const HANG_SECONDS: u64 = 12;
+        let home = tempfile::tempdir().unwrap();
+        let codex = format!(
+            "echo 'trap \"\" TERM; d=~/.codex/packages/standalone/releases; \
+             mkdir -p $d/.staging.1 $d/1; mktemp -d >~/work; sleep {HANG_SECONDS}'"
+        );
+        let begun = std::time::Instant::now();
+        let (finished, log) = install_harnesses(home.path(), "echo true", &codex);
+        assert!(begun.elapsed().as_secs() < HANG_SECONDS / 2, "{log}");
+        assert!(finished && log.contains(CODEX_WARNING), "{log}");
+        let releases = home.path().join(".codex/packages/standalone/releases");
+        assert!(releases.join("1").exists() && !releases.join(".staging.1").exists());
+        let work = std::fs::read_to_string(home.path().join("work")).unwrap();
+        assert!(!std::path::Path::new(work.trim()).exists(), "{work}");
+    }
+
+    #[test]
+    fn claude_settings_that_cannot_be_read_stay_and_the_bootstrap_goes_on() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = "echo 'echo damaged >~/.claude.json'";
+        let (finished, log) = install_harnesses(home.path(), claude, "echo true");
+        assert!(finished && log.contains(CLAUDE_WARNING), "{log}");
+        assert!(!log.contains(CODEX_WARNING), "{log}");
+        let kept = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
+        assert_eq!(kept, "damaged\n");
+    }
+
+    #[test]
+    fn a_claude_code_installer_that_fails_ends_the_bootstrap() {
+        let home = tempfile::tempdir().unwrap();
+        let (finished, log) = install_harnesses(home.path(), "exit 22", "echo true");
+        assert!(
+            !finished && !home.path().join(".claude.json").exists(),
+            "{log}"
+        );
     }
 
     /// The `cloud-init` probe of `kleya-noded` needs this order: during a later boot, the record
@@ -509,7 +744,7 @@ mod tests {
         let spare = USER_DATA_BASE64_BYTES_MAX - encoded.len();
         assert!(spare >= 4 * 1024 * 4 / 3, "{spare} base64 bytes to spare");
 
-        let install_only = render_install_section(&spec, &cfg, true, true).unwrap();
+        let install_only = render_install_section(&spec, &cfg.artifacts, true, true).unwrap();
         insta::assert_snapshot!("install_secret_nodes_and_spaces", install_only);
     }
 
@@ -526,6 +761,95 @@ mod tests {
         let s3_cfg = sample_cfg("s3", false, false);
         let fp_spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
         assert!(render_node_bootstrap(&fp_spec, &s3_cfg).is_err());
+    }
+
+    /// A digest that compresses as badly as a real one, and differs for each name.
+    fn digest_of(name: &str) -> String {
+        let mix = |state: u64, byte: u8| {
+            let mixed = (state ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            mixed ^ (mixed >> 29)
+        };
+        let part = |start: u64| format!("{:016x}", name.bytes().fold(start, mix));
+        (1..=4).map(part).collect()
+    }
+
+    /// The binaries of a release for both targets, each with a digest of its own.
+    fn release_artifacts() -> Vec<ReleaseArtifact> {
+        let mut all = Vec::new();
+        for target in ArtifactTarget::ALL {
+            for binary in [
+                "kleyad",
+                "kleya-noded",
+                "kleya",
+                "kleya-spaced",
+                "kleya-enroll-aws",
+            ] {
+                let name = format!("{binary}-{}", target.triple());
+                all.push(ReleaseArtifact {
+                    binary: binary.into(),
+                    target,
+                    url: format!("https://dl.kleya.dev/releases/v0.1.0/{name}"),
+                    sha256: digest_of(&name),
+                });
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn the_binaries_of_the_release_are_used_for_both_architectures() {
+        let mut spec = sample_spec(Enrollment::Secret, &["nodes", "spaces"]);
+        spec.release_artifacts = release_artifacts();
+        let mut cfg = AwsProviderConfig {
+            install_dev_tools: true,
+            ..AwsProviderConfig::default()
+        };
+        assert!(cfg.install_ghostty_terminfo);
+        // The largest script, with real digests, leaves 4 KiB of the limit.
+        let encoded = render_encoded_user_data(&spec, &cfg).unwrap();
+        let spare = USER_DATA_BASE64_BYTES_MAX - encoded.len();
+        assert!(spare >= 4 * 1024 * 4 / 3, "{spare} base64 bytes to spare");
+
+        let artifacts = artifacts_of(&spec, &cfg).unwrap();
+        let install = render_install_section(&spec, &artifacts, true, true).unwrap();
+        insta::assert_snapshot!("install_release_artifacts", install);
+
+        // The configuration replaces the release for one architecture and not for the other.
+        cfg.artifacts = sample_cfg("s3", true, true).artifacts;
+        let script = render_node_bootstrap(&spec, &cfg).unwrap();
+        assert!(script.contains("s3://releases.kleya.dev/v0.1/kleyad-arm64"));
+        assert!(!script.contains("/kleyad-aarch64-unknown-linux-gnu"));
+        assert!(script.contains("/v0.1.0/kleyad-x86_64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn the_binaries_of_a_release_are_complete_and_not_mixed_with_configured_ones() {
+        let refused = |caps: &[&str], release: Vec<ReleaseArtifact>, cfg: &AwsProviderConfig| {
+            let mut spec = sample_spec(Enrollment::Secret, caps);
+            spec.release_artifacts = release;
+            render_node_bootstrap(&spec, cfg).unwrap_err().to_string()
+        };
+        let cfg = AwsProviderConfig::default();
+        let caps = &["nodes", "spaces"];
+        assert!(refused(caps, Vec::new(), &cfg).contains("no release binaries"));
+        for missing in [
+            "kleyad",
+            "kleya-noded",
+            "kleya",
+            "kleya-spaced",
+            "kleya-enroll-aws",
+        ] {
+            let mut release = release_artifacts();
+            release.retain(|a| a.binary != missing || a.target != ArtifactTarget::X86_64);
+            assert!(refused(caps, release, &cfg).contains(missing), "{missing}");
+        }
+        // A configured architecture does not take a missing binary from the release.
+        let no_spaces = sample_cfg("https", true, false);
+        assert!(refused(caps, release_artifacts(), &no_spaces).contains("kleya-spaced"));
+        // A URL is still checked before it is written into the script.
+        let mut release = release_artifacts();
+        release[0].url.push('\'');
+        assert!(refused(caps, release, &cfg).contains("disallowed characters"));
     }
 
     #[test]

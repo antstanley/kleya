@@ -3,6 +3,9 @@
 #![allow(clippy::assertions_on_constants)]
 #![allow(missing_docs)]
 
+/// The largest list of digests (`blake3.sum` or `SHA256SUMS`) read from a release, in bytes.
+pub const RELEASE_SUMS_BYTES_MAX: u64 = 65_536;
+
 pub const CONFIG_BYTES_MAX: usize = 256 * 1024;
 pub const USER_DATA_RAW_BYTES_MAX: usize = 16 * 1024;
 pub const USER_DATA_GZIP_BYTES_MAX: usize = 16 * 1024;
@@ -35,6 +38,21 @@ pub const LIBRARY_NAME_BYTES_MAX: usize = 32;
 /// Name of a stored secret or session preset, in bytes. A plugin `kleya-auth-<name>` can serve it,
 /// so it is never longer than the name of a plugin.
 pub const SECRET_NAME_BYTES_MAX: usize = 32;
+/// Longest environment variable of a secret.
+pub const SECRET_VARIABLE_BYTES_MAX: usize = 128;
+/// Longest value of a stored secret. Each of its characters is one byte.
+pub const SECRET_BYTES_MAX: usize = 8_192;
+/// Stored secrets of one user.
+pub const SECRETS_MAX: usize = 64;
+/// Secrets that one command names.
+pub const PRESETS_MAX: usize = 16;
+/// Life of the copy of a stored secret in a daemon, unless the operator says another, in hours.
+pub const SECRET_COPY_HOURS: u64 = 24;
+/// Longest life that the operator can give the copy of a secret in a daemon, in hours.
+pub const SECRET_COPY_HOURS_MAX: u64 = 168;
+/// Size at which the list of deliveries takes no more entries (64 MiB). With one entry each
+/// minute, it is reached after some four months.
+pub const DELIVERIES_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const ALPN_BYTES_MAX: usize = 64;
 pub const IPC_FRAME_BYTES_MAX: usize = 65_536;
 pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
@@ -122,6 +140,18 @@ pub const TERMINATE_UNMOUNT_TIMEOUT_SECONDS: u64 = 35;
 pub const TERMINATE_RECHECK_SECONDS: u64 = 3;
 /// Node: time that systemd gives a Space's daemon to unmount and flush before it kills it.
 pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
+/// Node: part of the memory that `kleya-noded` and all programs that it starts may use together.
+/// The rest is for `kleyad`, `kleya-spaced` and the system.
+pub const NODE_PROGRAMS_MEMORY_PERCENT: u64 = 85;
+/// Node: part of the memory for all programs that one session may use unless it has a limit.
+pub const SESSION_MEMORY_PERCENT: u64 = 80;
+/// Node: smallest limit that a session can get, 64 MiB. A login shell needs a few of them.
+pub const SESSION_MEMORY_BYTES_MIN: u64 = 64 << 20;
+/// Node: largest limit that a session can get, 16 TiB.
+pub const SESSION_MEMORY_BYTES_MAX: u64 = 16 << 40;
+/// Node: smallest `oom_score_adj` with which a program of a session starts. The kernel then ends
+/// it before a daemon of Kleya, which has 0.
+pub const SESSION_OOM_SCORE_ADJ: i32 = 500;
 /// Linux: variable that tells glibc how many arenas a process may have.
 pub const MALLOC_ARENAS_VARIABLE: &str = "MALLOC_ARENA_MAX";
 /// Linux: arenas of a Space's daemon. By default it may have 8 for each processor, and glibc keeps
@@ -157,12 +187,21 @@ const _: () = assert!(USER_DATA_GZIP_BYTES_MAX <= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(USER_DATA_BASE64_BYTES_MAX >= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(TAG_KEY_BYTES_MAX > 0 && TAG_VALUE_BYTES_MAX > 0);
 const _: () = assert!(HEX_DIGEST_BYTES == 64);
+const _: () = assert!(RELEASE_SUMS_BYTES_MAX == 65_536);
 const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
 const _: () = assert!(LIBRARY_NAME_BYTES_MAX == 32);
 const _: () = assert!(SECRET_NAME_BYTES_MAX == 32);
 const _: () = assert!(SECRET_NAME_BYTES_MAX <= PLUGIN_NAME_BYTES_MAX);
+const _: () = assert!(SECRET_VARIABLE_BYTES_MAX > "DATABASE_URL".len());
+const _: () = assert!(SECRET_BYTES_MAX < IPC_FRAME_BYTES_MAX && PRESETS_MAX <= SECRETS_MAX);
+const _: () = assert!(0 < SECRET_COPY_HOURS && SECRET_COPY_HOURS <= SECRET_COPY_HOURS_MAX);
+const _: () = assert!(DELIVERIES_BYTES_MAX == 67_108_864);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
+const _: () = assert!(NODE_PROGRAMS_MEMORY_PERCENT >= 50 && NODE_PROGRAMS_MEMORY_PERCENT <= 95);
+const _: () = assert!(SESSION_MEMORY_PERCENT >= 50 && SESSION_MEMORY_PERCENT <= 95);
+const _: () = assert!(SESSION_MEMORY_BYTES_MIN < SESSION_MEMORY_BYTES_MAX);
+const _: () = assert!(SESSION_OOM_SCORE_ADJ >= 1 && SESSION_OOM_SCORE_ADJ <= 1_000);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
 const _: () = assert!(REVOKE_SPACE_CHECK_TIMEOUT_SECONDS > 0);
 const _: () = assert!(REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS > 0);

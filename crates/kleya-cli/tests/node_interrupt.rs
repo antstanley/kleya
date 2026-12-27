@@ -1,7 +1,7 @@
 //! Ctrl-C while a command waits for a Node, against a scripted local `kleyad` with a Node behind
 //! it. The two fall silent at one step after another, so that each wait of a command is met.
 
-#![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use kleya_cli::{bindings::BindingStore, bus::LOCAL_REVISION};
 use kleya_core::{remote::Enrollment, AlpnName, Blake3Digest, IrohEndpointId, PluginName};
@@ -10,12 +10,13 @@ use kleya_ipc::{
     HostBinding, HostBindingState, NodeKind, PrivateUnixListener, StreamClaimToken,
     StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
-use nix::sys::termios::{tcgetattr, ControlFlags, InputFlags, LocalFlags, OutputFlags};
-use node_core::{NodeFrame, NodeRequest, StreamRole, Sum};
+use nix::sys::termios::LocalFlags;
+use node_core::{MemoryShortage, NodeFrame, NodeRequest, ShortageScope, StreamRole, Sum};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::json;
 use std::{
     fs,
+    io::Read as _,
     os::{
         fd::OwnedFd,
         unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
@@ -27,12 +28,18 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::UnixStream,
+    net::{TcpListener, UnixStream},
     process::{Child, Command},
     sync::Notify,
 };
 
+#[path = "on_terminal/settings.rs"]
+mod settings;
+use settings::settings;
+
 const NODE: &str = "box-1";
+/// With binaries for every architecture, a launch does not look for the release of `kleya`.
+const MOCK_ARTIFACTS: &str = "[providers.mock]\nartifacts = { arm64 = {}, x86_64 = {} }\n";
 const SESSION: &str = "s1";
 /// Less than the limits of 15 and 30 seconds after which a command gives up by itself, and far
 /// more than an interrupted command needs, also on a slow machine.
@@ -77,7 +84,7 @@ impl User {
             fs::set_permissions(user.path(dir), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let config = format!(
-            "[capabilities]\nbin_dir = \"{}\"\n",
+            "{MOCK_ARTIFACTS}[capabilities]\nbin_dir = \"{}\"\n",
             user.path("bin").display()
         );
         fs::write(user.path("config.toml"), config).unwrap();
@@ -129,6 +136,8 @@ struct Fake {
     steps: usize,
     silent: Arc<Notify>,
     tokens: u8,
+    /// The end of what the client asked for.
+    last: NodeFrame,
 }
 
 /// The connections of one client. They stay open while the Node is silent.
@@ -147,6 +156,7 @@ impl Fake {
             steps: 0,
             silent: Arc::new(Notify::new()),
             tokens: 0,
+            last: NodeFrame::finished(0),
         }
     }
 
@@ -313,8 +323,8 @@ impl Fake {
     }
 
     async fn finished(&mut self, client: &mut Client) {
-        self.say(&mut client.control, NodeFrame::Finished { status: 0 })
-            .await;
+        let last = self.last.clone();
+        self.say(&mut client.control, last).await;
     }
 
     async fn run(&mut self, client: &mut Client, pty: bool) {
@@ -511,6 +521,35 @@ async fn an_interrupt_ends_a_launch_wherever_it_waits() {
 }
 
 #[tokio::test]
+async fn an_interrupt_ends_the_look_for_the_release_before_anything_is_launched() {
+    // A build with uncommitted changes has no release, so it does not look for one.
+    if !LOCAL_REVISION.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let user = User::new();
+    let config = fs::read_to_string(user.path("config.toml")).unwrap();
+    let config = config.strip_prefix(MOCK_ARTIFACTS).unwrap();
+    fs::write(user.path("config.toml"), config).unwrap();
+    let provider = user.path("bin/kleya-node-mock");
+    fs::write(&provider, "#!/bin/sh\n: > started\n").unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("https://{}", server.local_addr().unwrap());
+    let mut launch = user.kleya(&["--provider", "mock", "launch", "--name", NODE]);
+    let child = launch.env("KLEYA_UPDATE_API_URL", api).spawn().unwrap();
+    // The server says nothing.
+    let asked = tokio::time::timeout(LIMIT, server.accept()).await;
+    let _silent = asked.expect("does not ask for the release").unwrap();
+    interrupt(&child);
+    let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+    let ended = ended.expect("goes on").unwrap();
+    let said = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(130), "{said}");
+    assert!(said.contains("cancelled: box-1"), "{said}");
+    assert!(!user.path("started").exists(), "the provider was started");
+}
+
+#[tokio::test]
 async fn an_interrupt_ends_a_program_or_the_wait_for_it() {
     let user = User::new();
     for args in [
@@ -590,18 +629,51 @@ async fn an_interrupt_ends_the_hashing_of_a_partial_file() {
     assert_eq!(part.metadata().unwrap().len(), PART_BYTES);
 }
 
-type Settings = (InputFlags, OutputFlags, ControlFlags, LocalFlags, Vec<u8>);
-
-/// What a program can set. macOS sets `PENDIN` by itself when a terminal is no longer raw.
-fn settings(terminal: &OwnedFd) -> Settings {
-    let now = tcgetattr(terminal).unwrap();
-    (
-        now.input_flags,
-        now.output_flags,
-        now.control_flags,
-        now.local_flags - LocalFlags::PENDIN,
-        now.control_chars.to_vec(),
-    )
+/// The program has ended, and the command still waits for `kleyad`.
+#[tokio::test]
+async fn an_interrupt_does_not_hide_that_memory_ran_out() {
+    let user = User::new();
+    let said = "memory ran out: the kernel ended 1 process of this session, because the machine \
+                had no memory left. The program ended with status 137\r\n";
+    // The last step of each.
+    for (args, silent_at) in [
+        (
+            &["node", "exec", NODE, "--memory", "1GiB", "--", "x"][..],
+            16,
+        ),
+        (&["node", "apply", NODE, "job.json"], 18),
+        (&["connect", NODE], 13),
+    ] {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let end = || Stdio::from(pty.slave.try_clone().unwrap());
+        let mut fake = Fake::new(&user, silent_at);
+        fake.last = NodeFrame::Finished {
+            status: 137,
+            memory: Some(MemoryShortage {
+                ended: 1,
+                scope: ShortageScope::Machine,
+                limit_bytes: None,
+            }),
+        };
+        let silent = Arc::clone(&fake.silent);
+        let mut command = user.kleya(args);
+        command.stdin(end()).stdout(end()).stderr(end());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let serving = tokio::spawn(fake.serve());
+        let wait = tokio::time::timeout(LIMIT, silent.notified()).await;
+        wait.unwrap_or_else(|_| panic!("{args:?} does not reach step {silent_at}"));
+        interrupt(&child);
+        let status = tokio::time::timeout(LIMIT, child.wait()).await.unwrap();
+        assert_eq!(status.unwrap().code(), Some(130), "{args:?}");
+        end_serving(serving).await;
+        let mut shown = [0; 4096];
+        let length = fs::File::from(pty.master).read(&mut shown).unwrap();
+        let shown = String::from_utf8_lossy(&shown[..length]);
+        // The line feed has a carriage return, so the terminal was no longer raw.
+        assert_eq!(shown.matches(said).count(), 1, "{args:?}: {shown:?}");
+        assert!(shown.contains("cancelled: box-1"), "{args:?}: {shown:?}");
+    }
 }
 
 /// Ctrl-C is an interrupt until the program runs. Then it is a key like any other.
@@ -625,10 +697,7 @@ async fn the_terminal_is_raw_only_while_the_program_runs() {
             let serving = tokio::spawn(fake.serve());
             let wait = tokio::time::timeout(LIMIT, silent.notified()).await;
             wait.unwrap_or_else(|_| panic!("{args:?} does not reach step {silent_at}"));
-            let is_raw = |terminal: &OwnedFd| {
-                let now = tcgetattr(terminal).unwrap();
-                !now.local_flags.contains(LocalFlags::ISIG)
-            };
+            let is_raw = |terminal: &OwnedFd| !settings(terminal).3.contains(LocalFlags::ISIG);
             // Six steps of the session and five of the streams come before the program runs.
             if silent_at < 11 {
                 assert!(!is_raw(&pty.slave), "{args:?} at step {silent_at}");

@@ -1,6 +1,6 @@
 //! Owner-only local `HostBinding` trust store (`~/.config/kleya/bindings/`).
 
-use kleya_core::{remote::FRAME_MAX, Error, Result};
+use kleya_core::{remote::FRAME_MAX, Error, PluginName, Result};
 use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding, HostBindingState};
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
 use std::{
@@ -14,6 +14,16 @@ use zeroize::Zeroizing;
 
 const ALIASES_FILE: &str = "aliases.json";
 const LOCK_FILE: &str = "lock";
+/// Begin of the name of a file that is not in its place yet.
+pub(crate) const TEMPORARY_PREFIX: &str = ".kleya-tmp-";
+/// Provider in the binding of a Node that was enrolled by hand.
+const MANUAL_PROVIDER: &str = "manual";
+
+/// Whether an ID of `provider` can mean the Node of `binding`. An ID is unique only at its own
+/// provider, and a Node that was enrolled by hand names none.
+pub(crate) fn can_be_of(binding: &HostBinding, provider: &PluginName) -> bool {
+    binding.provider == *provider || binding.provider.as_str() == MANUAL_PROVIDER
+}
 
 /// Refuse a binding that this host has revoked.
 pub(crate) fn refuse_revoked(binding: &HostBinding) -> Result<()> {
@@ -195,6 +205,16 @@ impl BindingStore {
         Ok(None)
     }
 
+    /// Load the [`HostBinding`] of the machine that a provider knows by `id`, and never that of
+    /// another one that has this text as its name on this host.
+    pub(crate) fn of_machine(&self, id: &str) -> Result<Option<HostBinding>> {
+        // An ID that no binding can have is not one of this host.
+        if validate_host_id(id).is_err() {
+            return Ok(None);
+        }
+        self.read_by_id(id)
+    }
+
     /// Load a [`HostBinding`] by exact `host_id`.
     pub fn read_by_id(&self, host_id: &str) -> Result<Option<HostBinding>> {
         let path = self.binding_path(host_id)?;
@@ -207,19 +227,19 @@ impl BindingStore {
                 reason: format!("corrupt host binding '{}': {e}", path.display()),
             })?;
         binding.validate()?;
-        Ok(Some(binding))
+        // A file system that ignores case, as on macOS, also opens `dev.json` for `DEV`.
+        Ok((binding.host_id == host_id).then_some(binding))
     }
 
     /// Remove a [`HostBinding`] and any aliases pointing to it.
     pub fn remove(&self, host_id: &str) -> Result<bool> {
-        let path = self.binding_path(host_id)?;
         let _lock = self.lock()?;
-        let existed = if path.exists() {
-            fs::remove_file(&path)?;
-            true
-        } else {
-            false
-        };
+        // By the names as they are written: a file system that ignores case, as on macOS, would
+        // also remove `dev.json` for `DEV`.
+        let existed = self.host_ids()?.iter().any(|known| known == host_id);
+        if existed {
+            fs::remove_file(self.binding_path(host_id)?)?;
+        }
         let mut aliases = self.load_aliases()?;
         let before = aliases.len();
         aliases.retain(|_, v| v != host_id);
@@ -372,7 +392,7 @@ fn link_new(staged: &Path, dest: &Path) -> Result<()> {
 fn stage_private(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     debug_assert_eq!(dest.parent(), Some(dir));
     let mut staged = tempfile::Builder::new()
-        .prefix(".kleya-tmp-")
+        .prefix(TEMPORARY_PREFIX)
         .tempfile_in(dir)?;
     fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600))?;
     staged.write_all(bytes)?;
@@ -511,6 +531,23 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_in_another_case_is_another_handle() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        store.save(&paired("dev", 'b')?, Some("box"))?;
+        // What a file system that ignores case shows.
+        if !dir.join("DEV.json").exists() {
+            fs::copy(dir.join("dev.json"), dir.join("DEV.json"))?;
+        }
+        for other in ["DEV", "Box", "box ", "bo*"] {
+            assert!(store.resolve(other)?.is_none(), "{other}");
+        }
+        assert!(store.resolve("dev")?.is_some() && store.resolve("box")?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn binding_store_roundtrips_and_resolves_alias() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let store = BindingStore::open_at(tmp.path().join("bindings"))?;
@@ -520,6 +557,9 @@ mod tests {
         assert_eq!(store.resolve("studio")?, Some(binding));
         assert!(store.remove("mac-studio-1")?);
         assert!(store.resolve("studio")?.is_none());
+        for unknown in ["mac-studio-1", "zone/7", ""] {
+            assert!(!store.remove(unknown)?, "{unknown}");
+        }
         Ok(())
     }
 }
