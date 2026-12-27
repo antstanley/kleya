@@ -153,7 +153,7 @@ Lists Kleya-managed Nodes from the active compute provider plugin, of all its ba
 
 With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `backend`, `node_kind`, `state`, `managed`, `instance_type`, `market`, `started_at`, `expires_at`, `summary`).
 
-If paired Nodes of that provider are missing from the answer, stderr names up to 10 of them. They are in another region or account, or were ended without `kleya`.
+If paired Nodes of that provider are missing from the answer, stderr names up to 10 of them. They are in another region or account, or were ended without `kleya`. This is left out if a backend could not be read.
 
 ### `kleya connect`
 

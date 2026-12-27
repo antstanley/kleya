@@ -13,7 +13,7 @@ use kleya_node_aws::{
     enrollment::preflight,
     AwsPluginError,
 };
-use node_core::{NodeLaunchSpec, ProviderErrorCode};
+use node_core::{NodeLaunchSpec, ProviderErrorCode, ProviderNodeId};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -201,4 +201,35 @@ async fn a_backend_verifies_only_what_the_enrollment_mode_needs() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_is_not_looked_up_or_ended_in_another_account_than_the_pinned_one() {
+    let id = ProviderNodeId::new("i-0123456789abcdef0").unwrap();
+    let cfg = |account: &str| AwsProviderConfig {
+        account_id: Some(account.into()),
+        ..AwsProviderConfig::default()
+    };
+    let fake = FakeAws::default();
+    let backend = Ec2Backend::new(fake.sdk(REGION), cfg("444455556666"));
+    let refused = [
+        backend.terminate(&id).await.unwrap_err(),
+        backend.describe(&id).await.unwrap_err(),
+        backend.list(Some("dev")).await.unwrap_err(),
+    ];
+    for err in refused {
+        assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid, "{err}");
+    }
+    // Only the account was asked for, once for each.
+    fake.with(|world| {
+        assert_eq!(world.calls.len(), 3, "{:?}", world.calls);
+        assert!(world
+            .calls
+            .iter()
+            .all(|call| call.0.contains("GetCallerIdentity")));
+    });
+
+    // The same pin with the right account is no obstacle.
+    let backend = Ec2Backend::new(fake.sdk(REGION), cfg(ACCOUNT));
+    backend.preflight(Enrollment::Fingerprint).await.unwrap();
 }
