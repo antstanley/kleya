@@ -19,6 +19,7 @@ use crate::{
     mesh::{Mesh, PeerClient},
     os_mount::OsMounts,
     peers::PeerConnector,
+    quarantine::progress::Restores,
     records::{
         put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
     },
@@ -375,6 +376,8 @@ pub struct SpaceDaemon {
     placing: Mutex<()>,
     /// The move of the local store that is under way.
     moves: Moves,
+    /// Restores of quarantines under way. Whoever asks how far one is locks nothing else.
+    restores: Restores,
     /// Set while the daemon deletes what an interrupted change of the place has left.
     is_tidying: AtomicBool,
     /// Flushes under way. Their turns come before `state`.
@@ -435,6 +438,7 @@ impl SpaceDaemon {
             store_dir,
             placing: Mutex::new(()),
             moves: Moves::new(Weak::clone(this)),
+            restores: Restores::default(),
             is_tidying: AtomicBool::new(false),
             options,
             member_signer,
@@ -614,6 +618,7 @@ impl SpaceDaemon {
             SpaceIpcRequest::RefreshAccess { .. }
                 | SpaceIpcRequest::WsLease { .. }
                 | SpaceIpcRequest::MoveStore { .. }
+                | SpaceIpcRequest::RestoreProgress { .. }
         ) {
             self.end_grant(Some(LAST_WRITE_BACK_PATIENCE)).await;
         }
@@ -707,6 +712,9 @@ impl SpaceDaemon {
                     dry_run,
                 };
                 Box::pin(self.handle_restore_quarantine(&wanted)).await
+            }
+            SpaceIpcRequest::RestoreProgress { id, workspace, .. } => {
+                self.restores.progress(id, workspace)
             }
             SpaceIpcRequest::DeleteQuarantine {
                 id,

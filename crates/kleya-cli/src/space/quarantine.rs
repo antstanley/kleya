@@ -1,7 +1,9 @@
 //! `kleya space quarantine`: edits that a host made to a workspace that another one had taken.
 
 use super::{
-    access::INTERRUPTED, confirm_on_terminal, map_space_ipc_error, parse_space_name, parse_ws_name,
+    access::INTERRUPTED,
+    confirm_on_terminal, map_space_ipc_error, parse_space_name, parse_ws_name,
+    place::{self, OLDER_REASON},
     send_local_space_ipc, utc,
 };
 use crate::{
@@ -11,18 +13,31 @@ use crate::{
 };
 use kleya_core::{Error, Result};
 use space_core::{
-    limits::IPC_VERSION_V1,
+    limits::{IPC_VERSION_V1, STORE_MOVE_PROGRESS_SECONDS},
     model::{
         Blake3Digest, QuarantineContent, QuarantineId, QuarantineInfo, QuarantineName,
-        RefusedQuarantine, RestoreOutcome, RestoreReport, RestoredFile, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceName,
+        RefusedQuarantine, RestoreOutcome, RestoreReport, RestoreState, RestoredFile,
+        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
+        WorkspaceName,
     },
 };
-use std::io;
+use std::{
+    convert::Infallible,
+    io,
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 /// Fewest characters that name a host. That many are in the names of conflict copies.
 const HOST_CHARS_MIN: usize = 8;
+
+/// Longest time without a line about a running restore. That of a move of the store.
+const PROGRESS: Duration = Duration::from_secs(STORE_MOVE_PROGRESS_SECONDS);
+
+/// How often the daemon is asked how far a restore is. A short one says nothing.
+const PROGRESS_POLL: Duration = Duration::from_secs(1);
+const _: () = assert!(PROGRESS_POLL.as_millis() < PROGRESS.as_millis());
 
 pub(super) async fn run(action: SpaceQuarantineCommand, cancel: &CancellationToken) -> Result<i32> {
     match action {
@@ -383,6 +398,46 @@ async fn find(
     selected.map(|one| Some(one.clone()))
 }
 
+/// Decides which of the answers about a running restore the user sees, and when.
+struct Reporter {
+    /// The quarantine and the workspace, for the first line.
+    what: String,
+    last_state: RestoreState,
+    last_line: Instant,
+}
+
+impl Reporter {
+    fn new(id: &QuarantineId, workspace: &WorkspaceName, now: Instant) -> Self {
+        Self {
+            what: format!("quarantine {id} to workspace '{workspace}'"),
+            last_state: RestoreState::Reading,
+            last_line: now,
+        }
+    }
+
+    /// The line for an answer at `now`, if there is something new or the last one is old.
+    fn line(
+        &mut self,
+        state: RestoreState,
+        (done, total): (u64, u64),
+        now: Instant,
+    ) -> Option<String> {
+        let is_new = std::mem::replace(&mut self.last_state, state) != state;
+        if !is_new && now.saturating_duration_since(self.last_line) < PROGRESS {
+            return None;
+        }
+        self.last_line = now;
+        Some(match state {
+            RestoreState::Reading => "looking for what the workspace needs".into(),
+            RestoreState::Copying if is_new => {
+                format!("copying {} of {}", place::size(total), self.what)
+            }
+            RestoreState::Copying => format!("copied {}", place::part(done, total)),
+            RestoreState::Storing => "storing the workspace in the bucket".into(),
+        })
+    }
+}
+
 struct Restore {
     space: SpaceName,
     workspace: WorkspaceName,
@@ -413,6 +468,7 @@ impl Restore {
         let answer = tokio::select! {
             biased;
             answer = send_local_space_ipc(self.space.as_str(), &request) => answer?,
+            never = self.follow(&one.id) => match never {},
             () = cancel.cancelled() => {
                 output::hint("interrupted; the daemon can still finish the restore");
                 return Ok(INTERRUPTED);
@@ -430,6 +486,37 @@ impl Restore {
                 ))
             }
             _ => Err(unexpected("a restore")),
+        }
+    }
+
+    /// Say now and then how far the restore is. Its own answer ends that.
+    async fn follow(&self, id: &QuarantineId) -> Infallible {
+        let request = SpaceIpcRequest::RestoreProgress {
+            ipc_version: IPC_VERSION_V1,
+            id: id.clone(),
+            workspace: self.workspace.clone(),
+        };
+        let mut reporter = Reporter::new(id, &self.workspace, Instant::now());
+        loop {
+            sleep(PROGRESS_POLL).await;
+            // A request that fails says nothing about the restore, whose own answer will.
+            match send_local_space_ipc(self.space.as_str(), &request).await {
+                Ok(SpaceIpcResponse::RestoreProgress {
+                    state,
+                    done_bytes,
+                    total_bytes,
+                }) => {
+                    let line = reporter.line(state, (done_bytes, total_bytes), Instant::now());
+                    line.into_iter().for_each(output::hint);
+                }
+                Ok(SpaceIpcResponse::Error { code, reason })
+                    if code == SpaceIpcErrorCode::Invalid && reason.starts_with(OLDER_REASON) =>
+                {
+                    // A daemon of an earlier version cannot say it.
+                    return std::future::pending().await;
+                }
+                _ => {}
+            }
         }
     }
 

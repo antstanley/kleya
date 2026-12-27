@@ -156,3 +156,44 @@ fn a_daemon_of_an_earlier_version_does_not_say_which_quarantines_there_are() {
         assert!(Unrestored::of(&nothing).is_none(), "{nothing:?}");
     }
 }
+
+#[test]
+fn a_restore_says_how_far_it_is_after_five_seconds_and_not_before() {
+    use RestoreState::{Copying, Reading, Storing};
+    let begun = Instant::now();
+    let id = one(1, true).id;
+    let workspace = WorkspaceName::new("main").unwrap();
+    let mut reporter = Reporter::new(&id, &workspace, begun);
+    let first = format!("copying 300 MiB of quarantine {id} to workspace 'main'");
+    let steps = [
+        (0, Reading, 0, None),
+        (4_999, Reading, 0, None),
+        (
+            5_000,
+            Reading,
+            0,
+            Some("looking for what the workspace needs"),
+        ),
+        (5_100, Copying, 0, Some(first.as_str())),
+        (10_099, Copying, 100, None),
+        (10_100, Copying, 100, Some("copied 100 of 300 MiB")),
+        (
+            10_200,
+            Storing,
+            300,
+            Some("storing the workspace in the bucket"),
+        ),
+        (15_199, Storing, 300, None),
+        (
+            15_200,
+            Storing,
+            300,
+            Some("storing the workspace in the bucket"),
+        ),
+    ];
+    for (ms, state, done, line) in steps {
+        let at = begun + Duration::from_millis(ms);
+        let shown = reporter.line(state, (done << 20, 300 << 20), at);
+        assert_eq!(shown.as_deref(), line, "{state:?} at {ms}");
+    }
+}

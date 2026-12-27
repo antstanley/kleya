@@ -1,8 +1,8 @@
 //! Lists, restores and deletes single quarantines.
 //!
 //! The record in the bucket decides what a quarantine is, whichever host has made it. The tree in
-//! `ws/.quarantine/` is only shown, and is never the source of a restore: the record says which
-//! files were edited, and the tree does not.
+//! `ws/.quarantine/` does not say which files were edited. A restore takes from it the chunks that
+//! the snapshot of the record names, which saves reading them from the bucket.
 //!
 //! None of these requests locks the state of the daemon for longer than it takes to copy what they
 //! need, or to look at a newer access record.
@@ -16,7 +16,9 @@ use crate::{
     contributions::apply::{hide, is_shown, Applier},
     limits::{QUARANTINE_REFS_ATTEMPTS_MAX, QUARANTINE_REFS_PAUSE, RESTORE_ATTEMPTS_MAX},
     quarantine::{
-        is_gone, key_of, read_records,
+        is_gone, key_of,
+        progress::Running,
+        read_records,
         restore::{Contents, Restore},
         QuarantinedTree, Records, TreeReader,
     },
@@ -379,6 +381,7 @@ impl SpaceDaemon {
         request: &RestoreRequest,
     ) -> Result<SpaceIpcResponse> {
         let workspace = &request.workspace;
+        let running = self.restores.begin(&request.id, workspace);
         let mounted_at = {
             let mut attached = self.lock_attached().await?;
             self.prepare_write(&mut attached).await?;
@@ -392,13 +395,14 @@ impl SpaceDaemon {
         let restored = tokio::select! {
             biased;
             () = stop.cancelled() => Err(super::stopped("the restore")),
-            restored = self.restore_files(request, mounted_at, &keys) => restored,
+            restored = self.restore_files(request, mounted_at, &keys, &running) => restored,
         };
         drop(keys);
         let (job, tree, mut report, turn) = restored?;
         if request.dry_run {
             report.commits = shown_commits(&request.id, &tree);
         } else {
+            running.progress().begin_storing();
             if let Some(mut turn) = turn.filter(|_| !report.changes_nothing()) {
                 let flushed = self.flush_by_turn(&mut turn.progress, workspace);
                 match Box::pin(flushed).await {
@@ -428,6 +432,7 @@ impl SpaceDaemon {
         request: &RestoreRequest,
         mounted_at: Option<PathBuf>,
         keys: &HasKeys,
+        running: &Running<'_>,
     ) -> Result<(Job, QuarantinedTree, RestoreReport, Option<FlushTurn>)> {
         let job = {
             let attached = self.lock_attached().await?;
@@ -444,9 +449,11 @@ impl SpaceDaemon {
             files: &tree.files,
             base: tree.base.as_ref(),
             edits: &edits,
+            tree_here: job.is_own(&request.id).then(|| tree_path(&request.id.name)),
+            progress: running.progress(),
         };
         if request.dry_run {
-            let missing = self.missing_files(&job, &tree, &edits.changed).await?;
+            let missing = self.missing_files(&job, &tree, &restore).await?;
             let report = beside_tasks(|| restore.preview(&missing))?;
             return Ok((job, tree, report, None));
         }
@@ -461,14 +468,17 @@ impl SpaceDaemon {
         Ok((job, tree, report, Some(turn)))
     }
 
-    /// Those of `paths` whose content is neither on this host nor in the bucket.
+    /// Edited files whose content is neither on this host nor in the bucket.
     async fn missing_files(
         &self,
         job: &Job,
         tree: &QuarantinedTree,
-        paths: &BTreeSet<String>,
+        restore: &Restore<'_>,
     ) -> Result<BTreeSet<String>> {
-        let wanted = tree.chunks(Some(paths));
+        let mut paths = restore.edits.changed.clone();
+        let here = beside_tasks(|| restore.find_here(&paths))?;
+        paths.retain(|path| !here.contains_key(path));
+        let wanted = tree.chunks(Some(&paths));
         let mut missing = self.hydrator.missing_in_store(&wanted).await?;
         beside_tasks(|| {
             missing.retain(|digest| !job.vfs.store().has_cached_chunk(digest));
@@ -655,11 +665,16 @@ async fn delete_tree(job: &Job, id: &QuarantineId) -> Result<bool> {
     })
 }
 
+/// Where the tree of a quarantine of this host is in the Space.
+fn tree_path(name: &QuarantineName) -> String {
+    format!("{QUARANTINE_PATH}/{name}")
+}
+
 /// Number of files in the tree of a quarantine, and their size.
 fn local_size(vfs: &SpaceVfs, name: &QuarantineName) -> Result<(u64, u64)> {
     let (mut files, mut bytes) = (0, 0);
     let count = |change: &mut SharedChange<'_>| {
-        for path in change.files(&format!("{QUARANTINE_PATH}/{name}"))? {
+        for path in change.files(&tree_path(name))? {
             files += 1;
             bytes += change.inode(&path)?.map_or(0, |inode| inode.size);
         }

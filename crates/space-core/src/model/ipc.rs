@@ -184,6 +184,16 @@ pub enum SpaceIpcRequest {
         #[serde(default)]
         dry_run: bool,
     },
+    /// Ask how far a restore is that another request waits for. It is answered at once, with
+    /// `restore-progress`, or `not-found` if there is none.
+    RestoreProgress {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// The quarantine that is being restored.
+        id: QuarantineId,
+        /// The workspace that gets the files.
+        workspace: WorkspaceName,
+    },
     /// Delete one quarantine from the bucket and from this host.
     DeleteQuarantine {
         /// Protocol version (`1`).
@@ -268,6 +278,7 @@ impl SpaceIpcRequest {
             | Self::ListArtifacts { ipc_version, .. }
             | Self::ListQuarantines { ipc_version, .. }
             | Self::RestoreQuarantine { ipc_version, .. }
+            | Self::RestoreProgress { ipc_version, .. }
             | Self::DeleteQuarantine { ipc_version, .. }
             | Self::ExecEnv { ipc_version, .. }
             | Self::SignCommit { ipc_version, .. }
@@ -397,6 +408,18 @@ pub enum StoreMoveState {
     Done,
     /// The old store counts, and nothing is left of the copy.
     Cancelled,
+}
+
+/// How far a restore of a quarantine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestoreState {
+    /// The workspace is stored, and it is found out which files are needed.
+    Reading,
+    /// The content of the files is brought to where the workspace has its own.
+    Copying,
+    /// The files have their names, and are stored in the bucket.
+    Storing,
 }
 
 fn validate_path(field: &str, path: &str, bytes_max: usize) -> Result<()> {
@@ -545,6 +568,15 @@ pub enum SpaceIpcResponse {
         /// What was done, or would be.
         report: Box<RestoreReport>,
     },
+    /// Answer to [`SpaceIpcRequest::RestoreProgress`].
+    RestoreProgress {
+        /// How far the restore is.
+        state: RestoreState,
+        /// Bytes of the files that are copied.
+        done_bytes: u64,
+        /// Size of the files that the workspace needs, as far as that is known.
+        total_bytes: u64,
+    },
     /// Result of signing a VCS commit buffer.
     CommitSigned {
         /// OpenSSH `SSHSIG` PEM armor (`-----BEGIN SSH SIGNATURE-----...`).
@@ -625,6 +657,15 @@ impl SpaceIpcResponse {
                 });
             }
             Self::QuarantineRestored { report } => report.validate()?,
+            Self::RestoreProgress {
+                done_bytes,
+                total_bytes,
+                ..
+            } if done_bytes > total_bytes => {
+                return Err(SpaceError::Validation {
+                    reason: "a restore cannot have copied more than there is".into(),
+                });
+            }
             Self::CommitSigned { sshsig_pem, .. } if sshsig_pem.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "sshsig_pem must not be empty".into(),
@@ -706,6 +747,23 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_restore_has_not_copied_more_than_there_is() {
+        for (done_bytes, is_valid) in [(0, true), (9, true), (10, true), (11, false)] {
+            let answer = SpaceIpcResponse::RestoreProgress {
+                state: RestoreState::Copying,
+                done_bytes,
+                total_bytes: 10,
+            };
+            assert_eq!(answer.validate().is_ok(), is_valid, "{done_bytes}");
+        }
+        let request = r#"{"kind":"restore-progress","ipc_version":2,"workspace":"main",
+            "id":{"name":"main@epoch-3","host":"HOST"}}"#;
+        let request = request.replace("HOST", &"01".repeat(32));
+        let of_another_version: SpaceIpcRequest = serde_json::from_str(&request).unwrap();
+        assert!(of_another_version.validate().is_err());
     }
 
     #[test]
