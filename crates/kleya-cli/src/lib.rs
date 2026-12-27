@@ -28,5 +28,6 @@ pub mod output;
 pub mod plugin;
 pub mod session;
 pub mod space;
+mod status;
 pub mod terminate;
 pub mod update;

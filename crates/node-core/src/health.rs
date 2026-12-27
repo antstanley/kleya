@@ -245,7 +245,7 @@ mod system {
     use super::{MemoryScope, MemoryUse};
 
     pub(super) fn memory() -> Option<MemoryUse> {
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().ok()?;
         system.refresh_memory();
         let limit_bytes = Some(system.total_memory()).filter(|total| *total > 0)?;
         let used_bytes = limit_bytes.checked_sub(system.available_memory())?;
@@ -256,9 +256,8 @@ mod system {
         })
     }
 
-    #[allow(clippy::unnecessary_wraps)] // On Linux it can be unknown.
     pub(super) fn load() -> Option<f64> {
-        Some(sysinfo::System::load_average().one)
+        Some(sysinfo::System::load_average().ok()?.one)
     }
 }
 
