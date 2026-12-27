@@ -844,7 +844,7 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
 - **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
-- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
+- **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`. If Antigravity CLI needs it too, add a second server with a `command` and `harnesses = ["antigravity"]`, which gets the credential in `env`.
 
 ## `kleya library attach` or `detach` is refused (exit `2`)
 

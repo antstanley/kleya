@@ -6,6 +6,7 @@ mod antigravity;
 mod claude_code;
 mod codex;
 mod grok;
+mod kiro;
 mod launcher;
 mod omp;
 mod opencode;
@@ -135,6 +136,7 @@ impl HarnessId {
     pub const fn skills_directory(self) -> &'static str {
         match self {
             Self::ClaudeCode => claude_code::SKILLS,
+            Self::Kiro => kiro::SKILLS,
             Self::Antigravity | Self::Codex | Self::Grok | Self::Omp | Self::Opencode => {
                 SHARED_SKILLS
             }
@@ -149,6 +151,7 @@ impl HarnessId {
             Self::ClaudeCode => claude_code::MCP_FILE,
             Self::Codex => codex::FILES[0],
             Self::Grok => grok::FILES[0],
+            Self::Kiro => kiro::FILES[0],
             Self::Omp => omp::FILES[0],
             Self::Opencode => opencode::FILES[0],
         }
@@ -162,6 +165,7 @@ impl HarnessId {
             Self::ClaudeCode => &["CLAUDE_CONFIG_DIR"],
             Self::Codex => &["CODEX_HOME"],
             Self::Grok => &["GROK_HOME"],
+            Self::Kiro => &["KIRO_HOME"],
             Self::Omp => omp::DIRECTORY_VARIABLES,
             Self::Opencode => &["XDG_CONFIG_HOME"],
         }
@@ -175,6 +179,7 @@ pub fn config_names(path: &str) -> Option<&'static [&'static str]> {
         antigravity::FILES,
         codex::FILES,
         grok::FILES,
+        kiro::FILES,
         omp::FILES,
         opencode::FILES,
     ];
@@ -199,7 +204,7 @@ pub fn second_file(path: &str) -> Option<&'static str> {
 /// The directory of a skill or plugin that a rendered file belongs to.
 #[must_use]
 pub fn directory_of(path: &str) -> &str {
-    // `.agents/skills/<name>/…` and `.claude/skills/<name>/…`
+    // `.agents/skills/<name>/…`, and the same below `.claude` and `.kiro`.
     let end = path
         .match_indices('/')
         .nth(2)
@@ -218,8 +223,8 @@ pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
     copy_skills(library, SHARED_SKILLS, &mut rendered);
     for harness in &index.harnesses {
         let servers = servers_of(library, *harness, paths)?;
-        if *harness == HarnessId::ClaudeCode {
-            copy_skills(library, claude_code::SKILLS, &mut rendered);
+        if harness.skills_directory() != SHARED_SKILLS {
+            copy_skills(library, harness.skills_directory(), &mut rendered);
         }
         if servers.is_empty() {
             continue;
@@ -229,6 +234,7 @@ pub fn render(library: &Library, paths: &NodePaths) -> Result<Rendered> {
             HarnessId::ClaudeCode => claude_code::plugin(&servers, &mut rendered.files),
             HarnessId::Codex => rendered.tables.push(codex::table(&servers)),
             HarnessId::Grok => rendered.tables.push(grok::table(&servers)),
+            HarnessId::Kiro => rendered.tables.push(kiro::table(&servers)),
             HarnessId::Omp => rendered.tables.push(omp::table(&servers)?),
             HarnessId::Opencode => rendered.tables.push(opencode::table(&servers)),
         }
