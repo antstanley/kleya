@@ -171,14 +171,20 @@ const BUILD: &str = "cargo build --quiet --offline
     find target -type f | grep -c / || true
     find \"${KLEYA_HOST_DIR:-/nowhere}/cargo\" -type f 2>/dev/null | grep -c / || true";
 
+/// A `PATH` with the Cargo that runs these tests.
+fn cargo_path() -> std::ffi::OsString {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let bin = PathBuf::from(cargo).parent().unwrap().to_path_buf();
+    std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap()
+}
+
 /// Run `script` with the Cargo that runs these tests, which must succeed. Returns the numbers of
 /// `BUILD`.
 async fn with_cargo(host: &Host, options: &[&str], script: &str) -> Vec<u32> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let bin = PathBuf::from(cargo).parent().unwrap().to_path_buf();
-    let path = std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap();
     let mut command = host.exec_with(options, script);
-    command.env("PATH", path).env("CARGO_BUILD_JOBS", "2");
+    command
+        .env("PATH", cargo_path())
+        .env("CARGO_BUILD_JOBS", "2");
     let out = ended(command).await;
     assert_eq!(out.code, Some(0), "{script:?}: {out:?}");
     out.stdout
@@ -258,6 +264,29 @@ async fn a_build_script_that_starts_cargo_comes_to_its_end() {
     with_cargo(&host, &[], handle).await;
     let outside = with_cargo(&host, &[], BUILD).await;
     assert!(outside[1] > 5 && outside[0] < inside[0], "{outside:?}");
+    host.end().await;
+}
+
+/// The look of `exec` is over when this script is written, so only the kernel can tell.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_waits_for_itself_is_named() {
+    if !can_mount() {
+        return;
+    }
+    let host = Host::start(Some(author())).await;
+    // The inner Cargo goes on when the outer one has gone, and then ends.
+    let script =
+        format!("{NESTED_CRATE}\ntimeout 40 cargo build --quiet --offline || echo stopped >&2");
+    let mut command = host.exec_with(&[], &script);
+    command.env("PATH", cargo_path());
+    let out = ended(command).await;
+    assert_eq!(
+        out.stderr.matches("a build waits for ever").count(),
+        1,
+        "{out:?}"
+    );
+    assert!(out.stderr.contains("stopped"), "{out:?}");
     host.end().await;
 }
 

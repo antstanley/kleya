@@ -142,6 +142,10 @@ pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
 pub const LEASE_STRICT_GRACE_SECONDS: u64 = 120;
 /// Interval at which `kleya space exec` checks its workspace, in seconds.
 pub const EXEC_LEASE_POLL_SECONDS: u64 = 2;
+/// Interval at which it looks for a build that waits for itself, in seconds. It tells of one that
+/// two looks have found.
+pub const EXEC_STUCK_LOOK_SECONDS: u64 = 10;
+const _: () = assert!(EXEC_STUCK_LOOK_SECONDS >= EXEC_LEASE_POLL_SECONDS);
 /// Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace, in seconds.
 pub const EXEC_STOP_GRACE_SECONDS: u64 = 10;
 /// Stale recovery ceiling on `refs/git_lock.sealed` in seconds.

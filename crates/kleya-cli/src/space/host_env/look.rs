@@ -3,6 +3,7 @@
 //! The project comes from other hosts, so nothing in it is started, waited for or followed.
 
 use super::{
+    cargo::SCRIPT,
     config_dir, config_dirs,
     installed::{self, Moves},
     settings::{self, Environment, Said},
@@ -29,19 +30,23 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{io::AsyncReadExt as _, process::Command, sync::oneshot, try_join};
 
+mod scripts;
+
 const LOOK_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS);
+/// Longest time to list the files that Git does not track, and then to read the build scripts. Only
+/// Cargo needs them, so they must not use up the time for the other tools.
+const NEW_FILES_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS / 4);
+const SCRIPTS_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS / 2);
 /// Largest list of tracked files that is read: each one that counts, with a long path.
 const LIST_BYTES_MAX: usize = 4 * HOST_FILES_PROJECT_FILES_MAX * 4096;
 /// Directories with files of a tool in which to look for settings that are not tracked, and for
 /// packages. With more, the tool is left alone, because one that is not looked at can have a
 /// choice.
 const PLACES_MAX: usize = 2 * HOST_FILES_PROJECT_FILES_MAX;
-/// Build scripts that are read, with those in the start directory and above it.
-const CARGO_SCRIPTS_MAX: usize = PLACES_MAX;
 const VERSION_BYTES_MAX: usize = 1024;
 /// First uv that reads the feature from the file of the system.
 const UV_NEEDED: semver::Version = semver::Version::new(0, 11, 25);
@@ -58,9 +63,7 @@ const UV_LOCK: &str = "uv.lock";
 const CARGO_SETTINGS: [&str; 2] = [".cargo/config", ".cargo/config.toml"];
 /// In the root of a project of Cargo, however many `Cargo.toml` there are below it.
 const CARGO_LOCK: &str = "Cargo.lock";
-/// The name that a build script of Cargo has unless `Cargo.toml` says otherwise.
-const CARGO_SCRIPT: &str = "build.rs";
-/// Beside each build script.
+/// It says which build scripts a crate has.
 const CARGO_MANIFEST: &str = "Cargo.toml";
 /// Links that lead from one to another before a program, as Linux allows.
 const LINKS_MAX: usize = 40;
@@ -72,7 +75,7 @@ const HOST_FILES: &str = "kleya/workspaces";
 const NEUTRAL_DIR: &str = "/";
 /// Files that a project tracks and that matter here. The lock files show where it is installed or
 /// built.
-const TRACKED: [&str; 9] = [
+const TRACKED: [&str; 10] = [
     PNPM_SETTINGS,
     UV_SETTINGS,
     UV_PROJECT,
@@ -81,7 +84,8 @@ const TRACKED: [&str; 9] = [
     CARGO_LOCK,
     CARGO_SETTINGS[0],
     CARGO_SETTINGS[1],
-    CARGO_SCRIPT,
+    CARGO_MANIFEST,
+    SCRIPT,
 ];
 
 /// Whether a tool can get settings. The greatest of several findings counts.
@@ -136,6 +140,13 @@ impl Seen {
     fn doubt(why: &str) -> Self {
         Self::all(&Finding::Doubt(why.to_owned()))
     }
+}
+
+/// Files of the project, as paths from its root on.
+struct Listed {
+    tracked: Vec<PathBuf>,
+    /// Those for Cargo that Git does not track, or why it is not known which there are.
+    untracked: Result<Vec<PathBuf>, String>,
 }
 
 /// What a look needs to know.
@@ -246,6 +257,20 @@ async fn output_of(command: &mut Command, limit: usize) -> io::Result<Vec<u8>> {
         return Ok(bytes);
     }
     Err(io::Error::other(format!("it ended with {status}")))
+}
+
+/// The paths in a list with a zero after each. It comes from the repository, and must not lead out
+/// of the workspace.
+fn paths_in(list: &[u8]) -> Vec<PathBuf> {
+    let paths = list
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty());
+    let paths = paths.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
+    let is_inside = |path: &PathBuf| {
+        let mut parts = path.components();
+        parts.all(|part| matches!(part, Component::Normal(_)))
+    };
+    paths.filter(is_inside).collect()
 }
 
 /// Finish `looking` in the time that a look may take, or give `late`.
@@ -396,12 +421,15 @@ impl Look {
                 Ok(Finding::Choice)
             }
         };
-        let (versions, tracked) = match try_join!(versions, this.tracked(git, jj)) {
-            Ok(both) => both,
+        let untracked = async { Ok(this.untracked(&git, &wanted).await) };
+        let listed = async { try_join!(this.tracked(&git, &jj), untracked) };
+        let (versions, (tracked, untracked)) = match try_join!(versions, listed) {
+            Ok(found) => found,
             Err(why) => return Seen::doubt(&why),
         };
+        let listed = Listed { tracked, untracked };
         let judging = Arc::clone(&this);
-        let judged = on_thread(move || judging.judge(&wanted, versions, &tracked, &host));
+        let judged = on_thread(move || judging.judge(&wanted, versions, &listed, &host));
         judged
             .await
             .unwrap_or_else(|err| Seen::doubt(&err.to_string()))
@@ -433,11 +461,9 @@ impl Look {
     ///
     /// The file `.git` of the workspace is not used. Another host can have written it, and it could
     /// name a repository whose settings start a program.
-    async fn tracked(&self, git: Programs, jj: Programs) -> Result<Vec<PathBuf>, String> {
-        let root = self.root();
-        let worktree = self.mountpoint.join("repo/.git/worktrees");
-        let worktree = worktree.join(self.workspace.as_str());
-        let jj_dir = root.join(".jj");
+    async fn tracked(&self, git: &Programs, jj: &Programs) -> Result<Vec<PathBuf>, String> {
+        let worktree = self.worktree();
+        let jj_dir = self.root().join(".jj");
         let kinds = on_thread({
             let worktree = worktree.clone();
             move || (worktree.is_dir(), jj_dir.is_dir())
@@ -455,23 +481,48 @@ impl Look {
         let mut command = self.list_with(program, (name == "git").then_some(&*worktree));
         let list = output_of(&mut command, LIST_BYTES_MAX).await;
         let list = list.map_err(|err| unknown(&err.to_string()))?;
-        let paths = list
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty());
-        let paths = paths.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
-        // The list comes from the repository, and must not lead out of the workspace.
-        let is_inside = |path: &PathBuf| {
-            let mut parts = path.components();
-            parts.all(|part| matches!(part, Component::Normal(_)))
+        Ok(paths_in(&list))
+    }
+
+    /// Files for Cargo in the start directory and below it that Git neither tracks nor ignores.
+    /// `jj` alone cannot tell them without a snapshot.
+    async fn untracked(
+        &self,
+        git: &Programs,
+        wanted: &BTreeSet<HostFilesTool>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let worktree = self.worktree();
+        let is_git = on_thread({
+            let worktree = worktree.clone();
+            move || worktree.is_dir()
+        });
+        let is_wanted = wanted.contains(&HostFilesTool::Cargo);
+        let is_wanted = is_wanted && self.start.starts_with(self.root());
+        let program = git.trusted.first().filter(|_| is_wanted);
+        // Without the program there is no list of the tracked ones either, which is told.
+        let (Some(program), true) = (program, is_git.await.unwrap_or_default()) else {
+            return Ok(Vec::new());
         };
-        Ok(paths.filter(is_inside).collect())
+        let unknown = |why: &str| format!("git does not list the files that are new: {why}");
+        let mut command = self.list_untracked_with(program, &worktree);
+        let list = output_of(&mut command, LIST_BYTES_MAX);
+        match tokio::time::timeout(NEW_FILES_TIMEOUT, list).await {
+            Ok(Ok(list)) => Ok(paths_in(&list)),
+            Ok(Err(err)) => Err(unknown(&err.to_string())),
+            Err(_) => Err(unknown("it takes too long")),
+        }
+    }
+
+    /// The data of Git for the workspace.
+    fn worktree(&self) -> PathBuf {
+        let worktrees = self.mountpoint.join("repo/.git/worktrees");
+        worktrees.join(self.workspace.as_str())
     }
 
     /// The command that lists the files with Git, whose data for the workspace is in `worktree`, or
     /// else with `jj`.
     fn list_with(&self, program: &Path, worktree: Option<&Path>) -> Command {
-        let mut command = Command::new(program);
-        command.current_dir(NEUTRAL_DIR).env("PWD", NEUTRAL_DIR);
+        let mut command = self.quiet(program);
         if let Some(worktree) = worktree {
             let mut dir = OsString::from("--git-dir=");
             dir.push(worktree);
@@ -484,6 +535,31 @@ impl Look {
             command.args(["file", "list", "-T", r#"path ++ "\0""#]);
             command.args(TRACKED.map(|name| format!("root-glob:\"**/{name}\"")));
         }
+        command
+    }
+
+    /// The command that lists what is new in the start directory and below it. Git takes the
+    /// rules for what is ignored also from the directories above.
+    fn list_untracked_with(&self, program: &Path, worktree: &Path) -> Command {
+        let option = |name: &str, value: &Path| {
+            let mut option = OsString::from(name);
+            option.push(value);
+            option
+        };
+        let mut command = self.quiet(program);
+        command.arg("-C").arg(&self.start);
+        command.arg(option("--git-dir=", worktree));
+        command.arg(option("--work-tree=", &self.root()));
+        command.args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--others"]);
+        command.args(["--exclude-standard", "--full-name", "--"]);
+        command.args([CARGO_MANIFEST, SCRIPT].map(|name| format!(":(glob)**/{name}")));
+        command
+    }
+
+    /// Git or `jj`, without what the caller or the repository could make it do.
+    fn quiet(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.current_dir(NEUTRAL_DIR).env("PWD", NEUTRAL_DIR);
         let of_git = |name: &&OsString| name.as_encoded_bytes().starts_with(b"GIT_");
         for variable in self.variables.keys().filter(of_git) {
             command.env_remove(variable);
@@ -499,9 +575,10 @@ impl Look {
         &self,
         wanted: &BTreeSet<HostFilesTool>,
         versions: Finding,
-        tracked: &[PathBuf],
+        listed: &Listed,
         host: &Path,
     ) -> Seen {
+        let tracked = &listed.tracked;
         let mut moves = Moves::default();
         let mut pnpm = Finding::Choice;
         if wanted.contains(&HostFilesTool::Pnpm) {
@@ -515,7 +592,7 @@ impl Look {
         moves.uv = uv == Finding::Free;
         let mut cargo = Finding::Choice;
         if wanted.contains(&HostFilesTool::Cargo) {
-            cargo = self.judge_cargo(tracked, host);
+            cargo = self.judge_cargo(listed, host);
         }
         let places = self.install_places(tracked);
         let installed = installed::notes(&self.root(), &places, host, &moves);
@@ -527,7 +604,8 @@ impl Look {
         }
     }
 
-    fn judge_cargo(&self, tracked: &[PathBuf], host: &Path) -> Finding {
+    fn judge_cargo(&self, listed: &Listed, host: &Path) -> Finding {
+        let tracked = &listed.tracked;
         let found = self.judge_files(HostFilesTool::Cargo, tracked, &mut Moves::default());
         if found != Finding::Free {
             return found;
@@ -539,44 +617,13 @@ impl Look {
                 "'{host}' has a brace, which means something else to Cargo"
             ));
         }
-        self.judge_scripts(tracked)
-    }
-
-    /// Whether a build script speaks against a build directory outside the mount, because it would
-    /// wait for ever. Only the text tells: nothing is built or started for that.
-    fn judge_scripts(&self, tracked: &[PathBuf]) -> Finding {
-        let root = self.root();
-        let of_project = tracked.iter().filter(|file| file.ends_with(CARGO_SCRIPT));
-        let of_project = of_project.map(|file| root.join(file));
-        let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
-        let others = above.map(|dir| dir.join(CARGO_SCRIPT));
-        // Only one that is there counts for the limit. Without a manifest it is a module.
-        let is_there = |file: &Path| std::fs::symlink_metadata(file).is_ok();
-        let is_script =
-            |file: &PathBuf| is_there(file) && is_there(&file.with_file_name(CARGO_MANIFEST));
-        let scripts = of_project.chain(others).filter(is_script);
-        let scripts: BTreeSet<PathBuf> = scripts.collect();
-        if scripts.len() > CARGO_SCRIPTS_MAX {
-            return Finding::Doubt(format!(
-                "the project has more than {CARGO_SCRIPTS_MAX} build scripts, and one of them may \
-                 start another Cargo"
-            ));
-        }
-        for script in scripts {
-            match self.read_settings(&script, false) {
-                Content::Text(text) if settings::builds_with_cargo(&text) => {
-                    let script = script.strip_prefix(&root).unwrap_or(&script).display();
-                    return Finding::Doubt(format!(
-                        "'{script}' seems to start another Cargo, which could wait for this one \
-                         for ever; if it removes {CARGO_BUILD_DIR} from the environment of that \
-                         one, both work outside the mount"
-                    ));
-                }
-                Content::Refused(why) => return Finding::Doubt(why),
-                Content::Text(_) | Content::Absent => {}
+        match &listed.untracked {
+            Ok(untracked) => {
+                let all = [&**tracked, untracked].concat();
+                self.judge_scripts(&all, Instant::now() + SCRIPTS_TIMEOUT)
             }
+            Err(why) => Finding::Doubt(why.clone()),
         }
-        Finding::Free
     }
 
     /// The finding for uv, after that about its `versions`.

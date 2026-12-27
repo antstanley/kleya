@@ -1,6 +1,6 @@
 //! What a settings file of pnpm, uv or Cargo says about where packages and build files go.
 
-use super::{CARGO_BUILD_DIR, CARGO_CHOICES};
+use super::CARGO_CHOICES;
 use space_core::model::HostFilesTool;
 use std::{collections::BTreeMap, path::Path};
 
@@ -22,25 +22,6 @@ pub(super) const UV_FEATURE: &str = "centralized-project-envs";
 
 /// Settings of Cargo for the place of its files, under `[build]`.
 const CARGO_DIRS: [&str; 2] = ["build-dir", "target-dir"];
-
-/// Words of a build script that starts another Cargo, as in `env!("CARGO")`.
-const CARGO_PROGRAMS: [&str; 2] = ["\"CARGO\"", "\"cargo\""];
-/// Words with which that one builds something. `cargo metadata`, which many scripts run, does not.
-const CARGO_BUILDS: [&str; 13] = [
-    "\"build\"",
-    "\"b\"",
-    "\"check\"",
-    "\"clippy\"",
-    "\"rustc\"",
-    "\"run\"",
-    "\"test\"",
-    "\"bench\"",
-    "\"doc\"",
-    "\"rustdoc\"",
-    "\"install\"",
-    "target-dir",
-    "TARGET_DIR",
-];
 
 /// What a file says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -178,16 +159,6 @@ fn cargo(text: &str) -> Option<Said> {
     })
 }
 
-/// Whether the build script `text` seems to start a Cargo that builds something.
-///
-/// If that is a part of the same workspace, both use one build directory outside the mount. The
-/// inner Cargo then waits for the lock of the outer one, which waits for the script. A script that
-/// names the variable knows of it.
-pub(super) fn builds_with_cargo(text: &str) -> bool {
-    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    has(&CARGO_PROGRAMS) && has(&CARGO_BUILDS) && !has(&[CARGO_BUILD_DIR])
-}
-
 fn uv(text: &str, is_project: bool) -> Option<Said> {
     let file: toml::Table = toml::from_str(text).ok()?;
     let tool = file.get("tool").and_then(|tool| tool.get("uv"));
@@ -316,35 +287,6 @@ mod tests {
         }
         for broken in ["[build", "build = 'x'", "env = 1", "[build]\n[build]"] {
             assert_eq!(read(broken), None, "{broken}");
-        }
-    }
-
-    #[test]
-    fn a_build_script_that_builds_with_cargo_is_recognized() {
-        for script in [
-            r#"Command::new(env!("CARGO")).args(["build", "--target-dir", out])"#,
-            r#"Command::new(env::var_os("CARGO").unwrap()).arg("rustc")"#,
-            r#"Command::new("cargo").arg("+nightly").env("CARGO_TARGET_DIR", out)"#,
-        ] {
-            assert!(builds_with_cargo(script), "{script}");
-        }
-        for word in CARGO_BUILDS {
-            for program in CARGO_PROGRAMS {
-                let script = format!("Command::new({program}).arg({word})");
-                assert!(builds_with_cargo(&script), "{script}");
-                let script = format!("{script}.env_remove(\"CARGO_BUILD_BUILD_DIR\")");
-                assert!(!builds_with_cargo(&script), "{script}");
-            }
-            assert!(!builds_with_cargo(&format!("Command::new({word})")));
-        }
-        for script in [
-            "",
-            r#"fn main() { println!("cargo:rerun-if-changed=build.rs"); }"#,
-            r#"Command::new(env!("CARGO")).args(["metadata", "--no-deps"])"#,
-            r#"Command::new("make").arg("build")"#,
-            r#"env::var("CARGO_PKG_VERSION"); cc::Build::new().file("a.c")"#,
-        ] {
-            assert!(!builds_with_cargo(script), "{script}");
         }
     }
 

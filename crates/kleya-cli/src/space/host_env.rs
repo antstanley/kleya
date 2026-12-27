@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod cargo;
 mod installed;
 mod look;
 mod settings;
@@ -67,7 +68,7 @@ type Variables = BTreeMap<OsString, OsString>;
 
 /// What a program gets that differs from the environment of `kleya`: a value, or `None` for a
 /// variable that it does not get.
-type Edits = BTreeMap<&'static str, Option<OsString>>;
+pub(super) type Edits = BTreeMap<&'static str, Option<OsString>>;
 
 /// Where a program runs.
 pub(super) struct Site<'a> {
@@ -239,6 +240,13 @@ fn check_disk(dir: &str, space: &SpaceName) -> Option<String> {
     let (free, total) = (u64::from(stat.blocks_available()), u64::from(stat.blocks()));
     let bytes = |blocks: u64| blocks.saturating_mul(stat.fragment_size());
     low_disk(dir, space, bytes(free), bytes(total))
+}
+
+/// Where Cargo keeps its build files with `edits`, if that is outside the mount.
+pub(super) fn cargo_builds(edits: &Edits) -> Option<PathBuf> {
+    let template = edits.get(CARGO_BUILD_DIR)?.as_ref()?;
+    // The last part stands for a name that only Cargo knows.
+    Path::new(template).parent().map(Path::to_path_buf)
 }
 
 /// Decide what the program at `site` gets, and tell the user what they have to know about it.

@@ -14,7 +14,9 @@ use nix::{
     unistd::{getpgrp, tcgetpgrp, tcsetpgrp, Pid},
 };
 use space_core::{
-    limits::{EXEC_LEASE_POLL_SECONDS, EXEC_STOP_GRACE_SECONDS, IPC_VERSION_V1},
+    limits::{
+        EXEC_LEASE_POLL_SECONDS, EXEC_STOP_GRACE_SECONDS, EXEC_STUCK_LOOK_SECONDS, IPC_VERSION_V1,
+    },
     model::{
         HostFilesPlace, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
         WorkspaceLeaseState, WorkspaceName,
@@ -27,7 +29,11 @@ use std::{
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
+mod stuck;
+
 const LEASE_POLL: Duration = Duration::from_secs(EXEC_LEASE_POLL_SECONDS);
+/// Checks of the lease from one look for a build that waits for itself to the next.
+const POLLS_PER_LOOK: u64 = EXEC_STUCK_LOOK_SECONDS / EXEC_LEASE_POLL_SECONDS;
 const STOP_GRACE: Duration = Duration::from_secs(EXEC_STOP_GRACE_SECONDS);
 
 /// How a `kleya-spaced` from before `sign_program` begins its answer to `exec-env`.
@@ -122,20 +128,20 @@ pub(super) async fn run_space_exec(
     #[cfg(target_os = "linux")]
     keep_out_of_core_dumps()?;
     let ready = async {
-        let command = target.command(command).await?;
+        let ready = target.command(command).await?;
         match target.lost().await {
             Some(lost) => Err(target.refusal(lost, "not started")),
-            None => Ok(command),
+            None => Ok(ready),
         }
     };
     // Once the program runs, an interrupt is a matter between it and the terminal.
-    let command = tokio::select! {
+    let (command, builds) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::UserAborted),
-        command = ready => command?,
+        ready = ready => ready?,
     };
     if is_watched {
-        return target.watch(command).await;
+        return target.watch(command, builds).await;
     }
     // Whoever started this process so signals the program itself, and sees how it ended.
     Err(Error::Io(command.into_std().exec()))
@@ -188,8 +194,9 @@ fn is_absent(err: &io::Error) -> bool {
 }
 
 impl Target {
-    /// The process for `argv`, with the environment of the workspace and in its directory.
-    async fn command(&self, asked: &[String]) -> Result<Command> {
+    /// The process for `argv`, with the environment of the workspace and in its directory, and
+    /// where Cargo keeps its build files if that is outside the mount.
+    async fn command(&self, asked: &[String]) -> Result<(Command, Option<PathBuf>)> {
         let Environment {
             variables: env,
             mountpoint,
@@ -224,25 +231,30 @@ impl Target {
             mountpoint: &mountpoint,
             start: &dir,
         };
-        for (name, value) in host_env::prepare(host_files, &site, &env).await {
+        let edits = host_env::prepare(host_files, &site, &env).await;
+        let builds = host_env::cargo_builds(&edits);
+        for (name, value) in edits {
             match value {
                 Some(value) => command.env(name, value),
                 None => command.env_remove(name),
             };
         }
         command.current_dir(&dir).env("PWD", &dir);
-        Ok(command)
+        Ok((command, builds))
     }
 
-    /// Run `command`, and stop it if this host loses the workspace.
-    async fn watch(&self, mut command: Command) -> Result<i32> {
+    /// Run `command`, and stop it if this host loses the workspace. `builds` is where Cargo has its
+    /// build files if that is outside the mount.
+    async fn watch(&self, mut command: Command, builds: Option<PathBuf>) -> Result<i32> {
         let terminal = Terminal::read();
         let mut child = command.spawn()?;
+        let builds = builds.zip(child.id());
+        let builds = builds.map(|(builds, program)| stuck::Watch::new(builds, program));
         // `biased`, so that a command which has ended by itself is never reported as stopped.
         let lost = tokio::select! {
             biased;
             status = child.wait() => return Ok(exit_code(status?)),
-            lost = self.wait_until_lost() => lost,
+            lost = self.wait_until_lost(builds) => lost,
         };
         output::hint(format_args!(
             "stopping the command, because workspace '{}' of space '{}' is {}",
@@ -344,11 +356,22 @@ impl Target {
         }
     }
 
-    async fn wait_until_lost(&self) -> Lost {
+    /// Also tells of a build that waits for itself, which takes one more file to read.
+    async fn wait_until_lost(&self, mut builds: Option<stuck::Watch>) -> Lost {
+        let mut polls = 0_u64;
         loop {
             tokio::time::sleep(LEASE_POLL).await;
+            polls = polls.wrapping_add(1);
             if let Some(lost) = self.lost().await {
                 return lost;
+            }
+            let is_due = polls.is_multiple_of(POLLS_PER_LOOK);
+            if let Some(told) = builds
+                .as_mut()
+                .filter(|_| is_due)
+                .and_then(stuck::Watch::look)
+            {
+                output::hint(told);
             }
         }
     }
