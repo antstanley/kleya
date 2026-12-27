@@ -91,8 +91,8 @@ pub(super) struct FlushJob {
     pub(super) vfs: Arc<SpaceVfs>,
     host_endpoint: IrohEndpointId,
     ignore: SpaceIgnore,
-    /// Where the kernel serves the Space.
-    mounted_at: Option<PathBuf>,
+    /// Where Git and `jj` can read the repository.
+    files_at: Option<PathBuf>,
     /// Whether the workspace carries the shared areas, and whether it is the one that has to.
     carries_areas: bool,
     is_contributor: bool,
@@ -186,7 +186,7 @@ impl AttachedSpace {
         let is_contributor = self.contributor() == Some(workspace);
         let edits = self.local.store().edits()?;
         Ok(FlushJob {
-            mounted_at: self.mounted_at(),
+            files_at: self.files_at(),
             // The last one goes on until the new one has taken over.
             carries_areas: is_contributor || edits.holds_areas(workspace),
             is_contributor,
@@ -454,6 +454,12 @@ impl SpaceDaemon {
             progress.begin(start.clone(), began, now, key_id);
             start
         };
+        let copy = self.lock_attached().await?.live_copy().cloned();
+        // No pass changes the store before the capture has begun.
+        let _turn = match &copy {
+            Some(copy) => Some(copy.begin_reading().await?),
+            None => None,
+        };
         let mut attached = self.lock_attached().await?;
         if !attached.goes_on(job) {
             return Ok(None);
@@ -499,12 +505,11 @@ impl SpaceDaemon {
     }
 
     fn linked_job(&self, job: &FlushJob, unrestored: Option<Unrestored>) -> LinkedJob {
-        let mounted_at = job.mounted_at.clone();
         let in_use = Arc::clone(&self.contributions.in_use);
         let until = Instant::now() + CONTRIBUTION_TOOL_TIMEOUT;
         let tools = |at| RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use).until(until);
         LinkedJob {
-            tools: mounted_at.map(tools),
+            tools: job.files_at.clone().map(tools),
             reader: Arc::clone(&self.repo_reader),
             with_areas: job.carries_areas,
             carries: job.is_carried,

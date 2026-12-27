@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**A Node that refuses a command says so at once.** If a program could not start on a Node, for example because the `cwd` of its machine settings was gone, `kleya` waited 30 seconds and then reported a stream that did not open. It now ends at once with the reason of the Node. The same holds for `node apply`, `node configure` and `node copy`: a copy that fails half way on the Node now gives the reason of the Node and not a broken stream. If the connection to the Node ends while a program runs, the message says that instead of `early eof`, and the output that has arrived by then is still shown.
+
 **`kleya launch` refuses a name that is taken.** A second `kleya launch --name dev` moved the name to the new Node without a word, so `kleya terminate dev` ended the newer one. Now nothing is started, and the command exits `2`, if a Node on your host has the name, or one in the account and region that has not ended. Choose another name. If the Node on your host is gone, `kleya terminate dev` frees it. See [Names of Nodes](docs/cli-reference.md#names-of-nodes). `kleya node enroll` refuses a handle that is paired with another endpoint, which it ignored before.
 
 **A Node that has ended gives up its name at once.** AWS lists a terminated instance for about an hour. If a new Node had the same name, a command that named it on another host failed with exit status 4. It now finds the new one, and `kleya list` shows `Terminating` for an instance that shuts down, which was `Stopping`. Update `kleya` and `kleya-node-aws` together with `kleya update`: an older `kleya` cannot read the new state and fails with 74.
@@ -29,6 +31,8 @@
 If you mount without the line, and `kleya` sees the variable, it stops and shows the line. If it does not see the variable, it makes a new store and prints where. Your old store is not touched. To use it, unmount the Space without `--offline`, add the line, and mount again. Edits in it that were not in the bucket are then in quarantine, because the first mount has taken their workspace over. The mount names them, and `kleya space quarantine restore` brings them back.
 
 **A mount right after an unmount works.** `kleya space mount` failed with `did not start within 5s` if the `kleya-spaced` of the unmounted Space had not quite ended. It now waits for that one. If `kleya-spaced` cannot start, the command says why at once.
+
+**Ctrl-C ends `kleya space mount`, `unmount`, `daemon stop`, `ws attach`, `ws release` and `kleya cap disable spaces` while they wait.** They ignored it until `kleya-spaced` had answered. They now exit with status 130 and say what `kleya-spaced` still completes.
 
 **Edits in quarantine are named.** If edits of a host are in `ws/.quarantine/` and not restored, `kleya space mount`, `ws attach`, `attach --node`, `node harness --space` and `status` now say so on stderr, with the commands that [bring them back](docs/spaces.md#getting-edits-back-from-a-quarantine). `status --json` has them as `quarantines`. Only `unmount` mentioned a quarantine until now.
 

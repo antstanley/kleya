@@ -191,6 +191,11 @@ pub const NODE_REVISION_REFUSAL_SECONDS: u64 = 3;
 /// CLI: wait for a Node to say whether it is ready. Its slowest probe asks systemd for six units,
 /// with 5 s for each.
 pub const NODE_READY_REPLY_SECONDS_MAX: u64 = 45;
+/// CLI: wait for the reason of a Node that no longer takes or sends the data of a request.
+pub const NODE_REASON_SECONDS_MAX: u64 = 5;
+/// CLI: after a session with a Node has failed, pass on the output of its program until none has
+/// arrived for this time.
+pub const LOST_OUTPUT_PAUSE_MILLIS: u64 = 500;
 /// CLI: `kleya launch` says at least this often why it still waits.
 pub const LAUNCH_PROGRESS_SECONDS: u64 = 60;
 /// CLI: a command says after this time that it waits for a Node to answer.
@@ -290,6 +295,10 @@ const _: () = assert!(SPACE_GRANTS_MAX < SETUP_STEPS_MAX);
 const _: () = assert!(REMOTE_REASON_CHARS_MAX * 4 < IPC_FRAME_BYTES_MAX);
 const _: () = assert!(NODE_REVISION_REFUSAL_SECONDS > 0);
 const _: () = assert!(NODE_READY_REPLY_SECONDS_MAX < CLOUD_INIT_TIMEOUT_SECONDS);
+const _: () = assert!(NODE_REASON_SECONDS_MAX > 0);
+const _: () = assert!(LOST_OUTPUT_PAUSE_MILLIS > 0);
+const _: () = assert!(LOST_OUTPUT_PAUSE_MILLIS < NODE_REASON_SECONDS_MAX * 1_000);
+const _: () = assert!(NODE_REASON_SECONDS_MAX < NODE_READY_REPLY_SECONDS_MAX);
 const _: () = assert!(LAUNCH_PROGRESS_SECONDS < CLOUD_INIT_TIMEOUT_SECONDS);
 const _: () = assert!(NODE_WAIT_HINT_SECONDS < NODE_READY_REPLY_SECONDS_MAX);
 const _: () = assert!(LIST_MISSING_NODES_MAX > 0);

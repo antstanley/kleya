@@ -24,6 +24,7 @@ pub mod logging;
 pub mod memory;
 mod missing_nodes;
 pub mod node;
+mod node_control;
 mod node_names;
 pub mod node_revoke;
 mod node_secrets;

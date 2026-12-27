@@ -10,6 +10,7 @@ use crate::{
     access::{AccessSource, Followed},
     keep::Keeper,
     lease_marks::LeaseMarksFile,
+    local_copy::keeper::LocalCopy,
     local_store::LocalStore,
     snapshot_build::Subject,
 };
@@ -114,6 +115,8 @@ pub(super) struct AttachedSpace {
     pub(super) host_endpoint: IrohEndpointId,
     /// Server of the current mount. `None` while the Space is not mounted.
     pub(super) nfs: Option<NfsServerHandle>,
+    /// The local copy that takes the place of a mount, also one that has failed or ended.
+    pub(super) copy: Option<Arc<LocalCopy>>,
     pub(super) vfs: Arc<SpaceVfs>,
     pub(super) local: LocalStore,
     /// Tells heartbeats and writes about `leases`.
@@ -331,7 +334,8 @@ impl AttachedSpace {
         self.mountpoint.clone().filter(|_| self.nfs.is_some())
     }
 
-    /// Whether the Space is where it was asked to be. One without a mountpoint always is.
+    /// Whether the Space is where it was asked to be. One without a mountpoint always is, also one
+    /// that this host has as a local copy.
     pub(super) const fn is_mounted(&self) -> bool {
         self.nfs.is_some() || self.mountpoint.is_none()
     }

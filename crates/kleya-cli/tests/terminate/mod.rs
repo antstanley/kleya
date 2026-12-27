@@ -622,6 +622,7 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
         revision: "rev42".into(),
         ipc_version: IpcVersion::V1,
     };
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let refused = SpaceIpcResponse::Error {
             code: SpaceIpcErrorCode::Io,
@@ -634,6 +635,10 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             assert!(plain, "{request:?}");
             write_frame(&mut stream, &answer).await.unwrap();
         }
+        // The last one is not answered.
+        let mut stream = space.accept().await;
+        read_frame::<_, SpaceIpcRequest>(&mut stream).await.unwrap();
+        asked.send(stream).unwrap();
     });
     let unregistered = Arc::new(Mutex::new(0));
     let count = Arc::clone(&unregistered);
@@ -657,7 +662,7 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             }
         }
     });
-    for (code, calls) in [(74, 0), (0, 1)] {
+    let disable = || {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", tmp.path())
@@ -665,7 +670,10 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             .arg("--config")
             .arg(&cfg_path)
             .args(["cap", "disable", "spaces"]);
-        let run = output(command).await;
+        command
+    };
+    for (code, calls) in [(74, 0), (0, 1)] {
+        let run = output(disable()).await;
         assert_eq!(run.status.code(), Some(code), "{run:?}");
         assert_eq!(*unregistered.lock().unwrap(), calls);
         let said = String::from_utf8(run.stderr).unwrap();
@@ -675,6 +683,14 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             "{said}"
         );
     }
+    let command = OnTerminal::start(disable(), "");
+    let _unanswered = was_asked.await.unwrap();
+    command.interrupt();
+    let (code, _, screen) = command.end().await;
+    assert_eq!(code, 130, "{screen}");
+    let says = "space 'docs' is still being unmounted";
+    assert!(screen.contains(says), "{screen}");
+    assert_eq!(*unregistered.lock().unwrap(), 1, "it stays registered");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

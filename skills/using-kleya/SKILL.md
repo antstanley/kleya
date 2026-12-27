@@ -62,6 +62,7 @@ kleya launch --name worker \
 - stdout has `ready: id=... name=...` only when the Node is ready. `running: ...` (with `--no-wait-bootstrap` or `--enrollment fingerprint`) says nothing about its bootstrap. stderr says what the launch waits for.
 - Default enrollment is `--enrollment secret`. It needs a KMS key, an IAM role and an instance profile, which `kleya node provider setup aws` makes once for each account and region. If a launch exits `2` and names that command, show the user the plan with `--dry-run`. Use `--enrollment fingerprint` if they do not want these resources.
 - **Never run `kleya node provider setup` with `--yes` unless the user has seen the plan and agreed to it in this turn.** It changes IAM and makes a KMS key that costs about 1 US dollar a month. `--yes` also needs `--account <ID>` or `account_id` in `[providers.aws]`. After a `conflict` (exit `2`), report the line and do not run the tagging command in it by yourself: it hands a resource of somebody else to Kleya. There is no `teardown` command yet.
+- For a Space on EC2 Nodes, `kleya node provider setup aws --space <name>` also makes a private S3 bucket and gives every Node of the region access to the prefix `<name>/`. It prints the `kleya space init` command to run next. `--space-access <bucket>/<prefix>` does the second part for a bucket that exists already. Tell the user that all Nodes of a region share this access, also to Spaces that are not attached to them.
 - Enroll bare-metal Linux, macOS, or container Nodes directly with zero cloud provider plugins:
   ```bash
   kleya node enroll studio --endpoint <64-HEX> --fingerprint <64-HEX> --node-kind macos
@@ -97,6 +98,8 @@ kleya node harness dev --pty --preset agent -- claude
 kleya node configure dev machine.json
 kleya node apply dev job.json
 ```
+
+If the connection ends without a result, `kleya` exits `74` and says `the connection to Node '...' ended before the program did`. The program was ended too. Do not simply start it again: run `kleya status`, and read `journalctl -u kleyad -u kleya-noded` on the Node, because a lack of memory can be the cause. With `ended before it answered` (`node configure`, `copy`, `terminal`), the Node may have carried out the request, so check that first.
 
 ### Memory on a Node
 
@@ -381,7 +384,7 @@ On macOS, `cp -R` into a Space can copy everything and still exit with status 1 
 | `75` | Space workspace `LeaseFenced` | Run `kleya space status <space> --json` and read `state`. `paused`: a `strict` workspace had no S3 for 120 seconds; it is writable again by itself once S3 answers, so restore the connection, do not take over, and then repeat the command. `fenced`: another host took over; look at `kleya space quarantine list <space>` before reattaching, and bring edits back with `quarantine restore`. Ask the user before `quarantine delete`, which deletes the edits here and in the bucket, and before `space unmount --discard`, which deletes the whole local store, with commits that this host has not stored yet (`durability.shared.state` is not `clean`) and what `durability.shared.unpublished` names |
 | `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired. With `--spaces`, also check what stderr or `spaces` says about each Space |
 | `77` | A program on a Node failed after its session ran out of memory. stderr names the limit and the program's own status | Do not repeat it unchanged. Use fewer parallel jobs, move large files out of `/tmp`, or ask the user about a larger Node (see [Memory on a Node](#memory-on-a-node)) |
-| `130` | Cancelled (SIGINT / Ctrl-C). A foreground program on the Node was told to end | Stop and ask the user before retrying |
+| `130` | Cancelled (SIGINT / Ctrl-C). A foreground program on the Node was told to end. `kleya-spaced` completes a Space unmount, `ws flush`, `ws attach` or `ws release` that it has begun; `kleya space status` shows the result | Stop and ask the user before retrying |
 
 ## Quick reference
 
