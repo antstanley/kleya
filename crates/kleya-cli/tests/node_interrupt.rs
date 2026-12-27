@@ -11,11 +11,12 @@ use kleya_ipc::{
     StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use nix::sys::termios::LocalFlags;
-use node_core::{NodeFrame, NodeRequest, StreamRole, Sum};
+use node_core::{MemoryShortage, NodeFrame, NodeRequest, ShortageScope, StreamRole, Sum};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::json;
 use std::{
     fs,
+    io::Read as _,
     os::{
         fd::OwnedFd,
         unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
@@ -135,6 +136,8 @@ struct Fake {
     steps: usize,
     silent: Arc<Notify>,
     tokens: u8,
+    /// The end of what the client asked for.
+    last: NodeFrame,
 }
 
 /// The connections of one client. They stay open while the Node is silent.
@@ -153,6 +156,7 @@ impl Fake {
             steps: 0,
             silent: Arc::new(Notify::new()),
             tokens: 0,
+            last: NodeFrame::finished(0),
         }
     }
 
@@ -319,8 +323,8 @@ impl Fake {
     }
 
     async fn finished(&mut self, client: &mut Client) {
-        self.say(&mut client.control, NodeFrame::Finished { status: 0 })
-            .await;
+        let last = self.last.clone();
+        self.say(&mut client.control, last).await;
     }
 
     async fn run(&mut self, client: &mut Client, pty: bool) {
@@ -623,6 +627,53 @@ async fn an_interrupt_ends_the_hashing_of_a_partial_file() {
     let status = status.expect("the file is hashed to its end").unwrap();
     assert_eq!(status.code(), Some(130));
     assert_eq!(part.metadata().unwrap().len(), PART_BYTES);
+}
+
+/// The program has ended, and the command still waits for `kleyad`.
+#[tokio::test]
+async fn an_interrupt_does_not_hide_that_memory_ran_out() {
+    let user = User::new();
+    let said = "memory ran out: the kernel ended 1 process of this session, because the machine \
+                had no memory left. The program ended with status 137\r\n";
+    // The last step of each.
+    for (args, silent_at) in [
+        (
+            &["node", "exec", NODE, "--memory", "1GiB", "--", "x"][..],
+            16,
+        ),
+        (&["node", "apply", NODE, "job.json"], 18),
+        (&["connect", NODE], 13),
+    ] {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let end = || Stdio::from(pty.slave.try_clone().unwrap());
+        let mut fake = Fake::new(&user, silent_at);
+        fake.last = NodeFrame::Finished {
+            status: 137,
+            memory: Some(MemoryShortage {
+                ended: 1,
+                scope: ShortageScope::Machine,
+                limit_bytes: None,
+            }),
+        };
+        let silent = Arc::clone(&fake.silent);
+        let mut command = user.kleya(args);
+        command.stdin(end()).stdout(end()).stderr(end());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let serving = tokio::spawn(fake.serve());
+        let wait = tokio::time::timeout(LIMIT, silent.notified()).await;
+        wait.unwrap_or_else(|_| panic!("{args:?} does not reach step {silent_at}"));
+        interrupt(&child);
+        let status = tokio::time::timeout(LIMIT, child.wait()).await.unwrap();
+        assert_eq!(status.unwrap().code(), Some(130), "{args:?}");
+        end_serving(serving).await;
+        let mut shown = [0; 4096];
+        let length = fs::File::from(pty.master).read(&mut shown).unwrap();
+        let shown = String::from_utf8_lossy(&shown[..length]);
+        // The line feed has a carriage return, so the terminal was no longer raw.
+        assert_eq!(shown.matches(said).count(), 1, "{args:?}: {shown:?}");
+        assert!(shown.contains("cancelled: box-1"), "{args:?}: {shown:?}");
+    }
 }
 
 /// Ctrl-C is an interrupt until the program runs. Then it is a key like any other.

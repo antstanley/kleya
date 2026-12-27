@@ -916,8 +916,10 @@ async fn update_and_restart(dialer: Dialer, ending: Ending) -> Result<bool> {
         if ending != Ending::NeverCloses {
             conn.close(0u32.into(), b"done");
         }
-        let limit = CLOSE_DRAIN_TIMEOUT + Duration::from_secs(1);
-        tokio::time::timeout(limit, node.updater().restarting())
+        // That it waits for at most `CLOSE_DRAIN_TIMEOUT` is tested in `update.rs` with a paused
+        // clock. Here many updates flush files on the threads of one runtime, which a slow disk
+        // holds up.
+        tokio::time::timeout(LAB_LIMIT, node.updater().restarting())
             .await
             .unwrap();
         Ok::<_, Error>(answered)

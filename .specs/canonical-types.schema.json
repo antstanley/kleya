@@ -679,6 +679,22 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "MemoryExhausted"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "provider",
             "message"
           ],
@@ -811,6 +827,7 @@
         74,
         75,
         76,
+        77,
         130
       ]
     },
@@ -1040,6 +1057,11 @@
         }
       }
     },
+    "MemorySize": {
+      "description": "From 64MiB to 16384GiB (16 TiB). The code checks the range.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,7}(MiB|GiB)$"
+    },
     "RemoteMachine": {
       "type": "object",
       "additionalProperties": false,
@@ -1065,6 +1087,16 @@
             "type": "string",
             "pattern": "^[^\\u0000]*$"
           }
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/MemorySize"
+            }
+          ]
         },
         "terminal": {
           "anyOf": [

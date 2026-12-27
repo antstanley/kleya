@@ -47,7 +47,7 @@ Each Tier 1 capability runs in its own OS process (and its own systemd unit on L
 
 - Restarting or updating `kleyad` or `kleya-noded` leaves active `kleya-spaced` loopback NFSv3 mounts running and serving local reads/writes.
 - Capability daemons re-register with `kleyad` automatically with backoff when `kleyad` restarts.
-- On launched Nodes, `kleyad.service` may use at most half of the host's memory. Beyond that the kernel ends it and systemd starts it again, so the Node stays up.
+- On launched Nodes, `kleyad.service` may use at most half of the host's memory. Beyond that the kernel ends it and systemd starts it again, so the Node stays up. The programs that `kleya-noded` starts share 85 % of the memory, and each session has [a limit of its own](nodes.md#memory).
 - `kleya update` downloads, verifies and tries every new binary before it replaces any, and replaces `kleya` last. The binaries on a workstation speak one protocol revision, so it refuses a release that lacks one of them.
 - `kleya update` marks `kleya-spaced` as `stage-only` while Spaces are mounted so active filesystems are never abruptly unmounted.
 
