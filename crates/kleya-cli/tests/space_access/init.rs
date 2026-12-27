@@ -562,6 +562,35 @@ async fn unfinished(bench: &Bench) -> Machine {
     machine
 }
 
+/// The key of another Space, or one that others may read, never signs a manifest for this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_does_not_fit_the_configuration_finishes_nothing() {
+    let bench = Bench::new().await;
+    let machine = unfinished(&bench).await;
+    let key = machine.path("spaces/alpha.key");
+    let own = fs::read(&key).unwrap();
+    let workers = count_workers(&bench, Fate::Answer);
+    let set = |mode| fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+
+    fs::write(
+        &key,
+        fs::read(bench.machine.path("spaces/alpha.key")).unwrap(),
+    )
+    .unwrap();
+    let foreign = ends_without_a_change(&bench, &machine, &AGAIN, 2).await;
+    assert!(foreign.stderr.contains("that of another Space"));
+    fs::write(&key, &own).unwrap();
+    set(0o644);
+    let shared = ends_without_a_change(&bench, &machine, &AGAIN, 2).await;
+    assert!(shared.stderr.contains("owner-only"), "{shared:#?}");
+    for out in [foreign, shared] {
+        assert!(out.stderr.contains("Do not delete a key"), "{out:#?}");
+    }
+    assert_eq!(workers.load(Ordering::SeqCst), 0);
+    set(0o600);
+    machine.run(&AGAIN).await.exits(0);
+}
+
 /// Otherwise a crash of the host could leave a Space in the bucket whose key is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_uploaded_before_the_key_is_known_to_be_on_the_disk() {
