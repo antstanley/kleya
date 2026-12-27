@@ -347,7 +347,9 @@ async fn sizes_are_shown_and_a_request_deletes_the_files_of_a_mounted_space() {
         panic!("not unmounted: {ended:?}");
     };
     let left = path.parent().unwrap().display().to_string();
-    assert_eq!(host_files_left, Some(left));
+    // On macOS `/tmp` is a link to `/private/tmp`, and only one of the two is resolved.
+    let shown = host_files_left.unwrap();
+    assert!(left.ends_with(&shown), "{shown} is not {left}");
     daemon.shutdown().await.unwrap();
     assert!(outside.path().join("kept").exists());
     node.kleyad.stop().await;
