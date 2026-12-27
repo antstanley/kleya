@@ -1,6 +1,5 @@
 //! What a settings file of pnpm or uv says about where packages go.
 
-use serde::de::IgnoredAny;
 use space_core::model::HostFilesTool;
 use std::collections::BTreeMap;
 
@@ -54,7 +53,8 @@ pub(super) fn read(tool: HostFilesTool, text: &str, is_project: bool) -> Option<
 }
 
 fn pnpm(text: &str) -> Option<Said> {
-    let settings: Option<BTreeMap<String, IgnoredAny>> = serde_saphyr::from_str(text).ok()?;
+    let settings: Option<BTreeMap<String, serde_json::Value>> =
+        serde_saphyr::from_str(text).ok()?;
     let is_choice = settings.unwrap_or_default().into_keys().any(|key| {
         let plain = key.replace('-', "").to_ascii_lowercase();
         key == YAML_MERGE || PNPM_CHOICES.contains(&plain.as_str())

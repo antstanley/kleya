@@ -262,8 +262,8 @@ pub(super) async fn prepare(
     };
     if place.created {
         output::hint(format_args!(
-            "packages of workspace '{}' that are installed outside the mount are in '{dir}', which is \
-             not encrypted and is deleted when the Space is unmounted",
+            "packages of workspace '{}' that are installed outside the mount are in '{dir}', which \
+             is not encrypted and is deleted when the Space is unmounted",
             site.workspace
         ));
     }
