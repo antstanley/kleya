@@ -374,10 +374,10 @@ async fn client_that_can_still_hear_the_answer_gets_it() -> Result<()> {
         tokio::time::sleep(NOTICED).await;
         control.send(&CoreFrame::Parked).await?;
         let first: BusResponse = kleya_ipc::read_frame(&mut reader).await?;
-        assert!(
-            matches!(&first, BusResponse::RemoteCoreReply { frame, .. } if *frame == CoreFrame::Parked),
-            "{first:?}"
-        );
+        let BusResponse::RemoteCoreReply { frame, .. } = first else {
+            unreachable!("no reply of the Node: {first:?}");
+        };
+        assert_eq!(frame, CoreFrame::Parked);
         if !closes {
             let second: BusResponse = kleya_ipc::read_frame(&mut reader).await?;
             let capabilities = vec![];
