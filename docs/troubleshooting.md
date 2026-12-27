@@ -56,6 +56,14 @@ export KLEYA_RUNTIME_DIR=/run/kleya
 
 A Node whose `kleya-noded` is older than this behavior needs the same line, or `kleya node update <HANDLE>`.
 
+### `program '...' not found in ...` (exit `74`)
+
+The Node has no such program in the directories that the message lists. These are not the ones of your login shell: `~/.zshrc` and `~/.profile` do not count. Install the program into `~/.local/bin` on the Node, for example with a job, or give its full path. A Node that was launched with an earlier release has no Codex. On a newer one, look for `Codex was not installed` in the log of its first boot:
+
+```bash
+kleya node exec dev -- sudo grep 'kleya: warning' /var/log/cloud-init-output.log
+```
+
 ### `the kleyad of this Node does not answer` (exit `74`)
 
 With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs. It never starts one of its own there, which would cut the Node off from the paired machine. It waits up to 10 seconds for a restart, and then fails. `systemctl status kleyad` shows the reason, and `sudo systemctl restart kleyad` starts it again.
@@ -167,6 +175,16 @@ If no default VPC exists in the target region, either create one (`aws ec2 creat
 
 If a security group named `kleya-service` already exists in the VPC with any inbound rule (or missing unrestricted outbound IPv4 `0.0.0.0/0`), `kleya-node-aws` refuses to launch. Remove all inbound rules from `kleya-service` (or delete it so Kleya recreates it cleanly).
 
+### `this kleya … is a development build` (exit `2`)
+
+`kleya launch` gives a Node the binaries of the release that your `kleya` is. A `kleya` built from another commit, or from uncommitted changes, has no such release. Install a release, or [name binaries that you built from the same commit](nodes.md#binaries-on-first-boot).
+
+If the launch exits `74` instead, the release could not be read. Check that `https://api.github.com` can be reached, and try again: GitHub also limits how often one address may ask.
+
+### `kleya-node-aws could not read the request` (exit `2`)
+
+The provider plugin is of another version than your `kleya`. Nothing was started. Run `kleya node provider update aws`. If you built `kleya` yourself, build `kleya-node-aws` from the same commit.
+
 ### No capacity (exit `71`) or quota reached (exit `72`)
 
 Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.
@@ -189,7 +207,7 @@ Nothing was started in either case. The message names the instance type, market,
   - `the Node is not ready: ...` comes from the Node. Read the log of its bootstrap with the command that `kleya` prints, `kleya node exec <HANDLE> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`. `cloud-init failed in stage ...` does not pass by itself: fix the cause, terminate the Node and launch another. `SSH is not off: ...` means that `kleya-noded` refuses to work beside an SSH server.
   - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either.
 
-  Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+  Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
 
 ### `Node '...' did not answer within 30 s` (exit `74`)
 
