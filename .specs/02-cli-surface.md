@@ -58,7 +58,8 @@ kleya status [HANDLE...] [--json]
 kleya connect HANDLE [--provider NAME] [--memory SIZE] [--ignore-readiness] [--preset NAME[=VARIABLE]]...
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
-kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
+kleya node provider setup <provider> [--backend NAME]... [--space NAME]... [--space-region R]
+             [--space-access BUCKET/PREFIX]... [--account ID] [--dry-run] [--yes] [--json]
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
 kleya node revoke HANDLE [--spaces] [--json]
 kleya library <check|attach|detach|status> ...
