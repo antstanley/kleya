@@ -5,7 +5,10 @@ use super::{
     keychain::{self, Keychain},
     value::{Salt, SecretFingerprint, SecretValue},
 };
-use crate::bindings::{write_private_atomic, TEMPORARY_PREFIX};
+use crate::{
+    bindings::{write_private_atomic, TEMPORARY_PREFIX},
+    interrupt::block_until_interrupt,
+};
 use kleya_core::{
     limits::{SECRETS_MAX, SECRET_BYTES_MAX},
     model::primitives::SecretName,
@@ -14,7 +17,7 @@ use kleya_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
 };
@@ -90,11 +93,20 @@ impl SecretStore {
         Ok(files::has_dir(&self.root)? && files::has_dir(&self.dir())?)
     }
 
-    /// Wait until no other command changes the store. Closing the file ends that.
+    /// Wait until no other command changes the store, or the user interrupts. Closing the file ends
+    /// that.
     fn lock(&self) -> Result<File> {
         let dir = self.dir();
-        let locked = File::open(&dir).and_then(|file| file.lock().map(|()| file));
-        locked.map_err(|error| at(&dir, "lock", &error))
+        let file = File::open(&dir).map_err(|error| at(&dir, "lock", &error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            // The other command can wait for an answer to a question of the Keychain.
+            Err(TryLockError::WouldBlock) => block_until_interrupt(move || {
+                let locked = file.lock().map(|()| file);
+                locked.map_err(|error| at(&dir, "lock", &error))
+            }),
+            Err(TryLockError::Error(error)) => Err(at(&dir, "lock", &error)),
+        }
     }
 
     /// Keep `value` under `name`, in place of what is stored there. A file that is not used is
@@ -346,6 +358,22 @@ pub(crate) mod tests {
         assert_eq!(mode(&store.root), 0o700);
         assert_eq!(mode(&store.dir()), 0o700);
         assert_eq!(mode(&store.path(&name("npm"))), 0o600);
+    }
+
+    #[test]
+    fn a_change_waits_for_the_one_before_it() {
+        let (_tmp, store) = in_files();
+        put(&store, "npm");
+        let held = store.lock().unwrap();
+        std::thread::scope(|scope| {
+            let root = store.root.clone();
+            let removes = scope.spawn(|| SecretStore::at(root, None).remove(&name("npm")));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!removes.is_finished() && store.path(&name("npm")).exists());
+            drop(held);
+            removes.join().unwrap().unwrap();
+        });
+        assert!(!store.path(&name("npm")).exists());
     }
 
     #[test]

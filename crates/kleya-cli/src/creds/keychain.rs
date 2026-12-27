@@ -53,9 +53,20 @@ fn refusal(status: i32) -> kleya_core::Error {
     }
 }
 
+/// The error for an item that is still there after it was deleted. Why is not known.
+#[cfg(any(test, target_os = "macos"))]
+fn not_deleted(name: &SecretName) -> kleya_core::Error {
+    kleya_core::Error::Io(std::io::Error::other(format!(
+        "the Keychain has not deleted the item of service {SERVICE} and account {name}, which \
+         another version of kleya has stored. Run: security unlock-keychain, and repeat the \
+         command, or delete the item in Keychain Access"
+    )))
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{refusal, Keychain, SecretName, SecretValue, SERVICE};
+    use super::{not_deleted, refusal, Keychain, SecretName, SecretValue, SERVICE};
+    use crate::interrupt::block_until_interrupt;
     use kleya_core::Result;
     use security_framework::{
         base::Error,
@@ -83,30 +94,42 @@ mod mac {
         }
 
         fn get(&self, name: &SecretName, may_ask: bool) -> Result<Option<SecretValue>> {
-            let quiet = (!may_ask).then(SecKeychain::disable_user_interaction);
-            let _quiet = quiet
-                .transpose()
-                .map_err(|error: Error| refusal(error.code()))?;
-            let item = PasswordOptions::new_generic_password(SERVICE, name.as_str());
-            match generic_password(item) {
-                Ok(bytes) => SecretValue::new(&Zeroizing::new(bytes)).map(Some),
-                Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
-                Err(error) => Err(refusal(error.code())),
-            }
+            let name = name.clone();
+            // The system can ask at the screen for as long as nobody answers.
+            block_until_interrupt(move || read(&name, may_ask))
         }
 
         fn delete(&self, name: &SecretName) -> Result<()> {
             match delete_generic_password(SERVICE, name.as_str()) {
-                Err(error) if error.code() == INVALID_OWNER_EDIT => delete_of_other_program(name),
-                Err(error) if error.code() != ITEM_NOT_FOUND => Err(refusal(error.code())),
-                _ => Ok(()),
+                Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+                Err(error) if error.code() != INVALID_OWNER_EDIT => Err(refusal(error.code())),
+                // It has deleted one item at most, and each keychain of the user can have one.
+                _ => delete_by_reference(name),
             }
         }
     }
 
-    /// Delete an item by its reference, as Keychain Access does. That needs no right to its value.
-    fn delete_of_other_program(name: &SecretName) -> Result<()> {
-        for item in references(name)? {
+    fn read(name: &SecretName, may_ask: bool) -> Result<Option<SecretValue>> {
+        let quiet = (!may_ask).then(SecKeychain::disable_user_interaction);
+        let _quiet = quiet
+            .transpose()
+            .map_err(|error: Error| refusal(error.code()))?;
+        let item = PasswordOptions::new_generic_password(SERVICE, name.as_str());
+        match generic_password(item) {
+            Ok(bytes) => SecretValue::new(&Zeroizing::new(bytes)).map(Some),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
+            Err(error) => Err(refusal(error.code())),
+        }
+    }
+
+    /// Delete every item of this name by its reference, as Keychain Access does. That needs no
+    /// right to its value, so it also works for an item of another program.
+    fn delete_by_reference(name: &SecretName) -> Result<()> {
+        let items = references(name)?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        for item in items {
             if let SearchResult::Ref(Reference::KeychainItem(item)) = item {
                 item.delete();
             }
@@ -115,7 +138,7 @@ mod mac {
         if references(name)?.is_empty() {
             return Ok(());
         }
-        Err(refusal(INVALID_OWNER_EDIT))
+        Err(not_deleted(name))
     }
 
     fn references(name: &SecretName) -> Result<Vec<SearchResult>> {
@@ -179,6 +202,16 @@ pub(super) mod tests {
             self.check()?;
             self.items.borrow_mut().remove(name);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn an_item_that_stays_is_named_with_what_helps() {
+        let error = not_deleted(&SecretName::new("npm").unwrap());
+        assert_eq!(crate::exit_code::code_for(&error), 74);
+        let text = error.to_string();
+        for part in [SERVICE, "account npm", "security unlock-keychain"] {
+            assert!(text.contains(part), "{text}");
         }
     }
 

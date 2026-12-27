@@ -1,8 +1,11 @@
 //! A stored secret on its way from the terminal of the operator into the memory of a Node, with
 //! `kleya creds` and `kleya space creds sync`. A value must be nowhere else.
 
-use super::{super::on_terminal::OnTerminal, *};
-use std::os::unix::fs::PermissionsExt as _;
+use super::{
+    super::on_terminal::{OnTerminal, PATIENCE},
+    *,
+};
+use std::{os::unix::fs::PermissionsExt as _, time::Instant};
 
 /// No scanner takes it for a real token, and nothing else here contains it.
 const MARKER: &str = "Marker_value.0815";
@@ -358,5 +361,85 @@ async fn both_revocations_name_what_the_node_got() {
     assert!(out
         .stderr
         .contains("the list of deliveries is not complete"));
+    setting.node.end().await;
+}
+
+/// Longest time from an interrupt to the end of the command, on a machine with much to do.
+const INTERRUPT_MAX: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_ends_the_wait_for_a_provider_and_its_programs() {
+    let setting = Setting::new().await;
+    let program = setting.node.tmp.path().join("provider");
+    let begun = setting.node.tmp.path().join("begun");
+    let args = [&SYNC[..], &["docs"], &TO_NODE].concat();
+    for silent_at in ["describe", "issue"] {
+        // The program that it waits for has to end as well.
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = {silent_at} ]; then\n  sleep 60 & echo $! > '{0}.new'\n  \
+             mv '{0}.new' '{0}'\n  wait\nfi\necho '{{\"identity\":\"alice\",\"verified\":true}}'\n",
+            begun.display()
+        );
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = setting.command(&args);
+        command.env("KLEYA_SESSION_PROVIDER", &program);
+        let mut sync = OnTerminal::start(command.into_std(), "");
+        if silent_at == "issue" {
+            sync.wait_for("[y/N] ").await;
+            sync.enter("y\n");
+        }
+        wait_until(|| begun.exists()).await;
+        let interrupted = Instant::now();
+        sync.interrupt();
+        let (code, stdout, screen) = sync.end().await;
+        assert_eq!((code, stdout.as_str()), (10, ""), "{silent_at}: {screen}");
+        assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
+        let sleeper = fs::read_to_string(&begun).unwrap();
+        let sleeper = Path::new("/proc").join(sleeper.trim()).join("cmdline");
+        // Empty for one that has ended and that nobody has asked about yet.
+        wait_until(|| fs::read(&sleeper).unwrap_or_default().is_empty()).await;
+        fs::remove_file(&begun).unwrap();
+    }
+    assert!(!setting.list().exists());
+    setting.node.end().await;
+}
+
+async fn wait_until(is_so: impl Fn() -> bool) {
+    let begun = Instant::now();
+    while !is_so() {
+        assert!(begun.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_ends_the_wait_for_the_local_daemon() {
+    let setting = Setting::new().await;
+    // It takes the request and says nothing.
+    let caps = setting.bench.machine.path("run/caps/spaces");
+    fs::create_dir_all(&caps).unwrap();
+    for dir in [caps.parent().unwrap(), &caps] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let socket = caps.join("alpha.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut sync = setting.on_terminal(&[&SYNC[..], &["npm"]].concat());
+    sync.wait_for(QUESTION).await;
+    sync.enter("y\n");
+    let accepted = tokio::time::timeout(PATIENCE, daemon.accept()).await;
+    let (mut stream, _) = accepted.unwrap().unwrap();
+    let mut byte = [0];
+    let read = tokio::io::AsyncReadExt::read_exact(&mut stream, &mut byte);
+    read.await.unwrap();
+    let interrupted = Instant::now();
+    sync.interrupt();
+    let (code, stdout, screen) = sync.end().await;
+    assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+    assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
+    let advice = "this machine can have got the credentials. To wipe them there: kleya space \
+                  creds revoke alpha";
+    assert!(screen.contains(advice), "{screen}");
     setting.node.end().await;
 }

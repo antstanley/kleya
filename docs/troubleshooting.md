@@ -131,6 +131,10 @@ The Keychain asks when a `kleya` that did not store the secret reads it, for exa
 
 You chose **Deny**, or the Keychain is locked and macOS cannot ask, for example in an SSH session. Repeat the command in a terminal window on the Mac, or run `security unlock-keychain` first.
 
+### `the Keychain has not deleted the item` (exit `74`)
+
+`kleya creds store` and `remove` delete the old value first, also one that an earlier version of `kleya` has stored. macOS has kept it and does not say why. Run `security unlock-keychain` and repeat the command, or delete the item `dev.kleya.creds` with the name of the secret as its account in Keychain Access.
+
 ## `\u001b`, `\n` or similar in output
 
 The value contains a control character or a bidirectional control, and `kleya` shows it instead of sending it to your terminal. Most often a tool put a line feed or a color code into a name or message. `--json` gives the exact value to a program.

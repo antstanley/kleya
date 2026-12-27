@@ -14,13 +14,14 @@ use nix::{
     sys::signal::{kill, Signal},
     unistd::Pid,
 };
-use on_terminal::OnTerminal;
+use on_terminal::{OnTerminal, PATIENCE};
 use std::{
     fs,
     io::Write as _,
     os::unix::fs::{symlink, PermissionsExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// No scanner takes it for a real token, and no name or variable can look like it.
@@ -405,4 +406,33 @@ async fn a_terminal_never_shows_the_value_and_is_restored() {
         assert!(!screen.contains("Mark"), "{screen}");
         assert!(!home.file("npm").exists());
     }
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_the_wait_for_another_command() {
+    let home = Home::new();
+    home.store("npm", "NPM_TOKEN");
+    let secrets = fs::File::open(home.file("npm").parent().unwrap()).unwrap();
+    secrets.lock().unwrap();
+    let remove = OnTerminal::start(home.command(&["creds", "remove", "npm"]), "");
+    let pid = remove.child.id();
+    // Its lock is in the list of the kernel once it waits.
+    let is_waiting = || {
+        let locks = fs::read_to_string("/proc/locks").unwrap();
+        let of_it = format!(" {pid} ");
+        locks
+            .lines()
+            .any(|it| it.contains("->") && it.contains(&of_it))
+    };
+    let begun = Instant::now();
+    while !is_waiting() {
+        assert!(begun.elapsed() < PATIENCE, "it does not wait");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let begun = Instant::now();
+    remove.interrupt();
+    let (code, stdout, screen) = remove.end().await;
+    assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+    assert!(begun.elapsed() < Duration::from_secs(5), "{screen}");
+    assert!(home.file("npm").exists());
 }

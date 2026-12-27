@@ -144,6 +144,8 @@ SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request 
 
 SIGINT does not interrupt the local step of `kleya node revoke`. During the notice to the Node it ends the wait, and the command exits `76` with the reason `interrupted`. While the command sees to the Spaces of the Node, SIGINT starts nothing new and keeps what is done (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
+`kleya creds store`, `kleya creds remove` and `kleya space creds sync` exit `10` after SIGINT, wherever they wait: for a value or an answer, for another command that changes the stored secrets, for a provider program, which ends with all that it has started, for macOS to ask whether `kleya` may read a value, for the worker or for `kleya-spaced`. A change in the Keychain that has begun is completed first. Once `sync` has begun to send, the receiver can have got the credentials. stderr then says so and names the command that wipes them there, and the entry in the [list of deliveries](11-credentials-and-sso.md#deliveries-of-stored-secrets) stays.
+
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 
 `kleya space revoke`, `kleya space rotate-keys` and `kleya space recover --lost-record` wait for `kleya-spaced worker` once it has been asked to write the access record. If the record was stored, they save the local copy, skip telling the hosts and exit `1`. If it is not known whether the record is or will be in force, they exit `74` and say so. Otherwise they exit `130` with nothing changed.

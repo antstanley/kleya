@@ -226,11 +226,32 @@ impl Delivery<'_> {
         creds::record(self.store, &self.entries(stored, expires, now), now)?;
         let reply = match self.binding {
             Some(binding) => {
-                send_remote_space_ipc(self.cfg, binding, self.space, request, cancel).await?
+                send_remote_space_ipc(self.cfg, binding, self.space, request, cancel).await
             }
-            None => send_local_space_ipc(self.space, request).await?,
+            None => tokio::select! {
+                biased;
+                reply = send_local_space_ipc(self.space, request) => reply,
+                () = cancel.cancelled() => Err(Error::UserAborted),
+            },
         };
-        expect_space_ok(self.space, None, reply)
+        if matches!(reply, Err(Error::UserAborted)) {
+            output::hint(format_args!(
+                "interrupted; {} can have got the credentials. To wipe them there: kleya space \
+                 creds revoke {}{}",
+                self.receiver,
+                self.space,
+                self.node_flag()
+            ));
+        }
+        expect_space_ok(self.space, None, reply?)
+    }
+
+    /// What names the receiver in another command.
+    fn node_flag(&self) -> String {
+        match self.receiver {
+            Receiver::ThisMachine => String::new(),
+            Receiver::Node { handle, .. } => format!(" --node {handle}"),
+        }
     }
 
     /// Lines for the list of deliveries. This machine has its stored secrets anyway.
