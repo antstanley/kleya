@@ -257,7 +257,7 @@ async fn an_attribute_file_that_becomes_one_of_the_user_counts_as_not_stored() {
     for path in ["ws/main/._a", "ws/main/._b", "ws/main/._c"] {
         at.put(path, &attributes()).await;
     }
-    at.create("ws/main/file").await;
+    at.put("ws/main/file", b"mine").await;
     let captured = at.0.begin_capture(&main_ws(), false).unwrap().until_ns;
     let mut tx = at.0.store.begin(Room::Free).unwrap();
     tx.update_edits(|edits| {
@@ -269,6 +269,8 @@ async fn an_attribute_file_that_becomes_one_of_the_user_counts_as_not_stored() {
     assert_eq!(at.unflushed(), UnflushedContent::default());
     at.rename("ws/main/._c", "ws/main/._d");
     assert_eq!(at.unflushed(), UnflushedContent::default());
+    at.link("ws/main/file", "ws/main/other");
+    assert_eq!(at.unflushed(), UnflushedContent::default(), "it is stored");
     let bytes = ATTRIBUTES_BYTES as u64;
     at.rename("ws/main/._a", "ws/main/a");
     assert_eq!(at.unflushed(), UnflushedContent { files: 1, bytes });
