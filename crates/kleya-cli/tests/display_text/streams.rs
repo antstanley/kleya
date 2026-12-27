@@ -238,11 +238,13 @@ fn an_interrupt_ends_a_command_that_nobody_reads(kleya: Kleya<'_>) {
     assert_eq!(wait(&mut child).code(), Some(130));
 }
 
-/// The program is told to end and has time to do so, although `kleya` does not wait for it.
+/// The program is told to end and has time to do so, although `kleya` does not wait for it. What
+/// it still writes goes nowhere and does not stop it.
 fn an_interrupt_ends_the_program_on_the_node(kleya: Kleya<'_>, home: &Path) {
     let told = home.join("told-to-end");
     let script = format!(
-        "trap 'sleep 0.2; echo yes > \"{}\"; exit' TERM; echo ready; while :; do sleep 0.1; done",
+        "trap 'echo ending; echo ending >&2; sleep 0.2; echo yes > \"{}\"; exit' TERM; \
+         echo ready; while :; do sleep 0.1; done",
         told.display()
     );
     let mut command = kleya(&["node", "exec", "studio", "--", "/bin/sh", "-c", &script]);
