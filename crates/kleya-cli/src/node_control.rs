@@ -179,3 +179,162 @@ impl Control {
 fn is_of_this_host(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.raw_os_error().is_some()) && !is_hang_up(error)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::exit_code::code_for;
+    use std::future::{pending, ready};
+    use tokio::{io::AsyncWriteExt as _, time::Instant};
+
+    const STEP: Duration = Duration::from_millis(10);
+
+    fn session() -> (Control, UnixStream) {
+        let (stream, node) = UnixStream::pair().unwrap();
+        (Control::new(stream, "box-1", true), node)
+    }
+
+    fn failed(reason: &str) -> NodeFrame {
+        NodeFrame::Failed {
+            reason: reason.to_owned(),
+        }
+    }
+
+    async fn encoded(frame: &NodeFrame) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, frame).await.unwrap();
+        bytes
+    }
+
+    /// `kleyad` refuses a stream of a session that it no longer has.
+    fn no_session() -> Error {
+        Error::ConfigInvalid {
+            reason: "not found on kleyad bus".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_arrives_across_two_waits_is_read_whole() {
+        let sent = encoded(&NodeFrame::finished(3)).await;
+        for cut in 0..=sent.len() {
+            let (mut control, mut node) = session();
+            node.write_all(&sent[..cut]).await.unwrap();
+            let opening = async {
+                tokio::time::sleep(STEP).await;
+                Ok(7)
+            };
+            assert_eq!(control.beside(opening).await.unwrap(), 7);
+            assert_eq!(control.early.is_some(), cut == sent.len());
+            node.write_all(&sent[cut..]).await.unwrap();
+            assert_eq!(control.receive().await.unwrap(), NodeFrame::finished(3));
+            drop(node);
+            let end = control.receive().await.unwrap_err().to_string();
+            assert!(end.contains("before the program did"), "{end}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_is_read_early_is_kept_through_further_waits() {
+        let (mut control, mut node) = session();
+        node.write_all(&encoded(&NodeFrame::StepDone).await)
+            .await
+            .unwrap();
+        // The session has ended too, but the frame before that is still to be received.
+        drop(node);
+        for _ in 0..2 {
+            let opening = async {
+                tokio::time::sleep(STEP).await;
+                Ok(())
+            };
+            control.beside(opening).await.unwrap();
+        }
+        assert_eq!(control.receive().await.unwrap(), NodeFrame::StepDone);
+        assert_eq!(code_for(&control.receive().await.unwrap_err()), 74);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reason_of_the_node_replaces_the_error_that_it_causes() {
+        let broken = || Error::Io(io::ErrorKind::BrokenPipe.into());
+        for error in [broken(), no_session()] {
+            let (mut control, mut node) = session();
+            let failed = encoded(&failed("disk full")).await;
+            let saying = async {
+                tokio::time::sleep(REASON_LIMIT - STEP).await;
+                node.write_all(&failed).await.unwrap();
+            };
+            let work = control.beside(ready(Err::<(), _>(error)));
+            let (done, ()) = tokio::join!(work, saying);
+            assert_eq!(done.unwrap_err().to_string(), "io: disk full");
+        }
+        // The Node is gone, or does not say why in time.
+        let (mut control, node) = session();
+        drop(node);
+        let done = control.beside(ready(Err::<(), _>(no_session()))).await;
+        assert_eq!(code_for(&done.unwrap_err()), 74);
+        let (mut control, _node) = session();
+        let started = Instant::now();
+        let done = control.beside(ready(Err::<(), _>(no_session()))).await;
+        assert_eq!(code_for(&done.unwrap_err()), 2);
+        assert_eq!(started.elapsed(), REASON_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_of_this_host_is_reported_without_a_wait() {
+        let (mut control, _node) = session();
+        let started = Instant::now();
+        let full = io::Error::from(rustix::io::Errno::NOSPC);
+        let done = control.beside(ready(Err::<(), _>(Error::Io(full)))).await;
+        assert!(done.unwrap_err().to_string().contains("space"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // One of a connection is not of this host only.
+        let pipe = Error::Io(rustix::io::Errno::PIPE.into());
+        assert!(!is_of_this_host(&pipe));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_no_longer_reads_has_said_why() {
+        let (mut control, mut node) = session();
+        node.write_all(&encoded(&failed("disk full")).await)
+            .await
+            .unwrap();
+        drop(node);
+        let sent = control.send(&NodeFrame::Drained).await;
+        assert_eq!(sent.unwrap_err().to_string(), "io: disk full");
+        let sent = control.send(&NodeFrame::Drained).await;
+        assert_eq!(code_for(&sent.unwrap_err()), 74);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_status_other_than_0_outweighs_lost_streams() {
+        for (status, code) in [(0, 2), (1, 1), (137, 137)] {
+            let (mut control, mut node) = session();
+            let finished = encoded(&NodeFrame::finished(status)).await;
+            node.write_all(&finished).await.unwrap();
+            let opening = async {
+                tokio::time::sleep(STEP).await;
+                Err::<(), _>(no_session())
+            };
+            let error = control.beside(opening).await.unwrap_err();
+            let end = control.end_without_output(error);
+            assert_eq!(end.map_or_else(|e| code_for(&e), |end| end.status), code);
+        }
+        let (mut control, _node) = session();
+        assert!(control.end_without_output(no_session()).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_ends_drops_the_work_beside_it() {
+        for runs_program in [true, false] {
+            let (stream, node) = UnixStream::pair().unwrap();
+            let mut control = Control::new(stream, "box-1", runs_program);
+            drop(node);
+            let end = control.beside(pending::<Result<()>>()).await.unwrap_err();
+            assert_eq!(code_for(&end), 74);
+            let end = end.to_string();
+            let program = end.contains("the program was then ended");
+            assert_eq!(program, runs_program, "{end}");
+            assert!(end.contains("Node 'box-1' ended before"), "{end}");
+        }
+    }
+}

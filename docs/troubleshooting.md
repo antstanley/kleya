@@ -255,6 +255,12 @@ If this host knows the Node but its machine is gone, `kleya terminate` exits `3`
 
 `kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
 
+### `the connection to Node '...' ended before the program did` (exit `74`)
+
+The session ended without the program's exit status. Most often `kleyad` or `kleya-noded` restarted on the Node, for example during `kleya node update`, or the Node stopped or lost its network. The program was then ended too, and what it had done until then stays. `kleya status` shows whether the Node answers. If it does, read `journalctl -u kleyad -u kleya-noded` there before you start long work again: [a lack of memory](#all-programs-on-a-node-ended-at-once) can be the cause.
+
+`node configure`, `node copy` and `node terminal` say `ended before it answered`. The Node may have carried out the request all the same, so check that before you repeat it.
+
 ### A Node is missing from `kleya list`
 
 `kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.

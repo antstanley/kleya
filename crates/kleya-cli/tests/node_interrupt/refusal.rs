@@ -143,3 +143,85 @@ async fn a_node_that_refuses_settings_a_copy_or_a_terminal_ends_the_command_at_o
     end_everywhere(&user, &download, FIRST..=FIRST + 7, false).await;
     assert_eq!(names(&user.path("files")), Vec::<String>::new());
 }
+
+/// What happens to the streams of a program that has ended before they are open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Streams {
+    Late,
+    Never,
+    /// `kleyad` ends too, so nobody announces them any more.
+    Gone,
+}
+
+impl Fake {
+    /// Serve a program whose end arrives in two parts, before and after its input opens, and
+    /// before its output.
+    async fn serve_early_end(mut self, streams: Streams) {
+        let mut client = self.connect().await;
+        let _start: NodeFrame = read_frame(&mut client.control).await.unwrap();
+        let mut last = Vec::new();
+        write_frame(&mut last, &self.last).await.unwrap();
+        let (first, rest) = last.split_at(last.len() / 2);
+        client.control.write_all(first).await.unwrap();
+        tokio::time::sleep(PAUSE).await;
+        let _input = self.opened(&mut client.bus).await;
+        client.control.write_all(rest).await.unwrap();
+        tokio::time::sleep(PAUSE).await;
+        match streams {
+            Streams::Late => {}
+            Streams::Never => {
+                self.silent.notify_one();
+                return std::future::pending().await;
+            }
+            Streams::Gone => return,
+        }
+        for role in [StreamRole::Output, StreamRole::Stderr] {
+            let mut stream = self.sent_by_node(&mut client.bus, role).await;
+            stream.write_all(b"late\n").await.unwrap();
+        }
+        self.close(client).await;
+    }
+}
+
+#[tokio::test]
+async fn an_end_that_arrives_before_the_streams_is_not_lost() {
+    let user = User::new();
+    let shortage = "memory ran out: the kernel ended 1 process of this session";
+    for (streams, status, code) in [
+        (Streams::Late, 0, 0),
+        (Streams::Late, 3, 77),
+        (Streams::Gone, 0, 74),
+        (Streams::Gone, 3, 77),
+        (Streams::Never, 3, 130),
+    ] {
+        let mut fake = Fake::new(&user, usize::MAX);
+        fake.last = NodeFrame::Finished {
+            status,
+            memory: Some(MemoryShortage {
+                ended: 1,
+                scope: ShortageScope::Machine,
+                limit_bytes: None,
+            }),
+        };
+        let silent = Arc::clone(&fake.silent);
+        let child = user.kleya(EXEC).spawn().unwrap();
+        let serving = tokio::spawn(fake.serve_early_end(streams));
+        if streams == Streams::Never {
+            tokio::time::timeout(LIMIT, silent.notified())
+                .await
+                .unwrap();
+            interrupt(&child);
+        }
+        let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+        let ended = ended.unwrap_or_else(|_| panic!("goes on: {streams:?}"));
+        let ended = ended.unwrap();
+        serving.abort();
+        let _ = serving.await;
+        let said = String::from_utf8(ended.stderr).unwrap();
+        assert_eq!(ended.status.code(), Some(code), "{streams:?}: {said}");
+        assert_eq!(said.matches(shortage).count(), 1, "{streams:?}: {said}");
+        let late = streams == Streams::Late;
+        assert_eq!(ended.stdout == b"late\n", late, "{streams:?}");
+        assert_eq!(said.contains("late\n"), late, "{streams:?}: {said}");
+    }
+}
