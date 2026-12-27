@@ -386,7 +386,12 @@ impl Look {
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty());
         let paths = paths.map(|path| PathBuf::from(OsString::from_vec(path.to_vec())));
-        Ok(paths.collect())
+        // The list comes from the repository, and must not lead out of the workspace.
+        let is_inside = |path: &PathBuf| {
+            let mut parts = path.components();
+            parts.all(|part| matches!(part, Component::Normal(_)))
+        };
+        Ok(paths.filter(is_inside).collect())
     }
 
     /// The command that lists the files with Git, whose data for the workspace is in `worktree`, or

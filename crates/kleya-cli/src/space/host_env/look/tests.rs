@@ -541,3 +541,21 @@ async fn without_the_file_for_uv_a_daemon_is_too_old() {
     assert_eq!(pnpm, Finding::Free);
     assert!(is_doubt(&uv, "config/uv/uv.toml' is missing"), "{uv:?}");
 }
+
+/// Another host can have written the list, which belongs to the repository.
+#[tokio::test]
+async fn a_listed_path_outside_the_workspace_is_not_read() {
+    let host = Host::new();
+    let worktree = host.look.mountpoint.join("repo/.git/worktrees/main");
+    fs::remove_dir_all(&worktree).unwrap();
+    fs::create_dir(host.root.join(".jj")).unwrap();
+    let outside = host.home.join("outside/pnpm-workspace.yaml");
+    put(&outside, "storeDir: /x");
+    let relative = "../../../home/outside/pnpm-workspace.yaml";
+    assert!(host.root.join(relative).is_file());
+    for listed in [outside.to_str().unwrap(), relative] {
+        let answer = format!("printf '{listed}\\0'");
+        script(&host.home.join("bin/jj"), &answer);
+        assert_eq!(host.both().await.0, Finding::Free, "{listed}");
+    }
+}
