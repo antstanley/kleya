@@ -81,12 +81,16 @@ pub fn normalize_worktree_backpointer(
 /// Git writes the first two itself with the first worktree that has relative paths. They are in
 /// every repository from the beginning, so that all hosts have the same format whether or not they
 /// have made a worktree. Git accepts the extension only in format version 1.
-const MANAGED_GIT_CONFIG: [(&str, &str, &str); 5] = [
+///
+/// Git checks files out with the last one's number of processes. Each new file waits until the local
+/// store is synced, and files that wait at the same time share a sync.
+const MANAGED_GIT_CONFIG: [(&str, &str, &str); 6] = [
     ("core", "repositoryformatversion", "1"),
     ("extensions", "relativeWorktrees", "true"),
     ("worktree", "useRelativePaths", "true"),
     ("gc", "auto", "0"),
     ("maintenance", "auto", "false"),
+    ("checkout", "workers", "16"),
 ];
 /// How many of them say what format the repository has. Git does not look for these in included
 /// files.
@@ -364,7 +368,8 @@ mod tests {
     const MANAGED: &str = "[core]\n\trepositoryformatversion = 1\n\
                            [extensions]\n\trelativeWorktrees = true\n\
                            [worktree]\n\tuseRelativePaths = true\n\
-                           [gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n";
+                           [gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n\
+                           [checkout]\n\tworkers = 16\n";
 
     /// What becomes of `existing`, which has to stay as it is from then on.
     fn managed(existing: &str) -> String {
@@ -391,7 +396,8 @@ mod tests {
     fn settings_are_found_in_every_form_that_git_reads() {
         let rest =
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trelativeWorktrees = true\n\
-                    [worktree]\n\tuseRelativePaths = true\n[maintenance]\n\tauto = false\n";
+                    [worktree]\n\tuseRelativePaths = true\n[maintenance]\n\tauto = false\n\
+                    [checkout]\n\tworkers = 16\n";
         for (other, corrected) in [
             ("[GC] AUTO=256\n", "[GC]\n\tauto = 0\n"),
             ("[gc] ; often\n\tauto\n", "[gc] ; often\n\tauto = 0\n"),
@@ -470,7 +476,7 @@ mod tests {
     #[test]
     fn a_setting_counts_only_behind_the_files_that_are_included() {
         let last = "[worktree]\n\tuseRelativePaths = true\n[gc]\n\tauto = 0\n\
-                    [maintenance]\n\tauto = false\n";
+                    [maintenance]\n\tauto = false\n[checkout]\n\tworkers = 16\n";
         for include in [
             "[include]\n\tpath = more\n",
             "[IncludeIf \"gitdir:~/x\"] path = more\n",
@@ -507,7 +513,7 @@ mod tests {
     #[test]
     fn a_format_that_is_not_known_stays() {
         let rest = "[worktree]\n\tuseRelativePaths = true\n[gc]\n\tauto = 0\n\
-                    [maintenance]\n\tauto = false\n";
+                    [maintenance]\n\tauto = false\n[checkout]\n\tworkers = 16\n";
         for other in [
             "[core]\n\trepositoryformatversion = 2\n",
             "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tmine = x\n",

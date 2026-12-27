@@ -88,6 +88,7 @@ If a Node never connects and its programs have `s3://` addresses in your configu
 **`kleya launch --backend NAME` chooses how a compute provider runs a Node.** `kleya-node-aws` has one backend, `ec2`, and launches as before. `kleya list` now shows the backend, size, market, start and end of each Node, so scripts that read its columns have to be adjusted, or use `--json`.
 
 **Update `kleya-node-<provider>` together with `kleya`.** With a provider plugin from before this change, `kleya launch` starts nothing and exits with status 74. The new `kleya-node-aws` refuses a launch by an older `kleya`. Authors of plugins find what to add in the [wire contract](docs/nodes.md#wire-contract).
+**A checkout in a Space uses more processes.** `kleya-spaced` sets `checkout.workers = 16` in the `repo/.git/config` of each host, so `git worktree add` and `git switch` write 16 files at a time once there are at least 100. On a Mac, `git worktree add` of 703 files took 7.9 instead of 22.5 seconds. A value of your own there is replaced. The setting also holds for a worktree of this repository that you make outside the Space.
 
 ## v0.1.0-rc.8
 
