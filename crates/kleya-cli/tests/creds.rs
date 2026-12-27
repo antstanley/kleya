@@ -458,6 +458,15 @@ impl Home {
     async fn answer(&self, args: &[&str], answer: &str) -> (i32, String, String) {
         let mut approve = OnTerminal::start(self.command(args), "");
         approve.wait_for(LIMIT).await;
+        // It has read the files with the values. With 1, the kernel gives a dump to nobody.
+        #[cfg(target_os = "linux")]
+        {
+            let limits = format!("/proc/{}/limits", approve.child.id());
+            let limits = fs::read_to_string(limits).unwrap();
+            let core = limits.lines().find(|it| it.contains("core file size"));
+            let core: Vec<_> = core.unwrap().split_whitespace().skip(4).collect();
+            assert_eq!(core, ["1", "1", "bytes"]);
+        }
         approve.enter(answer);
         approve.end().await
     }
