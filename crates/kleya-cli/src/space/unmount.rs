@@ -156,8 +156,8 @@ fn hint_left_copy(space: &SpaceName, copy: &LocalCopyRecord) {
         copy.path.display()
     ));
     output::hint(format_args!(
-        "save what you need of them, and delete them and the local store with `kleya space \
-         unmount {space} --discard`"
+        "attach the Space as a local copy again to go on with them, or save what you need of them \
+         and delete them and the local store with `kleya space unmount {space} --discard`"
     ));
 }
 
@@ -166,7 +166,7 @@ fn hint_kept(space: &str, kept: Option<&Kept>) {
     let name = SpaceName::new(space).ok();
     let copy = name.and_then(|name| Some((left_copy(&name).ok().flatten()?, name)));
     if let Some((copy, name)) = &copy {
-        // The Space cannot be mounted again before they are gone.
+        // Only a local copy can go on with them.
         return hint_left_copy(name, copy);
     }
     if let Some(kept) = kept {

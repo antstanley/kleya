@@ -14,6 +14,7 @@ mod view;
 
 pub use copy::{Advance, StoreFiles};
 pub use edits::{EditLedger, EditMark, EditState};
+pub(crate) use on_disk::TreeRecord;
 pub use on_disk::{DiskTree, OnDisk};
 pub use pins::ExtentPin;
 pub use stable::{Change, SyncStats};

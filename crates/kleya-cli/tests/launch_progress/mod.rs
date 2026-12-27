@@ -279,7 +279,10 @@ async fn answer_client(
         } else {
             script.lock().unwrap().answer(request)
         };
-        write_frame(&mut stream, &answer).await.unwrap();
+        // `kleya` can end while it still has a request open, for example if its Node refuses it.
+        if write_frame(&mut stream, &answer).await.is_err() {
+            break;
+        }
         let BusResponse::StreamReady { direction, .. } = answer else {
             continue;
         };
