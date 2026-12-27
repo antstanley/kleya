@@ -274,3 +274,42 @@ async fn output_that_has_arrived_is_not_cut_off_by_the_end_of_the_session() {
         assert_eq!(ended.stdout.len(), EARLIER_BYTES, "{end:?}");
     }
 }
+
+impl Fake {
+    /// Take an upload, stop reading it, and never say why.
+    async fn serve_broken_upload(mut self) {
+        let mut client = self.connect().await;
+        let _start: NodeFrame = read_frame(&mut client.control).await.unwrap();
+        let accepted = NodeFrame::File {
+            size: 0,
+            mode: 0o600,
+            offset: 0,
+        };
+        write_frame(&mut client.control, &accepted).await.unwrap();
+        drop(self.opened(&mut client.bus).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.silent.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_ends_the_wait_for_the_reason_of_a_node() {
+    let user = User::new();
+    let fake = Fake::new(&user, usize::MAX);
+    let silent = Arc::clone(&fake.silent);
+    let upload = ["node", "copy", NODE, "large", ":there"];
+    let child = user.kleya(&upload).spawn().unwrap();
+    let serving = tokio::spawn(fake.serve_broken_upload());
+    let wait = tokio::time::timeout(LIMIT, silent.notified()).await;
+    wait.unwrap();
+    interrupt(&child);
+    let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
+    let ended = ended.unwrap().unwrap();
+    serving.abort();
+    let _ = serving.await;
+    let said = String::from_utf8(ended.stderr).unwrap();
+    // Without the interrupt, this is the broken stream and 74.
+    assert_eq!(ended.status.code(), Some(130), "{said}");
+    assert!(said.contains("cancelled: box-1"), "{said}");
+}
