@@ -143,6 +143,8 @@ A name has 1 to 63 lower-case letters, digits and hyphens, and does not begin wi
 - on this host, by a Node of any provider, account and region, by one that you revoked, or by one that you enrolled by hand
 - at the provider, in the account and region of the launch, by a Node that has not ended. Another host can have started it
 
+If a backend of the provider cannot be read, the launch goes on, and stderr says that a Node there can have the name too.
+
 Choose another name. If the Node on this host is gone, [`kleya terminate`](#kleya-terminate) removes its record, and the name is free again. A launch that failed after its Node was started keeps the name, because that Node can still run.
 
 If two launches on one host ask for the same name at the same moment, the first Node gets it. The other is known only by its ID, which stderr says and which `ready:` shows in place of the name. On two hosts, both Nodes get the name, and each host means its own by it.

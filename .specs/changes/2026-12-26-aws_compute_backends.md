@@ -150,13 +150,16 @@ A new section after "Reference AWS provider":
 > |---|---|---|---|
 > | `pending` | `pending` | `PROVISIONING`, `PENDING`, `ACTIVATING` | `PENDING` |
 > | `running` | `running` | `RUNNING` | `RUNNING` |
-> | `stopping` | `shutting-down`, `stopping` | `DEACTIVATING`, `STOPPING`, `DEPROVISIONING` | `SUSPENDING`, `TERMINATING` |
+> | `stopping` | `stopping` | — | `SUSPENDING` |
 > | `stopped` | `stopped` | — | `SUSPENDED` |
+> | `terminating` | `shutting-down` | `DEACTIVATING`, `STOPPING`, `DEPROVISIONING` | `TERMINATING` |
 > | `terminated` | `terminated` | `STOPPED`, `DELETED` | `TERMINATED` |
 >
 > `wait-running` ends at once with `provider` (`config-invalid` on EC2 until B5) and the reason that AWS gives if the state is one from which the Node will not start.
 >
-> **What makes a Node managed.** On EC2 it is the tag. A Fargate task is managed if it runs in the `kleya` cluster of setup and its task definition family begins with `kleya-node-`. The name is in a tag, and also in the container override that `DescribeTasks` returns, because AWS documents that it deletes the tags of a stopped task. A MicroVM cannot carry tags or a name. It is managed if it runs from an image that carries kleya's tags, and nothing but `kleya launch` runs those images. Its name is known only to the host that launched it, from its `HostBinding`; other hosts see the ID.
+> **What proves that a machine is gone.** `kleya terminate` deletes the record of a Node, with its key, if `describe` answers `not-found` with a `scope`. A backend sets it only if STS has named the account, AWS itself was asked and not an endpoint in its place, and AWS has answered that it knows no Node with this ID: `InvalidInstanceID.NotFound` on EC2, a task that `DescribeTasks` reports as `MISSING` in the cluster of setup, or a MicroVM that `GetMicrovm` does not find. A cluster or an image that is missing, a call that was denied and a backend in `unread` prove nothing.
+>
+> **What makes a Node managed.** On EC2 it is the tag. A Fargate task is managed if it runs in the `kleya` cluster of setup and its task definition family begins with `kleya-node-`. The name is in a tag, and also in the container override that `DescribeTasks` returns, because AWS documents that it deletes the tags of a stopped task. A MicroVM cannot carry tags or a name. It is managed if it runs from an image that carries kleya's tags, and nothing but `kleya launch` runs those images. Its name is known only to the host that launched it, from its `HostBinding`; other hosts see the ID. So `kleya launch` finds a MicroVM with the [name that was asked for](../06-launch-and-connect.md#names-of-nodes) only on the host that launched it.
 >
 > **`list`** reads EC2 with the tag filter, Fargate with `ListTasks` for `RUNNING` in the cluster and `DescribeTasks`, and MicroVMs with `ListMicrovms` for each tagged image. It leaves out MicroVMs that are `TERMINATED`, which AWS still returns for half an hour and more. `describe` shows them, with the reason. A backend that was never set up has none. If AWS denies access to a backend, the reply names it in `unread`, `kleya` prints that on stderr, and the rest is listed. Any other failure fails the command, and so does a denial if no backend can be read, so that a missing Node is never taken for a terminated one.
 >
@@ -901,7 +904,9 @@ B2 has applied the parts on `node-provider/v1`, `--backend` and `kleya list`, th
 
 - An exact name or the ID of the provider names a Node, and nothing else does. `list` by name goes through the same check for every backend, and `kleya` refuses an answer that is not managed or has another name.
 - `kleya list` leaves out its [hint on paired Nodes that are missing](2026-12-26-launch_progress.md) if `unread` names a backend.
-- Ctrl-C ends the waits for `describe-provider` and `enrollment-preflight` with exit 130, because nothing was started.
+- `kleya launch` looks for a name that was asked for in the Nodes of all backends, before `describe-provider` and `enrollment-preflight`. A backend in `unread` does not stop the launch, and stderr names it.
+- A Node that shuts down is `terminating` and gives up its name. `not-found` has a `scope` only for the account that AWS has named, also through `ComputeBackend`, and `enrollment-preflight` fails in both modes if AWS names none.
+- Ctrl-C ends the waits for `list`, `describe-provider` and `enrollment-preflight` with exit 130, because nothing was started.
 
 What the later parts have to do:
 

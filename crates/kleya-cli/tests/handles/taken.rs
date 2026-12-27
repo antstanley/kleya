@@ -111,6 +111,8 @@ fn a_provider_that_cannot_list_starts_nothing() {
     for (answer, code) in [
         (refusal("provider", "throttled"), 70),
         (json!({"kind": "ok", "id": 0}), 74),
+        // A plugin from before backends does not say whether it has read them all.
+        (json!({"kind": "nodes", "id": 0, "nodes": []}), 74),
     ] {
         let lab = lab(&[("list", answer), planned()]);
         let shown = lab.run(&dry);

@@ -55,9 +55,7 @@ Size, market and disk are passed on with the launch, and left out if the operato
 
 `ProviderNode` says what a Node is: `backend`, `node_kind`, `instance_type`, `market`, `started_at`, and `expires_at` if the provider will end it by itself. Both times are RFC 3339. `kleya list` prints them. `kleya` stores the `node_kind` of the reply in `HostBinding` and never infers it.
 
-`unread` in the reply to `list` or `find-by-nonce` names each backend to which the provider denied access, with a reason of at most `UNREAD_REASON_CHARS_MAX` (512) characters. `kleya` prints it on stderr. Any other failure fails the command, and so does a provider of which no backend can be read, so that a missing Node is never taken for a terminated one. A name is [not looked up](../../06-launch-and-connect.md#handle-resolution-connect-node-terminate) in a list with `unread`. The reply to `describe` has no `unread`: if the backend that an ID belongs to cannot be read, the plugin answers with an error, or with a `not-found` without `scope`.
-
-The `name` of a `list` request selects the Nodes with exactly that name and is no pattern. `kleya` leaves out every other Node of the answer. `describe` answers `not-found` or `config-invalid` for what is not the ID of a Node.
+`unread` in the reply to `list` or `find-by-nonce` names each backend to which the provider denied access, with a reason of at most `UNREAD_REASON_CHARS_MAX` (512) characters. `kleya` prints it on stderr. Any other failure fails the command, and so does a provider of which no backend can be read, so that a missing Node is never taken for a terminated one. A name is [not looked up](../../06-launch-and-connect.md#handle-resolution-connect-node-terminate) in a list with `unread`, but a launch with a name [goes on](../../06-launch-and-connect.md#names-of-nodes). The reply to `describe` has no `unread`: if the backend that an ID belongs to cannot be read, the plugin answers with an error, or with a `not-found` without `scope`.
 
 ---
 
