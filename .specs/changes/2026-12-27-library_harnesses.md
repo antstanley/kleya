@@ -49,9 +49,17 @@ Becomes:
 
 After the paragraph that begins with "`V` is a variable of the Library":
 
-> Without the credential, Kiro sends the text `${V}` in the header, and OMP the text `V`. Neither holds a secret, and the server refuses the request.
+> Without the credential, Kiro sends the text `${V}` in the header, and OMP the text `V`. Neither text is a secret.
 
-After the paragraph "Launcher":
+In the paragraph "Launcher", current text:
+
+> in the same form for every harness:
+
+Becomes:
+
+> in the same form for every harness, except that OMP gets `/usr/bin/env` before it for a server with literals in `env`:
+
+After that paragraph and its explanation:
 
 > **OMP** resolves each value of `env` and `headers` a second time, after `${…}`: one that begins with `!` runs as a shell command, one that is the exact name of a variable is replaced by its value, and an empty one is left out. The adapter therefore writes these forms:
 >
@@ -61,7 +69,7 @@ After the paragraph "Launcher":
 >
 > **Kiro** gets its own copy of the skills, because only Kiro CLI 3.7.1 and later read `~/.agents/skills/`, and only for its V3 engine is this known. Where it finds a skill in both places, it uses the one in `~/.kiro/skills/`.
 >
-> `kleya library check` names each server that a harness of the Library may leave out by itself: for OMP, one named `exa` or with a host `mcp.exa.ai`, and one named `puppeteer`, `playwright`, `browserbase`, `browser-tools`, `browser-use` or `browser`, because OMP prefers its own tools. Such a server is not refused, since a setting of OMP decides.
+> `kleya library check` names each server that a harness of the Library may leave out by itself: for OMP, servers of Exa and servers that control a browser, which it knows by their name, package or host, because it prefers its own tools. Such a server is not refused, since a setting of OMP decides.
 
 ### `.specs/nodes/specs/06-library.md` → Supported harnesses → Sessions without a terminal (Add)
 
@@ -79,19 +87,15 @@ After the paragraph "Launcher":
 
 Current text:
 
-> | A configuration file does not parse or has duplicate keys (`syntax`), is larger than
-
-Becomes:
-
-> | A configuration file does not parse or has duplicate keys (`syntax`), which for the `mcp.json` of OMP includes a comment and a trailing comma, because OMP then ignores the whole file. It is larger than
-
-Current text:
-
 > or for a harness of the Library `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `GROK_HOME` (`machine`).
 
 Becomes:
 
 > or for a harness of the Library `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIRO_HOME`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE` or `PI_PROFILE` (`machine`).
+
+After the sentence on the `cause` of a conflict:
+
+> A comment or a trailing comma in the `mcp.json` of OMP is also `syntax`, because OMP then ignores the whole file.
 
 ### `.specs/nodes/specs/06-library.md` → Status and drift (Add)
 
@@ -181,7 +185,7 @@ All three follow pull request 107. PRs 1 and 2 belong in one release, so that th
 - [`crates/node-core/src/library/harness/launcher.rs`](../../crates/node-core/src/library/harness/launcher.rs) — `launch` serves `omp` for every server with `env`, also without a credential. The value of a credential for a header is always the whole value (`Bearer …` included), so a bare name is enough.
 - [`crates/node-core/src/library/server.rs`](../../crates/node-core/src/library/server.rs) — `check_harnesses` has the message for `antigravity`. It becomes: "antigravity reads only literal headers and cannot use a credential here. Leave it out with harnesses, or give it a server with a command, which gets the credential in env".
 - `crates/node-daemon/src/library/plan.rs` — `moved` uses the list of variables.
-- [`crates/kleya-cli/src/library/show.rs`](../../crates/kleya-cli/src/library/show.rs) — the notes on servers that OMP leaves out.
+- [`crates/kleya-cli/src/library/show.rs`](../../crates/kleya-cli/src/library/show.rs) — the notes on servers that OMP leaves out. The names and patterns are `BROWSER_MCP_NAMES`, `BROWSER_MCP_PKG_PATTERN`, `BROWSER_MCP_URL_PATTERN` and `isExaMCPServer` in [config.ts][omp-config]. `kleya` copies them, so a later OMP can differ.
 
 ### Check with real harnesses
 
@@ -223,6 +227,7 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 [omp-mcp]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/docs/mcp-config.md
 [omp-resolve]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/config/resolve-config-value.ts
 [omp-helpers]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/discovery/helpers.ts
+[omp-config]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/mcp/config.ts
 [omp-env]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/docs/environment-variables.md
 [omp-approval]: https://github.com/can1357/oh-my-pi/blob/v19.8.14/docs/approval-mode.md
 [kiro-skills]: https://kiro.dev/docs/skills.md
