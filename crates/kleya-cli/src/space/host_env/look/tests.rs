@@ -278,7 +278,10 @@ async fn a_build_script_that_starts_cargo_is_a_reason_to_leave_cargo_alone() {
     host.track("build.rs", r#"println!("cargo:rerun-if-changed=x");"#);
     host.track("src/rebuild.rs", NESTED);
     assert_eq!(host.cargo().await, Finding::Free);
+    // A module of a program that has a command with this name.
     host.track("web/build.rs", NESTED);
+    assert_eq!(host.cargo().await, Finding::Free);
+    put(&host.root.join("web/Cargo.toml"), "");
     let found = host.cargo().await;
     assert!(
         is_doubt(&found, "'web/build.rs' seems to start"),
@@ -296,6 +299,7 @@ async fn a_build_script_that_starts_cargo_is_a_reason_to_leave_cargo_alone() {
 
     // Not tracked, and only above the start directory.
     put(&host.root.join("new/build.rs"), NESTED);
+    put(&host.root.join("new/Cargo.toml"), "");
     assert_eq!(host.cargo().await, Finding::Free);
     host.look.start = host.root.join("new/src");
     fs::create_dir(&host.look.start).unwrap();
@@ -311,10 +315,12 @@ async fn more_build_scripts_than_are_read_are_a_reason_to_leave_cargo_alone() {
     let host = Host::new();
     let add = |number: usize| {
         put(&host.root.join(format!("p{number:04}/build.rs")), "");
+        put(&host.root.join(format!("p{number:04}/Cargo.toml")), "");
     };
     (1..CARGO_SCRIPTS_MAX).for_each(add);
     git(&host.root, &["add", "."]);
     assert_eq!(host.cargo().await, Finding::Free);
+    add(CARGO_SCRIPTS_MAX);
     let last = format!("p{CARGO_SCRIPTS_MAX:04}/build.rs");
     host.track(&last, NESTED);
     assert!(is_doubt(&host.cargo().await, "seems to start another"));

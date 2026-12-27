@@ -60,6 +60,8 @@ const CARGO_SETTINGS: [&str; 2] = [".cargo/config", ".cargo/config.toml"];
 const CARGO_LOCK: &str = "Cargo.lock";
 /// The name that a build script of Cargo has unless `Cargo.toml` says otherwise.
 const CARGO_SCRIPT: &str = "build.rs";
+/// Beside each build script.
+const CARGO_MANIFEST: &str = "Cargo.toml";
 /// Links that lead from one to another before a program, as Linux allows.
 const LINKS_MAX: usize = 40;
 /// Directory with the host files of all Spaces. A project decides what is installed there.
@@ -548,9 +550,11 @@ impl Look {
         let of_project = of_project.map(|file| root.join(file));
         let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
         let others = above.map(|dir| dir.join(CARGO_SCRIPT));
-        // Of these, only one that is there counts for the limit.
-        let others = others.filter(|file| std::fs::symlink_metadata(file).is_ok());
-        let scripts = of_project.chain(others);
+        // Only one that is there counts for the limit. Without a manifest it is a module.
+        let is_there = |file: &Path| std::fs::symlink_metadata(file).is_ok();
+        let is_script =
+            |file: &PathBuf| is_there(file) && is_there(&file.with_file_name(CARGO_MANIFEST));
+        let scripts = of_project.chain(others).filter(is_script);
         let scripts: BTreeSet<PathBuf> = scripts.collect();
         if scripts.len() > CARGO_SCRIPTS_MAX {
             return Finding::Doubt(format!(
