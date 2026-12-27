@@ -108,6 +108,80 @@ async fn a_ref_that_git_has_locked_is_left_for_the_next_look() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contributions_that_cannot_be_applied_are_not_hidden_by_the_shared_data() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xDD);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    let look = || async {
+        Box::pin(b.daemon.daemon().apply_contributions()).await;
+        Box::pin(b.daemon.daemon().publish_shared()).await.unwrap();
+        b.shared().await
+    };
+    Box::pin(b.daemon.daemon().publish_shared()).await.unwrap();
+    assert_eq!(
+        b.shared().await.last_applied_at,
+        None,
+        "one of two is there"
+    );
+    assert_eq!(look().await.last_applied_at, Some(T0));
+
+    let lock = "repo/.git/refs/remotes/space/agent-1/main.lock";
+    b.sh(&format!("mkdir -p $(dirname {lock}); : > {lock}"))
+        .await;
+    a.sh(COMMIT_TWO).await;
+    a.publish("agent-1").await;
+    lab.clock.advance(400);
+    let shared = look().await;
+    assert!(shared.last_error.is_some(), "{shared:?}");
+    assert_eq!(shared.last_applied_at, Some(T0), "{shared:?}");
+
+    b.sh(&format!("rm {lock}")).await;
+    a.sh("git -C repo/.git branch side main").await;
+    a.publish("agent-1").await;
+    let shared = look().await;
+    assert_eq!(shared.last_error, None);
+    assert_eq!(shared.last_applied_at, Some(T0 + 400));
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_without_a_mount_does_not_wait_for_contributions() {
+    let lab = Lab::new(0xDE);
+    let node = Node::new().await;
+    let daemon = lab.start_daemon(&node, false);
+    let mut attach = lab.grant_for(&daemon, Path::new("/"), &["agent-1"]).await;
+    if let SpaceIpcRequest::AttachGrant {
+        mountpoint,
+        headless,
+        ..
+    } = &mut attach
+    {
+        (*mountpoint, *headless) = (None, true);
+    }
+    let attached = ipc_request(daemon.control_socket(), &attach).await;
+    assert_eq!(attached.unwrap(), SpaceIpcResponse::Ok);
+    Box::pin(daemon.daemon().apply_contributions()).await;
+    Box::pin(daemon.daemon().publish_shared()).await.unwrap();
+    let ipc_version = IPC_VERSION_V1;
+    let status = SpaceIpcRequest::Status { ipc_version };
+    let status = ipc_request(daemon.control_socket(), &status).await.unwrap();
+    let SpaceIpcResponse::Status { durability, .. } = status else {
+        panic!("expected a status, got {status:?}");
+    };
+    let shared = durability.unwrap().shared;
+    assert_eq!(shared.scope, SharedPublicationScope::Contribution);
+    assert_eq!(shared.last_applied_at, Some(T0), "{shared:?}");
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_object_holds_up_no_other_commit() {
     if !can_mount() {
         return;
