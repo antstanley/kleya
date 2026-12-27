@@ -12,7 +12,7 @@ use super::{
     quarantine::Unrestored,
     send_remote_space_ipc, utc, AttachHost, AttachOptions, NodeAnswer, Owner,
 };
-use crate::{bindings::BindingStore, output};
+use crate::{bindings::BindingStore, node_session, output};
 use kleya_core::{Error, ParsedConfig, Result};
 use kleya_ipc::HostBinding;
 use space_core::{
@@ -27,7 +27,7 @@ use space_core::{
 use tokio_util::sync::CancellationToken;
 
 /// Workspace of a command that enters a Space on a Node without `--ws`.
-pub(super) const DEFAULT_WORKSPACE: &str = "main";
+pub(crate) const DEFAULT_WORKSPACE: &str = "main";
 /// Workspaces that one message lists. A Node could name any number of them.
 const NAMED_WORKSPACES_MAX: usize = 16;
 
@@ -198,10 +198,18 @@ pub(super) async fn run_attach(
 ) -> Result<i32> {
     let scope = Scope::from_flags(ws, shared_write)?;
     let binding = BindingStore::open_default()?.resolve_trusted(node)?;
-    let attaching = Attaching::new(cfg, space, node, &binding, cancel)?;
     let Some(scope) = scope else {
+        let attaching = Attaching::new(cfg, space, node, &binding, cancel)?;
         return Err(attaching.refuse_without_scope().await);
     };
+    check_can_run_on_node(space)?;
+    // A new Node may never have been reached. Its endpoint has to be known before a grant is signed.
+    let binding = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        binding = Box::pin(node_session::paired(cfg, binding)) => binding?,
+    };
+    let attaching = Attaching::new(cfg, space, node, &binding, cancel)?;
     let found = attaching.ask_status().await?;
     let mut owner = Owner::open(cfg, space)?;
     let options = options(scope);
