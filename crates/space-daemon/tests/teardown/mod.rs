@@ -7,14 +7,14 @@ use super::{
     LEASE_AAD,
 };
 use space_core::{
-    crypto::s3_keys,
+    crypto::{s3_keys, seal_credentials},
     limits::{IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
     model::{
         DurabilityStatus, GrantRole, LeaseMode, MountSupport, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease,
         WorkspaceLeaseState, WorkspaceName,
     },
-    ports::{ObjectStore, PutCondition},
+    ports::{Clock as _, ObjectStore, PutCondition},
 };
 use space_daemon::{ipc::ipc_request, run::RunningDaemon};
 use space_nfs::proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM};
@@ -305,6 +305,35 @@ async fn a_forced_unmount_answers_stale_until_open_files_have_failed() {
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(forced.await.unwrap(), unmounted_clean());
     daemon.wait().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credentials_that_ended_are_wiped_although_nobody_asks_and_the_grant_goes_on() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xB9, &node).await;
+    let now = t.host.now_unix();
+    let packet = serde_json::json!({
+        "generation": 1, "expires": now + 60, "values": { "NPM_TOKEN": "example" },
+    });
+    let packet = serde_json::to_vec(&packet).unwrap();
+    let (keys, id) = (&t.auth.keys, t.auth.config.space_id);
+    let sealed = seal_credentials(keys, &t.auth.root, id, 1, now + 60, &packet).unwrap();
+    let install = SpaceIpcRequest::InstallCreds {
+        ipc_version: IPC_VERSION_V1,
+        sealed,
+        persist_s3: false,
+    };
+    assert_eq!(send(&daemon, &install).await, SpaceIpcResponse::Ok);
+    assert!(daemon.daemon().content().has_active_creds());
+
+    t.host.set(now + 60);
+    t.server.set(now + 60);
+    // The timer of the daemon does it. This test calls nothing that would.
+    let wiped = || async { !daemon.daemon().content().has_active_creds() };
+    wait_until(PATIENCE, wiped).await;
+    assert!(daemon.daemon().has_live_subkeys().await);
+    daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
 }
 

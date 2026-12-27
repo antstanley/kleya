@@ -18,6 +18,7 @@ pub mod limits;
 pub mod model;
 pub mod parsed_config;
 pub mod remote;
+pub mod secrets;
 pub mod sources;
 pub mod util;
 

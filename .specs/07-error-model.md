@@ -24,7 +24,7 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 6 | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `Running` within the wait budget |
 | 8 | `CloudInitFailed` | The Node is not ready, its bootstrap has failed, or it did not become ready within 900 seconds. The text has the Node's reason |
 | 9 | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks required Kleya management ownership |
-| 10 | `UserAborted` | Confirmation or interactive consent declined, or not given in time. Also a request to a Node or a provider plugin that SIGINT ended in a command that [SIGINT handling](02-cli-surface.md#sigint-handling) does not list with `130`, such as `kleya node enroll`, `kleya node update` and `kleya cap enable --node` |
+| 10 | `UserAborted` | Confirmation or interactive consent declined, not given in time, or needed where nobody can be asked. Also a request to a Node or a provider plugin that SIGINT ended in a command that [SIGINT handling](02-cli-surface.md#sigint-handling) does not list with `130`, such as `kleya node enroll`, `kleya node update`, `kleya cap enable --node` and `kleya space creds` |
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
 | 71 | `CapacityUnavailable` | The provider has no capacity for this size, market and place now. Nothing was started |
 | 72 | `QuotaExceeded` | A quota of the account is reached. Nothing was started, and repeating does not help |
