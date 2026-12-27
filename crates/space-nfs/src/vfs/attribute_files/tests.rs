@@ -345,6 +345,41 @@ async fn directories_and_links_with_such_a_name_are_ordinary() {
     }
 }
 
+/// `jj` reads every file in its tables, and fails if one is not in its format.
+#[tokio::test]
+async fn listings_of_a_repository_in_a_workspace_have_no_attribute_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = Mount::new(dir.path());
+    for path in [
+        "ws/main/clone",
+        "ws/main/clone/.git",
+        "ws/main/clone/.jj",
+        "ws/main/x.git",
+    ] {
+        at.mkdir(path);
+    }
+    for (parent, is_hidden) in [
+        ("ws/main/clone/.git", true),
+        ("ws/main/clone/.jj", true),
+        ("ws/main/clone", false),
+        ("ws/main/x.git", false),
+    ] {
+        at.put(&format!("{parent}/._a"), &attributes()).await;
+        at.put(&format!("{parent}/._mine"), b"mine").await;
+        let listed = at.listed(parent);
+        assert!(
+            listed.contains(&"._mine".to_owned()),
+            "{parent}: {listed:?}"
+        );
+        let is_listed = listed.contains(&"._a".to_owned());
+        assert_eq!(is_listed, !is_hidden, "{parent}: {listed:?}");
+        assert!(at.find(&format!("{parent}/._a")).is_some(), "{parent}");
+    }
+    at.remove("ws/main/clone/.jj/._mine").await;
+    at.rmdir("ws/main/clone/.jj").unwrap();
+    assert_eq!(at.find("ws/main/clone/.jj"), None);
+}
+
 /// Git and `jj` take whatever a listing has for a file of theirs.
 #[tokio::test]
 async fn listings_of_the_repository_have_no_attribute_files() {

@@ -17,6 +17,9 @@ use std::collections::BTreeMap;
 /// The part of the Space that only Git and `jj` work in.
 const REPOSITORY: &str = "repo";
 
+/// The directories of repositories anywhere else, such as a clone in a workspace.
+const REPOSITORY_DIRS: [&str; 2] = [".git", ".jj"];
+
 /// The last name in a path.
 pub(super) fn last_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
@@ -71,10 +74,11 @@ impl SpaceVfs {
     ///
     /// Git and `jj` take every file in their directories for one of their own: `git fsck` calls
     /// `refs/heads/._main` a damaged ref, and `jj` fails to read `._` files in its index. Whoever
-    /// asks for the name still finds the file.
+    /// asks for the name still finds the file. The client of macOS does ask before it renames or
+    /// removes one with its file, because it is mounted with `nordirplus`.
     fn hides_attribute_files(rel_path: &str) -> bool {
-        let rest = rel_path.strip_prefix(REPOSITORY);
-        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        let mut parts = rel_path.split('/');
+        parts.next() == Some(REPOSITORY) || parts.any(|part| REPOSITORY_DIRS.contains(&part))
     }
 
     /// Take the entries out that a listing of the directory `dir_ino` leaves out. One of which it
