@@ -11,7 +11,7 @@ use super::{
         delete_all, end_tree, end_worktree, ended_place, finish_leaving, hide, keep_leaving,
         set_dir_aside, set_tree_aside,
     },
-    place::{new_place, with_open_dir, worktree_path, CLOSED_DIR_MODE},
+    place::{new_place, with_open_dir, worktree_path, CLOSED_DIR_MODE, CLOSED_ROOT_MODE},
     record::{boot_id, delete_record, write_record},
 };
 use space_core::{
@@ -260,6 +260,26 @@ impl Recovery<'_> {
     }
 }
 
+/// Close the directories around the trees again. The daemon opens them for each step of its own, and
+/// an earlier one can have ended before it closed them.
+fn close_dirs(disk: &Disk) -> Result<()> {
+    let repository = DiskTree::Repository.path();
+    for (dir, mode) in [
+        (repository.as_str(), CLOSED_DIR_MODE),
+        (QUARANTINE_PATH, CLOSED_DIR_MODE),
+        ("ws", CLOSED_DIR_MODE),
+        ("", CLOSED_ROOT_MODE),
+    ] {
+        match disk.set_dir_mode(dir, mode) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(at("close", dir, &err));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Go on with the copy in `record`. Returns the trees that passes read from now on and where they
 /// are, or `None` if there is no copy any more. `held` are the leases of this host.
 ///
@@ -287,10 +307,13 @@ pub fn recover(
     let recovery = Recovery { vfs, disk, held };
     let boot_id = boot_id()?;
     if record.boot_id == boot_id {
-        return recovery.same_boot().map(Some);
+        let read = recovery.same_boot()?;
+        close_dirs(&recovery.disk)?;
+        return Ok(Some(read));
     }
     info!("the local copy is from before a restart of the host, and is copied in anew");
     recovery.other_boot()?;
+    close_dirs(&recovery.disk)?;
     crash_point();
     let record = LocalCopyRecord {
         boot_id,

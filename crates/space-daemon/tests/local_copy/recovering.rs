@@ -257,3 +257,23 @@ fn a_directory_of_workspaces_that_is_gone_is_made_again() {
     let mode = fs::metadata(left.at("ws")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o555);
 }
+
+/// The daemon opens a directory for each step of its own, and can end before it closes it.
+#[test]
+fn directories_that_were_left_open_are_closed_again() {
+    let left = Left::with(&[LOST_STATE]);
+    left.rename("ws/dev", LOST);
+    let mode = |path: &str| {
+        let found = fs::metadata(left.at(path)).unwrap();
+        found.permissions().mode() & 0o777
+    };
+    let dirs = [("", 0o500), ("ws", 0o555), ("ws/.quarantine", 0o555)];
+    for (dir, closed) in dirs {
+        let open = fs::Permissions::from_mode(closed | 0o200);
+        fs::set_permissions(left.at(dir), open).unwrap();
+    }
+    assert_eq!(left.recover().unwrap(), Some(only(LOST)));
+    for (dir, closed) in dirs {
+        assert_eq!(mode(dir), closed, "'{dir}'");
+    }
+}

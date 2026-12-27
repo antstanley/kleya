@@ -587,10 +587,7 @@ impl LocalCopy {
             disk: &disk,
             tasks,
             progress: &self.progress,
-            stop: &Stop {
-                is_wanted: self.current_stop(),
-                deadline: None,
-            },
+            stop: &self.stop_of(workspace)?,
             clock: &self.clock,
         };
         if let Some(repository) = &repository {
@@ -602,13 +599,32 @@ impl LocalCopy {
             placing.bring_worktree(worktree, workspace)?;
         }
         placing.place(&plan)?;
-        self.use_placed(workspace);
-        Ok(())
+        self.use_placed(workspace)
+    }
+
+    /// What ends the copying in of `workspace`. Fails if it is not wanted any more: whoever gave
+    /// it up may have interrupted what was under way before this.
+    fn stop_of(&self, workspace: &WorkspaceName) -> Result<Stop> {
+        let is_wanted = self.current_stop();
+        // In this order. Whoever does not want it any more says so first, and interrupts then.
+        if self.is_copying(workspace) {
+            return Ok(Stop {
+                is_wanted,
+                deadline: None,
+            });
+        }
+        let text = format!("workspace '{workspace}' is not to be copied in any more");
+        Err(io_error(io::ErrorKind::Interrupted, text))
     }
 
     /// Have passes read a workspace that was just copied in. Flushes wait for the first one.
-    fn use_placed(&self, workspace: &WorkspaceName) {
+    fn use_placed(&self, workspace: &WorkspaceName) -> Result<()> {
         let mut engine = self.engine.blocking_lock();
+        let tree = DiskTree::Workspace(workspace.clone());
+        if self.vfs.disk_trees()?.get(&tree) != Some(&TreeState::Placed) {
+            // Another host has taken it since it was there, and it is somewhere else now.
+            return Ok(());
+        }
         for tree in [DiskTree::Repository, DiskTree::Workspace(workspace.clone())] {
             let place = tree.path();
             engine.trees.insert(tree, place);
@@ -622,6 +638,7 @@ impl LocalCopy {
         }
         // The status says it if this fails.
         let _ = self.run_pass(&mut engine, PassPurpose::Background, None);
+        Ok(())
     }
 
     /// Clean up after the copying in of `workspace` has failed. Returns the workspaces that are
@@ -701,6 +718,7 @@ impl LocalCopy {
         self: &Arc<Self>,
         workspace: &WorkspaceName,
     ) -> Result<Option<String>> {
+        self.check_not_left()?;
         let (turn, _) = self.turn(None).await?;
         self.vfs.store().synced().await?;
         let (name, tree) = (workspace.clone(), DiskTree::Workspace(workspace.clone()));

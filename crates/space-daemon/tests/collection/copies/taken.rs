@@ -234,6 +234,39 @@ async fn edits_made_without_a_daemon_end_in_quarantine_if_another_host_has_the_w
     }
 }
 
+/// The files cannot be read at first. Until they are, the workspace is not given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_that_could_not_be_read_yet_are_not_given_up_with_the_workspace() {
+    let lab = Lab::new(0xca).await;
+    let mut copied = Copied::ready(&lab).await;
+    copied.write_edits();
+    assert_eq!(copied.flush("agent-1").await, SpaceIpcResponse::Ok);
+    copied.kill().await;
+    copied.write("agent-1/late", b"late");
+    let second = copied.file(".quarantine/agent-1@epoch-1");
+    set_mode(&copied.path().join("ws"), 0o755);
+    fs::create_dir_all(&second).unwrap();
+    let other = lab.host().await;
+    other.hold(true).await;
+    copied.host.spawn();
+    let refused = error_of(copied.mount("agent-1").await, SpaceIpcErrorCode::Invalid);
+    assert!(refused.contains("in two places"), "{refused}");
+    copied.find_out().await;
+    assert_eq!(copied.copy().await.state, LocalCopyState::Left);
+    assert_eq!(copied.read("agent-1/late"), b"late");
+
+    fs::remove_dir(&second).unwrap();
+    let refused = copied.mount("agent-1").await;
+    let is_refused = matches!(refused, SpaceIpcResponse::Error { .. });
+    assert!(is_refused, "{refused:?}");
+    let late = files(&[EDITS[0], EDITS[1], ("late", b"late")]);
+    assert_eq!(copied.host.quarantined_files().await, [late]);
+    copied.end(false, false, false).await;
+    assert!(!copied.path().exists());
+    copied.stop().await;
+    other.stop().await;
+}
+
 /// A lease that cannot be checked says nothing against taking edits into the store of this host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passes_go_on_while_the_lease_cannot_be_checked() {
