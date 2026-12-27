@@ -19,6 +19,7 @@ mod on_terminal;
 mod place;
 mod start;
 mod store_move;
+mod unanswered;
 
 use bench::{Bench, Fate, Machine, Out, When, DAY};
 use kleya_ipc::HostBindingState;

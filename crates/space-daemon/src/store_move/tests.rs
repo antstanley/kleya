@@ -99,6 +99,30 @@ async fn a_move_for_which_nobody_asks_is_given_up() {
     assert_eq!(followers(1).give_up_at(), None);
 }
 
+/// An unmount can store edits for minutes before the move gets its turn.
+#[tokio::test(start_paused = true)]
+async fn a_move_that_waits_for_its_turn_is_cancelled_at_once_and_never_works() {
+    let work = begun();
+    let turn = Arc::new(tokio::sync::Semaphore::new(0));
+    let (moves, waits, carried) = (Arc::clone(&work), Arc::clone(&turn), Arc::clone(&work));
+    let task = tokio::spawn(async move {
+        let waiting = async {
+            waits.acquire().await.unwrap().forget();
+            moves.progress.begin_work()
+        };
+        carried.carry_out(waiting).await;
+    });
+    assert!(work.wait().await.is_none());
+    work.progress.stop(Stop::Cancelled);
+    let end = work.wait().await.expect("it waits for its turn");
+    assert_eq!(state_of(&end), StoreMoveState::Cancelled);
+    // The daemon still counts on the end of what waits.
+    assert!(!task.is_finished());
+    turn.add_permits(1);
+    task.await.unwrap();
+    assert!(!work.progress.is_working());
+}
+
 #[tokio::test]
 async fn a_failure_is_the_answer() {
     let work = begun();

@@ -542,7 +542,7 @@ The place goes to stdout, and progress to stderr. `--json` prints `space_name`, 
 | `2` | The Space is mounted, the place of the store is not there, there are two stores, an earlier version of Kleya still uses one of the places, or the new place is not suitable. The old store counts |
 | `3` | This host does not know the Space |
 | `74` | Copying or comparing failed, there is too little room, or another move is under way. The old store counts, unless the message says that both were kept. Repeat the command |
-| `130` | Interrupted. The old store counts, and the copy is deleted |
+| `130` | Interrupted. The old store counts, and the copy is deleted. If `kleya-spaced` does not answer, the command says so after 2 seconds, and the store may still be moved |
 
 One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
 
@@ -993,7 +993,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `77` | `MemoryExhausted` | A program on a Node failed after its session [ran out of memory](nodes.md#memory). stderr has the limit that was reached and the status of the program. Repeat it with fewer parallel jobs or on a larger Node |
-| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C, also while a program ran on the Node, or while `kleya space` waited for `kleya-spaced` or for a key store. What a daemon or Node has begun by then it completes, and stderr says so |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`), or the program of `node exec`, `node harness` or `node apply` failed after its session ran out of memory (`77`).
 

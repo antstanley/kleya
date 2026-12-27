@@ -55,18 +55,26 @@ pub(super) struct Query<'a> {
 
 impl Owner {
     /// Load the Space and its saved access record, and unlock the root key.
-    pub(super) fn open(cfg: &ParsedConfig, name: &str) -> Result<Self> {
-        Self::open_in(spaces_config_dir()?, name, || find_trusted_spaced(cfg))
+    ///
+    /// A key store can wait for its user. An interrupt ends that with [`Error::UserAborted`].
+    pub(super) async fn open(
+        cfg: &ParsedConfig,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let find_worker = || find_trusted_spaced(cfg);
+        Self::open_in(spaces_config_dir()?, name, find_worker, cancel).await
     }
 
-    pub(super) fn open_in(
+    pub(super) async fn open_in(
         spaces_dir: PathBuf,
         name: &str,
         find_worker: impl FnOnce() -> Result<PathBuf>,
+        cancel: &CancellationToken,
     ) -> Result<Self> {
         let config = load_space_config_in(&spaces_dir, name)?;
         let spaced = find_worker()?;
-        let root = unlock_key_envelope_in(&spaces_dir, &config)?;
+        let root = unlock_key_envelope_in(&spaces_dir, &config, cancel).await?;
         let mut owner = Self {
             config,
             root,

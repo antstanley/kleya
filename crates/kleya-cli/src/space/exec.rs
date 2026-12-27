@@ -1,8 +1,8 @@
 //! `kleya space exec`: run a command in a workspace for as long as this host may write to it.
 
 use super::{
-    author, enter, map_space_ipc_error, parse_space_name, parse_ws_name, send_local_space_ipc,
-    sign_commit, start::is_absent,
+    ask_local_space, author, enter, map_space_ipc_error, parse_space_name, parse_ws_name,
+    send_local_space_ipc, sign_commit, start::is_absent,
 };
 use crate::output;
 use kleya_core::{secrets::other_logins, Error, Result};
@@ -26,6 +26,7 @@ use std::{
     process::ExitStatus, time::Duration,
 };
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 const LEASE_POLL: Duration = Duration::from_secs(EXEC_LEASE_POLL_SECONDS);
 const STOP_GRACE: Duration = Duration::from_secs(EXEC_STOP_GRACE_SECONDS);
@@ -64,11 +65,11 @@ impl Lost {
 }
 
 /// The terminal as it was before the command, which cannot restore it itself if it is killed.
-struct Terminal(Termios);
+pub(super) struct Terminal(Termios);
 
 impl Terminal {
     /// `None` without a terminal, or in the background of its shell, which then uses it itself.
-    fn read() -> Option<Self> {
+    pub(super) fn read() -> Option<Self> {
         let stdin = io::stdin();
         let modes = tcgetattr(&stdin).ok()?;
         // A terminal that does not control this session has no foreground.
@@ -76,7 +77,7 @@ impl Terminal {
         (!others).then_some(Self(modes))
     }
 
-    fn restore(&self) {
+    pub(super) fn restore(&self) {
         let stdin = io::stdin();
         // The command may have made another group the foreground, and changing a terminal from the
         // background stops the program that does it.
@@ -97,11 +98,11 @@ impl Terminal {
 /// `is_watched`, this process becomes the command. `own_variables` of this process win over those
 /// of the Space.
 pub(super) async fn run_space_exec(
-    name: &str,
-    ws: &str,
+    (name, ws): (&str, &str),
     own_variables: &[String],
     command: &[String],
     is_watched: bool,
+    cancel: &CancellationToken,
 ) -> Result<i32> {
     let target = Target {
         space: parse_space_name(name)?,
@@ -110,8 +111,13 @@ pub(super) async fn run_space_exec(
     // Credentials of the program pass through this process. The limit that other commands set would
     // also hold for the program, and this ends when it is started.
     hide_memory()?;
-    let command = target.command(own_variables, command).await?;
-    if let Some(lost) = target.lost().await {
+    let command = target.command(own_variables, command, cancel).await?;
+    let lost = tokio::select! {
+        biased;
+        lost = target.lost() => lost,
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+    };
+    if let Some(lost) = lost {
         return Err(target.refusal(lost, "not started"));
     }
     if is_watched {
@@ -154,8 +160,13 @@ async fn stop(child: &mut Child) -> io::Result<()> {
 
 impl Target {
     /// The process for `argv`, with the environment of the workspace and in its directory.
-    async fn command(&self, own: &[String], asked: &[String]) -> Result<Command> {
-        let (mut env, mountpoint) = self.exec_env().await?;
+    async fn command(
+        &self,
+        own: &[String],
+        asked: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<Command> {
+        let (mut env, mountpoint) = self.exec_env(cancel).await?;
         let Some(mountpoint) = mountpoint else {
             return Err(enter::not_mounted(&self.space, &self.workspace));
         };
@@ -211,14 +222,17 @@ impl Target {
     }
 
     /// The variables for a program, and where the Space is mounted, if it is.
-    async fn exec_env(&self) -> Result<(BTreeMap<String, String>, Option<PathBuf>)> {
+    async fn exec_env(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(BTreeMap<String, String>, Option<PathBuf>)> {
         let request = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
             workspace: self.workspace.clone(),
             sign_program: sign_commit::program()?,
         };
         let not_mounted = || enter::not_mounted(&self.space, &self.workspace);
-        let answer = match send_local_space_ipc(self.space.as_str(), &request).await {
+        let answer = match ask_local_space(&self.space, &request, cancel).await {
             // No daemon runs for the Space.
             Err(Error::Io(err)) if is_absent(&err) => return Err(not_mounted()),
             answer => answer?,

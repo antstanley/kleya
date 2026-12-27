@@ -3,7 +3,7 @@
 //! The daemon decides, because it holds the lock of the Space. What is here asks it, and explains
 //! the answer.
 
-use super::{map_space_ipc_error, send_local_space_ipc, start::ask_or_start, utc};
+use super::{ask_local_space, map_space_ipc_error, start::ask_or_start, utc};
 use crate::{
     bus::resolve_runtime_paths,
     config_loader::{self, unusual_file},
@@ -179,11 +179,14 @@ pub(super) async fn compare(
             ..
         } => {
             let places = (store_dir.as_str(), configured_store_dir.as_str());
-            Ok(stop_at_difference(space, setting, places).await)
+            stop_at_difference(space, setting, places, cancel).await
         }
         SpaceIpcResponse::Error { code, reason } => {
             if code == SpaceIpcErrorCode::Invalid && reason.starts_with(OLDER_REASON) {
-                let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+                let status = ask_local_space(space, &STATUS, cancel).await;
+                if matches!(status, Err(Error::UserAborted)) {
+                    return Err(Error::UserAborted);
+                }
                 let has_store = matches!(status, Ok(SpaceIpcResponse::Status { .. }));
                 return goes_on_with_older(space, has_store);
             }
@@ -227,21 +230,31 @@ async fn stop_at_difference(
     space: &SpaceName,
     setting: &Setting,
     places: (&str, &str),
-) -> Compared {
-    let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+    cancel: &CancellationToken,
+) -> Result<Compared> {
+    let status = ask_local_space(space, &STATUS, cancel).await;
+    if matches!(status, Err(Error::UserAborted)) {
+        return Err(Error::UserAborted);
+    }
     let open = status.ok().as_ref().and_then(Open::of);
     let text = difference(space, setting, places, open);
     if open == Some(Open::Mounted) {
         text.lines().for_each(output::hint);
-        return Compared::OnlyRenews;
+        return Ok(Compared::OnlyRenews);
     }
-    Compared::Refused(refuse(text))
+    Ok(Compared::Refused(refuse(text)))
 }
 
 /// Fail unless the Space is still mounted, before a grant that was only to be renewed is sent.
 /// Otherwise the attach would open a store that is not where the setting names it.
-pub(super) async fn check_still_mounted(space: &SpaceName) -> Result<()> {
-    let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+pub(super) async fn check_still_mounted(
+    space: &SpaceName,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let status = ask_local_space(space, &STATUS, cancel).await;
+    if matches!(status, Err(Error::UserAborted)) {
+        return Err(Error::UserAborted);
+    }
     if status.ok().as_ref().and_then(Open::of) == Some(Open::Mounted) {
         return Ok(());
     }

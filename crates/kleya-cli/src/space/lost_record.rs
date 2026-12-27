@@ -4,9 +4,12 @@
 //! rest of a change of the access record is as in [`super::access`].
 
 use super::{
-    access::{confirm, interrupted, Attempt, Change, Command, Nodes, PublishOptions, Recovered},
+    access::{
+        confirm, interrupted, open_owner, Attempt, Change, Command, Nodes, PublishOptions,
+        Recovered,
+    },
     map_space_err,
-    owner::{overtaken, unexpected, Owner, Query},
+    owner::{overtaken, unexpected, Query},
     utc,
 };
 use crate::output;
@@ -124,7 +127,9 @@ pub(super) async fn run_lost_record(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     options.validate()?;
-    let owner = Owner::open(cfg, name)?;
+    let Some(owner) = open_owner(cfg, name, cancel).await? else {
+        return Ok(interrupted());
+    };
     let mut recovery = Recovery {
         command: Command::recovery(cfg, owner, Nodes::load()?),
         name,

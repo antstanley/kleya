@@ -24,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 /// Why a move ends before the new place counts.
@@ -56,12 +57,14 @@ pub(crate) type OnState = Box<dyn Fn(&Progress, StoreMoveState) + Send + Sync>;
 /// How far a move is, for whoever asks meanwhile, and whether it is to go on.
 pub(crate) struct Progress {
     shown: Mutex<Shown>,
+    /// Cancelled by the first [`Self::stop`].
+    was_asked_to_stop: CancellationToken,
     /// Called when a state begins.
     #[cfg(test)]
     pub(crate) on_state: OnState,
 }
 
-fn stopped() -> SpaceError {
+pub(crate) fn stopped() -> SpaceError {
     SpaceError::Io(io::Error::new(
         ErrorKind::Interrupted,
         "the move of the local store was stopped",
@@ -83,6 +86,7 @@ impl Progress {
                 has_switched: false,
                 is_working: false,
             }),
+            was_asked_to_stop: CancellationToken::new(),
             #[cfg(test)]
             on_state: Box::new(|_, _| {}),
         }
@@ -107,6 +111,20 @@ impl Progress {
     /// Ask for an end. The first reason counts. Does nothing once the new place may count.
     pub(crate) fn stop(&self, why: Stop) {
         self.shown().stop.get_or_insert(why);
+        self.was_asked_to_stop.cancel();
+    }
+
+    /// Return once the move is to end while it only waits for its turn. It then never works, and
+    /// nothing was changed. Does not return if a thread works, which notices the stop itself.
+    pub(crate) async fn stopped_before_work(&self) {
+        self.was_asked_to_stop.cancelled().await;
+        let is_idle = {
+            let shown = self.shown();
+            !shown.is_working && !shown.has_switched
+        };
+        if !is_idle {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Why the move has ended early, if it has.

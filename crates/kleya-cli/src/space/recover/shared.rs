@@ -74,7 +74,7 @@ pub(in crate::space) async fn run_recover_shared(
     options: RootOptions,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     for _ in 0..ACCESS_ATTEMPTS_MAX {
         if let Some(code) = repair(&mut owner, name, options, cancel).await? {
             return Ok(code);

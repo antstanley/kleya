@@ -191,7 +191,7 @@ pub(super) async fn run_attach(
         return Err(attaching.refuse_without_scope().await);
     };
     let found = attaching.ask_status().await?;
-    let mut owner = Owner::open(cfg, space)?;
+    let mut owner = Owner::open(cfg, space, cancel).await?;
     let options = options(scope);
     attaching
         .replace_grant(&mut owner, &options, found.ok())
@@ -208,7 +208,7 @@ pub(crate) async fn attach_new_node(
     options: &AttachOptions,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let mut owner = Owner::open(cfg, space)?;
+    let mut owner = Owner::open(cfg, space, cancel).await?;
     let host = AttachHost::Node(binding);
     attach_space(cfg, &mut owner, host, options, cancel)
         .await
@@ -228,7 +228,7 @@ pub(crate) async fn enter_on_node(
 ) -> Result<()> {
     let attaching = Attaching::new(cfg, space, node, binding, cancel)?;
     let found = attaching.ask_status().await?.ok();
-    let mut owner = Owner::open(cfg, space)?;
+    let mut owner = Owner::open(cfg, space, cancel).await?;
     if let Some(found) = &found {
         if attaching.keep_grant(&mut owner, options, found).await? {
             return Ok(());

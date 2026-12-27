@@ -101,7 +101,7 @@ pub(super) async fn run_members(
     json: bool,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     let nodes = Nodes::load()?;
     let query = Query {
         with_members: true,
@@ -232,7 +232,9 @@ pub(super) async fn run_revoke(
     options: PublishOptions,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let owner = Owner::open(cfg, name)?;
+    let Some(owner) = open_owner(cfg, name, cancel).await? else {
+        return Ok(interrupted());
+    };
     let member = target.resolve()?;
     let nodes = Nodes::load()?;
     let question = format!(
@@ -260,13 +262,28 @@ pub(super) async fn run_rotate_keys(
     options: PublishOptions,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let mut command = Command::new(cfg, Owner::open(cfg, name)?, Nodes::load()?, None);
+    let Some(owner) = open_owner(cfg, name, cancel).await? else {
+        return Ok(interrupted());
+    };
+    let mut command = Command::new(cfg, owner, Nodes::load()?, None);
     command.allow_undelivered = options.allow_undelivered;
     let question = format!("change the keys of Space '{name}'?");
     if !confirm(question, options, cancel).await? {
         return Ok(interrupted());
     }
     command.run(cancel).await?.exit_code()
+}
+
+/// [`Owner::open`]. Returns nothing if the operator interrupted.
+pub(super) async fn open_owner(
+    cfg: &ParsedConfig,
+    name: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<Owner>> {
+    match Owner::open(cfg, name, cancel).await {
+        Err(Error::UserAborted) => Ok(None),
+        opened => opened.map(Some),
+    }
 }
 
 /// Get the operator's yes. Returns whether to go on: `false` if the operator interrupted.

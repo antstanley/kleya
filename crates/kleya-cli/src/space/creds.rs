@@ -7,7 +7,6 @@ use crate::{
     bindings::BindingStore,
     clap_args::{SpaceCredsCommand, SpaceCredsSyncArgs},
     creds::{self, SecretInfo, SecretStore},
-    interrupt::block_until_interrupt,
     output,
     session::{
         check_fits, prepare_to_send, AtTerminal, Authorized, Named, Purpose, Receiver, Terms,
@@ -89,12 +88,6 @@ fn paired_node(handle: &str) -> Result<HostBinding> {
     Ok(binding)
 }
 
-/// Unlock the root key. A key store can wait for its user.
-fn open_owner(cfg: &ParsedConfig, space: &str) -> Result<Owner> {
-    let (cfg, space) = (cfg.clone(), space.to_owned());
-    block_until_interrupt(move || Owner::open(&cfg, &space))
-}
-
 async fn run_sync(
     args: &SpaceCredsSyncArgs,
     cfg: &ParsedConfig,
@@ -116,7 +109,7 @@ async fn run_sync(
         },
         _ => Receiver::ThisMachine,
     };
-    let mut owner = open_owner(cfg, name)?;
+    let mut owner = Owner::open(cfg, name, cancel).await?;
     let terms = Terms {
         receiver,
         purpose: Purpose::Space {

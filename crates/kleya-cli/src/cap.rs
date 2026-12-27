@@ -8,6 +8,7 @@ use crate::{
     },
     clap_args::{CapCommand, DaemonCommand},
     envelope::{print_json_list, CapabilityStatus},
+    interrupt::{told_apart, wait_or_cancel},
     node_update::Payload,
     output, update,
 };
@@ -133,7 +134,10 @@ pub async fn run_cap(
     match action {
         CapCommand::List { node, json } => {
             let items = if let Some(handle) = node.as_deref() {
-                list_remote_capabilities(cfg, handle).await?
+                {
+                    let listed = list_remote_capabilities(cfg, handle);
+                    wait_or_cancel(handle, cancel, listed).await?
+                }
             } else {
                 list_local_capabilities(cfg).await?
             };
@@ -166,10 +170,18 @@ pub async fn run_cap(
         } => {
             let cap = CapabilityName::new(capability)?;
             if let Some(handle) = node.as_deref() {
-                disable_remote_capability(cfg, handle, &cap).await?;
+                let disabled = disable_remote_capability(cfg, handle, &cap);
+                let disabled = wait_or_cancel(handle, cancel, disabled).await;
+                if matches!(disabled, Err(Error::NodeWaitCancelled { .. })) {
+                    output::hint(format_args!(
+                        "interrupted; if {handle} has the request, it still disables '{cap}'"
+                    ));
+                }
+                disabled?;
                 output::line(format_args!("disabled capability '{cap}' on {handle}"))?;
             } else {
-                disable_local_capability(&cap, force).await?;
+                let disabled = disable_local_capability(&cap, force, cancel).await;
+                disabled.map_err(|err| told_apart(err, &format!("capability '{cap}'"), cancel))?;
                 output::line(format_args!("disabled capability '{cap}' locally"))?;
             }
             Ok(0)
@@ -495,7 +507,11 @@ async fn remote_change(
     }
 }
 
-async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<()> {
+async fn disable_local_capability(
+    cap: &CapabilityName,
+    force: bool,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let paths = resolve_runtime_paths()?;
     let Some(mut bus) = KleyadBus::connect_existing(&paths).await? else {
         return Ok(());
@@ -505,7 +521,7 @@ async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<(
         if cap.as_str() == "spaces" {
             // A Space that is still mounted has to stay registered.
             let socket = Path::new(&desc.control_socket);
-            crate::space::unmount_at(socket, &desc.instance, force).await?;
+            crate::space::unmount_at(socket, &desc.instance, force, cancel).await?;
         }
         let _ = bus
             .request(&kleya_ipc::BusRequest::UnregisterCapability {

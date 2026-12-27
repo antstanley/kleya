@@ -44,7 +44,7 @@ pub(super) async fn run(action: SpaceArtifactCommand, cancel: &CancellationToken
         SpaceArtifactCommand::Publish { name, file, key } => {
             let key = key.map_or_else(|| name_of(&file), Ok)?;
             validate_new_artifact_key(&key).map_err(map_space_err)?;
-            let artifacts = mounted_space_root(&name).await?.join(ARTIFACTS_DIR);
+            let artifacts = mounted_space_root(&name, cancel).await?.join(ARTIFACTS_DIR);
             let done = format!("published {ARTIFACTS_DIR}/{key}");
             in_thread(cancel, INTERRUPT_LIMIT, done, move |cancel| {
                 publish(&artifacts, &file, &key, cancel)
@@ -52,7 +52,7 @@ pub(super) async fn run(action: SpaceArtifactCommand, cancel: &CancellationToken
             .await
         }
         SpaceArtifactCommand::List { name, json } => {
-            mounted_space_root(&name).await?;
+            mounted_space_root(&name, cancel).await?;
             let files = tokio::select! {
                 files = list(&name) => files?,
                 () = cancel.cancelled() => return Ok(INTERRUPTED),
@@ -62,7 +62,7 @@ pub(super) async fn run(action: SpaceArtifactCommand, cancel: &CancellationToken
         }
         SpaceArtifactCommand::Get { name, key, dest } => {
             validate_artifact_key(&key).map_err(map_space_err)?;
-            let artifacts = mounted_space_root(&name).await?.join(ARTIFACTS_DIR);
+            let artifacts = mounted_space_root(&name, cancel).await?.join(ARTIFACTS_DIR);
             let done = format!("fetched {ARTIFACTS_DIR}/{key} -> {}", dest.display());
             // Nothing has to be removed there, and nobody may ever read from a pipe.
             let limit = if is_stream(&dest) {
