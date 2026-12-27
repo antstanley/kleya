@@ -321,7 +321,7 @@ The `uv` that runs is older than 0.11.22 and does not know a setting that Kleya 
 
 In `kleya space exec`, Cargo from 1.91 on keeps its intermediate files [outside the mount](spaces.md#packages-and-build-files-outside-the-mount). `target/` has only the finished programs.
 
-- **`Blocking waiting for file lock on build directory` that never ends.** A build script starts Cargo for its own workspace, with another `--target-dir`. Both now use one build directory, and each waits for the other. Remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner one, for example with `Command::env_remove`.
+- **A build that stops at `Compiling` and never ends.** A build script starts Cargo for its own workspace. Both now use one build directory, and each waits for the other. `cargo build -vv` then says `Blocking waiting for file lock on build directory`. Stop the build, and remove `CARGO_BUILD_BUILD_DIR` from the environment of the inner Cargo, for example with `Command::env_remove`. `kleya space exec` recognizes most such scripts and [leaves Cargo alone](#pnpm-uv-or-cargo-keeps-its-files-in-the-mount), but not one with another name than `build.rs`, one that leaves it to a crate to start Cargo, or one that was written after the shell was opened.
 - **A script or test finds nothing in `target/debug/deps` or `target/debug/build`,** or no program beside its own. Use `CARGO_BIN_EXE_<name>` in tests, and the paths that `cargo build --message-format json` prints in scripts.
 - **A program in `target/` is new after each `cargo build`,** also if nothing was compiled, because it is copied from the other disk. `make` then repeats what depends on it.
 - **`No such file or directory` during a build** follows an unmount or `scratch clean --host-files` that has deleted the files. Build again.
@@ -331,6 +331,8 @@ To have everything in `target/` again, set `target-dir = "target"` under `[build
 ### `pnpm`, `uv` or `cargo keeps its files in the mount`
 
 `kleya space exec` could not find out whether you or the project have chosen a place for packages or build files, and so changed nothing for this tool. The rest of the line has the reason: a settings file that cannot be read, a `uv` that is too old, or a `uv` in `PATH` that another host or the project can have put there, such as one in an activated `.venv` of the Space.
+
+**`'build.rs' seems to start another Cargo`:** Such a build could wait for ever, so Cargo builds in the mount as before, only slower. If the script removes `CARGO_BUILD_BUILD_DIR` from the environment of the Cargo that it starts, for example with `Command::env_remove`, both work outside the mount.
 
 ## Exit code `75` (`LeaseFenced`) recovery
 
