@@ -79,19 +79,39 @@ impl SourceState {
         }
     }
 
-    /// Places for chunks that nobody waits for. The last one is kept free for a read, unless it is
-    /// the only one.
+    /// Most places for chunks that nobody waits for. The last one is kept free for a read, unless
+    /// it is the only one.
+    fn places_for_prefetch(&self) -> u32 {
+        self.limit.saturating_sub(1).max(1)
+    }
+
+    /// Places for chunks that nobody waits for.
     fn free_for_prefetch(&self) -> u32 {
-        let places = self.limit.saturating_sub(1).max(1);
+        let places = self.places_for_prefetch();
         let free = self.limit.saturating_sub(self.inflight);
         free.min(places.saturating_sub(self.prefetching))
     }
 
+    /// Places for chunks that somebody waits for. After the limit was reduced, more requests for
+    /// prefetch may run than may begin now. They take no more places than these would, or a read
+    /// would wait for several of them to end.
+    fn free_for_reads(&self) -> u32 {
+        assert!(self.prefetching <= self.inflight);
+        let reads = self.inflight - self.prefetching;
+        let prefetching = self.prefetching.min(self.places_for_prefetch());
+        self.limit.saturating_sub(reads + prefetching)
+    }
+
     /// Take a place.
     fn begin(&mut self, is_prefetch: bool) {
+        let free = if is_prefetch {
+            self.free_for_prefetch()
+        } else {
+            self.free_for_reads()
+        };
+        assert!(free > 0);
         self.inflight += 1;
         self.prefetching += u32::from(is_prefetch);
-        assert!(self.inflight <= self.limit);
         assert!(self.prefetching <= self.inflight);
     }
 
@@ -381,7 +401,7 @@ impl Selector {
             let free = if turn.is_prefetch {
                 state.free_for_prefetch()
             } else {
-                state.limit.saturating_sub(state.inflight)
+                state.free_for_reads()
             };
             ahead < usize::try_from(free).unwrap_or(usize::MAX)
         })

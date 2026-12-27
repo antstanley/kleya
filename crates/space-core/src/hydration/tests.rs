@@ -1027,6 +1027,51 @@ fn a_request_that_stops_early_counts_against_its_source() {
     assert_eq!(report(&at, A).failures, 2);
 }
 
+/// `A` after one of `prefetching` requests for prefetch has turned out to be slow and ended, so
+/// that the limit of `places` is halved while the others go on.
+fn halved_during_prefetch(places: u32, prefetching: u32) -> Selector {
+    let mut at = selector(&[A], &[(A, HydrationStrategy::Adaptive, Some(places))]);
+    for _ in 0..prefetching {
+        assert!(at.carry(&A));
+    }
+    at.carried(ms(HYDRATION_ATTEMPT_TIMEOUT_MS), &A, ms(0), 1, None);
+    assert_eq!(report(&at, A).inflight, u64::from(prefetching - 1));
+    at
+}
+
+#[test]
+fn a_read_keeps_its_place_when_the_limit_falls_below_the_prefetch_that_runs() {
+    // Eight places are left, and seven of them are for prefetch.
+    for (still_running, for_reads) in [(6, 2), (7, 1), (8, 1), (9, 1), (14, 1)] {
+        let mut at = halved_during_prefetch(16, still_running + 1);
+        assert_eq!(free_places(&mut at), for_reads, "{still_running}");
+        // No other prefetch begins before enough of them have ended.
+        assert_eq!(at.carry(&A), still_running < 7, "{still_running}");
+    }
+}
+
+#[test]
+fn only_one_place_is_not_kept_for_reads_when_the_limit_falls() {
+    for (still_running, for_reads) in [(0, 1), (1, 0)] {
+        let mut at = halved_during_prefetch(3, still_running + 1);
+        assert_eq!(free_places(&mut at), for_reads, "{still_running}");
+    }
+}
+
+#[test]
+fn a_read_leaves_its_ride_at_once_although_prefetch_fills_the_reduced_limit() {
+    let mut at = halved_during_prefetch(16, 10);
+    let now = ms(HYDRATION_ATTEMPT_TIMEOUT_MS + 1);
+    let mut flight = FlightPlan::new(&mut at, true);
+    flight.ride(now, &mut at, A, ms(1_000));
+    assert_eq!(flight.next(now, &mut at, true), Step::Ask(A));
+    // The place is for one read at a time.
+    let mut other = FlightPlan::new(&mut at, true);
+    assert_eq!(other.next(now, &mut at, true), Step::Wait(None));
+    flight.answered(now, &mut at, A, Answer::Chunk);
+    assert_eq!(other.next(now, &mut at, true), Step::Ask(A));
+}
+
 /// A flight for `A` alone whose chunk comes along with a request sent at 0, and that has asked `A`
 /// itself after the usual delay, without a budget for hedges.
 fn has_left_its_ride(at: &mut Selector) -> FlightPlan {
