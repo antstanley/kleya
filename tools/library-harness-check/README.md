@@ -27,7 +27,7 @@ At the end, the script ends the processes that a harness left in the background.
 
 ## Pinned versions
 
-These were chosen for the last check. Check the digest before you start a program.
+The adapters follow these versions. Check the digest before you start a program.
 
 ### Kiro CLI 3.14.0
 
