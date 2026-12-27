@@ -72,10 +72,10 @@ After that paragraph and its explanation:
 >
 > **Kiro** gets its own copy of the skills, because only Kiro CLI 3.7.1 and later read `~/.agents/skills/`, and only for its V3 engine is this known. Where it finds a skill in both places, it uses the one in `~/.kiro/skills/`. A running session of Kiro picks up a changed `mcp.json` between two turns. It then starts a new server with the environment that the session already has, so without a credential that is delivered later.
 >
-> `kleya library check` names each server that OMP may leave out by itself. Such a server is not refused, since the settings of OMP decide:
+> `kleya library check` names each server that OMP may leave out by itself. It applies the rules to what the adapter writes, because OMP also looks at the arguments of the launcher. Such a server is not refused, since the settings of OMP decide:
 >
 > - servers of Exa and servers that control a browser, which OMP knows by their name, package or host, because it prefers its own tools,
-> - a server whose command has the file name `node_repl`, for the same reason,
+> - a server whose command has the file name `node_repl`, for the same reason, unless it goes through the launcher: OMP looks only at the program that it starts itself,
 > - the second of two servers with the same connection: the same command, arguments, environment and directory, or the same URL and headers.
 
 ### `.specs/nodes/specs/06-library.md` → Supported harnesses → Sessions without a terminal (Add)
@@ -102,7 +102,7 @@ Becomes:
 
 After the sentence on the `cause` of a conflict:
 
-> For an attach, a comment or a trailing comma in the `mcp.json` of OMP is also `syntax`, because OMP then ignores the whole file. One that somebody adds later does not stop `status` or `detach`.
+> For an attach, a comment, a trailing comma or a byte order mark in the `mcp.json` of OMP is also `syntax`, because OMP then ignores the whole file. One that somebody adds later does not stop `status` or `detach`.
 
 ### `.specs/nodes/specs/06-library.md` → Status and drift (Add)
 
@@ -151,7 +151,7 @@ Add:
 ### `.specs/08-testing.md` → Regression coverage (Add)
 
 > - Verify the adapters for `omp` and `kiro` with the snapshots of the other harnesses. For `omp`, resolve each rendered value by its rules, with variables set that have the names of the literals: `public`, `!id`, `it's` and an empty value in `env` arrive as they were written, `PLUGIN_ROOT` of a plugin's server arrives, and an empty literal header is refused. A secret that begins with `!` is never in a place where it would run.
-> - Verify that a comment or a trailing comma in `~/.omp/agent/mcp.json` is the conflict `syntax` for an attach, and that `status` and `detach` still work if it was added later. Verify that each variable that moves a harness's directory conflicts with a Library for that harness only, and that a Library without `harnesses` from the release before is `outdated`, and gets no credentials, until the next `attach`.
+> - Verify that a comment, a trailing comma or a byte order mark in `~/.omp/agent/mcp.json` is the conflict `syntax` for an attach, and that `status` and `detach` still work if it was added later. Verify that each variable that moves a harness's directory conflicts with a Library for that harness only, and that a Library without `harnesses` from the release before is `outdated`, and gets no credentials, until the next `attach`.
 
 ---
 
@@ -196,7 +196,7 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 - [`crates/node-core/src/library/harness/launcher.rs`](../../crates/node-core/src/library/harness/launcher.rs) — for `omp`, a server with literals in `env` always goes through `launch`, also without a credential or a `cwd`. The adapter then puts `/usr/bin/env`, the literals and `/bin/sh` in front of its arguments and writes no `env`. The value of a credential for a header is always the whole value (`Bearer …` included), so a bare name is enough.
 - [`crates/node-core/src/library/server.rs`](../../crates/node-core/src/library/server.rs) — `check_harnesses` has the message for `antigravity`. It becomes: "antigravity reads only literal headers and cannot use a credential here. Leave it out with harnesses, or give it a server with a command, which gets the credential in env". The refusal of an empty literal header for `omp` is new here (PR 1).
 - `crates/node-daemon/src/library/plan.rs` — `moved` uses the list of variables, and `config_record` refuses a file that is not strict JSON if the table asks for it. An empty file stays allowed.
-- [`crates/kleya-cli/src/library/show.rs`](../../crates/kleya-cli/src/library/show.rs) — the notes on servers that OMP leaves out. The names and patterns are `BROWSER_MCP_NAMES`, `BROWSER_MCP_PKG_PATTERN`, `BROWSER_MCP_URL_PATTERN` and `isExaMCPServer` in [config.ts][omp-config], `isSameMCPConnection` in [mcp.ts][omp-connection], and `CODEX_NODE_REPL` in [transforms.ts][omp-transforms]. `kleya` copies them, so a later OMP can differ.
+- `crates/node-core/src/library/harness/omp.rs` — the adapter, and the notes on servers that OMP leaves out, which need the rendered entries. [`show.rs`](../../crates/kleya-cli/src/library/show.rs) in `kleya-cli` adds them to the others. The names and patterns are `BROWSER_MCP_NAMES`, `BROWSER_MCP_PKG_PATTERN`, `BROWSER_MCP_URL_PATTERN` and `isExaMCPServer` in [config.ts][omp-config], `isSameMCPConnection` in [mcp.ts][omp-connection], and `CODEX_NODE_REPL` in [transforms.ts][omp-transforms]. `kleya` copies them, so a later OMP can differ.
 
 ### Check with real harnesses
 
@@ -204,7 +204,7 @@ All three follow pull request 107. PR 2 builds on PR 1. PR 3 changes the check a
 
 | Harness | Without a login | Only with a login |
 |---|---|---|
-| OMP | `omp read mcp://<uri>` starts the configured servers, and `omp read skill://<name>` loads a skill. By its source, neither needs a model | A tool call in `omp -p` |
+| OMP | `omp read mcp://` waits for all configured servers, and `omp read skill://<name>` loads a skill. By its source, neither needs a model | A tool call in `omp -p` |
 | Kiro | `kiro-cli mcp list global` shows that the file is read | Values that servers get, skills, both engines: `kiro-cli chat --no-interactive --require-mcp-startup` with `--v3` and with `--v2` |
 | Antigravity | As today: `agy mcp list` and `agy -p`, which starts the servers | Skills, and a tool call with and without a permission rule |
 
@@ -263,6 +263,8 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 ---
 
 ## Merge plan
+
+The changes to `08-testing.md` and to the Nodes schema are applied to their pages with the pull request for each harness. The other blocks wait for `06-library.md`. That a Library from the release before gets no credentials until the next `attach` can be tested only when `creds sync` exists.
 
 1. Merge [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md) first. It creates `06-library.md`.
 2. Apply each block to its page and set the date of the page to the merge date.

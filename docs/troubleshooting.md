@@ -651,6 +651,7 @@ The message names the file or entry and the rule. The [Library Guide](library.md
 - **`is writable by its group or by others`:** Git and some archives create such files with a permissive `umask`. Run `chmod -R go-w <directory>`.
 - **`the Library is in the Space that is mounted at …`:** Copy the Library to a directory outside the Space, for example `~/.config/kleya/libraries/<name>`.
 - **`fetches a program without an exact version`:** Name an exact version in `args`, or set `floating = true` for this server.
+- **`omp leaves out the header …, because it is empty`:** Give the header a value, or give the server a `harnesses` list without `omp`.
 - **`antigravity reads only literal headers`:** Give the server a `harnesses` list without `antigravity`.
 
 ## `kleya library attach` or `detach` is refused (exit `2`)
@@ -659,10 +660,13 @@ Nothing was changed on that Node. Each `conflict` row names the item and the rea
 
 - **`exists already and was not written by Kleya`:** You or a harness have a skill or server of this name. Rename or remove it on the Node, or rename it in the Library. `--force` never replaces it.
 - **`cannot be parsed or has duplicate keys`:** Repair the file. The harness probably cannot read it either.
+- **`cannot be parsed` for `~/.omp/agent/mcp.json`:** This file must be plain JSON, also if it looks right to you: OMP ignores all of it for a comment, a trailing comma or a byte order mark. Remove them.
 - **`has mixed line endings or scattered dotted keys`:** Kleya could not write this TOML file back unchanged. Use one kind of line ending, and put dotted keys of one table next to each other.
 - **`leads through a symlink or is no regular file`:** Replace the link by a real directory or file.
 - **`exists beside another configuration file of the harness`:** Keep only one of `opencode.json` and `opencode.jsonc`.
 - **`is set by the machine settings of the Node`:** Remove the file or variable from the document of `kleya node configure`.
+
+If the reason is `the index is not valid at column …`, the `kleya-noded` of the Node is older than your `kleya` and does not know a harness of the Library. [Update the Node](nodes.md#updating-revoking-and-terminating-nodes), or write a `harnesses` list without the new names into the Library.
 
 `modified` and `missing` rows are items of Kleya that somebody has changed on the Node. Save what you need, and repeat the command with `--force`.
 

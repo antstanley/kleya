@@ -342,7 +342,7 @@ fn plugins_get_the_data_directories_that_their_servers_start_in() {
 }
 
 /// The entries that OMP reads for `servers`.
-fn for_omp(servers: Value) -> BTreeMap<String, Value> {
+fn for_omp(servers: &Value) -> BTreeMap<String, Value> {
     let manifest = serde_json::json!({
         "version": 1, "name": "team", "harnesses": ["omp"], "mcp": servers,
     });
@@ -410,7 +410,7 @@ fn omp_sends_each_header_as_it_was_written() {
     let mut variables: Vec<_> = literals.iter().map(|name| (*name, "stolen")).collect();
     variables.retain(|(name, _)| !matches!(*name, "a-b" | "1a" | "a b" | "it's" | "''" | "\u{e4}"));
     for literal in literals {
-        let entry = for_omp(serde_json::json!({
+        let entry = for_omp(&serde_json::json!({
             "a": { "url": "https://a", "headers": { "X-A": literal } },
         }));
         let written = entry["a"]["headers"]["X-A"].as_str().unwrap();
@@ -423,7 +423,7 @@ fn omp_sends_each_header_as_it_was_written() {
 
 #[test]
 fn omp_never_runs_a_secret() {
-    let entry = for_omp(serde_json::json!({
+    let entry = for_omp(&serde_json::json!({
         "a": {
             "url": "https://a",
             "headers": { "X-Key": credential("a") },
@@ -453,7 +453,7 @@ fn omp_passes_literals_of_env_on_unchanged() {
     let value = |name: &str| format!("\"$(printenv {name} || echo unset)\"");
     let values = ["A", "B", "C", "D", "T"].map(value).join(" ");
     let print = format!("printf '%s|' {values} \"$@\"");
-    let entry = for_omp(serde_json::json!({
+    let entry = for_omp(&serde_json::json!({
         "a": {
             "command": "sh",
             "args": ["-c", print, "sh", "x=y", ""],
@@ -526,7 +526,7 @@ fn only_the_variables_of_a_harness_move_its_directory() {
 }
 
 /// The notes on a Library with these servers, as `<server>: <reason>`.
-fn notes_on(servers: Value, harnesses: Value) -> Vec<String> {
+fn notes_on(servers: &Value, harnesses: &Value) -> Vec<String> {
     let manifest = serde_json::json!({
         "version": 1, "name": "team", "harnesses": harnesses, "mcp": servers,
     });
@@ -581,10 +581,10 @@ fn servers_that_omp_leaves_out_are_named() {
             "JavaScript",
         ),
     ] {
-        let notes = notes_on(server.clone(), omp.clone());
+        let notes = notes_on(&server, &omp);
         assert_eq!(notes.len(), 1, "{server}");
         assert!(notes[0].contains(reason), "{notes:?}");
-        assert_eq!(notes_on(server, serde_json::json!(["codex"])), [""; 0]);
+        assert_eq!(notes_on(&server, &serde_json::json!(["codex"])), [""; 0]);
     }
     for server in [
         serde_json::json!({ "exact": { "command": "exa" } }),
@@ -594,7 +594,7 @@ fn servers_that_omp_leaves_out_are_named() {
         // OMP sees only the launcher.
         serde_json::json!({ "a": { "command": "node_repl", "cwd": "work" } }),
     ] {
-        assert_eq!(notes_on(server.clone(), omp.clone()), [""; 0], "{server}");
+        assert_eq!(notes_on(&server, &omp), [""; 0], "{server}");
     }
 }
 
@@ -602,7 +602,7 @@ fn servers_that_omp_leaves_out_are_named() {
 fn servers_that_omp_takes_for_one_are_named() {
     let omp = serde_json::json!(["omp"]);
     let count = |one: Value, other: Value| {
-        let notes = notes_on(serde_json::json!({ "a": one, "b": other }), omp.clone());
+        let notes = notes_on(&serde_json::json!({ "a": one, "b": other }), &omp);
         assert!(notes
             .iter()
             .all(|note| note.starts_with("server b:") && note.contains("'a'")));
@@ -628,5 +628,5 @@ fn servers_that_omp_takes_for_one_are_named() {
     let secret = serde_json::json!({ "url": "https://a", "bearer": credential("a") });
     assert_eq!(count(secret.clone(), secret), 0);
     let three = serde_json::json!({ "a": http, "b": http, "c": http });
-    assert_eq!(notes_on(three, omp).len(), 2);
+    assert_eq!(notes_on(&three, &omp).len(), 2);
 }

@@ -346,7 +346,7 @@
         { "type": "object", "additionalProperties": false, "required": ["id", "kind", "code", "message"], "properties": { "id": { "type": "integer", "minimum": 1 }, "kind": { "const": "error" }, "code": { "enum": ["config-invalid", "not-found", "timeout", "unmanaged", "provider", "cancelled", "capacity", "quota"] }, "message": { "type": "string", "minLength": 1 } } }
       ]
     },
-    "HarnessId": {"enum": ["claude-code", "codex", "opencode", "grok", "antigravity"]},
+    "HarnessId": {"enum": ["claude-code", "codex", "opencode", "grok", "antigravity", "omp"]},
     "SkillName": {"type": "string", "maxLength": 64, "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
     "LibraryServerName": {"type": "string", "maxLength": 32, "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", "not": {"const": "kleya-library"}},
     "LibraryLabel": {"description": "Key of a skill or plugin entry.", "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
