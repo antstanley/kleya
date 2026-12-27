@@ -226,7 +226,8 @@ async fn the_git_config_of_a_host_keeps_the_managed_settings() {
     }
     let lab = Lab::new(0xDF);
     let a = lab.host().await;
-    let managed = "core.bare=true\ncore.filemode=true\ncore.repositoryformatversion=1\n\
+    let managed =
+        "checkout.workers=16\ncore.bare=true\ncore.filemode=true\ncore.repositoryformatversion=1\n\
                    extensions.relativeworktrees=true\ngc.auto=0\nmaintenance.auto=false\n\
                    worktree.userelativepaths=true";
     a.prints(CONFIG, managed).await;
@@ -235,7 +236,7 @@ async fn the_git_config_of_a_host_keeps_the_managed_settings() {
     let old = "cd repo/.git; git config user.name Zoe; git config gc.auto 6700
                git config worktree.useRelativePaths false; chmod 600 config
                git config --unset maintenance.auto; git config --unset extensions.relativeWorktrees
-               git config core.repositoryformatversion 0";
+               git config core.repositoryformatversion 0; git config checkout.workers 1";
     a.sh(old).await;
     let changed = a.sh(CONFIG).await;
     a.sh(": > repo/.git/config.lock").await;

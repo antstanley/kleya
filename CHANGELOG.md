@@ -89,6 +89,8 @@ Reading a small file over a slow connection no longer takes seconds while other 
 
 If a Node never connects and its programs have `s3://` addresses in your configuration, `kleya launch` says that the role of the Node may not be allowed to read them. A command that was declined or interrupted names `--yes` only if it has that option.
 
+**A checkout in a Space uses more processes.** `kleya-spaced` sets `checkout.workers = 16` in the `repo/.git/config` of each host, so `git worktree add` and `git switch` write 16 files at a time once there are at least 100. On a Mac, `git worktree add` of 703 files took 7.9 instead of 22.5 seconds. A value of your own there is replaced. The setting also holds for a worktree of this repository that you make outside the Space.
+
 ## v0.1.0-rc.8
 
 **`kleya update` now updates every Kleya binary you have installed.** It looked for `kleyad`, `kleya-noded` and `kleya-spaced` under archive names that releases do not use, left them unchanged and reported success. It now finds them, compares each by its own version, and replaces them even if `kleya` itself is current. All new binaries are verified and tried before the first is replaced, `kleya` last. A release that lacks an installed binary is refused with exit status 74, and nothing is replaced. **A `kleya` from an earlier release cannot find these archives, so run `kleya update` a second time after updating from it.**
