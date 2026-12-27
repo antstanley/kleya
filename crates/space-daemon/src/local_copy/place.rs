@@ -279,7 +279,8 @@ impl Placing<'_> {
         Ok(())
     }
 
-    pub(super) fn clear_new(&self) -> Result<()> {
+    /// Delete what an earlier try, or this one, has left before it got its name.
+    pub fn clear_new(&self) -> Result<()> {
         delete_all(self.disk, &format!("{OWN_DIR}/new"))
     }
 

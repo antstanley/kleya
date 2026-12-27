@@ -9,6 +9,7 @@ use space_core::{
 use space_daemon::local_copy::{
     disk::Disk,
     end::{end_tree, end_worktree},
+    objects::missing_objects,
     pass::{self, PassContext, Report, Stop},
     place::{Placing, Progress, TreePlan},
     reading::{process_clock, Clock, Paces},
@@ -143,6 +144,23 @@ impl Copy {
         placing.place(&plan)?;
         self.trees.insert(tree.clone(), tree.path());
         Ok(())
+    }
+
+    /// Write the objects that only the store has, and give them their names.
+    pub fn bring_objects(&self) -> Result<()> {
+        let plan = missing_objects(&self.vfs, 1_760_000_000_000_000_000)?;
+        let (disk, progress) = (self.disk(), Progress::default());
+        let placing = Placing {
+            vfs: &self.vfs,
+            disk: &disk,
+            tasks: self.runtime.handle(),
+            progress: &progress,
+            stop: &self.stop,
+            clock: &self.clock,
+        };
+        placing.write_objects(&plan)?;
+        placing.show_objects(&plan)?;
+        placing.clear_new()
     }
 
     pub fn try_pass(&mut self, purpose: PassPurpose) -> Result<(Report, PassOrder)> {

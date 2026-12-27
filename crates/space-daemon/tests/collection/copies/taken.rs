@@ -307,11 +307,18 @@ async fn commits_and_the_index_of_a_lost_workspace_are_in_quarantine() {
     assert_eq!(copied.git("repo", &["rev-parse", "agent-1"]), head);
     copied.git("repo", &["fsck", "--strict"]);
     let vfs = copied.host.daemon().daemon().vfs().await.unwrap();
-    for object in [head, staged] {
+    for object in [&head, &staged] {
         let (dir, name) = object.split_at(2);
         let path = format!("repo/.git/objects/{dir}/{name}");
         assert!(vfs.lookup_rel_path(&path).unwrap().is_some(), "no {path}");
     }
+    // Git says that the branch still has the commit, so the quarantine can go.
+    let listed = copied.host.listed().await;
+    assert_eq!(
+        copied.host.delete_listed(&listed).await,
+        SpaceIpcResponse::Ok
+    );
+    assert_eq!(copied.git("repo", &["rev-parse", "agent-1"]), head);
     copied.end(false, false, false).await;
     assert!(!copied.path().exists());
     copied.stop().await;

@@ -232,15 +232,6 @@ impl Applier {
         }
     }
 
-    /// Have Git see the refs of other hosts that the store has. Returns those whose commits were
-    /// deleted here.
-    pub(crate) async fn bring_refs(&self) -> Result<BTreeSet<RefName>> {
-        match &self.copy {
-            Some(copy) => copy.bring_refs(&self.tools).await,
-            None => Ok(BTreeSet::new()),
-        }
-    }
-
     /// Say that the store has more objects than before.
     pub(crate) fn expect_objects(&self) {
         if let Some(copy) = &self.copy {

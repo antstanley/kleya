@@ -150,6 +150,59 @@ async fn commits_and_staged_files_of_a_copy_reach_the_bucket() {
     copied.stop().await;
 }
 
+/// Its branches and commits have to be here first, and nobody else waits for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_whose_commits_are_out_of_reach_holds_up_no_other() {
+    let lab = Lab::new(0x77).await;
+    let first = Copied::ready(&lab).await;
+    first.add_worktree();
+    first.write_edits();
+    // An object that is too large for the snapshot itself.
+    first.write("agent-1/large", &content(7));
+    first.git("ws/agent-1", &["add", "."]);
+    first.git("ws/agent-1", &["commit", "-qm", "one"]);
+    let head = first.git("ws/agent-1", &["rev-parse", "HEAD"]);
+    assert_eq!(first.flush("agent-1").await, SpaceIpcResponse::Ok);
+    first.end(false, false, false).await;
+
+    // Another host has none of it in its cache.
+    let copied = Copied::idle(&lab, &["agent-1", "agent-2"]).await;
+    copied.host.line.before_each(|request| async move {
+        if request.key.contains("packlets/") {
+            return Act::Fail;
+        }
+        Act::Go
+    });
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    assert_eq!(copied.mount("agent-2").await, SpaceIpcResponse::Ok);
+    while copied.copy().await.copying.contains(&name("agent-2")) {
+        copied.tend().await;
+    }
+    let status = copied.copy().await;
+    assert_eq!(status.state, LocalCopyState::Ready, "{status:?}");
+    assert_eq!(
+        status.copying,
+        BTreeSet::from([name("agent-1")]),
+        "{status:?}"
+    );
+    assert!(status.last_error.is_some(), "{status:?}");
+    assert!(!copied.file("agent-1").exists());
+    copied.write("agent-2/mine", b"mine");
+    assert_eq!(copied.flush("agent-2").await, SpaceIpcResponse::Ok);
+    // It waits before it is tried again, and passes run meanwhile.
+    assert!(copied.tend().await > Duration::ZERO);
+
+    copied.host.line.clear();
+    Box::pin(copied.host.daemon().daemon().apply_contributions()).await;
+    copied.copy_in().await;
+    assert_eq!(copied.copy().await.last_error, None);
+    assert_eq!(copied.git("ws/agent-1", &["rev-parse", "HEAD"]), head);
+    assert_eq!(copied.git("ws/agent-1", &["status", "--porcelain"]), "");
+    assert_eq!(fs::read(copied.file("agent-2/mine")).unwrap(), b"mine");
+    copied.stop().await;
+    first.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_needs_a_grant_that_is_limited_to_what_the_host_holds() {
     let lab = Lab::new(0x75).await;

@@ -177,7 +177,8 @@ async fn commits_of_a_mount_and_a_copy_show_on_the_other() {
 
     b.sh(
         "git -C repo/.git worktree add -q -b mine \"$PWD/ws/agent-2\" space/agent-1/main
-          cd ws/agent-2; echo mine > mine.txt; git add mine.txt; git commit -qm mine",
+          cd ws/agent-2; echo mine > mine.txt; git add mine.txt; git commit -qm mine
+          git -C ../../repo/.git repack -adq",
     )
     .await;
     let second = b.sh("git -C ws/agent-2 rev-parse HEAD").await;

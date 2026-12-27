@@ -353,7 +353,7 @@ impl Applier {
         local: BTreeSet<String>,
         foreign: &BTreeSet<String>,
     ) -> Result<Operations> {
-        if local.union(foreign).count() > JJ_HEADS_MAX {
+        if !has_room(&local, foreign) {
             return Ok(Operations::Aside(format!(
                 "the jj operations of '{workspace}' from its last host are not used, because this \
                  host has others, and there would be more than {JJ_HEADS_MAX}"
@@ -429,6 +429,11 @@ impl Applier {
         }
         Ok(Ok(true))
     }
+}
+
+/// Whether the operations of both can be the current ones beside each other.
+fn has_room(local: &BTreeSet<String>, foreign: &BTreeSet<String>) -> bool {
+    local.union(foreign).count() <= JJ_HEADS_MAX
 }
 
 /// Have the store know the branches of a repository on the disk.
@@ -857,4 +862,28 @@ fn take_artifacts(
         }
     }
     Ok(conflicts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operations_of_two_hosts_have_room_up_to_the_limit() {
+        let heads = |first: usize, count: usize| -> BTreeSet<String> {
+            (first..first + count)
+                .map(|head| head.to_string())
+                .collect()
+        };
+        let local = heads(0, 2);
+        for (foreign, has) in [
+            (heads(2, JJ_HEADS_MAX - 3), true),
+            (heads(2, JJ_HEADS_MAX - 2), true),
+            (heads(2, JJ_HEADS_MAX - 1), false),
+            // One that both have counts once.
+            (heads(1, JJ_HEADS_MAX - 1), true),
+        ] {
+            assert_eq!(has_room(&local, &foreign), has, "{}", foreign.len());
+        }
+    }
 }

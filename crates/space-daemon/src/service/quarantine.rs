@@ -549,8 +549,6 @@ impl SpaceDaemon {
         }
         crash_point();
         info!(quarantine = %id, "deleted a quarantine");
-        // The disk of a local copy still shows its refs.
-        self.contributions.wanted.notify_one();
         Ok(SpaceIpcResponse::Ok)
     }
 }
