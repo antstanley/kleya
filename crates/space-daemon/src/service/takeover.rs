@@ -24,7 +24,7 @@ use space_core::{
     ports::ObjectStore,
     Result, SpaceError,
 };
-use space_nfs::{crash_point, storage::EditMark, Staged};
+use space_nfs::{crash_point, storage::EditMark, DiskTree, Staged};
 use std::{collections::BTreeSet, sync::Arc};
 use tracing::{info, warn};
 
@@ -127,13 +127,32 @@ impl SpaceDaemon {
 
     async fn leave_workspace(&self, workspace: &WorkspaceName) -> Result<()> {
         // A flush in the background may have found it before.
-        let _turn = self.flushes.turn(workspace).await;
+        let mut turn = self.flushes.turn(workspace).await;
         if self.lock_attached().await?.active_lease(workspace).is_err() {
             return Ok(());
         }
+        if self.has_late_edits(workspace).await? {
+            // The flush meets the lease of the other host, and fences the workspace.
+            let flush = Box::pin(self.flush_by_turn(&mut turn.progress, workspace));
+            return flush.await.map(drop);
+        }
         self.keep_before_leaving(workspace).await?;
         info!(%workspace, "another host has taken the workspace, which had no edits here");
-        self.lock_attached().await?.forget_workspace(workspace)
+        self.lock_attached().await?.forget_workspace(workspace)?;
+        self.end_given_up(workspace).await;
+        Ok(())
+    }
+
+    /// Take the files of a local copy away from programs, whose last edits may be among them.
+    /// Returns whether there are edits now that the bucket lacks.
+    async fn has_late_edits(&self, workspace: &WorkspaceName) -> Result<bool> {
+        let epoch = {
+            let attached = self.lock_attached().await?;
+            attached.active_lease(workspace)?.held.lease().epoch
+        };
+        self.take_from_copy(workspace, epoch).await?;
+        let attached = self.lock_attached().await?;
+        Ok(attached.local.store().edits()?.is_unflushed(workspace))
     }
 
     /// Show the trees of new holders that could not be loaded before.
@@ -258,6 +277,10 @@ impl SpaceDaemon {
         }
         attached.leave_to(workspace, winning_epoch)?;
         crash_point();
+        drop(attached);
+        // What the store has noted of the files goes once the tree of the other host is shown.
+        self.end_given_up(workspace).await;
+        let mut attached = self.lock_attached().await?;
         self.adopt_winner(&mut attached, workspace).await;
         self.publish_peer_presence(&mut attached).await;
         info!(%workspace, "another host has taken the workspace, which had no edits here");
@@ -270,16 +293,21 @@ impl SpaceDaemon {
     /// It needs no turn, so a long flush does not hold it up. Returns `false` if the workspace is
     /// no longer held by the lease that was taken.
     async fn make_read_only(&self, workspace: &WorkspaceName, winning_epoch: u64) -> Result<bool> {
-        let mounted_at = {
+        let (mounted_at, is_superseded, epoch) = {
             let attached = self.lock_attached().await?;
             if !attached.is_taken_by(workspace, winning_epoch) {
                 return Ok(false);
             }
-            if attached.active_lease(workspace)?.is_superseded {
-                return Ok(true);
-            }
-            attached.mounted_at()
+            let active = attached.active_lease(workspace)?;
+            let epoch = active.held.lease().epoch;
+            (attached.mounted_at(), active.is_superseded, epoch)
         };
+        // Also if this was known before: a daemon that has just begun finds that out first.
+        self.take_from_copy(workspace, epoch).await?;
+        if is_superseded {
+            self.lock_attached().await?.vfs.fence_workspace(workspace);
+            return Ok(true);
+        }
         // A paused workspace was written back before, and accepts nothing now.
         if !self.leases.is_paused(workspace) {
             self.leases.let_write_back(workspace);
@@ -362,6 +390,8 @@ impl SpaceDaemon {
         crash_point();
         progress.forget();
         self.publish_peer_presence(&mut attached).await;
+        drop(attached);
+        self.end_worktree_of(workspace).await;
         Err(SpaceError::LeaseFenced {
             workspace: workspace.to_string(),
             local_epoch: record.fenced_epoch,
@@ -407,6 +437,11 @@ impl SpaceDaemon {
     /// Show the tree of the host that has taken `workspace`, read-only, if that failed before. A
     /// failure is kept in the status, and the next attach tries again.
     async fn adopt_winner(&self, attached: &mut AttachedSpace, workspace: &WorkspaceName) {
+        match attached.still_ends(workspace) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(err) => return warn!(%workspace, error = %err, "{}", NOT_SHOWN),
+        }
         let manager = attached.lease_manager(&attached.subkeys);
         let tree = match manager.fetch(workspace).await {
             Ok(Some(winning)) => {
@@ -446,6 +481,14 @@ impl AttachedSpace {
     fn is_taken_by(&self, workspace: &WorkspaceName, winning_epoch: u64) -> bool {
         let active = self.leases.get(workspace);
         active.is_some_and(|active| active.held.lease().epoch < winning_epoch)
+    }
+
+    /// Whether a local copy has files of `workspace` that the store notes in the tree there. If
+    /// that of the other host took its place, nothing would say any more which are stored.
+    fn still_ends(&self, workspace: &WorkspaceName) -> Result<bool> {
+        let tree = DiskTree::Workspace(workspace.clone());
+        let is_noted = self.vfs.disk_trees()?.contains_key(&tree);
+        Ok(is_noted && self.vfs.quarantined_at(&tree)?.is_none())
     }
 
     fn note_unsettled(&mut self, workspace: &WorkspaceName, err: &SpaceError) {

@@ -12,6 +12,7 @@ use super::{
     place::{check_room, Placing, Progress, TreePlan},
     reading::{process_clock, Clock, Paces},
     record::delete_record,
+    recover::place_of,
 };
 use space_core::{
     limits::{COPY_ERROR_CHARS_MAX, COPY_PASS_GAP_MIN_SECONDS},
@@ -40,6 +41,9 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+mod left;
+mod taken;
+
 /// What passes need from one to the next. Whoever has it has the turn.
 struct Engine {
     /// Trees that programs may work in, and where they are.
@@ -48,8 +52,6 @@ struct Engine {
     gate: FlushGate,
     /// When files were settled last.
     settled_at: Duration,
-    /// Workspaces whose worktree this has copied to a repository that was there already.
-    worktrees: BTreeSet<WorkspaceName>,
 }
 
 /// The turn, with which no pass begins.
@@ -60,6 +62,8 @@ pub struct Turn(OwnedMutexGuard<Engine>);
 enum Phase {
     #[default]
     Open,
+    /// Its files are from an earlier daemon or grant, and no pass reads them yet.
+    Left,
     /// Copying in has failed, and nothing is on the disk.
     Failed,
     /// Its files are being deleted.
@@ -87,8 +91,10 @@ struct Shown {
     last_pass_ms: Option<u64>,
     /// What the last pass has found.
     problems: CopyProblems,
-    /// What is left of trees that have ended.
+    /// What is left of trees that have ended, or that another host has.
     kept: BTreeMap<DiskTree, Vec<CopyProblem>>,
+    /// The same of trees that are not noted any more, so that they can be there again.
+    aside: CopyProblems,
     last_error: Option<String>,
     has_failed_pass: bool,
     /// Whether the copy is about to end: no pass runs but the last one, and nothing is copied in.
@@ -153,7 +159,6 @@ impl LocalCopy {
             paces: Paces::new(Arc::clone(&clock)),
             gate: FlushGate::default(),
             settled_at: clock(),
-            worktrees: BTreeSet::new(),
         };
         Arc::new(Self {
             record,
@@ -254,6 +259,7 @@ impl LocalCopy {
         let shown = self.shown();
         let state = match shown.phase {
             Phase::Ending => LocalCopyState::Ending,
+            Phase::Left => LocalCopyState::Left,
             Phase::Kept => LocalCopyState::Kept,
             Phase::Failed => LocalCopyState::Failed,
             Phase::Gone => return None,
@@ -262,11 +268,12 @@ impl LocalCopy {
             Phase::Open => LocalCopyState::Ready,
         };
         let mut problems = CopyProblems::default();
-        let kept = shown.kept.values().flatten();
+        let kept = shown.kept.values().flatten().chain(shown.aside.named());
         for problem in kept.chain(shown.problems.named()) {
             problems.add(problem.clone());
         }
-        let unnamed = shown.problems.count() - shown.problems.named().len() as u64;
+        let unnamed = |of: &CopyProblems| of.count() - of.named().len() as u64;
+        let unnamed = unnamed(&shown.problems) + unnamed(&shown.aside);
         let why = shown.why_failed.as_ref().or(shown.last_error.as_ref());
         let why = why.cloned();
         let is_copying = !shown.waiting.is_empty();
@@ -299,11 +306,11 @@ impl LocalCopy {
         std::mem::take(&mut *stop).store(true, Ordering::SeqCst);
     }
 
-    /// End what is under way, and let nothing begin any more. The keys of the store are gone.
-    pub fn abandon(&self) {
+    /// End what is under way, and let nothing begin any more but the last passes. The grant has
+    /// ended.
+    pub fn suspend(&self) {
         self.hold();
-        let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
-        stop.store(true, Ordering::SeqCst);
+        self.interrupt();
     }
 
     /// Do `work`, which blocks, beside the tasks of the runtime.
@@ -383,6 +390,7 @@ impl LocalCopy {
         purpose: PassPurpose,
         deadline: Option<Duration>,
     ) -> Result<Report> {
+        self.check_not_left()?;
         if engine.trees.is_empty() {
             return Ok(Report {
                 has_git_state: true,
@@ -473,6 +481,7 @@ impl LocalCopy {
             let took = (copy.clock)().saturating_sub(began);
             if is_settling_due((copy.clock)().saturating_sub(engine.settled_at)) {
                 copy.settle(engine)?;
+                copy.look_after_lost(engine)?;
             }
             Ok(took)
         });
@@ -507,6 +516,7 @@ impl LocalCopy {
     /// cut short, because the store can then have half of what a program has done.
     pub async fn begin_reading(&self) -> Result<Turn> {
         let (turn, _) = self.turn(None).await?;
+        self.check_not_left()?;
         if turn.0.trees.is_empty() || turn.0.gate.may_flush() {
             return Ok(turn);
         }
@@ -556,20 +566,19 @@ impl LocalCopy {
     }
 
     fn place(&self, workspace: &WorkspaceName, tasks: &Handle) -> Result<()> {
-        let tree = DiskTree::Workspace(workspace.clone());
-        let has_repository = {
-            let engine = self.engine.blocking_lock();
-            engine.trees.contains_key(&DiskTree::Repository)
-        };
-        let plan = TreePlan::new(&self.vfs, tree.clone(), &BTreeSet::new())?;
-        let before = if has_repository {
-            TreePlan::of_worktree(&self.vfs, workspace)?
+        let has_repository =
+            self.vfs.disk_trees()?.get(&DiskTree::Repository).copied() == Some(TreeState::Placed);
+        // Every worktree comes with its own workspace, also that of the first one. So it does not
+        // matter after which of these steps an earlier try has ended, and for which workspace.
+        let repository = if has_repository {
+            None
         } else {
-            let held = BTreeSet::from([workspace.clone()]);
-            Some(TreePlan::new(&self.vfs, DiskTree::Repository, &held)?)
+            Some(TreePlan::new(&self.vfs, DiskTree::Repository)?)
         };
-        let mut plans: Vec<TreePlan> = before.into_iter().collect();
-        plans.push(plan);
+        let worktree = TreePlan::of_worktree(&self.vfs, workspace)?;
+        let tree = DiskTree::Workspace(workspace.clone());
+        let plan = TreePlan::new(&self.vfs, tree)?;
+        let plans: Vec<&TreePlan> = repository.iter().chain(&worktree).chain([&plan]).collect();
         check_room(&plans, &measure_volume(&self.record.path)?)?;
         self.progress.begin(&plans);
         let disk = self.disk()?;
@@ -578,39 +587,49 @@ impl LocalCopy {
             disk: &disk,
             tasks,
             progress: &self.progress,
-            stop: &Stop {
-                is_wanted: self.current_stop(),
-                deadline: None,
-            },
+            stop: &self.stop_of(workspace)?,
             clock: &self.clock,
         };
-        for plan in &plans {
-            if plan.tree != DiskTree::Repository {
-                placing.place(plan)?;
-            } else if has_repository {
-                // A pass must not see half of it.
-                let mut engine = self.engine.blocking_lock();
-                if !engine.worktrees.contains(workspace) {
-                    placing.place_worktree(plan, workspace)?;
-                    engine.worktrees.insert(workspace.clone());
-                }
-            } else if !self.vfs.disk_trees()?.contains_key(&plan.tree) {
-                placing.place(plan)?;
-            }
+        if let Some(repository) = &repository {
+            placing.place(repository)?;
         }
-        self.use_placed(workspace);
-        Ok(())
+        if let Some(worktree) = &worktree {
+            // A pass must not see half of it.
+            let _engine = self.engine.blocking_lock();
+            placing.bring_worktree(worktree, workspace)?;
+        }
+        placing.place(&plan)?;
+        self.use_placed(workspace)
+    }
+
+    /// What ends the copying in of `workspace`. Fails if it is not wanted any more: whoever gave
+    /// it up may have interrupted what was under way before this.
+    fn stop_of(&self, workspace: &WorkspaceName) -> Result<Stop> {
+        let is_wanted = self.current_stop();
+        // In this order. Whoever does not want it any more says so first, and interrupts then.
+        if self.is_copying(workspace) {
+            return Ok(Stop {
+                is_wanted,
+                deadline: None,
+            });
+        }
+        let text = format!("workspace '{workspace}' is not to be copied in any more");
+        Err(io_error(io::ErrorKind::Interrupted, text))
     }
 
     /// Have passes read a workspace that was just copied in. Flushes wait for the first one.
-    fn use_placed(&self, workspace: &WorkspaceName) {
+    fn use_placed(&self, workspace: &WorkspaceName) -> Result<()> {
         let mut engine = self.engine.blocking_lock();
+        let tree = DiskTree::Workspace(workspace.clone());
+        if self.vfs.disk_trees()?.get(&tree) != Some(&TreeState::Placed) {
+            // Another host has taken it since it was there, and it is somewhere else now.
+            return Ok(());
+        }
         for tree in [DiskTree::Repository, DiskTree::Workspace(workspace.clone())] {
             let place = tree.path();
             engine.trees.insert(tree, place);
         }
         engine.gate.begin();
-        engine.worktrees.remove(workspace);
         {
             let mut shown = self.shown();
             shown.waiting.remove(workspace);
@@ -619,6 +638,7 @@ impl LocalCopy {
         }
         // The status says it if this fails.
         let _ = self.run_pass(&mut engine, PassPurpose::Background, None);
+        Ok(())
     }
 
     /// Clean up after the copying in of `workspace` has failed. Returns the workspaces that are
@@ -644,12 +664,10 @@ impl LocalCopy {
         if !is_empty {
             let name = workspace.clone();
             let cleaned = self.beside(move |copy| {
-                let mut engine = copy.engine.blocking_lock();
+                let _engine = copy.engine.blocking_lock();
                 let repository = DiskTree::Repository;
-                if engine.worktrees.remove(&name) {
-                    let left = end_worktree(&copy.vfs, &copy.disk()?, &repository.path(), &name)?;
-                    copy.note_kept(repository, left);
-                }
+                let left = end_worktree(&copy.vfs, &copy.disk()?, &repository.path(), &name)?;
+                copy.note_kept(repository, left);
                 Ok(())
             });
             if let Err(err) = cleaned.await {
@@ -676,8 +694,11 @@ impl LocalCopy {
     pub async fn take_back(&self, workspace: &WorkspaceName) -> Result<()> {
         let (mut turn, _) = self.turn(None).await?;
         let tree = DiskTree::Workspace(workspace.clone());
-        let place = tree.path();
-        turn.0.trees.insert(tree, place);
+        // Another host may have taken it, and then it is somewhere else.
+        if self.vfs.disk_trees()?.get(&tree) == Some(&TreeState::Placed) {
+            let place = tree.path();
+            turn.0.trees.insert(tree, place);
+        }
         Ok(())
     }
 
@@ -690,26 +711,28 @@ impl LocalCopy {
         }
     }
 
-    /// Delete the files of a workspace that was left out and given up. Names those that stay
+    /// Delete the files of a workspace that was left out, or that another host has, and that was
+    /// given up. Names those that stay
     /// because the store does not have them.
     pub async fn end_workspace(
         self: &Arc<Self>,
         workspace: &WorkspaceName,
     ) -> Result<Option<String>> {
+        self.check_not_left()?;
         let (turn, _) = self.turn(None).await?;
         self.vfs.store().synced().await?;
         let (name, tree) = (workspace.clone(), DiskTree::Workspace(workspace.clone()));
         self.beside(move |copy| {
-            debug_assert!(!turn.0.trees.contains_key(&tree));
+            let mut turn = turn;
+            turn.0.trees.remove(&tree);
             copy.shown().placed.remove(&name);
             let disk = copy.disk()?;
-            let mut kept = end_tree(&copy.vfs, &disk, &tree, &tree.path())?;
-            kept.extend(end_worktree(
-                &copy.vfs,
-                &disk,
-                &DiskTree::Repository.path(),
-                &name,
-            )?);
+            // The state of the tree is what remembers that the worktree has to go too.
+            let repository = DiskTree::Repository.path();
+            let worktree = end_worktree(&copy.vfs, &disk, &repository, &name)?;
+            let place = place_of(&disk, &tree)?;
+            let mut kept = end_tree(&copy.vfs, &disk, &tree, &place)?;
+            kept.extend(worktree);
             let text = lost(&kept);
             copy.note_kept(tree, kept);
             Ok(text)
@@ -769,13 +792,14 @@ impl LocalCopy {
                 self.vfs.set_disk_tree(tree, None)?;
                 continue;
             }
-            let kept = end_tree(&self.vfs, &disk, tree, &tree.path())?;
+            let kept = end_tree(&self.vfs, &disk, tree, &place_of(&disk, tree)?)?;
             self.note_kept(tree.clone(), kept);
         }
         let kept: Vec<CopyProblem> = self.shown().kept.values().flatten().cloned().collect();
         if let Some(text) = lost(&kept) {
             return Ok(Some(text));
         }
+        self.shown().aside = CopyProblems::default();
         let left = close(&disk, &self.record.path)?;
         if let Some(text) = lost(&left) {
             self.note_kept(DiskTree::Repository, left);
@@ -799,6 +823,7 @@ impl LocalCopy {
         let discarded = discarded.await;
         let mut shown = self.shown();
         shown.kept.clear();
+        shown.aside = CopyProblems::default();
         shown.phase = if discarded.is_ok() {
             Phase::Gone
         } else {

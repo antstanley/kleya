@@ -2,19 +2,22 @@
 
 use super::attach::daemon_is_stopping;
 use super::place::Place;
-use super::{state::AttachedSpace, Setting, SpaceDaemon, SpaceState, StoreDir, Wish};
+use super::{ActiveLease, Setting, SpaceDaemon, SpaceState, StoreDir, Wish};
 use crate::{local_store::Settled, store_move::Move};
 use kleya_ipc::{is_system_runtime_dir, store_place::quoted};
 use space_core::{
-    model::{LeaseMode, SiteLabel, SpaceIpcResponse, StorePlaceState},
+    model::{LeaseMode, SiteLabel, SpaceIpcResponse, StorePlaceState, WorkspaceName},
     Result, SpaceError,
 };
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
 };
 use tracing::warn;
+
+type Leases = BTreeMap<WorkspaceName, ActiveLease>;
 
 impl SpaceDaemon {
     /// Run `work` on the local store's directory, on a thread that a volume may hold up.
@@ -104,12 +107,20 @@ impl SpaceDaemon {
         let (how, mountpoint, lease_mode, site) = match &state.space {
             SpaceState::Detached => return Ok(None),
             SpaceState::Attached(space) if space.copied_to().is_some() => {
-                return Ok(Some(self.why_copy_is_open(space)));
+                let site = space.grant.site.as_ref();
+                let options = mount_options(space.copied_to().as_deref(), space.lease_mode, site);
+                return Ok(Some(self.why_copy_is_open(
+                    "a local copy",
+                    &space.leases,
+                    &options,
+                )));
             }
-            // With files that are left, the Space could not be attached again as it was.
-            _ if self.has_copy_files() => {
-                self.check_no_left_copy()?;
-                return Ok(None);
+            // Only a local copy can go on with files that are left. They stay where they are.
+            SpaceState::Suspended(space) if self.has_copy_files() => {
+                let copied_to = self.copy_record()?.map(|record| record.path);
+                let options = mount_options(copied_to.as_deref(), space.lease_mode, None);
+                let how = "suspended, and files of its local copy are left";
+                return Ok(Some(self.why_copy_is_open(how, &space.leases, &options)));
             }
             SpaceState::Attached(space) => (
                 if space.mountpoint.is_some() {
@@ -143,21 +154,17 @@ impl SpaceDaemon {
         Ok(Some(self.how_to_move(how, &again)))
     }
 
-    /// The same for a Space that is a local copy.
-    fn why_copy_is_open(&self, attached: &AttachedSpace) -> String {
+    /// The same for a Space that is a local copy, or was one. `options` are those of its last mount.
+    fn why_copy_is_open(&self, how: &str, leases: &Leases, options: &str) -> String {
         // Whoever has a copy by `kleya space mount` holds the workspace that it names.
-        let workspace = attached.leases.keys().next();
-        let again = match workspace {
+        let again = match leases.keys().next() {
             Some(workspace) if !is_system_runtime_dir(&self.options.run_dir) => {
-                let copied_to = attached.copied_to();
-                let site = attached.grant.site.as_ref();
-                let options = mount_options(copied_to.as_deref(), attached.lease_mode, site);
                 let space = &self.options.space;
                 format!("  kleya space mount {space} --copy --ws {workspace}{options}")
             }
             _ => self.attach_again(" --copy"),
         };
-        self.how_to_move("a local copy", &again)
+        self.how_to_move(how, &again)
     }
 
     fn attach_again(&self, option: &str) -> String {

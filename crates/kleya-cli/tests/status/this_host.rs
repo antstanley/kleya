@@ -195,7 +195,7 @@ async fn files_that_a_local_copy_has_left_are_a_problem_without_a_daemon() {
         };
         let expected = "space 'work': files of a local copy that was not ended are left";
         assert!(problem.starts_with(expected), "{problem}");
-        assert!(problem.contains("'kleya space unmount work --discard'"));
+        assert!(problem.contains("run kleya space mount work with --copy"));
     }
 }
 
