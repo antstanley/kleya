@@ -48,6 +48,12 @@ Reading a small file over a slow connection no longer takes seconds while other 
 
 **`--memory SIZE` limits the memory of one session on a Node**, for example `kleya node exec dev --memory 8GiB -- cargo build`. `kleya connect`, `kleya node harness` and `kleya node apply` have it too, and `memory` in the machine settings sets it for every other session. A Node that cannot limit memory refuses both with exit status 2 and starts nothing. [Nodes launched earlier](docs/nodes.md#nodes-that-you-set-up-or-launched-earlier) need two systemd files for it.
 
+**`kleya space artifact list` leaves out the files in which macOS keeps extended attributes.** They are named `._<name>`, and macOS makes them by itself. A file of your own with such a name is still listed.
+
+`kleya space attach --node` right after an unmount on that Node no longer ends with exit status 74, because `kleyad` forwarded it to the `kleya-spaced` that was ending. A `kleyad` that hangs no longer keeps an unmounted `kleya-spaced` running, which blocked the next mount.
+
+If a Node never connects and its programs have `s3://` addresses in your configuration, `kleya launch` says that the role of the Node may not be allowed to read them. A command that was declined or interrupted names `--yes` only if it has that option.
+
 ## v0.1.0-rc.8
 
 **`kleya update` now updates every Kleya binary you have installed.** It looked for `kleyad`, `kleya-noded` and `kleya-spaced` under archive names that releases do not use, left them unchanged and reported success. It now finds them, compares each by its own version, and replaces them even if `kleya` itself is current. All new binaries are verified and tried before the first is replaced, `kleya` last. A release that lacks an installed binary is refused with exit status 74, and nothing is replaced. **A `kleya` from an earlier release cannot find these archives, so run `kleya update` a second time after updating from it.**

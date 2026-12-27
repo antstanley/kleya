@@ -8,9 +8,8 @@ use crate::{
     session::{
         say_how_to_go_on, AtTerminal, Consented, ForRun, Named, Plan, Purpose, Receiver, Terms,
     },
-    space::quoted,
 };
-use kleya_core::{remote::Enrollment, ParsedConfig, Result};
+use kleya_core::{remote::Enrollment, util::shell_word, ParsedConfig, Result};
 use kleya_ipc::HostBinding;
 use node_core::RunCredentialsId;
 use tokio_util::sync::CancellationToken;
@@ -128,7 +127,7 @@ impl<'a> LaunchSecrets<'a> {
 /// The commands that do what a launch has left out.
 fn commands_for_rest(args: &LaunchArgs, handle: &str, with_job: bool) -> Vec<String> {
     // A new Node can have any name, and the operator copies these into a shell.
-    let handle = quoted(handle);
+    let handle = shell_word(handle);
     let mut presets = String::new();
     for preset in &args.secrets.presets {
         presets.push_str(" --preset ");
@@ -136,7 +135,7 @@ fn commands_for_rest(args: &LaunchArgs, handle: &str, with_job: bool) -> Vec<Str
     }
     let mut commands = Vec::new();
     if let Some(job) = args.remote_job.as_ref().filter(|_| with_job) {
-        let job = quoted(&job.to_string_lossy());
+        let job = shell_word(&job.to_string_lossy());
         commands.push(format!("kleya node apply {handle} {job}{presets}"));
     }
     if args.connect {

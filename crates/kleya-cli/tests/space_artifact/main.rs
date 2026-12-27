@@ -95,7 +95,7 @@ async fn answer(listener: PrivateUnixListener, vfs: Arc<SpaceVfs>, mountpoint: S
                 manifest_missing: false,
             },
             SpaceIpcRequest::ListArtifacts { after, .. } => {
-                let page = vfs.list_artifacts(after.as_deref()).unwrap();
+                let page = vfs.list_artifacts(after.as_deref()).await.unwrap();
                 let (artifacts, more) = (page.artifacts, page.more);
                 SpaceIpcResponse::Artifacts { artifacts, more }
             }
