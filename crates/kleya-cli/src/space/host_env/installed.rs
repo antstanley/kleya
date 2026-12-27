@@ -73,8 +73,8 @@ struct Record {
     virtual_store_dir: PathBuf,
 }
 
-/// What pnpm says about `modules`. `None` if it has not made it, and nothing about the store if
-/// that cannot be told.
+/// What pnpm says about `modules`. `None` if it has not made it, or if the record cannot be read.
+/// pnpm then ends with an error and deletes nothing.
 fn record_of(modules: &Path) -> Option<Record> {
     if !fs::symlink_metadata(modules).is_ok_and(|meta| meta.is_dir()) {
         return None;
@@ -87,13 +87,10 @@ fn record_of(modules: &Path) -> Option<Record> {
         return None;
     }
     let mut text = String::new();
-    let read = file.take(RECORD_BYTES_MAX).read_to_string(&mut text);
+    file.take(RECORD_BYTES_MAX).read_to_string(&mut text).ok()?;
     // pnpm writes JSON, for which the limits of a reader of YAML are too low in a large project.
-    let record = read.ok().and_then(|_| {
-        let record = serde_json::from_str(&text).ok();
-        record.or_else(|| serde_saphyr::from_str(&text).ok())
-    });
-    Some(record.unwrap_or_default())
+    let record = serde_json::from_str(&text).ok();
+    record.or_else(|| serde_saphyr::from_str(&text).ok())
 }
 
 /// Whether `path` is below `dir` as it is written.

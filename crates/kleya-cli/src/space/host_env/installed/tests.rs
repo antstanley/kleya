@@ -56,7 +56,7 @@ fn packages_in_the_mount_are_told_before_a_tool_deletes_them() {
         "",
         r#"{"storeDir": "/home/me/.local/share/pnpm/store/v11"}"#,
     );
-    project.modules("web", "not: [a record");
+    project.modules("web", "storeDir: /x # as older versions write it");
     fs::create_dir(project.root.join("web/.venv")).unwrap();
     // Not an environment, so uv does not delete it.
     assert_eq!(project.notes(&project.all()).len(), 1);
@@ -92,6 +92,11 @@ fn what_is_outside_is_only_told_when_it_is_gone() {
 fn what_pnpm_has_not_made_or_what_is_a_link_is_not_looked_at() {
     let project = Project::new();
     fs::create_dir(project.root.join("node_modules")).unwrap();
+    project.modules("web/broken", "{ broken");
+    assert_eq!(
+        state_of_pnpm(&project.root.join("web/broken"), &project.host),
+        State::Fine
+    );
     project.modules("web/real", r#"{"storeDir": "/x"}"#);
     symlink("real/node_modules", project.root.join("web/node_modules")).unwrap();
     symlink("/dev/zero", project.root.join("node_modules/.modules.yaml")).unwrap();

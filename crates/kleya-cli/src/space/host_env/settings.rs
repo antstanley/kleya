@@ -107,6 +107,10 @@ fn is_outside(settings: &toml::Table) -> Option<Option<bool>> {
 mod tests {
     use super::*;
 
+    fn chosen(tool: HostFilesTool, text: &str, is_project: bool) -> Option<bool> {
+        read(tool, text, is_project).map(|said| said.is_choice)
+    }
+
     #[test]
     fn a_setting_of_pnpm_for_the_place_of_packages_is_a_choice() {
         let read = |text: &str| chosen(HostFilesTool::Pnpm, text, false);

@@ -225,6 +225,10 @@ async fn real_tools_install_outside_the_mount_and_repair_what_was_deleted() {
     assert_eq!(are_outside(&other), [true; 2], "{other:?}");
     assert!(other.stdout.lines().all(|line| line.contains("/agent-2/")));
 
+    // `pnpm dlx` keeps links into the store for a day, which must go with it.
+    let dlx = "pnpm dlx mkdirp@3.0.1 --version";
+    tools.run(ws, &[], dlx).await;
+
     // What was deleted is told, and comes back with an install.
     let clean = host.kleya(&["space", "scratch", "clean", "demo", "--host-files"]);
     let cleaned = ended(clean).await;
@@ -236,6 +240,14 @@ async fn real_tools_install_outside_the_mount_and_repair_what_was_deleted() {
     );
     assert!(
         told.contains("the environment of '.venv' is gone"),
+        "{told}"
+    );
+    tools.run(ws, &[], dlx).await;
+    tools.run(ws, &["--no-host-files"], dlx).await;
+    // It has filled the store again, and the links of the project are as dead as before.
+    let told = tools.run(ws, &[], "true").await.stderr;
+    assert!(
+        told.contains("the packages of 'node_modules' are gone"),
         "{told}"
     );
     tools
