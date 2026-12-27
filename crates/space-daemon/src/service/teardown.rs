@@ -72,6 +72,9 @@ impl SpaceDaemon {
     ///
     /// The keys are gone at once. The mount follows, and edits stay in the encrypted local store.
     pub async fn evict_ended_grant_if_needed(&self) {
+        // Also if no program asks for them any more.
+        let now = self.options.clock.now_unix();
+        self.content.wipe_expired_creds(now);
         self.end_grant(None).await;
     }
 
