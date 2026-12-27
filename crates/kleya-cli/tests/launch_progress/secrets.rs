@@ -11,8 +11,13 @@ const ABORTED: i32 = 10;
 const IO: i32 = 74;
 const CANCELLED: i32 = 130;
 
-fn takes_all(_: &Value) -> Option<Value> {
-    Some(json!({"kind": "ok"}))
+/// What the control socket of the Node says to a request. `None` if it says nothing.
+type Says = fn(&Value) -> Option<Value>;
+
+const TAKES_ALL: Says = |_| Some(json!({"kind": "ok"}));
+
+fn launch_args<'a>(flags: &[&'a str]) -> Vec<&'a str> {
+    [&["--provider", "mock", "launch"], flags].concat()
 }
 
 /// An operator with the stored secret `npm`, a job in a file, and the scripted Node.
@@ -23,7 +28,7 @@ struct Lab {
 }
 
 impl Lab {
-    fn new(mut script: Script, control_says: fn(&Value) -> Option<Value>) -> Self {
+    fn new(mut script: Script, control_says: Says) -> Self {
         script.control_says = control_says;
         let host = Host::new();
         provide_new_node(&host, true);
@@ -43,7 +48,7 @@ impl Lab {
     }
 
     /// The same with the Node `new`, which is paired already.
-    fn paired(script: Script, control_says: fn(&Value) -> Option<Value>) -> Self {
+    fn paired(script: Script, control_says: Says) -> Self {
         let lab = Self::new(script, control_says);
         rename_paired(&lab.host);
         lab
@@ -62,10 +67,6 @@ impl Lab {
             self.host.tmp.path().display()
         );
         write_exec(&self.host.bin_dir.join("kleya-auth-gh"), &script);
-    }
-
-    fn launch<'a>(&self, flags: &[&'a str]) -> Vec<&'a str> {
-        [&["--provider", "mock", "launch"], flags].concat()
     }
 
     /// Start `args` on a terminal, and serve it from now on.
@@ -174,8 +175,8 @@ impl Drop for AbortOnDrop {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_launched_before_the_operator_has_agreed() {
-    let lab = Lab::new(Script::new([NodeFrame::ready()]), takes_all);
-    let args = lab.launch(&["--remote-job", &lab.job, "--preset", "npm"]);
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+    let args = launch_args(&["--remote-job", &lab.job, "--preset", "npm"]);
     let out = lab.output(&args);
     assert_eq!(out.status.code(), Some(ABORTED), "{out:?}");
     let gone = [&args[..], &["--preset", "gone"]].concat();
@@ -185,8 +186,8 @@ async fn nothing_is_launched_before_the_operator_has_agreed() {
     lab.assert_nothing_sent("");
 
     for interrupted in [false, true] {
-        let lab = Lab::new(Script::new([NodeFrame::ready()]), takes_all);
-        let args = lab.launch(&["--remote-job", &lab.job, "--preset", "npm"]);
+        let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
+        let args = launch_args(&["--remote-job", &lab.job, "--preset", "npm"]);
         let (mut asked, _serving) = lab.start(&args, &[]);
         asked.wait_for(QUESTION).await;
         assert!(!lab.provider_called());
@@ -211,8 +212,8 @@ async fn nothing_is_launched_before_the_operator_has_agreed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dry_run_finds_the_sources_and_asks_nothing() {
-    let lab = Lab::new(Script::new([]), takes_all);
-    let args = lab.launch(&["--dry-run", "--remote-job", &lab.job, "--preset", "npm"]);
+    let lab = Lab::new(Script::new([]), TAKES_ALL);
+    let args = launch_args(&["--dry-run", "--remote-job", &lab.job, "--preset", "npm"]);
     let gone = [&args[..], &["--preset", "gone"]].concat();
     let out = lab.output(&gone);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -227,9 +228,9 @@ async fn a_dry_run_finds_the_sources_and_asks_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_job_and_the_shell_get_the_secret_after_one_question() {
-    let lab = Lab::new(Script::new([NodeFrame::ready()]), takes_all);
+    let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
     let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
-    let args = lab.launch(&[&flags[..], &["--preset", "npm=A_KEY"]].concat());
+    let args = launch_args(&[&flags[..], &["--preset", "npm=A_KEY"]].concat());
     let (code, screen) = lab.agree(&args, 1).await;
     assert_eq!(code, CANCELLED, "{screen}");
     let question = "Send them to the new node 'new' for its job and its shell? [y/N] ";
@@ -251,13 +252,13 @@ async fn a_session_that_ends_while_the_node_starts_leaves_out_what_needed_it() {
     let rest = "the Node keeps running, and what needed the secrets was left out. To go on:";
     // How often the session gives its values.
     for (times, sent) in [(0, 0), (1, 1)] {
-        let lab = Lab::new(Script::new([NodeFrame::ready()]), takes_all);
+        let lab = Lab::new(Script::new([NodeFrame::ready()]), TAKES_ALL);
         lab.session(&format!(
             "echo >> issued; [ $(wc -l < issued) -le {times} ] || exit 1"
         ));
         let flags = ["--name", "new", "--remote-job", &lab.job, "--connect"];
         let secrets = ["--preset", "npm", "--preset", "gh"];
-        let args = lab.launch(&[&flags[..], &secrets].concat());
+        let args = launch_args(&[&flags[..], &secrets].concat());
         let (code, screen) = lab.agree(&args, 2).await;
         assert_ne!(code, 0, "{screen}");
         assert!(screen.contains(rest), "{screen}");
@@ -283,7 +284,7 @@ async fn a_node_that_is_not_ready_or_of_another_revision_gets_nothing() {
     other.noded = OTHER;
     let busy = Script::new([NodeFrame::not_ready("cloud-init is running".into(), false)]);
     for (script, expected) in [(busy, 8), (other, IO)] {
-        let lab = Lab::paired(script, takes_all);
+        let lab = Lab::paired(script, TAKES_ALL);
         let (code, screen) = lab.agree(&EXEC, 1).await;
         assert_eq!(code, expected, "{screen}");
         lab.assert_nothing_sent(&screen);
@@ -324,7 +325,7 @@ async fn an_allowed_other_revision_gets_a_secret_only_if_it_knows_what_to_do_wit
 async fn no_program_starts_if_the_node_does_not_take_the_secrets() {
     let refuses = |_: &Value| Some(json!({"kind": "invalid", "reason": "no\u{1b}[2J place"}));
     let gibberish = |_: &Value| Some(json!({"kind": "what", "of": "marker-value"}));
-    let cases: [(fn(&Value) -> Option<Value>, &str); 2] = [
+    let cases: [(Says, &str); 2] = [
         (refuses, "no program was started: no\\u001b[2J place"),
         (gibberish, "no program was started"),
     ];
@@ -333,7 +334,7 @@ async fn no_program_starts_if_the_node_does_not_take_the_secrets() {
         let (code, screen) = lab.agree(&EXEC, 1).await;
         assert_eq!(code, IO, "{screen}");
         assert!(screen.contains(words), "{screen}");
-        assert!(lab.sent().1.is_empty());
+        assert_eq!(lab.sent().1.len(), 0);
         // It can have read them.
         assert_eq!(lab.recorded(), 1);
     }

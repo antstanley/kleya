@@ -233,6 +233,10 @@ kleya node exec dev -- uname -a
 # Run an interactive coding harness over a PTY
 kleya node harness dev --pty -- claude
 
+# Give it a login that you store once on your own machine. It asks before it sends it
+kleya creds store agent
+kleya node harness dev --pty --preset agent -- claude
+
 # Open a login shell
 kleya connect dev
 
@@ -240,6 +244,8 @@ kleya connect dev
 kleya node copy dev ./notes.md :
 kleya node copy dev :build/out.tar.zst ./out.tar.zst --resume
 ```
+
+`kleya creds store agent` takes the token that `claude setup-token` prints. Programs on the Node can read and keep it: see [Secrets for one program](credentials.md#secrets-for-one-program).
 
 ## 5. Create and mount your first Space
 

@@ -136,7 +136,7 @@ python_version = "3.12"               # Python version installed in bootstrap; d
 | `key_selector` | `null` | Required when `key_store` is `"op"` (passed to `op read <selector>`) |
 | `cache_max_gib` | `20` (`1..=16384`) | Local NVMe chunk cache LRU budget in GiB |
 | `commit_signing` | `true` | Unattended per-(workspace, epoch) commit signing |
-| `credential_sources` | Copied from `[credentials]` on `init` | Per-Space `SessionSources` overrides merged on top of `[credentials]` during `kleya space creds sync` |
+| `credential_sources` | Copied from `[credentials]` on `init` | Per-Space `SessionSources` overrides merged on top of `[credentials]` during `kleya space creds sync`, and for `--preset` together with `--space` |
 | `author_template` | From the options of `space init` or your Git settings | Optional `{ author_name, author_email }` for [commits](spaces.md#author-of-commits). `{workspace}` in them becomes the name of the workspace |
 | `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
 

@@ -56,6 +56,22 @@ A record can hold an error of any length and content, so `<why>`, `<stage>` and 
 
 ---
 
+## Control socket
+
+`<run>/caps/nodes/default.sock` accepts one `NodeControlRequest` for each connection and answers with a `NodeControlReply`. The paired controller reaches it with `CoreFrame::CapabilityControl` over `kleya/core/1`. `health` returns the revision. A request that is not valid gets `invalid`, whose reason quotes nothing from the request. No request returns a value that was stored.
+
+`run-credentials` stores a `SessionPacket` under an identifier for one later `Run`, `Shell`, `Terminal` or `Apply`, as described in [Secrets for programs](../../11-credentials-and-sso.md#secrets-for-programs). `kleya-noded` refuses:
+
+- a packet without a value, with a variable that a secret may not have, with two variables of the `agent` preset, or with a value that is blank or has a NUL
+- one that has ended, or is larger than `RUN_CREDENTIALS_BYTES_MAX`
+- one under an identifier that waits already, and one more than `RUN_CREDENTIALS_MAX`
+
+A request takes its packet when `Start` arrives, after the checks for replay and readiness, so a repeated operation ID takes nothing. The packet is then gone, whatever becomes of the program. If there is none under the identifier, the request fails with `credentials of this run are gone` once its streams are open, and starts nothing. A packet that no request has named after `RUN_CREDENTIALS_SECONDS` is wiped.
+
+Processes of the same user on the Node can reach the control socket too. They can add a packet, and so fill all places until those are wiped, but not read or replace one. `kleya-noded` never learns the name under which the operator keeps a secret, and logs neither an identifier nor a value.
+
+---
+
 ## Assumptions and open questions
 
 **Assumptions**
