@@ -99,6 +99,7 @@ async fn ask(
     let start = NodeFrame::Start {
         id: op_id(id),
         request,
+        ignore_readiness: false,
     };
     write_frame(tx, &start).await?;
     if let Some(bytes) = stream {

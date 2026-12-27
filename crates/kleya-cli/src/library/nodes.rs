@@ -7,9 +7,8 @@ use crate::{
     clap_args::{Cli, LibraryChangeArgs},
     envelope,
     interrupt::wait_or_cancel,
-    node::{
-        open_verified_node_session, random_digest, read_node_frame, resolve_binding_for_handle,
-    },
+    node::{random_digest, read_node_frame, resolve_binding_for_handle},
+    node_session::open_verified_node_session,
     output,
 };
 use kleya_core::{Error, LibraryName, ParsedConfig, Result};
@@ -75,7 +74,8 @@ impl Nodes {
         let mut nodes = Vec::new();
         for binding in store.list()? {
             if binding.state == HostBindingState::Paired && refuse_revoked(&binding).is_ok() {
-                nodes.push((store.name_of(&binding.host_id)?, binding));
+                let alias = store.name_of(&binding.host_id)?;
+                nodes.push((alias.unwrap_or_else(|| binding.host_id.clone()), binding));
             }
         }
         Ok(Self {
@@ -97,6 +97,7 @@ async fn ask(cfg: &ParsedConfig, binding: &HostBinding, message: Message) -> Res
     let start = NodeFrame::Start {
         id: random_digest()?.as_str().to_owned(),
         request: message.request,
+        ignore_readiness: false,
     };
     write_frame(&mut control, &start).await?;
     let sending = async {

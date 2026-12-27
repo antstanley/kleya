@@ -32,6 +32,8 @@ use std::{fs, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+mod refusals;
+
 fn op_id(n: u64) -> String {
     format!("{n:064x}")
 }
@@ -121,7 +123,7 @@ async fn open_ready_session(
 
     write_frame(&mut tx, &NodeFrame::Check).await.unwrap();
     let reply: NodeFrame = read_frame(&mut rx).await.unwrap();
-    assert_eq!(reply, NodeFrame::Ready { ready: true });
+    assert_eq!(reply, NodeFrame::ready());
     (conn, tx, rx)
 }
 
@@ -141,6 +143,7 @@ async fn start_on_terminal(
     let start = NodeFrame::Start {
         id: op_id(id),
         request,
+        ignore_readiness: false,
     };
     write_frame(tx, &start).await.unwrap();
     let input = open_role_uni(conn, StreamRole::Input).await;
@@ -273,6 +276,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
             &NodeFrame::Start {
                 id: op_id(1),
                 request: NodeRequest::Configure { document: payload },
+                ignore_readiness: false,
             },
         )
         .await
@@ -296,6 +300,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                 request: NodeRequest::Terminal {
                     argv: RemoteArgv::new(vec!["session:42".into()]).unwrap(),
                 },
+                ignore_readiness: false,
             },
         )
         .await
@@ -316,6 +321,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                 request: NodeRequest::Terminal {
                     argv: RemoteArgv::new(vec!["dup".into()]).unwrap(),
                 },
+                ignore_readiness: false,
             },
         )
         .await
@@ -348,6 +354,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     term: None,
                     zstd: false,
                 },
+                ignore_readiness: false,
             },
         )
         .await
@@ -375,6 +382,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     term: None,
                     zstd: true,
                 },
+                ignore_readiness: false,
             },
         )
         .await
@@ -424,6 +432,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     document: Payload::from_bytes(job_doc).unwrap(),
                     script: Some(Payload::from_bytes(script_bytes).unwrap()),
                 },
+                ignore_readiness: false,
             },
         )
         .await
@@ -485,6 +494,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     term: Some("xterm-256color".into()),
                     zstd: false,
                 },
+                ignore_readiness: false,
             },
         )
         .await
@@ -542,6 +552,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     force: false,
                     zstd: true,
                 },
+                ignore_readiness: false,
             },
         )
         .await
@@ -583,6 +594,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
                     resume: Some(resume_sum),
                     zstd: true,
                 },
+                ignore_readiness: false,
             },
         )
         .await
