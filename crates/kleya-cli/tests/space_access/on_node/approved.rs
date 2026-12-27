@@ -7,8 +7,6 @@ use super::{
     stored::{Setting, MARKER},
     *,
 };
-use std::os::unix::fs::PermissionsExt as _;
-
 const SHOW: &str = "echo \"<$NPM_TOKEN>\"";
 const EXEC: [&str; 9] = [
     "node", "exec", "studio", "--preset", "npm", "--", "/bin/sh", "-c", SHOW,
@@ -59,8 +57,7 @@ impl Setting {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_command_sends_an_approved_secret_with_nobody_there() {
-    let setting = Setting::new().await;
-    setting.enrolled(Enrollment::Secret);
+    let setting = Setting::enrolled(Enrollment::Secret).await;
     let mut approve = setting.on_terminal(&["creds", "approve", "npm", "--hours", "2"]);
     approve.wait_for("(60 s, then no) ").await;
     approve.enter("y\n");
@@ -117,7 +114,7 @@ async fn every_command_sends_an_approved_secret_with_nobody_there() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_the_approval_does_not_cover_is_not_sent() {
+async fn a_node_that_was_enrolled_by_hand_is_not_covered() {
     let setting = Setting::new().await;
     let now = now();
     let by_hand = "studio' (studio): the Node was enrolled by hand";
@@ -131,8 +128,13 @@ async fn what_the_approval_does_not_cover_is_not_sent() {
     asked.wait_for(&question("one program")).await;
     asked.enter("n\n");
     assert_eq!(asked.end().await.0, 10);
+    setting.node.end().await;
+}
 
-    setting.enrolled(Enrollment::Secret);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_approval_does_not_cover_is_not_sent() {
+    let setting = Setting::enrolled(Enrollment::Secret).await;
+    let now = now();
     let help = "at a terminal: kleya creds approve npm";
     for (given, expires, why) in [
         (now - 2 * HOUR, now - HOUR, "its approval ended at "),
@@ -170,10 +172,6 @@ async fn what_the_approval_does_not_cover_is_not_sent() {
     bindings.save(&revoked, None).unwrap();
     setting.refuses(&EXEC, 2, "revoked").await;
     bindings.remove("studio").unwrap();
-    setting.refuses(&EXEC, 3, "").await;
-
-    // The machine of that launch again, but trusted because of its fingerprint.
-    setting.node.enroll(&setting.bench.machine).await;
-    setting.refuses(&EXEC, 10, by_hand).await;
+    setting.refuses(&EXEC, 2, "no compute provider").await;
     setting.node.end().await;
 }

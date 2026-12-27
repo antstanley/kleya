@@ -6,7 +6,7 @@ use super::{
     stored::{files_with, holds, wait_until, Log, Setting, INTERRUPT_MAX, MARKER},
     *,
 };
-use std::{os::unix::fs::PermissionsExt as _, time::Instant};
+use std::time::Instant;
 
 const SHOW: &str = "echo \"<$NPM_TOKEN>\"";
 const SHELL: [&str; 4] = ["--", "/bin/sh", "-c", SHOW];

@@ -5,7 +5,7 @@ use super::{
     super::on_terminal::{OnTerminal, PATIENCE},
     *,
 };
-use std::{os::unix::fs::PermissionsExt as _, time::Instant};
+use std::time::Instant;
 
 /// No scanner takes it for a real token, and nothing else here contains it.
 pub(super) const MARKER: &str = "Marker_value.0815";
@@ -57,9 +57,17 @@ pub(super) struct Setting {
 
 impl Setting {
     pub(super) async fn new() -> Self {
+        Self::enrolled(Enrollment::Fingerprint).await
+    }
+
+    /// The same with a Node that was enrolled by hand, or by itself after its launch.
+    pub(super) async fn enrolled(enrollment: Enrollment) -> Self {
         let bench = Bench::new().await;
-        let node = Node::start(&bench).await;
-        node.enroll(&bench.machine).await;
+        let node = Node::start_with(&bench, enrollment).await;
+        match enrollment {
+            Enrollment::Fingerprint => node.enroll(&bench.machine).await,
+            Enrollment::Secret => node.launched(&bench.machine).await,
+        }
         let attach = ["space", "attach", "alpha", "--node", "studio"];
         let attach = [&attach[..], &["--ws", "agent-1", "--no-mount"]].concat();
         node.kleya(&bench.machine, &attach).await.exits(0);
@@ -80,14 +88,6 @@ impl Setting {
 
     pub(super) fn on_terminal(&self, args: &[&str]) -> OnTerminal {
         OnTerminal::start(self.command(args).into_std(), "")
-    }
-
-    /// Trust the Node like one that this machine has launched, or that was enrolled by hand.
-    pub(super) fn enrolled(&self, enrollment: Enrollment) {
-        let bindings = self.bench.machine.bindings();
-        let mut binding = bindings.read_by_id("studio").unwrap().unwrap();
-        binding.enrollment = enrollment;
-        bindings.save(&binding, None).unwrap();
     }
 
     /// Store a secret through a pipe.
