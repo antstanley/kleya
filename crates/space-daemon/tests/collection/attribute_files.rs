@@ -305,3 +305,72 @@ async fn names_of_attribute_files_are_decided_without_the_store() {
     a.stop().await;
     b.stop().await;
 }
+
+/// An earlier version has published attributes. A host that may not remove them there has nothing
+/// of its own that the others lack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limited_host_does_not_name_stored_attributes_as_its_own() {
+    let lab = Lab::new(0x57).await;
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.put("shared/x", &attributes(1)).await;
+    a.exchange().await;
+    b.exchange().await;
+    // `b` has not read the content, so it cannot tell, and shares the file as before.
+    b.ask(Ask::Rename("shared/x", "shared/._x")).await.unwrap();
+    let names = stored_names(&lab, SharedSlice::Coord).await;
+    assert!(names.contains(&"._x".to_owned()), "{names:?}");
+
+    let mut limited = lab.idle_host().await;
+    limited.limited_to = vec![lab.ws.clone()];
+    limited.start().await;
+    limited.exchange().await;
+    assert_eq!(limited.content_at("shared/._x").await, Some(attributes(1)));
+    // The root has to be another one, or nothing is compared.
+    b.ask(Ask::MakeDir("shared/dir")).await.unwrap();
+    limited.exchange().await;
+    limited.exchange().await;
+    let unpublished = limited.publication().await.unpublished;
+    assert_eq!(unpublished, Vec::<String>::new());
+    for host in [a, b, limited] {
+        host.stop().await;
+    }
+}
+
+/// A large tree has one such file for almost every other one, so they are not read one by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_attributes_are_read_at_the_same_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const FILES: u8 = 24;
+    let lab = Lab::new(0x58).await;
+    let stored: Vec<(String, Vec<u8>)> = (0..FILES)
+        .map(|seed| (format!("._{seed:02}"), attributes(seed)))
+        .collect();
+    let stored: Vec<(&str, &[u8])> = stored
+        .iter()
+        .map(|(name, content)| (name.as_str(), content.as_slice()))
+        .collect();
+    let host = host_with(&lab, &stored).await;
+    host.write("agent-1/a", b"content").await;
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let seen = Arc::clone(&most);
+    let hook = move |request: Request| {
+        let is_read = matches!(request.op, Op::Get | Op::Range);
+        let (now, most) = (Arc::clone(&now), Arc::clone(&seen));
+        Box::pin(async move {
+            if is_read && request.key.starts_with("packlets/") {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                now.fetch_sub(1, Ordering::SeqCst);
+            }
+            Act::Go
+        }) as Step
+    };
+    *host.line.hook.lock().unwrap() = Some(Arc::new(hook));
+    host.flush().await.unwrap();
+    *host.line.hook.lock().unwrap() = None;
+    let expected = files(&[("a", b"content")]);
+    assert_eq!(lab.committed_files().await, Ok(expected));
+    let most = most.load(Ordering::SeqCst);
+    assert!(most >= 4, "only {most} at the same time");
+    host.stop().await;
+}

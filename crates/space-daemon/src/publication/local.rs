@@ -26,6 +26,9 @@ pub(super) struct LocalArea {
     pub(super) files: RepoFiles,
     /// Paths that cannot be shared.
     pub(super) left_out: BTreeSet<String>,
+    /// How snapshots have the content of attribute files of macOS, if one does. An earlier version
+    /// has stored them.
+    pub(super) attributes: BTreeMap<String, InodePayload>,
 }
 
 /// Everything that is read of a capture.
@@ -80,13 +83,17 @@ impl LocalArea {
         // The root directory of a listing is one level, and the area another.
         let mut open: Vec<(u64, String, usize)> = vec![(root.ino, String::new(), 2)];
         while let Some((dir, prefix, depth)) = open.pop() {
-            for (name, ino) in view.dirents(dir)? {
+            let entries = view.dirents(dir)?;
+            attribute_files.prefetch(&entries)?;
+            for (name, ino) in entries {
                 let path = format!("{prefix}{name}");
                 if slice.leaves_out(&path) {
                     continue;
                 }
                 let inode = view.named_inode(ino)?;
                 if attribute_files.has(&name, &inode)? {
+                    area.attributes
+                        .extend(payload_of(&inode).map(|payload| (path, payload)));
                     continue;
                 }
                 match inode.ftype {

@@ -179,7 +179,9 @@ pub(crate) fn files_at(small: &SmallFiles<'_>, path: &str) -> Result<RepoFiles> 
             .map(|root| (root.ino, path.to_owned())),
     );
     while let Some((dir, path)) = open.pop() {
-        for (name, ino) in view.dirents(dir)? {
+        let entries = view.dirents(dir)?;
+        attribute_files.prefetch(&entries)?;
+        for (name, ino) in entries {
             let path = format!("{path}/{name}");
             let inode = view.named_inode(ino)?;
             match inode.ftype {

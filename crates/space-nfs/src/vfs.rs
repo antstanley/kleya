@@ -2114,9 +2114,7 @@ impl SpaceVfs {
             .and_then(|()| step.note(&mut tx))
             .and_then(|()| self.commit_edit(tx, &[&target_rel], Touched::Other))
             .map_err(|err| (change_failed(&err), err_wcc))?;
-        for (name, file) in hidden {
-            self.unlink_parent_ref(file.ino, child.ino, &name, file.nlink <= 1);
-        }
+        self.forget_hidden(child.ino, &hidden);
         if let Ok(mut pm) = self.parent_map.write() {
             pm.remove(&child.ino);
         }
@@ -2233,6 +2231,9 @@ impl SpaceVfs {
         check_not_workspace_root(&dest_rel)
             .map_err(|stat| (stat, Some(target.to_fattr3()), err_wcc))?;
         let now = self.store.next_monotonic_ns();
+        let names = self.names_of(file_ino);
+        Self::note_named_content(&tx, &mut target, (&names, name), now)
+            .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
         target.nlink = target.nlink.saturating_add(1);
         target.ctime_ns = now;
         entries.insert(name.to_owned(), file_ino);

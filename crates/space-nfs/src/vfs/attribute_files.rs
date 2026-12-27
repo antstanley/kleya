@@ -80,12 +80,12 @@ impl SpaceVfs {
     }
 
     /// The attribute files in a directory at `rel_path` that seems empty, because a listing of it
-    /// leaves them out. `None` if it has something else.
+    /// leaves them out, by name and number. `None` if it has something else.
     pub(super) fn hidden_entries(
         tx: &StoreTx<'_>,
         rel_path: &str,
         entries: BTreeMap<String, u64>,
-    ) -> Result<Option<Vec<(String, StoredInode)>>> {
+    ) -> Result<Option<Vec<(String, u64)>>> {
         if entries.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -95,14 +95,39 @@ impl SpaceVfs {
         }
         let mut hidden = Vec::with_capacity(entries.len());
         for (name, ino) in entries {
-            let inode = tx.inode(ino)?;
-            let Some(inode) = inode.filter(|it| tx.is_attribute_file(&name, it).unwrap_or(false))
-            else {
+            let Some(inode) = tx.inode(ino)? else {
                 return Ok(None);
             };
-            hidden.push((name, inode));
+            if !tx.is_attribute_file(&name, &inode)? {
+                return Ok(None);
+            }
+            hidden.push((name, ino));
         }
         Ok(Some(hidden))
+    }
+
+    /// Forget the places of the files in `hidden`, which have been deleted with the directory
+    /// `dir_ino`. One that has a name elsewhere is still there.
+    pub(super) fn forget_hidden(&self, dir_ino: u64, hidden: &[(String, u64)]) {
+        for (name, ino) in hidden {
+            let is_gone = matches!(self.store.get_inode(*ino), Ok(None));
+            self.unlink_parent_ref(*ino, dir_ino, name, is_gone);
+        }
+    }
+
+    /// Count the content of `file` as changed at `now_ns` if it gets the name `name` and becomes
+    /// a file of the user by that. No snapshot has it, because it was left out until now.
+    pub(super) fn note_named_content(
+        tx: &StoreTx<'_>,
+        file: &mut StoredInode,
+        (names, name): (&[String], &str),
+        now_ns: u64,
+    ) -> Result<()> {
+        let was_left_out = Self::touches(tx, names, file)? == Touched::Attributes;
+        if was_left_out && file.has_extents && !tx.is_attribute_file(name, file)? {
+            file.change_content(now_ns);
+        }
+        Ok(())
     }
 }
 

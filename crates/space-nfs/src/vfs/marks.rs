@@ -151,7 +151,7 @@ impl SpaceVfs {
     }
 
     /// Count the content of a file or tree as changed if it was renamed into a workspace from
-    /// where its snapshots did not contain it.
+    /// where its snapshots did not contain it, or was left out of them as an attribute file.
     pub(super) fn note_moved_content(
         &self,
         tx: &mut StoreTx<'_>,
@@ -162,7 +162,9 @@ impl SpaceVfs {
         let ignore = self.current_ignore();
         let to = edit_mark(to_rel, &ignore);
         let is_new_there = matches!(to, Some(EditMark::Workspace(_)));
-        if !is_new_there || to == edit_mark(from_rel, &ignore) {
+        let was_left_out = tx.is_attribute_file(last_name(from_rel), moved)?
+            && !tx.is_attribute_file(last_name(to_rel), moved)?;
+        if !is_new_there || (to == edit_mark(from_rel, &ignore) && !was_left_out) {
             return Ok(());
         }
         let mut waiting = vec![moved.clone()];

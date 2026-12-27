@@ -286,7 +286,9 @@ impl<'a> Walk<'a> {
             });
         }
         let mut slots = Vec::new();
-        for (name, ino) in self.view.dirents(dir_ino)? {
+        let entries = self.view.dirents(dir_ino)?;
+        self.attribute_files.prefetch(&entries)?;
+        for (name, ino) in entries {
             if self.rules.stop.is_cancelled() {
                 return Err(super::stopped());
             }

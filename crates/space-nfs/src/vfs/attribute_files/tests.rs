@@ -249,6 +249,73 @@ async fn only_content_of_the_user_counts_as_not_stored() {
     assert_eq!(at.unflushed().files, 2);
 }
 
+/// A snapshot has left it out, so its content is in none, however old it is.
+#[tokio::test]
+async fn an_attribute_file_that_becomes_one_of_the_user_counts_as_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = Mount::new(dir.path());
+    for path in ["ws/main/._a", "ws/main/._b", "ws/main/._c"] {
+        at.put(path, &attributes()).await;
+    }
+    at.create("ws/main/file").await;
+    let captured = at.0.begin_capture(&main_ws(), false).unwrap().until_ns;
+    let mut tx = at.0.store.begin(Room::Free).unwrap();
+    tx.update_edits(|edits| {
+        edits.confirm(&main_ws(), captured);
+        true
+    })
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(at.unflushed(), UnflushedContent::default());
+    at.rename("ws/main/._c", "ws/main/._d");
+    assert_eq!(at.unflushed(), UnflushedContent::default());
+    let bytes = ATTRIBUTES_BYTES as u64;
+    at.rename("ws/main/._a", "ws/main/a");
+    assert_eq!(at.unflushed(), UnflushedContent { files: 1, bytes });
+    at.link("ws/main/._b", "ws/main/b");
+    let both = UnflushedContent {
+        files: 2,
+        bytes: 2 * bytes,
+    };
+    assert_eq!(at.unflushed(), both);
+}
+
+/// A rename replaces an empty directory, and one that has only hidden files seems to be empty.
+#[tokio::test]
+async fn a_rename_replaces_a_directory_that_seems_to_be_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = Mount::new(dir.path());
+    let (new, old) = ("repo/.git/refs/heads/new", "repo/.git/refs/heads/old");
+    for path in [new, old] {
+        at.mkdir(path);
+        at.put(&format!("{path}/._x"), &attributes()).await;
+    }
+    at.put(&format!("{old}/._mine"), b"mine").await;
+    let ((parent, from), (_, to)) = (at.place(new), at.place(old));
+    let refused = at.0.rename(parent, from, parent, to).unwrap_err();
+    assert_eq!(refused.0, NfsStat3::NotEmpty);
+    assert!(at.find(&format!("{old}/._x")).is_some(), "nothing changed");
+
+    at.remove(&format!("{old}/._mine")).await;
+    let (hidden, moved) = (at.ino(&format!("{old}/._x")), at.ino(new));
+    at.link(&format!("{old}/._x"), "repo/.git/refs/heads/._kept");
+    at.rename(new, old);
+    assert_eq!((at.find(new), at.ino(old)), (None, moved));
+    assert_ne!(at.ino(&format!("{old}/._x")), hidden);
+    // Its other name is the only one now.
+    let left = at.0.store.get_inode(hidden).unwrap().unwrap();
+    assert_eq!(left.nlink, 1);
+    assert_eq!(at.0.names_of(hidden), ["repo/.git/refs/heads/._kept"]);
+    // Where listings show the files, the directory is not empty.
+    for path in ["shared/new", "shared/old"] {
+        at.mkdir(path);
+    }
+    at.put("shared/old/._x", &attributes()).await;
+    let ((parent, from), (_, to)) = (at.place("shared/new"), at.place("shared/old"));
+    let refused = at.0.rename(parent, from, parent, to).unwrap_err();
+    assert_eq!(refused.0, NfsStat3::NotEmpty);
+}
+
 #[tokio::test]
 async fn directories_and_links_with_such_a_name_are_ordinary() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,11 +1,14 @@
 //! Finds the attribute files of macOS in the store, which never leave this host.
 
-use space_core::{attribute_files::is_attribute_file, Result};
+use space_core::{
+    attribute_files::{is_attribute_file, is_attribute_name},
+    Result,
+};
 use space_nfs::{
     storage::{StoreView, StoredInode},
     SpaceVfs,
 };
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeMap};
 use tokio::runtime::Handle;
 
 /// Tells them from files of the user. Only for a thread that may wait.
@@ -23,6 +26,22 @@ impl<'a> AttributeFiles<'a> {
             view,
             has_failed: Cell::new(false),
         }
+    }
+
+    /// Have the content fetched that will decide about these entries of a directory, as far as it
+    /// is not on this host, so that [`Self::has`] need not wait for each of them in turn.
+    pub(crate) fn prefetch(&self, entries: &BTreeMap<String, u64>) -> Result<()> {
+        let mut unknown = Vec::new();
+        for (name, ino) in entries.iter().filter(|(name, _)| is_attribute_name(name)) {
+            let inode = self.view.named_inode(*ino)?;
+            if self.view.is_attribute_file(name, &inode)?.is_none() {
+                unknown.extend(inode.first_chunk());
+            }
+        }
+        if !unknown.is_empty() && !self.has_failed.get() {
+            self.vfs.flights().prefetch(&unknown);
+        }
+        Ok(())
     }
 
     /// Whether the file is one under `name`.
