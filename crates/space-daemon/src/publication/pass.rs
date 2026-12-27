@@ -120,6 +120,21 @@ impl Memory {
         Some(format!("the shared repository is not applied: {reason}"))
     }
 
+    /// Have the next pass look for every file that all hosts have, because some that this host had
+    /// were deleted here. Returns `false` if that was done before for the same root.
+    pub fn look_again(&mut self) -> bool {
+        let root = self.union.stored.as_ref();
+        let root = root.and_then(|stored| stored.root.as_ref());
+        let etag = root.map(|root| root.etag().to_owned());
+        if etag == self.refilled {
+            return false;
+        }
+        self.union.forget_files();
+        self.settled = None;
+        self.refilled = etag;
+        true
+    }
+
     /// Forget what depends on the grant.
     pub fn change_grant(&mut self) {
         self.settled = None;
@@ -608,14 +623,9 @@ impl SliceJob {
         memory.waiting = None;
         if let Some(id) = merged.missing.first() {
             debug!(id, "an operation of jj is not here");
-            let root = memory.union.stored.as_ref();
-            let root = root.and_then(|stored| stored.root.as_ref());
-            let etag = root.map(|root| root.etag().to_owned());
             // It may have been here before. If not, looking again for each root is enough.
-            if etag != memory.refilled {
+            if memory.look_again() {
                 self.blocking(forget_adopted).await?;
-                memory.union.forget_files();
-                memory.refilled = etag;
             }
         }
         Ok(merged)

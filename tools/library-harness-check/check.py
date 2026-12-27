@@ -3,8 +3,8 @@
 
 Each harness gets a home directory with settings of a user, into which `attach_library` attaches a
 Library as `kleya-noded` does, and a clean environment. At the end the Library is removed again.
-Two servers record how they are started and called. Nothing logs in, and nothing outside the
-directory of --work is changed. See README.md.
+Two servers record how they are started and called. Nothing logs in, unless --login gives a harness
+the key of an account, and nothing outside the directory of --work is changed. See README.md.
 """
 
 import argparse
@@ -14,6 +14,7 @@ import os
 import pathlib
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -26,10 +27,32 @@ HERE = pathlib.Path(__file__).resolve().parent
 SECRET = "a 'b' \"c\" $(touch pwned) `touch pwned` $HOME ${HOME} \\ *"
 # Without the characters `"`, `\`, `$` and `{`: Claude Code expands `${HOME}` in the value of a
 # variable once more, and OpenCode 1 puts the value into the text of its JSON file.
-HEADER_SECRET = "a 'b' `touch pwned` }()[]<>|;&*?#%=~+/,.:!@^_- z"
+# It begins with `!`, because OMP runs such a value if it stands in the wrong place.
+HEADER_SECRET = "!touch pwned; a 'b' `touch pwned` }()[]<>|;&*?#%=~+/,.:!@^_- z"
+# Literals that OMP would replace, run or leave out if they were written as they are.
+LITERALS = {
+    "CHECK_LITERAL": "literal",
+    "CHECK_LITERAL_NAME": "HOME",
+    "CHECK_LITERAL_COMMAND": "!touch pwned; echo it's",
+    "CHECK_LITERAL_EMPTY": "",
+}
+LITERAL_HEADERS = {
+    "X-Check-Literal": "literal",
+    "X-Check-Name": "HOME",
+    "X-Check-Command": "!touch pwned; echo it's",
+}
 ARGUMENT = "x 'y' \"z\" $(touch pwned) `touch pwned` $1 *"
 WAIT_SECONDS = 45
-LOGIN_NEEDED = "not checked, lists its skills only after a login"
+LOGIN_WAIT_SECONDS = 180  # A model answers.
+LOGIN_NEEDED = "not checked, needs a login"
+# Harnesses that show a point only after a login.
+LOGIN_SKILLS = ("antigravity", "kiro", "kiro-v2")
+LOGIN_SERVERS = ("kiro", "kiro-v2")
+# The variable with the key of an account, for each harness that --login supports.
+LOGIN_VARIABLES = {"kiro": "KIRO_API_KEY", "kiro-v2": "KIRO_API_KEY"}
+KIRO_NOT_LOGGED_IN = "You are not logged in"
+# Only the text of a skill has its word, so a harness that knows the word has read the skill.
+SKILL_WORDS = {"check-skill": "marzipan", "plugin-skill": "periscope"}
 # Settings that a user had before, with comments and layout that must survive.
 SETTINGS = {
     "codex": (".codex/config.toml", "# mine\nhide_agent_reasoning = true  # keep\n\n[tui]\n# x\n"),
@@ -39,6 +62,10 @@ SETTINGS = {
     "opencode-2": (".config/opencode/opencode.jsonc",
                    '{\n    // mine\n    "share": "disabled", /* keep */\n}\n'),
     "antigravity": (".gemini/config/mcp_config.json", '{\n   "mcpServers": {}\n}\n'),
+    "kiro": (".kiro/settings/mcp.json", '{\n   "mcpServers": {}\n}\n'),
+    "kiro-v2": (".kiro/settings/mcp.json", '{\n   "mcpServers": {}\n}\n'),
+    # OMP ignores a file with comments.
+    "omp": (".omp/agent/mcp.json", '{\n   "disabledServers": ["mine"],\n   "mcpServers": {}\n}\n'),
 }
 VARIABLES = {
     "KLEYA_MCP_CHECK_STDIO__CHECK_TOKEN": SECRET,
@@ -52,6 +79,10 @@ def write(path, text, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     path.chmod(mode)
+
+
+def inline_table(values):
+    return ", ".join(f"{name} = {json.dumps(value)}" for name, value in values.items())
 
 
 def write_library(root, log, port):
@@ -69,18 +100,18 @@ path = "skills/check-skill"
 [mcp.check-stdio]
 command = {python}
 args = [{script}, {json.dumps(str(log))}, "check-stdio", {json.dumps(ARGUMENT)}]
-env = {{ CHECK_LITERAL = "literal", CHECK_TOKEN = {token} }}
+env = {{ {inline_table(LITERALS)}, CHECK_TOKEN = {token} }}
 cwd = "my work"
 
 [mcp.check-http]
 url = "http://127.0.0.1:{port}/credential"
 headers = {{ X-Check-Literal = "literal", X-Check-Key = {token} }}
 bearer = {token}
-harnesses = ["claude-code", "codex", "opencode", "grok"]
+harnesses = ["claude-code", "codex", "opencode", "grok", "kiro", "omp"]
 
 [mcp.check-literal]
 url = "http://127.0.0.1:{port}/literal"
-headers = {{ X-Check-Literal = "literal" }}
+headers = {{ {inline_table(LITERAL_HEADERS)} }}
 
 [plugins.check]
 path = "plugins/check"
@@ -88,13 +119,18 @@ path = "plugins/check"
 [plugins.check.mcp.check-plugin]
 env = {{ CHECK_TOKEN = {token} }}
 """)
-    skill = "---\nname: {0}\ndescription: Checks that a harness finds {0}.\n---\n\nSay hello.\n"
-    write(root / "skills/check-skill/SKILL.md", skill.format("check-skill"))
+    skill = (
+        "---\nname: {0}\ndescription: Checks that a harness finds {0}.\n---\n\n"
+        "Say hello from {0}.\n\nThe word of this skill is {1}.\n"
+    )
+    text = skill.format("check-skill", SKILL_WORDS["check-skill"])
+    write(root / "skills/check-skill/SKILL.md", text)
     plugin = root / "plugins/check"
     schemas = "https://agent-plugins.org/schemas/1.1.0/"
     manifest = {"$schema": schemas + "plugin.schema.json", "name": "check"}
     write(plugin / "plugin.json", json.dumps(manifest))
-    write(plugin / "skills/plugin-skill/SKILL.md", skill.format("plugin-skill"))
+    text = skill.format("plugin-skill", SKILL_WORDS["plugin-skill"])
+    write(plugin / "skills/plugin-skill/SKILL.md", text)
     entry = {
         "type": "stdio",
         "command": "./bin/serve",
@@ -120,6 +156,7 @@ class Run:
         self.project.mkdir()
         self.log = self.root / "servers.jsonl"
         self.output = self.root / "output.txt"
+        self.extra = {}  # Points that only this harness has.
         self.http = server.http_server(self.log)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         write_library(self.root / "library", self.log, self.http.server_address[1])
@@ -140,6 +177,10 @@ class Run:
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             **VARIABLES,
         }
+        self.login = None  # The key of an account, only with --login.
+        if name in options.login:
+            self.login = os.environ[LOGIN_VARIABLES[name]]
+            self.env[LOGIN_VARIABLES[name]] = self.login
 
     def call(self, *args, timeout=WAIT_SECONDS):
         """Run the harness without a terminal and return what it printed."""
@@ -158,9 +199,21 @@ class Run:
                 os.killpg(process.pid, 9)
                 text = process.communicate()[0] + b"\n[stopped after the time limit]"
         text = text.decode(errors="replace")
+        if self.login:
+            text = text.replace(self.login, "[key]")
         with self.output.open("a") as output:
             output.write(f"$ {self.name} {' '.join(args)}\n{text}\n")
         return text
+
+    def stop_leftovers(self):
+        """End background processes of the harness, known by the home directory of this run."""
+        home = f"HOME={self.home}".encode()
+        for directory in pathlib.Path("/proc").glob("[0-9]*"):
+            try:
+                if home in (directory / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(directory.name), signal.SIGKILL)
+            except OSError:
+                continue  # Another user's process, or one that has just ended.
 
     def records(self):
         if not self.log.exists():
@@ -256,6 +309,35 @@ def antigravity(run):
     return run.call("-p", "hello", "--print-timeout", "20s")
 
 
+def kiro(run):
+    """Without a login, Kiro shows nothing: even its list of servers asks for one."""
+    text = run.call("mcp", "list", "global")
+    names = ("check-stdio", "check-http", "check-literal", "check-plugin")
+    missing = [name for name in names if name not in text]
+    result = f"not seen: {', '.join(missing)}" if missing else "ok"
+    if missing and KIRO_NOT_LOGGED_IN in text:
+        result = LOGIN_NEEDED
+    run.extra["configuration is read"] = result
+    if not run.login:
+        return []
+    # Starts every server before the question, which goes to a model.
+    engine = "--v2" if run.name == "kiro-v2" else "--v3"
+    question = f"Load the skills {' and '.join(SKILL_WORDS)}. Answer with the word that each names."
+    options = ("--no-interactive", "--require-mcp-startup")
+    text = run.call("chat", engine, *options, question, timeout=LOGIN_WAIT_SECONDS)
+    return [name for name, word in SKILL_WORDS.items() if word in text.lower()]
+
+
+def omp(run):
+    # A list of the resources waits for every configured server. It needs no model.
+    run.call("read", "mcp://")
+    run.wait_for("check-stdio", "check-plugin", "/credential", "/literal")
+    # An error names every skill, so only the text of a skill shows that it was found.
+    names = ("check-skill", "plugin-skill")
+    texts = {name: run.call("read", f"skill://{name}") for name in names}
+    return [name for name, text in texts.items() if f"Say hello from {name}." in text]
+
+
 HARNESSES = {
     "claude-code": claude_code,
     "codex": codex,
@@ -263,6 +345,9 @@ HARNESSES = {
     "opencode-2": opencode_2,
     "grok": grok,
     "antigravity": antigravity,
+    "kiro": kiro,
+    "kiro-v2": kiro,
+    "omp": omp,
 }
 
 
@@ -292,7 +377,7 @@ def verify(run, skills):
     def outcome(server, expected):
         found = [r for r in records if r["server"] == server]
         if not found:
-            return "not seen"
+            return LOGIN_NEEDED if run.name in LOGIN_SERVERS and not run.login else "not seen"
         wrong = [r for r in found if any(r[key] != value for key, value in expected.items())]
         return f"FAIL {json.dumps(wrong[0])}" if wrong else "ok"
 
@@ -302,14 +387,14 @@ def verify(run, skills):
         "stdio, hostile value": outcome("check-stdio", {
             "args": [ARGUMENT],
             "cwd": str(run.home / "my work"),
-            "env": {"CHECK_TOKEN": SECRET, "CHECK_LITERAL": "literal"},
+            "env": {"CHECK_TOKEN": SECRET, **LITERALS},
         }),
         "stdio of a plugin": outcome("check-plugin", {
             "args": [f"{contents}/x", f"{data}/y"],
             "cwd": str(contents),
             "env": {"CHECK_TOKEN": SECRET, "PLUGIN_ROOT": str(contents), "PLUGIN_DATA": str(data)},
         }),
-        "http, literal header": outcome("/literal", {"headers": {"X-Check-Literal": "literal"}}),
+        "http, literal headers": outcome("/literal", {"headers": LITERAL_HEADERS}),
     }
     if run.name != "antigravity":
         results["http, credential"] = outcome("/credential", {"headers": {
@@ -319,7 +404,9 @@ def verify(run, skills):
         }})
     for skill in ("check-skill", "plugin-skill"):
         found = "ok" if skill in skills else "not seen"
-        results[f"skill {skill}"] = LOGIN_NEEDED if run.name == "antigravity" else found
+        login_needed = run.name in LOGIN_SKILLS and not run.login
+        results[f"skill {skill}"] = LOGIN_NEEDED if login_needed else found
+    results.update(run.extra)
     results["settings after detach"] = detach(run)
     leaked = [str(p) for p in run.root.rglob("pwned")]
     results["no value ran as shell text"] = f"FAIL {leaked}" if leaked else "ok"
@@ -333,6 +420,7 @@ def check(name, binary, options):
         skills = HARNESSES[name](run)
         return version[-1] if version else "?", verify(run, skills)
     finally:
+        run.stop_leftovers()
         run.http.shutdown()
 
 
@@ -341,15 +429,22 @@ def main():
     parser.add_argument("--attach", required=True, help="the built example attach_library")
     parser.add_argument("--work", required=True, help="new directory for homes, logs and output")
     parser.add_argument("--path", default="", help="directory of node, if needed")
+    parser.add_argument("--login", action="append", default=[], choices=LOGIN_VARIABLES,
+                        help="give this harness its key from the environment, and ask a model")
     parser.add_argument("harness", nargs="+", metavar="NAME=BINARY", help=", ".join(HARNESSES))
     options = parser.parse_args()
     options.attach = shutil.which(options.attach) or parser.error("--attach is not executable")
     options.work = str(pathlib.Path(options.work).absolute())
-    pathlib.Path(options.work).mkdir(mode=0o700)
     chosen = dict(item.split("=", 1) for item in options.harness)
     unknown = chosen.keys() - HARNESSES.keys()
     if unknown:
         parser.error(f"unknown: {', '.join(unknown)}")
+    for name in options.login:
+        if name not in chosen:
+            parser.error(f"--login {name} needs {name}=BINARY")
+        if not os.environ.get(LOGIN_VARIABLES[name]):
+            parser.error(f"--login {name} needs {LOGIN_VARIABLES[name]} in the environment")
+    pathlib.Path(options.work).mkdir(mode=0o700)
     with concurrent.futures.ThreadPoolExecutor() as pool:
         runs = {name: pool.submit(check, name, path, options) for name, path in chosen.items()}
     failed = False

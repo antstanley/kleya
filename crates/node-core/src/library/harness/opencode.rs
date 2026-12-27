@@ -19,6 +19,7 @@ pub(super) fn table(servers: &BTreeMap<LibraryServerName, Resolved>) -> ConfigTa
         harness: HarnessId::Opencode,
         files: FILES,
         format: ConfigFormat::Jsonc,
+        is_strict_json: false,
         keys: &["mcp", "servers"],
         entries: entries(servers, entry),
     }

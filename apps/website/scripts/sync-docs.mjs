@@ -48,7 +48,7 @@ export const DOC_MAP = Object.freeze({
     route: "/guides/library/",
     title: "Library Guide",
     description:
-      "One definition of skills, MCP servers and plugins for Claude Code, Codex, OpenCode, Grok Build and Antigravity CLI, checked with kleya library check.",
+      "One definition of skills, MCP servers and plugins for Claude Code, Codex, OpenCode, Grok Build, Antigravity CLI, Kiro CLI and OMP, checked with kleya library check.",
     order: 3,
   },
   "capabilities.md": {

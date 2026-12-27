@@ -195,6 +195,18 @@
       },
       "description": "File below creds/secrets/. All times are Unix seconds. value is absent on macOS, where the Keychain has it."
     },
+    "SecretApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "fingerprint", "given", "expires"],
+      "properties": {
+        "version": { "const": "1" },
+        "fingerprint": { "$ref": "#/$defs/SecretFingerprint" },
+        "given": { "type": "integer", "minimum": 0 },
+        "expires": { "type": "integer", "minimum": 0 }
+      },
+      "description": "File below creds/approvals/, Unix seconds. Not valid unless expires is 1 to 168 hours after given."
+    },
     "SecretDelivery": {
       "type": "object",
       "additionalProperties": false,

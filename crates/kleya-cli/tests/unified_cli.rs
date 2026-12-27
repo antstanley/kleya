@@ -281,6 +281,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 store_retained: false,
                 durability: Some(DurabilityStatus::default()),
                 hydration: None,
+                host_files: Vec::new(),
                 grant: None,
                 stuck_mount: None,
                 lost_writes: None,

@@ -96,14 +96,27 @@ pub enum ProviderNodeState {
     Pending,
     /// Node is running and reachable over the network.
     Running,
-    /// Node is shutting down / stopping.
+    /// Node is being stopped, and can come back.
     Stopping,
-    /// Node is stopped.
+    /// Node is stopped, and can come back.
     Stopped,
+    /// Node is being terminated, and never runs again.
+    Terminating,
     /// Node has been permanently terminated.
     Terminated,
     /// Provider reported an unrecognized or transitional state.
     Unknown,
+}
+
+impl ProviderNodeState {
+    /// Whether the Node never runs again. Its name is then free for another one.
+    #[must_use]
+    pub const fn has_ended(self) -> bool {
+        match self {
+            Self::Terminating | Self::Terminated => true,
+            Self::Pending | Self::Running | Self::Stopping | Self::Stopped | Self::Unknown => false,
+        }
+    }
 }
 
 /// Compute target kind supported by a provider plugin.
@@ -785,6 +798,10 @@ pub enum NodeProviderResponse {
         code: ProviderErrorCode,
         /// Operator-facing diagnostic message.
         message: String,
+        /// Only with `not-found` for `describe`: the verified scope in which no machine has the
+        /// ID. `kleya` may then remove the record of the Node with its key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
     },
 }
 
@@ -858,9 +875,12 @@ impl NodeProviderResponse {
             }
             Self::SetupPlan { plan, .. } => plan.validate(),
             Self::SetupStep { outcome, .. } => outcome.validate_reply(),
-            Self::Error { message, .. } => {
+            Self::Error { message, scope, .. } => {
                 if message.is_empty() {
                     return Err(config_invalid("error message must be nonempty"));
+                }
+                if scope.as_deref().is_some_and(str::is_empty) {
+                    return Err(config_invalid("error scope must be nonempty when set"));
                 }
                 Ok(())
             }
@@ -923,6 +943,25 @@ mod tests {
         }
         assert!(is_node_name("My Box, 2*"));
         assert!(!is_node_name("dev\nbox"));
+    }
+
+    #[test]
+    fn only_a_state_from_which_no_node_returns_is_an_end() {
+        use ProviderNodeState as State;
+        for (state, name, ended) in [
+            (State::Pending, "pending", false),
+            (State::Running, "running", false),
+            (State::Stopping, "stopping", false),
+            (State::Stopped, "stopped", false),
+            (State::Terminating, "terminating", true),
+            (State::Terminated, "terminated", true),
+            (State::Unknown, "unknown", false),
+        ] {
+            assert_eq!(state.has_ended(), ended, "{name}");
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+            let read: ProviderNodeState = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(read, state);
+        }
     }
 
     #[test]
@@ -1193,6 +1232,26 @@ mod tests {
         assert!(line.contains(r#""dry_run_summary":null"#));
         let decoded: NodeProviderResponse = decode_rpc_line(&line).unwrap();
         assert_eq!(decoded, launched);
+    }
+
+    #[test]
+    fn an_error_names_a_scope_only_if_it_has_one() {
+        let error = |scope: Option<&str>| NodeProviderResponse::Error {
+            id: 2,
+            code: ProviderErrorCode::NotFound,
+            message: "none".into(),
+            scope: scope.map(str::to_owned),
+        };
+        // A `kleya` from before this field reads every other error.
+        let line = encode_rpc_line(&error(None)).unwrap();
+        assert!(!line.contains("scope"), "{line}");
+        for sent in [error(None), error(Some("123456789012/eu-west-1"))] {
+            sent.validate().unwrap();
+            let line = encode_rpc_line(&sent).unwrap();
+            let read: NodeProviderResponse = decode_rpc_line(&line).unwrap();
+            assert_eq!(read, sent);
+        }
+        assert!(error(Some("")).validate().is_err());
     }
 
     #[test]

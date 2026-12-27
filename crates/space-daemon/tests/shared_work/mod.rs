@@ -7,6 +7,8 @@
 #[cfg(target_os = "linux")]
 mod attributes;
 mod conflicts;
+#[cfg(target_os = "linux")]
+mod copied;
 mod following;
 mod moves;
 mod narrow;

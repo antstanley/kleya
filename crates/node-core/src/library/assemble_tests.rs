@@ -587,7 +587,7 @@ fn a_bundle_survives_the_way_to_a_node() {
 #[test]
 fn the_digest_of_fixed_contents_never_changes() {
     let (library, _) = with_skills(&[("SKILL.md", &skill("a"))]).unwrap();
-    let harnesses = r#"["antigravity","claude-code","codex","grok","opencode"]"#;
+    let harnesses = r#"["antigravity","claude-code","codex","grok","kiro","omp","opencode"]"#;
     let files = r#"[{"executable":false,"path":"skills/a/SKILL.md","size":31}]"#;
     let index = format!(
         "{{\"files\":{files},\"harnesses\":{harnesses},\"name\":\"team\",\"plugins\":[],\

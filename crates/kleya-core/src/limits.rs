@@ -50,6 +50,12 @@ pub const PRESETS_MAX: usize = 16;
 pub const SECRET_COPY_HOURS: u64 = 24;
 /// Longest life that the operator can give the copy of a secret in a daemon, in hours.
 pub const SECRET_COPY_HOURS_MAX: u64 = 168;
+/// Length of an approval in advance, unless the operator says another, in hours.
+pub const APPROVAL_HOURS: u64 = 12;
+/// Longest approval in advance that the operator can give, in hours. The shortest is 1.
+pub const APPROVAL_HOURS_MAX: u64 = 168;
+/// CLI: wait for the answer to the question of `kleya creds approve`, in seconds.
+pub const APPROVAL_PROMPT_SECONDS: u64 = 60;
 /// How long a Node waits for the request that names the secrets of a run, before it wipes them.
 pub const RUN_CREDENTIALS_SECONDS: u64 = 60;
 /// Packets with secrets of runs that wait on a Node at the same time.
@@ -145,6 +151,9 @@ pub const TERMINATE_UNMOUNT_TIMEOUT_SECONDS: u64 = 35;
 /// CLI: pause before a Space that a Node does not know is asked for again. It is unknown for up
 /// to 2 s while its daemon registers once more.
 pub const TERMINATE_RECHECK_SECONDS: u64 = 3;
+/// CLI: age of the record of a Node from which a provider that does not know the Node is right. A
+/// provider can take minutes to show a new one.
+pub const NODE_RECORD_SETTLE_SECONDS: u64 = 600;
 /// Node: time that systemd gives a Space's daemon to unmount and flush before it kills it.
 pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
 /// Node: part of the memory that `kleya-noded` and all programs that it starts may use together.
@@ -241,6 +250,8 @@ const _: () = assert!(SECRET_NAME_BYTES_MAX <= PLUGIN_NAME_BYTES_MAX);
 const _: () = assert!(SECRET_VARIABLE_BYTES_MAX > "DATABASE_URL".len());
 const _: () = assert!(SECRET_BYTES_MAX < IPC_FRAME_BYTES_MAX && PRESETS_MAX <= SECRETS_MAX);
 const _: () = assert!(0 < SECRET_COPY_HOURS && SECRET_COPY_HOURS <= SECRET_COPY_HOURS_MAX);
+const _: () = assert!(0 < APPROVAL_HOURS && APPROVAL_HOURS <= APPROVAL_HOURS_MAX);
+const _: () = assert!(APPROVAL_PROMPT_SECONDS > 0);
 const _: () = assert!(DELIVERIES_BYTES_MAX == 67_108_864);
 const _: () = assert!(RUN_CREDENTIALS_SECONDS > 0 && RUN_CREDENTIALS_MAX > 0);
 const _: () = assert!(RUN_CREDENTIALS_BYTES_MAX > SECRET_BYTES_MAX);
@@ -251,6 +262,8 @@ const _: () = assert!(SESSION_MEMORY_PERCENT >= 50 && SESSION_MEMORY_PERCENT <= 
 const _: () = assert!(SESSION_MEMORY_BYTES_MIN < SESSION_MEMORY_BYTES_MAX);
 const _: () = assert!(SESSION_OOM_SCORE_ADJ >= 1 && SESSION_OOM_SCORE_ADJ <= 1_000);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
+// AWS asks for "a few minutes".
+const _: () = assert!(NODE_RECORD_SETTLE_SECONDS >= 300);
 const _: () = assert!(REVOKE_SPACE_CHECK_TIMEOUT_SECONDS > 0);
 const _: () = assert!(REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS > 0);
 // A change reads what the search has read, and more.

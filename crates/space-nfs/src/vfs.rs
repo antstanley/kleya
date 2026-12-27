@@ -471,6 +471,12 @@ impl SpaceVfs {
         Ok(())
     }
 
+    /// Content of `repo/.git/kleya-space/allowed_signers`, for a disk on which it is a file.
+    pub fn allowed_signers(&self) -> Vec<u8> {
+        let signers = self.allowed_signers.read();
+        signers.unwrap_or_else(PoisonError::into_inner).0.clone()
+    }
+
     /// Seed a remote sparse file (`Inline`, `SingleChunk`, or `Chunked`) at a Space-relative path.
     pub fn seed_remote_file(
         &self,

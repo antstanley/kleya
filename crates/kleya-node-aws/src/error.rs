@@ -15,6 +15,16 @@ pub enum AwsPluginError {
     /// Requested AWS resource was not found.
     #[error("{0}")]
     NotFound(String),
+    /// AWS says that no instance has the ID.
+    #[error("instance {instance} not found in {region}")]
+    NoInstance {
+        /// The ID that was asked for.
+        instance: String,
+        /// The region that was asked, and whether that was not at AWS itself.
+        region: String,
+        /// The account and region that were asked, if AWS itself has named the account.
+        scope: Option<String>,
+    },
     /// Wait deadline elapsed before target state was reached.
     #[error("{0}")]
     Timeout(String),
@@ -86,7 +96,9 @@ impl AwsPluginError {
     pub fn code(&self) -> ProviderErrorCode {
         match self {
             Self::ConfigInvalid(_) => ProviderErrorCode::ConfigInvalid,
-            Self::NotFound(_) | Self::SsmMissing(_) => ProviderErrorCode::NotFound,
+            Self::NotFound(_) | Self::NoInstance { .. } | Self::SsmMissing(_) => {
+                ProviderErrorCode::NotFound
+            }
             Self::Timeout(_) => ProviderErrorCode::Timeout,
             Self::Unmanaged(_) => ProviderErrorCode::Unmanaged,
             Self::Cancelled(_) => ProviderErrorCode::Cancelled,
@@ -97,6 +109,15 @@ impl AwsPluginError {
             Self::Replaced { .. } | Self::MissingField(_) | Self::Sdk(_) => {
                 ProviderErrorCode::Provider
             }
+        }
+    }
+
+    /// The verified account and region in which no instance has the ID that was asked for.
+    #[must_use]
+    pub fn verified_absence(&self) -> Option<&str> {
+        match self {
+            Self::NoInstance { scope, .. } => scope.as_deref(),
+            _ => None,
         }
     }
 

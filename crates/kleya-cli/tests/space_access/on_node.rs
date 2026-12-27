@@ -2,16 +2,17 @@
 //! kernel has mounted there. Both `kleyad` run in this process and reach each other on loopback.
 
 use super::{nfs_client::kernel::can_mount, nfs_client::kernel::MountGuard, Bench, Machine, Out};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_cli::node::manual_enroll_nonce;
 use kleya_core::{remote::Enrollment, AlpnName, CapabilityName, PluginName};
 use kleya_daemon::{
     core_session::DaemonCoreHandler,
     supervision::{CapabilitySupervisor, UnitController},
 };
-use kleya_ipc::{HostBinding, HostBindingState, NodeKind};
+use kleya_ipc::{EnrollOpenRequest, HostBinding, HostBindingState, NodeKind};
 use kleya_net::{
-    bind_endpoint, close_endpoint, identity::save_host_binding, storage::private_dir, BusRouter,
-    BusServer, HostIdentity,
+    bind_endpoint, close_endpoint, enroll_helper::EnrollOpener, identity::save_host_binding,
+    storage::private_dir, BusRouter, BusServer, HostIdentity,
 };
 use node_core::NodeReadinessProbe;
 use node_daemon::bus::{run_node_daemon, NodeDaemonOptions};
@@ -39,13 +40,25 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+// Only for the tests with a stored secret.
+#[cfg(not(target_os = "macos"))]
+use {
+    kleya_cli::bus::{KleyadBus, RuntimePaths},
+    kleya_ipc::{CoreFrame, RemoteCoreOptions},
+    std::os::unix::fs::PermissionsExt as _,
+};
 
 // On macOS it would change the real Keychain of whoever runs the tests.
 #[cfg(not(target_os = "macos"))]
 mod stored;
 
 #[cfg(not(target_os = "macos"))]
+mod approved;
+#[cfg(not(target_os = "macos"))]
 mod programs;
+#[cfg(not(target_os = "macos"))]
+mod replaced;
 
 /// The daemons run already, so `kleyad` has no unit to change.
 struct NoUnits;
@@ -118,17 +131,30 @@ impl Node {
 
     /// The same with other options for the daemon of the Space.
     pub async fn start_with(bench: &Bench, change: impl FnOnce(&mut DaemonOptions)) -> Self {
+        Self::start_expecting(bench, Enrollment::Fingerprint, change).await
+    }
+
+    /// A Node that expects its controller to enroll it in this way.
+    async fn start_expecting(
+        bench: &Bench,
+        enrollment: Enrollment,
+        change: impl FnOnce(&mut DaemonOptions),
+    ) -> Self {
         // The path of a socket has to be short.
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let path = |name: &str| tmp.path().join(name);
         let cancel = CancellationToken::new();
         let controller = Kleyad::new(&path("controller")).await;
-        let handler = DaemonCoreHandler::new(path("controller"));
+        private_dir(&path("plugins")).unwrap();
+        let mut handler = DaemonCoreHandler::new(path("controller"));
+        handler.bin_dir = Some(path("plugins"));
         controller.serve(&bench.machine.path("run"), handler, &cancel);
 
         let kleyad = Kleyad::new(&path("state")).await;
-        expect_controller(&controller, &path("state"));
+        let expected = pending(&controller, enrollment);
+        save_host_binding(&expected, &path("state/binding.json")).unwrap();
         let mut handler = DaemonCoreHandler::new(path("state"));
+        handler.opener = Some(Arc::new(Unsealed));
         private_dir(&path("bin")).unwrap();
         let supervisor = CapabilitySupervisor::new(path("bin"), Arc::new(NoUnits));
         handler.supervisor = Some(Arc::new(supervisor));
@@ -225,6 +251,35 @@ impl Node {
         self.kleya(machine, &args).await.exits(0);
     }
 
+    /// Pair the Node by the secret of its launch, as `kleya launch` does when it has started.
+    #[cfg(not(target_os = "macos"))]
+    async fn launched(&self, machine: &Machine) {
+        // Of the provider only the part that seals the secret. This one leaves it readable.
+        let sealer = self.tmp.path().join("plugins/kleya-node-mock");
+        let script = "#!/bin/sh\nsed 's/.*\"secret_b64\":\"\\([^\"]*\\)\".*/\
+                      {\"kind\":\"sealed\",\"id\":1,\"envelope_b64\":\"\\1\"}/'\n";
+        fs::write(&sealer, script).unwrap();
+        fs::set_permissions(&sealer, fs::Permissions::from_mode(0o700)).unwrap();
+        let run = machine.path("run");
+        let paths = RuntimePaths {
+            kleyad_sock: run.join("kleyad.sock"),
+            streams_sock: run.join("kleyad-streams.sock"),
+            runtime_dir: run,
+        };
+        let mut bus = KleyadBus::connect_existing(&paths).await.unwrap().unwrap();
+        let options = RemoteCoreOptions {
+            target_endpoint: Some(self.kleyad.identity.endpoint_id()),
+            direct_addrs: self.kleyad.addresses().split(',').map(Into::into).collect(),
+            ..RemoteCoreOptions::default()
+        };
+        let binding = pending(&self.controller, Enrollment::Secret);
+        let asked = bus.remote_core_with_options(binding, CoreFrame::Park, options);
+        let paired = asked.await.unwrap().0.unwrap();
+        assert_eq!(paired.state, HostBindingState::Paired);
+        assert_eq!(paired.enrollment, Enrollment::Secret);
+        machine.bindings().save(&paired, None).unwrap();
+    }
+
     /// Give the Space on the Node credentials, as `kleya space creds sync` does.
     async fn sync(&self, bench: &Bench, name: &str, value: &str) {
         let expires = bench.clock.now_unix() + 1_800;
@@ -256,25 +311,37 @@ impl Node {
     }
 }
 
-/// Have the Node in `state` accept `controller` by the fingerprint of the Node.
-fn expect_controller(controller: &Kleyad, state: &Path) {
+/// Opens what the sealer of [`Node::launched`] has not closed.
+struct Unsealed;
+
+#[async_trait::async_trait]
+impl EnrollOpener for Unsealed {
+    async fn open(&self, request: &EnrollOpenRequest) -> kleya_core::Result<Zeroizing<[u8; 32]>> {
+        let secret = STANDARD.decode(&request.envelope_b64).unwrap();
+        Ok(Zeroizing::new(secret.try_into().unwrap()))
+    }
+}
+
+/// The binding of `studio` before its first contact with `controller`.
+fn pending(controller: &Kleyad, enrollment: Enrollment) -> HostBinding {
     let controller = controller.identity.endpoint_id();
-    let binding = HostBinding {
+    let by_hand = enrollment == Enrollment::Fingerprint;
+    let provider = if by_hand { "manual" } else { "mock" };
+    HostBinding {
         node_kind: NodeKind::BareMetal,
-        provider: PluginName::new("manual").unwrap(),
+        provider: PluginName::new(provider).unwrap(),
         scope: "manual".into(),
         host_id: "studio".into(),
         nonce: manual_enroll_nonce(&controller, "studio"),
-        delivery_key: None,
+        delivery_key: (!by_hand).then(|| "key".into()),
         controller,
         node_endpoint: None,
         node_pqc: None,
         pairing_key: None,
-        enrollment: Enrollment::Fingerprint,
+        enrollment,
         state: HostBindingState::Pending,
         revoke_acknowledged: false,
-    };
-    save_host_binding(&binding, &state.join("binding.json")).unwrap();
+    }
 }
 
 pub fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
@@ -292,6 +359,7 @@ pub fn space_options(bench: &Bench, node: &Path) -> DaemonOptions {
         heartbeats_on_request: false,
         flushes_in_background: false,
         follows_contributions: false,
+        cache_home: None,
     }
 }
 

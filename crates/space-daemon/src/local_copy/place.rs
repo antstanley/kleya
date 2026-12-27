@@ -91,7 +91,7 @@ impl Progress {
 pub struct TreePlan {
     /// The tree.
     pub tree: DiskTree,
-    files: Vec<StoredFile>,
+    pub(super) files: Vec<StoredFile>,
     bytes: u64,
 }
 
@@ -103,9 +103,14 @@ impl TreePlan {
         if tree == DiskTree::Repository {
             files.retain(|file| other_worktree(&BTreeSet::new(), &file.path).is_none());
         }
+        Ok(Self::of_files(tree, files))
+    }
+
+    /// The plan to write `files` of `tree`.
+    pub(super) fn of_files(tree: DiskTree, files: Vec<StoredFile>) -> Self {
         let sizes = files.iter().filter(|file| file.inode.ftype == FType3::Reg);
         let bytes = sizes.fold(0_u64, |sum, file| sum.saturating_add(file.inode.size));
-        Ok(Self { tree, files, bytes })
+        Self { tree, files, bytes }
     }
 
     /// List the worktree of a workspace, for a repository that is on the disk already.
@@ -118,9 +123,7 @@ impl TreePlan {
             let rest = file.path.strip_prefix(&worktree);
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         });
-        let sizes = files.iter().filter(|file| file.inode.ftype == FType3::Reg);
-        let bytes = sizes.fold(0_u64, |sum, file| sum.saturating_add(file.inode.size));
-        let plan = Self { tree, files, bytes };
+        let plan = Self::of_files(tree, files);
         Ok((!plan.files.is_empty()).then_some(plan))
     }
 
@@ -209,7 +212,7 @@ pub(super) fn new_place(tree: &DiskTree) -> String {
     format!("{OWN_DIR}/new/{}", tree.path())
 }
 
-fn kind_of(file: &StoredFile) -> DiskKind {
+pub(super) fn kind_of(file: &StoredFile) -> DiskKind {
     match file.inode.ftype {
         FType3::Dir => DiskKind::Dir,
         FType3::Lnk => DiskKind::Symlink,
@@ -276,7 +279,8 @@ impl Placing<'_> {
         Ok(())
     }
 
-    fn clear_new(&self) -> Result<()> {
+    /// Delete what an earlier try, or this one, has left before it got its name.
+    pub fn clear_new(&self) -> Result<()> {
         delete_all(self.disk, &format!("{OWN_DIR}/new"))
     }
 
@@ -366,13 +370,13 @@ impl Placing<'_> {
         written.and(cleared)
     }
 
-    fn look_at(&self, path: &str) -> Result<Option<Seen>> {
+    pub(super) fn look_at(&self, path: &str) -> Result<Option<Seen>> {
         let seen = self.disk.state(path);
         seen.map_err(|err| at("look at", path, &err))
     }
 
     /// Create the directories that lead to `path`, which is in `.kleya/`.
-    fn create_dirs(&self, path: &str) -> Result<()> {
+    pub(super) fn create_dirs(&self, path: &str) -> Result<()> {
         for (end, _) in path.match_indices('/').skip(1) {
             let dir = &path[..end];
             let made = self.disk.ensure_dir(dir);
@@ -419,7 +423,7 @@ impl Placing<'_> {
         self.finish(plan, place, &left_out)
     }
 
-    fn write_one(
+    pub(super) fn write_one(
         &self,
         path: &str,
         (number, file): (usize, &StoredFile),
@@ -574,7 +578,7 @@ pub fn with_open_dir<T>(
 }
 
 /// Asks for the chunks that are written next, so that neighbours share a request.
-struct Ahead<'p> {
+pub(super) struct Ahead<'p> {
     files: &'p [StoredFile],
     /// First file whose chunks were not looked at.
     next: usize,
@@ -586,7 +590,7 @@ struct Ahead<'p> {
 }
 
 impl<'p> Ahead<'p> {
-    fn new(plan: &'p TreePlan) -> Self {
+    pub(super) fn new(plan: &'p TreePlan) -> Self {
         Self {
             files: &plan.files,
             next: 0,

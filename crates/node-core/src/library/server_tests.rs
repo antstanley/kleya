@@ -260,7 +260,11 @@ fn names_that_share_a_variable_are_refused() {
 #[test]
 fn antigravity_gets_no_credential_in_a_header() {
     let secret = json!({ "url": "https://a", "bearer": token() });
-    assert!(own(secret.clone()).is_err(), "all harnesses are meant");
+    // All harnesses are meant. The message names both ways out.
+    let refused = own(secret.clone()).unwrap_err().to_string();
+    let advice = "Leave it out with harnesses, or give it a server with a command, which gets the \
+                  credential in env";
+    assert!(refused.contains(advice), "{refused}");
     let mut without = secret.clone();
     without["harnesses"] = json!(WITHOUT_ANTIGRAVITY);
     own(without).unwrap();
@@ -269,6 +273,25 @@ fn antigravity_gets_no_credential_in_a_header() {
     assert!(own(only).is_err());
     own(json!({ "url": "https://a", "headers": { "X-A": "1" } })).unwrap();
     own(json!({ "command": "a", "env": { "A": token() } })).unwrap();
+}
+
+#[test]
+fn omp_gets_no_empty_header() {
+    let mut server = json!({ "url": "https://a", "headers": { "X-A": "1", "X-B": "" } });
+    let refused = own(server.clone()).unwrap_err().to_string();
+    assert!(
+        refused.contains("omp leaves out the header 'X-B'"),
+        "{refused}"
+    );
+    server["harnesses"] = json!(["omp"]);
+    assert!(own(server.clone()).is_err());
+    assert!(of_plugin(server.clone()).is_err());
+    server["harnesses"] = json!(["codex", "antigravity"]);
+    own(server.clone()).unwrap();
+    server["harnesses"] = json!(["omp"]);
+    server["headers"] = json!({ "X-A": " ", "X-B": token() });
+    own(server).unwrap();
+    own(json!({ "command": "a", "env": { "A": "" } })).unwrap();
 }
 
 #[test]

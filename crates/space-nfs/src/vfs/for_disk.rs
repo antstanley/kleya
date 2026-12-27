@@ -4,16 +4,19 @@ use super::{attribute_files::last_name, validate_entry_name, SpaceVfs};
 use crate::{
     limits::{DISK_PIECE_BYTES, PATH_DEPTH_MAX},
     proto::FType3,
-    storage::{DiskTree, StoredInode},
+    storage::{DiskTree, OnDisk, StoredInode},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     attribute_files::{is_attribute_file, is_attribute_name},
-    local_copy::{Part, TreeRules},
+    local_copy::{Part, TreeRules, TreeState},
     model::{Blake3Digest, InodePayload},
     slices::SpaceIgnore,
     Result, SpaceError,
 };
+
+/// Directory of the objects in the repository.
+const OBJECTS: &str = ".git/objects";
 
 /// A file of the store that has to be written to the disk.
 #[derive(Debug, Clone)]
@@ -72,9 +75,36 @@ impl SpaceVfs {
     /// Fails with `Validation` for a name that would lead out of its directory. On a mount the
     /// kernel stands behind that check, and on a disk nothing does.
     pub fn files_for_disk(&self, tree: &DiskTree) -> Result<Vec<StoredFile>> {
+        self.files_below(tree, "", |_| true)
+    }
+
+    /// Objects of Git, and directories of them, that came to the store from elsewhere since the
+    /// repository was written to the disk. Directories come first, as in
+    /// [`files_for_disk`](Self::files_for_disk). There are none if the repository is not there.
+    pub fn objects_not_on_disk(&self) -> Result<Vec<StoredFile>> {
+        let tree = DiskTree::Repository;
+        let record = self.store.tree_record(&tree)?;
+        let Some(record) = record.filter(|record| record.state == TreeState::Placed) else {
+            return Ok(Vec::new());
+        };
+        let is_noted = |on_disk: OnDisk| on_disk.placement == record.placement;
+        self.files_below(&tree, OBJECTS, |inode| !inode.on_disk.is_some_and(is_noted))
+    }
+
+    /// The files of `tree` below its directory `below` that `is_wanted` takes.
+    fn files_below(
+        &self,
+        tree: &DiskTree,
+        below: &str,
+        is_wanted: impl Fn(&StoredInode) -> bool,
+    ) -> Result<Vec<StoredFile>> {
+        let place = |path: &str| {
+            let separator = if path.is_empty() { "" } else { "/" };
+            format!("{}{separator}{path}", tree.path())
+        };
         let (root, view) = {
             let _guard = self.lock_metadata();
-            (self.lookup_rel_path(&tree.path())?, self.store.view()?)
+            (self.lookup_rel_path(&place(below))?, self.store.view()?)
         };
         let mut files = Vec::new();
         let Some(root) = root else {
@@ -85,18 +115,22 @@ impl SpaceVfs {
             DiskTree::Repository => TreeRules::Repository,
             DiskTree::Workspace(_) => TreeRules::Workspace(&ignore),
         };
-        let depth = tree.path().split('/').count();
-        let mut waiting = vec![(root, String::new(), depth)];
+        let depth = place(below).split('/').count();
+        let prefix = if below.is_empty() {
+            String::new()
+        } else {
+            format!("{below}/")
+        };
+        let mut waiting = vec![(root, prefix, depth)];
         while let Some((dir, prefix, depth)) = waiting.pop() {
             assert!(depth <= PATH_DEPTH_MAX);
             for (name, ino) in view.dirents(dir)? {
+                let path = format!("{prefix}{name}");
                 if validate_entry_name(&name).is_err() {
-                    let path = format!("{}/{prefix}{name}", tree.path());
                     return Err(SpaceError::Validation {
-                        reason: format!("the Space has the impossible name {path:?}"),
+                        reason: format!("the Space has the impossible name {:?}", place(&path)),
                     });
                 }
-                let path = format!("{prefix}{name}");
                 let has_place = !matches!(rules.part(&path), Part::Foreign(_) | Part::Skipped);
                 if !has_place || depth == PATH_DEPTH_MAX {
                     continue;
@@ -105,7 +139,9 @@ impl SpaceVfs {
                 if inode.ftype == FType3::Dir {
                     waiting.push((ino, format!("{path}/"), depth + 1));
                 }
-                files.push(StoredFile { path, inode });
+                if is_wanted(&inode) {
+                    files.push(StoredFile { path, inode });
+                }
             }
         }
         // By name, so a directory comes before what is in it.

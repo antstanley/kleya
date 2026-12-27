@@ -21,17 +21,23 @@ pub enum HarnessId {
     Codex,
     /// Grok Build.
     Grok,
+    /// Kiro CLI.
+    Kiro,
+    /// OMP.
+    Omp,
     /// `OpenCode`.
     Opencode,
 }
 
 impl HarnessId {
     /// Every supported harness, in the order of the names.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Antigravity,
         Self::ClaudeCode,
         Self::Codex,
         Self::Grok,
+        Self::Kiro,
+        Self::Omp,
         Self::Opencode,
     ];
 
@@ -43,6 +49,8 @@ impl HarnessId {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Grok => "grok",
+            Self::Kiro => "kiro",
+            Self::Omp => "omp",
             Self::Opencode => "opencode",
         }
     }
