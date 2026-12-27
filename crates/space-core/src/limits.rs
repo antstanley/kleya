@@ -118,6 +118,28 @@ pub const COPY_UNSTEADY_SECONDS: u64 = 60;
 pub const COPY_PROBLEMS_MAX: usize = 64;
 /// Local copy: length of the paths of these files together, in bytes (8 KiB).
 pub const COPY_PROBLEMS_BYTES_MAX: usize = 8_192;
+/// Local copy: names that are copied in for one attach, objects of Git included.
+pub const COPY_FILES_MAX: u64 = 1_000_000;
+/// Local copy: chunks that are asked for ahead of the one that is being written.
+pub const COPY_FETCHES_MAX: usize = 64;
+/// Local copy: pause before a chunk that the bucket has not given is asked for again, in
+/// milliseconds.
+pub const COPY_FETCH_RETRY_MS: u64 = 1_000;
+/// Local copy: how long to wait for the clock of the file system to move, in milliseconds. Its
+/// ticks are 1 to 10 ms long.
+pub const COPY_CLOCK_WAIT_MS: u64 = 1_000;
+/// Local copy: limit on the pass of a flush, a release or a plain unmount, in seconds.
+pub const COPY_FLUSH_PASS_TIMEOUT_SECONDS: u64 = 600;
+/// Local copy: limit on both last passes together after a stop signal and with `--force`, in
+/// seconds.
+pub const COPY_LAST_PASS_TIMEOUT_SECONDS: u64 = 45;
+/// Local copy: largest record that is read, in bytes. A path of 4,096 can have six for each when
+/// it is escaped.
+pub const COPY_RECORD_BYTES_MAX: u64 = 32 * 1_024;
+/// Local copy: characters of the last error in its status.
+pub const COPY_ERROR_CHARS_MAX: usize = 1_024;
+/// Most names that a local copy tries for a file, or a tree of files, that it keeps beside others.
+pub const COPY_KEPT_ASIDE_MAX: u32 = 10_000;
 /// Longest wait before a failed background flush is repeated, in seconds. It starts at one second
 /// and doubles.
 pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
@@ -431,6 +453,9 @@ pub const FILE_NAME_BYTES_MAX: usize = 255;
 pub const ARTIFACT_KEY_BYTES_MAX: usize = 4_096;
 /// Entries of one answer with artifacts, in bytes of JSON (32 KiB).
 pub const ARTIFACT_PAGE_BYTES_MAX: usize = 32_768;
+/// Time in which one answer with artifacts fetches the beginning of files that may be attribute
+/// files of macOS, in seconds. After that it names them.
+pub const ARTIFACT_HEADS_SECONDS: u64 = 5;
 /// Entries of one answer with quarantines, in bytes of JSON (32 KiB).
 pub const QUARANTINE_PAGE_BYTES_MAX: usize = 32_768;
 /// Refused records that one answer with quarantines names.
@@ -588,6 +613,14 @@ const _: () = assert!(SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000)
 const _: () = assert!(COPY_PASS_GAP_MIN_SECONDS < COPY_PASS_GAP_MAX_SECONDS);
 const _: () = assert!(COPY_PASS_GAP_MAX_SECONDS <= FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(COPY_PASS_GAP_FACTOR > 0 && COPY_READ_ATTEMPTS_MAX > 0);
+const _: () = assert!(COPY_FILES_MAX > 0 && COPY_FETCHES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(COPY_KEPT_ASIDE_MAX > 0);
+const _: () = assert!(COPY_RECORD_BYTES_MAX > 6 * MOUNTPOINT_BYTES_MAX as u64);
+const _: () = assert!(COPY_FETCH_RETRY_MS > 0 && COPY_FETCH_RETRY_MS <= 1_000);
+const _: () = assert!(COPY_CLOCK_WAIT_MS < COPY_PASS_GAP_MIN_SECONDS * 1_000);
+const _: () = assert!(COPY_LAST_PASS_TIMEOUT_SECONDS < COPY_FLUSH_PASS_TIMEOUT_SECONDS);
+const _: () =
+    assert!(COPY_LAST_PASS_TIMEOUT_SECONDS <= kleya_core::limits::SPACE_STOP_TIMEOUT_SECONDS / 2);
 // `kleyad` forwards the answer that names them.
 const _: () = assert!(COPY_PROBLEMS_BYTES_MAX < kleya_core::remote::FRAME_MAX / 4);
 const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);

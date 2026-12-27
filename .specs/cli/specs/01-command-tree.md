@@ -19,8 +19,10 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Status** | `kleya status [HANDLE...] [--json]` | No | Local `kleyad` if a Node is paired + remote `kleyad`; `kleya-noded` and `kleya-spaced` for their parts |
 | **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Node revocation** | `kleya node revoke HANDLE [--spaces] [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached. Ending its access to Spaces also needs `kleya-spaced`, the root key and the bucket of each |
-| **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted) |
+| **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|store\|ws\|quarantine\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted or copied) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE (--ws WS... \| --shared-write [--ws WS]) [--mountpoint PATH \| --no-mount]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
+| **Library (local)** | `kleya library check` | No | None |
+| **Library (Nodes)** | `kleya library attach\|detach\|status` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
 | **Stored secrets** | `kleya creds store\|remove\|status` | No | None |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |
@@ -42,10 +44,12 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 ## Provider setup
 
 ```text
-kleya node provider setup <provider> [--backend NAME]... [--account ID] [--dry-run] [--yes] [--json]
+kleya node provider setup <provider> [--backend NAME]... [--space NAME]... [--space-region R]
+                                     [--space-access BUCKET/PREFIX]... [--account ID]
+                                     [--dry-run] [--yes] [--json]
 ```
 
-It makes what Nodes need in the account of the operator. `--profile` and `--region` are the global flags. With them, no config file is needed. The word "account" means what the provider says it means. A provider without setup answers `config-invalid`, and the command exits `2`.
+It makes what Nodes need in the account of the operator. `--profile` and `--region` are the global flags. With them, no config file is needed. `--region` is the region of the Nodes, and `--space-region` that of the bucket for Spaces. The words "bucket" and "account" mean what the provider says they mean. A bucket, prefix or Space name with any other character than those of [`SpaceAccess` and `SetupSpec`](../../nodes/specs/canonical-types.schema.json) is refused before the plugin starts, so none can put a wildcard into a policy. A provider without setup answers `config-invalid`, and the command exits `2`.
 
 1. **Plan.** `kleya` starts the plugin and sends `setup-plan`. The plugin reads the account and answers with a `SetupPlan`: the account and region, the caller, and one `SetupStep` for each resource, in the order in which they are carried out. Reading changes nothing.
 2. **Show.** `kleya` prints the plan to stderr, and to stdout with `--dry-run`, unless `--json` needs stdout. Each line has the action, the kind, the name and what changes. Actions are `create`, `update`, `keep` and `conflict`. Steps that cost money while idle say so.
@@ -95,12 +99,12 @@ The fourth column of a `space` line is the time for which the host still has acc
 | `memory` | On Linux, less than `STATUS_MEMORY_FREE_PERCENT_MIN` (10) percent is free |
 | `access-ends` | The grant of a Space ends in less than `STATUS_END_SECONDS` (7,200), or has ended while the daemon still holds a local store |
 | `bucket` | A Space with access has heard nothing complete from its bucket for `STATUS_BUCKET_SILENT_SECONDS` (300) or longer, and its daemon names an error |
-| `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine that are not restored; a retained store may have edits that are not stored; or `lost_writes` is set |
+| `edits` | A workspace is `failing`, `paused`, `fenced` or `suspended`; the shared data is `failing`; edits are in quarantine that are not restored; a retained store may have edits that are not stored; a [local copy](../../spaces/specs/08-local-copy.md) is `failing`, `failed`, `kept`, or `left` without access or with an error, or lacks a workspace that could not be copied in; or `lost_writes` is set |
 | `mount` | A Space with access has a mountpoint and is not mounted, or `stuck_mount` is set |
 | `revision` | `kleyad` or `kleya-noded` is of another build than this `kleya`, so that commands are refused |
 | `nodes-stopped` | On a Node, `kleya-noded` is not registered |
 
-The text of each names the command that helps, if there is one. Only a Node that did not answer may be gone, so only then the line names `kleya node revoke`, and says that it cannot be undone. An access that a daemon no longer has may also have been revoked on purpose, and the line says so. For a Space that a Node has without a mount, the command to renew the access has `--no-mount`. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../../core/specs/04-supervision-and-updates.md). So is a `kleyad` of another build that `kleya status` finds on the Node that it runs on, because the commands there are not refused.
+The text of each names the command that helps, if there is one. Only a Node that did not answer may be gone, so only then the line names `kleya node revoke`, and says that it cannot be undone. An access that a daemon no longer has may also have been revoked on purpose, and the line says so. For a Space that a Node has without a mount, the command to renew the access has `--no-mount`. For one that a host has as a local copy, it has `--copy`. If files of a copy are `left` and there is no access, one attach goes on with them and with the kept store, so the line about them stands for those about the access and the store. `pending` and `flushing` are normal, because every edit is flushed soon. Load is shown and is never a problem: a Node is there to be busy. A `kleya-spaced` of another build is shown in `--json` only, because a mounted Space [keeps the build that it was mounted with](../../core/specs/04-supervision-and-updates.md). So is a `kleyad` of another build that `kleya status` finds on the Node that it runs on, because the commands there are not refused.
 
 **A bucket that is silent.** `kleya-spaced` looks at its bucket every `SHARED_POLL_SECONDS` (30), with or without a mount and also if there is nothing to store. `last_applied_at` of the shared data is the time at which it last succeeded, or the begin of the grant if it never did. On a host with a mount that may only contribute, it is [the earlier of two times](../../spaces/specs/06-ipc-and-daemon.md#kleya-space-command-mapping), so that a failure of one half shows. While an expired login or a broken network stops this, `state` stays `clean` until there is something to store. That is why the age of `last_applied_at` decides, and not `state`. Without an error the reason is not known, for example just after a laptop has woken up, and the line is an `unknown` one. A pass that is `publishing` is given its time, but after `STATUS_PUBLISHING_SECONDS_MAX` (3,600) the line is an `unknown` one, because a bucket that takes a request and never answers looks the same.
 
@@ -214,6 +218,38 @@ When the time for a change is over, the outcome says what is known by then: `not
 **SIGINT** ends the notice of step 3, the search, the unlocking of a key and the question, which it answers with no. A change that the worker has been asked to store is waited for as `kleya space revoke` does. No further Space is changed, and the Spaces that are left are named. What was done stays done, and the table above decides the exit code.
 
 A key store that waits for its user, such as 1Password, is given up when the time is over. A program that it has started may stay until its user answers, and its answer is dropped.
+
+---
+
+## Library
+
+```text
+kleya library check <LIBRARY> [--json]
+kleya library attach <LIBRARY> --node HANDLE... [--dry-run] [--force] [--json]
+kleya library detach --node HANDLE... [--dry-run] [--force] [--json]
+kleya library status [<LIBRARY>] [--node HANDLE...] [--json]
+```
+
+`<LIBRARY>` is the name of a [Library](../../changes/2026-12-26-node_library.md#specsnodesspecs06-librarymd-add-new-page) in `~/.config/kleya/libraries/`, or a path that contains a `/`. `--node` is given once for each Node.
+
+| Command | Effect |
+|---|---|
+| `check` | Validate the Library and print its digest, its skills, every command, URL, header name and credential, where each harness gets them, and what deserves a look. Contacts no other host |
+| `attach` | Install or update the Library. Does nothing if the Node has it unchanged |
+| `detach` | Remove it |
+| `status` | State of each named Node, or of every paired one |
+
+`attach` and `detach` resolve every handle first, and then treat the Nodes one after another. A failure does not stop the next. For each Node, stdout gets one row with the outcome (`planned`, `unchanged`, `changed`, `refused` or `failed`), and one for each item that is changed or in conflict, with the reason, and for each server whose command or credential is missing. `--dry-run` prints the same and changes nothing. A report that does not fit the request, such as another digest after an attach, or a change that was made in spite of a conflict, counts as a failure of the Node.
+
+| Situation | Exit |
+|---|---|
+| Done, and nothing is left to do. Also a `--dry-run` without a conflict | `0` |
+| `attach`: the Library is in force, but a command is missing or a credential has no value | `1` |
+| `status`: a Node is neither `current` nor `unreachable`, or has a missing command or credential. A Node in the state `none` counts only if it was named | `1` |
+| Invalid Library, conflict, or changed items without `--force` | `2` |
+| A Node did not answer, or a write failed there | `74` |
+
+If Nodes end differently, the first of `74`, `2` and `1` that occurred is the exit code. SIGINT starts no further Node and exits with `130`. With `--json`, stdout then has the Nodes that were done before, if there are any. A Node that has the whole bundle completes the change on its own, and `status` shows the result.
 
 ---
 

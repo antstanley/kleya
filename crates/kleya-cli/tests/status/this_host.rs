@@ -9,7 +9,7 @@ use kleya_ipc::{
         STORE_PLACE_FILE,
     },
 };
-use space_core::model::{LocalStoreRecord, SpaceIpcErrorCode, SpaceIpcRequest};
+use space_core::model::{LocalCopyRecord, LocalStoreRecord, SpaceIpcErrorCode, SpaceIpcRequest};
 use std::path::Path;
 
 /// Let the daemon of the Space `name` answer every request. `None` is silence.
@@ -175,6 +175,28 @@ async fn a_space_without_its_daemon_is_judged_by_its_store() {
         unknown.contains("space 'done': its local store cannot be read"),
         "{unknown}"
     );
+}
+
+/// No daemon runs, so only the record says that the files are there.
+#[tokio::test]
+async fn files_that_a_local_copy_has_left_are_a_problem_without_a_daemon() {
+    let user = User::new();
+    user.configure_space("work");
+    store(&user, "work", false);
+    let boot = "0c0de000-0000-4000-8000-000000000000".to_owned();
+    let space_id = SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32]);
+    let record = LocalCopyRecord::new(space_id, "/home/me/space/work".into(), boot).unwrap();
+    let place = user.path(STATE).join("work").join(LocalCopyRecord::FILE);
+    for written in [serde_json::to_vec(&record).unwrap(), b"{".to_vec()] {
+        fs::write(&place, written).unwrap();
+        let (_, _, problems) = look(&user).await;
+        let [problem] = &problems[..] else {
+            panic!("{problems:?}");
+        };
+        let expected = "space 'work': files of a local copy that was not ended are left";
+        assert!(problem.starts_with(expected), "{problem}");
+        assert!(problem.contains("run kleya space mount work with --copy"));
+    }
 }
 
 #[tokio::test]

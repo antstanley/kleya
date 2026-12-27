@@ -30,7 +30,8 @@ pub struct VolumeSpace {
 
 impl VolumeSpace {
     /// Free space that the chunk cache leaves on this volume, in bytes.
-    pub(crate) fn cache_reserve(&self) -> u64 {
+    #[must_use]
+    pub fn cache_reserve(&self) -> u64 {
         let share = self.total_bytes / 100 * DISK_RESERVE_PERCENT;
         share.min(DISK_RESERVE_BYTES_MAX)
     }
@@ -39,25 +40,32 @@ impl VolumeSpace {
 /// Measures a volume.
 pub(crate) type Measure = Box<dyn Fn() -> io::Result<VolumeSpace> + Send + Sync>;
 
-/// Measure the volume that holds `dir`, which stays open. If the volume is gone, this fails and
+/// Measure the volume that holds `dir`.
+pub fn measure_volume(dir: &Path) -> io::Result<VolumeSpace> {
+    measure(&File::open(dir)?)
+}
+
+fn measure(dir: &File) -> io::Result<VolumeSpace> {
+    let stat = fstatvfs(dir)?;
+    // The kernel counts in fragments. The types of the counts differ between systems.
+    #[allow(clippy::useless_conversion)]
+    let bytes = |fragments| u64::from(fragments).saturating_mul(stat.fragment_size());
+    #[allow(clippy::useless_conversion)]
+    Ok(VolumeSpace {
+        total_bytes: bytes(stat.blocks()),
+        free_bytes: bytes(stat.blocks_free()),
+        available_bytes: bytes(stat.blocks_available()),
+        total_files: u64::from(stat.files()),
+        free_files: u64::from(stat.files_free()),
+        available_files: u64::from(stat.files_available()),
+    })
+}
+
+/// The same, as often as it is asked for. `dir` stays open. If the volume is gone, this fails and
 /// does not measure the one below its mountpoint.
 pub(crate) fn measure_volume_of(dir: &Path) -> io::Result<Measure> {
     let dir = File::open(dir)?;
-    Ok(Box::new(move || {
-        let stat = fstatvfs(&dir)?;
-        // The kernel counts in fragments. The types of the counts differ between systems.
-        #[allow(clippy::useless_conversion)]
-        let bytes = |fragments| u64::from(fragments).saturating_mul(stat.fragment_size());
-        #[allow(clippy::useless_conversion)]
-        Ok(VolumeSpace {
-            total_bytes: bytes(stat.blocks()),
-            free_bytes: bytes(stat.blocks_free()),
-            available_bytes: bytes(stat.blocks_available()),
-            total_files: u64::from(stat.files()),
-            free_files: u64::from(stat.files_free()),
-            available_files: u64::from(stat.files_available()),
-        })
-    }))
+    Ok(Box::new(move || measure(&dir)))
 }
 
 fn is_full(kind: ErrorKind) -> bool {

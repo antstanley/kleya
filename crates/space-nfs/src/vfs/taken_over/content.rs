@@ -155,9 +155,7 @@ impl SpaceVfs {
             });
         }
         let full = checked_path(tree, &self.current_ignore(), path)?;
-        let there = self.lookup_rel_path(&full)?;
-        let there = there.map(|ino| self.store.get_inode(ino)).transpose()?;
-        let there = there.flatten().filter(|inode| inode.ftype == FType3::Reg);
+        let there = self.stored_file(&full)?;
         let (held, read) = if size <= TAKEN_MEMORY_BYTES_MAX {
             self.read_small(&full, size, there.as_ref(), source)?
         } else if self.is_stored(there.as_ref(), size, source) {
@@ -173,6 +171,30 @@ impl SpaceVfs {
             read,
             has_name: false,
         })
+    }
+
+    /// Whether the store has the content of `source`, which has `size` bytes, for the file at
+    /// `path` in `tree`. Nothing is stored.
+    pub fn has_content(
+        &self,
+        tree: &DiskTree,
+        path: &str,
+        size: u64,
+        source: &mut impl Read,
+    ) -> Result<bool> {
+        let full = checked_path(tree, &self.current_ignore(), path)?;
+        let there = self.stored_file(&self.stored_path(tree, full.clone())?)?;
+        if size > TAKEN_MEMORY_BYTES_MAX {
+            return Ok(self.is_stored(there.as_ref(), size, source));
+        }
+        let (held, read) = self.read_small(&full, size, there.as_ref(), source)?;
+        Ok(read == size && matches!(held, Held::Same { .. }))
+    }
+
+    fn stored_file(&self, full: &str) -> Result<Option<StoredInode>> {
+        let there = self.lookup_rel_path(full)?;
+        let there = there.map(|ino| self.store.get_inode(ino)).transpose()?;
+        Ok(there.flatten().filter(|inode| inode.ftype == FType3::Reg))
     }
 
     fn read_small(

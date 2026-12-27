@@ -7,6 +7,7 @@ mod claims;
 mod containers;
 mod contributed;
 mod edit_times;
+mod for_disk;
 mod keep;
 mod links;
 mod marks;
@@ -21,6 +22,7 @@ pub use {
     capture::{Capture, HeldFile},
     contributed::{NewFile, NewObject, SharedChange, QUARANTINE_PATH},
     edit_times::EditTimes,
+    for_disk::StoredFile,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
     reclaim::{Carrier, FlushedFile, Reclaimed},
@@ -424,6 +426,13 @@ impl SpaceVfs {
         self.forbid_writes(workspace);
     }
 
+    /// Whether this host may write to `workspace`, by its lease here.
+    #[must_use]
+    pub fn takes_edits(&self, workspace: &WorkspaceName) -> bool {
+        let leases = self.active_leases.read();
+        leases.is_ok_and(|leases| leases.contains(workspace))
+    }
+
     /// Note whether the object store can be reached. While it cannot, the daemon refuses what the
     /// store has to decide.
     pub fn set_online(&self, online: bool) {
@@ -734,7 +743,7 @@ impl SpaceVfs {
         ws: &WorkspaceName,
         kind: WriteKind,
     ) -> std::result::Result<(), NfsStat3> {
-        let leased = self.active_leases.read().is_ok_and(|g| g.contains(ws));
+        let leased = self.takes_edits(ws);
         let fenced = self.fenced_workspaces.read().is_ok_and(|g| g.contains(ws));
         if !leased || fenced {
             return Err(NfsStat3::RoFs);
