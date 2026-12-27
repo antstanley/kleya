@@ -222,7 +222,7 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. Then it names the [stored secrets](credentials.md#stored-secrets) that the Node had got, because these work on. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`. Then it names the [stored secrets](credentials.md#stored-secrets) that the Node had got, because these work on. `<HANDLE>` is a name on this host, the ID at the provider, or the exact name there. `*` and `?` stand for themselves. If several Nodes have the name, the command exits `4` and names their IDs. A Node that has ended has no name any more, although AWS shows it for about an hour. Its ID still finds it.
 
 The question shows the ID and the name of the Node as the provider knows it:
 
@@ -244,7 +244,7 @@ If a Space does not confirm within 35 seconds that its edits are stored, `kleya`
 |---|---|
 | `0` | The Node was terminated |
 | `2` | This host knows the Node from another provider. The message names the `--provider` to add |
-| `3` | No Node has this ID or exactly this name |
+| `3` | No Node has this ID or exactly this name. stderr says so if the only one with the name has ended |
 | `4` | Several Nodes have this name. Use an ID from the message |
 | `9` | Kleya does not manage the machine |
 | `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |

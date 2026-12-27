@@ -234,6 +234,8 @@ Nothing was started in either case. The message names the instance type, market,
 
 A handle is an ID or an exact name: `dev*`, `Dev` and `dev` are three different names. Take the ID or the name from `kleya list`. On AWS, a Node whose name looks like an instance ID (`i-` and at least 8 hexadecimal digits) is found only by its own ID.
 
+If stderr says `i-... had this name and has ended`, the Node was terminated. AWS still lists it for about an hour, as `Terminating` or `Terminated`, but its name no longer finds it. Its ID does.
+
 Exit `70` can mean that the provider did not say whether the handle is an ID, for example because AWS throttled the request. Nothing was done. Repeat the command. `kleya` does not go on to look for a Node of that name, because that could be the wrong one.
 
 If this host knows the Node but its machine is gone, `kleya terminate` exits `3` and keeps its record. Check that `--region` and `--profile` are those of the launch. The plugin of another provider than AWS may accept the end of a machine that is gone: then `kleya terminate <ID> --yes` removes the record.
