@@ -18,10 +18,13 @@ use space_core::{
     model::{
         worker::{WorkerRequest, WorkerResponse},
         BranchKey, IrohEndpointId, KeyId, RemovedMember, SpaceAccess, SpaceConfig,
-        SpaceIpcErrorCode,
+        SpaceIpcErrorCode, SpaceName,
     },
 };
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 use tokio_util::sync::CancellationToken;
 
 const DAMAGED_COPY_ADVICE: &str = "before you delete it, let every other machine and host put \
@@ -79,8 +82,7 @@ impl Owner {
     }
 
     fn copy_path(&self) -> PathBuf {
-        let name = &self.config.space_name;
-        self.spaces_dir.join(format!("{name}.access"))
+        access_copy_path(&self.spaces_dir, &self.config.space_name)
     }
 
     pub(super) fn name(&self) -> &str {
@@ -251,6 +253,11 @@ impl Owner {
     fn refused(&self, code: SpaceIpcErrorCode, reason: String) -> Error {
         map_space_ipc_error(code, self.name(), None, reason)
     }
+}
+
+/// Where a machine with the root key keeps its copy of the access record of `space`.
+pub(super) fn access_copy_path(spaces_dir: &Path, space: &SpaceName) -> PathBuf {
+    spaces_dir.join(format!("{space}.access"))
 }
 
 pub(super) fn unexpected(request: &str) -> Error {

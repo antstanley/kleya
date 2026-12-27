@@ -97,6 +97,11 @@ impl Host {
                         modes.lock().unwrap().push(mode);
                         SpaceIpcResponse::Ok
                     }
+                    // The attach asks afterwards whether something is in quarantine.
+                    SpaceIpcRequest::Status { .. } => SpaceIpcResponse::Error {
+                        code: SpaceIpcErrorCode::Invalid,
+                        reason: "it is about to end".to_owned(),
+                    },
                     other => unreachable!("unexpected request {other:?}"),
                 };
                 // The program may have been stopped meanwhile.

@@ -69,6 +69,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags the instance, its volumes, its network interface and its spot request with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. A new `kleya-service` group gets the same tags with its own name, and `kleya:setup` and `kleya:region`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
+- **Tools:** The first boot installs zsh, tmux, Git, GitHub CLI, Rust, Node.js, Python, uv, `jj` and the coding harnesses Claude Code and Codex. If Codex cannot be installed, the Node becomes ready without it, and `/var/log/cloud-init-output.log` has a warning. To add another harness, install it with a job (`kleya node apply`) into `~/.local/bin`, which is on the `PATH` of every program that Kleya starts.
 - **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
 - **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
 
@@ -186,7 +187,37 @@ kleya launch --name worker \
   --connect
 ```
 
+stderr says what the launch waits for. Times count from the start of the command, and a reason that stays the same is repeated once a minute:
+
+```text
+launched: id=i-0123456789abcdef0 name=dev provider=aws scope=123456789012/us-west-1
+running: 0 min 21 s; waiting for the Node to connect, for at most 15 min
+paired: 1 min 40 s; waiting until the Node is ready
+waiting: 1 min 41 s; cloud-init is running: stage 'modules-final'
+waiting: 2 min 41 s; cloud-init is running: stage 'modules-final'
+```
+
+stdout gets `ready: id=<id> name=<name>` as soon as the Node is ready, before step 2, and `connect with: kleya connect <name>` at the end unless `--connect` is given. With `--no-wait-bootstrap` or `--enrollment fingerprint` the first line is `running: id=<id> name=<name>` instead, because nothing is known about the bootstrap yet.
+
+A failed bootstrap ends the launch at once with exit `8`, and so does a Node of another version with exit `74`. The Node keeps running in both cases. See [A Node that is not ready](#a-node-that-is-not-ready).
+
 Use `--no-wait-bootstrap` only when you want `launch` to return immediately after EC2 reports `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`).
+
+### A Node that is not ready
+
+`kleya-noded` does no work before its Node is ready. Every command then fails with exit `8` and the reason, for example:
+
+```text
+the Node is not ready: cloud-init failed in stage 'modules-final': <first error>
+```
+
+Add `--ignore-readiness` to `kleya node exec` or `kleya connect` to look at such a Node, which has no SSH. The reason is then only printed on stderr:
+
+```bash
+kleya node exec dev --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log
+```
+
+The flag also passes over the check that SSH is off, and the Node can be half installed, so use it to examine a Node and not to work on it. If the bootstrap has failed, fix the cause, end the Node with `kleya terminate dev` and launch another: `cloud-init` does not run it again.
 
 ## Bare-metal, macOS, and container Nodes
 
@@ -298,9 +329,11 @@ kleya connect dev
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
 - A program on the Node starts with `HOME`, `USER`, `LANG`, `PATH`, `KLEYA_RUNTIME_DIR`, and `TERM` with `--pty`, then the `env` of `RemoteMachine`. Nothing else is taken from `kleya-noded`. `KLEYA_RUNTIME_DIR` names the runtime directory of the daemons there, so `kleya` on the Node finds them: `kleya node exec dev -- kleya cap list` shows what runs on `dev`.
+- If the program does not exist on the Node, the error names it and the directories that were searched: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
 - Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
+- Ctrl-C ends `connect`, `node exec`, `node harness`, `node apply`, `node configure` and `node copy` at once with exit code `130`, also while they wait for a Node that does not answer. A program that already runs on the Node gets `SIGTERM`, and `SIGKILL` 5 seconds later if it is still there. `kleya` does not wait for that, and does not show what the program still writes. In a PTY session, Ctrl-C goes to the program as soon as it runs.
 
 ## External terminals (`TerminalAdapter`)
 

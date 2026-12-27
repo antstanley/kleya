@@ -190,6 +190,7 @@ fn kind_of(request: &WorkerRequest) -> &'static str {
         WorkerRequest::AccessReplace { .. } => "access-replace",
         WorkerRequest::AccessSearch { .. } => "access-search",
         WorkerRequest::Init { .. } => "init",
+        WorkerRequest::InitCheck { .. } => "init-check",
         _ => "other",
     }
 }

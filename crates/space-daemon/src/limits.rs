@@ -9,8 +9,9 @@ use kleya_core::limits::{
 use space_core::limits::{
     ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CLAIMS_PER_WORKSPACE_MAX, CLAIM_TIMEOUT_SECONDS,
     COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX, COPY_PROBE_TIMEOUT_SECONDS,
-    HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS, LEASE_HEARTBEAT_SECONDS,
-    PEER_REFRESH_SECONDS, RECLAIM_QUIET_SECONDS, SHARED_POLL_SECONDS,
+    HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS, HYDRATION_PREFETCH_INFLIGHT_MAX,
+    HYDRATION_PREFETCH_QUEUED_MAX, LEASE_HEARTBEAT_SECONDS, PEER_REFRESH_SECONDS,
+    RECLAIM_QUIET_SECONDS, SHARED_POLL_SECONDS,
 };
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
@@ -280,8 +281,10 @@ pub const TEARDOWN_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Files of a quarantine that are fetched at the same time.
 pub const RESTORE_FETCHES_MAX: usize = 8;
 
-/// Chunks of a file of a quarantine that are asked for ahead of the one that is needed.
-pub const RESTORE_CHUNKS_AHEAD: usize = 8;
+/// Chunks of a quarantine that all files together ask for ahead of those that they need. Several
+/// wait for each place for prefetch, so that one request can bring small ones together, and all fit
+/// into the smallest cache with room for what programs read.
+pub const RESTORE_CHUNKS_AHEAD: usize = 64;
 
 /// How often a restore looks again at files that programs change meanwhile.
 pub const RESTORE_ATTEMPTS_MAX: usize = 5;
@@ -371,6 +374,10 @@ const _: () =
 // A command that revokes credentials waits for it.
 const _: () = assert!(2 * ANNOUNCE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(SHARED_POLL_SECONDS < CONTRIBUTION_RETRY_MAX.as_secs());
+// What a restore asks for ahead leaves room for what programs are about to read.
+const _: () = assert!(2 * RESTORE_CHUNKS_AHEAD <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(4 * HYDRATION_PREFETCH_INFLIGHT_MAX <= RESTORE_CHUNKS_AHEAD);
+const _: () = assert!(RESTORE_FETCHES_MAX <= RESTORE_CHUNKS_AHEAD);
 const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * TEARDOWN_PUBLISH_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 // A trial whether the host can mount fits into the answer that waits for it.

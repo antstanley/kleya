@@ -241,8 +241,8 @@ fn space_lines(
 /// What an operator does after the setup.
 fn next_lines(place: &Place, cfg: &AwsProviderConfig) -> Vec<String> {
     let mut lines = vec![
-        "to launch into this account and region from now on, put this in \
-         ~/.config/kleya/config.toml:"
+        "to launch into this account and region from now on, put this in the configuration file \
+         of kleya (here as TOML):"
             .to_owned(),
         "  default_provider = \"aws\"".to_owned(),
         "  [providers.aws]".to_owned(),

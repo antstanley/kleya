@@ -5,7 +5,7 @@
 //! from `SIGTERM` to `SIGKILL` on the child's process group after 5 seconds.
 
 use crate::{channel_error, codec, failure, protocol, session::ControlChannel, storage};
-use kleya_core::Result;
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Result};
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Condvar, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter},
@@ -33,6 +33,10 @@ const PTY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// `16 * 16 KiB = 256 KiB` bounded channel queue for blocking PTY I/O bridges.
 const QUEUE_SLOTS: usize = 16;
 
+/// Longest name of a program in a reason, in characters. Of a longer one, the end is kept.
+const PROGRAM_NAME_CHARS_MAX: usize = 100;
+
+const _: () = assert!(PROGRAM_NAME_CHARS_MAX * 2 <= REMOTE_REASON_CHARS_MAX);
 const _: () = assert!(GATHER_BYTES == 256 * 1024);
 const _: () = assert!(CHUNK_BYTES * QUEUE_SLOTS == GATHER_BYTES);
 
@@ -103,6 +107,11 @@ impl Settings {
         Ok(Self { cwd, env })
     }
 
+    /// The directories in which a program without `/` in its name is sought.
+    fn search_path(&self) -> &str {
+        self.env.get("PATH").map_or("", String::as_str)
+    }
+
     /// Apply clean `current_dir` and `env_clear` + `envs` to a `tokio::process::Command`.
     pub fn configure(&self, cmd: &mut Command) {
         cmd.current_dir(&self.cwd).env_clear().envs(&self.env);
@@ -140,6 +149,16 @@ pub fn settle(limit: Duration) -> bool {
     *left == 0
 }
 
+/// Time that a program has to end after `SIGTERM`, before it gets `SIGKILL`.
+const END_GRACE: Duration = Duration::from_secs(5);
+/// Time between two looks whether a program that was told to end has done so.
+const END_POLL: Duration = Duration::from_millis(100);
+/// Time for which the output of such a program is still read. Longer than the program can live, and
+/// bounded, because a process that has left its group can keep the output open.
+const DISCARD_LIMIT: Duration = Duration::from_secs(6);
+const _: () = assert!(END_POLL.as_millis() * 10 < END_GRACE.as_millis());
+const _: () = assert!(END_GRACE.as_millis() < DISCARD_LIMIT.as_millis());
+
 /// Guard owning a child's Unix process group (`SIGTERM` -> 5s -> `SIGKILL` on drop).
 struct ProcessGroup(Option<Pid>);
 
@@ -164,13 +183,44 @@ impl Drop for ProcessGroup {
             let escalation = Escalation::begin();
             std::thread::spawn(move || {
                 let _escalation = escalation;
-                for _ in 0..50 {
+                let told = Instant::now();
+                while told.elapsed() < END_GRACE {
                     if killpg(group, None).is_err() {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(END_POLL);
                 }
                 let _ = killpg(group, Signal::SIGKILL);
+            });
+        }
+    }
+}
+
+/// The output of a child. If it is dropped before the child has closed it, what still comes is read
+/// and discarded for [`DISCARD_LIMIT`]. A program that is told to end and says so would otherwise
+/// be killed by `SIGPIPE` before it has cleaned up.
+struct ChildOutput<R: AsyncRead + Unpin + Send + 'static>(Option<R>);
+
+impl<R: AsyncRead + Unpin + Send + 'static> ChildOutput<R> {
+    /// Copy the output to `stream` until the child closes it.
+    async fn pump<W: AsyncWrite + Unpin + Send>(&mut self, stream: W, zstd: bool) -> Result<()> {
+        let reader = self.0.as_mut().ok_or_else(protocol)?;
+        pump_output(reader, stream, zstd).await?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl<R: AsyncRead + Unpin + Send + 'static> Drop for ChildOutput<R> {
+    fn drop(&mut self) {
+        let Some(mut reader) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let mut nobody = tokio::io::sink();
+                let discard = tokio::io::copy(&mut reader, &mut nobody);
+                let _ = tokio::time::timeout(DISCARD_LIMIT, discard).await;
             });
         }
     }
@@ -223,10 +273,46 @@ fn spawn_piped(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => failure("program not found"),
-            io::ErrorKind::PermissionDenied => failure("program is not executable"),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                start_failure(&argv[0], settings.search_path(), &settings.cwd)
+            }
             _ => e.into(),
         })
+}
+
+/// `program`, or `…` and its end if it has more than `PROGRAM_NAME_CHARS_MAX` characters.
+fn short_name(program: &str) -> std::borrow::Cow<'_, str> {
+    let chars = program.chars().count();
+    if chars <= PROGRAM_NAME_CHARS_MAX {
+        return program.into();
+    }
+    let end = program.chars().skip(chars - PROGRAM_NAME_CHARS_MAX + 1);
+    std::iter::once('…').chain(end).collect::<String>().into()
+}
+
+/// Why `program` did not start, with its name and, if it has no `/`, the `PATH` it was sought in.
+pub(crate) fn start_failure(program: &str, search_path: &str, cwd: &Path) -> kleya_core::Error {
+    use std::os::unix::fs::PermissionsExt as _;
+    debug_assert!(!program.is_empty(), "validate_argv has refused it");
+    let by_path = program.contains('/');
+    let candidates: Vec<PathBuf> = if by_path {
+        vec![cwd.join(program)]
+    } else {
+        let dirs = std::env::split_paths(search_path);
+        dirs.map(|dir| cwd.join(dir).join(program)).collect()
+    };
+    let program = short_name(program);
+    let found = candidates.iter().filter_map(|path| path.metadata().ok());
+    let mut files = found.filter(std::fs::Metadata::is_file).peekable();
+    if files.peek().is_none() {
+        let place = if by_path { "" } else { " in " };
+        let searched = if by_path { "" } else { search_path };
+        return failure(&format!("program '{program}' not found{place}{searched}"));
+    }
+    if files.any(|file| file.permissions().mode() & 0o111 != 0) {
+        return failure(&format!("program '{program}' could not be started"));
+    }
+    failure(&format!("program '{program}' is not executable"))
 }
 
 /// Bridged unidirectional streams for one pipe-mode child process.
@@ -278,8 +364,9 @@ where
         }
     };
     let mut group = ProcessGroup::new(child.id())?;
-    let stdout = child.stdout.take().ok_or_else(protocol)?;
-    let stderr = child.stderr.take().ok_or_else(protocol)?;
+    // Dropped before the group, so that the output is still read when the program is told to end.
+    let mut stdout = ChildOutput(Some(child.stdout.take().ok_or_else(protocol)?));
+    let mut stderr = ChildOutput(Some(child.stderr.take().ok_or_else(protocol)?));
     let stdin = child.stdin.take();
 
     let feed = async {
@@ -292,8 +379,8 @@ where
     let wait = async {
         let (status, (), ()) = tokio::try_join!(
             async { Ok::<_, kleya_core::Error>(child.wait().await?) },
-            pump_output(stdout, out_stream, zstd),
-            pump_output(stderr, err_stream, zstd),
+            stdout.pump(out_stream, zstd),
+            stderr.pump(err_stream, zstd),
         )?;
         Ok::<_, kleya_core::Error>(
             status
@@ -389,7 +476,7 @@ fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result
     let child = pair
         .slave
         .spawn_command(cmd)
-        .map_err(|_| failure("PTY child failed to start"))?;
+        .map_err(|_| start_failure(&argv[0], settings.search_path(), &settings.cwd))?;
     let group = ProcessGroup::new(child.process_id())?;
     Ok(PtyChild {
         master: pair.master,
@@ -498,6 +585,36 @@ mod tests {
     use super::*;
     use std::{io::BufRead as _, os::unix::process::CommandExt as _};
 
+    /// A program writes for as long as it may live after it was told to end, and a bit less long
+    /// than its output is read.
+    #[tokio::test(start_paused = true)]
+    async fn output_that_nobody_wants_is_read_for_a_limited_time() {
+        for (after, is_read) in [
+            (END_GRACE, true),
+            (Duration::from_millis(5_999), true),
+            (Duration::from_millis(6_001), false),
+        ] {
+            let (mut program, output) = tokio::io::duplex(1);
+            drop(ChildOutput(Some(output)));
+            program.write_all(b"ending\n").await.unwrap();
+            tokio::time::sleep(after).await;
+            assert_eq!(program.write_all(b"ended\n").await.is_ok(), is_read);
+        }
+    }
+
+    #[tokio::test]
+    async fn output_is_let_go_once_the_program_has_closed_it() {
+        let (mut program, output) = tokio::io::duplex(16);
+        let mut output = ChildOutput(Some(output));
+        program.write_all(b"done\n").await.unwrap();
+        drop(program);
+        let mut shown = Vec::new();
+        output.pump(&mut shown, false).await.unwrap();
+        assert_eq!(shown, b"done\n");
+        assert!(output.0.is_none());
+        assert!(output.pump(&mut shown, false).await.is_err());
+    }
+
     #[test]
     fn programs_get_the_runtime_directory_unless_a_document_replaces_it() -> Result<()> {
         let home = tempfile::tempdir()?;
@@ -523,6 +640,73 @@ mod tests {
         let refused = Settings::resolve(home.path(), run, &machine, None);
         let reason = refused.err().map_or_default(|e| e.to_string());
         assert!(reason.contains("invalid runtime directory"), "{reason}");
+        Ok(())
+    }
+
+    fn reason(program: &str, search_path: &str, cwd: &Path) -> String {
+        start_failure(program, search_path, cwd).to_string()
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_is_named_with_the_directories_searched() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("bin/folder"))?;
+        std::fs::write(cwd.join("bin/plain"), "text")?;
+        std::fs::set_permissions(cwd.join("bin/plain"), PermissionsExt::from_mode(0o644))?;
+        std::fs::write(cwd.join("bin/orphan"), "#!/no/such/interpreter\n")?;
+        std::fs::set_permissions(cwd.join("bin/orphan"), PermissionsExt::from_mode(0o755))?;
+
+        for (program, expected) in [
+            ("codex", "program 'codex' not found in /none:bin"),
+            ("folder", "program 'folder' not found in /none:bin"),
+            ("./codex", "program './codex' not found"),
+            ("/none/codex", "program '/none/codex' not found"),
+            ("plain", "program 'plain' is not executable"),
+            ("bin/plain", "program 'bin/plain' is not executable"),
+            ("orphan", "program 'orphan' could not be started"),
+        ] {
+            let got = reason(program, "/none:bin", cwd);
+            assert!(got.ends_with(expected), "{program}: {got}");
+        }
+        Ok(())
+    }
+
+    /// The controller gets `REMOTE_REASON_CHARS_MAX` characters, and the cause is behind the name.
+    #[test]
+    fn a_long_program_name_does_not_hide_why_it_did_not_start() {
+        let long = format!("/none/{}/codex", "é".repeat(REMOTE_REASON_CHARS_MAX));
+        let got = reason(&long, "/none", Path::new("/"));
+        let sent: String = got.chars().take(REMOTE_REASON_CHARS_MAX).collect();
+        assert!(sent.ends_with("é/codex' not found"), "{sent}");
+        assert!(sent.contains("program '…é"), "{sent}");
+        for chars in [PROGRAM_NAME_CHARS_MAX - 1, PROGRAM_NAME_CHARS_MAX] {
+            assert_eq!(short_name(&"é".repeat(chars)), "é".repeat(chars));
+        }
+        let cut = short_name(&"é".repeat(PROGRAM_NAME_CHARS_MAX + 1)).into_owned();
+        assert_eq!(
+            cut,
+            "…".to_owned() + &"é".repeat(PROGRAM_NAME_CHARS_MAX - 1)
+        );
+    }
+
+    #[test]
+    fn both_modes_name_a_missing_program() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let machine = RemoteMachine::parse(br#"{"version":1,"env":{"PATH":"/none"}}"#)?;
+        let settings = Settings::resolve(home.path(), Path::new("/run/kleya"), &machine, None)?;
+        let argv = ["codex".to_owned(), "exec".to_owned()];
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let piped = spawn_piped(&settings, &argv, false).err();
+        let pty = spawn_pty(&settings, &argv, size).err();
+        for error in [piped, pty] {
+            let text = error.map_or_default(|e| e.to_string());
+            assert!(
+                text.ends_with("program 'codex' not found in /none"),
+                "{text}"
+            );
+        }
         Ok(())
     }
 

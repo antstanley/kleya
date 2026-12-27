@@ -9,7 +9,7 @@ use kleya_core::CapabilityName;
 use kleya_ipc::{capability_socket_path, read_frame, write_frame, PrivateUnixListener};
 use space_core::model::{
     Blake3Digest, IrohEndpointId, QuarantineContent, QuarantineId, QuarantineInfo,
-    RefusedQuarantine, RestoreOutcome, RestoreReport, RestoredFile, ShownCommits,
+    RefusedQuarantine, RestoreOutcome, RestoreReport, RestoreState, RestoredFile, ShownCommits,
     SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, StoredQuarantine, WorkspaceName,
 };
 use std::{
@@ -104,6 +104,11 @@ struct Host {
 impl Host {
     /// Answer as the daemon of `demo`. A request that changes something gets `last`, or nothing.
     fn serve(last: Option<SpaceIpcResponse>) -> Self {
+        Self::serve_slowly(last, Vec::new())
+    }
+
+    /// The same, but a restore gets its answer only after `progress` has been asked for and told.
+    fn serve_slowly(last: Option<SpaceIpcResponse>, progress: Vec<SpaceIpcResponse>) -> Self {
         let (tmp, _bin, run, config) = setup_env_dir();
         let spaces = CapabilityName::new("spaces").unwrap();
         let socket = capability_socket_path(&run, &spaces, "demo").unwrap();
@@ -117,6 +122,7 @@ impl Host {
         };
         tokio::spawn(async move {
             let mut unanswered = Vec::new();
+            let mut progress = progress.into_iter();
             loop {
                 let mut stream = listener.accept().await;
                 let Ok(request) = read_frame::<_, SpaceIpcRequest>(&mut stream).await else {
@@ -128,8 +134,24 @@ impl Host {
                     write_frame(&mut stream, &page).await.unwrap();
                     continue;
                 }
+                let is_progress = matches!(request, SpaceIpcRequest::RestoreProgress { .. });
                 asked.lock().unwrap().push(request);
+                if is_progress {
+                    let Some(answer) = progress.next() else {
+                        continue;
+                    };
+                    write_frame(&mut stream, &answer).await.unwrap();
+                }
                 match &last {
+                    Some(last) if is_progress && progress.len() == 0 => {
+                        // Not before the one that asks could ask again.
+                        tokio::time::sleep(Duration::from_millis(1_500)).await;
+                        for mut stream in unanswered.drain(..) {
+                            write_frame(&mut stream, last).await.unwrap();
+                        }
+                    }
+                    _ if is_progress => {}
+                    Some(_) if progress.len() > 0 => unanswered.push(stream),
                     Some(last) => write_frame(&mut stream, last).await.unwrap(),
                     None => unanswered.push(stream),
                 }
@@ -254,6 +276,47 @@ async fn a_restore_names_each_file_and_asks_for_what_was_listed() {
         }
     });
     assert_eq!(host.asked(), expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_takes_long_says_how_far_it_is() {
+    let at = |state, done: u64| SpaceIpcResponse::RestoreProgress {
+        state,
+        done_bytes: done << 20,
+        total_bytes: 300 << 20,
+    };
+    let refuse = |code, reason: &str| SpaceIpcResponse::Error {
+        code,
+        reason: reason.into(),
+    };
+    // It is not known yet at first, which is no failure.
+    let known = vec![
+        refuse(SpaceIpcErrorCode::NotFound, "restore"),
+        at(RestoreState::Copying, 0),
+        at(RestoreState::Storing, 300),
+    ];
+    let host = Host::serve_slowly(Some(restored(report())), known);
+    let (code, stdout, stderr) = host.run(&["restore", "demo", OWN, "--json"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(json(&stdout)["data"]["written"], 1);
+    let (copying, rest) = stderr.split_once('\n').unwrap();
+    let id = one(OWN, 1, true).id;
+    let expected = format!("copying 300 MiB of quarantine {id} to workspace 'main'");
+    assert_eq!(copying, expected);
+    assert!(
+        rest.starts_with("storing the workspace in the bucket\n"),
+        "{rest}"
+    );
+
+    // A daemon of an earlier version is asked once, and its restore goes on.
+    let older = "invalid SpaceIpcRequest JSON: unknown variant `restore-progress`";
+    let older = vec![refuse(SpaceIpcErrorCode::Invalid, older)];
+    let host = Host::serve_slowly(Some(restored(report())), older);
+    let (code, stdout, stderr) = host.run(&["restore", "demo", OWN]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("written\tnew"), "{stdout}");
+    assert!(!stderr.contains("variant"), "{stderr}");
+    assert_eq!(host.asked().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
