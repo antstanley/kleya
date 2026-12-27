@@ -193,7 +193,7 @@ Commits are signed as on a mount, because `kleya space sign-commit` talks to the
 
 ### `jj`
 
-A copy is for Git. `repo/.jj/` and `ws/<ws>/.jj/` stay in the store as they are, are not written to the disk, and do not count as deleted. A workspace that has a Git worktree beside its `.jj/`, as `jj workspace add --colocate` makes it, can be used with Git alone. A host with a mount goes on with `jj`, whose first command takes over the commits and files that Git has made. A workspace with `.jj/` and without a Git worktree is refused with `Validation`, which says so. A new, empty workspace is not: `git worktree add` can fill it. 
+A copy is for Git. `repo/.jj/` and `ws/<ws>/.jj/` stay in the store as they are, are not written to the disk, and do not count as deleted. A workspace that has a Git worktree beside its `.jj/`, as `jj workspace add --colocate` makes it, can be used with Git alone. A host with a mount goes on with `jj`, whose first command takes over the commits and files that Git has made. A workspace with `.jj/` and without a Git worktree is refused with `Validation`, which says so. A new, empty workspace is not: `git worktree add` can fill it.
 
 ---
 
