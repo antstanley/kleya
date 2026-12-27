@@ -55,6 +55,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 - [See the state of all Nodes at once](changes/2026-12-26-node_health.md)
 - [Serve OMP and Kiro from a Library, and complete Antigravity](changes/2026-12-27-library_harnesses.md)
 - [One name, one Node, and an end for the record of a machine that is gone](changes/2026-12-27-node_names.md)
+- [Native Space storage engine (`VcsMode::Native` and embedded `jj-lib` over Kleya packlets)](changes/2026-12-27-native_space_storage.md)
+- [Native Space checkpoints, rollback, autonomous agent proposals, and semantic IPC](changes/2026-12-27-native_space_workflows.md)
+- [Delegated worker grants for unattended scheduled and event-driven Nodes](changes/2026-12-27-native_space_delegated_grants.md)
+- [Cross-platform local filesystem access for Native Spaces (Client Facade, File Provider, CfApi, Android SAF, and Linux)](changes/2026-12-27-native_space_local_clients.md)
 
 ### Merged
 
