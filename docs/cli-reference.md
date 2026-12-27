@@ -861,7 +861,7 @@ kleyad [-v|--verbose] [--json-logs] fingerprint [--state-dir <DIR>] [--system-no
 kleyad revision
 ```
 
-- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
+- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Refuses the runtime directory `/run/kleya` without `--system-node`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds `iroh` to `127.0.0.1` only, without a relay, for offline testing: no other host can connect, and `kleyad` can connect to none.
 - `fingerprint`: Prints the durable 64-hex composite BLAKE3 host fingerprint without creating missing keys.
 - `revision`: Prints the build revision string.
 
