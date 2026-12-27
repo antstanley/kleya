@@ -30,8 +30,12 @@ fn invalid(reason: String) -> SpaceError {
 
 /// A record for a new copy at `path`, which has to be absolute.
 pub fn new_record(space_id: SpaceId, path: PathBuf) -> Result<LocalCopyRecord> {
-    let boot_id = fs::read_to_string(BOOT_ID_FILE)?;
-    LocalCopyRecord::new(space_id, path, boot_id.trim().to_owned())
+    LocalCopyRecord::new(space_id, path, boot_id()?)
+}
+
+/// The boot that the kernel is in.
+pub(super) fn boot_id() -> Result<String> {
+    Ok(fs::read_to_string(BOOT_ID_FILE)?.trim().to_owned())
 }
 
 /// Store the record in `space_dir`, durably.
@@ -257,7 +261,10 @@ mod tests {
         assert_eq!(names, ["ws"]);
         assert!(path.join("ws/x").exists());
         fs::remove_dir_all(path.join("ws")).unwrap();
-        create_root(&record).unwrap();
+        let disk = create_root(&record).unwrap();
+        // Its directories are closed, so whoever deletes `dir` could not delete them.
+        crate::local_copy::close::discard(&disk, &path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

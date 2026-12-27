@@ -1,8 +1,9 @@
 //! A Space as a local copy in real daemons. Programs work on real files, on a real disk.
 
 use super::*;
-use crate::disk_support::{disk_dir, git_in, DiskDir};
+use crate::disk_support::{disk_dir, git_in, DiskDir, Mapped};
 use space_core::{
+    limits::COPY_PASS_GAP_MIN_SECONDS,
     local_copy::CopyProblemReason,
     model::{LocalCopyState, LocalCopyStatus},
 };
@@ -12,6 +13,8 @@ mod attaching;
 mod beside_store;
 mod ending;
 mod failing;
+mod resuming;
+mod taken;
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -112,6 +115,16 @@ impl Copied {
         self.host.daemon().daemon().tend_local_copy().await
     }
 
+    /// Have the daemon copy in the repository, which comes before the first workspace.
+    async fn copy_repository(&self) {
+        let waiting = self.copy().await.copying;
+        assert_eq!(self.tend().await, Duration::ZERO);
+        let status = self.copy().await;
+        assert_eq!(status.state, LocalCopyState::Copying);
+        assert_eq!((status.copying, status.last_error), (waiting, None));
+        assert!(status.files > 0 && status.files == status.files_total);
+    }
+
     /// Have the daemon do what it does by itself until all workspaces are there.
     async fn copy_in(&self) {
         while !self.copy().await.copying.is_empty() {
@@ -156,6 +169,23 @@ impl Copied {
         }
     }
 
+    /// Run Git in a directory of the copy.
+    fn git(&self, dir: &str, args: &[&str]) -> String {
+        let done = git_in(&self.path().join(dir), args);
+        let said = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(done.status.success(), "{args:?}: {said}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Make the first workspace a worktree of the repository, on a branch without a commit.
+    fn add_worktree(&self) {
+        let to = ["-b", "agent-1", "../ws/agent-1"];
+        self.git(
+            "repo",
+            &[&["worktree", "add", "--orphan"], &to[..]].concat(),
+        );
+    }
+
     async fn exec_env(&self) -> SpaceIpcResponse {
         let request = SpaceIpcRequest::ExecEnv {
             ipc_version: IPC_VERSION_V1,
@@ -197,6 +227,33 @@ impl Copied {
         self.host.spawn();
     }
 
+    /// End the daemon without its having touched the copy or the bucket, as if it was killed.
+    async fn kill(&mut self) {
+        let (path, away) = (self.path(), self.dir.path().join("away"));
+        set_mode(&path, 0o700);
+        fs::rename(&path, &away).unwrap();
+        self.host.crash().await;
+        fs::rename(&away, &path).unwrap();
+        set_mode(&path, 0o500);
+    }
+
+    /// Have the grant end, which leaves no file on the disk that the store has.
+    async fn outlive_the_grant(&self) {
+        self.host.lab.clock.advance(500 * DAY);
+        let daemon = self.host.daemon().daemon();
+        daemon.evict_ended_grant_if_needed().await;
+        assert!(!daemon.has_live_subkeys().await);
+    }
+
+    fn read(&self, path: &str) -> Vec<u8> {
+        fs::read(self.file(path)).unwrap()
+    }
+
+    /// A file that has stayed after the end of its tree.
+    fn kept(&self, path: &str) -> Vec<u8> {
+        fs::read(self.path().join(".kleya/ended").join(path)).unwrap()
+    }
+
     /// End the daemon and start another one on the same state, without a grant.
     async fn restart(&mut self) {
         self.host.crash().await;
@@ -211,4 +268,11 @@ impl Copied {
 /// Files of the lease that this lab has stored, without those of Git.
 async fn committed(lab: &Lab) -> Files {
     lab.committed_files().await.unwrap()
+}
+
+/// The paths that the status names, without the way to them.
+fn named(status: &LocalCopyStatus) -> Vec<&str> {
+    let problems = status.problems.iter();
+    let kept = problems.filter(|it| it.reason == CopyProblemReason::Kept);
+    kept.map(|it| it.path.as_str()).collect()
 }
