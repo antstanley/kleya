@@ -135,7 +135,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--disk <GIB>]
 
 #### Names of Nodes
 
-A name belongs to one Node. `kleya launch` starts nothing and exits `2` if the name is taken, also with `--dry-run`:
+A name has 1 to 63 lower-case letters, digits and hyphens, and does not begin with a hyphen. It belongs to one Node. `kleya launch` starts nothing and exits `2` if the name is taken, also with `--dry-run`:
 
 - on this host, by a Node of any provider, account and region, by one that you revoked, or by one that you enrolled by hand
 - at the provider, in the account and region of the launch, by a Node that has not ended. Another host can have started it
