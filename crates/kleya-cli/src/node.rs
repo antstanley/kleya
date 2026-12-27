@@ -873,7 +873,7 @@ async fn exchange_node_revision(ctrl: &mut UnixStream) -> Result<()> {
     .map_err(|_| Error::Io(io::Error::other("kleya-noded revision handshake timed out")))?
 }
 
-async fn open_verified_node_session(
+pub(crate) async fn open_verified_node_session(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     cancel: &CancellationToken,
@@ -1829,7 +1829,7 @@ async fn read_next_node_frame(
     Ok(frame)
 }
 
-async fn read_frame_cancellable(
+pub(crate) async fn read_frame_cancellable(
     ctrl: &mut UnixStream,
     cancel: &CancellationToken,
 ) -> Result<NodeFrame> {
@@ -1972,7 +1972,7 @@ fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
     }
 }
 
-fn random_digest() -> Result<Blake3Digest> {
+pub(crate) fn random_digest() -> Result<Blake3Digest> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)

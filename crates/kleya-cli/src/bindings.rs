@@ -188,6 +188,13 @@ impl BindingStore {
         Ok(None)
     }
 
+    /// The friendly alias of a Node, or its `host_id` if it has none.
+    pub fn name_of(&self, host_id: &str) -> Result<String> {
+        let aliases = self.load_aliases()?;
+        let found = aliases.into_iter().find(|(_, id)| id == host_id);
+        Ok(found.map_or_else(|| host_id.to_owned(), |(alias, _)| alias))
+    }
+
     /// Load a [`HostBinding`] by exact `host_id`.
     pub fn read_by_id(&self, host_id: &str) -> Result<Option<HostBinding>> {
         let path = self.binding_path(host_id)?;
