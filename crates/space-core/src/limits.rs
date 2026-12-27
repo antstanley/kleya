@@ -120,7 +120,7 @@ pub const COPY_PROBLEMS_MAX: usize = 64;
 pub const COPY_PROBLEMS_BYTES_MAX: usize = 8_192;
 /// Local copy: names that are copied in for one attach, objects of Git included.
 pub const COPY_FILES_MAX: u64 = 1_000_000;
-/// Local copy: chunks that are asked for ahead of the file that is being written.
+/// Local copy: chunks that are asked for ahead of the one that is being written.
 pub const COPY_FETCHES_MAX: usize = 64;
 /// Local copy: pause before a chunk that the bucket has not given is asked for again, in
 /// milliseconds.

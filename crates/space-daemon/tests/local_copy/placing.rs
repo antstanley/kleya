@@ -9,7 +9,7 @@ use space_core::{
 use space_daemon::local_copy::{
     disk::Disk,
     pass::Stop,
-    place::{check_room, TreePlan},
+    place::{check_room, Placing, Progress, TreePlan},
 };
 use space_nfs::{DiskTree, VolumeSpace};
 use std::{
@@ -307,4 +307,75 @@ fn a_pass_reads_nothing_of_an_unfinished_tree() {
     copy.trees.insert(other, "ws/other".into());
     let refused = copy.try_pass(PassPurpose::Awaited).unwrap_err();
     assert!(refused.to_string().contains("not complete"), "{refused}");
+}
+
+/// A mode that a program has set on a mount can close a directory to its owner.
+#[test]
+fn a_directory_that_nobody_may_look_into_is_copied_in_and_ends() {
+    let dir = disk_dir();
+    let mut copy = Copy::new(dir.path());
+    let modes = [0o000, 0o300, 0o600];
+    for mode in modes {
+        let path = format!("ws/dev/d{mode:o}");
+        let payload = InodePayload::Inline {
+            data_b64: "eA==".into(),
+        };
+        copy.vfs
+            .seed_remote_file(&format!("{path}/below/x"), 0o644, 1, payload, None, false)
+            .unwrap();
+        copy.vfs.seed_remote_dir(&path, mode).unwrap();
+    }
+    copy.place(&dev()).unwrap();
+    for closed in modes {
+        assert_eq!(mode(&copy, &format!("ws/dev/d{closed:o}")), closed);
+    }
+    // A pass cannot see what is in it, and takes that for no deletion.
+    let report = copy.pass();
+    assert_eq!(report.problems.count(), modes.len() as u64);
+    assert!(copy.stored(&dev()).contains_key("d0/below/x"));
+    assert_eq!(copy.end(&dev()), [""; 0]);
+    assert!(!copy.at(".kleya/ended/ws/dev").exists());
+    assert!(copy.stored(&dev()).contains_key("d0/below/x"));
+}
+
+#[test]
+fn a_worktree_that_could_not_be_noted_does_not_stay() {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    let payload = |data: &str| InodePayload::Inline {
+        data_b64: data.into(),
+    };
+    let path = "repo/.git/worktrees/other/empty";
+    let seed = |copy: &Copy, size, data: &str| {
+        copy.vfs
+            .seed_remote_file(path, 0o644, size, payload(data), None, false)
+            .unwrap();
+    };
+    seed(&copy, 0, "");
+    let other = WorkspaceName::new("other").unwrap();
+    let plan = TreePlan::of_worktree(&copy.vfs, &other).unwrap().unwrap();
+    // The store has another version by the time the files are noted.
+    seed(&copy, 1, "eA==");
+    let place = |copy: &Copy, plan: &TreePlan| {
+        let (disk, progress) = (copy.disk(), Progress::default());
+        let placing = Placing {
+            vfs: &copy.vfs,
+            disk: &disk,
+            tasks: copy.runtime.handle(),
+            progress: &progress,
+            stop: &copy.stop,
+            clock: &copy.clock,
+        };
+        placing.place_worktree(plan, &other)
+    };
+    let failed = place(&copy, &plan).unwrap_err();
+    assert!(matches!(failed, SpaceError::Conflict { .. }), "{failed}");
+    assert!(!copy.at("repo/.git/worktrees/other").exists());
+    assert!(!copy.at(".kleya/new").exists());
+    let plan = TreePlan::of_worktree(&copy.vfs, &other).unwrap().unwrap();
+    place(&copy, &plan).unwrap();
+    assert!(copy.at("repo/.git/worktrees/other/empty").exists());
+    copy.place(&super::local_copy_support::workspace("other"))
+        .unwrap();
+    copy.settled_pass();
 }

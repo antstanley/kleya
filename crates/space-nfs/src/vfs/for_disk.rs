@@ -24,10 +24,12 @@ pub struct StoredFile {
 }
 
 impl StoredFile {
-    /// Chunks that have to be fetched for its content, in order. None if the content is here.
+    /// Chunks that have to be fetched for its content, in order, each with the byte at which it
+    /// begins. None if the content is here.
     #[must_use]
-    pub fn chunks(&self) -> Vec<Blake3Digest> {
-        self.inode.remote_chunks()
+    pub fn chunks(&self) -> Vec<(u64, Blake3Digest)> {
+        let chunks = self.inode.placed_chunks();
+        chunks.filter(|_| self.inode.is_remote()).collect()
     }
 }
 
@@ -133,12 +135,7 @@ impl SpaceVfs {
         inode: &StoredInode,
         offset: u64,
     ) -> Result<Vec<u8>> {
-        let mut begin = 0;
-        let mut chunks = inode.stored_chunks().map(|(digest, len)| {
-            begin += len;
-            (begin - len, digest)
-        });
-        let chunk = chunks.find(|(at, _)| *at == offset);
+        let chunk = inode.placed_chunks().find(|(at, _)| *at == offset);
         let (_, digest) = chunk.ok_or_else(|| SpaceError::Validation {
             reason: format!("'{}' has no chunk at byte {offset}", file.path),
         })?;

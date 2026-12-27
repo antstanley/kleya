@@ -104,7 +104,7 @@ async fn a_chunk_that_nobody_has_and_a_changed_file_are_errors() {
         .unwrap();
     let mut files = vfs.files_for_disk(&dev()).unwrap();
     let file = &mut files[0];
-    assert_eq!(file.chunks(), [blake3]);
+    assert_eq!(file.chunks(), [(0, blake3)]);
     assert!(matches!(
         vfs.read_for_disk(file, 0).await,
         Err(SpaceError::NotFound { .. })

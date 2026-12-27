@@ -145,7 +145,7 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > **A further workspace** is copied in while programs use the others. Branches that come with it are only created. One that exists on the disk with another value is treated as [changed by both](02-namespace-and-vcs.md#contributions), so no branch moves that a program uses.
 >
-> **After a failure or a stop.** A bucket that does not answer is asked again every `COPY_FETCH_RETRY_MS` until the grant ends, and `status` says why the workspace is not there yet. Any other failure, such as a full disk, removes `.kleya/new/`, gives the lease back as a [failed attach](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) does, and appears in `status`, which names the workspace under `failed`. A workspace whose edits are in a store that was kept is not given back. What a killed daemon has left stays unread until the Space is attached again. No path of a workspace ever shows part of it, and the bucket is unchanged.
+> **After a failure or a stop.** A bucket that does not answer is asked again every `COPY_FETCH_RETRY_MS` until the grant ends, and `status` says why the workspace is not there yet. Any other failure, such as a full disk, removes `.kleya/new/`, and a tree that was already renamed but could not be noted as `placed`, gives the lease back as a [failed attach](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) does, and appears in `status`, which names the workspace under `failed`. A workspace whose edits are in a store that was kept is not given back. What a killed daemon has left stays unread until the Space is attached again. No path of a workspace ever shows part of it, and the bucket is unchanged.
 >
 > Git finds other inode numbers and change times than its index has, so the first `git status` reads every file once. The files keep their modification times, so build tools that compare them work.
 >
@@ -224,7 +224,7 @@ Links in the quoted text resolve from the page that it goes to.
 > 3. Have the kernel write the file system back (`syncfs`).
 > 4. Read the files. One that still has the change time of step 1 is settled.
 >
-> Each write to a settled file changes its time: the write-back has made its pages read-only, and the clock of the file system has moved on. The order matters. A page that is written after step 3 and before step 4 is open for further writes that nobody sees, but the file then has a new time and stays unsettled. Step 2 does the same for two writes within one tick of the clock.
+> Each write to a settled file changes its time: the write-back has made its pages read-only, and the clock of the file system has moved on. The order matters. A page that is written after step 3 and before step 4 is open for further writes that nobody sees, but the file then has a new time and stays unsettled. Step 2 does the same for two writes within one tick of the clock. If Git state turns out to have changed without a new time, the next pass reads the whole Git state again.
 >
 > ### Git
 >
@@ -330,7 +330,7 @@ Links in the quoted text resolve from the page that it goes to.
 > 2. Run a second pass. If it finds an edit, a program is still writing. `unmount` and `ws release` without `--force`, `--offline` or `--discard` then exit `74` like for a busy mountpoint and name the file, and nothing has changed. In all other cases the edit is in the store now, and is flushed if there is a grant.
 > 3. Release the workspaces, or keep the [local store](05-loopback-nfs-and-recovery.md#retained-local-store), as for a mount. If this fails, the copy stays as it is.
 > 4. Note the trees as `ended` and rename them to `.kleya/ended/`, so that no new program finds them. No pass reads them any more.
-> 5. Delete each file whose state is the one that the store has noted, then what passes skip (ignored directories, sockets, and lock and unfinished files of Git), then `shared/`, and `copy.json` last. This includes `ws/.quarantine/`. When one workspace of several ends, only its tree and `worktrees/<ws>/` go.
+> 5. Delete each file whose state is the one that the store has noted. An [unsettled](#changes-without-a-new-time) file can have changed without a new time, so it is compared with the store first. A directory whose mode shuts out its owner is opened for that. Then delete what passes skip (ignored directories, sockets, and lock and unfinished files of Git), then `shared/`, and `copy.json` last. This includes `ws/.quarantine/`. When one workspace of several ends, only its tree and `worktrees/<ws>/` go.
 >
 > **A file that differs is not deleted.** If the passes could not take over a file, or a program has changed one since, it stays with its path in `.kleya/ended/`. The command says so and exits `74`, `status` names it, and `copy.json` and the local store stay, with `flushed` false. So `kleya terminate` asks before it ends the Node. A write to an open file after its deletion is lost. The user copies such files out and ends the copy with `unmount --discard`, which deletes everything, also without a grant.
 >
@@ -436,7 +436,7 @@ Becomes:
 > | `MOUNT_REASON_CHARS_MAX` | `1_024` | Characters of the reason in `MountSupport` |
 > | `COPY_FILES_MAX` | `1_000_000` | Names that are copied in for one attach, Git objects included |
 > | `COPY_FETCHES_MAX` | `64` | Chunks that are asked for ahead while copying in |
-> | `COPY_FETCH_RETRY_MS` | `1_000` | Pause before a chunk that the bucket has not given is asked for again while copying in |
+> | `COPY_FETCH_RETRY_MS` | `1_000` | Time between two tries for a chunk that the bucket does not give, while copying in |
 > | `COPY_CLOCK_WAIT_MS` | `1_000` | Longest wait, at a write-back, for the clock of the file system to pass the times of the files |
 > | `COPY_PASS_GAP_MIN_SECONDS` | `2` | Shortest time between two passes |
 > | `COPY_PASS_GAP_FACTOR` | `10` | That time as a multiple of the last pass, and between two readings of one file |

@@ -24,6 +24,7 @@ impl<'c> Pass<'c> {
             }
         }
         self.has_second = true;
+        self.name_unread_files();
         // All of it is decided before the first is stored.
         let confirmed: Vec<ConfirmedChanges> = (0..self.trees.len())
             .map(|tree| self.prove(tree, |proof| proof.confirm_changes()))
@@ -48,6 +49,23 @@ impl<'c> Pass<'c> {
             self.defer(tree, dirs.deferred);
         }
         Ok(StepEnd::Done)
+    }
+
+    /// Name the files again that could not be read after the first listing and that look as the
+    /// store has noted them. The second listing sees nothing new in them, but a program can have
+    /// written to them through a mapping.
+    fn name_unread_files(&mut self) {
+        for tree in 0..self.trees.len() {
+            let of = &mut self.trees[tree];
+            for (change, reason) in std::mem::take(&mut of.unread) {
+                let of = &self.trees[tree];
+                let noted = of.noted.get(&change.path);
+                let is_as_noted = noted.is_some_and(|it| !it.state.differs_from(&change.state));
+                if is_as_noted && of.second.has_seen(change.state.ino) {
+                    self.add_problem(tree, &change.path, reason);
+                }
+            }
+        }
     }
 
     fn store_second(&mut self, tree: usize, changes: &[Change]) -> Result<()> {

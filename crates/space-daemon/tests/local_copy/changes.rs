@@ -120,10 +120,10 @@ fn a_file_with_its_old_size_and_time_is_noticed() {
 }
 
 /// A program that writes to a file through a mapping, one byte for each line it gets.
-struct Mapped(Child);
+pub struct Mapped(Child);
 
 impl Mapped {
-    fn new(path: &Path) -> Self {
+    pub fn new(path: &Path) -> Self {
         let program = "import mmap,sys\n\
             f=open(sys.argv[1],'r+b')\n\
             m=mmap.mmap(f.fileno(),0)\n\
@@ -140,7 +140,7 @@ impl Mapped {
         Self(child)
     }
 
-    fn write(&mut self, byte: char) {
+    pub fn write(&mut self, byte: char) {
         writeln!(self.0.stdin.as_mut().unwrap(), "{byte}").unwrap();
         let mut said = [0; 3];
         let out = self.0.stdout.as_mut().unwrap();
@@ -414,6 +414,43 @@ fn a_file_that_is_renamed_during_a_pass_is_never_lost() {
     copy.assert_same();
 }
 
+/// The directory can be away when it is to be stored, and back when the file in it is.
+#[test]
+fn a_directory_that_comes_and_goes_in_the_place_of_a_file_fails_no_pass() {
+    let (_dir, mut copy) = copy_with(&[("d/a", "below")]);
+    let (name, dir) = (copy.at("ws/dev/c"), copy.at("ws/dev/d"));
+    for round in 0..150 {
+        fs::write(&name, "file").unwrap();
+        copy.pass();
+        fs::remove_file(&name).unwrap();
+        let is_done = Arc::new(AtomicBool::new(false));
+        let program = thread::spawn({
+            let (is_done, name, dir) = (Arc::clone(&is_done), name.clone(), dir.clone());
+            move || {
+                // A pause of the system would be longer than the time between two files.
+                let wait = |micros| {
+                    let begin = std::time::Instant::now();
+                    while begin.elapsed() < Duration::from_micros(micros) {
+                        std::hint::spin_loop();
+                    }
+                };
+                while !is_done.load(Ordering::SeqCst) {
+                    fs::rename(&dir, &name).unwrap();
+                    wait(80);
+                    fs::rename(&name, &dir).unwrap();
+                    wait(15);
+                }
+            }
+        });
+        let passed = copy.try_pass(PassPurpose::Awaited);
+        is_done.store(true, Ordering::SeqCst);
+        program.join().unwrap();
+        assert!(passed.is_ok(), "{round}: {passed:?}");
+        copy.settled_pass();
+    }
+    copy.assert_same();
+}
+
 /// A file that changes on every reading keeps its last version until it was unsteady for long
 /// enough, and is then stored as it was read.
 #[test]
@@ -514,6 +551,63 @@ fn a_pass_ends_at_its_deadline_and_no_flush_may_follow() {
             assert!(matches!(err, SpaceError::Io(_)), "{err}");
         }
     }
+}
+
+/// A large file takes long, so a pass also ends in the middle of one.
+#[test]
+fn a_pass_ends_while_it_reads_a_file() {
+    let (_dir, mut copy) = copy_with(&[("a", "1")]);
+    // Each look at this clock takes a millisecond, and the file is read in many pieces.
+    let ticks = std::sync::atomic::AtomicU64::new(0);
+    copy.paces = Paces::new(Arc::new(move || {
+        Duration::from_millis(ticks.fetch_add(1, Ordering::SeqCst))
+    }));
+    copy.stop.deadline = Some(Duration::from_millis(400));
+    copy.try_pass(PassPurpose::Awaited).unwrap();
+    copy.write("ws/dev/large", vec![b'x'; 100_000_000]);
+    let ended = copy.try_pass(PassPurpose::Awaited).unwrap_err();
+    let SpaceError::Io(err) = ended else {
+        panic!("{ended}");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(!copy.stored(&dev()).contains_key("large"));
+    copy.stop.deadline = None;
+    copy.settled_pass();
+    copy.assert_same();
+}
+
+/// A program that holds a lease on a file keeps others from opening it, and no time shows that.
+#[test]
+fn a_file_that_looks_as_it_was_and_cannot_be_read_is_named() {
+    let (_dir, mut copy) = copy_with(&[("a", "1")]);
+    let program = "import fcntl,signal,sys\n\
+        signal.signal(signal.SIGIO,signal.SIG_IGN)\n\
+        f=open(sys.argv[1],'r+b')\n\
+        fcntl.fcntl(f,fcntl.F_SETLEASE,fcntl.F_WRLCK)\n\
+        print('ok',flush=True)\n\
+        sys.stdin.read()\n";
+    let mut child = Command::new("python3")
+        .args(["-c", program])
+        .arg(copy.at("ws/dev/a"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = [0; 3];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut said)
+        .unwrap();
+    let report = copy.pass();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert_eq!(
+        problems(&report),
+        [(CopyProblemReason::Unreadable, "ws/dev/a")]
+    );
+    copy.settled_pass();
 }
 
 /// A file system gives the number of a deleted file to the next new one. If that is in `.jj/`, the

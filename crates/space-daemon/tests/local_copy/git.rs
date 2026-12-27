@@ -1,17 +1,22 @@
 //! From the disk to the store: the repository, while Git works in it.
 
-use super::local_copy_support::{dev, disk_dir, git_in, problems, Copy};
+use super::{
+    changes::Mapped,
+    local_copy_support::{dev, disk_dir, git_in, problems, Copy, Stored},
+};
 use space_core::local_copy::{CopyProblemReason, PassPurpose};
+use space_daemon::local_copy::reading::{Clock, Paces};
 use space_nfs::DiskTree;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 const REPOSITORY: DiskTree = DiskTree::Repository;
@@ -154,6 +159,91 @@ fn what_programs_change_in_places_of_the_daemon_is_not_stored() {
         assert!(!names.any(|name| name.starts_with(&path)), "{path}");
     }
     assert!(stored.contains_key(".git/refs/heads/out"));
+}
+
+/// Whether a write to the state of Git that no time shows came to the store without a pass that
+/// somebody waits for. If another write-back has made it show, this proves nothing.
+fn a_hidden_write_to_the_state_is_found() -> bool {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    let path = "repo/.git/worktrees/dev/rebase-merge/done";
+    copy.write(path, "0bc");
+    let mut program = Mapped::new(&copy.at(path));
+    program.write('1');
+    copy.settled_pass();
+    let changed_at = |copy: &Copy| {
+        let found = fs::metadata(copy.at(path)).unwrap();
+        (found.ctime(), found.ctime_nsec())
+    };
+    let before = changed_at(&copy);
+    program.write('2');
+    copy.settle();
+    if changed_at(&copy) != before {
+        return false;
+    }
+    let stored = |copy: &Copy| copy.stored(&REPOSITORY)[&path[5..]].clone();
+    assert_eq!(stored(&copy), Stored::text("1bc"), "it goes with the rest");
+    assert!(copy.background().has_git_state);
+    assert_eq!(stored(&copy), Stored::text("2bc"));
+    copy.settle();
+    let edits = copy.background().edits;
+    assert_eq!(edits, 0);
+    true
+}
+
+#[test]
+fn a_write_to_the_state_that_no_time_shows_is_stored_after_settling() {
+    let mut attempts = 0..50;
+    assert!(attempts.any(|_| a_hidden_write_to_the_state_is_found()));
+}
+
+/// Git changes two files of its state between any two steps of a pass, also with no new time. The
+/// store has both as they were before, or both as they are after it.
+#[test]
+fn a_change_of_the_state_between_any_two_steps_is_stored_whole_or_not_at_all() {
+    let dir = disk_dir();
+    let mut copy = Copy::with_repository(dir.path());
+    let paths = ["done", "git-rebase-todo"]
+        .map(|name| format!("repo/.git/worktrees/dev/rebase-merge/{name}"));
+    let programs = paths.each_ref().map(|path| {
+        copy.write(path, "0bc");
+        let mut program = Mapped::new(&copy.at(path));
+        program.write('0');
+        program
+    });
+    let programs = Arc::new(Mutex::new(programs));
+    copy.settled_pass();
+    let mut looks = 0;
+    let mut has_waited = false;
+    for change_at in 1.. {
+        let byte = if change_at % 2 == 0 { '0' } else { '1' };
+        let look = Arc::new(AtomicUsize::new(0));
+        // A pass looks at the clock before each step and around each file.
+        let clock: Clock = Arc::new({
+            let (look, programs) = (Arc::clone(&look), Arc::clone(&programs));
+            move || {
+                if look.fetch_add(1, Ordering::SeqCst) + 1 == change_at {
+                    for program in programs.lock().unwrap().iter_mut() {
+                        program.write(byte);
+                    }
+                }
+                Duration::ZERO
+            }
+        });
+        copy.paces = Paces::new(clock);
+        assert!(copy.pass().has_git_state);
+        let files = copy.stored(&REPOSITORY);
+        let stored = paths.each_ref().map(|path| files[&path[5..]].clone());
+        assert_eq!(stored[0], stored[1], "changed at look {change_at}");
+        has_waited |= stored[0] != Stored::text(&format!("{byte}bc"));
+        looks = look.load(Ordering::SeqCst);
+        if looks < change_at {
+            break;
+        }
+    }
+    assert!(looks > 10 && has_waited, "{looks}");
+    copy.settled_pass();
+    copy.assert_same();
 }
 
 /// The state of Git that a pass stores belongs together: every ref has its objects, whatever Git

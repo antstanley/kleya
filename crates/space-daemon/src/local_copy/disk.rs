@@ -197,6 +197,34 @@ impl Disk {
         Ok(opened)
     }
 
+    /// Open the directory `name` in `dir`, which its owner may not read, and let its owner do
+    /// everything there. Returns the mode that it had as well.
+    #[cfg(target_os = "linux")]
+    pub fn unlock_dir_at(
+        &self,
+        dir: impl AsFd,
+        name: &std::ffi::CStr,
+    ) -> io::Result<(OwnedFd, u32)> {
+        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+        let flags = DIR_FLAGS | OFlag::O_PATH;
+        let found = openat(dir, name, flags, Mode::empty())?;
+        let seen = state_of(&found)?;
+        if seen.device != self.dirs {
+            return Err(Errno::EXDEV.into());
+        }
+        // Leads to the open directory itself, whatever has its name by now.
+        let itself = format!("/proc/self/fd/{}", found.as_raw_fd());
+        std::fs::set_permissions(itself, std::fs::Permissions::from_mode(0o700))?;
+        let opened = openat(&found, ".", DIR_FLAGS, Mode::empty())?;
+        Ok((opened, seen.state.mode))
+    }
+
+    /// Copies are made on Linux only.
+    #[cfg(not(target_os = "linux"))]
+    pub fn unlock_dir_at(&self, _: impl AsFd, _: &std::ffi::CStr) -> io::Result<(OwnedFd, u32)> {
+        Err(Errno::EACCES.into())
+    }
+
     /// The directory of `path`, and its last name.
     fn place<'p>(&self, path: &'p str) -> io::Result<(OwnedFd, CString, &'p str)> {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -216,9 +244,14 @@ impl Disk {
     /// [replaced](is_replaced).
     pub fn open_file(&self, path: &str) -> io::Result<File> {
         let (dir, name, _) = self.place(path)?;
+        self.open_file_at(&dir, &name)
+    }
+
+    /// The same for the file `name` in `dir`.
+    pub fn open_file_at(&self, dir: impl AsFd, name: &std::ffi::CStr) -> io::Result<File> {
         // Without `O_NONBLOCK`, a pipe that has taken the name would hold up the daemon.
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
-        let file = openat(&dir, name.as_c_str(), flags, Mode::empty())?;
+        let file = openat(dir, name, flags, Mode::empty())?;
         let seen = state_of(&file)?;
         if seen.state.kind != DiskKind::File {
             return Err(Errno::ENXIO.into());
