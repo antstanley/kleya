@@ -36,9 +36,10 @@ use tokio::{io::AsyncReadExt as _, process::Command, sync::oneshot, try_join};
 const LOOK_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS);
 /// Largest list of tracked files that is read: each one that counts, with a long path.
 const LIST_BYTES_MAX: usize = 4 * HOST_FILES_PROJECT_FILES_MAX * 4096;
-/// Directories with a `Cargo.lock` in which to look for settings that are not tracked. With more,
-/// Cargo is left alone, because one that is not looked at can have a choice.
-const CARGO_PLACES_MAX: usize = 2 * HOST_FILES_PROJECT_FILES_MAX;
+/// Directories with files of a tool in which to look for settings that are not tracked, and for
+/// packages. With more, the tool is left alone, because one that is not looked at can have a
+/// choice.
+const PLACES_MAX: usize = 2 * HOST_FILES_PROJECT_FILES_MAX;
 const VERSION_BYTES_MAX: usize = 1024;
 /// First uv that reads the feature from the file of the system.
 const UV_NEEDED: semver::Version = semver::Version::new(0, 11, 25);
@@ -49,6 +50,8 @@ const UV_IN_CONFIG: &str = "uv/uv.toml";
 const PNPM_SETTINGS: &str = "pnpm-workspace.yaml";
 const UV_SETTINGS: &str = "uv.toml";
 const UV_PROJECT: &str = "pyproject.toml";
+const PNPM_LOCK: &str = "pnpm-lock.yaml";
+const UV_LOCK: &str = "uv.lock";
 /// Settings of Cargo in a directory. If both are there, it reads the one without an ending.
 const CARGO_SETTINGS: [&str; 2] = [".cargo/config", ".cargo/config.toml"];
 /// In the root of a project of Cargo, however many `Cargo.toml` there are below it.
@@ -67,8 +70,8 @@ const TRACKED: [&str; 8] = [
     PNPM_SETTINGS,
     UV_SETTINGS,
     UV_PROJECT,
-    "pnpm-lock.yaml",
-    "uv.lock",
+    PNPM_LOCK,
+    UV_LOCK,
     CARGO_LOCK,
     CARGO_SETTINGS[0],
     CARGO_SETTINGS[1],
@@ -83,6 +86,15 @@ pub(super) enum Finding {
     Doubt(String),
     /// Somebody has decided.
     Choice,
+}
+
+/// Tracked files that show where a project of `tool` is.
+const fn marks_of(tool: HostFilesTool) -> &'static [&'static str] {
+    match tool {
+        HostFilesTool::Pnpm => &[PNPM_SETTINGS, PNPM_LOCK],
+        HostFilesTool::Uv => &[UV_SETTINGS, UV_PROJECT, UV_LOCK],
+        HostFilesTool::Cargo => &[CARGO_LOCK],
+    }
 }
 
 /// The result of a look.
@@ -509,11 +521,6 @@ impl Look {
     }
 
     fn judge_cargo(&self, tracked: &[PathBuf], host: &Path) -> Finding {
-        if self.cargo_places(tracked).len() > CARGO_PLACES_MAX {
-            return Finding::Doubt(format!(
-                "the project has more than {CARGO_PLACES_MAX} directories with a Cargo.lock"
-            ));
-        }
         let found = self.judge_files(HostFilesTool::Cargo, tracked, &mut Moves::default());
         let host = host.to_string_lossy();
         if host.contains(['{', '}']) {
@@ -559,21 +566,28 @@ impl Look {
         found
     }
 
-    /// Directories in which packages can be installed.
+    /// Directories with projects of `tool`, as far as the tracked files tell. `None` if there are
+    /// too many to look at.
+    fn places(&self, tool: HostFilesTool, tracked: &[PathBuf]) -> Option<BTreeSet<PathBuf>> {
+        let root = self.root();
+        let is_mark = |file: &&PathBuf| marks_of(tool).iter().any(|name| file.ends_with(name));
+        let marks = tracked.iter().filter(is_mark);
+        let places = marks.filter_map(|file| file.parent());
+        let places: BTreeSet<_> = places.map(|dir| root.join(dir)).collect();
+        (places.len() <= PLACES_MAX).then_some(places)
+    }
+
+    /// Directories in which packages can be installed. Of a tool with too many of them there are
+    /// none here, because it is left alone.
     fn install_places(&self, tracked: &[PathBuf]) -> BTreeSet<PathBuf> {
         let root = self.root();
         let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
+        let tools = [HostFilesTool::Pnpm, HostFilesTool::Uv];
+        let of_tools = tools.map(|tool| self.places(tool, tracked));
+        let of_tools = of_tools.into_iter().flatten().flatten();
+        let places = above.map(Path::to_path_buf).chain(of_tools);
         // Packages behind a link are not those of the project.
         let is_own = |dir: &PathBuf| is_without_links(&root, dir);
-        let is_of_cargo = |file: &PathBuf| {
-            let mut names = CARGO_SETTINGS.iter().chain([&CARGO_LOCK]);
-            names.any(|name| file.ends_with(name))
-        };
-        let of_files = tracked.iter().filter(|file| !is_of_cargo(file));
-        let of_files = of_files.filter_map(|file| file.parent());
-        let of_files = of_files.map(|dir| root.join(dir));
-        let places = above.map(Path::to_path_buf).chain(of_files);
-        let places = places.take(2 * HOST_FILES_PROJECT_FILES_MAX);
         places.filter(is_own).collect()
     }
 
@@ -589,10 +603,10 @@ impl Look {
         let tracked = all.iter().filter(is_named).map(|file| root.join(file));
         let above = self.start.ancestors();
         // Beside a lock file there can be settings that are not tracked.
-        let places = match tool {
-            HostFilesTool::Cargo => self.cargo_places(all),
-            _ => self.install_places(all),
-        };
+        // Settings of Cargo that are behind a link are a doubt, and are not left out here.
+        let is_own = |dir: &PathBuf| tool == HostFilesTool::Cargo || is_without_links(&root, dir);
+        let places = self.places(tool, all).unwrap_or_default();
+        let places = places.into_iter().filter(is_own);
         let dirs = above.map(Path::to_path_buf).chain(places);
         let others = dirs.flat_map(|dir| names.iter().map(move |name| dir.join(name)));
         // Of these, only a file that is there counts for the limit.
@@ -601,16 +615,13 @@ impl Look {
         files.filter(|file| !is_other_name(file)).collect()
     }
 
-    /// Directories in which a project of Cargo is built, as far as its files tell.
-    fn cargo_places(&self, tracked: &[PathBuf]) -> BTreeSet<PathBuf> {
-        let root = self.root();
-        let locks = tracked.iter().filter(|file| file.ends_with(CARGO_LOCK));
-        let places = locks.filter_map(|file| file.parent());
-        places.map(|dir| root.join(dir)).collect()
-    }
-
     /// What the files of projects and of the user say for `tool`.
     fn judge_files(&self, tool: HostFilesTool, tracked: &[PathBuf], moves: &mut Moves) -> Finding {
+        if self.places(tool, tracked).is_none() {
+            return Finding::Doubt(format!(
+                "the project has more than {PLACES_MAX} directories with files of it"
+            ));
+        }
         let projects = self.files(tool, tracked);
         if projects.len() > HOST_FILES_PROJECT_FILES_MAX {
             return Finding::Doubt(format!(

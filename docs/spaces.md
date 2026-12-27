@@ -83,16 +83,17 @@ kleya space init work \
 ```
 
 What `init` does:
-1. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
-2. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
+1. Looks whether the prefix is free, before it writes anything here or there. It refuses a prefix that holds a Space or parts of one (exit `2`) and one that it may not list (exit `74`). Other files, such as a `README`, and Spaces under prefixes of their own do not matter. This needs `kleya-spaced` on this machine (`kleya cap enable spaces`). See [the prefix is in use](troubleshooting.md#the-prefix-of-a-new-space-is-in-use-or-unknown-exit-2-or-74).
+2. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
+3. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
    - `file` *(default)*: written directly by `space init` to `~/.config/kleya/spaces/<name>.key` (`0600` in a `0700` directory)
    - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
    - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
    - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
-3. Invokes `kleya-spaced worker` to upload the signed and encrypted `manifest.sealed` to S3. If `kleya-spaced` is not installed or cannot be used, `init` still exits `0`, but nothing is in the bucket. stderr then says why and how to go on.
-4. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
+4. Uploads the signed and encrypted `manifest.sealed` to S3. `init` says `initialized space` and exits `0` only when it is stored. If that fails, run the same command again: it finishes the Space with the same root key.
+5. Prints the [author](#author-of-commits) that commits will have. Without `--author-name` and `--author-email` it takes `user.name` and `user.email` from your global Git settings and the files that they include.
 
-**Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket, whatever its other options are. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. If an earlier `init` did not finish, see [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
+**Keep a copy of the root key.** Nobody can open a Space as its owner without it. `init` never replaces one: if this machine has a configuration, a root key or an access record of that name, it exits `2` and changes nothing here or in the bucket. The one exception is a Space whose `init` did not finish: the same command finishes it with the key that is there. To use the Space, run `kleya space mount <name>`. To change its settings, edit `<name>.json`. For a new Space, choose another name. A Space of which nothing is in the bucket or on the host cannot be mounted: see [there is nothing of the Space](troubleshooting.md#there-is-nothing-of-the-space-or-the-space-has-no-manifest). See also [`this host already has a Space`](troubleshooting.md#this-host-already-has-a-space-exit-2).
 
 ### Mount (`kleya space mount`)
 
@@ -646,6 +647,7 @@ kleya space exec work --ws main -- cargo build
 What you should know:
 
 - **They are not encrypted,** unlike the files in the mount. That includes your compiled code, and what a build puts into it. Other users of the host cannot read them, but whoever gets the disk can.
+- **`store_dir` does not move them.** They stay in `~/.cache/kleya/workspaces/`, also if the [local store](#put-the-local-store-on-another-disk) is on another disk. `XDG_CACHE_HOME` in the environment of `kleya space mount` moves them.
 - **They are deleted** when the Space is unmounted or its access ends, and when another host takes the workspace. Install and build again after the next mount. If the links are left and lead nowhere, `kleya space exec` says so. Delete `node_modules/` before you repeat `pnpm install`, because some versions answer `Already up to date` and repair nothing.
 - **Your own settings win.** If the project, your own configuration or a variable says where packages or build files go, `kleya space exec` leaves that tool alone. If it cannot tell, it does so too and says why.
 - **A directory that you have already is replaced.** The next install deletes a `node_modules/` or `.venv` that is in the mount, with everything that you have put into it. `kleya space exec` names it before it starts the program, if it is in the directory where you start, in one above it, or beside a lock file or settings file that the project tracks. It deletes nothing itself.
@@ -885,7 +887,7 @@ kleya space mount work
 
 Edits that are not in the bucket move with the store, also stashes and quarantines, so `--offline` loses nothing. Kleya copies the store, reads the copy back from the disk and compares it, and deletes the old store only then. The new disk needs room for the whole store without its chunk cache, which is fetched again. If the command is interrupted or the computer crashes, one whole store is left and counts. Repeat the command to finish. If the Space is still mounted, the command exits `2` and shows the three commands with the options of your mount.
 
-**Changing the line alone does not move a store.** Kleya remembers where the store is. If the configuration names another place, or no longer names one, `kleya space mount` exits `2`, names both places and changes nothing. That is also so for a mounted Space whose grant you want to renew. `kleya space status` shows the place as `store_dir=`, and `configured_store_dir=` beside it if the two differ. Without a store, for example after a clean `kleya space unmount`, the next mount makes one at the place that the line names.
+**Changing the line alone does not move a store.** Kleya remembers where the store is. If the configuration names another place, or no longer names one, `kleya space mount` exits `2`, names both places and changes nothing. If the Space is mounted and you only renew its grant, the command prints the same and renews it. `kleya space status` shows the place as `store_dir=`, and `configured_store_dir=` beside it if the two differ. Without a store, for example after a clean `kleya space unmount`, the next mount makes one at the place that the line names.
 
 **Connect the disk before you mount.** If it is not there, every command says so and nothing is created elsewhere. If it has another path now, change `store_dir` to that path. If it is lost, `kleya space unmount work --discard` gives the store up, with every edit that was only there. If you unplug the disk while the Space is mounted, programs get `Input/output error`. Connect it, run `kleya space unmount work --offline`, and mount again.
 

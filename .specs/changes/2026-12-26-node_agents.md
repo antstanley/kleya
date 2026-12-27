@@ -314,7 +314,7 @@ A new section after this one:
 > | `RemoteMachine.env`, then `RemoteJob.env` | As configured |
 > | Secrets of the command | Those of `--preset` and `required_presets`, for a program, a shell, a terminal adapter or every step of a job. If they have a variable of the `agent` preset, the other variables of that preset are removed, so that a program never has two logins |
 >
-> If a program is not found, the reason names it and the `PATH`: `program 'codex' not found in /home/ec2-user/.local/bin:…`.
+> If a program is not found, the reason names it and the `PATH`: `program 'codex' not found in /home/ec2-user/.local/bin:…`. A program that was named with a `/` is not sought there, and the reason has no `PATH`. Pipes, a PTY, the steps of a job and a remote `TerminalAdapter` give the same reason. A reason has at most 200 characters: of a program name with more than 100 the end is kept, and a reason that was cut ends in `…`.
 
 ### `.specs/nodes/specs/01-protocol-and-readiness.md` → Replay protection, start semantics and readiness (Add)
 
@@ -348,7 +348,7 @@ Current text:
 
 Becomes:
 
-> installs zsh, GitHub CLI, tmux, Rust, Node, jj, Python, uv, Claude Code, Codex, and optionally `xterm-ghostty` terminfo via `tic`. It sets `hasCompletedOnboarding` in `~/.claude.json` and keeps the other fields, which the installer of Claude Code may have written, because Claude Code otherwise shows its login screen even if the environment has a token. If the installer of Codex or this setting fails, the bootstrap goes on and writes a warning to its log. Another harness is installed by a `RemoteJob` into `~/.local/bin`, which is on the `PATH` of programs.
+> installs zsh, GitHub CLI, tmux, Rust, Node, jj, Python, uv, Claude Code, Codex, and optionally `xterm-ghostty` terminfo via `tic`. It sets `hasCompletedOnboarding` in `~/.claude.json` and keeps the other fields, which the installer of Claude Code may have written, because Claude Code otherwise shows its login screen even if the environment has a token. The installer of Codex runs only if it was downloaded whole. If it fails, or takes longer than five minutes and is killed, or if this setting fails, the bootstrap removes what an unfinished installation left, goes on and writes a warning to its log. Another harness is installed by a `RemoteJob` into `~/.local/bin`, which is on the `PATH` of programs.
 
 ### `.specs/spaces/specs/02-namespace-and-vcs.md` → Unattended commit signing (`git` and `jj`) (Modify)
 
@@ -914,7 +914,7 @@ Each is independent unless it says otherwise.
 2. **Sign commits.** The rewrite of a first argument `-Y` in `main.rs`, the three options, the variable, and `sign_program` in `exec-env`. `--sign-program` of `kleya-spaced`, `DEFAULT_SIGN_PROGRAM` and `KLEYA_WORKSPACE` are removed. This pull request already changes the canonical pages and `sign_program` in the schema; the bullet on the author and the rest of `exec-env` come with their own pull requests.
 3. **Author.** `space init` and `handle_exec_env`. This pull request already changes the canonical pages on the author.
 4. **Enter the workspace.** After 1. `AttachOptions::to_enter` and the resolution in `finish_attach` of `service/attach.rs`; the start directory, `--no-watch` and login shell in `space/exec.rs`, for which `exec-env` returns the mountpoint; and the two callers in `node.rs`, `run_node_shell` and `run_node_exec`.
-5. **Harnesses on Nodes.** The template, its snapshots and the message for a missing program. Codex is installed with `curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh`. The template runs with `set -e` and `pipefail`, so this step is wrapped to end in a warning. The installer checks SHA-256 digests that it downloads itself, so the trust is in the site, as with Claude Code. The test of the space left in the user data stays green.
+5. **Harnesses on Nodes.** The template, its snapshots and the message for a missing program. Codex is installed with `https://chatgpt.com/codex/install.sh` and `CODEX_NON_INTERACTIVE=1`. The script is downloaded to a file first, because a pipe would run the part that arrived before a connection broke. The template runs with `set -e` and `pipefail`, so this step is wrapped to end in a warning. The installer checks SHA-256 digests that it downloads itself, so the trust is in the site, as with Claude Code. The test of the space left in the user data stays green.
 6. **Stored secrets.** `kleya creds store`, `remove` and `status`, the source `stored`, the list of deliveries, and with them `kleya space creds sync --preset NAME[=VARIABLE]` and `--ttl-hours`.
    - The handle is resolved before the question: today `dispatch_space_request` in `space.rs` resolves it after that, so the name could belong to another Node by then.
    - The rule for variables is one function in `kleya-core`, for `allowed` in `session.rs`, for `kleya-noded` and for `kleya-spaced`. In `kleya-spaced` it replaces `is_allowed_exec_env_key` for credentials.
@@ -998,7 +998,7 @@ The limits are in `limits.rs` of `kleya-core`, with compile-time assertions that
 - `claude setup-token` gives a token that is valid for one year, works with a subscription, and is read from `CLAUDE_CODE_OAUTH_TOKEN`, as the documentation of Claude Code says. It is not read with `--bare`.
 - `hasCompletedOnboarding` is not documented. If a later version ignores it, the interactive program shows its login screen again, and `claude -p` still works.
 - `codex exec` reads `CODEX_API_KEY`, as its [documentation](https://learn.chatgpt.com/docs/non-interactive-mode) says. The interactive Codex is not named there. It needs `codex login --device-auth` on the Node, which is in beta and stores a login in `~/.codex/auth.json` there.
-- The installer of Codex puts the program into `~/.local/bin`. Pull request 5 checks this on a Node.
+- The installer of Codex puts the program into `~/.local/bin`. Checked with Codex 0.180.0 on Amazon Linux 2023 for pull request 5.
 - The login Keychain of macOS stays unlocked while the screen is locked or the operator is away, and gives an item to the `kleya` that stored it without a question. Pull request 9 checks this on a Mac, also after an update of `kleya`.
 
 **Decisions**

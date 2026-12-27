@@ -30,6 +30,16 @@ fn pin(name: &str) -> ArtifactPin {
     }
 }
 
+fn pins() -> ArchArtifacts {
+    ArchArtifacts {
+        kleyad: pin("kleyad"),
+        kleya_noded: pin("kleya-noded"),
+        kleya: pin("kleya"),
+        kleya_enroll_aws: None,
+        kleya_spaced: None,
+    }
+}
+
 /// Check the size of the root disk, and the tags of the instance and of that disk.
 async fn check_disk_and_tags(ec2: &aws_sdk_ec2::Client, instance_id: &str) {
     let attached = aws_sdk_ec2::types::Filter::builder()
@@ -81,20 +91,8 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         market: MarketKind::OnDemand,
         install_ghostty_terminfo: false,
         artifacts: ReleaseArtifacts {
-            arm64: Some(ArchArtifacts {
-                kleyad: pin("kleyad"),
-                kleya_noded: pin("kleya-noded"),
-                kleya: pin("kleya"),
-                kleya_enroll_aws: None,
-                kleya_spaced: None,
-            }),
-            x86_64: Some(ArchArtifacts {
-                kleyad: pin("kleyad"),
-                kleya_noded: pin("kleya-noded"),
-                kleya: pin("kleya"),
-                kleya_enroll_aws: None,
-                kleya_spaced: None,
-            }),
+            arm64: Some(pins()),
+            x86_64: Some(pins()),
         },
         ..AwsProviderConfig::default()
     };
@@ -110,6 +108,7 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
         market: Some(MarketKind::OnDemand),
         disk_gib: Some(20),
         enabled_capabilities: vec!["nodes".into()],
+        release_artifacts: Vec::new(),
         dry_run: false,
         provider_config: json!({}),
     };

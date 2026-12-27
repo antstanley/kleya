@@ -62,10 +62,10 @@ pub fn assert_escaped(shown: &str) {
     }
 }
 
-struct Host {
-    tmp: tempfile::TempDir,
-    bin_dir: PathBuf,
-    run_dir: PathBuf,
+pub struct Host {
+    pub tmp: tempfile::TempDir,
+    pub bin_dir: PathBuf,
+    pub run_dir: PathBuf,
     cfg_path: PathBuf,
 }
 
@@ -81,7 +81,7 @@ fn shown(output: Output) -> Shown {
 }
 
 impl Host {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
         save_paired_binding(&tmp.path().join("bindings"));
         Self {
@@ -92,7 +92,7 @@ impl Host {
         }
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(kleya_bin());
         command
             .env("HOME", self.tmp.path())
@@ -107,7 +107,7 @@ impl Host {
     }
 
     /// Let the compute provider `mock` answer every request with `reply`.
-    fn provider(&self, reply: &str) {
+    pub fn provider(&self, reply: &str) {
         let file = self.tmp.path().join("reply");
         fs::write(&file, format!("{reply}\n")).unwrap();
         let script = format!("while read -r _; do cat '{}'; done", file.display());
@@ -262,7 +262,7 @@ fn a_malformed_reply_of_a_provider_is_an_io_error_that_does_not_quote_it() {
 #[tokio::test]
 async fn a_lost_answer_to_a_launch_or_termination_says_what_may_have_happened() {
     let host = Host::new();
-    let info = value(&super::own_host_info("rev1"));
+    let info = value(&super::own_host_info(kleya_cli::bus::LOCAL_REVISION));
     let launch = ["launch", "--enrollment", "fingerprint"];
     let launch = [&["--provider", "mock"], &launch[..]].concat();
     // No answer, one that is not JSON, and the answer to another question.
@@ -300,6 +300,7 @@ async fn reasons_from_kleyad_and_from_a_node_are_escaped() {
     let list = ["cap", "list", "--node", UPDATED_NODE];
     for (code, status) in [
         (BusErrorCode::Io, 74),
+        (BusErrorCode::RevisionMismatch, 74),
         (BusErrorCode::Stale, 74),
         (BusErrorCode::Invalid, 2),
     ] {
@@ -430,6 +431,7 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         lost_writes: None,
         store_dir: None,
         quarantines: None,
+        manifest_missing: false,
     };
     let args = ["space", "status", "demo", "--json"];
     let (code, out, err) = host.ask_space(value(&status), &args[..3]).await;
@@ -439,6 +441,19 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     assert_escaped(&out);
     let document: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(document["data"]["mountpoint"], hostile());
+
+    assert_eq!(document["data"]["manifest_missing"], false);
+
+    // A Node has no configuration that would name the bucket.
+    let mut without_manifest = value(&status);
+    without_manifest["manifest_missing"] = true.into();
+    let (_, out, _) = host.ask_space(without_manifest.clone(), &args[..3]).await;
+    let line = "the Space 'demo' has no manifest, so its settings are the default ones. To store \
+                one, run on the host with its root key: kleya space init demo --bucket <BUCKET>";
+    assert_eq!(out.lines().nth(1), Some(line), "{out}");
+    let (_, out, _) = host.ask_space(without_manifest, &args).await;
+    let document: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(document["data"]["manifest_missing"], true);
 
     let hydration = serde_json::json!({
         "site": "home",
@@ -701,7 +716,7 @@ async fn a_launched_node_is_enrolled_although_nobody_reads_that_it_runs() {
         let mut stream = next.await.unwrap();
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         asked.push(read_frame::<_, BusRequest>(&mut stream).await.unwrap());
-        let info = super::own_host_info("rev1");
+        let info = super::own_host_info(kleya_cli::bus::LOCAL_REVISION);
         write_frame(&mut stream, &info).await.unwrap();
     }
     child.kill().unwrap();
@@ -711,6 +726,65 @@ async fn a_launched_node_is_enrolled_although_nobody_reads_that_it_runs() {
         panic!("{asked:?}");
     };
     assert_eq!(binding.host_id, "new-1");
+}
+
+/// The Node costs money from now on, so the last line has to name it.
+#[tokio::test]
+async fn an_interrupted_launch_names_the_node_that_has_started() {
+    let node = json!({
+        "provider": "mock", "scope": "lab", "node_id": "new-1", "name": "new",
+        "state": "running", "managed": true,
+    });
+    let preflight = json!({"kind": "preflight", "id": 0, "scope": "lab", "delivery_key": "key"});
+    let launched = json!({"kind": "launched", "id": 0, "dry_run_summary": null, "node": node});
+    let running = json!({"kind": "node", "id": 0, "node": node});
+    for is_running in [false, true] {
+        let host = Host::new();
+        let asked = host.run_dir.join("asked");
+        let begin =
+            format!("read -r _; echo '{preflight}'; read -r _; echo '{launched}'; read -r _");
+        let then = if is_running {
+            format!("echo '{running}'")
+        } else {
+            format!(": > '{}'; read -r _", asked.display())
+        };
+        write_exec(
+            &host.bin_dir.join("kleya-node-mock"),
+            &format!("{begin}; {then}"),
+        );
+        let listener = PrivateUnixListener::bind(host.run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
+        let mut command = host.command(&["--provider", "mock", "launch"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        let limit = Duration::from_secs(30);
+        let accept = || tokio::time::timeout(limit, listener.accept());
+        let mut stream = accept().await.unwrap();
+        let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+        let _info: BusRequest = read_frame(&mut stream).await.unwrap();
+        let info = super::own_host_info(kleya_cli::bus::LOCAL_REVISION);
+        write_frame(&mut stream, &info).await.unwrap();
+        // Then nobody answers any more.
+        let mut silent = None;
+        if is_running {
+            let mut stream = accept().await.unwrap();
+            let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+            let _enroll: BusRequest = read_frame(&mut stream).await.unwrap();
+            silent = Some(stream);
+        } else {
+            let waits = async {
+                while !asked.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(limit, waits).await.unwrap();
+        }
+        let process = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::signal::kill(process, nix::sys::signal::Signal::SIGINT).unwrap();
+        let (code, _, err) = shown(child.wait_with_output().unwrap());
+        assert_eq!(code, 130, "{err}");
+        assert!(err.contains("cancelled: new-1"), "{err}");
+        drop(silent);
+    }
 }
 
 #[test]
@@ -747,7 +821,7 @@ fn completions_and_the_configuration_are_printed_as_they_are() {
     let host = Host::new();
     let note = "\u{9b}31m\u{202e}";
     let config = fs::read_to_string(&host.cfg_path).unwrap();
-    let config = format!("{config}[providers.mock]\nnote = \"{note}\"\n");
+    let config = format!("{config}note = \"{note}\"\n");
     fs::write(&host.cfg_path, config).unwrap();
     let (code, out, err) = shown(host.command(&["config", "show"]).output().unwrap());
     assert_eq!(code, 0, "{err}");

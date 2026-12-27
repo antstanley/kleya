@@ -56,13 +56,27 @@ export KLEYA_RUNTIME_DIR=/run/kleya
 
 A Node whose `kleya-noded` is older than this behavior needs the same line, or `kleya node update <HANDLE>`.
 
+### `program '...' not found in ...` (exit `74`)
+
+The Node has no such program in the directories that the message lists. These are not the ones of your login shell: `~/.zshrc` and `~/.profile` do not count. Install the program into `~/.local/bin` on the Node, for example with a job, or give its full path. A Node that was launched with an earlier release has no Codex. On a newer one, look for `Codex was not installed` in the log of its first boot:
+
+```bash
+kleya node exec dev -- sudo grep 'kleya: warning' /var/log/cloud-init-output.log
+```
+
 ### `the kleyad of this Node does not answer` (exit `74`)
 
 With `KLEYA_RUNTIME_DIR=/run/kleya`, `kleya` uses the `kleyad` that systemd runs. It never starts one of its own there, which would cut the Node off from the paired machine. It waits up to 10 seconds for a restart, and then fails. `systemctl status kleyad` shows the reason, and `sudo systemctl restart kleyad` starts it again.
 
 ### Revision mismatch between `kleya` and `kleya-noded` (exit `74`)
 
-`kleya` verifies that `kleyad` and `kleya-noded` on the paired Node match its build revision before running Node operations. The error names both revisions. After updating or rebuilding `kleya`, push the matching binaries:
+`kleya` verifies that `kleyad` and `kleya-noded` on the paired Node match its build revision before running Node operations. The error names both revisions, also with a Node of v0.1.0-rc.8:
+
+```text
+kleya-noded on i-0123456789abcdef0 runs revision 6f5e4d3c2b1a and this kleya is 0a1b2c3d4e5f; run: kleya node update i-0123456789abcdef0
+```
+
+`kleya launch` pairs with such a Node and then ends with this error instead of waiting for it. If the local `kleyad` still runs another revision, for example because it was busy during `kleya update`, the launch asks for `kleya daemon stop` before it starts a Node. The Node keeps running. Older releases of `kleya` say `io: unexpected end of file` instead. After updating or rebuilding `kleya`, push the matching binaries:
 
 ```bash
 kleya node update <HANDLE>
@@ -135,6 +149,16 @@ If no default VPC exists in the target region, either create one (`aws ec2 creat
 
 If a security group named `kleya-service` already exists in the VPC with any inbound rule (or missing unrestricted outbound IPv4 `0.0.0.0/0`), `kleya-node-aws` refuses to launch. Remove all inbound rules from `kleya-service` (or delete it so Kleya recreates it cleanly).
 
+### `this kleya … is a development build` (exit `2`)
+
+`kleya launch` gives a Node the binaries of the release that your `kleya` is. A `kleya` built from another commit, or from uncommitted changes, has no such release. Install a release, or [name binaries that you built from the same commit](nodes.md#binaries-on-first-boot).
+
+If the launch exits `74` instead, the release could not be read. Check that `https://api.github.com` can be reached, and try again: GitHub also limits how often one address may ask.
+
+### `kleya-node-aws could not read the request` (exit `2`)
+
+The provider plugin is of another version than your `kleya`. Nothing was started. Run `kleya node provider update aws`. If you built `kleya` yourself, build `kleya-node-aws` from the same commit.
+
 ### No capacity (exit `71`) or quota reached (exit `72`)
 
 Nothing was started in either case. The message names the instance type, market, region and zone, and what AWS said.
@@ -153,7 +177,19 @@ Nothing was started in either case. The message names the instance type, market,
 ### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
 
 - **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** The instance started but did not reach `running` in time. Look at it with `kleya list`, and terminate it if you do not want to wait. A lack of capacity has its [own exit code](#no-capacity-exit-71-or-quota-reached-exit-72).
-- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init` ended without errors and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+- **Exit `8` (`CloudInitFailed`):** The EC2 instance runs, but its bootstrap failed or did not end within 15 minutes. stderr has the reason:
+  - `the Node is not ready: ...` comes from the Node. Read the log of its bootstrap with the command that `kleya` prints, `kleya node exec <HANDLE> --ignore-readiness -- sudo tail -n 50 /var/log/cloud-init-output.log`. `cloud-init failed in stage ...` does not pass by itself: fix the cause, terminate the Node and launch another. `SSH is not off: ...` means that `kleya-noded` refuses to work beside an SSH server.
+  - `the Node did not connect within 15 min: ...` means that `kleyad` on the Node was never reached, so `kleya node exec` cannot reach it either.
+
+  Check that the instance has outbound internet/S3 access to download its binaries from `https://dl.kleya.dev`, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`. If you name binaries in `[providers.aws.artifacts.*]`, also check that every `sha256` matches its file.
+
+### `Node '...' did not answer within 30 s` (exit `74`)
+
+`kleyad` could not reach the Node. It may still be starting, for example shortly after a reboot, or it is stopped or has no network. `kleya list` shows its state. After 3 seconds the command says `waiting for Node '...' to answer`. Repeat it when the Node runs; only `kleya launch` waits for longer.
+
+### A Node is missing from `kleya list`
+
+`kleya list` asks the provider about one region of one account. If it does not show a Node that you have paired, it says on stderr `paired, but not in this answer: dev (123456789012/us-west-1)`. Such a Node can still run and cost money. List its region with `kleya --region us-west-1 list`, or its account with the matching `--profile`. If it was ended without `kleya`, forget it with `kleya node revoke dev`.
 
 ### LAN / loopback peer dialing
 
@@ -350,9 +386,33 @@ Two hosts have changed a branch, and `jj git export` does not write it until you
 - **You want to use that Space:** run `kleya space mount <name>`.
 - **You want other settings:** edit `~/.config/kleya/spaces/<name>.json`.
 - **You want a new Space:** choose another name.
-- **An earlier `init` did not finish**, for example because the bucket could not be reached or `kleya-spaced` was not installed: correct that, move `<name>.json` and `<name>.key` to another directory and repeat `init`. Do not delete the key. The upload may have succeeded although its answer was lost, and then only this key opens the Space; `init` refuses the prefix in that case, so put both files back. A key in the macOS keychain cannot be moved like this: choose another name.
+- **An earlier `init` did not finish**: repeat the command. See [the next section](#init-did-not-finish-exit-74-or-2).
 - **`<name>.json` is missing or cannot be used:** put a good copy of it back to use the Space.
 - **The root key is not where `<name>.json` says:** put your copy of the key back. A symbolic link does not count as a key. If an earlier `init` was interrupted before it stored a key, there is none to lose: move `<name>.json` to another directory and repeat `init`.
+
+## `init` did not finish (exit `74` or `2`)
+
+`kleya space init` has created the configuration and the root key, but the Space is not known to be in the bucket. Both files stay. Do not delete or move them: the upload may have arrived, and then only this key opens the Space.
+
+- **`the manifest is not known to be in ...` (exit `74`), or you pressed Ctrl-C (exit `130`):** correct what the message names and run the command at its end, which is the one that you gave. It finishes the Space with the same key, or says that the Space is `complete`; then mount it. You can leave out options, but one that you give must be what `<name>.json` says. Only `--vcs` is not in that file, so give it again.
+- **`is not known to be on the disk` (exit `74`):** the disk or `~/.config/kleya/spaces/` cannot be written to. Nothing was uploaded. Correct that and run the command at the end of the message.
+- **`another host has made a Space in ...` (exit `2`):** the prefix has objects that your root key does not open. Your key was not used there. Change `prefix` in `<name>.json` as the message says, then run the command at its end. If you are sure that it is your own Space and that you have used it, do not change the file, and check whether the key and `bucket` are the right ones.
+- **`has changed its keys since it was made` (exit `2`):** this is a Space that you have used, and it has lost `manifest.sealed`. Its work is still there: run `kleya space mount <name>`.
+- **`the root key opens ... and does not open ...` (exit `2`):** the prefix has records of this Space and others. `init` stores nothing there. If it is your Space, mount it; it works without a manifest, with default settings.
+- **`cannot tell what is in ...` (exit `74`):** `init` could not list or read the prefix, and has changed nothing. On AWS this needs `s3:ListBucket` and `s3:GetObject` for the prefix.
+
+## The prefix of a new Space is in use or unknown (exit `2` or `74`)
+
+`kleya space init` looks at the prefix before it writes anything, and has changed nothing here or in the bucket.
+
+- **`is in use` (exit `2`):** the prefix holds a Space or parts of one. The message names what it found, for example `manifest.sealed` or `leases/`. For a new Space, run the command that the message ends with; it uses another prefix. To use the Space that is there, you need its `<name>.json` and its root key from the machine on which it was made. Do not empty the prefix unless you are sure that nobody needs that Space. A Space without `manifest.sealed` can still hold work.
+- **`cannot tell whether ... is empty` (exit `74`):** the bucket does not exist, cannot be reached, is in another region than `--region` says, or you may not list it. The message has the answer of the store, such as `NoSuchBucket` or `AccessDenied`. On AWS, `init` needs `s3:ListBucket` for the prefix, `s3:PutObject` and `s3:GetObject`. Repeat the command when it is corrected.
+- **`this kleya-spaced is older than kleya` (exit `2`):** run `kleya cap update spaces`.
+
+## `there is nothing of the Space`, or `the Space has no manifest`
+
+- **`there is nothing of the Space ... in ...` (exit `2`):** `kleya space mount` or `kleya space attach` found neither a Space in the prefix nor anything of it on the host, and has stored nothing. If the Space holds work, `bucket`, `prefix`, `region` or `endpoint_url` in `~/.config/kleya/spaces/<name>.json` names another place than before: correct it. If you have only just made the Space, its `init` did not finish: run the `kleya space init` that the message ends with. Do not run it for a Space that you have used, because it would make an empty one in the wrong place.
+- **`the Space ... has no manifest, so its settings are the default ones`:** the Space works. Only `manifest.sealed` is not in the bucket, which has the `--vcs` of the Space and its ignore patterns. If work is missing too, do not run `init`: `bucket`, `prefix`, `region` or `endpoint_url` in `~/.config/kleya/spaces/<name>.json` may name another place than before. Correct it, and mount again. If nothing is missing, go to the machine with the root key and run the `kleya space init` that the message names, with the `--vcs` that you want. Then run `kleya space mount` or `kleya space attach` again on each host. If the message names no command, the Space has changed its keys and stays without a manifest.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
@@ -503,7 +563,7 @@ The encrypted local store of the Space on this host is damaged, was made by anot
 
 ### `the local store of space '...' is not where the configuration says`
 
-[`store_dir`](spaces.md#put-the-local-store-on-another-disk) was added, changed or removed, or this command has read another configuration file. The store exists at another place, and Kleya does not begin a second one. Nothing was mounted or changed. The message has both places and the file.
+[`store_dir`](spaces.md#put-the-local-store-on-another-disk) was added, changed or removed, or this command has read another configuration file. The store exists at another place, and Kleya does not begin a second one. Nothing was mounted or changed. The message has both places and the file. If the Space was mounted already, the message says that it stays mounted, and only its grant is renewed.
 
 - To go on with the store where it is, set `store_dir` to the directory that the last line of the message names.
 - To move it to the place that the configuration names, run the command that the message shows, `kleya space store move <NAME>`. If the Space is mounted, unmount it first with `kleya space unmount <NAME> --offline`. Every edit [moves with the store](spaces.md#put-the-local-store-on-another-disk).
@@ -536,6 +596,7 @@ An earlier version of Kleya made a second store, or somebody has copied one. Bot
 - **Its file system is not suitable.** Use APFS on macOS, and ext4 or XFS on Linux.
 - **It is not empty.** `<store_dir>/<NAME>/` has files that are not of this Space. Name another directory.
 - **It is in the place of a local store.** The directory belongs to the store of another Space, which would delete yours with its own. Name one beside it.
+- **It is among the host files of a Space.** Everything in `~/.cache/kleya/workspaces/<ID>/` is deleted when that Space is unmounted. Name another directory.
 - **It has a marker that this host does not know.** Another computer uses the disk for a Space of the same name, or this host has given the store up. Only if you are sure that no other computer uses it, delete `place.json` there and repeat the command.
 
 ### `missing field 'key_id'` when attaching a Space
@@ -544,7 +605,7 @@ The Space was created by an earlier release, whose records this release cannot r
 
 1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
 2. Update `kleya` and `kleya-spaced`.
-3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. `init` refuses the old name while this machine has the old Space's files, and a prefix that already has a manifest.
+3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. `init` refuses the old name while this machine has the old Space's files, and a prefix that already holds a Space.
 4. Mount the new Space and copy your work in.
 
 ## Exit code `76` (`RevokeNotAcknowledged`)

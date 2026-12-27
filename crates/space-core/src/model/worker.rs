@@ -15,6 +15,7 @@ use crate::{
         access::{BranchKey, SpaceAccess, UndeliveredMember},
         access_search::{AccessFound, RemovedMember},
         identifiers::{AuthorIdentity, Blake3Digest, IrohEndpointId, WorkspaceName},
+        init_state::{InitState, LayoutName},
         ipc::SpaceIpcErrorCode,
         lease_mark::LeaseMark,
         records::{validate_store_copies, SpaceConfig, SpaceGrant, SpaceManifest, StoreCopyWindow},
@@ -89,6 +90,17 @@ impl WorkerLockAuthority {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WorkerRequest {
+    /// Say what is in the prefix. Changes nothing.
+    InitCheck {
+        /// Public Space configuration (bucket, prefix, endpoint).
+        config: Box<SpaceConfig>,
+        /// Derived domain subkeys, root verifying key, and optional scoped S3 credentials.
+        subkeys: Box<AttachSubkeys>,
+        /// Whether the root key is of an earlier `init`, so that what is there can be of the same
+        /// Space. The worker then reads it. A new key opens nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_repeat: bool,
+    },
     /// Publish a root-signed `manifest.sealed` with `If-None-Match: "*"`.
     Init {
         /// Public Space configuration (bucket, prefix, endpoint).
@@ -252,7 +264,10 @@ impl WorkerRequest {
     #[must_use]
     pub fn space(&self) -> (&SpaceConfig, &AttachSubkeys) {
         match self {
-            Self::Init {
+            Self::InitCheck {
+                config, subkeys, ..
+            }
+            | Self::Init {
                 config, subkeys, ..
             }
             | Self::Gc {
@@ -319,7 +334,9 @@ impl WorkerRequest {
                 }
                 validate_rev(rev)?;
             }
-            Self::RecoverCheck { config, .. } => config.validate()?,
+            Self::InitCheck { config, .. } | Self::RecoverCheck { config, .. } => {
+                config.validate()?;
+            }
             Self::RecoverCopied {
                 config,
                 manifest,
@@ -805,8 +822,17 @@ pub enum WorkerResponse {
         #[serde(deserialize_with = "Option::deserialize")]
         undelivered_total: Option<usize>,
     },
-    /// Reply to any request except `init` whose keys are not those of the current records, or
-    /// that was overtaken before it changed anything.
+    /// Reply to `init-check`, and to `init` if the manifest that is stored is not the one that was
+    /// sent: `Occupied` for one of another root key, `Complete` for one with other settings.
+    InitState {
+        /// What the prefix is for the Space that is to be made there.
+        state: InitState,
+        /// The first name of the layout that is in use, or `None` if the prefix is empty.
+        #[serde(deserialize_with = "Option::deserialize")]
+        found: Option<LayoutName>,
+    },
+    /// Reply to any request except `init-check` and `init` whose keys are not those of the
+    /// current records, or that was overtaken before it changed anything.
     AccessChanged {
         /// The records that are left, none in the first generation.
         records: Vec<SpaceAccess>,

@@ -88,6 +88,7 @@ impl Host {
 async fn two_attached_hosts_connect_without_help_and_fetch_from_each_other() {
     let auth = SpaceAuthority::new("alpha", 0x31);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let (a, b) = (Host::start(&store).await, Host::start(&store).await);
     a.attach(&auth).await;
     a.dials(&[]).await;
@@ -119,6 +120,7 @@ async fn two_attached_hosts_connect_without_help_and_fetch_from_each_other() {
 async fn a_host_does_not_dial_itself_a_stranger_or_a_peer_that_has_left() {
     let auth = SpaceAuthority::new("alpha", 0x32);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let (a, b) = (Host::start(&store).await, Host::start(&store).await);
     // Not signed for this Space, and not even a record.
     let any = PutCondition::Unconditional;
@@ -140,7 +142,11 @@ async fn a_host_does_not_dial_itself_a_stranger_or_a_peer_that_has_left() {
 async fn a_session_dialed_while_the_space_is_detached_is_not_kept() {
     let auth = SpaceAuthority::new("alpha", 0x34);
     // With a store of its own, neither host finds the other and dials it before the test does.
-    let store = || Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let store = || {
+        let store = InMemoryObjectStore::new(Arc::new(SystemClock));
+        auth.init(&store);
+        Arc::new(store)
+    };
     let (a, b) = (Host::start(&store()).await, Host::start(&store()).await);
     a.attach(&auth).await;
     b.attach(&auth).await;
@@ -165,6 +171,7 @@ async fn a_session_dialed_while_the_space_is_detached_is_not_kept() {
 async fn a_session_that_is_no_longer_valid_leaves_open_whether_the_peer_has_a_chunk() {
     let auth = SpaceAuthority::new("alpha", 0x36);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let (a, b) = (Host::start(&store).await, Host::start(&store).await);
     a.attach(&auth).await;
     b.attach(&auth).await;
@@ -193,6 +200,7 @@ async fn a_peer_whose_session_has_ended_is_dialed_again_without_waiting_for_the_
     const { assert!(PATIENCE.as_secs() < PEER_REFRESH_SECONDS) };
     let auth = SpaceAuthority::new("alpha", 0x38);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let (a, b) = (Host::start(&store).await, Host::start(&store).await);
     a.attach(&auth).await;
     b.attach(&auth).await;
@@ -234,6 +242,7 @@ async fn a_peer_sends_many_small_chunks_for_one_request() {
     const CHUNKS: usize = 4 * HYDRATION_PREFETCH_INFLIGHT_MAX;
     let auth = SpaceAuthority::new("alpha", 0x37);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let (a, b) = (Host::start(&store).await, Host::start(&store).await);
     a.attach(&auth).await;
     b.attach(&auth).await;
@@ -292,6 +301,7 @@ async fn a_peer_sends_many_small_chunks_for_one_request() {
 async fn a_dropped_fetch_leaves_the_session_usable() {
     let auth = SpaceAuthority::new("alpha", 0x33);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    auth.init(store.as_ref());
     let (a, b) = (Host::start(&store).await, Host::start(&store).await);
     a.attach(&auth).await;
     b.attach(&auth).await;

@@ -513,6 +513,10 @@ pub enum SpaceIpcResponse {
         /// What each workspace has outside the mount.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         host_files: Vec<HostFilesStatus>,
+        /// Whether the Space was attached without `manifest.sealed`, and so has the default
+        /// settings. Absent if not, because an older `kleya` does not know it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        manifest_missing: bool,
     },
     /// Answer to [`SpaceIpcRequest::UseStoreDir`]. Places are paths of `<dir>/<space>`.
     StorePlace {

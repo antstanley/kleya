@@ -269,30 +269,6 @@ async fn many_crates_are_no_reason_to_leave_cargo_alone_and_many_settings_are() 
     );
 }
 
-#[tokio::test]
-async fn more_cargo_projects_than_are_looked_at_are_a_reason_to_leave_cargo_alone() {
-    let host = Host::new();
-    let add = |number: usize| {
-        put(&host.root.join(format!("p{number:04}/Cargo.lock")), "");
-        git(&host.root, &["add", "."]);
-    };
-    for number in 1..CARGO_PLACES_MAX - 1 {
-        put(&host.root.join(format!("p{number:04}/Cargo.lock")), "");
-    }
-    add(CARGO_PLACES_MAX - 1);
-    assert_eq!(host.cargo().await, Finding::Free);
-    add(CARGO_PLACES_MAX);
-    assert_eq!(host.cargo().await, Finding::Free);
-    // The last one counts too, though Git does not know its settings.
-    let last = format!("p{CARGO_PLACES_MAX:04}/.cargo/config.toml");
-    put(&host.root.join(&last), "build.target-dir = 'x'");
-    assert_eq!(host.cargo().await, Finding::Choice);
-    fs::remove_file(host.root.join(last)).unwrap();
-    add(CARGO_PLACES_MAX + 1);
-    let found = host.cargo().await;
-    assert!(is_doubt(&found, "more than 512 directories"), "{found:?}");
-}
-
 /// Nothing of the project is started, and Cargo itself is not either.
 #[tokio::test]
 async fn a_look_for_cargo_starts_neither_cargo_nor_a_compiler() {
@@ -309,6 +285,75 @@ async fn a_look_for_cargo_starts_neither_cargo_nor_a_compiler() {
     host.track("Cargo.toml", "[package]");
     assert_eq!(host.cargo().await, Finding::Free);
     assert!(!started.exists());
+}
+
+/// Settings beside a lock file count although Git does not know them, so none may be left out
+/// without a word.
+#[tokio::test]
+async fn more_projects_than_are_looked_at_are_a_reason_to_leave_a_tool_alone() {
+    for (tool, lock, settings, choice) in [
+        (
+            HostFilesTool::Pnpm,
+            PNPM_LOCK,
+            PNPM_SETTINGS,
+            "storeDir: /x",
+        ),
+        (HostFilesTool::Uv, UV_LOCK, UV_SETTINGS, "cache-dir = '/x'"),
+        (
+            HostFilesTool::Cargo,
+            CARGO_LOCK,
+            CARGO_SETTINGS[1],
+            "build.build-dir = 'x'",
+        ),
+    ] {
+        let host = Host::new();
+        let add = |number: usize| put(&host.root.join(format!("p{number:04}/{lock}")), "");
+        let cache = host.home.join("cache").display().to_string();
+        let found = || async {
+            let look = host.look.clone();
+            let seen = look.start(HostFilesTool::ALL.into(), &cache).await;
+            let others = HostFilesTool::ALL
+                .into_iter()
+                .filter(|other| *other != tool);
+            let mut others = others.map(|other| seen.of(other));
+            assert!(others.all(|other| other == Finding::Free), "{seen:?}");
+            seen.of(tool)
+        };
+        (1..PLACES_MAX).for_each(add);
+        git(&host.root, &["add", "."]);
+        assert_eq!(found().await, Finding::Free);
+        add(PLACES_MAX);
+        git(&host.root, &["add", "."]);
+        assert_eq!(found().await, Finding::Free);
+        // The last one is looked at too, though Git does not know its settings.
+        let last = host.root.join(format!("p{PLACES_MAX:04}/{settings}"));
+        put(&last, choice);
+        assert_eq!(found().await, Finding::Choice);
+        fs::remove_file(last).unwrap();
+        add(PLACES_MAX + 1);
+        git(&host.root, &["add", "."]);
+        let found = found().await;
+        assert!(is_doubt(&found, "more than 512 directories"), "{found:?}");
+    }
+}
+
+#[tokio::test]
+async fn projects_of_one_tool_do_not_hide_those_of_another() {
+    let host = Host::new();
+    for number in 0..=PLACES_MAX {
+        put(&host.root.join(format!("p{number:04}/uv.lock")), "");
+    }
+    put(&host.root.join("web/pnpm-lock.yaml"), "");
+    git(&host.root, &["add", "."]);
+    let record = "web/node_modules/.modules.yaml";
+    put(&host.root.join(record), r#"{"storeDir": "/x"}"#);
+    let seen = host.look().await;
+    assert!(is_doubt(&seen.uv, "more than 512 directories"), "{seen:?}");
+    assert_eq!(seen.pnpm, Finding::Free);
+    assert_eq!(seen.installed.len(), 1, "{seen:?}");
+    assert!(seen.installed[0].contains("'web/node_modules'"));
+    put(&host.root.join("web/pnpm-workspace.yaml"), "storeDir: /x");
+    assert_eq!(host.both().await.0, Finding::Choice);
 }
 
 #[tokio::test]

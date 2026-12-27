@@ -33,6 +33,7 @@ use std::{
 };
 
 mod display_text;
+mod launch_progress;
 mod on_terminal;
 mod space_exec;
 mod space_quarantine;
@@ -48,6 +49,9 @@ fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// With binaries for every architecture, a launch does not look for the release of `kleya`.
+const MOCK_ARTIFACTS: &str = "[providers.mock]\nartifacts = { arm64 = {}, x86_64 = {} }\n";
+
 fn setup_env_dir() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let bin_dir = tmp.path().join("bin");
@@ -58,7 +62,7 @@ fn setup_env_dir() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     fs::write(
         &cfg_path,
         format!(
-            "[capabilities]\nenabled = [\"nodes\", \"spaces\"]\nbin_dir = \"{}\"\n",
+            "[capabilities]\nenabled = [\"nodes\", \"spaces\"]\nbin_dir = \"{}\"\n{MOCK_ARTIFACTS}",
             bin_dir.display()
         ),
     )
@@ -279,6 +283,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 lost_writes: None,
                 store_dir: None,
                 quarantines: None,
+                manifest_missing: false,
             },
         )
         .await
@@ -637,6 +642,34 @@ done
     );
 }
 
+#[test]
+fn a_launch_without_binaries_for_the_node_ends_before_the_plugin_starts() {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(&cfg_path, config.replace(MOCK_ARTIFACTS, "")).unwrap();
+    let started = tmp.path().join("started");
+    let script = format!("touch '{}'\n", started.display());
+    write_exec(&bin_dir.join("kleya-node-mock"), &script);
+    let out = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        // Nothing listens there.
+        .env("KLEYA_UPDATE_API_URL", "https://127.0.0.1:1")
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(["--provider", "mock", "launch", "--dry-run"])
+        .output()
+        .unwrap();
+    // A build from changed sources is known to be none of a release. Any other has to ask.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let told = match out.status.code() {
+        Some(2) => "development build",
+        Some(74) => "could not connect",
+        other => panic!("{other:?}: {stderr}"),
+    };
+    assert!(stderr.contains(told), "{stderr}");
+    assert!(!started.exists());
+}
+
 /// `kleya launch --dry-run` with a plugin that keeps the request in `request` and gives `reply`.
 fn dry_launch(reply: &str, args: &[&str]) -> (std::process::Output, String) {
     let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
@@ -666,6 +699,7 @@ fn launch_passes_the_disk_on_and_refuses_a_size_out_of_range() {
         assert_eq!(out.status.code(), Some(0), "{size}");
         let request: serde_json::Value = serde_json::from_str(&request).unwrap();
         assert_eq!(request["spec"]["disk_gib"], sent);
+        assert_eq!(request["spec"]["release_artifacts"], serde_json::json!([]));
     }
     let (out, request) = dry_launch(planned, &[]);
     assert_eq!(out.status.code(), Some(0));
@@ -725,6 +759,47 @@ fn an_interrupted_termination_says_that_it_may_have_happened() {
         stderr.contains("the Node may be gone all the same") && stderr.contains("kleya list"),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_launch_with_binaries_for_every_architecture_needs_no_release_server() {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let planned = r#"{"kind":"launched","id":1,"dry_run_summary":"plan","node":null}"#;
+    write_exec(
+        &bin_dir.join("kleya-node-mock"),
+        &format!("read -r line\necho '{planned}'\n"),
+    );
+    let out = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        // No request may go there, and it is refused as soon as it is read.
+        .env("KLEYA_UPDATE_API_URL", "http://127.0.0.1:1")
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(["--provider", "mock", "launch", "--dry-run"])
+        .args(["--enrollment", "fingerprint"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+}
+
+#[test]
+fn a_plugin_that_cannot_read_the_request_is_said_to_be_of_another_version() {
+    // What the plugin of an earlier release answers to a field that it does not know.
+    let unread = r#"{"kind":"error","id":0,"code":"config-invalid","message":"unknown field"}"#;
+    let (out, _) = dry_launch(unread, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    for told in ["unknown field", "kleya node provider update mock"] {
+        assert!(stderr.contains(told), "{stderr}");
+    }
+
+    // A request that it has read and refuses says nothing about versions.
+    let refused = r#"{"kind":"error","id":1,"code":"config-invalid","message":"bad region"}"#;
+    let (out, _) = dry_launch(refused, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(!stderr.contains("provider update"), "{stderr}");
 }
 
 /// The units of a Node whose `kleyad` may change none of them.
@@ -1223,6 +1298,7 @@ case "$request" in
 esac
 printf '%s\n' "$request" >> '{dir}/requests'
 case "$request" in
+  '{{"kind":"init-check"'*) echo '{{"kind":"init-state","state":"empty","found":null}}' ;;
   '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
   '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
   '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
@@ -1769,7 +1845,12 @@ fn space_init_refuses_a_directory_bucket() {
 #[test]
 fn space_init_takes_the_author_from_the_options_or_from_git() {
     let init = |settings: &str, options: &[&str]| {
-        let (tmp, _, _, cfg_path) = setup_env_dir();
+        let (tmp, bin_dir, _, cfg_path) = setup_env_dir();
+        let worker = r#"case "$(cat)" in
+  '{"kind":"init-check"'*) echo '{"kind":"init-state","state":"empty","found":null}' ;;
+  *) echo '{"kind":"ok"}' ;;
+esac"#;
+        write_exec(&bin_dir.join("kleya-spaced"), worker);
         fs::write(tmp.path().join(".gitconfig"), settings).unwrap();
         let included = "[user]\nname = A B\nemail = a@example.com\n";
         fs::write(tmp.path().join("included"), included).unwrap();
@@ -2002,6 +2083,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
             node_answers(CoreFrame::Parked, "old-rev"),
             node_answers(CoreFrame::Ok, "old-rev"),
             node_fails(BusErrorCode::Io),
+            node_fails(BusErrorCode::NoAnswer),
             node_fails(BusErrorCode::Stale),
             node_answers(CoreFrame::Parked, new),
             node_answers(CoreFrame::Ok, new),
@@ -2015,6 +2097,7 @@ async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
     let kinds = [
         "park",
         "install-core",
+        "park",
         "park",
         "park",
         "park",
