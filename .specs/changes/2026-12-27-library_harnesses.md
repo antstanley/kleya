@@ -266,6 +266,8 @@ A login comes from a [stored secret](../11-credentials-and-sso.md), for example 
 
 The changes to `08-testing.md` and to the Nodes schema are applied to their pages with the pull request for each harness. The other blocks wait for `06-library.md`. That a Library from the release before gets no credentials until the next `attach` can be tested only when `creds sync` exists.
 
+Of the third pull request, the message for Antigravity CLI and the sessions without a terminal in `docs/library.md` came with the second one. `--login` in `library-harness-check` is left, because it needs a run with a login.
+
 1. Merge [Attach a Library of skills, MCP servers and plugins to Nodes](2026-12-26-node_library.md) first. It creates `06-library.md`.
 2. Apply each block to its page and set the date of the page to the merge date.
 3. Fold `HarnessId` into the Nodes schema, without its `$comment`.

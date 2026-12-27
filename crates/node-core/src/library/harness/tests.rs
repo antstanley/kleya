@@ -307,7 +307,7 @@ fn resolve_for_kiro(value: &Value, environment: &[(&str, &str)]) -> Value {
                 let (name, rest) = part.split_once('}').unwrap();
                 match environment.iter().find(|(key, _)| *key == name) {
                     Some((_, value)) => resolved += value,
-                    None => resolved += &format!("${{{name}}}"),
+                    None => resolved.extend(["${", name, "}"]),
                 }
                 resolved += rest;
             }
