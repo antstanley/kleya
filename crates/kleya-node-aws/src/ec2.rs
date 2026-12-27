@@ -602,8 +602,8 @@ impl AwsEc2Provider {
         if spec.dry_run {
             let root_dev = root_mapping.device_name().unwrap_or("root");
             return Ok(LaunchOutcome::DryRun(format!(
-                "dry-run aws launch name={} backend={} region={} zone={} instance_type={instance_type} \
-                 market={} disk_gib={disk_gib} ami={ami_id} subnet={} \
+                "dry-run aws launch name={} backend={} region={} zone={} \
+                 instance_type={instance_type} market={} disk_gib={disk_gib} ami={ami_id} subnet={} \
                  root={root_dev}(encrypted=true,delete_on_termination=true)",
                 spec.name,
                 Backend::Ec2.name(),

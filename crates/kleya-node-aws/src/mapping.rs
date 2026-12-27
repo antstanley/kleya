@@ -71,17 +71,6 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         }
     }
 
-    let state = match instance.state().and_then(e::InstanceState::name) {
-        Some(e::InstanceStateName::Pending) => ProviderNodeState::Pending,
-        Some(e::InstanceStateName::Running) => ProviderNodeState::Running,
-        Some(e::InstanceStateName::ShuttingDown | e::InstanceStateName::Stopping) => {
-            ProviderNodeState::Stopping
-        }
-        Some(e::InstanceStateName::Stopped) => ProviderNodeState::Stopped,
-        Some(e::InstanceStateName::Terminated) => ProviderNodeState::Terminated,
-        Some(_) | None => ProviderNodeState::Unknown,
-    };
-
     let name = instance
         .tags()
         .iter()
@@ -99,7 +88,7 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         name,
         backend: Backend::Ec2.wire_name()?,
         node_kind: NodeKind::AwsEc2,
-        state,
+        state: state_of(instance),
         managed,
         instance_type: instance_type.clone(),
         market: market_of(instance),
@@ -109,6 +98,19 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
     };
     node.validate()?;
     Ok(node)
+}
+
+fn state_of(instance: &e::Instance) -> ProviderNodeState {
+    match instance.state().and_then(e::InstanceState::name) {
+        Some(e::InstanceStateName::Pending) => ProviderNodeState::Pending,
+        Some(e::InstanceStateName::Running) => ProviderNodeState::Running,
+        Some(e::InstanceStateName::ShuttingDown | e::InstanceStateName::Stopping) => {
+            ProviderNodeState::Stopping
+        }
+        Some(e::InstanceStateName::Stopped) => ProviderNodeState::Stopped,
+        Some(e::InstanceStateName::Terminated) => ProviderNodeState::Terminated,
+        Some(_) | None => ProviderNodeState::Unknown,
+    }
 }
 
 #[cfg(test)]

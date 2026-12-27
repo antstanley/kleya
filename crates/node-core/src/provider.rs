@@ -156,8 +156,8 @@ impl ProviderNode {
     ///
     /// # Errors
     ///
-    /// Returns [`kleya_core::Error::ConfigInvalid`] if `provider`, `scope`, `name`, the size, or a time
-    /// is invalid.
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `provider`, `scope`, `name`, the size, or a
+    /// time is invalid.
     pub fn validate(&self) -> Result<()> {
         if !is_valid_slug(&self.provider) {
             return Err(config_invalid("invalid provider plugin name"));
