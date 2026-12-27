@@ -22,7 +22,7 @@ impl Host {
     }
 
     /// Apply what others publish, on a host that may not.
-    async fn exchange_limited(&self) {
+    pub(super) async fn exchange_limited(&self) {
         let daemon = self.daemon.daemon();
         Box::pin(daemon.publish_shared()).await.unwrap();
         assert_eq!(self.shared().await.last_error, None);

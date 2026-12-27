@@ -372,6 +372,7 @@ fn published_status(
         (true, false, Some(_)) => SharedPublicationState::Failing,
     };
     let last_error = published.reason().or_else(|| applied.error());
+    let last_error = last_error.or(applied.jj_problem.as_deref());
     let copies = Copies::read(vfs)?;
     Ok(SharedPublicationStatus {
         state,
@@ -406,6 +407,7 @@ fn contributed_status(
     let failure = held().find_map(|(_, active)| active.contribution_error.as_deref());
     let last_error = failure.or_else(|| applied.error());
     let last_error = last_error.or_else(|| published.reason());
+    let last_error = last_error.or(applied.jj_problem.as_deref());
     let copies = Copies::read(vfs)?;
     let unpublished = edits.left_out().union(&published.left_out);
     Ok(SharedPublicationStatus {

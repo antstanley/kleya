@@ -213,7 +213,9 @@ Commits are signed as on a mount, because `kleya space sign-commit` talks to the
 
 A copy is for Git. `repo/.jj/` and `ws/<ws>/.jj/` stay in the store as they are, are not written to the disk, and do not count as deleted. A workspace that has a Git worktree beside its `.jj/`, as `jj workspace add --colocate` makes it, can be used with Git alone. A host with a mount goes on with `jj`, whose first command takes over the commits and files that Git has made. A workspace with `.jj/` and without a Git worktree is refused with `Validation`, which says so. A new, empty workspace is not: `git worktree add` can fill it.
 
-The daemon never runs `jj` on a copy, so it cannot tell which of two operations is newer. If a workspace comes with operations that this host lacks, both stay in the store as concurrent ones, up to `JJ_HEADS_MAX` (16), and the next command of `jj` on a host with a mount merges them. With more, those of the last holder are not used, and `status` says so.
+The daemon never asks `jj` about a copy, so it cannot tell which of two operations is newer. If a workspace comes with operations that this host lacks, both stay in the store as concurrent ones, up to `JJ_HEADS_MAX` (16), and the next command of `jj` on a host with a mount merges them. With more, those of the last holder are not used, and `status` says so.
+
+If a program makes a `.jj/` in a copy all the same, it gets the [managed setting](02-namespace-and-vcs.md#jujutsu-jj-workspace-mechanics), because refs of other hosts come and go there too.
 
 ---
 

@@ -605,7 +605,7 @@ If there is something to say about `repo/`, `artifacts/` and `shared/`, a line s
 | `last_published`, `last_applied` | When this host last stored its own, and last had everything of the others, both their shared data and their contributions |
 | `diverged_refs`, `conflict_paths` | Copies of branches and files that this host and another one had changed differently. A copy of a branch disappears once you have merged it. Delete the others when you no longer need them |
 | `local_only` | What stays on this host, such as `refs/tags/v1`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
-| `last_error` | Why something is not stored, or shared data or a contribution of another host not shown |
+| `last_error` | Why something is not stored, or shared data or a contribution of another host not shown. `jj may hide commits in ws/<ws>: …` says that a [setting of `jj`](spaces.md#using-jj-in-a-space) could not be made |
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
 

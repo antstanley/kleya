@@ -87,7 +87,7 @@ If you mount without the line, and `kleya` sees the variable, it stops and shows
 
 ### Fixed: Spaces
 
-- **Files no longer disappear from a workspace when you use `jj`.** `jj` hid commits and removed their files when a branch was gone, for example because another host had deleted it. Commits of deleted branches now stay visible until you run `jj abandon`. If you have lost some before, the [Troubleshooting](docs/troubleshooting.md) page says how to get them back.
+- **Files no longer disappear from a workspace when you use `jj`.** `jj` hid commits and removed their files when a branch was gone, for example because another host had deleted it. Commits of deleted branches now stay visible until you run `jj abandon`. See [Using `jj` in a Space](docs/spaces.md#using-jj-in-a-space), and [how to get back what was hidden before](docs/troubleshooting.md#jj-may-hide-commits-or-files-disappeared-after-a-jj-command).
 - `kleya space ws flush` and `ws release` work after `jj config set --repo`, and for a `jj` repository of its own in a workspace.
 - A file that you put into a directory of `shared/` or `artifacts/` is kept in a conflict copy if another host replaces that directory with a file at the same moment.
 - The files `._<name>` that macOS makes on a mount no longer count as work that is not stored, and `cp -R` into a Space no longer fails with `unable to copy extended attributes`. `kleya space artifact list` leaves them out.

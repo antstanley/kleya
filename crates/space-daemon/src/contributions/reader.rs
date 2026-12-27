@@ -3,6 +3,7 @@
 
 use super::{
     carried::Carried,
+    jj_setting::Unasked,
     tools::{check_jj, JjState, RepoTools},
 };
 use space_core::{model::WorkspaceName, shared::Oid, Result, SpaceError};
@@ -78,6 +79,12 @@ impl RepoReader {
             };
             if let Err(reason) = check_jj().await? {
                 return Ok(Err(reason));
+            }
+            match tools.may_ask_jj(workspace).await? {
+                Ok(()) => {}
+                Err(Unasked::Elsewhere(reason) | Unasked::OldSettings(reason)) => {
+                    return Ok(Err(reason));
+                }
             }
             let state = tools.jj_state(workspace, operation).await?;
             states.insert(operation.clone(), state);
