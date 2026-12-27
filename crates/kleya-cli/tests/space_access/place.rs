@@ -451,7 +451,9 @@ async fn a_renewal_opens_no_store_if_the_space_was_unmounted_meanwhile() {
         let args = ["mount", "alpha", "--ws", "main"];
         let renewal = site.bench.machine.command(&args).spawn().unwrap();
         let renewal = tokio::spawn(finish(renewal));
-        reached.notified().await;
+        let limit = Duration::from_secs(20);
+        let is_held = tokio::time::timeout(limit, reached.notified()).await;
+        is_held.expect("the mount has not read the bucket");
         site.run(unmount).await.exits(0);
         site.restart().await;
         let before = site.listing();
@@ -483,7 +485,7 @@ async fn a_mount_that_finds_nothing_of_the_space_leaves_a_place_without_a_store(
         has(&out, &[nothing]);
         assert!(!out.stderr.contains("made a new"), "{out:?}");
         assert!(!has_store(&site.disk(0)) && !has_store(&site.state()));
-        assert!(site.bench.objects().await.is_empty());
+        assert_eq!(site.bench.objects().await.len(), 0);
     }
     // The place that holds no store binds nobody.
     site.set_dir(&site.disk(1));

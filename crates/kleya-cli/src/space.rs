@@ -673,17 +673,7 @@ async fn attach_space(
             ));
             has_warned = true;
         }
-        if matches!(host, AttachHost::Local { only_renews: true }) {
-            // After the enrollment: a daemon replaces its key when its grant ends, so it refuses
-            // this request if the Space is unmounted or suspended from here on.
-            place::check_still_mounted(&name).await?;
-        }
-        let reply = match host {
-            AttachHost::Local { .. } => send_local_space_ipc(name.as_str(), &request).await?,
-            AttachHost::Node(binding) => {
-                send_remote_space_ipc(cfg, binding, name.as_str(), &request, cancel).await?
-            }
-        };
+        let reply = deliver(cfg, host, &name, &request, cancel).await?;
         let refused = matches!(
             reply,
             SpaceIpcResponse::Error {
@@ -703,6 +693,29 @@ async fn attach_space(
         current = now;
     }
     Err(overtaken())
+}
+
+/// Send an `attach-grant` to the daemon that was just enrolled.
+async fn deliver(
+    cfg: &ParsedConfig,
+    host: AttachHost<'_>,
+    space: &SpaceName,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    match host {
+        AttachHost::Local { only_renews } => {
+            if only_renews {
+                // After the enrollment: a daemon replaces its key when its grant ends, so it
+                // refuses this request if the Space is unmounted or suspended from here on.
+                place::check_still_mounted(space).await?;
+            }
+            send_local_space_ipc(space.as_str(), request).await
+        }
+        AttachHost::Node(binding) => {
+            send_remote_space_ipc(cfg, binding, space.as_str(), request, cancel).await
+        }
+    }
 }
 
 /// Send one frame to the `kleyad` of a Node, and return its answer.
