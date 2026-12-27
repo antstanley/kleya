@@ -130,6 +130,10 @@ pub const CONTROL_LOG_MAX: usize = 1_024;
 /// Wait for `kleyad` to answer while the Space is suspended or torn down. Its mount and keys must
 /// not outlast the grant because `kleyad` hangs.
 pub const KLEYAD_FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Wait for the answer to a registration that is under way when the daemon leaves `kleyad`.
+pub const REGISTRATION_END_TIMEOUT: Duration = Duration::from_secs(1);
+// The end of the registration is still sent after it.
+const _: () = assert!(REGISTRATION_END_TIMEOUT.as_millis() < KLEYAD_FAREWELL_TIMEOUT.as_millis());
 
 /// Maximum concurrent local connections serviced on `<run>/caps/spaces/<space>.sock`.
 pub const IPC_CONNECTIONS_MAX: usize = 64;
@@ -339,12 +343,14 @@ const _: () = assert!(
         < IPC_TIMEOUT.as_secs()
 );
 // At least half of the time before systemd kills a stopped daemon is left for the flush, however
-// long the mount, the open claims and `kleyad` hold up the steps around it.
+// long the mount, the open claims and `kleyad` hold up the steps around it. That one does so for a
+// registration under way, for the sessions of peers, and for the end of the registration.
 const _: () = assert!(
     2 * (OS_UNMOUNT_TIMEOUT_SECONDS + OS_MOUNT_TABLE_TIMEOUT_SECONDS)
         + NFS_REVOKE_DRAIN_SECONDS
         + CLAIM_TIMEOUT_SECONDS
         + LAST_ANNOUNCEMENTS_TIMEOUT.as_secs()
+        + REGISTRATION_END_TIMEOUT.as_secs()
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2
 );
@@ -353,6 +359,7 @@ const _: () = assert!(
     LAST_WRITE_BACK_TIMEOUT.as_secs()
         + 2 * OS_UNMOUNT_TIMEOUT_SECONDS
         + 2 * OS_MOUNT_TABLE_TIMEOUT_SECONDS
+        + REGISTRATION_END_TIMEOUT.as_secs()
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         < SPACE_STOP_TIMEOUT_SECONDS
 );

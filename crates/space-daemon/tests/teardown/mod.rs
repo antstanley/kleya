@@ -762,6 +762,47 @@ fn nobody_reaches_a_daemon_that_has_answered_an_unmount() {
     });
 }
 
+/// A daemon that goes on after an unmount can be reached from other hosts as before, also under
+/// the route key of its next grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_unmount_that_succeeds_ends_the_registration() {
+    let node = Node::new().await;
+    let (mut t, daemon) = mounted(0xBF, &node).await;
+    let mesh = Arc::clone(daemon.daemon().mesh());
+    let is_listed = || node.kleyad.router.list_capabilities().len() == 1;
+    let registered = || wait_until(PATIENCE, || async { mesh.is_registered() && is_listed() });
+    registered().await;
+    let before = mesh.registration_count();
+    node.mounts.set_busy(true);
+    io_failure(unmount(&daemon, false, false).await);
+    node.mounts.set_busy(false);
+    t.store.inner.set_offline(true);
+    io_failure(unmount(&daemon, false, false).await);
+    t.store.inner.set_offline(false);
+    assert!(mesh.is_registered() && is_listed());
+    assert_eq!(mesh.registration_count(), before, "nothing has changed");
+
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    t.write(&daemon, "edit.txt", b"1").await;
+    expire_grant(&mut t, &daemon).await;
+    registered().await;
+    refusal(unmount(&daemon, false, false).await);
+    registered().await;
+    let suspended = mesh.registration_count();
+    assert!(suspended > before, "the route key goes with the grant");
+    assert_eq!(attach_with(&t, &daemon, None).await, SpaceIpcResponse::Ok);
+    registered().await;
+    assert!(mesh.registration_count() > suspended);
+
+    // A forced one goes on where a plain one is refused.
+    node.mounts.set_busy(true);
+    let answer = unmount(&daemon, true, false).await;
+    assert!(matches!(answer, SpaceIpcResponse::Unmounted { .. }));
+    assert!(!mesh.is_registered() && !is_listed());
+    timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
+    node.kleyad.stop().await;
+}
+
 const PLAIN_UNMOUNT: SpaceIpcRequest = SpaceIpcRequest::Unmount {
     ipc_version: IPC_VERSION_V1,
     force: false,

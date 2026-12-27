@@ -40,7 +40,7 @@ Reading a small file over a slow connection no longer takes seconds while other 
 
 **`kleya space artifact list` leaves out the files in which macOS keeps extended attributes.** They are named `._<name>`, and macOS makes them by itself. A file of your own with such a name is still listed.
 
-`kleya space attach --node` right after an unmount on that Node no longer ends with exit status 74, because `kleyad` forwarded it to the `kleya-spaced` that was ending.
+`kleya space attach --node` right after an unmount on that Node no longer ends with exit status 74, because `kleyad` forwarded it to the `kleya-spaced` that was ending. A `kleyad` that hangs no longer keeps an unmounted `kleya-spaced` running, which blocked the next mount.
 
 If a Node never connects and its programs have `s3://` addresses in your configuration, `kleya launch` says that the role of the Node may not be allowed to read them. A command that was declined or interrupted names `--yes` only if it has that option.
 
