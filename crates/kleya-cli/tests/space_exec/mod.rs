@@ -52,7 +52,7 @@ struct Host {
     /// Whether the daemon is from before host files.
     is_before_host_files: bool,
     /// Directory that it gives for host files.
-    host_files: Option<PathBuf>,
+    outside: Option<PathBuf>,
 }
 
 impl Host {
@@ -70,7 +70,7 @@ impl Host {
             modes: Arc::default(),
             refusal: None,
             is_before_host_files: false,
-            host_files: None,
+            outside: None,
         }
     }
 
@@ -86,7 +86,7 @@ impl Host {
         env.extend(self.synced.clone());
         let refusal = self.refusal;
         let is_before_host_files = self.is_before_host_files;
-        let host_files = self.host_files.as_ref().map(|path| HostFilesPlace {
+        let host_files = self.outside.as_ref().map(|path| HostFilesPlace {
             path: Some(path.display().to_string()),
             tools: [HostFilesTool::Pnpm, HostFilesTool::Uv].into(),
             created: false,
@@ -325,7 +325,7 @@ async fn a_daemon_from_before_host_files_still_starts_programs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupt_before_the_program_runs_starts_nothing() {
     let mut host = Host::new(WorkspaceLeaseState::Held);
-    host.host_files = Some(host.tmp.path().join("files"));
+    host.outside = Some(host.tmp.path().join("files"));
     let daemon = host.serve();
     let (bin, asked) = (host.tmp.path().join("tools"), host.tmp.path().join("asked"));
     fs::create_dir(&bin).unwrap();

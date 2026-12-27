@@ -141,8 +141,8 @@ fn has_dead_link(modules: &Path, own: &Path) -> bool {
     };
     // The packages of a scope have a directory of their own.
     let links = below(modules).flat_map(|path| {
-        let in_scope = is_scope(&path).then(|| below(&path));
-        in_scope.into_iter().flatten().chain([path])
+        let packages = is_scope(&path).then(|| below(&path));
+        packages.into_iter().flatten().chain([path])
     });
     let mut links = links.filter(|link| {
         let target = fs::read_link(link).ok();
