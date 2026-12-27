@@ -317,6 +317,7 @@ async fn a_worker_that_never_answers_is_given_up() {
     let request = WorkerRequest::InitCheck {
         config: Box::new(config),
         subkeys: Box::new(first_keys((&root, &[0x42; 32]))),
+        is_repeat: false,
     };
     let begun = std::time::Instant::now();
     let late = ask(&silent, &request, &CancellationToken::new()).await;
