@@ -129,7 +129,7 @@ pub(super) fn unsettled(
         "'{}' is not known to be on the disk: {failure}. Nothing was stored in '{}'. The \
          configuration and the root key stay. To finish, run: {}",
         path.display(),
-        place(config),
+        config.location(),
         command::with_prefix(args, args.prefix.as_deref())
     )
 }
