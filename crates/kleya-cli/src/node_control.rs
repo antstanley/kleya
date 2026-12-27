@@ -106,11 +106,12 @@ impl Control {
         if self.early.is_none() {
             let done = tokio::select! {
                 biased;
+                // First, so that it takes what has arrived for it before the session ended.
+                done = &mut work => Some(done),
                 frame = self.receive() => {
                     self.keep(frame?);
                     None
                 }
-                done = &mut work => Some(done),
             };
             match done {
                 Some(Ok(done)) => return Ok(done),
@@ -381,6 +382,17 @@ mod tests {
         }
         let (mut control, _node) = session();
         assert!(control.end_without_output(no_session()).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_can_be_done_is_done_before_a_refusal_counts() {
+        let (mut control, mut node) = session();
+        let refusal = encoded(&failed("disk full")).await;
+        node.write_all(&refusal).await.unwrap();
+        control.stream.readable().await.unwrap();
+        assert_eq!(control.beside(ready(Ok(7))).await.unwrap(), 7);
+        let refused = control.receive().await.unwrap_err().to_string();
+        assert_eq!(refused, "io: disk full");
     }
 
     #[tokio::test(start_paused = true)]

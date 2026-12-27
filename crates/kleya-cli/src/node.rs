@@ -1153,17 +1153,18 @@ async fn follow_job(
         match ctrl.receive().await? {
             NodeFrame::Step { step } => {
                 output::hint(format_args!("step {step}"));
-                let opening = async {
-                    let output = StreamRole::Output.as_u8();
-                    let output = bus.accept_uni_stream(session_id, output).await?;
-                    let errors = StreamRole::Stderr.as_u8();
-                    let errors = bus.accept_uni_stream(session_id, errors).await?;
-                    Ok((output, errors))
+                let mut streams = ProcessStreams::default();
+                let opening = open_output_streams(bus, session_id, false, &mut streams);
+                let opened = ctrl.beside(opening).await;
+                let (out_stream, err_stream) = match (opened, streams.output) {
+                    (Ok(()), Some(output)) => (output, streams.errors),
+                    (opened, output) => {
+                        return Err(failed_to_open(opened, output, streams.errors, false).await)
+                    }
                 };
-                let (out_stream, err_stream) = ctrl.beside(opening).await?;
                 // The Node ends both streams before it says that the step is done.
                 let (_running, rest) = watch::channel(None);
-                within_line = copy_output(out_stream, Some(err_stream), false, rest).await?;
+                within_line = copy_output(out_stream, err_stream, false, rest).await?;
             }
             NodeFrame::StepDone => ctrl.send(&NodeFrame::Drained).await?,
             NodeFrame::Finished { status, memory } => {
@@ -1262,23 +1263,60 @@ fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> AbortOnDropHandle<()> 
     }))
 }
 
-/// Open the streams of a process: its input, its output and, without a terminal, its errors.
+/// The streams of a process that are open.
+#[derive(Default)]
+struct ProcessStreams {
+    input: Option<UnixStream>,
+    output: Option<UnixStream>,
+    /// Not with a terminal.
+    errors: Option<UnixStream>,
+}
+
+/// Open the streams of a process one after another. `streams` has those that were opened even if
+/// this is dropped or fails, because the process can have written to them.
 async fn open_process_streams(
     bus: &mut KleyadBus,
     session_id: &str,
     pty: bool,
-) -> Result<(UnixStream, UnixStream, Option<UnixStream>)> {
+    streams: &mut ProcessStreams,
+) -> Result<()> {
     let input = Some(StreamRole::Input.as_u8());
     let opened = bus.open_and_claim_stream(session_id, StreamDirection::Uni, input);
-    let (_, _, input) = opened.await?;
+    streams.input = Some(opened.await?.2);
+    open_output_streams(bus, session_id, pty, streams).await
+}
+
+/// Open the output of a process and, without a terminal, its errors, as [`open_process_streams`].
+async fn open_output_streams(
+    bus: &mut KleyadBus,
+    session_id: &str,
+    pty: bool,
+    streams: &mut ProcessStreams,
+) -> Result<()> {
     let output = StreamRole::Output.as_u8();
-    let output = bus.accept_uni_stream(session_id, output).await?;
-    if pty {
-        return Ok((input, output, None));
+    streams.output = Some(bus.accept_uni_stream(session_id, output).await?);
+    if !pty {
+        let errors = StreamRole::Stderr.as_u8();
+        streams.errors = Some(bus.accept_uni_stream(session_id, errors).await?);
     }
-    let errors = StreamRole::Stderr.as_u8();
-    let errors = bus.accept_uni_stream(session_id, errors).await?;
-    Ok((input, output, Some(errors)))
+    Ok(())
+}
+
+/// Why not all streams of a process were `opened`. What it has written to the open ones by then is
+/// passed on first.
+async fn failed_to_open(
+    opened: Result<()>,
+    output: Option<UnixStream>,
+    errors: Option<UnixStream>,
+    zstd: bool,
+) -> Error {
+    if let Some(output) = output {
+        let (_ended, rest) = watch::channel(Some(LOST_OUTPUT_PAUSE));
+        // The session has failed already, and that is what the command reports.
+        let _ = copy_output(output, errors, zstd, rest).await;
+    }
+    let missing = || Error::Io(io::Error::other("a stream of the program is missing"));
+    opened.err().unwrap_or_else(missing)
 }
 
 /// Connect the streams of a process on the Node with those of `kleya` until it ends.
@@ -1292,10 +1330,22 @@ async fn pump_interactive_session(
     pty: bool,
     zstd: bool,
 ) -> Result<SessionEnd> {
-    let opening = open_process_streams(bus, session_id, pty);
-    let (input_raw, out_raw, err_raw) = match ctrl.beside(opening).await {
-        Ok(streams) => streams,
-        Err(error) => return ctrl.end_without_output(error),
+    let mut streams = ProcessStreams::default();
+    let opening = open_process_streams(bus, session_id, pty, &mut streams);
+    let opened = ctrl.beside(opening).await;
+    let (input_raw, out_raw, err_raw) = match (opened, streams) {
+        (
+            Ok(()),
+            ProcessStreams {
+                input: Some(input),
+                output: Some(output),
+                errors,
+            },
+        ) => (input, output, errors),
+        (opened, streams) => {
+            let error = failed_to_open(opened, streams.output, streams.errors, zstd).await;
+            return ctrl.end_without_output(error);
+        }
     };
 
     let killed = pty.then(told_to_end).transpose()?;

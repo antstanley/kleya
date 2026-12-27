@@ -236,29 +236,45 @@ async fn an_end_that_arrives_before_the_streams_is_not_lost() {
 const EARLIER_BYTES: usize = 200_000;
 
 impl Fake {
-    /// Serve a program that writes and whose session then ends without its status.
-    async fn serve_output(mut self, end: End) {
+    /// Serve a program that writes and whose session then ends without its status, after its errors
+    /// have a stream or before.
+    async fn serve_output(mut self, end: End, all_open: bool) {
         let mut client = self.connect().await;
-        let _start: NodeFrame = read_frame(&mut client.control).await.unwrap();
+        let start: NodeFrame = read_frame(&mut client.control).await.unwrap();
+        // The input of the program, or the document of the job.
         let _input = self.opened(&mut client.bus).await;
+        let request = match start {
+            NodeFrame::Start { request, .. } => request,
+            other => panic!("no start: {other:?}"),
+        };
+        if matches!(request, NodeRequest::Apply { .. }) {
+            let step = NodeFrame::Step { step: 1 };
+            write_frame(&mut client.control, &step).await.unwrap();
+        }
         let mut output = self.sent_by_node(&mut client.bus, StreamRole::Output).await;
-        let _errors = self.sent_by_node(&mut client.bus, StreamRole::Stderr).await;
+        let mut errors = None;
+        if all_open {
+            errors = Some(self.sent_by_node(&mut client.bus, StreamRole::Stderr).await);
+        }
         // All but what `kleya` holds has left here once this is over.
         output.write_all(&vec![b'x'; EARLIER_BYTES]).await.unwrap();
         let control = self.control.lock().unwrap().take().unwrap();
         end.come(&control).await;
         // The streams stay open, as those of a Node whose network has gone.
         std::future::pending::<()>().await;
+        drop(errors);
     }
 }
 
 #[tokio::test]
 async fn output_that_has_arrived_is_not_cut_off_by_the_end_of_the_session() {
     let user = User::new();
-    for end in [End::Invalid, End::Failed, End::Closed] {
+    let ends = [End::Invalid, End::Failed, End::Closed];
+    let cases = |end| [(EXEC, end, true), (EXEC, end, false), (APPLY, end, false)];
+    for (args, end, all_open) in ends.into_iter().flat_map(cases) {
         let fake = Fake::new(&user, usize::MAX);
-        let child = user.kleya(EXEC).spawn().unwrap();
-        let serving = tokio::spawn(fake.serve_output(end));
+        let child = user.kleya(args).spawn().unwrap();
+        let serving = tokio::spawn(fake.serve_output(end, all_open));
         // Nobody reads the output while the session ends.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let ended = tokio::time::timeout(LIMIT, child.wait_with_output()).await;
@@ -271,7 +287,11 @@ async fn output_that_has_arrived_is_not_cut_off_by_the_end_of_the_session() {
         let (code, reason) = end.expected(true);
         assert_eq!(ended.status.code(), Some(code), "{end:?}: {said}");
         assert!(said.contains(&reason), "{end:?}: {said}");
-        assert_eq!(ended.stdout.len(), EARLIER_BYTES, "{end:?}");
+        assert_eq!(
+            ended.stdout.len(),
+            EARLIER_BYTES,
+            "{args:?} {end:?} {all_open}"
+        );
     }
 }
 
