@@ -46,7 +46,7 @@ $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, m
 | Tool | What `exec` sets | Needed version | Older versions |
 |---|---|---|---|
 | uv | `XDG_CONFIG_DIRS`, with `config/` of the directory added at the end | 0.11.25 | `exec` sets nothing |
-| pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE=global`, `PNPM_CONFIG_STORE_DIR` | 11.23 | pnpm 11.0 to 11.22 use only the second one and install into the mount as before. pnpm 9 and 10 ignore both |
+| pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE=global`, `PNPM_CONFIG_STORE_DIR`, `PNPM_CONFIG_CACHE_DIR` | 11.23 | pnpm 11.0 to 11.22 do not know the first one and install into the mount as before. pnpm 9 and 10 ignore both |
 
 `exec` also exports the path of the directory as `KLEYA_HOST_DIR`. A project can put other files there, such as an environment of `python -m venv`.
 
@@ -54,19 +54,19 @@ $XDG_CACHE_HOME/kleya/workspaces/<space_id>/<ws>/    # default below ~/.cache, m
 
 | Tool | Files | What counts as a choice |
 |---|---|---|
-| pnpm | `pnpm-workspace.yaml`; of the user `config.yaml` | `virtualStoreType`, `enableGlobalVirtualStore`, `globalVirtualStoreDir`, `virtualStoreDir`, `storeDir` |
+| pnpm | `pnpm-workspace.yaml`; of the user `config.yaml` | `virtualStoreType`, `enableGlobalVirtualStore`, `globalVirtualStoreDir`, `virtualStoreDir`, `storeDir`, `cacheDir` |
 | uv | `uv.toml`, `[tool.uv]` in `pyproject.toml`; of the user `uv.toml` | `cache-dir` |
 
-- `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. Without either, no file is tracked. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program.
+- `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. Without either, no file is tracked. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program. `GIT_NO_LAZY_FETCH` and an empty `GIT_ALLOW_PROTOCOL` keep Git from fetching objects that a partial clone lacks, which it does with a program that the repository names.
 - The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`.
-- Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a doubt, and so do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In doubt, `exec` sets nothing for the tool, and stderr has one line with the tool and the reason.
-- `exec` starts `git`, `jj` and `uv` only for the look, and none from a relative directory of `PATH` or from inside a mounted Space, where another host can have put it. A `git` or `jj` there is passed over, and a `uv` there is a doubt about uv. They are started in `/`: a version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
+- Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A directory of the workspace that is a link is not followed either. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a doubt, and so do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In doubt, `exec` sets nothing for the tool, and stderr has one line with the tool and the reason.
+- `exec` starts `git`, `jj` and `uv` only for the look, and none from a relative directory of `PATH` or from inside a mounted Space, where another host can have put it. A `git` or `jj` there is passed over, and a `uv` there is a doubt about uv. They are started in `/`, with `PWD` set to it: a version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
 
-**Variables of the caller.** One that is set stays as it is, and `exec` then sets nothing for this tool:
+**Variables of the caller.** One that is set stays as it is, and `exec` then sets nothing for this tool. The same goes for one that the Space sets with its [credentials](04-mesh-and-credentials.md#space-attached-credentials-and-identities):
 
 | Tool | Variables |
 |---|---|
-| pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE`, `_ENABLE_GLOBAL_VIRTUAL_STORE`, `_GLOBAL_VIRTUAL_STORE_DIR`, `_VIRTUAL_STORE_DIR` and `_STORE_DIR`, in upper or lower case |
+| pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE`, `_ENABLE_GLOBAL_VIRTUAL_STORE`, `_GLOBAL_VIRTUAL_STORE_DIR`, `_VIRTUAL_STORE_DIR`, `_STORE_DIR` and `_CACHE_DIR`, in upper or lower case |
 | uv | `UV_PREVIEW`, `UV_NO_PREVIEW`, `UV_PREVIEW_FEATURES`, `UV_CACHE_DIR`, `UV_CONFIG_FILE` |
 
 An `exec` inside another one first takes back what the outer one has set, and then decides anew, also with `--no-host-files`. The outer one names its variables in `KLEYA_HOST_VARIABLES`. One of them counts as set by the caller if it no longer has the value that `exec` gives it for the outer `KLEYA_HOST_DIR`. Of `XDG_CONFIG_DIRS` only the entry of Kleya is removed.
@@ -75,12 +75,12 @@ An `exec` inside another one first takes back what the outer one has set, and th
 
 **uv.** The file has `preview-features = ["centralized-project-envs"]` and `cache-dir`. uv reads it as the configuration of the system, which ranks below that of the user, of the project, of variables and of options. So a choice of preview features wins whenever it is made: if the user or a project has `preview-features` or `preview = false`, that counts alone and unchanged. The environment is then a directory in the mount again, unless the list names `centralized-project-envs` too.
 
-- `XDG_CONFIG_DIRS` keeps its value, or gets `/etc/xdg` first if it was unset or empty, so other programs find what they found before.
+- `XDG_CONFIG_DIRS` keeps its entries, or gets `/etc/xdg` first if it had none, so other programs find what they found before. Empty entries are left out, because uv 0.11.25 reads nothing after one.
 - uv reads only the first system configuration that it finds. If the host has one, in a directory of `XDG_CONFIG_DIRS` or at `/etc/uv/uv.toml`, `exec` leaves uv alone.
-- uv before 0.11.22 ends with an error at a file that has `preview-features`, for every command that reads settings, and up to 0.11.24 it warns each time. So `exec` runs `uv --version` for each `uv` in the directories of `PATH`, because a login shell can change their order. It leaves uv alone if there is none, or if one is older than 0.11.25 or gives no version. A line on stderr says so if the workspace has a `pyproject.toml` or `uv.toml`.
+- uv before 0.11.22 ends with an error at a file that has `preview-features`, for every command that reads settings, and up to 0.11.24 it warns each time. So `exec` runs `uv --version` for each `uv` in the directories of `PATH`, because a login shell can change their order. It leaves uv alone if there is none, or if one is older than 0.11.25 or gives no version. A line on stderr says so if the workspace has a `pyproject.toml` or `uv.toml`. If `uv.toml` of Kleya is missing, as with a `kleya-spaced` that does not write it, uv is left alone too.
 - A `uv` that `exec` cannot see can still be too old, such as one that a project installs into its own `.venv`, or one that a version manager chooses for the project. It fails with ``Failed to parse: `…/config/uv/uv.toml` ``. `--no-host-files`, or `UV_NO_CONFIG=1` for this one command, helps.
 
-**pnpm.** A `.npmrc` and the field `pnpm` in `package.json` are no choice, because pnpm 11 and later do not read these settings there. A hook `updateConfig` of the project wins over the variables by itself. `nodeLinker: hoisted` makes no links, so `node_modules/` is then in the mount as before. The variable `CI` changes nothing.
+**pnpm.** Its cache goes with its store, because `pnpm dlx` keeps links from the first into the second for a day: without that, pnpm 11 ended with an error after an unmount, also outside `exec`. A `.npmrc` and the field `pnpm` in `package.json` are no choice, because pnpm 11 and later do not read these settings there. A hook `updateConfig` of the project wins over the variables by itself. `nodeLinker: hoisted` makes no links, so `node_modules/` is then in the mount as before. The variable `CI` changes nothing.
 
 **Switching it off:**
 
@@ -102,9 +102,13 @@ The next install after that writes into the mount.
 
 | It finds | It says |
 |---|---|
-| `node_modules/.modules.yaml` with another `storeDir`, and pnpm gets its variables | The next install with pnpm 11 or later deletes `node_modules` |
-| A directory `.venv` with `pyvenv.cfg`, uv gets its settings, and neither the project nor the user has chosen other preview features | The next `uv sync` or `uv run` deletes `.venv`. A `.venv` without `pyvenv.cfg` is not deleted by uv |
+| `node_modules/.modules.yaml` with another `storeDir`, or with a `virtualStoreDir` inside `node_modules/`, and pnpm gets its variables | The next install with pnpm 11 or later deletes `node_modules` |
+| A directory `.venv` with `pyvenv.cfg` beside a `pyproject.toml` without `managed = false`, and uv will make the environment outside | The next `uv sync` or `uv run` deletes `.venv`. A `.venv` without `pyvenv.cfg` is not deleted by uv |
 | Links to packages or an environment that are gone | How to install them again |
+
+Whether uv makes it outside follows from its settings as uv reads them: those of the nearest directory with a `uv.toml` or `[tool.uv]` alone, then those of the user. `preview-features`, `preview`, `no-cache`, `UV_NO_CACHE`, `UV_NO_CONFIG` and `UV_PROJECT_ENVIRONMENT` count.
+
+`exec` does not name a `node_modules/` or `.venv` elsewhere, such as in a project below the start directory that Git does not track yet, nor a directory that `modulesDir` of pnpm names. It names a `.venv` in a member of a uv workspace, which uv does not delete, because the environment is beside the root.
 
 `exec` deletes, moves and changes nothing itself.
 
@@ -133,7 +137,8 @@ If a link cannot be made, uv writes a file `.venv` with the path. The mount supp
 | pnpm | Bundlers, watchers and development servers that do not follow links, or serve only files below the project | Allow `KLEYA_HOST_DIR` in the tool, or `virtualStoreType: project` |
 | pnpm, uv | A container that mounts only the workspace finds dead links | Install inside the container, or mount `KLEYA_HOST_DIR` at the same path |
 | uv | A `uv` before 0.11.22 that `exec` has not found, see [above](#settings-of-the-tools), fails | `--no-host-files`, or a newer version |
-| uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
+| pnpm | A program that `pnpm add -g` has installed under `exec` stops working at the unmount, because it is a link into the store | `--no-host-files` for this command, or install it outside `exec` |
+| uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache`, `UV_NO_CACHE` or `no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
 
 **What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.
 

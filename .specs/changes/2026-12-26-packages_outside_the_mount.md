@@ -96,27 +96,27 @@ Links in the quoted text resolve from the page that it goes to.
 > | Tool | What `exec` sets | Needed version | Older versions |
 > |---|---|---|---|
 > | uv | `XDG_CONFIG_DIRS`, with `config/` of the directory added at the end | 0.11.25 | `exec` sets nothing |
-> | pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE=global`, `PNPM_CONFIG_STORE_DIR` | 11.23 | pnpm 11.0 to 11.22 use only the second one and install into the mount as before. pnpm 9 and 10 ignore both |
+> | pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE=global`, `PNPM_CONFIG_STORE_DIR`, `PNPM_CONFIG_CACHE_DIR` | 11.23 | pnpm 11.0 to 11.22 do not know the first one and install into the mount as before. pnpm 9 and 10 ignore both |
 > | Cargo | `CARGO_BUILD_BUILD_DIR`, ending in `cargo/{workspace-path-hash}` | 1.91 | Ignore it and build in `target/` as before |
 >
 > **The look.** The variables of pnpm and Cargo override the files of the project and of the user, and `cache-dir` in such a file would move the environments of uv to a place that Kleya does not delete. So `exec` reads these files first. If one of them makes a choice in the table, `exec` sets nothing for this tool, in all projects of the workspace:
 >
 > | Tool | Files | What counts as a choice |
 > |---|---|---|
-> | pnpm | `pnpm-workspace.yaml`; of the user `config.yaml` | `virtualStoreType`, `enableGlobalVirtualStore`, `globalVirtualStoreDir`, `virtualStoreDir`, `storeDir` |
+> | pnpm | `pnpm-workspace.yaml`; of the user `config.yaml` | `virtualStoreType`, `enableGlobalVirtualStore`, `globalVirtualStoreDir`, `virtualStoreDir`, `storeDir`, `cacheDir` |
 > | uv | `uv.toml`, `[tool.uv]` in `pyproject.toml`; of the user `uv.toml` | `cache-dir` |
 > | Cargo | `.cargo/config.toml`, `.cargo/config`; of the user the same names in `$CARGO_HOME` | `build-dir` or `target-dir` under `[build]`, and any `include` |
 >
-> - `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program.
+> - `exec` reads the files that the workspace tracks, and those in the start directory and all directories above it, up to `/`, because the tools look there too. With a Git worktree it lists the tracked ones with `git --git-dir=<mountpoint>/repo/.git/worktrees/<ws> -c core.fsmonitor=false ls-files -z`, and with `jj` alone with `jj --ignore-working-copy file list`, both without the `GIT_*` variables of the caller. It never uses the file `.git` of the workspace, which another host can have written and which could name a repository whose settings start a program. `GIT_NO_LAZY_FETCH` and an empty `GIT_ALLOW_PROTOCOL` keep Git from fetching what a partial clone lacks with a program that the repository names.
 > - The files of the user are where the tool looks for them: `PNPM_CONFIG_HOME`, `XDG_CONFIG_HOME` and `CARGO_HOME` of the caller count, and on macOS the directory of pnpm is `~/Library/Preferences/pnpm`.
-> - Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a choice for its tool. So do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In these cases stderr has one line with the tool and the reason.
+> - Only regular files are read, without waiting for a pipe. A link in the last part of the path is followed only for a file of the user, because tools that manage such files make links. A directory of the workspace that is a link is not followed either. A file that is something else, is larger than `HOST_FILES_SETTINGS_BYTES_MAX` or cannot be parsed counts as a choice for its tool. So do more than `HOST_FILES_PROJECT_FILES_MAX` files, a list of tracked files that cannot be had, and a look that takes longer than `HOST_FILES_LOOK_TIMEOUT_MS`. In these cases stderr has one line with the tool and the reason.
 > - `git`, `jj` and `uv` are started in `/`, and none from a relative directory of `PATH` or from inside a mounted Space. A version manager in their place takes its choice, and even the path of a program, from a file in the current directory.
 >
-> **Variables of the caller.** One that is set stays as it is, and `exec` then sets nothing for this tool:
+> **Variables of the caller.** One that is set stays as it is, and `exec` then sets nothing for this tool. The same goes for one that the Space sets with its [credentials](04-mesh-and-credentials.md#space-attached-credentials-and-identities):
 >
 > | Tool | Variables |
 > |---|---|
-> | pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE`, `_ENABLE_GLOBAL_VIRTUAL_STORE`, `_GLOBAL_VIRTUAL_STORE_DIR`, `_VIRTUAL_STORE_DIR` and `_STORE_DIR`, in upper or lower case |
+> | pnpm | `PNPM_CONFIG_VIRTUAL_STORE_TYPE`, `_ENABLE_GLOBAL_VIRTUAL_STORE`, `_GLOBAL_VIRTUAL_STORE_DIR`, `_VIRTUAL_STORE_DIR`, `_STORE_DIR` and `_CACHE_DIR`, in upper or lower case |
 > | uv | `UV_PREVIEW`, `UV_NO_PREVIEW`, `UV_PREVIEW_FEATURES`, `UV_CACHE_DIR`, `UV_CONFIG_FILE` |
 > | Cargo | `CARGO_BUILD_BUILD_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_TARGET_DIR` |
 >
@@ -126,12 +126,12 @@ Links in the quoted text resolve from the page that it goes to.
 >
 > **uv.** The file has `preview-features = ["centralized-project-envs"]` and `cache-dir`. uv reads it as the configuration of the system, which ranks below that of the user, of the project, of variables and of options. So a choice of preview features wins whenever it is made: if the user or a project has `preview-features` or `preview = false`, that counts alone and unchanged. The environment is then a directory in the mount again, unless the list names `centralized-project-envs` too.
 >
-> - `XDG_CONFIG_DIRS` keeps its value, or gets `/etc/xdg` first if it was unset or empty, so other programs find what they found before.
+> - `XDG_CONFIG_DIRS` keeps its entries, or gets `/etc/xdg` first if it had none, so other programs find what they found before. Empty entries are left out, because uv 0.11.25 reads nothing after one.
 > - uv reads only the first system configuration that it finds. If the host has one, in a directory of `XDG_CONFIG_DIRS` or at `/etc/uv/uv.toml`, `exec` leaves uv alone.
 > - uv before 0.11.22 ends with an error at a file that has `preview-features`, for every command that reads settings, and up to 0.11.24 it warns each time. So `exec` runs `uv --version` for each `uv` in the directories of `PATH`, because a login shell can change their order. It leaves uv alone if there is none, or if one is older than 0.11.25 or gives no version. It starts none from a relative directory of `PATH` or from inside a mounted Space, where another host can have put it, and leaves uv alone if there is one.
 > - A `uv` that `exec` cannot see can still be too old, such as one that a project installs into its own `.venv`. It fails with ``Failed to parse: `…/config/uv/uv.toml` ``. `--no-host-files`, or `UV_NO_CONFIG=1` for this one command, helps.
 >
-> **pnpm.** A `.npmrc` and the field `pnpm` in `package.json` are no choice, because pnpm 11 and later do not read these settings there. A hook `updateConfig` of the project wins over the variables by itself. `nodeLinker: hoisted` makes no links, so `node_modules/` is then in the mount as before. The variable `CI` changes nothing.
+> **pnpm.** Its cache goes with its store, because `pnpm dlx` keeps links from the first into the second for a day: without that, pnpm 11 ended with an error after an unmount, also outside `exec`. A `.npmrc` and the field `pnpm` in `package.json` are no choice, because pnpm 11 and later do not read these settings there. A hook `updateConfig` of the project wins over the variables by itself. `nodeLinker: hoisted` makes no links, so `node_modules/` is then in the mount as before. The variable `CI` changes nothing.
 >
 > **Cargo.** Only the build directory moves. Finished programs, libraries and documentation stay in `target/`, where scripts look for them. A project or user with a `target-dir` of their own has decided where build files go, so `exec` does not move part of them elsewhere.
 >
@@ -177,7 +177,8 @@ Links in the quoted text resolve from the page that it goes to.
 > | pnpm | Bundlers, watchers and development servers that do not follow links, or serve only files below the project | Allow `KLEYA_HOST_DIR` in the tool, or `virtualStoreType: project` |
 > | pnpm, uv | A container that mounts only the workspace finds dead links | Install inside the container, or mount `KLEYA_HOST_DIR` at the same path |
 > | uv | A `uv` before 0.11.22 that `exec` has not found, see [above](#settings-of-the-tools), refuses every command | `--no-host-files`, or a newer version |
-> | uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
+> | pnpm | A program that `pnpm add -g` has installed under `exec` stops working at the unmount, because it is a link into the store | `--no-host-files` for this command, or install it outside `exec` |
+> | uv | `--active` and `UV_PROJECT_ENVIRONMENT` name an environment themselves, and uv puts it there. With `--no-cache`, `UV_NO_CACHE` or `no-cache` it is in the mount | Name a path below `KLEYA_HOST_DIR` |
 > | Cargo | Scripts that read `target/*/deps`, `target/*/build` or `OUT_DIR` by path, and tests that look for a program beside their own | `CARGO_BIN_EXE_<name>`, or `build-dir = "target"` |
 >
 > **What stays slow.** npm and pip can only write into the project. A project can change to pnpm or uv, install in a copy on the local disk, or make its environment with `python -m venv "$KLEYA_HOST_DIR/venv"`. Kleya does not put a link in the place of `node_modules/` or `.venv`: npm replaces it by a directory, and `python -m venv` refuses it.
@@ -539,6 +540,8 @@ Tried on 2026-12-26 on one Node (16 Graviton cores, Amazon Linux 2023), with a p
 | uv: what turns it off? | `--no-preview`, `--no-cache`, `UV_NO_CONFIG`, `UV_CONFIG_FILE`, and `preview-features` or `preview = false` of the project. `UV_PREVIEW=0` and `UV_NO_PREVIEW=1` do not |
 | uv: `cache-dir` or `UV_CACHE_DIR` elsewhere | The environment is made there |
 | An environment or `node_modules/` that is in the mount already | uv 0.11.25 and 0.14.0 delete a `.venv` with `pyvenv.cfg` and do not say so, and leave another directory with a warning. pnpm 11.29.1 and 12.31.0 warn and delete, 12.0.0 deletes without a word, and 11.23.0 ends with an error if there is no terminal. `pnpm run` does the same from 11.29.1 on |
+| `pnpm dlx` and `pnpm add -g` | With only the store outside, `pnpm dlx` of 11.23 and 11.29 failed for a day after the store was deleted, also without the variables. With `PNPM_CONFIG_CACHE_DIR` beside the store it works in 11.23.0, 11.29.1, 12.0.0 and 12.31.0. A program from `pnpm add -g` is a link into the store and fails after the deletion in all four |
+| When does uv keep a `.venv`? | In 0.11.25 and 0.14.0: without `pyproject.toml`, with `managed = false`, `no-cache` or `UV_NO_CACHE=1`. Settings come from the nearest directory with a `uv.toml` or `[tool.uv]` alone, and overrule those of the user one by one. `UV_NO_CONFIG=0` is the same as unset. uv ignores a file with both `preview` and `preview-features` |
 | Dead links | `uv sync` and `uv run` replace them. `pnpm install` does in 11.28 and 11.29 and from 12.7 on. In 11.23 to 11.27 and 12.0 to 12.6 it says `Already up to date`, and an install after `rm -rf node_modules` works. In the mount, uv made links and replaced a dead one and a file with a path |
 | A link as `node_modules/` or `.venv` | `npm install` and `npm ci` replace it by a directory. `python3 -m venv` fails, also with `--clear` |
 

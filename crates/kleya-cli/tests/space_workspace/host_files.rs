@@ -22,9 +22,13 @@ fn root(host: &Host) -> PathBuf {
 /// Run `script` with host files, and a `uv` in `PATH` that says it is `version`.
 async fn exec(host: &Host, version: &str, options: &[&str], script: &str) -> Out {
     let bin = host.home.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    fs::write(bin.join("uv"), format!("#!/bin/sh\necho uv {version}\n")).unwrap();
-    fs::set_permissions(bin.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+    let text = format!("#!/bin/sh\necho uv {version}\n");
+    // Another program can be starting it.
+    if fs::read_to_string(bin.join("uv")).ok().as_ref() != Some(&text) {
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("uv"), text).unwrap();
+        fs::set_permissions(bin.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let path = std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap();
     let mut command = host.exec_with(options, script);
     // The host can have settings for uv of its own.
@@ -134,6 +138,24 @@ async fn git_does_not_show_the_link_that_uv_makes() {
          echo .venv/ > .gitignore; echo > shown; git status --porcelain";
     let out = exec(&host, "0.14.0", &[], script).await;
     assert_eq!(out.stdout, "?? .gitignore\n?? shown\n", "{out:?}");
+    host.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_programs_that_start_at_once_get_the_same_directory() {
+    if !can_mount() {
+        return;
+    }
+    let host = Host::start(Some(author())).await;
+    // Makes the `uv` that both find.
+    exec(&host, "0.14.0", &["--no-host-files"], "true").await;
+    let start = || exec(&host, "0.14.0", &[], PRINT);
+    let (one, other) = tokio::join!(start(), start());
+    assert_eq!((one.code, other.code), (Some(0), Some(0)));
+    assert!(one.stdout.contains("KLEYA_HOST_DIR="), "{one:?}");
+    assert_eq!(one.stdout, other.stdout);
+    let told = |out: &Out| out.stderr.matches("which is not encrypted").count();
+    assert_eq!(told(&one) + told(&other), 1, "{one:?} {other:?}");
     host.end().await;
 }
 

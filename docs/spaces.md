@@ -647,7 +647,8 @@ What you should know:
 - **They are not encrypted,** unlike the files in the mount. Other users of the host cannot read them, but whoever gets the disk can.
 - **They are deleted** when the Space is unmounted or its access ends, and when another host takes the workspace. Install again after the next mount. If the links are left and lead nowhere, `kleya space exec` says so. Delete `node_modules/` before you repeat `pnpm install`, because some versions answer `Already up to date` and repair nothing.
 - **Your own settings win.** If the project, your own configuration or a variable says where packages go, `kleya space exec` leaves that tool alone. If it cannot tell, it does so too and says why.
-- **A directory that you have already is replaced.** The next install deletes a `node_modules/` or `.venv` that is in the mount, with everything that you have put into it. `kleya space exec` names it before it starts the program, and deletes nothing itself.
+- **A directory that you have already is replaced.** The next install deletes a `node_modules/` or `.venv` that is in the mount, with everything that you have put into it. `kleya space exec` names it before it starts the program, if it is in the directory where you start, in one above it, or beside a lock file or settings file that the project tracks. It deletes nothing itself.
+- **Install global programs outside `kleya space exec`,** or with `--no-host-files`. What `pnpm add -g` installs inside is a link to these packages and stops working at the unmount.
 - **Start pnpm and uv through `kleya space exec`,** also from an editor. Elsewhere they do not know the place and install into the mount again.
 
 To keep packages in the mount:

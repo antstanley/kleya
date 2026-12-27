@@ -265,6 +265,7 @@ If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many 
 pnpm and uv keep packages [outside the mount](spaces.md#packages-of-pnpm-and-uv) in `kleya space exec`, and the workspace has links to them.
 
 - **After an unmount, a crash or `scratch clean --host-files`** the packages are gone and the links are left. Run `uv sync`. For pnpm delete `node_modules/` and run `pnpm install`: 11.23 to 11.27 and 12.0 to 12.6 otherwise answer `Already up to date` and repair nothing.
+- **A program from `pnpm add -g`** that was installed in `kleya space exec` has lost its packages at the unmount. Install it again outside, or with `--no-host-files`.
 - **A package imports what it does not declare.** Add the dependency with `packageExtensions` in `pnpm-workspace.yaml`.
 - **A bundler, a development server or a container** does not follow the links, or may not read files outside the project. Allow it the directory in `KLEYA_HOST_DIR`, or set `virtualStoreType: project` in `pnpm-workspace.yaml`.
 
