@@ -2,13 +2,15 @@
 
 #![allow(clippy::doc_markdown)]
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    ArgMatches, Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum,
+};
 use kleya_core::{remote::MemorySize, Error};
 use node_core::NODE_DISK_GIB_MAX;
 use space_core::model::{
     IrohEndpointId, LeaseMark, NamedRootMark, QuarantineName, RemovedMember, SiteLabel,
 };
-use std::{path::PathBuf, str::FromStr};
+use std::{ffi::OsString, path::PathBuf, str::FromStr};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// A value of `kleya space recover --mark`.
@@ -95,6 +97,26 @@ pub struct Cli {
         default_value_t = LogFormat::Text
     )]
     pub log_format: LogFormat,
+}
+
+/// Whether a command has `--yes` and was called without it.
+fn lacks_yes(matches: &ArgMatches) -> bool {
+    let mut command = matches;
+    while let Some((_, subcommand)) = command.subcommand() {
+        command = subcommand;
+    }
+    matches!(command.try_get_one::<bool>("yes"), Ok(Some(false)))
+}
+
+impl Cli {
+    /// Parse a command line, and tell whether its command [lacks `--yes`](lacks_yes).
+    pub fn parse_line(arguments: Vec<OsString>) -> clap::error::Result<(Self, bool)> {
+        let mut matches = Self::command().try_get_matches_from(arguments)?;
+        let lacks_yes = lacks_yes(&matches);
+        let cli = Self::from_arg_matches_mut(&mut matches);
+        let cli = cli.map_err(|err| err.format(&mut Self::command()))?;
+        Ok((cli, lacks_yes))
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]

@@ -323,8 +323,8 @@ async fn listings_of_the_repository_have_no_attribute_files() {
 async fn an_attribute_file_is_no_artifact() {
     let dir = tempfile::tempdir().unwrap();
     let at = Mount::new(dir.path());
-    let listed = || {
-        let page = at.0.list_artifacts(None).unwrap();
+    let listed = || async {
+        let page = at.0.list_artifacts(None).await.unwrap();
         let entries = page.artifacts.into_iter();
         let entries = entries.map(|entry| (entry.key, entry.published));
         entries.collect::<Vec<_>>()
@@ -333,7 +333,7 @@ async fn an_attribute_file_is_no_artifact() {
     at.put("artifacts/._x.new", &attributes()).await;
     at.rename("artifacts/x.new", "artifacts/x");
     at.rename("artifacts/._x.new", "artifacts/._x");
-    assert_eq!(listed(), [("x".to_owned(), true)]);
+    assert_eq!(listed().await, [("x".to_owned(), true)]);
     // A published file never changes, but its attributes do.
     at.write("artifacts/._x", 100, b"more").await;
     let sealed = at.0.write(at.ino("artifacts/x"), 0, b"other").await;
@@ -341,7 +341,7 @@ async fn an_attribute_file_is_no_artifact() {
     at.put("artifacts/new", b"mine").await;
     at.rename("artifacts/new", "artifacts/._mine");
     let mine = ("._mine".to_owned(), true);
-    assert_eq!(listed(), [mine, ("x".to_owned(), true)]);
+    assert_eq!(listed().await, [mine, ("x".to_owned(), true)]);
 }
 
 /// Older versions have stored attribute files. One whose content is not here is a file of the

@@ -8,7 +8,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::FILE_BYTES_MAX,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Who waits for a pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +59,12 @@ pub struct Comparison {
     pub problems: Vec<CopyProblem>,
     /// Inode numbers of files that exist and cannot be stored.
     pub(super) unstorable: BTreeSet<u64>,
-    /// Whether one of them is among the objects of Git. It can be a pack that has replaced others.
+    /// Files in places of which the store takes nothing, by inode number. If one was moved there,
+    /// the store keeps its former name. Programs such as `jj` make many of them, so one that only
+    /// has the number of a file that is gone must not count.
+    pub(super) elsewhere: BTreeMap<u64, DiskState>,
+    /// Whether an unstorable file is among the objects of Git. It can be a pack that has replaced
+    /// others.
     pub(super) lacks_object: bool,
     /// Inode numbers of everything in the listing.
     seen: BTreeSet<u64>,
@@ -82,6 +87,29 @@ impl Comparison {
     #[must_use]
     pub fn has_seen(&self, ino: u64) -> bool {
         self.seen.contains(&ino)
+    }
+
+    /// Add a file that exists and turned out not to be storable, for example because it could not
+    /// be opened. The store keeps what it has under its former name.
+    pub fn keep(&mut self, rules: TreeRules<'_>, change: &Change, reason: CopyProblemReason) {
+        self.add_unstorable(&change.path, reason, Some(change.state.ino));
+        self.seen.insert(change.state.ino);
+        self.lacks_object |= rules.part(&change.path) == Part::Object;
+    }
+
+    /// Note files that are left out of the listing because the store takes nothing where they are.
+    /// One of them may have been moved there, and then the store keeps its former name.
+    pub fn keep_elsewhere(&mut self, files: impl IntoIterator<Item = Found>) {
+        for found in files {
+            self.add_elsewhere(&found);
+            self.seen.extend(found.ino());
+        }
+    }
+
+    /// Whether an object of Git exists and cannot be stored. A ref may need it.
+    #[must_use]
+    pub const fn lacks_object(&self) -> bool {
+        self.lacks_object
     }
 }
 
@@ -134,7 +162,16 @@ pub fn compare(
     for (path, entry) in found {
         let part = rules.part(path);
         let state = match (part, look(entry)) {
-            (Part::GitState | Part::Daemon, _) => continue,
+            (Part::Daemon, _) => {
+                result.add_elsewhere(entry);
+                continue;
+            }
+            // What programs move there is perhaps not stored in this pass.
+            (Part::GitState, Look::Kept(..)) => {
+                result.unstorable.extend(entry.ino());
+                continue;
+            }
+            (Part::GitState, _) => continue,
             (Part::Skipped, _) => {
                 if is_no_lock(rules, path, entry) {
                     result.add_unstorable(path, CopyProblemReason::UnsupportedName, entry.ino());
@@ -147,7 +184,7 @@ pub fn compare(
                 if above.is_none_or(|dir| !matches!(rules.part(dir), Part::Foreign(_))) {
                     result.add_problem(path, reason);
                 }
-                result.unstorable.extend(entry.ino());
+                result.add_elsewhere(entry);
                 continue;
             }
             (_, Look::Kept(reason, ino)) => {
@@ -177,8 +214,7 @@ pub fn compare(
     }
     result.gone = gone(rules, noted, found);
     result.seen = found.values().filter_map(Found::ino).collect();
-    let mut names = result.changed.iter();
-    result.is_file_missing = names.any(|change| {
+    result.is_file_missing = result.changed.iter().any(|change| {
         let noted = noted.get(&change.path);
         noted.is_some_and(|noted| !result.seen.contains(&noted.state.ino))
     });
@@ -231,6 +267,13 @@ fn waits_for_git(rules: TreeRules<'_>, noted: &NotedFiles, path: &str) -> bool {
 }
 
 impl Comparison {
+    fn add_elsewhere(&mut self, found: &Found) {
+        match found {
+            Found::Seen(state) => drop(self.elsewhere.insert(state.ino, *state)),
+            Found::Hidden { ino, .. } => self.unstorable.extend(*ino),
+        }
+    }
+
     fn add_unstorable(&mut self, path: &str, reason: CopyProblemReason, ino: Option<u64>) {
         self.add_problem(path, reason);
         self.unstorable.extend(ino);
