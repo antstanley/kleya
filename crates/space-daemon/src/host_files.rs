@@ -38,6 +38,8 @@ mod tree;
 
 use place::SpaceDir;
 
+/// Where the directories of all Spaces are in the one for caches.
+pub(crate) const BELOW_CACHES: &str = "kleya/workspaces";
 /// Begin of the name of a directory that is being deleted. No workspace can have such a name.
 const DELETED: &str = ".deleted-";
 const RANDOM_BYTES: usize = 8;
@@ -345,7 +347,7 @@ impl HostFiles {
     fn not_deleted(&self, space: SpaceId, err: &io::Error) -> Option<Left> {
         let home = self.cache_home.as_ref()?;
         Some(Left {
-            dir: home.join("kleya/workspaces").join(space.to_hex()),
+            dir: home.join(BELOW_CACHES).join(space.to_hex()),
             names: BTreeSet::new(),
             why: err.to_string(),
             is_in_use: err.kind() == io::ErrorKind::WouldBlock,

@@ -16,7 +16,7 @@ Compute provisioning for Nodes is implemented by out-of-process Tier 2 plugin bi
 |---|---|---|
 | `describe-provider` | Returns `NodeProviderInfo` (`provider`, `protocol`, `version`, `node_kinds`, `enrollment_modes`) | `provider-info` |
 | `enrollment-preflight` | Verifies cloud prerequisites for `--enrollment secret` and returns pinned `delivery_key` + verified `scope` | `preflight` |
-| `launch` | Validates `NodeLaunchSpec` + opaque `provider_config` (from `[providers.<name>]`), submits creation (or returns dry-run plan), returns `ProviderNode` | `launched` |
+| `launch` | Validates `NodeLaunchSpec` + opaque `provider_config` (from `[providers.<name>]`), with the binaries of [the release](../../cli/specs/02-capability-lifecycle.md#first-boot-digests) in `release_artifacts`, submits creation (or returns dry-run plan), returns `ProviderNode` | `launched` |
 | `wait-running` | Polls `ProviderNodeId` until `ProviderNodeState == "running"` within `timeout_seconds` | `node` |
 | `list` | Lists Kleya-managed `ProviderNode` records in the resolved scope | `nodes` |
 | `describe` | Fetches one `ProviderNode` by `ProviderNodeId` | `node` |
@@ -28,6 +28,8 @@ Compute provisioning for Nodes is implemented by out-of-process Tier 2 plugin bi
 On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, then closes stdin and terminates the child. If that interrupts a launch that is not a dry run, or a termination, stderr says that it may have happened all the same and how to look for it.
 
 `kleya` escapes every string it prints from a plugin reply. Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines: a line feed in one is shown as `\n`. A plugin's stderr goes directly to the operator's terminal, so the plugin must escape control characters there itself. `kleya-node-aws` does so with `EscapedWriter`. A reply that is not valid is a protocol failure, `Io` (74).
+
+A plugin answers a line that it cannot read with `config-invalid` and `id` 0. A plugin of another release than `kleya` does so if it does not know a field or misses one: `launch` always has `release_artifacts`, so plugins from before that field refuse it, and nothing is started. `kleya` then says that the plugin is probably of another version, and names `kleya node provider update <provider>`.
 
 ---
 

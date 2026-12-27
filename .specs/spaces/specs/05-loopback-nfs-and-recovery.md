@@ -216,7 +216,7 @@ Only a program that holds `<state_dir>/<space>/lock` writes the file: into a new
 | 7 | `takeover` is recorded | Any other | Removes it from the record, and its marker if the place can be reached. The table is read again | The same |
 | 8 | `current` is there | Agrees | Goes on. The attach creates a store that does not exist | Nothing to do |
 | 9 | `current` has a store | Names a place that has a store too, without a marker or with the marker of `current` | Fails: two stores | The same |
-| 10 | `current` has a store | Names any other place, also one that is not there or not suitable, or has only [files of an earlier version](#a-store-of-an-earlier-version) | Answers `differs` with both places and changes nothing. The mount stops | Moves the store, or fails if the place is not there or fails a [check](#place-of-the-local-store) |
+| 10 | `current` has a store | Names any other place, also one that is not there or not suitable, or has only [files of an earlier version](#a-store-of-an-earlier-version) | Answers `differs` with both places and changes nothing. The mount stops, unless the Space is mounted and only its grant is renewed | Moves the store, or fails if the place is not there or fails a [check](#place-of-the-local-store) |
 | 11 | `current` has no store | Names a place with a store or files of an earlier version | Takes it over | The same |
 | 12 | `current` has no store | Names a place that is not there, fails a check, or has a marker | Fails and names it. Nothing is created | The same |
 | 13 | `current` has no store | Names a place that is empty or does not exist, in a `<dir>` that is there | Makes it `current`, and deletes the marker of the old place and its directory | The same |
@@ -227,7 +227,7 @@ If row 2 finds `current` at the path of a recorded `leftover` or `takeover`, two
 
 While a store is open, because the Space is mounted or suspended, only rows 1, 3, 8 and 10 apply, and `MoveStore` is refused instead of moving. An attach that comes without a setting goes by rows 1, 3, 4 and 5. It finishes a recorded `takeover` before it creates a store, because the old store would be hidden otherwise, and fails if it cannot. Then it uses `current`.
 
-A setting that was removed names the default place, and is a difference like any other. A mounted Space is no exception: a second `mount`, for example to renew the grant, stops too, and the present mount goes on under its old grant.
+A setting that was removed names the default place, and is a difference like any other. A second `mount` of a mounted Space, which only renews the grant, goes on: `kleya` prints both places and how to move the store, and the store that is open stays in use. If it stopped, the grant would end and unmount the Space while programs use it. Every mount that opens a store stops, also that of a suspended Space. So `kleya` asks again, after `enroll-info` and right before `attach-grant`, whether the Space is still mounted, and exits `2` with nothing changed if it is not. If the Space is unmounted or its grant ends after that, the daemon refuses the request, because the key that it was sealed for is gone.
 
 **A chosen place** is a directory with mode `0700`. It holds `store/` and `place.json` ([`StorePlaceMarker`](canonical-types.schema.json)) with a random `place_id`, which `store-location.json` has too. The marker stays when a clean unmount deletes the store. It is written as `place.json.tmp` and renamed. A directory with that file alone counts as empty, because a crash can leave it. So a place without a store is told apart from a disk that is not there, and from the place that another host has chosen on the same disk:
 
@@ -269,6 +269,7 @@ A default place that is the `leftover` is no exception from the first row, unles
 | `<dir>/<space>/` does not exist or is empty, except for a [disk under another path](#moving-the-local-store) and for what an [earlier version](#a-store-of-an-earlier-version) has left | Whatever is there belongs to somebody else, also the place of another host on the same disk |
 | The file system is APFS on macOS, and ext4 or XFS on Linux | The store relies on `fsync`, atomic renames, modes and names that survive a power failure. FAT, exFAT, ext2, network file systems, FUSE, overlays and `tmpfs` lack one of these. The mount of a Space is NFS, so a place inside any mounted Space is refused by the same rule |
 | `<dir>` is not below `<state_dir>`, and not in a place that has a marker | It would collide with the directories of Spaces, or be deleted with the store of another one |
+| `<dir>` is not a directory `kleya/workspaces/<SpaceId>/`, below whatever directory for caches, nor in one | These are [host files](09-host-files.md#directory). The daemon of that Space deletes them with everything in them, and knows no store but its own |
 | What an earlier version has left in `store/` without a `store.json` has only names that a store has | The next attach deletes such remains, and a directory of that name can have files of somebody else |
 
 The default place is not checked in this way, and goes on working on every file system on which it works today.

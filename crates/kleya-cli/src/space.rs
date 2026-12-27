@@ -596,7 +596,10 @@ async fn run_space_creds(
 /// Where a Space is attached.
 #[derive(Clone, Copy)]
 enum AttachHost<'a> {
-    Local,
+    Local {
+        /// The Space is mounted, and must not be opened anew if it is not any more.
+        only_renews: bool,
+    },
     Node(&'a HostBinding),
 }
 
@@ -658,7 +661,7 @@ async fn attach_space(
     let mut has_warned = false;
     for _ in 0..ACCESS_ATTEMPTS_MAX {
         let enrolled = match host {
-            AttachHost::Local => enroll_local_space(cfg, name.as_str(), cancel).await?,
+            AttachHost::Local { .. } => enroll_local_space(cfg, name.as_str(), cancel).await?,
             AttachHost::Node(binding) => {
                 let request = SpaceIpcRequest::EnrollInfo {
                     ipc_version: IPC_VERSION_V1,
@@ -667,11 +670,11 @@ async fn attach_space(
             }
         };
         let paired = match host {
-            AttachHost::Local => None,
+            AttachHost::Local { .. } => None,
             AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
         };
         check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
-        if matches!(host, AttachHost::Local) {
+        if matches!(host, AttachHost::Local { .. }) {
             check_can_mount_here(&name, &enrolled)?;
         }
         let (grant, request) = build_attach_grant_request(owner, &current, enrolled, options)?;
@@ -682,12 +685,7 @@ async fn attach_space(
             ));
             has_warned = true;
         }
-        let reply = match host {
-            AttachHost::Local => send_local_space_ipc(name.as_str(), &request).await?,
-            AttachHost::Node(binding) => {
-                send_remote_space_ipc(cfg, binding, name.as_str(), &request, cancel).await?
-            }
-        };
+        let reply = deliver(cfg, host, &name, &request, cancel).await?;
         let refused = matches!(
             reply,
             SpaceIpcResponse::Error {
@@ -709,6 +707,29 @@ async fn attach_space(
     Err(overtaken())
 }
 
+/// Send an `attach-grant` to the daemon that was just enrolled.
+async fn deliver(
+    cfg: &ParsedConfig,
+    host: AttachHost<'_>,
+    space: &SpaceName,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    match host {
+        AttachHost::Local { only_renews } => {
+            if only_renews {
+                // After the enrollment: a daemon replaces its key when its grant ends, so it
+                // refuses this request if the Space is unmounted or suspended from here on.
+                place::check_still_mounted(space).await?;
+            }
+            send_local_space_ipc(space.as_str(), request).await
+        }
+        AttachHost::Node(binding) => {
+            send_remote_space_ipc(cfg, binding, space.as_str(), request, cancel).await
+        }
+    }
+}
+
 /// Send one frame to the `kleyad` of a Node, and return its answer.
 async fn ask_node(
     cfg: &ParsedConfig,
@@ -716,11 +737,14 @@ async fn ask_node(
     frame: CoreFrame,
     cancel: &CancellationToken,
 ) -> Result<CoreFrame> {
-    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    let ask = async {
+        let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+        bus.remote_core(binding.clone(), frame).await
+    };
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::UserAborted),
-        reply = bus.remote_core(binding.clone(), frame) => reply,
+        reply = ask => reply,
     }
 }
 
@@ -1628,7 +1652,12 @@ mod tests {
             host_files: None,
         };
         ensure_private_dir(&spaces_dir)?;
-        init::create_in(&spaces_dir, &space_cfg, &root.to_key_envelope(&master))?;
+        init::create_in(
+            &spaces_dir,
+            &space_cfg,
+            &root.to_key_envelope(&master),
+            None,
+        )?;
         assert_eq!(load_space_config_in(&spaces_dir, "demo")?, space_cfg);
 
         // Simulate remote kleya-spaced EnrollInfo.

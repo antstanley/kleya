@@ -137,6 +137,7 @@ fn a_daemon_of_an_earlier_version_does_not_say_which_quarantines_there_are() {
         lost_writes: None,
         store_dir: None,
         quarantines,
+        manifest_missing: false,
     };
     let quarantine = || Some(vec![UnpublishedArea::Repo, UnpublishedArea::Quarantine]);
     let lines = Unrestored::of(&status(quarantine(), None)).unwrap();

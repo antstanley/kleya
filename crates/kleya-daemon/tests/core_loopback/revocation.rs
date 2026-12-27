@@ -66,11 +66,11 @@ impl Daemon {
         Ok(())
     }
 
-    fn stored(&self, binding: &HostBinding) -> Result<Option<HostBinding>> {
+    pub(super) fn stored(&self, binding: &HostBinding) -> Result<Option<HostBinding>> {
         load_host_binding(&self.handler.binding_path(binding))
     }
 
-    fn write_record(&self, binding: &HostBinding) -> Result<PathBuf> {
+    pub(super) fn write_record(&self, binding: &HostBinding) -> Result<PathBuf> {
         let path = self.handler.binding_path(binding);
         kleya_net::storage::private_dir(path.parent().unwrap())?;
         save_host_binding(binding, &path)?;
