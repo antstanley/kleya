@@ -1,7 +1,11 @@
 //! What an interrupt (SIGINT) does to a command that works with a Node.
 
 use kleya_core::{Error, Result};
-use std::future::Future;
+use std::{future::Future, io};
+use tokio::{
+    signal::unix::{signal, SignalKind},
+    sync::oneshot,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Run `work`, which talks to `node`, to its end or until the user interrupts it.
@@ -30,6 +34,45 @@ pub(crate) async fn wait_or_cancel<T>(
 /// Let an interrupt be noticed. The runtime of `kleya` has one thread.
 pub(crate) async fn give_way() {
     tokio::task::yield_now().await;
+}
+
+/// Run `work` until it ends or the user interrupts, which is [`Error::UserAborted`].
+///
+/// For work on a runtime of its own, while the one thread of the runtime of `kleya` is blocked and
+/// nobody can cancel its token.
+pub(crate) async fn until_interrupt<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        biased;
+        done = work => done,
+        _ = interrupt.recv() => Err(Error::UserAborted),
+    }
+}
+
+/// Wait for a call that nothing can cancel, such as for a lock or for a question of the operating
+/// system. An interrupt ends the wait, and the call ends with the process.
+///
+/// So `call` may not change anything that must not stop half way.
+pub(crate) fn block_until_interrupt<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let failed = || Error::Io(io::Error::other("a blocking call has failed"));
+    let (sender, done) = oneshot::channel();
+    // Not a task of a runtime, which would wait for it before it ends.
+    std::thread::spawn(move || {
+        let _ = sender.send(call());
+    });
+    let waiting = async { done.await.unwrap_or_else(|_| Err(failed())) };
+    // This thread can belong to a runtime already, and then cannot run another.
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(until_interrupt(waiting))
+        });
+        waiter.join().unwrap_or_else(|_| Err(failed()))
+    })
 }
 
 /// The error of a command about `node` that ended with `error`: a wait that the user interrupted

@@ -4,7 +4,7 @@ use crate::{
     host::{ended, files_with, Host, Log},
     nfs_client::kernel::can_mount,
 };
-use space_core::model::AuthorIdentity;
+use space_core::model::{AuthorIdentity, SpaceIpcResponse};
 use std::time::{Duration, Instant};
 
 /// For how long the kernel may show the list of signers as it was: `acregmax`, and some time for
@@ -28,25 +28,34 @@ async fn the_author_comes_from_the_preset_then_from_the_space() {
         ("GIT_COMMITTER_NAME", "A B"),
         ("GIT_AUTHOR_EMAIL", "a@b.c"),
         ("GIT_COMMITTER_EMAIL", "a@b.c"),
-        // Not one of the four, and could make Git run something.
-        ("GIT_SSH_COMMAND", "false"),
     ];
     let mut generation = 0;
     for (synced, expected) in [
         (&preset[..0], "Agent agent-1 <agent-1@example.com>"),
         (&preset[..2], "A B <agent-1@example.com>"),
         (&preset[2..4], "Agent agent-1 <a@b.c>"),
-        (&preset, "A B <a@b.c>"),
+        (&preset[..], "A B <a@b.c>"),
     ] {
         generation += 1;
         host.sync(generation, synced).await;
-        let script = format!("{PRINT}\ntest -z \"${{GIT_SSH_COMMAND+set}}\"");
-        let out = host.exec(&script).await;
+        let out = host.exec(PRINT).await;
         assert_eq!(out.code, Some(0), "{out:?}");
         let lines: Vec<&str> = out.stdout.lines().collect();
         assert_eq!(lines, [expected; 3], "{out:?}");
         assert_eq!(out.stderr, "");
     }
+
+    // Not one of the four, and could make Git run something. The packet before it stays.
+    let bad = [("GIT_AUTHOR_NAME", "C D"), ("GIT_SSH_COMMAND", "false")];
+    let refused = host.try_sync(generation + 1, &bad).await;
+    assert!(
+        matches!(refused, SpaceIpcResponse::Error { .. }),
+        "{refused:?}"
+    );
+    let script = format!("{PRINT}\ntest -z \"${{GIT_SSH_COMMAND+set}}\"");
+    let out = host.exec(&script).await;
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert_eq!(out.stdout.lines().next(), Some("A B <a@b.c>"));
     host.end().await;
 }
 
