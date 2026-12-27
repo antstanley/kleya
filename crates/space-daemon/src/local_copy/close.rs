@@ -18,6 +18,8 @@ use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
 /// Directories of a copy that has no `copy-id`.
 const SHELL_DIRS: [&str; 2] = [OWN_DIR, "ws"];
 const OWNER_ALL: u32 = 0o700;
+/// Files that a daemon can leave beside the `copy-id` if it is killed.
+const OWN_FILES: [&str; 2] = ["clock", "signers"];
 /// Directories that are empty once all trees have ended, the inner ones first.
 const EMPTY_DIRS: [&str; 4] = [".kleya/ended/ws", ".kleya/ended", QUARANTINE_PATH, "ws"];
 
@@ -132,9 +134,11 @@ pub fn discard(disk: &Disk, path: &Path) -> Result<()> {
 
 /// Delete the `copy-id`, and the directories that are then empty.
 fn delete_shell(disk: &Disk, path: &Path) -> Result<()> {
-    match disk.delete_file(&format!("{OWN_DIR}/clock")) {
-        Err(err) if !is_replaced(&err) => return Err(fail(OWN_DIR, &err)),
-        _ => {}
+    for file in OWN_FILES {
+        match disk.delete_file(&format!("{OWN_DIR}/{file}")) {
+            Err(err) if !is_replaced(&err) => return Err(fail(OWN_DIR, &err)),
+            _ => {}
+        }
     }
     crash_point();
     disk.delete_file(COPY_ID_FILE)

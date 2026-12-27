@@ -13,6 +13,7 @@ use super::{
     },
     place::{new_place, with_open_dir, worktree_path, CLOSED_DIR_MODE},
     record::{boot_id, delete_record, write_record},
+    refs::drop_packed_own_refs,
 };
 use space_core::{
     local_copy::{TreePlaces, TreeState, TreeStep},
@@ -236,6 +237,7 @@ impl Recovery<'_> {
             finish_leaving(self.vfs, &self.disk, &DiskTree::Repository, &noted)?;
         } else {
             keep_leaving(&self.disk)?;
+            drop_packed_own_refs(self.vfs)?;
         }
         Ok(read)
     }
@@ -256,6 +258,7 @@ impl Recovery<'_> {
             // Its worktree goes with the repository.
             end_and_set_aside(self.vfs, &self.disk, tree)?;
         }
+        drop_packed_own_refs(self.vfs)?;
         keep_leaving(&self.disk)
     }
 }
@@ -274,6 +277,7 @@ pub fn recover(
         for (tree, state) in &vfs.disk_trees()? {
             forget_missing(vfs, tree, *state)?;
         }
+        drop_packed_own_refs(vfs)?;
         delete_record(space_dir)?;
         return Ok(None);
     };

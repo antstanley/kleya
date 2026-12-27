@@ -4,6 +4,8 @@
 //! of the daemon, so the turn may be waited for while the state is locked by nobody else, and is
 //! taken before the state. The work itself blocks, and goes on to its end if its caller gives up.
 
+use crate::contributions::{tools::MountUse, Unrestored};
+
 use super::{
     close::{close, discard},
     disk::Disk,
@@ -13,6 +15,7 @@ use super::{
     reading::{process_clock, Clock, Paces},
     record::delete_record,
     recover::place_of,
+    refs::drop_packed_own_refs,
 };
 use space_core::{
     limits::{COPY_ERROR_CHARS_MAX, COPY_PASS_GAP_MIN_SECONDS},
@@ -39,8 +42,11 @@ use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
     time::timeout,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
+use bringing::PutOff;
+
+mod bringing;
 mod left;
 mod taken;
 
@@ -74,6 +80,18 @@ enum Phase {
     Gone,
 }
 
+/// How much of an open copy there is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// If copying in fails now, the copy fails as a whole.
+    #[default]
+    Nothing,
+    /// The same, but Git can read the repository, and passes do.
+    Repository,
+    /// A workspace is there as well, or was.
+    Workspace,
+}
+
 /// What the status says, besides the progress.
 #[derive(Default)]
 struct Shown {
@@ -83,8 +101,10 @@ struct Shown {
     /// Those that could not be, and why the last of them could not.
     failed: BTreeSet<WorkspaceName>,
     why_failed: Option<String>,
-    /// Whether the repository is there, and with it the first workspace.
-    has_repository: bool,
+    /// Those of them that wait for what their last holders left with them.
+    put_off: BTreeMap<WorkspaceName, PutOff>,
+    /// What programs find there.
+    reach: Reach,
     /// Workspaces that are there.
     placed: BTreeSet<WorkspaceName>,
     last_pass_at: Option<u64>,
@@ -101,16 +121,24 @@ struct Shown {
     is_held: bool,
 }
 
-/// How the copying in of a workspace went.
+/// How the next step of copying in went.
 #[derive(Debug)]
 pub enum Placed {
-    /// It is there.
+    /// The repository is there, and Git can read it. The workspaces follow.
+    Repository,
+    /// The workspace comes with branches and commits that have to be [taken over](Unrestored)
+    /// first, which needs the repository. Nothing was done.
+    Unrestored(WorkspaceName),
+    /// The workspace is there.
     Yes(WorkspaceName),
     /// It is tried again later, because somebody wanted it to stop.
     Later,
     /// It is not there and will not be. So are the others that were waiting for the repository.
     No(BTreeSet<WorkspaceName>),
 }
+
+/// The permission to copy in, which one has at a time.
+type Alone = OwnedMutexGuard<()>;
 
 /// A copy in use.
 pub struct LocalCopy {
@@ -121,8 +149,12 @@ pub struct LocalCopy {
     clock: Clock,
     wall_clock: Arc<dyn WallClock>,
     engine: Arc<AsyncMutex<Engine>>,
-    /// Held while a workspace is copied in. Comes before the turn.
+    /// Held while files are copied in. Comes before the turn.
     placing: Arc<AsyncMutex<()>>,
+    /// Whether the store may have objects of Git that the disk lacks.
+    lacks_objects: AtomicBool,
+    /// Commands that run in the repository. They end before its files are deleted.
+    in_use: Arc<MountUse>,
     progress: Progress,
     shown: Mutex<Shown>,
     /// Ends what is under way.
@@ -152,6 +184,7 @@ impl LocalCopy {
         space_dir: PathBuf,
         vfs: Arc<SpaceVfs>,
         wall_clock: Arc<dyn WallClock>,
+        in_use: Arc<MountUse>,
     ) -> Arc<Self> {
         let clock = process_clock();
         let engine = Engine {
@@ -168,6 +201,8 @@ impl LocalCopy {
             wall_clock,
             engine: Arc::new(AsyncMutex::new(engine)),
             placing: Arc::default(),
+            lacks_objects: AtomicBool::new(true),
+            in_use,
             progress: Progress::default(),
             shown: Mutex::default(),
             stop: Mutex::default(),
@@ -210,7 +245,7 @@ impl LocalCopy {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         let shown = self.shown();
-        shown.phase == Phase::Open && shown.has_repository
+        shown.phase == Phase::Open && shown.reach == Reach::Workspace
     }
 
     /// Whether `workspace` is there.
@@ -243,6 +278,7 @@ impl LocalCopy {
         }
         for workspace in workspaces {
             shown.failed.remove(&workspace);
+            shown.put_off.remove(&workspace);
             if !shown.placed.contains(&workspace) {
                 shown.waiting.insert(workspace);
             }
@@ -263,7 +299,7 @@ impl LocalCopy {
             Phase::Kept => LocalCopyState::Kept,
             Phase::Failed => LocalCopyState::Failed,
             Phase::Gone => return None,
-            Phase::Open if !shown.has_repository => LocalCopyState::Copying,
+            Phase::Open if shown.reach < Reach::Workspace => LocalCopyState::Copying,
             Phase::Open if shown.has_failed_pass => LocalCopyState::Failing,
             Phase::Open => LocalCopyState::Ready,
         };
@@ -275,7 +311,10 @@ impl LocalCopy {
         let unnamed = |of: &CopyProblems| of.count() - of.named().len() as u64;
         let unnamed = unnamed(&shown.problems) + unnamed(&shown.aside);
         let why = shown.why_failed.as_ref().or(shown.last_error.as_ref());
-        let why = why.cloned();
+        let put_off = shown.put_off.iter();
+        let put_off = put_off.filter(|(name, _)| shown.waiting.contains(*name));
+        let put_off = put_off.map(|(_, put_off)| &put_off.why).next();
+        let why = why.or(put_off).cloned();
         let is_copying = !shown.waiting.is_empty();
         let waits_for = is_copying.then(|| self.progress.waits_for()).flatten();
         let read = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
@@ -463,14 +502,14 @@ impl LocalCopy {
     /// Run a pass that nobody waits for, and settle files if that is due. Returns how long to wait
     /// until the next one.
     pub async fn keep_up(self: &Arc<Self>) -> Duration {
-        if !self.is_ready() {
+        if !self.has_repository() {
             return Duration::from_secs(COPY_PASS_GAP_MIN_SECONDS);
         }
         let Ok((mut turn, _)) = self.turn(None).await else {
             return Duration::from_secs(COPY_PASS_GAP_MIN_SECONDS);
         };
         // While this has waited, the copy may have been about to end.
-        if self.shown().is_held || !self.is_ready() {
+        if self.shown().is_held || !self.has_repository() {
             return Duration::from_secs(COPY_PASS_GAP_MIN_SECONDS);
         }
         let clock = Arc::clone(&self.clock);
@@ -538,51 +577,101 @@ impl LocalCopy {
         }
     }
 
-    /// Copy in the next workspace that waits. `None` if there is none.
+    /// Do the next step of copying in. `None` if nothing waits that can be done now.
     pub async fn place_next(self: &Arc<Self>) -> Option<Placed> {
         let alone = Arc::clone(&self.placing).lock_owned().await;
-        let workspace = {
-            let shown = self.shown();
-            let next = shown.waiting.first().cloned();
-            next.filter(|_| shown.phase == Phase::Open && !shown.is_held)?
-        };
+        let workspace = self.next_workspace()?;
+        if !self.has_repository() {
+            let placed = self.place_repository(alone).await;
+            return Some(self.judge(&workspace, placed).await);
+        }
+        let store = self.vfs.store();
+        if matches!(
+            Unrestored::read(store, &workspace),
+            Ok(Some(Unrestored::All))
+        ) {
+            return Some(Placed::Unrestored(workspace));
+        }
         let (name, tasks) = (workspace.clone(), Handle::current());
-        let done = self.beside(move |copy| {
+        let placed = self.beside(move |copy| {
             let _alone = alone;
-            copy.place(&name, &tasks)
+            copy.place(&name, &tasks)?;
+            Ok(Placed::Yes(name))
         });
-        match done.await {
-            Ok(()) => {
-                info!(%workspace, path = %self.record.path.display(), "copied in a workspace");
-                Some(Placed::Yes(workspace))
+        let placed = placed.await;
+        Some(self.judge(&workspace, placed).await)
+    }
+
+    /// The first workspace that waits and is not put off.
+    fn next_workspace(&self) -> Option<WorkspaceName> {
+        let (store, now) = (self.vfs.store(), (self.clock)());
+        let shown = self.shown();
+        if shown.phase != Phase::Open || shown.is_held {
+            return None;
+        }
+        let is_next = |workspace: &&WorkspaceName| {
+            let put_off = shown.put_off.get(*workspace);
+            // Somebody else can have taken over what it waits for.
+            put_off.is_none_or(|put_off| put_off.until <= now)
+                || !matches!(
+                    Unrestored::read(store, workspace),
+                    Ok(Some(Unrestored::All))
+                )
+        };
+        shown.waiting.iter().find(is_next).cloned()
+    }
+
+    /// See to it that a step that has failed leaves nothing.
+    async fn judge(self: &Arc<Self>, workspace: &WorkspaceName, placed: Result<Placed>) -> Placed {
+        match placed {
+            Ok(placed) => {
+                info!(?placed, path = %self.record.path.display(), "copied in");
+                placed
             }
-            Err(err) if is_interrupted(&err) => Some(Placed::Later),
+            // Another host has contributed something while the files were written.
+            Err(err) if is_interrupted(&err) || matches!(err, SpaceError::Conflict { .. }) => {
+                debug!(%workspace, error = %err, "copying in begins again");
+                Placed::Later
+            }
             Err(err) => {
                 warn!(%workspace, error = %err, "a workspace was not copied in");
                 let why = first_chars(&err.to_string());
-                Some(Placed::No(self.give_up(&workspace, why).await))
+                Placed::No(self.give_up(workspace, why).await)
             }
         }
     }
 
+    /// Bring a workspace to the disk whose repository is there.
     fn place(&self, workspace: &WorkspaceName, tasks: &Handle) -> Result<()> {
-        let has_repository =
-            self.vfs.disk_trees()?.get(&DiskTree::Repository).copied() == Some(TreeState::Placed);
         // Every worktree comes with its own workspace, also that of the first one. So it does not
         // matter after which of these steps an earlier try has ended, and for which workspace.
-        let repository = if has_repository {
-            None
-        } else {
-            Some(TreePlan::new(&self.vfs, DiskTree::Repository)?)
-        };
         let worktree = TreePlan::of_worktree(&self.vfs, workspace)?;
         let tree = DiskTree::Workspace(workspace.clone());
         let plan = TreePlan::new(&self.vfs, tree)?;
-        let plans: Vec<&TreePlan> = repository.iter().chain(&worktree).chain([&plan]).collect();
-        check_room(&plans, &measure_volume(&self.record.path)?)?;
-        self.progress.begin(&plans);
+        let plans: Vec<&TreePlan> = worktree.iter().chain([&plan]).collect();
+        self.place_trees(&plans, tasks, |placing| {
+            if let Some(worktree) = &worktree {
+                // A pass must not see half of it.
+                let _engine = self.engine.blocking_lock();
+                placing.bring_worktree(worktree, workspace)?;
+            }
+            placing.place(&plan)
+        })?;
+        self.use_placed(workspace);
+        Ok(())
+    }
+
+    /// Do `work`, which writes `plans`, if there is room for them.
+    fn place_trees(
+        &self,
+        plans: &[&TreePlan],
+        tasks: &Handle,
+        work: impl FnOnce(&Placing<'_>) -> Result<()>,
+    ) -> Result<()> {
+        check_room(plans, &measure_volume(&self.record.path)?)?;
+        self.progress.begin(plans);
         let disk = self.disk()?;
-        let placing = Placing {
+        work(&Placing {
             vfs: &self.vfs,
             disk: &disk,
             tasks,
@@ -592,33 +681,22 @@ impl LocalCopy {
                 deadline: None,
             },
             clock: &self.clock,
-        };
-        if let Some(repository) = &repository {
-            placing.place(repository)?;
-        }
-        if let Some(worktree) = &worktree {
-            // A pass must not see half of it.
-            let _engine = self.engine.blocking_lock();
-            placing.bring_worktree(worktree, workspace)?;
-        }
-        placing.place(&plan)?;
-        self.use_placed(workspace);
-        Ok(())
+        })
     }
 
     /// Have passes read a workspace that was just copied in. Flushes wait for the first one.
     fn use_placed(&self, workspace: &WorkspaceName) {
         let mut engine = self.engine.blocking_lock();
-        for tree in [DiskTree::Repository, DiskTree::Workspace(workspace.clone())] {
-            let place = tree.path();
-            engine.trees.insert(tree, place);
-        }
+        let tree = DiskTree::Workspace(workspace.clone());
+        let place = tree.path();
+        engine.trees.insert(tree, place);
         engine.gate.begin();
         {
             let mut shown = self.shown();
             shown.waiting.remove(workspace);
             shown.placed.insert(workspace.clone());
-            shown.has_repository = true;
+            shown.put_off.remove(workspace);
+            shown.reach = Reach::Workspace;
         }
         // The status says it if this fails.
         let _ = self.run_pass(&mut engine, PassPurpose::Background, None);
@@ -635,14 +713,14 @@ impl LocalCopy {
         let is_empty = {
             let mut shown = self.shown();
             shown.waiting.remove(workspace);
-            if !shown.has_repository {
+            if shown.reach < Reach::Workspace {
                 given_up.append(&mut shown.waiting);
                 // Nothing may be added to a copy that is about to go.
                 shown.phase = Phase::Ending;
             }
             shown.failed.extend(given_up.iter().cloned());
             shown.why_failed = Some(why);
-            !shown.has_repository
+            shown.reach < Reach::Workspace
         };
         if !is_empty {
             let name = workspace.clone();
@@ -730,6 +808,7 @@ impl LocalCopy {
 
     /// The same. If nothing is left, the copy is `gone_as` from then on.
     async fn end_as(self: &Arc<Self>, gone_as: Phase) -> Result<Option<String>> {
+        self.in_use.close().await;
         let _alone = self.stop_placing().await;
         let (mut turn, _) = self.turn(None).await?;
         self.begin_ending();
@@ -763,7 +842,7 @@ impl LocalCopy {
             let mut shown = self.shown();
             shown.problems = CopyProblems::default();
             shown.placed.clear();
-            shown.has_repository = false;
+            shown.reach = Reach::Nothing;
         }
         let disk = self.disk()?;
         // The workspaces come first, because Git needs the repository for them.
@@ -787,12 +866,14 @@ impl LocalCopy {
             self.note_kept(DiskTree::Repository, left);
             return Ok(Some(text));
         }
+        drop_packed_own_refs(&self.vfs)?;
         delete_record(&self.space_dir)?;
         Ok(None)
     }
 
     /// Delete the copy with everything in it, also what is stored nowhere else.
     pub async fn discard(self: &Arc<Self>) -> Result<()> {
+        self.in_use.close().await;
         let _alone = self.stop_placing().await;
         let (mut turn, _) = self.turn(None).await?;
         self.begin_ending();

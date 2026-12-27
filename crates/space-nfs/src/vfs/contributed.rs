@@ -13,7 +13,7 @@ use super::{
 use crate::{
     limits::PACK_BEGIN_BYTES_MIN,
     proto::FType3,
-    storage::{Contributed, EditMark, Room, StoreTx, StoredInode, ROOT_INO},
+    storage::{Contributed, DiskTree, EditMark, Room, StoreTx, StoredInode, ROOT_INO},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
@@ -508,6 +508,12 @@ impl SharedChange<'_> {
     /// A value of the daemon, as it is in this change.
     pub fn meta(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.change.tx.meta(name)
+    }
+
+    /// Whether the repository is a tree on the disk, or about to be one. Programs change it there,
+    /// and what the daemon changed here alone would be undone by the next pass.
+    pub fn is_copied(&self) -> Result<bool> {
+        self.change.tx.has_tree(&DiskTree::Repository)
     }
 
     /// Store a value of the daemon together with the change.

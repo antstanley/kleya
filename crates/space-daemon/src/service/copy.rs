@@ -8,9 +8,9 @@ use super::{state::AttachedSpace, teardown::Teardown, ActiveLease, SpaceDaemon, 
 use crate::{
     contributions::{
         apply::{correct_config, create_repository},
-        Unrestored,
+        tools::MountUse,
     },
-    limits::HAND_BACK_TIMEOUT,
+    limits::{HAND_BACK_TIMEOUT, SHARED_FIRST_TIMEOUT},
     local_copy::{
         close::{discard, open_left},
         keeper::{LocalCopy, Placed},
@@ -39,7 +39,7 @@ use std::{
 };
 use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const FLUSH_PASS_TIMEOUT: Duration = Duration::from_secs(COPY_FLUSH_PASS_TIMEOUT_SECONDS);
 const LAST_PASS_TIMEOUT: Duration = Duration::from_secs(COPY_LAST_PASS_TIMEOUT_SECONDS);
@@ -158,19 +158,12 @@ impl AttachedSpace {
 
     /// Fail unless the files of `workspace` can be copied in and brought back.
     fn check_may_copy(&self, workspace: &WorkspaceName) -> Result<()> {
-        let store = self.local.store();
         // One that is being copied in is there as soon as it does not wait any more.
         let copy = self.copy.as_ref();
         if copy.is_some_and(|copy| copy.is_copying(workspace) || copy.has(workspace)) {
             return Ok(());
         }
         self.check_no_old_files(workspace)?;
-        if Unrestored::read(store, workspace)? == Some(Unrestored::All) {
-            return Err(refused(format!(
-                "workspace '{workspace}' comes with branches and commits of another host, which a \
-                 local copy cannot take over yet; use a host that can mount the Space"
-            )));
-        }
         let has = |name: &str| -> Result<bool> {
             let found = self
                 .vfs
@@ -203,6 +196,11 @@ impl SpaceDaemon {
         let dir = self.options.state_dir.join(self.options.space.as_str());
         debug_assert!(self.store_dir.path().starts_with(&dir));
         dir
+    }
+
+    /// Knows which commands of Git run in the repository.
+    fn repository_use(&self) -> Arc<MountUse> {
+        Arc::clone(&self.contributions.in_use)
     }
 
     /// The copy that this daemon has in use.
@@ -281,7 +279,7 @@ impl SpaceDaemon {
             )));
         }
         let (vfs, clock) = (Arc::clone(&attached.vfs), Arc::clone(&self.options.clock));
-        let copy = LocalCopy::left(record, self.space_dir(), vfs, clock);
+        let copy = LocalCopy::left(record, self.space_dir(), vfs, clock, self.repository_use());
         attached.copy = Some(Arc::clone(&copy));
         Ok(Some(copy))
     }
@@ -451,7 +449,8 @@ impl SpaceDaemon {
             return Err(err);
         }
         let clock = Arc::clone(&self.options.clock);
-        let copy = LocalCopy::new(record, dir, Arc::clone(&attached.vfs), clock);
+        let vfs = Arc::clone(&attached.vfs);
+        let copy = LocalCopy::new(record, dir, vfs, clock, self.repository_use());
         attached.copy = Some(Arc::clone(&copy));
         Ok(copy)
     }
@@ -500,15 +499,31 @@ impl SpaceDaemon {
         let Some(copy) = copy else {
             return RETRY_GAP;
         };
+        if copy.wants_repository() {
+            // Later, the settings that all hosts share stay as programs have them.
+            match timeout(SHARED_FIRST_TIMEOUT, self.publish_shared()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => debug!(error = %err, "the shared data is not complete yet"),
+                Err(_) => debug!("the shared data takes longer than the local copy waits"),
+            }
+        }
         match copy.place_next().await {
             None => copy.keep_up().await,
             // Whoever has stopped it need not know of the workspaces that still wait.
             Some(Placed::Later) => Duration::from_secs(COPY_PASS_GAP_MIN_SECONDS),
+            Some(Placed::Repository) => {
+                // Commands of Git can read the repository from now on.
+                self.contributions.wanted.notify_one();
+                self.publications.ask();
+                Duration::ZERO
+            }
+            Some(Placed::Unrestored(workspace)) => {
+                let why = self.restore_for_copy(&workspace).await;
+                // This counts only if it is still not taken over.
+                copy.put_off(&workspace, why, RETRY_GAP);
+                Duration::ZERO
+            }
             Some(Placed::Yes(_)) => {
-                // Commands of Git can read the repository from now on, for contributions.
-                if copy.is_ready() {
-                    self.contributions.in_use.open();
-                }
                 self.flushes.wanted.notify_one();
                 Duration::ZERO
             }
@@ -616,7 +631,7 @@ impl SpaceDaemon {
     pub(super) async fn go_on_with_copy(&self) {
         if let Some(copy) = self.copy_in_use().await {
             copy.go_on();
-            if copy.is_ready() {
+            if copy.has_repository() {
                 self.contributions.in_use.open();
             }
             self.copy_wanted.notify_one();

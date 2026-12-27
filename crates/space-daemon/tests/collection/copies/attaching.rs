@@ -125,12 +125,13 @@ async fn commits_and_staged_files_of_a_copy_reach_the_bucket() {
     let head = git(&["rev-parse", "HEAD"]);
     git(&["add", "b.txt"]);
     let staged = git(&["rev-parse", ":b.txt"]);
+    let branch = git(&["branch", "--show-current"]);
     assert_eq!(copied.flush("agent-1").await, SpaceIpcResponse::Ok);
     let lease = lab.stored_lease().await.unwrap();
     let (bucket, keys) = (lab.disk.as_ref(), lab.seen());
     let linked = linked_files_of(bucket, &keys, &lease.root_snapshot).await;
     let linked = linked.unwrap();
-    for object in [head, staged] {
+    for object in [&head, &staged] {
         let (dir, name) = object.trim().split_at(2);
         let path = format!("repo/.git/objects/{dir}/{name}");
         assert!(linked.contains_key(&path), "no {path}: {:?}", linked.keys());
@@ -138,20 +139,15 @@ async fn commits_and_staged_files_of_a_copy_reach_the_bucket() {
     assert!(!is_retained(&copied.end(false, false, false).await));
     assert!(!copied.path().exists());
 
-    // A copy cannot take over yet what comes from a repository that is not here any more.
+    // It comes back with the next copy, although the repository is not here any more.
     copied.begin_anew().await;
-    let said = error_of(copied.mount("agent-1").await, SpaceIpcErrorCode::Invalid);
-    assert!(
-        said.contains("branches and commits of another host"),
-        "{said}"
-    );
-    assert!(!copied.path().exists());
-    assert_eq!(copied.host.leased().await, []);
-    let after = lab.stored_lease().await.unwrap();
-    assert_eq!(
-        (after.holder, after.root_snapshot),
-        (None, lease.root_snapshot)
-    );
+    assert_eq!(copied.mount("agent-1").await, SpaceIpcResponse::Ok);
+    copied.copy_in().await;
+    let git = |args: &[&str]| copied.git("ws/agent-1", args);
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&["rev-parse", ":b.txt"]), staged);
+    assert_eq!(git(&["branch", "--show-current"]), branch);
+    git(&["fsck", "--connectivity-only"]);
     copied.stop().await;
 }
 

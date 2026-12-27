@@ -46,6 +46,7 @@ pub(super) async fn show_contribution(
     let installed = applier.install(bundle, &linked, Large::Fetch).await?;
     let name = id.name.to_string();
     let shown = applier.show(&name, Some(bundle), &linked, None).await?;
+    applier.bring_refs().await?;
     let problem = installed.problem.or(shown.problem);
     if linked.artifacts.is_none() {
         return Ok(problem);

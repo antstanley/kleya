@@ -136,7 +136,7 @@ impl SpaceVfs {
     }
 
     /// Whether a path is that of a Git pack which the daemon has taken from another host.
-    fn is_foreign_pack(&self, rel_path: &str) -> bool {
+    pub(super) fn is_foreign_pack(&self, rel_path: &str) -> bool {
         let path = rel_path.strip_prefix("repo/").map(classify_repo_path);
         matches!(path, Some(RepoPath::GitPack { id, .. }) if self.is_expected_pack(&id))
     }

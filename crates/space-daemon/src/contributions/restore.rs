@@ -8,15 +8,18 @@
 use super::{
     applied_name,
     apply::{
-        change_refs, is_locked, locked, pack_refs, show_refs, Applier, Large, Offered, GIT_DIR,
+        change_refs, is_locked, locked, pack_refs, show_refs, unpack_own_refs, Applier, Large,
+        Offered, GIT_DIR,
     },
     bases_name,
     carried::{carried_name, Carried},
+    tools::{Before, RefEdit},
     trial::Trial,
     Copies, Unrestored,
 };
 use crate::{
-    limits::JJ_HEADS_MAX,
+    limits::{CONTRIBUTION_TOOL_TIMEOUT, JJ_HEADS_MAX},
+    local_copy::keeper::LocalCopy,
     publication::CoordRefs,
     snapshot_sync::{stage_file, stage_files},
 };
@@ -119,7 +122,35 @@ enum Step {
     Done,
     /// Git has to answer these first.
     Ask(BTreeSet<AncestryQuestion>),
+    /// These have to change on the disk first, in a repository that programs use. After a pass
+    /// over it, the next attempt finds them done.
+    Move(Moves),
     Locked,
+}
+
+/// What the attempts before have found out.
+#[derive(Clone, Default)]
+struct Known {
+    ancestry: Ancestry,
+    /// The branch that was made for a commit without a name.
+    named: Option<RefName>,
+    /// Whether the repository is one on a disk, and then whether programs can have a branch of it
+    /// checked out there.
+    has_worktrees: Option<bool>,
+}
+
+/// Changes of branches in a repository that is on a disk.
+struct Moves {
+    edits: Vec<RefEdit>,
+    named: Option<RefName>,
+}
+
+impl Moves {
+    /// Whether no ref that is there changes.
+    fn are_new(&self) -> bool {
+        let mut edits = self.edits.iter();
+        edits.all(|edit| edit.before == Before::Missing)
+    }
 }
 
 impl Applier {
@@ -212,14 +243,18 @@ impl Applier {
         bundle: &Arc<SnapshotBundle>,
         plan: &Arc<Plan>,
     ) -> Result<()> {
-        let mut ancestry = Ancestry::default();
+        let mut known = Known::default();
         for _ in 0..ROUNDS_MAX {
+            if let Some(copy) = &self.copy {
+                read_branches(copy).await?;
+                known.has_worktrees = Some(copy.has_worktrees().await?);
+            }
             let (bundle, plan) = (Arc::clone(bundle), Arc::clone(plan));
-            let known = ancestry.clone();
+            let now = known.clone();
             let step = self.blocking(move |vfs| {
                 let mut step = Step::Locked;
                 vfs.change_shared(|change| {
-                    step = change_all(change, vfs.store(), &plan, &bundle, &known)?;
+                    step = change_all(change, vfs.store(), &plan, &bundle, &now)?;
                     Ok(matches!(step, Step::Done).then_some(()))
                 })?;
                 Ok(step)
@@ -234,7 +269,14 @@ impl Applier {
                             descendant,
                         } = question;
                         let answer = self.tools.is_ancestor(&ancestor, &descendant).await?;
-                        ancestry.insert(question, answer.unwrap_or(false));
+                        known.ancestry.insert(question, answer.unwrap_or(false));
+                    }
+                }
+                Step::Move(moves) => {
+                    let copy = self.copy.as_ref().ok_or_else(locked)?;
+                    let changed = copy.change_branches(&self.tools, &moves.edits, moves.are_new());
+                    if changed.await? {
+                        known.named = known.named.or(moves.named);
                     }
                 }
             }
@@ -270,6 +312,9 @@ impl Applier {
         if foreign.is_subset(&local) {
             return Ok(Operations::Taken);
         }
+        if self.copy.is_some() {
+            return self.keep_operations(workspace, local, foreign).await;
+        }
         // An error here says nothing about the operations, so this is tried again.
         let is_newer = self.are_contained(workspace, &local, foreign).await?;
         if is_newer == Ok(false) {
@@ -296,6 +341,26 @@ impl Applier {
             replaced.clear();
         }
         self.replace_heads(local, replaced, foreign.clone()).await?;
+        Ok(Operations::Taken)
+    }
+
+    /// Keep the `foreign` operations beside those of this host, which are `local`. The files of
+    /// `jj` are not on the disk of a local copy, so nobody can say which are newer. The next
+    /// command of `jj` on a host that mounts the Space merges them.
+    async fn keep_operations(
+        &self,
+        workspace: &WorkspaceName,
+        local: BTreeSet<String>,
+        foreign: &BTreeSet<String>,
+    ) -> Result<Operations> {
+        if local.union(foreign).count() > JJ_HEADS_MAX {
+            return Ok(Operations::Aside(format!(
+                "the jj operations of '{workspace}' from its last host are not used, because this \
+                 host has others, and there would be more than {JJ_HEADS_MAX}"
+            )));
+        }
+        let none = BTreeSet::new();
+        self.replace_heads(local, none, foreign.clone()).await?;
         Ok(Operations::Taken)
     }
 
@@ -364,6 +429,16 @@ impl Applier {
         }
         Ok(Ok(true))
     }
+}
+
+/// Have the store know the branches of a repository on the disk.
+async fn read_branches(copy: &Arc<LocalCopy>) -> Result<()> {
+    if copy.pass(CONTRIBUTION_TOOL_TIMEOUT).await?.has_git_state {
+        return Ok(());
+    }
+    Err(SpaceError::Conflict {
+        reason: "the state of Git in the local copy did not keep still".into(),
+    })
 }
 
 /// What becomes of the operations of a workspace on a host that shares its own ones. They go on to
@@ -476,7 +551,7 @@ fn choose_refs(
     plan: &Plan,
     local: &Branches,
     refs: &RefFiles,
-    ancestry: &Ancestry,
+    known: &Known,
 ) -> Result<TakeOver> {
     if plan.fate != Fate::Own {
         return Ok(TakeOver::default());
@@ -502,6 +577,10 @@ fn choose_refs(
     let unnamed = offered
         .head
         .filter(|head| plan.needs_name && !is_named(head));
+    let mut held = held_refs(change, &plan.held)?;
+    if known.has_worktrees == Some(true) {
+        held.0.extend(local.keys().cloned());
+    }
     Ok(take_over(TakeOverInput {
         author_short: &plan.author,
         bases: &bases,
@@ -510,8 +589,8 @@ fn choose_refs(
         contributed: &offered.branches,
         missing: &offered.missing,
         unnamed: unnamed.map(|head| (workspace, head)),
-        held: &held_refs(change, &plan.held)?,
-        ancestry,
+        held: &held,
+        ancestry: &known.ancestry,
     }))
 }
 
@@ -520,15 +599,20 @@ fn change_all(
     store: &EncryptedLocalStore,
     plan: &Plan,
     bundle: &SnapshotBundle,
-    ancestry: &Ancestry,
+    known: &Known,
 ) -> Result<Step> {
     let linked = bundle.linked_files()?;
     let workspace = &plan.workspace;
     let refs = local_refs(change)?;
     let local = contributed_branches(&refs).branches;
-    let taken = choose_refs(change, plan, &local, &refs, ancestry)?;
+    let taken = choose_refs(change, plan, &local, &refs, known)?;
     if !taken.open.is_empty() {
         return Ok(Step::Ask(taken.open));
+    }
+    let mut kept = plan.offered.kept.clone();
+    kept.retain(|name, _| plan.fate == Fate::Own && !refs.refs.contains_key(name));
+    if known.has_worktrees.is_some() && !(taken.changes.is_empty() && kept.is_empty()) {
+        return Ok(Step::Move(moves(&taken, &kept, &local)));
     }
     let worktree = format!("{GIT_DIR}/worktrees/{workspace}");
     if has_lock(&change.files(&worktree)?)
@@ -551,8 +635,6 @@ fn change_all(
     }
     let artifacts = linked.artifacts.as_ref();
     let conflicts = if plan.fate == Fate::Own {
-        let mut kept = plan.offered.kept.clone();
-        kept.retain(|name, _| !refs.refs.contains_key(name));
         pack_refs(change, &kept)?;
         take_rest(change, plan, bundle, artifacts)?
     } else if show_carried(change, plan, bundle, artifacts)? {
@@ -560,7 +642,8 @@ fn change_all(
     } else {
         return Ok(Step::Locked);
     };
-    let copies = taken.diverged.values().chain(&taken.named);
+    let named = taken.named.iter().chain(&known.named);
+    let copies = taken.diverged.values().chain(named);
     let copies = Copies {
         refs: copies.map(ToString::to_string).collect(),
         paths: conflicts.into_values().collect(),
@@ -569,6 +652,24 @@ fn change_all(
     let has_linked = SnapshotRoots::from(&bundle.header).has_linked();
     note_restored(change, plan, has_linked)?;
     Ok(Step::Done)
+}
+
+/// What Git has to do for `taken` in a repository on a disk, where the branches are `local`, and to
+/// add the `kept` marks of `jj`.
+fn moves(taken: &TakeOver, kept: &Branches, local: &Branches) -> Moves {
+    let kept = kept.iter().map(|(name, oid)| (name, Some(*oid)));
+    let changes = taken.changes.iter().map(|(name, oid)| (name, *oid));
+    let edits = changes.chain(kept).map(|(name, to)| RefEdit {
+        name: name.clone(),
+        before: local
+            .get(name)
+            .map_or(Before::Missing, |oid| Before::Is(*oid)),
+        to,
+    });
+    Moves {
+        edits: edits.collect(),
+        named: taken.named.clone(),
+    }
 }
 
 /// Note that the contribution is taken over.
@@ -617,10 +718,7 @@ fn take_rest(
         None => BTreeMap::new(),
     };
     change.remove(&format!("{GIT_DIR}/{MANAGED_REMOTE}/{workspace}"))?;
-    super::apply::unpack_refs(change, |name| {
-        let below = name.strip_prefix(&format!("{MANAGED_REMOTE}/{workspace}"));
-        below.is_some_and(|rest| rest.starts_with('/'))
-    })?;
+    unpack_own_refs(change, &format!("{MANAGED_REMOTE}/{workspace}"))?;
     change.remove(&format!("{CONTRIBUTED_ARTIFACTS}/{workspace}"))?;
     Ok(conflicts)
 }

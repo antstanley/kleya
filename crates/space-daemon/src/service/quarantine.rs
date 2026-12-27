@@ -160,7 +160,7 @@ impl AttachedSpace {
             store: Arc::clone(&self.store),
             vfs: Arc::clone(&self.vfs),
             host_endpoint: self.host_endpoint,
-            applier: self.mounted_at().map(|_| applier()),
+            applier: self.repository_at().map(|_| applier()),
         }
     }
 
@@ -549,6 +549,8 @@ impl SpaceDaemon {
         }
         crash_point();
         info!(quarantine = %id, "deleted a quarantine");
+        // The disk of a local copy still shows its refs.
+        self.contributions.wanted.notify_one();
         Ok(SpaceIpcResponse::Ok)
     }
 }

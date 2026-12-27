@@ -288,6 +288,12 @@ impl SliceJob {
         known: &mut Ancestry,
     ) -> Result<RefMerge> {
         let skipped = local.refs.skipped.union(&stored.skipped).cloned().collect();
+        let mut held = local.held.clone();
+        if self.is_copied {
+            // Programs use the repository without the daemon, so every branch counts as in use.
+            let refs = local.refs.refs.keys().chain(stored.refs.keys());
+            held.0.extend(refs.cloned());
+        }
         let mut ancestry = known.clone();
         for _ in 0..ROUNDS_MAX {
             let input = RefMergeInput {
@@ -296,7 +302,7 @@ impl SliceJob {
                 local: &local.refs.refs,
                 stored: &stored.refs,
                 skipped: &skipped,
-                held: &local.held,
+                held: &held,
                 ancestry: &ancestry,
             };
             let mut merge = if self.may_publish() {
@@ -495,7 +501,7 @@ impl SliceJob {
             .filter_map(|change| Some((change.name.clone(), change.to.as_ref()?.oid()?)))
             .collect();
         wanted.extend(merge.shown.clone());
-        if !self.is_mounted {
+        if self.tools().is_none() {
             // Nobody can tell, and nobody sees them. They are applied after the next mount.
             return Ok(wanted.into_keys().collect());
         }
@@ -595,7 +601,9 @@ fn apply_refs(
         let mut now = local_refs(change)?.refs;
         let held = held_refs(change, workspaces)?;
         let mut done: Vec<&RefChange> = Vec::new();
-        for item in &merge.changes {
+        // On the disk of a copy, branches belong to the programs.
+        let is_copied = change.is_copied()?;
+        for item in merge.changes.iter().filter(|_| !is_copied) {
             let name = &item.name;
             let is_ready = !incomplete.contains(name)
                 && (is_published || !item.after_publish)
@@ -651,12 +659,13 @@ fn apply_refs(
 }
 
 /// Replace the config, unless somebody has changed it since it was read. It is then merged again
-/// by the next pass. If the file had been lost, it is one of a repository afterwards.
+/// by the next pass. If the file had been lost, it is one of a repository afterwards. On the disk of
+/// a copy, only programs change it.
 fn apply_config(vfs: &SpaceVfs, merge: &ConfigMerge, before: &[u8], after: &[u8]) -> Result<()> {
     let path = format!("{GIT_DIR}/config");
     let changed = vfs.change_shared(|change| {
         let is_same = change.read(&path)?.unwrap_or_default() == before;
-        if !is_same || change.exists(&format!("{path}.lock"))? {
+        if change.is_copied()? || !is_same || change.exists(&format!("{path}.lock"))? {
             return Ok(None);
         }
         let after = ensure_managed_git_config(after);

@@ -85,6 +85,12 @@ impl StoreTx<'_> {
         Ok(records.get(&tree.path()).copied())
     }
 
+    /// Whether the tree has a state, and so is on the disk or about to be.
+    pub(crate) fn has_tree(&self, tree: &DiskTree) -> Result<bool> {
+        let records = open_records(self.meta(META_DISK_TREES)?)?;
+        Ok(records.contains_key(&tree.path()))
+    }
+
     /// Give a tree another state, or none. Fails with `Validation` if it cannot follow the one
     /// that the tree has.
     pub(crate) fn set_tree_state(&mut self, tree: &DiskTree, to: Option<TreeState>) -> Result<()> {

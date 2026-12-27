@@ -18,7 +18,7 @@ use super::{contributed::SharedChange, validate_entry_name, SpaceVfs, WriteKind}
 use crate::{
     limits::{PATH_DEPTH_MAX, TAKEN_BATCH_BYTES, TAKEN_BATCH_FILES},
     proto::FType3,
-    storage::{DiskTree, OnDisk, Room, StoreTx, StoredInode},
+    storage::{Contributed, DiskTree, OnDisk, Room, StoreTx, StoredInode},
 };
 use content::Held;
 use space_core::{
@@ -282,11 +282,28 @@ impl Taking<'_, '_> {
             return Err(invalid(path, "was never on the disk"));
         }
         if inode.ftype == FType3::Dir {
+            if self.holds_own_refs(change, path)? {
+                // Git deletes a directory as soon as it is empty. The daemon writes its refs to
+                // the disk again, and so this directory.
+                let inode = StoredInode {
+                    on_disk: None,
+                    ..inode
+                };
+                return change.change.tx.put_inode(&inode);
+            }
             self.check_empty(change, path)?;
         }
         change.remove(&full)?;
         self.done.edited.push(path.to_owned());
         Ok(())
+    }
+
+    /// Whether the directory at `path` has only what the daemon writes itself.
+    fn holds_own_refs(&self, change: &SharedChange<'_>, path: &str) -> Result<bool> {
+        let rules = rules(self.tree, self.ignore);
+        let names = change.names(&format!("{}/{path}", self.tree.path()))?;
+        let is_own = |name: &String| rules.part(&format!("{path}/{name}")) == Part::Daemon;
+        Ok(!names.is_empty() && names.iter().all(is_own))
     }
 
     /// Fail if the directory at `path` still has something. What passes skip, such as ignored
@@ -378,6 +395,8 @@ impl Taking<'_, '_> {
         let state = &file.noted.state;
         let ftype = file_type(state.kind).ok_or_else(|| invalid(&file.path, "has no content"))?;
         let is_dir = ftype == FType3::Dir;
+        // The daemon has given Git a pack of another host, and Git has written it to the disk.
+        let is_foreign_pack = self.vfs.is_foreign_pack(full);
         change.insert(full, is_dir, |change, place| {
             let mut inode = match &file.is {
                 OnDiskAs::File(content) => match &content.held {
@@ -403,6 +422,9 @@ impl Taking<'_, '_> {
             }
             inode.mode = state.mode & MODE_MASK;
             inode.ctime_ns = change.now;
+            if is_foreign_pack {
+                inode.contributed = Some(Contributed::Unneeded);
+            }
             if !is_dir {
                 inode.mtime_ns = nanos(state.mtime);
             }
