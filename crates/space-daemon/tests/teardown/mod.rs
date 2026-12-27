@@ -6,6 +6,7 @@ use super::{
     open_record, published_clean, refusal, unmounted_clean, wait_until, without_times, Node, Timed,
     LEASE_AAD,
 };
+use kleya_ipc::{read_frame, write_frame};
 use space_core::{
     crypto::{s3_keys, seal_credentials},
     limits::{IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
@@ -16,11 +17,15 @@ use space_core::{
     },
     ports::{Clock as _, ObjectStore, PutCondition},
 };
-use space_daemon::{ipc::ipc_request, run::RunningDaemon};
+use space_daemon::{ipc::ipc_request, limits::IPC_CONNECTIONS_MAX, run::RunningDaemon};
 use space_nfs::proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    io::{Read as _, Write as _},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt as _, AsyncWriteExt},
     net::UnixStream,
     time::{timeout, Instant},
 };
@@ -709,6 +714,116 @@ async fn the_daemon_ends_after_an_unmount_whose_client_has_gone() {
     timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
     assert_eq!(stored_files(&t, &["edit.txt"]).await, ["edit.txt"]);
     node.kleyad.stop().await;
+}
+
+/// Whoever has the answer to an unmount may start the next daemon at once, so it must not reach
+/// the old one any more. That one would only say that it is stopping.
+///
+/// The daemon has one thread, and another task holds it up between any two steps. So a client on
+/// a thread of its own sees what is there right after the answer.
+#[test]
+fn nobody_reaches_a_daemon_that_has_answered_an_unmount() {
+    const HELD_UP: Duration = Duration::from_millis(5);
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    // Look for input after each step, although there is always a task to run.
+    let runtime = runtime.enable_all().event_interval(1).build().unwrap();
+    runtime.block_on(async {
+        let node = Node::new().await;
+        let daemon = Timed::plain(0xBC).spawn(&node);
+        let socket = daemon.control_socket().to_path_buf();
+        let holding_up = tokio::spawn(std::future::poll_fn(|context| {
+            std::thread::sleep(HELD_UP);
+            context.waker().wake_by_ref();
+            std::task::Poll::<()>::Pending
+        }));
+        let client = tokio::task::spawn_blocking(move || {
+            let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
+            let request = serde_json::to_vec(&PLAIN_UNMOUNT).unwrap();
+            let length = u32::try_from(request.len()).unwrap();
+            client.write_all(&length.to_be_bytes()).unwrap();
+            client.write_all(&request).unwrap();
+            client.read_exact(&mut [0; 4]).unwrap();
+            assert!(!socket.exists(), "the old daemon can still be reached");
+        });
+        client.await.unwrap();
+        holding_up.abort();
+        timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
+        node.kleyad.stop().await;
+    });
+}
+
+const PLAIN_UNMOUNT: SpaceIpcRequest = SpaceIpcRequest::Unmount {
+    ipc_version: IPC_VERSION_V1,
+    force: false,
+    offline: false,
+    discard: false,
+};
+
+async fn answer_on(client: &mut UnixStream) -> SpaceIpcResponse {
+    let answer = timeout(PATIENCE, read_frame(client)).await;
+    answer.expect("the daemon answers").unwrap()
+}
+
+/// The server waits for a free place before it accepts. The unmount has the last one, and must
+/// not wait for the others to become free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmount_is_answered_while_every_connection_is_in_use() {
+    let t = Timed::plain(0xBC);
+    let node = Node::new().await;
+    let daemon = t.spawn(&node);
+    let socket = daemon.control_socket().to_path_buf();
+    let mut idle = Vec::new();
+    for _ in 1..IPC_CONNECTIONS_MAX {
+        idle.push(UnixStream::connect(&socket).await.unwrap());
+    }
+    let mut last = UnixStream::connect(&socket).await.unwrap();
+    let mut waiting = UnixStream::connect(&socket).await.unwrap();
+    write_frame(&mut last, &PLAIN_UNMOUNT).await.unwrap();
+    let answer = answer_on(&mut last).await;
+    assert!(matches!(answer, SpaceIpcResponse::Unmounted { .. }));
+    assert!(!socket.exists());
+    // Whoever was not accepted is not left waiting.
+    let left = timeout(PATIENCE, waiting.read_u8()).await.unwrap();
+    assert!(left.is_err(), "{left:?}");
+    timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
+    assert_eq!(idle.len(), IPC_CONNECTIONS_MAX - 1);
+    node.kleyad.stop().await;
+}
+
+/// The second one finds the socket gone already. A signal can end the daemon at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmounts_at_once_are_all_answered_also_during_a_shutdown() {
+    for (seed, is_stopped) in [(0xBC, false), (0xBE, true)] {
+        let node = Node::new().await;
+        let (t, daemon) = mounted(seed, &node).await;
+        t.write(&daemon, "edit.txt", b"1").await;
+        let socket = daemon.control_socket().to_path_buf();
+        let paused = t.store.gate.write().await;
+        t.store.clear_puts();
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let mut client = UnixStream::connect(&socket).await.unwrap();
+            write_frame(&mut client, &PLAIN_UNMOUNT).await.unwrap();
+            clients.push(client);
+        }
+        wait_until(PATIENCE, || async { !t.store.recorded_puts().is_empty() }).await;
+        assert!(socket.exists(), "nothing is unmounted yet");
+        if is_stopped {
+            daemon.shutdown_token().cancel();
+            wait_until(PATIENCE, || async { !socket.exists() }).await;
+        }
+        let ended = tokio::spawn(daemon.wait());
+        drop(paused);
+        for client in &mut clients {
+            let answer = answer_on(client).await;
+            assert!(matches!(answer, SpaceIpcResponse::Unmounted { .. }));
+            assert!(!socket.exists());
+        }
+        timeout(PATIENCE, ended).await.unwrap().unwrap().unwrap();
+        assert_eq!(stored_files(&t, &["edit.txt"]).await, ["edit.txt"]);
+        node.kleyad.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
