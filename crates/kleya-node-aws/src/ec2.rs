@@ -5,18 +5,24 @@
 //! launches, and zero legacy SSH keypairs or launch templates.
 
 use crate::{
+    backend::{Backend, ComputeBackend, LaunchOutcome, Verified},
     bootstrap::render_encoded_user_data,
     config::{check_disk_gib, AwsProviderConfig},
+    enrollment::{self, SealRequest},
+    identity,
     limits::{IAM_PROPAGATION_SECONDS_MAX, SECURITY_GROUP_VISIBLE_SECONDS_MAX},
     mapping::map_instance,
     patience::Patience,
     purchase::Purchase,
     refusal::{classify, Wanted},
+    rpc::EnrollmentSealParams,
     run_request::{self, RunPlan},
-    setup::Setup,
+    setup::{Place, Setup},
     spot::has_ended,
     AwsPluginError, Result,
 };
+use async_trait::async_trait;
+use aws_config::SdkConfig;
 use aws_sdk_ec2::{
     error::{ProvideErrorMetadata, SdkError},
     operation::run_instances::RunInstancesError,
@@ -248,13 +254,114 @@ pub fn build_encrypted_root_block_device_mapping(
         .build())
 }
 
-/// Result of `launch`: either a dry-run summary or a live [`ProviderNode`].
-#[derive(Debug, Clone)]
-pub enum LaunchOutcome {
-    /// Dry-run plan validated without calling `RunInstances`.
-    DryRun(String),
-    /// Live EC2 instance created via `RunInstances`.
-    Created(ProviderNode),
+/// The backend `ec2`: one [`AwsEc2Provider`] for each request.
+pub struct Ec2Backend {
+    sdk: SdkConfig,
+    cfg: AwsProviderConfig,
+}
+
+impl Ec2Backend {
+    /// The backend for the account and region of `sdk`.
+    #[must_use]
+    pub const fn new(sdk: SdkConfig, cfg: AwsProviderConfig) -> Self {
+        Self { sdk, cfg }
+    }
+
+    /// The backend with the credentials that `cfg` names.
+    pub async fn connect(cfg: AwsProviderConfig) -> Self {
+        Self::new(cfg.sdk().await, cfg)
+    }
+
+    /// If the account is pinned, nothing but it is asked for before it is known to be the right
+    /// one.
+    async fn provider(&self) -> Result<AwsEc2Provider> {
+        let (sdk, cfg) = (&self.sdk, &self.cfg);
+        let setup = match identity::resolve(sdk, cfg.account_id.as_deref()).await {
+            Ok(identity) => {
+                let place = Place::of(&identity, &cfg.region, cfg.profile.as_deref());
+                Some(Setup::new(sdk, place))
+            }
+            Err(err) if cfg.account_id.is_some() => return Err(err),
+            Err(_) => None,
+        };
+        let scope = setup
+            .as_ref()
+            .map_or_else(|| cfg.region.clone(), |setup| setup.place().scope());
+        Ok(AwsEc2Provider {
+            ec2: Ec2Client::new(sdk),
+            ssm: SsmClient::new(sdk),
+            region: cfg.region.clone(),
+            scope,
+            setup,
+        })
+    }
+}
+
+#[async_trait]
+impl ComputeBackend for Ec2Backend {
+    async fn preflight(&self, enrollment: Enrollment) -> Result<Verified> {
+        let (scope, delivery_key) = match enrollment {
+            Enrollment::Secret => {
+                let (scope, key) = enrollment::preflight(&self.sdk, &self.cfg).await?;
+                (scope, Some(key))
+            }
+            // It needs nothing but EC2, so an account that is not shown is no obstacle.
+            Enrollment::Fingerprint => (self.provider().await?.scope, None),
+        };
+        Ok(Verified {
+            scope,
+            delivery_key,
+        })
+    }
+
+    async fn launch(
+        &self,
+        spec: &NodeLaunchSpec,
+        cancel: &CancellationToken,
+    ) -> Result<LaunchOutcome> {
+        let provider = self.provider().await?;
+        provider.launch(spec, &self.cfg, cancel).await
+    }
+
+    async fn wait_running(
+        &self,
+        node_id: &ProviderNodeId,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<ProviderNode> {
+        let provider = self.provider().await?;
+        provider.wait_running(node_id, timeout, cancel).await
+    }
+
+    async fn list(&self, name: Option<&str>) -> Result<Vec<ProviderNode>> {
+        self.provider().await?.list(name).await
+    }
+
+    async fn describe(&self, node_id: &ProviderNodeId) -> Result<ProviderNode> {
+        self.provider().await?.describe(node_id).await
+    }
+
+    async fn find_by_nonce(&self, launch_nonce: &str) -> Result<Vec<ProviderNode>> {
+        self.provider().await?.find_by_nonce(launch_nonce).await
+    }
+
+    async fn terminate(&self, node_id: &ProviderNodeId) -> Result<()> {
+        self.provider().await?.terminate(node_id).await
+    }
+
+    async fn seal(&self, params: &EnrollmentSealParams<'_>) -> Result<String> {
+        let request = SealRequest {
+            region: &self.cfg.region,
+            account_id: self.cfg.account_id.as_deref(),
+            delivery_key: params.delivery_key,
+            host_id: params.host_id.as_str(),
+            nonce: params.nonce,
+            controller: params.controller,
+            node_endpoint: params.node_endpoint,
+            secret_b64: params.secret_b64,
+        };
+        enrollment::seal(&self.sdk, &request).await
+    }
 }
 
 impl AwsEc2Provider {
@@ -495,10 +602,11 @@ impl AwsEc2Provider {
         if spec.dry_run {
             let root_dev = root_mapping.device_name().unwrap_or("root");
             return Ok(LaunchOutcome::DryRun(format!(
-                "dry-run aws launch name={} region={} zone={} instance_type={instance_type} \
+                "dry-run aws launch name={} backend={} region={} zone={} instance_type={instance_type} \
                  market={} disk_gib={disk_gib} ami={ami_id} subnet={} \
                  root={root_dev}(encrypted=true,delete_on_termination=true)",
                 spec.name,
+                Backend::Ec2.name(),
                 self.region,
                 placement.zone,
                 purchase.market(),

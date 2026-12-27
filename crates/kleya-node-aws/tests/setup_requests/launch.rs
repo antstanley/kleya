@@ -3,15 +3,14 @@
 use crate::{
     fake::{FakeAws, REGION},
     runs::complete,
-    world::{key_arn, own_tags, World, ACCOUNT},
+    world::{key_arn, own_tags, Fault, World, ACCOUNT},
 };
 use kleya_core::remote::Enrollment;
 use kleya_node_aws::{
+    backend::{ComputeBackend, LaunchOutcome, Verified},
     config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
-    ec2::{AwsEc2Provider, LaunchOutcome},
+    ec2::Ec2Backend,
     enrollment::preflight,
-    identity,
-    setup::{Place, Setup},
     AwsPluginError,
 };
 use node_core::{NodeLaunchSpec, ProviderErrorCode};
@@ -130,6 +129,7 @@ async fn dry_run(fake: &FakeAws) -> Result<LaunchOutcome, AwsPluginError> {
         name: "devbox".into(),
         launch_nonce: "1".repeat(64),
         controller: "2".repeat(64),
+        backend: None,
         enrollment: Enrollment::Secret,
         delivery_key: Some(key_arn(REGION, "key-1")),
         instance_type: None,
@@ -140,18 +140,8 @@ async fn dry_run(fake: &FakeAws) -> Result<LaunchOutcome, AwsPluginError> {
         dry_run: true,
         provider_config: json!({}),
     };
-    let sdk = fake.sdk(REGION);
-    let identity = identity::resolve(&sdk, None).await.unwrap();
-    let place = Place::of(&identity, REGION, None);
-    let provider = AwsEc2Provider {
-        ec2: aws_sdk_ec2::Client::new(&sdk),
-        ssm: aws_sdk_ssm::Client::new(&sdk),
-        region: REGION.into(),
-        scope: place.scope(),
-        setup: Some(Setup::new(&sdk, place)),
-    };
-    let cancel = CancellationToken::new();
-    provider.launch(&spec, &cfg, &cancel).await
+    let backend = Ec2Backend::new(fake.sdk(REGION), cfg);
+    backend.launch(&spec, &CancellationToken::new()).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -165,4 +155,50 @@ async fn the_launch_itself_checks_whose_role_it_gives_to_a_node() {
     assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid, "{err}");
     assert!(err.to_string().contains("the IAM role"), "{err}");
     fake.with(|world| assert!(world.unexpected.is_empty(), "{:?}", world.unexpected));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backend_verifies_only_what_the_enrollment_mode_needs() {
+    let scope = format!("{ACCOUNT}/{REGION}");
+    let fake = complete().await;
+    let backend = Ec2Backend::new(fake.sdk(REGION), AwsProviderConfig::default());
+    let expected = Verified {
+        scope: scope.clone(),
+        delivery_key: Some(key_arn(REGION, "key-1")),
+    };
+    assert_eq!(
+        backend.preflight(Enrollment::Secret).await.unwrap(),
+        expected
+    );
+
+    // A fingerprint needs no setup.
+    let fake = FakeAws::default();
+    let backend = Ec2Backend::new(fake.sdk(REGION), AwsProviderConfig::default());
+    let expected = Verified {
+        scope,
+        delivery_key: None,
+    };
+    assert_eq!(
+        backend.preflight(Enrollment::Fingerprint).await.unwrap(),
+        expected
+    );
+    fake.with(|world| assert_eq!(world.calls.len(), 1, "{:?}", world.calls));
+    // Nor that AWS says which account this is.
+    let denied = Some(Fault::Refused("AccessDenied"));
+    fake.with(|world| world.faults.insert("GetCallerIdentity", [denied].into()));
+    let nameless = backend.preflight(Enrollment::Fingerprint).await.unwrap();
+    assert_eq!(nameless.scope, REGION);
+    assert!(backend.preflight(Enrollment::Secret).await.is_err());
+
+    // It keeps the pin.
+    let pinned = AwsProviderConfig {
+        account_id: Some("444455556666".into()),
+        ..AwsProviderConfig::default()
+    };
+    let backend = Ec2Backend::new(fake.sdk(REGION), pinned);
+    let err = backend
+        .preflight(Enrollment::Fingerprint)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ProviderErrorCode::ConfigInvalid);
 }
