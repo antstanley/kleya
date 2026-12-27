@@ -10,6 +10,7 @@ fn a_build_script_that_builds_with_cargo_is_recognized() {
         r#"Command::new(env!("CARGO")).args(["build", "--target-dir", out])"#,
         r#"Command::new(env::var_os("CARGO").unwrap()).arg("rustc")"#,
         r#"Command::new("cargo").arg("+nightly").env("CARGO_TARGET_DIR", out)"#,
+        r#"Command::new("rustc").arg("-V"); Command::new("cargo").args(["rustc", "--lib"])"#,
     ] {
         assert!(is_doubtful(script), "{script}");
     }
@@ -28,6 +29,11 @@ fn a_build_script_that_builds_with_cargo_is_recognized() {
         r#"Command::new(env!("CARGO")).args(["metadata", "--no-deps"])"#,
         r#"Command::new("make").arg("build")"#,
         r#"env::var("CARGO_PKG_VERSION"); cc::Build::new().file("a.c")"#,
+        // Many scripts ask both programs only for their version.
+        r#"for mut one in [Command::new("cargo"), Command::new( "rustc")] { one.arg("-V"); }"#,
+        r#"env::var("RUSTC").unwrap_or("rustc".into()); Command::new("cargo").arg("-V")"#,
+        r#"var_os("RUSTDOC").unwrap_or_else(|| "rustdoc".into()); Command::new("cargo")"#,
+        r#"var("RUSTC").unwrap_or(String::from("rustc")); Command::new("cargo")"#,
     ] {
         assert!(!is_doubtful(script), "{script}");
     }
@@ -124,11 +130,19 @@ fn cbindgen_builds_with_cargo_only_to_expand_macros() {
         ("Builder::new().with_parse_expand(&[\"a\"])", ""),
         ("Config::from_file(\"other.toml\")", ""),
         ("Config::from_file(\"../cbindgen.toml\")", ""),
+        ("Config::from_file(format!(\"{dir}/../cbindgen.toml\"))", ""),
+        ("Config::from_file(\"my-cbindgen.toml\")", ""),
     ] {
         let script = Script::of(script);
         assert!(script.is_expanding(Some(settings)), "{settings}");
     }
-    for script in [plain, reads] {
+    for script in [
+        plain,
+        reads,
+        "Config::from_file(format!(\"{}/cbindgen.toml\", dir))",
+        "Config::from_file(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/cbindgen.toml\"))",
+        "Config::from_file(\"./cbindgen.toml\")",
+    ] {
         let script = Script::of(script);
         assert!(!script.is_doubtful() && !script.is_expanding(None));
         for settings in [

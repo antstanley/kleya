@@ -146,6 +146,7 @@ async fn a_new_build_script_counts_below_the_start_directory_and_not_beside_it()
 #[tokio::test]
 async fn a_list_of_new_files_that_cannot_be_had_is_a_doubt_for_cargo_alone() {
     let host = Host::new();
+    host.track("Cargo.toml", CRATE);
     let git = "case \"$*\" in *--others*) exit 1;; esac; exec /usr/bin/git \"$@\"";
     script(&host.home.join("bin/git"), git);
     let found = host.cargo().await;
@@ -234,4 +235,42 @@ fn a_look_for_scripts_ends_in_time() {
     ));
     let later = now + SCRIPTS_TIMEOUT;
     assert_eq!(host.look.judge_scripts(&listed, later), Finding::Free);
+}
+
+/// Another host can have written a list of any length, and each name costs a question to the disk.
+#[test]
+fn names_that_only_have_to_be_looked_up_end_in_time_too() {
+    let host = Host::new();
+    let is_late = |listed: &[PathBuf]| {
+        let found = host.look.judge_scripts(listed, Instant::now());
+        is_doubt(&found, "took too long")
+    };
+    // None of these is there, so nothing is read.
+    assert!(is_late(&["a/Cargo.toml".into(), "b/Cargo.toml".into()]));
+    let names = "'none.rs',".repeat(HOST_FILES_SETTINGS_BYTES_MAX / 20);
+    host.track("Cargo.toml", &format!("{CRATE}build = [{names}]"));
+    let begin = Instant::now();
+    let found = host
+        .look
+        .judge_scripts(&["Cargo.toml".into()], begin + Duration::from_millis(5));
+    assert!(is_doubt(&found, "took too long"), "{found:?}");
+}
+
+/// Who has no crate wants to hear nothing about Cargo.
+#[tokio::test]
+async fn a_missing_list_of_new_files_is_told_only_to_a_project_with_cargo() {
+    let mut host = Host::new();
+    let git = "case \"$*\" in *--others*) exit 1;; esac; exec /usr/bin/git \"$@\"";
+    script(&host.home.join("bin/git"), git);
+    host.track("web/package.json", "{}");
+    assert_eq!(host.cargo().await, Finding::Choice);
+    // One above the start directory counts, whether or not Git knows it.
+    host.look.start = host.root.join("web/new/src");
+    fs::create_dir_all(&host.look.start).unwrap();
+    put(&host.root.join("web/new/Cargo.toml"), CRATE);
+    assert!(is_doubt(&host.cargo().await, "list the files that are new"));
+    fs::remove_file(host.root.join("web/new/Cargo.toml")).unwrap();
+    assert_eq!(host.cargo().await, Finding::Choice);
+    host.track("other/Cargo.toml", CRATE);
+    assert!(is_doubt(&host.cargo().await, "list the files that are new"));
 }

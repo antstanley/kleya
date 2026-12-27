@@ -55,6 +55,30 @@ const BUILDS: [&str; 13] = [
     "TARGET_DIR",
 ];
 
+/// Those that are also programs, which many scripts ask for their version.
+const COMPILERS: [&str; 2] = ["\"rustc\"", "\"rustdoc\""];
+/// What is before the name of a program: it is started, or used if a variable names none.
+const PROGRAM_STARTS: [&str; 4] = ["new(", "unwrap_or(", "||", "from("];
+/// How scripts name the usual settings of cbindgen, alone or after a directory.
+const USUAL_SETTINGS: [&str; 4] = [
+    "\"cbindgen.toml\"",
+    "\"./cbindgen.toml\"",
+    "\"/cbindgen.toml\"",
+    "}/cbindgen.toml\"",
+];
+
+/// Whether `text` has a word with which Cargo builds something.
+fn has_build(text: &str) -> bool {
+    let is_program = |at: usize| {
+        let before = text[..at].trim_end();
+        PROGRAM_STARTS.iter().any(|start| before.ends_with(start))
+    };
+    BUILDS.iter().any(|word| {
+        let mut places = text.match_indices(word);
+        places.any(|(at, _)| !(COMPILERS.contains(word) && is_program(at)))
+    })
+}
+
 /// What the text of a build script says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Script {
@@ -70,11 +94,10 @@ pub(super) struct Script {
 impl Script {
     pub(super) fn of(text: &str) -> Self {
         let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-        let usual = format!("\"{CBINDGEN_SETTINGS}\"");
-        let has_other_settings = text.contains("from_file") && !text.contains(&usual);
+        let has_other_settings = text.contains("from_file") && !has(&USUAL_SETTINGS);
         Self {
             is_aware: text.contains(CARGO_BUILD_DIR),
-            is_builder: has(&PROGRAMS) && has(&BUILDS),
+            is_builder: has(&PROGRAMS) && has_build(text),
             is_expanding: text.contains("expand") || has_other_settings,
         }
     }

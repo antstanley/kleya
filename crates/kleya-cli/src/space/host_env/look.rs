@@ -41,6 +41,9 @@ const LOOK_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS)
 /// Cargo needs them, so they must not use up the time for the other tools.
 const NEW_FILES_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS / 4);
 const SCRIPTS_TIMEOUT: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS / 2);
+/// Time after the begin of the look at which the scripts must be read, however long the rest took.
+const SCRIPTS_END: Duration = Duration::from_millis(HOST_FILES_LOOK_TIMEOUT_MS / 4 * 3);
+const _: () = assert!(SCRIPTS_END.as_millis() < LOOK_TIMEOUT.as_millis());
 /// Largest list of tracked files that is read: each one that counts, with a long path.
 const LIST_BYTES_MAX: usize = 4 * HOST_FILES_PROJECT_FILES_MAX * 4096;
 /// Directories with files of a tool in which to look for settings that are not tracked, and for
@@ -395,6 +398,7 @@ impl Look {
     }
 
     async fn look(self, wanted: BTreeSet<HostFilesTool>, host: PathBuf) -> Seen {
+        let scripts_end = Instant::now() + SCRIPTS_END;
         let this = Arc::new(self);
         let path = this.variable("PATH").cloned().unwrap_or_default();
         let (current, mountpoint) = (this.start.clone(), this.mountpoint.clone());
@@ -429,7 +433,8 @@ impl Look {
         };
         let listed = Listed { tracked, untracked };
         let judging = Arc::clone(&this);
-        let judged = on_thread(move || judging.judge(&wanted, versions, &listed, &host));
+        let judged =
+            on_thread(move || judging.judge(&wanted, versions, &listed, &host, scripts_end));
         judged
             .await
             .unwrap_or_else(|err| Seen::doubt(&err.to_string()))
@@ -577,6 +582,7 @@ impl Look {
         versions: Finding,
         listed: &Listed,
         host: &Path,
+        scripts_end: Instant,
     ) -> Seen {
         let tracked = &listed.tracked;
         let mut moves = Moves::default();
@@ -592,7 +598,7 @@ impl Look {
         moves.uv = uv == Finding::Free;
         let mut cargo = Finding::Choice;
         if wanted.contains(&HostFilesTool::Cargo) {
-            cargo = self.judge_cargo(listed, host);
+            cargo = self.judge_cargo(listed, host, scripts_end);
         }
         let places = self.install_places(tracked);
         let installed = installed::notes(&self.root(), &places, host, &moves);
@@ -604,7 +610,7 @@ impl Look {
         }
     }
 
-    fn judge_cargo(&self, listed: &Listed, host: &Path) -> Finding {
+    fn judge_cargo(&self, listed: &Listed, host: &Path, end: Instant) -> Finding {
         let tracked = &listed.tracked;
         let found = self.judge_files(HostFilesTool::Cargo, tracked, &mut Moves::default());
         if found != Finding::Free {
@@ -620,10 +626,20 @@ impl Look {
         match &listed.untracked {
             Ok(untracked) => {
                 let all = [&**tracked, untracked].concat();
-                self.judge_scripts(&all, Instant::now() + SCRIPTS_TIMEOUT)
+                self.judge_scripts(&all, end.min(Instant::now() + SCRIPTS_TIMEOUT))
             }
-            Err(why) => Finding::Doubt(why.clone()),
+            Err(why) if self.has_crate(tracked) => Finding::Doubt(why.clone()),
+            // Cargo is left alone too, but that is of no interest here.
+            Err(_) => Finding::Choice,
         }
+    }
+
+    /// Whether the project has a crate, as far as that is known without a list of new files.
+    fn has_crate(&self, tracked: &[PathBuf]) -> bool {
+        let root = self.root();
+        let mut above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
+        tracked.iter().any(|file| file.ends_with(CARGO_MANIFEST))
+            || above.any(|dir| std::fs::symlink_metadata(dir.join(CARGO_MANIFEST)).is_ok())
     }
 
     /// The finding for uv, after that about its `versions`.

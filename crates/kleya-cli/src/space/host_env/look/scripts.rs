@@ -39,6 +39,14 @@ fn without_dots(path: &Path) -> Option<PathBuf> {
     Some(plain)
 }
 
+/// An error if it is `until` or later. Each question to the disk can take long.
+fn check_time(until: Instant) -> Result<(), String> {
+    if Instant::now() >= until {
+        return Err("to look for build scripts took too long".to_owned());
+    }
+    Ok(())
+}
+
 fn is_there(file: &Path) -> bool {
     std::fs::symlink_metadata(file).is_ok()
 }
@@ -61,16 +69,17 @@ impl Look {
             let renamed = crates.iter().map(|one| one.manifest.renamed().clone());
             let renamed: Vec<Renamed> = renamed.filter(|names| !names.is_empty()).collect();
             let mut crates = crates.iter();
-            crates.try_for_each(|one| self.judge_helpers(one, &scripts, &renamed))
+            crates.try_for_each(|one| {
+                check_time(until)?;
+                self.judge_helpers(one, &scripts, &renamed)
+            })
         });
         judged.err().map_or(Finding::Free, Finding::Doubt)
     }
 
     /// Read a file of the project. `None` if it is not there, and an error if it cannot be read.
     fn text_of(&self, file: &Path, until: Instant) -> Result<Option<String>, String> {
-        if Instant::now() >= until {
-            return Err("to look for build scripts took too long".to_owned());
-        }
+        check_time(until)?;
         match self.read_settings(file, false) {
             Content::Text(text) => Ok(Some(text)),
             Content::Absent => Ok(None),
@@ -94,14 +103,20 @@ impl Look {
         let of_project = of_project.map(|file| root.join(file).with_file_name(CARGO_MANIFEST));
         let above = self.start.ancestors().filter(|dir| dir.starts_with(&root));
         let above = above.map(|dir| dir.join(CARGO_MANIFEST));
-        // Only one that is there counts for the limit.
-        let manifests = of_project.chain(above).filter(|file| is_there(file));
-        let manifests: BTreeSet<PathBuf> = manifests.collect();
-        if manifests.len() > CARGO_MANIFESTS_MAX {
-            return Err(format!(
-                "the project has more than {CARGO_MANIFESTS_MAX} crates, and a build script of \
-                 one may start another Cargo"
-            ));
+        let named: BTreeSet<PathBuf> = of_project.chain(above).collect();
+        let mut manifests = Vec::new();
+        for path in named {
+            check_time(until)?;
+            // Only one that is there counts for the limit.
+            if is_there(&path) {
+                manifests.push(path);
+            }
+            if manifests.len() > CARGO_MANIFESTS_MAX {
+                return Err(format!(
+                    "the project has more than {CARGO_MANIFESTS_MAX} crates, and a build script \
+                     of one may start another Cargo"
+                ));
+            }
         }
         let mut crates = Vec::new();
         for path in manifests {
@@ -109,7 +124,7 @@ impl Look {
                 continue;
             };
             let manifest = Manifest::of(&text);
-            let scripts = self.scripts_of(&path, &manifest)?;
+            let scripts = self.scripts_of(&path, &manifest, until)?;
             if !scripts.is_empty() || !manifest.renamed().is_empty() {
                 crates.push(Crate {
                     path,
@@ -122,11 +137,17 @@ impl Look {
     }
 
     /// The build scripts that the manifest at `path` names and that are there.
-    fn scripts_of(&self, path: &Path, manifest: &Manifest) -> Result<Vec<PathBuf>, String> {
+    fn scripts_of(
+        &self,
+        path: &Path,
+        manifest: &Manifest,
+        until: Instant,
+    ) -> Result<Vec<PathBuf>, String> {
         let root = self.root();
         let dir = path.parent().unwrap_or(path);
         let mut scripts = Vec::new();
         for name in &manifest.scripts {
+            check_time(until)?;
             let script = without_dots(&dir.join(name)).filter(|script| script.starts_with(&root));
             let script = script.ok_or_else(|| {
                 let path = self.name_of(path);

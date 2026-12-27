@@ -6,9 +6,10 @@
 //! macOS nothing is noticed.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read as _,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -25,6 +26,17 @@ pub(super) struct Stuck {
     outer: u32,
     /// Waits for it, and was started below the other one.
     inner: u32,
+    /// Number of the locked file on its disk.
+    inode: u64,
+}
+
+/// What a list of the kernel says about locks.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Locks<'a> {
+    /// Who holds a lock of a file.
+    holders: BTreeMap<&'a str, BTreeSet<u32>>,
+    /// Who waits for one.
+    waiting: Vec<(&'a str, u32)>,
 }
 
 /// Looks for such a build below one program.
@@ -38,47 +50,52 @@ pub(super) struct Watch {
     is_told: bool,
 }
 
-/// The processes that wait for a lock, each with one that holds it.
-fn waiting(locks: &str) -> Vec<Stuck> {
-    let mut holders: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-    let mut waiting = Vec::new();
-    for line in locks.lines() {
-        // `3: FLOCK ADVISORY WRITE 100 103:01:17445839 0 EOF`, with `->` after the number for one
-        // that waits.
-        let mut words = line.split_whitespace().skip(1).peekable();
-        let is_waiting = words.next_if_eq(&"->").is_some();
-        let (Some("FLOCK"), Some(process), Some(file)) = (words.next(), words.nth(2), words.next())
-        else {
-            continue;
-        };
-        // One in another container has no number here.
-        let Ok(process) = process.parse() else {
-            continue;
-        };
-        if is_waiting {
-            waiting.push((file, process));
-        } else {
-            holders.entry(file).or_default().push(process);
+impl<'a> Locks<'a> {
+    fn of(list: &'a str) -> Self {
+        let mut locks = Self::default();
+        for line in list.lines() {
+            // `3: FLOCK ADVISORY WRITE 100 103:01:17445839 0 EOF`, with `->` after the number for
+            // one that waits. The last part of the file is its inode.
+            let mut words = line.split_whitespace().skip(1).peekable();
+            let is_waiting = words.next_if_eq(&"->").is_some();
+            let (Some("FLOCK"), Some(process), Some(file)) =
+                (words.next(), words.nth(2), words.next())
+            else {
+                continue;
+            };
+            // One in another container has no number here.
+            let Ok(process) = process.parse() else {
+                continue;
+            };
+            if is_waiting {
+                locks.waiting.push((file, process));
+            } else {
+                locks.holders.entry(file).or_default().insert(process);
+            }
         }
+        locks
     }
-    let pairs = waiting.into_iter().flat_map(|(file, inner)| {
-        let holders = holders.get(file).into_iter().flatten();
-        holders.map(move |outer| Stuck {
-            outer: *outer,
-            inner,
-        })
-    });
-    pairs.collect()
-}
 
-/// Whether the outer process has started the inner one, itself or through others, and `program`
-/// has started both.
-fn is_nested(stuck: Stuck, program: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
-    let parents = std::iter::successors(parent(stuck.inner), |process| parent(*process));
-    let above: Vec<u32> = parents.take(PARENTS_MAX).collect();
-    let outer = above.iter().position(|process| *process == stuck.outer);
-    let program = above.iter().position(|process| *process == program);
-    matches!((outer, program), (Some(outer), Some(program)) if outer <= program)
+    /// Each process that waits for one that has started it, itself or through others, if `program`
+    /// has started both.
+    fn nested<'b>(
+        &'b self,
+        program: u32,
+        parent: impl Fn(u32) -> Option<u32> + 'b,
+    ) -> impl Iterator<Item = Stuck> + 'b {
+        self.waiting.iter().filter_map(move |(file, inner)| {
+            let holders = self.holders.get(file)?;
+            let parents = std::iter::successors(parent(*inner), |process| parent(*process));
+            let above: Vec<u32> = parents.take(PARENTS_MAX).collect();
+            let last = above.iter().position(|process| *process == program)?;
+            let outer = above[..=last].iter().find(|one| holders.contains(one))?;
+            Some(Stuck {
+                outer: *outer,
+                inner: *inner,
+                inode: file.rsplit(':').next()?.parse().ok()?,
+            })
+        })
+    }
 }
 
 fn parent(process: u32) -> Option<u32> {
@@ -87,15 +104,21 @@ fn parent(process: u32) -> Option<u32> {
     parent.trim().parse().ok()
 }
 
-/// Whether `process` has a file below `dir` open. The directory for caches may be a link, and the
-/// kernel names what it leads to.
-fn uses(process: u32, dir: &Path) -> bool {
+/// Whether `process` has the file `inode` open, and below `dir`. The directory for caches may be a
+/// link, and the kernel names what it leads to. Cargo has locks elsewhere too, as in its home.
+///
+/// The number of the disk is not compared: some file systems give another one to programs.
+fn uses(process: u32, dir: &Path, inode: u64) -> bool {
     let Ok(dir) = dir.canonicalize() else {
         return false;
     };
     let files = fs::read_dir(format!("/proc/{process}/fd"));
     let mut files = files.into_iter().flatten().flatten();
-    files.any(|file| fs::read_link(file.path()).is_ok_and(|path| path.starts_with(&dir)))
+    files.any(|file| {
+        let file = file.path();
+        fs::read_link(&file).is_ok_and(|path| path.starts_with(&dir))
+            && fs::metadata(&file).is_ok_and(|meta| meta.ino() == inode)
+    })
 }
 
 impl Watch {
@@ -121,23 +144,22 @@ impl Watch {
         let mut locks = String::new();
         let file = File::open(LOCKS).ok()?;
         file.take(LOCKS_BYTES_MAX).read_to_string(&mut locks).ok()?;
-        let mut found = waiting(&locks).into_iter();
-        let found = found.find(|stuck| {
-            is_nested(*stuck, self.program, parent) && uses(stuck.inner, &self.builds)
-        });
+        let locks = Locks::of(&locks);
+        let mut found = locks.nested(self.program, parent);
+        let found = found.find(|stuck| uses(stuck.inner, &self.builds, stuck.inode));
         self.confirm(found)
     }
 
     fn confirm(&mut self, found: Option<Stuck>) -> Option<String> {
         let is_same = found.is_some() && found == self.before;
         self.before = found;
-        let Stuck { outer, inner } = found.filter(|_| is_same)?;
+        let Stuck { outer, inner, .. } = found.filter(|_| is_same)?;
         self.is_told = true;
         Some(format!(
-            "a build waits for ever: a build script of Cargo (process {outer}) has started another \
-             Cargo (process {inner}), and both use the build directory outside the mount; stop the \
-             build and run it with `env -u CARGO_BUILD_BUILD_DIR`, or remove that variable from \
-             the environment of the inner Cargo in the build script"
+            "a build waits for ever: Cargo (process {outer}) has started another Cargo (process \
+             {inner}), most likely by a build script, and both use the build directory outside the \
+             mount; stop the build and run it with `env -u CARGO_BUILD_BUILD_DIR`, or remove that \
+             variable from the environment of the inner Cargo in the build script"
         ))
     }
 }
@@ -161,14 +183,27 @@ broken
 
     #[test]
     fn who_waits_for_whom_is_read_from_the_list_of_the_kernel() {
-        let pair = |inner| Stuck { outer: 100, inner };
-        assert_eq!(waiting(LINES), [pair(120), pair(130)]);
-        assert_eq!(waiting(""), []);
+        let locks = Locks::of(LINES);
+        let holders = [("103:01:55", [100].into()), ("103:01:56", [200].into())];
+        assert_eq!(locks.holders, holders.into());
+        let waiting = [("103:01:55", 120), ("103:01:55", 130), ("103:01:99", 9)];
+        assert_eq!(locks.waiting, waiting);
+        assert_eq!(Locks::of(""), Locks::default());
         // A lock that several share.
-        let shared = "1: FLOCK ADVISORY READ 1 a 0 EOF\n1: FLOCK ADVISORY READ 2 a 0 EOF
-            1: -> FLOCK ADVISORY WRITE 3 a 0 EOF";
-        let outer: Vec<u32> = waiting(shared).iter().map(|stuck| stuck.outer).collect();
-        assert_eq!(outer, [1, 2]);
+        let shared = "1: FLOCK ADVISORY READ 1 a:b:7 0 EOF\n1: FLOCK ADVISORY READ 2 a:b:7 0 EOF
+            1: -> FLOCK ADVISORY WRITE 3 a:b:7 0 EOF";
+        let below = |outer| {
+            let parent = move |process| (process == 3).then_some(outer);
+            Locks::of(shared).nested(outer, parent).collect::<Vec<_>>()
+        };
+        let stuck = |outer| Stuck {
+            outer,
+            inner: 3,
+            inode: 7,
+        };
+        assert_eq!(below(1), [stuck(1)]);
+        assert_eq!(below(2), [stuck(2)]);
+        assert_eq!(below(4), []);
     }
 
     #[test]
@@ -183,8 +218,22 @@ broken
             5 => Some(5),
             _ => None,
         };
-        let is_nested =
-            |outer, inner, program| super::is_nested(Stuck { outer, inner }, program, parent);
+        let is_nested = |outer: u32, inner: u32, program| {
+            let file = "103:01:55";
+            let locks = Locks {
+                holders: [(file, [outer].into())].into(),
+                waiting: vec![(file, inner)],
+            };
+            let found: Vec<Stuck> = locks.nested(program, parent).collect();
+            let inode = 55;
+            let expected = Stuck {
+                outer,
+                inner,
+                inode,
+            };
+            assert!(found.is_empty() || found == [expected]);
+            !found.is_empty()
+        };
         assert!(is_nested(100, 120, 10));
         assert!(is_nested(100, 130, 10));
         // The program itself is the outer Cargo.
@@ -206,12 +255,15 @@ broken
         fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let own = std::process::id();
-        assert!(!uses(own, &link));
         let file = File::create(real.join("lock")).unwrap();
-        assert!(uses(own, &link) && uses(own, &real));
-        assert!(!uses(own, &dir.path().join("none")));
+        let inode = file.metadata().unwrap().ino();
+        assert!(uses(own, &link, inode) && uses(own, &real, inode));
+        assert!(!uses(own, &dir.path().join("none"), inode));
+        // Another file there is open, but not the one with the lock.
+        let elsewhere = File::create(dir.path().join("lock")).unwrap();
+        assert!(!uses(own, &real, elsewhere.metadata().unwrap().ino()));
         drop(file);
-        assert!(!uses(own, &real));
+        assert!(!uses(own, &real, inode));
         let shell = std::os::unix::process::parent_id();
         assert_eq!(parent(own), Some(shell));
         assert_eq!(parent(u32::MAX), None);
@@ -231,9 +283,11 @@ broken
         let (builds, other) = (dir.path().join("builds"), dir.path().join("other"));
         fs::create_dir(&builds).unwrap();
         fs::create_dir(&other).unwrap();
-        let script = "flock \"$1\" sh -c 'flock -w 20 \"$1\" true; true' sh \"$1\"; true";
+        // The one that waits also has a file in `other` open, which has nothing to do with it.
+        let script = "flock \"$1\" sh -c 'flock -w 20 \"$1\" true 8>\"$2\"; true' sh \"$@\"; true";
         let mut program = Command::new("sh");
-        program.args(["-c", script, "sh"]).arg(builds.join("lock"));
+        let program = program.args(["-c", script, "sh"]);
+        let program = program.arg(builds.join("lock")).arg(other.join("lock"));
         let mut program = program.process_group(0).spawn().unwrap();
         let mut elsewhere = Watch::new(other, program.id());
         let mut watch = Watch::new(builds, program.id());
@@ -259,6 +313,7 @@ broken
         let one = Stuck {
             outer: 100,
             inner: 120,
+            inode: 55,
         };
         let other = Stuck { inner: 121, ..one };
         assert_eq!(watch.confirm(None), None);
