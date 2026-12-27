@@ -449,3 +449,32 @@ async fn an_interrupt_ends_the_wait_for_the_local_daemon() {
     }
     setting.node.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_ends_the_wait_for_the_root_key() {
+    let setting = Setting::new().await;
+    let machine = &setting.bench.machine;
+    let path = machine.path("spaces/alpha.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["key_store"] = "op".into();
+    config["key_selector"] = "op://vault/item/field".into();
+    fs::write(&path, config.to_string()).unwrap();
+    // 1Password waits for its user.
+    let (tools, begun) = (machine.path("tools"), machine.path("begun"));
+    fs::create_dir(&tools).unwrap();
+    let script = format!("#!/bin/sh\n: > '{}'\nexec sleep 20\n", begun.display());
+    fs::write(tools.join("op"), script).unwrap();
+    fs::set_permissions(tools.join("op"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = setting.command(&[&SYNC[..], &["npm"], &TO_NODE].concat());
+    let others = std::env::var("PATH").unwrap();
+    command.env("PATH", format!("{}:{others}", tools.display()));
+    let sync = OnTerminal::start(command.into_std(), "");
+    wait_until(|| begun.exists()).await;
+    let interrupted = Instant::now();
+    sync.interrupt();
+    let (code, stdout, screen) = sync.end().await;
+    assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+    assert!(interrupted.elapsed() < INTERRUPT_MAX, "{screen}");
+    assert!(!setting.list().exists());
+    setting.node.end().await;
+}

@@ -9,6 +9,7 @@ use crate::{
     bus::resolve_bin_dir,
     clap_args::{SpaceCredsCommand, SpaceCredsSyncArgs},
     creds::{self, SecretDelivery, SecretInfo, SecretStore},
+    interrupt::block_until_interrupt,
     output,
     session::{now_unix, AtTerminal, Authorized, Plan, Receiver, Sources, Terms},
 };
@@ -114,6 +115,12 @@ fn check_still_paired(asked: &HostBinding) -> Result<()> {
     Ok(())
 }
 
+/// Unlock the root key. A key store can wait for its user.
+fn open_owner(cfg: &ParsedConfig, space: &str) -> Result<Owner> {
+    let (cfg, space) = (cfg.clone(), space.to_owned());
+    block_until_interrupt(move || Owner::open(&cfg, &space))
+}
+
 async fn run_sync(
     args: &SpaceCredsSyncArgs,
     cfg: &ParsedConfig,
@@ -147,7 +154,7 @@ async fn run_sync(
         },
         _ => Receiver::ThisMachine,
     };
-    let mut owner = Owner::open(cfg, name)?;
+    let mut owner = open_owner(cfg, name)?;
     let terms = Terms {
         receiver,
         space: name,
