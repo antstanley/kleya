@@ -148,3 +148,26 @@ pub(crate) fn answered_stability(asked: u32) -> u32 {
         FILE_SYNC
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody waits for the disk because of an attribute file, and nothing of the user is answered
+    /// before it is there.
+    #[test]
+    fn only_what_touches_nothing_of_the_user_is_promised_less() {
+        for touched in [Touched::Attributes, Touched::Unwritten] {
+            assert_eq!(Promise::Durable.after(touched), Promise::Later);
+        }
+        // If nobody has noted what a call did, it can be anything.
+        for touched in [Touched::Nothing, Touched::Other] {
+            assert_eq!(Promise::Durable.after(touched), Promise::Durable);
+        }
+        for promise in [Promise::None, Promise::Later] {
+            for touched in [Touched::Attributes, Touched::Other] {
+                assert_eq!(promise.after(touched), promise);
+            }
+        }
+    }
+}
