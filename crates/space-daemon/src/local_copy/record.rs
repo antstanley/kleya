@@ -30,8 +30,12 @@ fn invalid(reason: String) -> SpaceError {
 
 /// A record for a new copy at `path`, which has to be absolute.
 pub fn new_record(space_id: SpaceId, path: PathBuf) -> Result<LocalCopyRecord> {
-    let boot_id = fs::read_to_string(BOOT_ID_FILE)?;
-    LocalCopyRecord::new(space_id, path, boot_id.trim().to_owned())
+    LocalCopyRecord::new(space_id, path, boot_id()?)
+}
+
+/// The boot that the kernel is in.
+pub(super) fn boot_id() -> Result<String> {
+    Ok(fs::read_to_string(BOOT_ID_FILE)?.trim().to_owned())
 }
 
 /// Store the record in `space_dir`, durably.

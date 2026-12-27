@@ -344,6 +344,22 @@ impl Disk {
         Err(Errno::ENOSYS.into())
     }
 
+    /// Names in the directory `path`, or none if there is no such directory.
+    pub fn names(&self, path: &str) -> io::Result<Vec<String>> {
+        let dir = match self.dir(path) {
+            Err(err) if is_replaced(&err) => return Ok(Vec::new()),
+            dir => dir?,
+        };
+        let mut names = Vec::new();
+        for entry in entries(dir)?.iter() {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !matches!(name.as_str(), "." | "..") {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     /// Delete the file `path`, or a link itself.
     pub fn delete_file(&self, path: &str) -> io::Result<()> {
         let (dir, name, _) = self.place(path)?;

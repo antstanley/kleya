@@ -3,6 +3,9 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+/// How often the daemon is asked to go on until a workspace has to be there.
+const TRIES_MAX: u32 = 10;
+
 /// A copy of the machine in `root`. It is on a real disk, which `root` may not be.
 fn place_of(root: &Path) -> PathBuf {
     let name = root.file_name().unwrap();
@@ -42,6 +45,15 @@ impl Machine {
             (*headless, *copy, *wanted) = (false, true, Some(workspace()));
         }
         self.ask(request).await
+    }
+
+    /// Flush what programs have changed in the copy.
+    async fn flush_copy(&self) -> SpaceIpcResponse {
+        self.ask(SpaceIpcRequest::WsFlush {
+            ipc_version: IPC_VERSION_V1,
+            workspace: workspace(),
+        })
+        .await
     }
 
     async fn has_left_copy(&self) -> bool {
@@ -92,12 +104,7 @@ pub(super) async fn work(root: &Path) {
     fs::create_dir(there.join("sub")).unwrap();
     fs::rename(there.join("big"), there.join("sub/big")).unwrap();
     mark(root, "edited");
-    let ipc_version = IPC_VERSION_V1;
-    let flush = SpaceIpcRequest::WsFlush {
-        ipc_version,
-        workspace: workspace(),
-    };
-    assert_ok(&host.ask(flush).await);
+    assert_ok(&host.flush_copy().await);
     mark(root, "flushed");
     fs::write(there.join("late"), b"late").unwrap();
     mark(root, "late");
@@ -105,64 +112,93 @@ pub(super) async fn work(root: &Path) {
     mark(root, "released");
 }
 
-/// Whatever a program had written is on the disk or in the bucket. What is on the disk stays there
-/// until its user gives it up, and after that the workspace is used as before.
+/// Copy the workspace in, or go on with the copy, until its files are there.
+async fn attach(host: &Machine, path: &Path) {
+    assert_ok(&host.copy_to(path).await);
+    for _ in 0..TRIES_MAX {
+        if path.join("ws/dev").exists() {
+            return;
+        }
+        host.daemon.daemon().tend_local_copy().await;
+    }
+    let ipc_version = IPC_VERSION_V1;
+    let status = host.ask(SpaceIpcRequest::Status { ipc_version }).await;
+    panic!("the workspace is not there: {status:?}");
+}
+
+/// Whatever a program had written, with a daemon or without one, is in the workspace after the
+/// next attach and in the bucket after the next flush.
 async fn check(root: PathBuf) {
     let path = place_of(&root);
     let _leftovers = Leftovers(path.clone());
     let there = on_disk(&path.join("ws/dev"));
-    let ended = on_disk(&path.join(".kleya/ended/ws/dev")).unwrap_or_default();
     if let Some(there) = &there {
         assert!(is_marked(&root, "there") || *there == flushed());
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o500);
+        // A program does not notice that its daemon has ended.
+        fs::write(path.join("ws/dev/alone"), b"alone").unwrap();
     }
     let host = Machine::start(&root, "a").await;
-    let stored = host.committed().await;
-    let there = there.unwrap_or_default();
-    let mut wanted = Files::new();
-    if is_marked(&root, "edited") {
-        wanted.extend(edited());
-    }
-    wanted.extend(is_marked(&root, "late").then(|| ("late".to_owned(), b"late".to_vec())));
-    for (name, bytes) in &wanted {
-        let is_somewhere = [&there, &ended, &stored]
-            .iter()
-            .any(|tree| tree.get(name) == Some(bytes));
-        assert!(is_somewhere, "'{name}' is lost");
-    }
-    if is_marked(&root, "flushed") {
-        let in_bucket = |(name, bytes): (&String, &Vec<u8>)| stored.get(name) == Some(bytes);
-        assert!(edited().iter().all(in_bucket) && !stored.contains_key("c"));
-    }
-
     let is_left = host.has_left_copy().await;
     assert!(is_left || !path.join(".kleya/copy-id").exists());
     assert!(!(is_left && is_marked(&root, "released")));
-    if is_left {
-        let refused = host.copy_to(&path).await;
-        let invalid = SpaceIpcErrorCode::Invalid;
-        assert!(
-            matches!(&refused, SpaceIpcResponse::Error { code, .. } if *code == invalid),
-            "{refused:?}"
-        );
-        assert_eq!(on_disk(&path.join("ws/dev")).unwrap_or_default(), there);
-        assert!(!is_retained(&host.unmount(true, true).await));
+    attach(&host, &path).await;
+    let now = on_disk(&path.join("ws/dev")).unwrap();
+
+    let mut wanted = Files::new();
+    if is_marked(&root, "edited") {
+        wanted.extend(edited());
+        assert!(!now.contains_key("c"), "a deleted file is back");
     }
+    wanted.extend(is_marked(&root, "late").then(|| ("late".to_owned(), b"late".to_vec())));
+    // A workspace that was released already takes no more edits. They stay beside the new files.
+    let aside = on_disk(&path.join(".kleya/ended")).unwrap_or_default();
+    if there.is_some() {
+        let alone = b"alone".to_vec();
+        let is_aside = aside
+            .iter()
+            .any(|(name, it)| name.ends_with("/alone") && *it == alone);
+        assert!(is_aside || now.get("alone") == Some(&alone), "it is lost");
+        assert!(!is_aside || is_marked(&root, "late"), "{:?}", aside.keys());
+    }
+    for (name, bytes) in &wanted {
+        assert_eq!(now.get(name), Some(bytes), "'{name}' is lost");
+    }
+    let only_alone = aside.keys().all(|name| name.ends_with("/alone"));
+    assert!(only_alone, "{:?}", aside.keys());
+
+    assert_ok(&host.flush_copy().await);
+    assert_eq!(host.committed().await, now);
+    let ended = host.unmount(false, !aside.is_empty()).await;
+    assert!(!is_retained(&ended));
     host.stop().await;
     assert!(!path.exists(), "something of the copy is left");
-    let host = Machine::start(&root, "a").await;
-    assert_ok(&host.copy_to(&path).await);
-    while !path.join("ws/dev").exists() {
-        host.daemon.daemon().tend_local_copy().await;
-    }
-    assert_eq!(on_disk(&path.join("ws/dev")), Some(stored.clone()));
-    assert!(!is_retained(&host.unmount(false, false).await));
-    assert_eq!(host.committed().await, stored);
-    host.stop().await;
 }
 
-#[test]
-fn a_crash_with_a_local_copy_loses_no_file_and_calls_none_stored_that_is_not() {
-    at_every_step(&["seed"], "work in a copy", check);
+/// All steps together take minutes, so they are in parts that run beside each other.
+mod a_crash_with_a_local_copy_loses_no_file_and_calls_none_stored_that_is_not {
+    use super::*;
+
+    const PARTS: u64 = 4;
+
+    #[test]
+    fn part_1() {
+        at_steps(&["seed"], "work in a copy", (0, PARTS), check);
+    }
+
+    #[test]
+    fn part_2() {
+        at_steps(&["seed"], "work in a copy", (1, PARTS), check);
+    }
+
+    #[test]
+    fn part_3() {
+        at_steps(&["seed"], "work in a copy", (2, PARTS), check);
+    }
+
+    #[test]
+    fn part_4() {
+        at_steps(&["seed"], "work in a copy", (3, PARTS), check);
+    }
 }

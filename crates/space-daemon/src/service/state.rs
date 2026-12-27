@@ -174,6 +174,8 @@ pub(super) struct SuspendedSpace {
     pub(super) nfs: Option<NfsServerHandle>,
     /// Whether forcing the unmount failed as well.
     pub(super) still_mounted: bool,
+    /// The local copy, also once its files are deleted or kept.
+    pub(super) copy: Option<Arc<LocalCopy>>,
     /// Workspaces of which the bucket had everything and that the last grant did not permit.
     pub(super) settled: BTreeSet<WorkspaceName>,
     /// Until when the kernel may send what programs have written.

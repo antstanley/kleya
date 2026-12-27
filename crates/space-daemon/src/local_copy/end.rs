@@ -15,7 +15,8 @@ use nix::{
 use space_core::{
     limits::COPY_KEPT_ASIDE_MAX,
     local_copy::{
-        CopyProblem, CopyProblemReason, DiskKind, NotedFiles, Part, TreeRules, TreeState,
+        CopyProblem, CopyProblemReason, CopyProblems, DiskKind, NotedFiles, Part, TreeRules,
+        TreeState,
     },
     model::WorkspaceName,
     Result, SpaceError,
@@ -46,6 +47,8 @@ const LEAVING: &str = ".kleya/leaving";
 const LEAVING_NAME: &CStr = c"leaving";
 /// Where files are that cannot go back to their path.
 const ENDED_DIR: &str = ".kleya/ended";
+/// How the names begin that files and trees get there.
+const KEPT_PREFIX: &str = "kept-";
 
 /// What to do with a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,24 +416,138 @@ const fn kept(path: String) -> CopyProblem {
 
 /// Move the file that is leaving to a free name among those that stay. Returns its path.
 fn set_aside(disk: &Disk) -> Result<String> {
-    let moved = || -> io::Result<String> {
-        disk.ensure_dir(ENDED_DIR)?;
-        let (own, ended) = (disk.dir(OWN_DIR)?, disk.dir(ENDED_DIR)?);
-        for number in 1..=COPY_KEPT_ASIDE_MAX {
-            let name = format!("kept-{number}");
-            match rename_new((&own, LEAVING_NAME), (&ended, &c_name(&name)?)) {
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                moved => return moved.map(|()| format!("{ENDED_DIR}/{name}")),
-            }
+    let own = disk.dir(OWN_DIR).map_err(|err| fail(LEAVING, &err))?;
+    move_aside(disk, &own, LEAVING_NAME).map_err(|err| at("keep", LEAVING, &err))
+}
+
+/// Move `name` in `dir`, whatever it is, to a free name among those that stay.
+fn move_aside(disk: &Disk, dir: &OwnedFd, name: &CStr) -> io::Result<String> {
+    disk.ensure_dir(ENDED_DIR)?;
+    let ended = disk.dir(ENDED_DIR)?;
+    for number in 1..=COPY_KEPT_ASIDE_MAX {
+        let free = format!("{KEPT_PREFIX}{number}");
+        match rename_new((dir, name), (&ended, &c_name(&free)?)) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            moved => return moved.map(|()| format!("{ENDED_DIR}/{free}")),
         }
-        Err(io::Error::other("too many files were kept"))
+    }
+    Err(io::Error::other("too many files were kept"))
+}
+
+/// Move what is left of a directory away from its path, so that the copy can go on without it. It
+/// is no error if nothing is there.
+pub(super) fn set_dir_aside(disk: &Disk, path: &str) -> Result<()> {
+    let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let moved = || {
+        if disk.state(path)?.is_none() {
+            return Ok(());
+        }
+        // `..` changes in a directory that moves, so its owner has to be able to write to it.
+        disk.set_dir_mode(path, OWNER_ALL)?;
+        move_aside(disk, &disk.dir(above)?, &c_name(name)?).map(drop)
     };
-    moved().map_err(|err| at("keep", LEAVING, &err))
+    moved().map_err(|err| at("keep", path, &err))
+}
+
+/// The same for a tree that has [ended](end_tree) and of which files are left. Nothing notes the
+/// tree any more after that, so its workspace can be copied in anew.
+pub(super) fn set_tree_aside(vfs: &SpaceVfs, disk: &Disk, tree: &DiskTree) -> Result<()> {
+    set_dir_aside(disk, &ended_place(tree))?;
+    crash_point();
+    vfs.set_disk_tree(tree, None)
+}
+
+/// Files that were set aside, by this daemon or an earlier one. Directories in which nothing is
+/// left are deleted.
+pub(super) fn kept_aside(disk: &Disk) -> Result<CopyProblems> {
+    let mut found = CopyProblems::default();
+    let ended = match disk.dir(ENDED_DIR) {
+        Ok(dir) => dir,
+        Err(err) if is_replaced(&err) => return Ok(found),
+        Err(err) => return Err(fail(ENDED_DIR, &err)),
+    };
+    for name in names_in(&ended).map_err(|err| fail(ENDED_DIR, &err))? {
+        let name = name.to_string_lossy();
+        if !name.starts_with(KEPT_PREFIX) {
+            continue;
+        }
+        let path = format!("{ENDED_DIR}/{name}");
+        let before = found.count();
+        add_files(disk, path.clone(), &mut found);
+        if found.count() == before {
+            delete_all(disk, &path)?;
+        }
+    }
+    Ok(found)
+}
+
+/// Add every file at and below `path`. What cannot be read counts as one.
+fn add_files(disk: &Disk, path: String, found: &mut CopyProblems) {
+    let mut waiting = vec![path];
+    while let Some(path) = waiting.pop() {
+        let is_dir = matches!(disk.state(&path), Ok(Some(seen)) if seen.state.kind.is_dir());
+        let names = disk.dir(&path).and_then(|dir| names_in(&dir));
+        match names {
+            Ok(names) if is_dir => {
+                // A name that is no text can only be shown, so it is counted here.
+                for name in names {
+                    match name.to_str() {
+                        Ok(name) => waiting.push(format!("{path}/{name}")),
+                        Err(_) => found.add(kept(format!("{path}/{}", name.to_string_lossy()))),
+                    }
+                }
+            }
+            _ => found.add(kept(path)),
+        }
+    }
+}
+
+/// Files at `place` that end with the copy and are not in the store as they are, like
+/// [`end_tree`] finds them, without a change to any.
+pub(super) fn unstored(
+    vfs: &SpaceVfs,
+    disk: &Disk,
+    tree: &DiskTree,
+    place: &str,
+) -> Result<Vec<CopyProblem>> {
+    let (noted, ignore) = (vfs.noted_files(tree)?, vfs.ignore());
+    let rules = rules(tree, &ignore);
+    let mut found = Vec::new();
+    let mut waiting = vec![String::new()];
+    while let Some(prefix) = waiting.pop() {
+        let dir = format!("{place}/{prefix}");
+        let names = disk
+            .dir(dir.trim_end_matches('/'))
+            .and_then(|dir| names_in(&dir));
+        for name in names.map_err(|err| at("look at", &dir, &err))? {
+            let path = format!("{prefix}{}", name.to_string_lossy());
+            let full = format!("{place}/{path}");
+            let seen = disk
+                .state(&full)
+                .map_err(|err| at("look at", &full, &err))?;
+            let Some(seen) = seen else { continue };
+            let is_kept = match fate(rules, &noted, &path, &seen) {
+                Fate::Keep => true,
+                Fate::Compare => !disk
+                    .open_file(&full)
+                    .is_ok_and(|file| has_content(vfs, tree, &path, (&seen, file))),
+                Fate::Discard => false,
+                Fate::Delete | Fate::KeepDir => {
+                    if seen.state.kind.is_dir() {
+                        waiting.push(format!("{path}/"));
+                    }
+                    false
+                }
+            };
+            found.extend(is_kept.then(|| kept(full)));
+        }
+    }
+    Ok(found)
 }
 
 /// See to a file that was leaving when the daemon ended. It goes if it is one that `tree` has
 /// noted and the store has. If not, a program has put it there in that moment, and it is kept.
-fn finish_leaving(
+pub(super) fn finish_leaving(
     vfs: &SpaceVfs,
     disk: &Disk,
     tree: &DiskTree,
@@ -522,7 +639,7 @@ pub fn end_tree(
 }
 
 /// Rename a tree away from its path, so that no new program finds it.
-fn hide(disk: &Disk, place: &str, ended: &str) -> Result<()> {
+pub(super) fn hide(disk: &Disk, place: &str, ended: &str) -> Result<()> {
     for (end, _) in ended.match_indices('/').skip(1) {
         let dir = &ended[..end];
         disk.ensure_dir(dir).map_err(|err| fail(dir, &err))?;

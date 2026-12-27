@@ -11,6 +11,8 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 mod attaching;
 mod ending;
 mod failing;
+mod resuming;
+mod taken;
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -194,6 +196,28 @@ impl Copied {
     async fn begin_anew(&mut self) {
         self.host.daemon.take().unwrap().shutdown().await.unwrap();
         self.host.spawn();
+    }
+
+    /// End the daemon without its having touched the copy or the bucket, as if it was killed.
+    async fn kill(&mut self) {
+        let (path, away) = (self.path(), self.dir.path().join("away"));
+        set_mode(&path, 0o700);
+        fs::rename(&path, &away).unwrap();
+        self.host.crash().await;
+        fs::rename(&away, &path).unwrap();
+        set_mode(&path, 0o500);
+    }
+
+    /// Have the grant end, which leaves no file on the disk that the store has.
+    async fn outlive_the_grant(&self) {
+        self.host.lab.clock.advance(500 * DAY);
+        let daemon = self.host.daemon().daemon();
+        daemon.evict_ended_grant_if_needed().await;
+        assert!(!daemon.has_live_subkeys().await);
+    }
+
+    fn read(&self, path: &str) -> Vec<u8> {
+        fs::read(self.file(path)).unwrap()
     }
 
     /// End the daemon and start another one on the same state, without a grant.

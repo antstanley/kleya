@@ -877,9 +877,11 @@ impl SpaceDaemon {
         let (site, sources, blocked) = self.hydrator.status().await;
         let state = self.state.lock().await;
         let copy = match &state.space {
-            SpaceState::Attached(space) => space.copy.as_ref().and_then(|copy| copy.status()),
-            _ => None,
+            SpaceState::Attached(space) => space.copy.as_ref(),
+            SpaceState::Suspended(space) => space.copy.as_ref(),
+            SpaceState::Detached => None,
         };
+        let copy = copy.and_then(|copy| copy.status());
         let (config, mounted, mountpoint, leases) = match &state.space {
             SpaceState::Attached(space) => (
                 &space.config,

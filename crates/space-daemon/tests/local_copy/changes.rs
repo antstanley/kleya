@@ -246,6 +246,8 @@ fn what_cannot_be_stored_is_named_and_does_not_hold_up_the_rest() {
     fs::rename(at("c"), at("locked")).unwrap();
     fs::write(at("locked"), "more").unwrap();
     fs::set_permissions(at("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    // While it is open, no file that comes now gets its number and is taken for it.
+    let _deleted = File::open(at("d")).unwrap();
     fs::remove_file(at("d")).unwrap();
     File::create(at("huge"))
         .unwrap()

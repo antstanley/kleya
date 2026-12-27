@@ -3,8 +3,8 @@
 //! Its `copy-id` goes last. Until then every later try can tell that the directory is the copy.
 
 use super::{
-    disk::{at, entries, is_replaced, Disk, COPY_ID_FILE, OWN_DIR},
-    end::{delete_all, delete_but, keep_leaving},
+    disk::{at, is_replaced, Disk, COPY_ID_FILE, OWN_DIR},
+    end::{delete_all, delete_but, keep_leaving, kept_aside},
     place::with_open_dir,
 };
 use space_core::{
@@ -12,14 +12,14 @@ use space_core::{
     model::LocalCopyRecord,
     Result, SpaceError,
 };
-use space_nfs::crash_point;
+use space_nfs::{crash_point, QUARANTINE_PATH};
 use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
 
 /// Directories of a copy that has no `copy-id`.
 const SHELL_DIRS: [&str; 2] = [OWN_DIR, "ws"];
 const OWNER_ALL: u32 = 0o700;
 /// Directories that are empty once all trees have ended, the inner ones first.
-const EMPTY_DIRS: [&str; 3] = [".kleya/ended/ws", ".kleya/ended", "ws"];
+const EMPTY_DIRS: [&str; 4] = [".kleya/ended/ws", ".kleya/ended", QUARANTINE_PATH, "ws"];
 
 fn fail(path: &str, err: &io::Error) -> SpaceError {
     at("delete", path, err)
@@ -77,27 +77,20 @@ fn delete_empty(path: &Path) -> Result<()> {
     }
 }
 
-fn names_in(disk: &Disk, dir: &str) -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in entries(disk.dir(dir)?)?.iter() {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if !matches!(name.as_str(), "." | "..") {
-            names.push(name);
-        }
-    }
-    Ok(names)
-}
-
 /// Delete the copy at `path`, whose trees have all ended. If a program has put anything else into
 /// it, that is returned, and the copy stays.
 pub fn close(disk: &Disk, path: &Path) -> Result<Vec<CopyProblem>> {
     delete_all(disk, &format!("{OWN_DIR}/new"))?;
     keep_leaving(disk)?;
+    let aside = kept_aside(disk)?;
+    if aside.count() > 0 {
+        return Ok(aside.named().to_vec());
+    }
     let mut kept = Vec::new();
     for dir in EMPTY_DIRS {
         let above = dir.rsplit_once('/').map_or("", |(above, _)| above);
         let delete = || disk.delete_dir(dir);
-        let deleted = if above.is_empty() {
+        let deleted = if matches!(above, "" | "ws") {
             with_open_dir(disk, above, delete)
         } else {
             delete()
@@ -106,7 +99,7 @@ pub fn close(disk: &Disk, path: &Path) -> Result<Vec<CopyProblem>> {
             Ok(()) => {}
             Err(err) if is_replaced(&err) => {}
             Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                let names = names_in(disk, dir).map_err(|err| fail(dir, &err))?;
+                let names = disk.names(dir).map_err(|err| fail(dir, &err))?;
                 kept.extend(names.iter().map(|name| format!("{dir}/{name}")));
             }
             Err(err) => return Err(fail(dir, &err)),
@@ -114,7 +107,7 @@ pub fn close(disk: &Disk, path: &Path) -> Result<Vec<CopyProblem>> {
     }
     // The directories above are reported by what is in them.
     kept.retain(|path| !EMPTY_DIRS.contains(&path.as_str()));
-    let names = names_in(disk, "").map_err(|err| fail("", &err))?;
+    let names = disk.names("").map_err(|err| fail("", &err))?;
     let own = [OWN_DIR, "ws"];
     kept.extend(
         names

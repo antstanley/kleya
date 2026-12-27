@@ -12,6 +12,7 @@ use super::{
     place::{check_room, Placing, Progress, TreePlan},
     reading::{process_clock, Clock, Paces},
     record::delete_record,
+    recover::place_of,
 };
 use space_core::{
     limits::{COPY_ERROR_CHARS_MAX, COPY_PASS_GAP_MIN_SECONDS},
@@ -40,6 +41,9 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+mod left;
+mod taken;
+
 /// What passes need from one to the next. Whoever has it has the turn.
 struct Engine {
     /// Trees that programs may work in, and where they are.
@@ -58,6 +62,8 @@ pub struct Turn(OwnedMutexGuard<Engine>);
 enum Phase {
     #[default]
     Open,
+    /// Its files are from an earlier daemon or grant, and no pass reads them yet.
+    Left,
     /// Copying in has failed, and nothing is on the disk.
     Failed,
     /// Its files are being deleted.
@@ -85,8 +91,10 @@ struct Shown {
     last_pass_ms: Option<u64>,
     /// What the last pass has found.
     problems: CopyProblems,
-    /// What is left of trees that have ended.
+    /// What is left of trees that have ended, or that another host has.
     kept: BTreeMap<DiskTree, Vec<CopyProblem>>,
+    /// The same of trees that are not noted any more, so that they can be there again.
+    aside: CopyProblems,
     last_error: Option<String>,
     has_failed_pass: bool,
     /// Whether the copy is about to end: no pass runs but the last one, and nothing is copied in.
@@ -251,6 +259,7 @@ impl LocalCopy {
         let shown = self.shown();
         let state = match shown.phase {
             Phase::Ending => LocalCopyState::Ending,
+            Phase::Left => LocalCopyState::Left,
             Phase::Kept => LocalCopyState::Kept,
             Phase::Failed => LocalCopyState::Failed,
             Phase::Gone => return None,
@@ -259,11 +268,12 @@ impl LocalCopy {
             Phase::Open => LocalCopyState::Ready,
         };
         let mut problems = CopyProblems::default();
-        let kept = shown.kept.values().flatten();
+        let kept = shown.kept.values().flatten().chain(shown.aside.named());
         for problem in kept.chain(shown.problems.named()) {
             problems.add(problem.clone());
         }
-        let unnamed = shown.problems.count() - shown.problems.named().len() as u64;
+        let unnamed = |of: &CopyProblems| of.count() - of.named().len() as u64;
+        let unnamed = unnamed(&shown.problems) + unnamed(&shown.aside);
         let why = shown.why_failed.as_ref().or(shown.last_error.as_ref());
         let why = why.cloned();
         let is_copying = !shown.waiting.is_empty();
@@ -296,11 +306,11 @@ impl LocalCopy {
         std::mem::take(&mut *stop).store(true, Ordering::SeqCst);
     }
 
-    /// End what is under way, and let nothing begin any more. The keys of the store are gone.
-    pub fn abandon(&self) {
+    /// End what is under way, and let nothing begin any more but the last passes. The grant has
+    /// ended.
+    pub fn suspend(&self) {
         self.hold();
-        let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
-        stop.store(true, Ordering::SeqCst);
+        self.interrupt();
     }
 
     /// Do `work`, which blocks, beside the tasks of the runtime.
@@ -380,6 +390,7 @@ impl LocalCopy {
         purpose: PassPurpose,
         deadline: Option<Duration>,
     ) -> Result<Report> {
+        self.check_not_left()?;
         if engine.trees.is_empty() {
             return Ok(Report {
                 has_git_state: true,
@@ -470,6 +481,7 @@ impl LocalCopy {
             let took = (copy.clock)().saturating_sub(began);
             if is_settling_due((copy.clock)().saturating_sub(engine.settled_at)) {
                 copy.settle(engine)?;
+                copy.look_after_lost(engine)?;
             }
             Ok(took)
         });
@@ -504,6 +516,7 @@ impl LocalCopy {
     /// cut short, because the store can then have half of what a program has done.
     pub async fn begin_reading(&self) -> Result<Turn> {
         let (turn, _) = self.turn(None).await?;
+        self.check_not_left()?;
         if turn.0.trees.is_empty() || turn.0.gate.may_flush() {
             return Ok(turn);
         }
@@ -664,8 +677,11 @@ impl LocalCopy {
     pub async fn take_back(&self, workspace: &WorkspaceName) -> Result<()> {
         let (mut turn, _) = self.turn(None).await?;
         let tree = DiskTree::Workspace(workspace.clone());
-        let place = tree.path();
-        turn.0.trees.insert(tree, place);
+        // Another host may have taken it, and then it is somewhere else.
+        if self.vfs.disk_trees()?.get(&tree) == Some(&TreeState::Placed) {
+            let place = tree.path();
+            turn.0.trees.insert(tree, place);
+        }
         Ok(())
     }
 
@@ -678,7 +694,8 @@ impl LocalCopy {
         }
     }
 
-    /// Delete the files of a workspace that was left out and given up. Names those that stay
+    /// Delete the files of a workspace that was left out, or that another host has, and that was
+    /// given up. Names those that stay
     /// because the store does not have them.
     pub async fn end_workspace(
         self: &Arc<Self>,
@@ -688,16 +705,16 @@ impl LocalCopy {
         self.vfs.store().synced().await?;
         let (name, tree) = (workspace.clone(), DiskTree::Workspace(workspace.clone()));
         self.beside(move |copy| {
-            debug_assert!(!turn.0.trees.contains_key(&tree));
+            let mut turn = turn;
+            turn.0.trees.remove(&tree);
             copy.shown().placed.remove(&name);
             let disk = copy.disk()?;
-            let mut kept = end_tree(&copy.vfs, &disk, &tree, &tree.path())?;
-            kept.extend(end_worktree(
-                &copy.vfs,
-                &disk,
-                &DiskTree::Repository.path(),
-                &name,
-            )?);
+            // The state of the tree is what remembers that the worktree has to go too.
+            let repository = DiskTree::Repository.path();
+            let worktree = end_worktree(&copy.vfs, &disk, &repository, &name)?;
+            let place = place_of(&disk, &tree)?;
+            let mut kept = end_tree(&copy.vfs, &disk, &tree, &place)?;
+            kept.extend(worktree);
             let text = lost(&kept);
             copy.note_kept(tree, kept);
             Ok(text)
@@ -757,13 +774,14 @@ impl LocalCopy {
                 self.vfs.set_disk_tree(tree, None)?;
                 continue;
             }
-            let kept = end_tree(&self.vfs, &disk, tree, &tree.path())?;
+            let kept = end_tree(&self.vfs, &disk, tree, &place_of(&disk, tree)?)?;
             self.note_kept(tree.clone(), kept);
         }
         let kept: Vec<CopyProblem> = self.shown().kept.values().flatten().cloned().collect();
         if let Some(text) = lost(&kept) {
             return Ok(Some(text));
         }
+        self.shown().aside = CopyProblems::default();
         let left = close(&disk, &self.record.path)?;
         if let Some(text) = lost(&left) {
             self.note_kept(DiskTree::Repository, left);
@@ -787,6 +805,7 @@ impl LocalCopy {
         let discarded = discarded.await;
         let mut shown = self.shown();
         shown.kept.clear();
+        shown.aside = CopyProblems::default();
         shown.phase = if discarded.is_ok() {
             Phase::Gone
         } else {

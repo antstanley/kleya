@@ -205,7 +205,7 @@ pub(super) fn worktree_path(workspace: &WorkspaceName) -> String {
 }
 
 /// Where the tree is while it is written.
-fn new_place(tree: &DiskTree) -> String {
+pub(super) fn new_place(tree: &DiskTree) -> String {
     format!("{OWN_DIR}/new/{}", tree.path())
 }
 
