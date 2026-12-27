@@ -66,7 +66,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn stored(&self, binding: &HostBinding) -> Result<Option<HostBinding>> {
+    pub(super) fn stored(&self, binding: &HostBinding) -> Result<Option<HostBinding>> {
         load_host_binding(&self.handler.binding_path(binding))
     }
 

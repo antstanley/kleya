@@ -26,6 +26,7 @@ use kleya_net::{
         controller_handshake, node_handshake, AdmissionPurpose, ControllerAdmission, CoreControl,
     },
     identity::{load_host_binding, random_32, save_host_binding, HostIdentity},
+    leaving::Commitments,
     records::TrustRecords,
     revision,
     router::{BusRouter, BusServer, RemoteCoreAnswer},
@@ -49,6 +50,8 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+#[path = "core_loopback/leaving_clients.rs"]
+mod leaving_clients;
 #[path = "core_loopback/many_nodes.rs"]
 mod many_nodes;
 #[path = "core_loopback/receive_limits.rs"]
@@ -606,6 +609,7 @@ impl Lab {
             sealer: None,
             local_revision: "rev-new",
             allow_revision_mismatch: true,
+            commitments: Commitments::default(),
         }
     }
 }

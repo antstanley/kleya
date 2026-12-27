@@ -4,14 +4,14 @@ use super::*;
 use kleya_core::limits::CORE_SETUPS_MAX;
 
 /// A Node whose `kleyad` accepts connections and never says anything.
-struct SilentNode {
-    lab: Lab,
-    endpoint: kleya_net::Endpoint,
+pub(super) struct SilentNode {
+    pub(super) lab: Lab,
+    pub(super) endpoint: kleya_net::Endpoint,
     addrs: Vec<String>,
 }
 
 impl SilentNode {
-    async fn beside(lab: &Lab, host_id: &str) -> Result<Self> {
+    pub(super) async fn beside(lab: &Lab, host_id: &str) -> Result<Self> {
         let lab = lab.beside(host_id)?;
         let (endpoint, addrs) = lab.node_endpoint().await?;
         Ok(Self {
@@ -21,7 +21,7 @@ impl SilentNode {
         })
     }
 
-    fn at(&self) -> RemoteCoreOptions {
+    pub(super) fn at(&self) -> RemoteCoreOptions {
         RemoteCoreOptions {
             direct_addrs: self.addrs.clone(),
             ..RemoteCoreOptions::default()
@@ -90,7 +90,7 @@ impl DialsIn {
 
 impl Lab {
     /// Give this Lab's Node a binding that is still to be enrolled, under `host_id`.
-    fn pending(&self, host_id: &str) -> Result<HostBinding> {
+    pub(super) fn pending(&self, host_id: &str) -> Result<HostBinding> {
         let binding = HostBinding {
             host_id: host_id.into(),
             nonce: Blake3Digest::from_bytes(&random_32()?),
@@ -104,7 +104,7 @@ impl Lab {
         Ok(binding)
     }
 
-    fn by_fingerprint(&self) -> RemoteCoreOptions {
+    pub(super) fn by_fingerprint(&self) -> RemoteCoreOptions {
         RemoteCoreOptions {
             fingerprint: Some(self.node_id.fingerprint()),
             ..RemoteCoreOptions::default()
@@ -118,7 +118,7 @@ impl Lab {
 }
 
 impl Daemon {
-    async fn park_without_address(
+    pub(super) async fn park_without_address(
         &self,
         binding: &HostBinding,
     ) -> std::result::Result<RemoteCoreAnswer, revocation::Refusal> {
@@ -132,7 +132,7 @@ impl Daemon {
     }
 
     /// Wait until this many requests are under way or wait, and this many have a place.
-    async fn is_asked(&self, requests: usize, setups: usize) {
+    pub(super) async fn is_asked(&self, requests: usize, setups: usize) {
         let asked = || {
             let daemon = &self.handler;
             let now = (daemon.request_count(), daemon.session_setup_count());

@@ -7,6 +7,7 @@ use crate::{
         UNAUTHORIZED_CLOSE_CODE,
     },
     identity::{random_32, HostIdentity},
+    leaving::{attend, departed, Attended, Commitments},
     peers::{ActiveSession, CoreRegistration, PeerRole, Peers, Unauthenticated},
     storage::failure,
     streams::{serve_streams, BridgedStream, StreamBridge},
@@ -42,7 +43,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
+    net::{unix::OwnedReadHalf, UnixStream},
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
@@ -90,6 +91,7 @@ pub trait CoreSessionHandler: Send + Sync {
     fn prune_incoming_core(&self, now: tokio::time::Instant);
 
     /// Execute a `BusRequest::RevokeHost`: revoke a Node on this host without contacting it.
+    /// Runs to its end also if the client leaves.
     async fn handle_revoke_host(
         &self,
         binding: HostBinding,
@@ -97,12 +99,15 @@ pub trait CoreSessionHandler: Send + Sync {
     ) -> std::result::Result<RevokedHost, (BusErrorCode, String)>;
 
     /// Execute a `BusRequest::RemoteCoreRequest` from the local CLI against a remote Node.
+    ///
+    /// Dropped at an `await` if the client leaves, unless it holds one of its `commitments`.
     async fn handle_remote_core_request(
         &self,
         binding: HostBinding,
         frame: CoreFrame,
         options: RemoteCoreOptions,
         router: Arc<BusRouter>,
+        commitments: Commitments,
     ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)>;
 }
 
@@ -593,7 +598,7 @@ impl BusRouter {
         direction: StreamDirection,
         role: Option<u8>,
     ) -> std::result::Result<BusResponse, (BusErrorCode, String)> {
-        let (conn, stream_id, route_key_prefix, relays) = {
+        let (conn, stream_id, relays) = {
             let mut peers = self.peers.lock();
             let Some(session) = peers.sessions.get_mut(session_id) else {
                 return Err((
@@ -603,12 +608,7 @@ impl BusRouter {
             };
             let id = session.next_stream_id;
             session.next_stream_id += 1;
-            let rk = if direction == StreamDirection::Bi {
-                session.pending_outbound_route_key.take()
-            } else {
-                None
-            };
-            (session.conn.clone(), id, rk, session.relays.clone())
+            (session.conn.clone(), id, session.relays.clone())
         };
 
         let bridged = match direction {
@@ -617,7 +617,9 @@ impl BusRouter {
                     .open_bi()
                     .await
                     .map_err(|e| (BusErrorCode::Io, e.to_string()))?;
-                if let Some(rk) = route_key_prefix {
+                // Taken only now: a client that leaves while no stream opens must not take the
+                // key with it, which the first stream of the session has to carry.
+                if let Some(rk) = self.take_route_key(session_id) {
                     tx.write_all(&rk)
                         .await
                         .map_err(|e| (BusErrorCode::Io, e.to_string()))?;
@@ -650,6 +652,12 @@ impl BusRouter {
             role,
             claim_token,
         })
+    }
+
+    fn take_route_key(&self, session_id: &str) -> Option<[u8; 32]> {
+        let mut peers = self.peers.lock();
+        let session = peers.sessions.get_mut(session_id)?;
+        session.pending_outbound_route_key.take()
     }
 
     /// Close an active session by ID.
@@ -1158,95 +1166,177 @@ fn handle_register_request(
     }
 }
 
-async fn dispatch_bus_request(
-    req: BusRequest,
-    client_id: u64,
-    client_kind: BusClientKind,
-    router: &Arc<BusRouter>,
-    core_handler: Option<&Arc<dyn CoreSessionHandler>>,
-    notify_tx: &mpsc::UnboundedSender<BusResponse>,
-    owned_caps: &mut Vec<(CapabilityName, String)>,
-) -> BusResponse {
-    router.touch_activity();
-    if let Err(e) = req.validate() {
-        return BusResponse::Error {
-            code: BusErrorCode::Invalid,
-            reason: e.to_string(),
-        };
-    }
-    match req {
-        BusRequest::RegisterCapability { descriptor } => {
-            handle_register_request(descriptor, client_kind, router, notify_tx, owned_caps)
+/// One client of the bus, and what its requests need.
+struct BusClientPeer {
+    id: u64,
+    kind: BusClientKind,
+    router: Arc<BusRouter>,
+    core_handler: Option<Arc<dyn CoreSessionHandler>>,
+    notify_tx: mpsc::UnboundedSender<BusResponse>,
+}
+
+impl BusClientPeer {
+    /// Carry out one request. If the client leaves, this is dropped at an `await` that comes
+    /// while none of `commitments` is held. Every request says in
+    /// `03-capability-bus-ipc.md` ("Clients that leave") which of its parts these are.
+    async fn dispatch(
+        &self,
+        req: BusRequest,
+        owned_caps: &mut Vec<(CapabilityName, String)>,
+        commitments: &Commitments,
+    ) -> BusResponse {
+        self.router.touch_activity();
+        if let Err(e) = req.validate() {
+            return BusResponse::Error {
+                code: BusErrorCode::Invalid,
+                reason: e.to_string(),
+            };
         }
-        BusRequest::UnregisterCapability {
-            capability,
-            instance,
-        } => {
-            owned_caps.retain(|(c, i)| !(c == &capability && i == &instance));
-            if router.unregister_capability(&capability, &instance) {
+        match req {
+            BusRequest::DialPeer { .. } => {
+                let capability = owned_caps.first().cloned();
+                self.dial_peer(req, capability).await
+            }
+            BusRequest::OpenStream {
+                session_id,
+                direction,
+                role,
+            } => self
+                .router
+                .open_stream(&session_id, direction, role)
+                .await
+                .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason }),
+            BusRequest::RemoteCoreRequest {
+                binding,
+                frame,
+                options,
+            } => {
+                let handler = self.core_handler.as_ref();
+                let request = (*binding, frame, *options);
+                handle_remote_core_bus_request(request, &self.router, handler, commitments).await
+            }
+            BusRequest::RevokeHost { binding } => {
+                let _whole = commitments.begin();
+                let handler = self.core_handler.as_ref();
+                handle_revoke_host_bus_request(*binding, &self.router, handler).await
+            }
+            local => self.dispatch_local(local, owned_caps),
+        }
+    }
+
+    /// Carry out a request that waits for nothing.
+    fn dispatch_local(
+        &self,
+        req: BusRequest,
+        owned_caps: &mut Vec<(CapabilityName, String)>,
+    ) -> BusResponse {
+        let router = &self.router;
+        let found = |is_found: bool, reason: String| {
+            let code = BusErrorCode::NotFound;
+            if is_found {
                 BusResponse::Ok
             } else {
-                BusResponse::Error {
-                    code: BusErrorCode::NotFound,
-                    reason: format!("capability {capability}/{instance} not registered"),
-                }
+                BusResponse::Error { code, reason }
             }
+        };
+        match req {
+            BusRequest::RegisterCapability { descriptor } => {
+                handle_register_request(descriptor, self.kind, router, &self.notify_tx, owned_caps)
+            }
+            BusRequest::UnregisterCapability {
+                capability,
+                instance,
+            } => {
+                owned_caps.retain(|(c, i)| !(c == &capability && i == &instance));
+                let removed = router.unregister_capability(&capability, &instance);
+                let reason = format!("capability {capability}/{instance} not registered");
+                found(removed, reason)
+            }
+            BusRequest::ListCapabilities => BusResponse::Capabilities {
+                capabilities: router.list_capabilities(),
+            },
+            BusRequest::HostInfo => router.host_info(),
+            BusRequest::CloseSession { session_id } => {
+                let closed = router.close_session(&session_id);
+                found(closed, format!("unknown session {session_id}"))
+            }
+            BusRequest::SessionAuthenticated { session_id } => {
+                handle_session_authenticated(&session_id, self.kind, router)
+            }
+            BusRequest::DialPeer { .. }
+            | BusRequest::OpenStream { .. }
+            | BusRequest::RemoteCoreRequest { .. }
+            | BusRequest::RevokeHost { .. } => BusResponse::Error {
+                code: BusErrorCode::Invalid,
+                reason: "not a local request".into(),
+            },
         }
-        BusRequest::ListCapabilities => BusResponse::Capabilities {
-            capabilities: router.list_capabilities(),
-        },
-        BusRequest::HostInfo => router.host_info(),
-        BusRequest::DialPeer {
+    }
+
+    async fn dial_peer(
+        &self,
+        req: BusRequest,
+        owner_capability: Option<(CapabilityName, String)>,
+    ) -> BusResponse {
+        let BusRequest::DialPeer {
             peer,
             alpn,
             route_key,
             relay_url,
             direct_addrs,
-        } => {
-            let cli_owner = (client_kind == BusClientKind::Cli).then_some(client_id);
-            let cap_owner = owned_caps.first().cloned();
-            router
-                .dial_peer(
-                    peer,
-                    alpn,
-                    route_key,
-                    relay_url,
-                    direct_addrs,
-                    notify_tx.clone(),
-                    cli_owner,
-                    cap_owner,
-                )
-                .await
-                .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason })
-        }
-        BusRequest::CloseSession { session_id } => {
-            if router.close_session(&session_id) {
-                BusResponse::Ok
-            } else {
-                BusResponse::Error {
-                    code: BusErrorCode::NotFound,
-                    reason: format!("unknown session {session_id}"),
-                }
-            }
-        }
-        BusRequest::SessionAuthenticated { session_id } => {
-            handle_session_authenticated(&session_id, client_kind, router)
-        }
-        BusRequest::OpenStream {
-            session_id,
-            direction,
-            role,
-        } => router
-            .open_stream(&session_id, direction, role)
+        } = req
+        else {
+            let reason = "not a dial".into();
+            let code = BusErrorCode::Invalid;
+            return BusResponse::Error { code, reason };
+        };
+        let owner_client = (self.kind == BusClientKind::Cli).then_some(self.id);
+        self.router
+            .dial_peer(
+                peer,
+                alpn,
+                route_key,
+                relay_url,
+                direct_addrs,
+                self.notify_tx.clone(),
+                owner_client,
+                owner_capability,
+            )
             .await
-            .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason }),
-        BusRequest::RemoteCoreRequest {
-            binding,
-            frame,
-            options,
-        } => handle_remote_core_bus_request(*binding, frame, *options, router, core_handler).await,
-        BusRequest::RevokeHost { binding } => {
-            handle_revoke_host_bus_request(*binding, router, core_handler).await
+            .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason })
+    }
+
+    /// Carry out the requests of the client, one after another, until it has left and no request
+    /// of it is unread, or until `kleyad` gives it up because it does not read its answers.
+    async fn serve(
+        &self,
+        reader: &mut OwnedReadHalf,
+        owned_caps: &mut Vec<(CapabilityName, String)>,
+    ) {
+        loop {
+            let req = tokio::select! {
+                req = read_frame::<_, BusRequest>(reader) => req,
+                () = self.notify_tx.closed() => break,
+            };
+            let Ok(req) = req else {
+                break;
+            };
+            let commitments = Commitments::default();
+            let request = self.dispatch(req, owned_caps, &commitments);
+            // What the client sent before it left can still be a revocation, so its requests are
+            // read to the end.
+            let reply = match attend(request, &commitments, departed(reader.as_ref())).await {
+                Attended::Answered(reply) => reply,
+                Attended::Unheard(BusResponse::SessionOpened { session_id, .. }) => {
+                    // A session that nobody has heard of would stay open for ever.
+                    self.router.close_session(&session_id);
+                    continue;
+                }
+                Attended::Unheard(_) | Attended::Dropped => continue,
+            };
+            if self.notify_tx.send(reply).is_err() {
+                break;
+            }
         }
     }
 }
@@ -1292,15 +1382,15 @@ async fn handle_revoke_host_bus_request(
 }
 
 async fn handle_remote_core_bus_request(
-    binding: HostBinding,
-    frame: CoreFrame,
-    options: RemoteCoreOptions,
+    (binding, frame, options): (HostBinding, CoreFrame, RemoteCoreOptions),
     router: &Arc<BusRouter>,
     core_handler: Option<&Arc<dyn CoreSessionHandler>>,
+    commitments: &Commitments,
 ) -> BusResponse {
+    let (router, commitments) = (Arc::clone(router), commitments.clone());
     match core_handler {
         Some(handler) => handler
-            .handle_remote_core_request(binding, frame, options, Arc::clone(router))
+            .handle_remote_core_request(binding, frame, options, router, commitments)
             .await
             .map_or_else(
                 |(code, reason)| BusResponse::Error { code, reason },
@@ -1367,30 +1457,15 @@ async fn handle_bus_client(
 
     let (notify_tx, notify_rx) = mpsc::unbounded_channel::<BusResponse>();
     let writer_task = tokio::spawn(write_responses(writer, notify_rx));
-
+    let client = BusClientPeer {
+        id: client_id,
+        kind: hello.client_kind,
+        router: Arc::clone(&router),
+        core_handler,
+        notify_tx,
+    };
     let mut owned_caps: Vec<(CapabilityName, String)> = Vec::new();
-    loop {
-        let req = tokio::select! {
-            req = read_frame::<_, BusRequest>(&mut reader) => req,
-            () = notify_tx.closed() => break,
-        };
-        let Ok(req) = req else {
-            break;
-        };
-        let reply = dispatch_bus_request(
-            req,
-            client_id,
-            hello.client_kind,
-            &router,
-            core_handler.as_ref(),
-            &notify_tx,
-            &mut owned_caps,
-        )
-        .await;
-        if notify_tx.send(reply).is_err() {
-            break;
-        }
-    }
+    client.serve(&mut reader, &mut owned_caps).await;
 
     // Kernel EOF cleanup: immediately unregister all capabilities and close CLI sessions owned by this connection.
     for (cap, instance) in owned_caps {
@@ -1401,7 +1476,7 @@ async fn handle_bus_client(
     }
     router.active_bus_clients.fetch_sub(1, Ordering::Relaxed);
     router.touch_activity();
-    drop(notify_tx);
+    drop(client);
     let _ = writer_task.await;
 }
 
@@ -1619,6 +1694,7 @@ mod tests {
             _: CoreFrame,
             _: RemoteCoreOptions,
             _: Arc<BusRouter>,
+            _: Commitments,
         ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)> {
             Err((BusErrorCode::Invalid, "not under test".into()))
         }
@@ -2253,6 +2329,126 @@ mod tests {
         }
         assert!(read > 0 && read < NOTICES);
         host.stop().await;
+        Ok(())
+    }
+
+    /// Greet `host` as a local client of `kind`.
+    async fn local_client(host: &Host, kind: BusClientKind) -> Result<BusClient> {
+        let socket = host.run.path().join("run").join(KLEYAD_SOCKET_NAME);
+        let hello = BusHello {
+            ipc_version: IpcVersion::V1,
+            client_kind: kind,
+            revision: "testrev".into(),
+        };
+        BusClient::connect(&socket, &hello).await
+    }
+
+    fn loopback_dial(to: &Host) -> BusRequest {
+        let sockets = to.router.endpoint().bound_sockets();
+        let ipv4 = sockets.iter().filter(|s| s.is_ipv4());
+        BusRequest::DialPeer {
+            peer: to.router.identity().endpoint_id(),
+            alpn: AlpnName::space_v1(),
+            route_key: None,
+            relay_url: None,
+            direct_addrs: ipv4.map(|s| format!("127.0.0.1:{}", s.port())).collect(),
+        }
+    }
+
+    /// Less than the 30 seconds after which QUIC gives up a peer that says nothing.
+    const LEFT_LIMIT: Duration = Duration::from_secs(20);
+
+    async fn is_left_alone(host: &Host) {
+        let router = &host.router;
+        let alone = tokio::time::timeout(LEFT_LIMIT, async {
+            while router.active_bus_client_count() + router.active_session_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(
+            alone.await.is_ok(),
+            "a client or its session is still there"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_ends_with_the_client_that_asked_for_it() -> Result<()> {
+        for kind in [BusClientKind::Cli, BusClientKind::Capability] {
+            let (host, peer) = (Host::start().await?, Host::start().await?);
+            // A machine that is gone: its address takes packets and answers none.
+            let gone = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let mut dial = loopback_dial(&peer);
+            if let BusRequest::DialPeer { direct_addrs, .. } = &mut dial {
+                *direct_addrs = vec![gone.local_addr()?.to_string()];
+            }
+            let mut client = local_client(&host, kind).await?;
+            client.send(&dial).await?;
+            let mut packet = [0; 1];
+            let dialed = tokio::time::timeout(LEFT_LIMIT, gone.recv(&mut packet));
+            assert!(dialed.await.unwrap().is_ok());
+            drop(client);
+            is_left_alone(&host).await;
+            host.stop().await;
+            peer.stop().await;
+        }
+        Ok(())
+    }
+
+    /// A peer that lets this host open no more streams would otherwise keep the client's session.
+    #[tokio::test]
+    async fn stream_that_does_not_open_ends_with_its_client() -> Result<()> {
+        let (host, peer) = (Host::start().await?, Host::start().await?);
+        let _heard = peer.register("spaces", "one", None)?;
+        let mut client = local_client(&host, BusClientKind::Cli).await?;
+        let BusResponse::SessionOpened { session_id, .. } =
+            client.request(&loopback_dial(&peer)).await?
+        else {
+            unreachable!("the dial failed");
+        };
+        let open = BusRequest::OpenStream {
+            session_id,
+            direction: StreamDirection::Bi,
+            role: None,
+        };
+        let first = client.request(&open).await?;
+        assert!(
+            matches!(first, BusResponse::StreamReady { .. }),
+            "{first:?}"
+        );
+        client.send(&open).await?;
+        tokio::time::sleep(SILENCE).await;
+        assert_eq!(host.router.active_session_count(), 1);
+        drop(client);
+        is_left_alone(&host).await;
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_that_is_given_up_before_it_opens_leaves_the_route_key() -> Result<()> {
+        let (host, peer) = (Host::start().await?, Host::start().await?);
+        let key = Blake3Digest::from_bytes(&[7; 32]);
+        let _heard = peer.register("spaces", "one", Some(key.clone()))?;
+        let mut dial = loopback_dial(&peer);
+        if let BusRequest::DialPeer { route_key, .. } = &mut dial {
+            *route_key = Some(key.clone());
+        }
+        let mut client = local_client(&host, BusClientKind::Cli).await?;
+        let opened = client.request(&dial).await?;
+        let BusResponse::SessionOpened { session_id, .. } = opened else {
+            unreachable!("the dial failed: {opened:?}");
+        };
+        let router = &host.router;
+        let conn = router.peers.lock().sessions[&session_id].conn.clone();
+        // The peer allows one stream before it is authenticated.
+        let _only = conn.open_bi().await.unwrap();
+        let opening = router.open_stream(&session_id, StreamDirection::Bi, None);
+        assert!(tokio::time::timeout(SILENCE, opening).await.is_err());
+        let kept = router.take_route_key(&session_id);
+        assert_eq!(kept, Some([7; 32]));
+        host.stop().await;
+        peer.stop().await;
         Ok(())
     }
 

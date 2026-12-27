@@ -28,6 +28,7 @@ use kleya_net::{
         ControllerSession, CoreControl, HandshakeFailure,
     },
     identity::{load_host_binding, random_32},
+    leaving::Commitments,
     parse_endpoint_id,
     peers::CoreRegistration,
     records::{TrustRecord, TrustRecords, NODE_RECORDS_DIR},
@@ -710,6 +711,8 @@ impl DaemonCoreHandler {
             return Err((BusErrorCode::Io, reason.into()));
         }
         if call.frame == CoreFrame::Revoke {
+            // This host has revoked the Node already, and the Node has yet to hear of it.
+            let _whole = call.commitments.begin();
             return self.notify_revoked(&call, &router).await;
         }
         let bpath = self.binding_path(&call.binding);
@@ -722,6 +725,9 @@ impl DaemonCoreHandler {
         let node = self.expected_node(&call, &bpath, &router)?;
         let endpoint_turn = self.runtime.turns.endpoint(node).await;
         let mut session = self.controller_session(&call, &bpath, &router).await?;
+        // Up to here the request has changed nothing on the Node. From here on the Node may act on
+        // the frame, and would stop half way if its session ended with the client.
+        let _acting = (!call.frame.only_asks()).then(|| call.commitments.begin());
 
         if let Some(binary) = call.binary.take() {
             // A transfer can take minutes. Other requests to this Node proceed meanwhile.
@@ -919,6 +925,7 @@ impl DaemonCoreHandler {
             sealer: call.sealer,
             local_revision: &self.revision,
             allow_revision_mismatch: call.allow_revision_mismatch || self.allow_revision_mismatch,
+            commitments: call.commitments.clone(),
         };
         let outcome = controller_handshake(&conn, &mut admission).await;
         if enrolls && binding.state == HostBindingState::Paired {
@@ -954,6 +961,8 @@ pub struct CoreCall<'a> {
     pub binary: Option<PushSource>,
     /// Admit a paired Node of another revision for this request.
     pub allow_revision_mismatch: bool,
+    /// Held by the parts that go on although the client has left.
+    pub commitments: Commitments,
 }
 
 impl CoreCall<'_> {
@@ -968,6 +977,7 @@ impl CoreCall<'_> {
             sealer: None,
             binary: None,
             allow_revision_mismatch: false,
+            commitments: Commitments::default(),
         }
     }
 
@@ -1118,6 +1128,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
         frame: CoreFrame,
         options: RemoteCoreOptions,
         router: Arc<BusRouter>,
+        commitments: Commitments,
     ) -> CoreRpcResult<RemoteCoreAnswer> {
         if !options.direct_addrs.is_empty() {
             if let Some(ep_id) = binding
@@ -1162,6 +1173,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
             sealer: sealer_holder.as_ref().map(|s| s as &dyn ControllerSealer),
             binary,
             allow_revision_mismatch: options.allow_revision_mismatch,
+            commitments,
         };
         self.execute_remote_core_frame(call, router).await
     }
