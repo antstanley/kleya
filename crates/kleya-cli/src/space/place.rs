@@ -145,8 +145,10 @@ pub(super) struct Place {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Compared {
     Ready(Place),
-    /// The mount goes on with the store that the daemon has.
+    /// The mount goes on with the store that a daemon of an earlier version has.
     KeepsStore,
+    /// The setting names another place. The mount goes on as long as the Space is mounted.
+    OnlyRenews,
     /// The mount stops with this exit code, and the user has been told why.
     Refused(i32),
 }
@@ -246,32 +248,62 @@ async fn stop_at_difference(
     places: (&str, &str),
 ) -> Compared {
     let status = send_local_space_ipc(space.as_str(), &STATUS).await;
-    let open = match &status {
-        // A retained store is not open.
-        Ok(SpaceIpcResponse::Status {
-            store_retained: false,
-            mounted,
-            grant,
-            ..
-        }) => Some(Open {
-            is_mounted: *mounted,
-            grant_ends: grant.as_ref().map(|grant| grant.expires_at),
-        }),
-        _ => None,
-    };
+    let open = status.ok().as_ref().and_then(Open::of);
     let text = difference(space, setting, places, open);
-    if open.is_some_and(|open| open.is_mounted) {
+    if open == Some(Open::Mounted) {
         text.lines().for_each(output::hint);
-        return Compared::KeepsStore;
+        return Compared::OnlyRenews;
     }
     Compared::Refused(refuse(text))
 }
 
-/// What the daemon says of a store that it has open.
-#[derive(Debug, Clone, Copy)]
-struct Open {
-    is_mounted: bool,
-    grant_ends: Option<u64>,
+/// Fail unless the Space is still mounted, before a grant that was only to be renewed is sent.
+/// Otherwise the attach would open a store that is not where the setting names it.
+pub(super) async fn check_still_mounted(space: &SpaceName) -> Result<()> {
+    let status = send_local_space_ipc(space.as_str(), &STATUS).await;
+    if status.ok().as_ref().and_then(Open::of) == Some(Open::Mounted) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "space '{space}' is not mounted any more, so its grant was not renewed. Nothing was \
+         mounted or changed; repeat the command"
+    )))
+}
+
+/// How a daemon has a store open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Open {
+    Mounted,
+    /// Attached, for example by the controller of a Node with `--no-mount`.
+    WithoutMount {
+        grant_ends: Option<u64>,
+    },
+    Suspended,
+}
+
+impl Open {
+    /// `None` if no store is open.
+    fn of(status: &SpaceIpcResponse) -> Option<Self> {
+        let SpaceIpcResponse::Status {
+            store_retained,
+            mounted,
+            grant,
+            hydration,
+            ..
+        } = status
+        else {
+            return None;
+        };
+        if *store_retained {
+            // A daemon that has had no grant since its start has only found the store.
+            return hydration.is_some().then_some(Self::Suspended);
+        }
+        if *mounted {
+            return Some(Self::Mounted);
+        }
+        let grant_ends = grant.as_ref().map(|grant| grant.expires_at);
+        Some(Self::WithoutMount { grant_ends })
+    }
 }
 
 fn difference(
@@ -283,8 +315,7 @@ fn difference(
     let current = Path::new(current);
     let above = current.parent().unwrap_or(current);
     let move_store = setting.command(&format!("store move {space}"));
-    let is_mounted = open.is_some_and(|open| open.is_mounted);
-    let outcome = if is_mounted {
+    let outcome = if open == Some(Open::Mounted) {
         "The Space stays mounted with it, and only its grant is renewed."
     } else {
         "Nothing was mounted or changed."
@@ -299,11 +330,15 @@ fn difference(
     match open {
         None => lines.push(format!("to move it there:      {move_store}")),
         Some(open) => {
-            if !open.is_mounted {
-                let until = open.grant_ends.map(utc);
-                let until =
-                    until.map_or_else(String::new, |end| format!(", and its grant ends {end}"));
-                lines.push(format!("the Space is suspended{until}"));
+            match open {
+                Open::Mounted => {}
+                Open::Suspended => lines.push("the Space is suspended".into()),
+                Open::WithoutMount { grant_ends } => {
+                    let until = grant_ends.map(utc);
+                    let until =
+                        until.map_or_else(String::new, |end| format!(", and its grant ends {end}"));
+                    lines.push(format!("the Space is attached without a mount{until}"));
+                }
             }
             lines.push(format!(
                 "to move it there, run these and repeat the command:\n  {}\n  {move_store}",

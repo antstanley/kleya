@@ -87,7 +87,7 @@ A printed command has every option that the user gave, also the global `--config
 
 An access record is `access.signed` or one under `access-held/`. Both say that the first keys are not the current ones, and a manifest sealed with them would keep every host out. For the records the worker opens up to `INIT_RECORDS_READ_MAX` objects under each of `roots/`, `leases/` and `peers/`. An object larger than `ACCESS_RECORD_BYTES_MAX` is not read and counts as one that does not open. There must be at least one, and all of them must open.
 
-An option that is given must agree with the file, and an option that is left out is taken from it. Otherwise `init` exits `2`, names the option and the file, and changes nothing. A region from `KLEYA_REGION` counts as given. `--vcs` is the exception: only the manifest has it, so it applies as given, and is `both` if it is left out. The messages above repeat it.
+An option that is given must agree with the file, and an option that is left out is taken from it. Otherwise `init` exits `2`, names the option and the file, and changes nothing. A region from `KLEYA_REGION` counts as given. `--vcs` is the exception: only the manifest has it, so it applies as given, and is `both` if it is left out. The messages above repeat it. A `kleya space mount` that a message of `init` names has the `--config` that the user gave, because that file can name the [place of the local store](05-loopback-nfs-and-recovery.md#place-of-the-local-store).
 
 A configuration without a key, or a key without a configuration, is refused. If storing the key failed, `init` has removed the configuration again. If `init` was interrupted between the two, no key existed: move the configuration away and repeat `init`. `init` never deletes a key.
 
@@ -127,7 +127,7 @@ to move it there:      kleya space store move work
 to leave it there:     set spaces.work.store_dir to '/Users/me/.config/kleya/spaces'
 ```
 
-The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is mounted, the message says until when its grant lasts, and gives the commands to [unmount it first](05-loopback-nfs-and-recovery.md#moving-the-local-store). `unmount` compares nothing, so a Space can always be unmounted.
+The first way has `--config` with the file, unless it is the one that `kleya` finds by itself. If no line names a place, the message says `(no store_dir in '<file>')` or `(no configuration file)`. If the Space is attached without a mount or suspended, the message says so, and gives the commands to [unmount it first](05-loopback-nfs-and-recovery.md#moving-the-local-store). If it is mounted, `mount` only renews the grant: it says `The Space stays mounted with it, and only its grant is renewed.` in place of the second sentence, gives the same commands, and goes on. `unmount` compares nothing, so a Space can always be unmounted.
 
 **A new store.** If there was no store before the attach, `mount` says on stderr where it was made once the Space is mounted, with the volume, so that a mistyped path or a disk that is not connected is noticed. It asks nothing. The second line is printed only if no place was recorded for the Space on this host before:
 

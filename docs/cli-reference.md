@@ -388,7 +388,7 @@ kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|o
 
 Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
 
-The local store is where [`store_dir`](spaces.md#put-the-local-store-on-another-disk) in the configuration says. If a store exists elsewhere, or its disk is not there, the command exits `2` before it asks for a key, and changes nothing. When it makes a new store, it says on stderr where. If edits of this host are in [quarantine](#kleya-space-quarantine) and not restored, it names them on stderr with the commands that bring them back.
+The local store is where [`store_dir`](spaces.md#put-the-local-store-on-another-disk) in the configuration says. If a store exists elsewhere, or its disk is not there, the command exits `2` before it asks for a key, and changes nothing. If the Space is mounted already and the command only renews its grant, a store that is elsewhere is a warning. When it makes a new store, it says on stderr where. If edits of this host are in [quarantine](#kleya-space-quarantine) and not restored, it names them on stderr with the commands that bring them back.
 
 Exits with status 2 and signs no grant on a machine that [can never mount a Space](troubleshooting.md#this-machine-cannot-mount-a-space).
 

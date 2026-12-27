@@ -44,28 +44,65 @@ fn a_difference_says_what_a_store_that_is_open_needs_first() {
     assert!(closed.contains("\nto move it there:      kleya space store move work\n"));
     assert!(closed.ends_with("set spaces.work.store_dir to '/home/kleya'"));
     assert!(closed.contains(" Nothing was mounted or changed.\n"));
-    let mounted = say(Some(Open {
-        is_mounted: true,
-        grant_ends: Some(1_760_000_000),
-    }));
+    let mounted = say(Some(Open::Mounted));
     assert!(mounted.contains(" stays mounted with it, and only its grant is renewed.\n"));
-    // That end is over with the renewal.
-    assert!(!mounted.contains("Nothing was") && !mounted.contains("2025-10-09"));
-    let suspended = say(Some(Open {
-        is_mounted: false,
+    assert!(!mounted.contains("Nothing was"));
+    let without_mount = say(Some(Open::WithoutMount {
         grant_ends: Some(1_760_000_000),
     }));
+    assert!(without_mount.contains(" Nothing was mounted or changed.\n"));
+    let state = "the Space is attached without a mount, and its grant ends 2025-10-09T08:53:20Z\n";
+    assert!(without_mount.contains(state));
+    let suspended = say(Some(Open::Suspended));
     assert!(suspended.contains(" Nothing was mounted or changed.\n"));
-    assert!(suspended.contains("the Space is suspended, and its grant ends 2025-10-09T08:53:20Z\n"));
-    let without_end = say(Some(Open {
-        is_mounted: false,
-        grant_ends: None,
-    }));
-    assert!(without_end.contains("the Space is suspended\n"));
-    for open in [mounted, suspended, without_end] {
+    assert!(suspended.contains("the Space is suspended\n"));
+    for open in [mounted, without_mount, suspended] {
         let steps = "  kleya space unmount work --offline\n  kleya space store move work\n";
         assert!(open.contains(steps), "{open}");
     }
+}
+
+#[test]
+fn a_status_says_how_the_store_is_open() {
+    let status = |changes: serde_json::Value| {
+        let mut status = serde_json::json!({
+            "kind": "status", "space_name": "work", "space_id": "SPACE", "mounted": false,
+            "leased_workspaces": [], "online_peers": 0, "store_retained": false,
+        });
+        status["space_id"] = serde_json::to_value(space_core::model::SpaceId::from_raw_pubkeys(
+            &[1; 1952], &[2; 32],
+        ))
+        .unwrap();
+        let fields = status.as_object_mut().unwrap();
+        fields.extend(changes.as_object().unwrap().clone());
+        Open::of(&serde_json::from_value(status).unwrap())
+    };
+    let hydration = serde_json::json!({
+        "sources": [], "policy_blocked_reads": 0,
+        "cache": {"used_bytes": 0, "limit_bytes": 0, "evicted_chunks": 0, "uncached_chunks": 0},
+    });
+    let suspended = |mounted: bool| {
+        serde_json::json!({
+            "store_retained": true, "hydration": hydration, "mounted": mounted,
+        })
+    };
+    assert_eq!(
+        status(serde_json::json!({"mounted": true})),
+        Some(Open::Mounted)
+    );
+    let without_mount = Open::WithoutMount { grant_ends: None };
+    assert_eq!(status(serde_json::json!({})), Some(without_mount));
+    // The mount outlives the grant for as long as the last writes take.
+    for mounted in [false, true] {
+        assert_eq!(status(suspended(mounted)), Some(Open::Suspended));
+    }
+    // Only found on the disk.
+    assert_eq!(status(serde_json::json!({"store_retained": true})), None);
+    let failed = SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::NotFound,
+        reason: "not attached".into(),
+    };
+    assert_eq!(Open::of(&failed), None);
 }
 
 #[test]

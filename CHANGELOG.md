@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-**You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. `kleya space store move <name>` moves a store that exists, with every edit in it, to the place that the configuration names. It deletes the old store only after it has compared the copy. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
+**You can choose the disk for the local store of a Space.** Set `store_dir` under `[spaces]`, or `[spaces.<name>]` for one Space, in `config.toml`. Kleya records where a store is, so a changed line or a disk that is not connected stops a mount with a message instead of beginning an empty store. If the Space is mounted and you only renew its grant, a changed line is a warning. `kleya space mount` says where it makes a new store, and `kleya space status` shows the place. `kleya space store move <name>` moves a store that exists, with every edit in it, to the place that the configuration names. It deletes the old store only after it has compared the copy. See [Put the local store on another disk](docs/spaces.md#put-the-local-store-on-another-disk).
 
 **Breaking change.** `XDG_STATE_HOME` no longer moves the local store of a Space. `store_dir` under `[spaces]` in `config.toml` does. If you have set the variable for `kleya`, also in a shell function or alias:
 

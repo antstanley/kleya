@@ -491,7 +491,7 @@ The encrypted local store of the Space on this host is damaged, was made by anot
 
 ### `the local store of space '...' is not where the configuration says`
 
-[`store_dir`](spaces.md#put-the-local-store-on-another-disk) was added, changed or removed, or this command has read another configuration file. The store exists at another place, and Kleya does not begin a second one. Nothing was mounted or changed. The message has both places and the file.
+[`store_dir`](spaces.md#put-the-local-store-on-another-disk) was added, changed or removed, or this command has read another configuration file. The store exists at another place, and Kleya does not begin a second one. Nothing was mounted or changed. The message has both places and the file. If the Space was mounted already, the message says that it stays mounted, and only its grant is renewed.
 
 - To go on with the store where it is, set `store_dir` to the directory that the last line of the message names.
 - To move it to the place that the configuration names, run the command that the message shows, `kleya space store move <NAME>`. If the Space is mounted, unmount it first with `kleya space unmount <NAME> --offline`. Every edit [moves with the store](spaces.md#put-the-local-store-on-another-disk).
