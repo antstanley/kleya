@@ -39,7 +39,7 @@ pub enum Error {
         elapsed_seconds: u32,
     },
 
-    #[error("launch timed out after {elapsed_seconds}s for {node}")]
+    #[error("timed out after {elapsed_seconds}s waiting for {node}")]
     NodeWaitTimeout { node: String, elapsed_seconds: u32 },
 
     #[error("cancelled: {instance}")]

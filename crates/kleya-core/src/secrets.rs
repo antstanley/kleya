@@ -11,6 +11,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
+mod packet;
+
+pub use packet::{other_logins, SessionPacket};
+
 /// The one preset whose credential can also be a stored secret.
 pub const AGENT_PRESET: &str = "agent";
 

@@ -1,35 +1,26 @@
 //! `kleya space creds`: give the daemon of a Space credentials for the programs in it.
 
 use super::{
-    expect_space_ok, load_space_config, map_space_err, owner::Owner, send_local_space_ipc,
-    send_remote_space_ipc,
+    expect_space_ok, map_space_err, owner::Owner, send_local_space_ipc, send_remote_space_ipc,
 };
 use crate::{
     bindings::BindingStore,
-    bus::resolve_bin_dir,
     clap_args::{SpaceCredsCommand, SpaceCredsSyncArgs},
-    creds::{self, SecretDelivery, SecretInfo, SecretStore},
+    creds::{self, SecretInfo, SecretStore},
     interrupt::block_until_interrupt,
     output,
-    session::{now_unix, AtTerminal, Authorized, Plan, Receiver, Sources, Terms},
+    session::{
+        check_fits, prepare_to_send, AtTerminal, Authorized, Named, Purpose, Receiver, Terms,
+    },
 };
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::{
-    limits::{IPC_FRAME_BYTES_MAX, SECRET_COPY_HOURS_MAX},
-    secrets::PresetUse,
-    Error, ParsedConfig, Result,
-};
-use kleya_ipc::{forbid_core_dumps, HostBinding, HostBindingState};
+use kleya_core::{limits::SECRET_COPY_HOURS_MAX, Error, ParsedConfig, Result};
+use kleya_ipc::{HostBinding, HostBindingState};
 use space_core::{
     crypto::seal_credentials,
     limits::IPC_VERSION_V1,
     model::{SealedCredentials, SpaceIpcRequest, SpaceIpcResponse},
 };
-use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
-
-/// Room in a frame to a Node for what is around the sealed packet, such as the binding.
-const FRAME_ROOM_BYTES: usize = 4_096;
 
 fn invalid(reason: impl Into<String>) -> Error {
     Error::ConfigInvalid {
@@ -98,23 +89,6 @@ fn paired_node(handle: &str) -> Result<HostBinding> {
     Ok(binding)
 }
 
-/// Refuse to send if this machine does not trust exactly this Node any more.
-fn check_still_paired(asked: &HostBinding) -> Result<()> {
-    let now = BindingStore::open_default()?.read_by_id(&asked.host_id)?;
-    let is_same = now.is_some_and(|now| {
-        now.state == HostBindingState::Paired
-            && now.nonce == asked.nonce
-            && now.node_endpoint == asked.node_endpoint
-    });
-    if !is_same {
-        return Err(invalid(format!(
-            "node '{}' was revoked, removed or enrolled again in the meantime; nothing was sent",
-            asked.host_id
-        )));
-    }
-    Ok(())
-}
-
 /// Unlock the root key. A key store can wait for its user.
 fn open_owner(cfg: &ParsedConfig, space: &str) -> Result<Owner> {
     let (cfg, space) = (cfg.clone(), space.to_owned());
@@ -126,22 +100,10 @@ async fn run_sync(
     cfg: &ParsedConfig,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    forbid_core_dumps()?;
-    let uses: Result<Vec<PresetUse>> = args.presets.iter().map(|raw| raw.parse()).collect();
-    let uses = uses?;
-    check_ttl(args.ttl_hours)?;
     let name = args.name.as_str();
-    let mut configured = cfg.credentials.clone();
-    configured.extend(load_space_config(name)?.credential_sources);
-    let store = SecretStore::open_default()?;
-    let bin_dir = resolve_bin_dir(cfg).ok();
-    let sources = Sources {
-        provider: std::env::var_os("KLEYA_SESSION_PROVIDER").map(PathBuf::from),
-        bin_dir: bin_dir.as_deref(),
-        configured: &configured,
-        store: &store,
-    };
-    let plan = Plan::resolve(&uses, &sources)?;
+    check_ttl(args.ttl_hours)?;
+    let named = Named::read(&args.presets, Some(name), cfg)?;
+    let plan = named.plan()?;
     if args.persist_s3 {
         refuse_to_persist(&plan.stored())?;
     }
@@ -157,8 +119,10 @@ async fn run_sync(
     let mut owner = open_owner(cfg, name)?;
     let terms = Terms {
         receiver,
-        space: name,
-        ttl_hours: args.ttl_hours,
+        purpose: Purpose::Space {
+            name,
+            ttl_hours: args.ttl_hours,
+        },
     };
     let authorized = plan.authorize(&terms, &mut AtTerminal { cancel }).await?;
     // Last, because consent and the login of a source can take long.
@@ -168,7 +132,7 @@ async fn run_sync(
     let delivery = Delivery {
         cfg,
         space: name,
-        store: &store,
+        store: &named.store,
         receiver,
         binding: binding.as_ref(),
     };
@@ -177,9 +141,7 @@ async fn run_sync(
         sealed,
         persist_s3: args.persist_s3,
     };
-    delivery
-        .send(&request, &authorized.stored, expires, cancel)
-        .await?;
+    delivery.send(&request, &authorized, cancel).await?;
     output::line(format_args!("installed credentials for space '{name}'"))?;
     output::hint(format_args!(
         "programs in space '{name}' get them until {}",
@@ -233,26 +195,22 @@ impl Delivery<'_> {
     async fn send(
         &self,
         request: &SpaceIpcRequest,
-        stored: &[SecretInfo],
-        expires: u64,
+        authorized: &Authorized,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let is_node = matches!(self.receiver, Receiver::Node { .. });
-        assert_eq!(self.binding.is_some(), is_node);
-        if let Some(binding) = self.binding {
-            check_fits(request)?;
-            check_still_paired(binding)?;
-        }
-        let now = now_unix()?;
-        if expires <= now {
-            return Err(invalid(
-                "the credentials ended before they could be sent; nothing was sent",
-            ));
+        let node = match (self.receiver, self.binding) {
+            (Receiver::Node { handle, .. }, Some(binding)) => Some((handle, binding)),
+            _ => None,
+        };
+        assert_eq!(self.binding.is_some(), node.is_some());
+        if node.is_some() {
+            check_fits(&serde_json::to_vec(request).map_err(std::io::Error::other)?)?;
         }
         if cancel.is_cancelled() {
             return Err(Error::UserAborted);
         }
-        creds::record(self.store, &self.entries(stored, expires, now), now)?;
+        let until = authorized.packet.expires;
+        prepare_to_send(self.store, node, authorized, Some(until))?;
         let reply = ask_daemon(self.cfg, self.space, self.binding, request, cancel).await;
         if matches!(reply, Err(Error::UserAborted)) {
             output::hint(format_args!(
@@ -269,41 +227,10 @@ impl Delivery<'_> {
     /// What names the receiver in another command.
     fn node_flag(&self) -> String {
         match self.receiver {
-            Receiver::ThisMachine => String::new(),
+            Receiver::ThisMachine | Receiver::NewNode { .. } => String::new(),
             Receiver::Node { handle, .. } => format!(" --node {handle}"),
         }
     }
-
-    /// Lines for the list of deliveries. This machine has its stored secrets anyway.
-    fn entries(&self, stored: &[SecretInfo], expires: u64, now: u64) -> Vec<SecretDelivery> {
-        let Receiver::Node { handle, host_id } = self.receiver else {
-            return Vec::new();
-        };
-        let entries = stored.iter().map(|info| SecretDelivery {
-            time: now,
-            node: handle.to_owned(),
-            host_id: host_id.to_owned(),
-            name: info.name.clone(),
-            variable: info.variable.clone(),
-            fingerprint: info.fingerprint.clone(),
-            approved: false,
-            copy_until: Some(expires),
-        });
-        entries.collect()
-    }
-}
-
-/// Refuse a packet that is too large for the way to a Node, before it is in the list.
-fn check_fits(request: &SpaceIpcRequest) -> Result<()> {
-    let bytes = serde_json::to_vec(request).map_err(std::io::Error::other)?;
-    let encoded = B64.encode(bytes).len();
-    if encoded + FRAME_ROOM_BYTES > IPC_FRAME_BYTES_MAX {
-        return Err(invalid(
-            "the secrets are too large together for one delivery to a Node; nothing was sent. \
-             Name fewer secrets",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

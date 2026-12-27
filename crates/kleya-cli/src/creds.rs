@@ -107,8 +107,8 @@ fn refuse_on_node() -> Result<()> {
     if is_node {
         return Err(invalid(
             "this machine is a Node, and a secret would stay on its disk; store it on your own \
-             machine, and send it from there with: kleya space creds sync SPACE --preset NAME \
-             --node HANDLE",
+             machine, and send it from there with --preset NAME, for one program with kleya node \
+             exec and the commands like it, or for a Space with kleya space creds sync",
         ));
     }
     Ok(())
@@ -231,19 +231,27 @@ fn hint_at_other_sources(name: &SecretName, cfg: &ParsedConfig) {
     }
 }
 
+/// Why the operator reads what a Node got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Parting {
+    Revoked,
+    /// Nobody can use its memory and disk any more, as far as Kleya knows.
+    Terminated,
+}
+
 /// Say which stored secrets the machine with one of `host_ids` got. Nothing if it got none.
-pub(crate) fn warn_of_deliveries(node: &str, host_ids: &[String]) {
+pub(crate) fn warn_of_deliveries(node: &str, host_ids: &[String], parting: Parting) {
     let read = files::default_root().and_then(|root| deliveries::read(&root));
     let list = read.unwrap_or_else(|error| Deliveries {
         entries: Vec::new(),
         problems: vec![error.to_string()],
     });
-    for line in warning(node, host_ids, &list) {
+    for line in warning(node, host_ids, &list, parting) {
         output::hint(line);
     }
 }
 
-fn warning(node: &str, host_ids: &[String], list: &Deliveries) -> Vec<String> {
+fn warning(node: &str, host_ids: &[String], list: &Deliveries, parting: Parting) -> Vec<String> {
     let got = list
         .entries
         .iter()
@@ -254,11 +262,17 @@ fn warning(node: &str, host_ids: &[String], list: &Deliveries) -> Vec<String> {
     got.sort();
     let mut lines = Vec::new();
     if !got.is_empty() {
-        lines.push(format!(
-            "node '{node}' got stored secrets and can use each until its issuer ends it: {}. If \
-             the Node is not trusted any more, end them there",
-            got.join(", ")
-        ));
+        let got = got.join(", ");
+        lines.push(match parting {
+            Parting::Revoked => format!(
+                "node '{node}' got stored secrets and can use each until its issuer ends it: \
+                 {got}. If the Node is not trusted any more, end them there"
+            ),
+            Parting::Terminated => format!(
+                "node '{node}' had got stored secrets, and each works until its issuer ends it: \
+                 {got}. If a program there can have passed them on, end them there"
+            ),
+        });
     }
     if !list.problems.is_empty() {
         lines.extend(list.problems.iter().cloned());
@@ -356,7 +370,9 @@ mod tests {
             entries: vec![entry],
             problems: Vec::new(),
         };
-        let of = |host: &str, list: &Deliveries| warning("dev", &[host.to_owned()], list);
+        let of = |host: &str, list: &Deliveries| {
+            warning("dev", &[host.to_owned()], list, Parting::Revoked)
+        };
         assert_eq!(of("other", &list).len(), 0);
         let lines = of("box", &list);
         assert_eq!(lines.len(), 1);

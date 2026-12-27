@@ -27,6 +27,8 @@ pub type Call = BTreeMap<String, String>;
 pub enum Answer {
     Reply(String),
     Refusal(u16, &'static str),
+    /// A refusal with status 400, a code and a message.
+    Because(&'static str, &'static str),
     /// The connection ends after the request was sent.
     Lost,
 }
@@ -73,6 +75,7 @@ impl FakeEc2 {
             ssm: aws_sdk_ssm::Client::from_conf(ssm),
             region: "eu-west-1".into(),
             scope: "000000000000/eu-west-1".into(),
+            setup: None,
         }
     }
 
@@ -112,6 +115,13 @@ impl FakeEc2 {
     }
 }
 
+fn refusal(code: &str, message: &str) -> String {
+    format!(
+        "<Response><Errors><Error><Code>{code}</Code><Message>{message}</Message></Error>\
+         </Errors><RequestID>r-1</RequestID></Response>"
+    )
+}
+
 impl HttpConnector for FakeEc2 {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let (action, answer) = self.answer(request.body().bytes().unwrap_or_default());
@@ -121,13 +131,8 @@ impl HttpConnector for FakeEc2 {
                 return HttpConnectorFuture::ready(Err(lost));
             }
             Answer::Reply(body) => (200, format!("<{action}Response>{body}</{action}Response>")),
-            Answer::Refusal(status, code) => (
-                status,
-                format!(
-                    "<Response><Errors><Error><Code>{code}</Code><Message>refused by the test\
-                     </Message></Error></Errors><RequestID>r-1</RequestID></Response>"
-                ),
-            ),
+            Answer::Refusal(status, code) => (status, refusal(code, "refused by the test")),
+            Answer::Because(code, message) => (400, refusal(code, message)),
         };
         let status = StatusCode::try_from(status).unwrap();
         HttpConnectorFuture::ready(Ok(HttpResponse::new(status, SdkBody::from(body))))

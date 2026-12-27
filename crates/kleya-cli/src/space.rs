@@ -79,8 +79,11 @@ use access::INTERRUPTED;
 pub(crate) use grants::{attach_new_node, enter_on_node, Scope};
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
+pub(crate) use place::size;
+pub(crate) use quarantine::has_unrestored;
 pub use sign_commit::with_shim_command;
 use start::start_local_space;
+pub(crate) use status::retained_store;
 pub(crate) use unmount::unmount_at;
 
 /// Instance by which a Node knows a capability that has no instances of its own.
@@ -173,8 +176,9 @@ pub async fn run_space(
             name,
             ws,
             no_watch,
+            own_variables,
             argv,
-        } => exec::run_space_exec(&name, &ws, &argv, !no_watch).await,
+        } => exec::run_space_exec(&name, &ws, &own_variables, &argv, !no_watch).await,
         SpaceCommand::Gc { name, dry_run } => {
             place::check_marks(cfg, &parse_space_name(&name)?, &format!("gc {name}"))?;
             run_space_gc(cfg, &name, dry_run, cancel).await
@@ -842,8 +846,21 @@ pub(crate) enum RemoteUnmount {
 
 /// Names of the Spaces that are configured on this host, in order.
 pub(crate) fn configured_spaces() -> Result<Vec<SpaceName>> {
+    configured_in(&spaces_config_dir()?)
+}
+
+/// [`configured_spaces`] for a command that creates nothing, also not their directory.
+pub(crate) fn configured_spaces_here() -> Result<Vec<SpaceName>> {
+    let dir = spaces_config_path()?;
+    if dir.try_exists()? {
+        return configured_in(&dir);
+    }
+    Ok(Vec::new())
+}
+
+fn configured_in(dir: &Path) -> Result<Vec<SpaceName>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(spaces_config_dir()?)? {
+    for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_none_or(|kind| kind != "json") {
             continue;
@@ -986,7 +1003,7 @@ fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
 }
 
 /// Decode and validate the reply of a Space on a Node.
-fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
+pub(crate) fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
     let invalid = || invalid_reply("the Node's kleya-spaced", "SpaceIpcResponse");
     let raw = B64.decode(payload_b64).map_err(|_| invalid())?;
     let reply: SpaceIpcResponse = serde_json::from_slice(&raw).map_err(|_| invalid())?;
@@ -1181,6 +1198,12 @@ fn find_trusted_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
 }
 
 fn spaces_config_dir() -> Result<PathBuf> {
+    let dir = spaces_config_path()?;
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn spaces_config_path() -> Result<PathBuf> {
     let dir = if let Some(override_dir) =
         std::env::var_os("KLEYA_SPACES_DIR").filter(|v| !v.is_empty())
     {
@@ -1194,7 +1217,6 @@ fn spaces_config_dir() -> Result<PathBuf> {
             })?;
         home.join(".config/kleya/spaces")
     };
-    ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -1208,6 +1230,11 @@ pub(crate) fn any_space_configured() -> bool {
     })
 }
 
+/// Where a Space is mounted on this host if nothing else is said.
+pub(crate) fn usual_mountpoint(name: &SpaceName) -> Option<PathBuf> {
+    default_mountpoint(name).ok()
+}
+
 fn default_mountpoint(name: &SpaceName) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -1218,7 +1245,7 @@ fn default_mountpoint(name: &SpaceName) -> Result<PathBuf> {
     Ok(home.join("space").join(name.as_str()))
 }
 
-fn now_unix() -> Result<u64> {
+pub(crate) fn now_unix() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Io(io::Error::other("system clock unavailable")))?
@@ -1406,7 +1433,7 @@ async fn confirm_on_terminal(question: String, cancel: &CancellationToken) -> Re
     Err(Error::UserAborted)
 }
 
-fn utc(unix: u64) -> String {
+pub(crate) fn utc(unix: u64) -> String {
     let time = i64::try_from(unix)
         .ok()
         .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());

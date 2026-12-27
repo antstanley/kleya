@@ -4,9 +4,11 @@
 use crate::{
     bindings::{can_be_of, BindingStore},
     clap_args::{Cli, TerminateArgs},
+    creds::{warn_of_deliveries, Parting},
     dispatch::{ask_within, confirm_or_cancel, drop_typed_ahead, Answer},
     exit_code::code_for,
     node::{refuse_unmanaged, resolve_provider_node_id},
+    node_revoke::same_machine,
     output,
     plugin::{
         build_provider_config, resolve_active_provider, resolve_node_provider_binary,
@@ -95,8 +97,7 @@ pub async fn run_within(
     // A plugin or Node that is missing is found before any Space is unmounted.
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let (region, profile) = (cli.region.as_deref(), cli.profile.as_deref());
-    let pcfg = build_provider_config(cfg, &provider, region, profile);
+    let pcfg = build_provider_config(cfg, &provider);
     let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
     let target_id = match &known {
         Some(known) => ProviderNodeId::new(&known.host_id)?,
@@ -127,8 +128,14 @@ pub async fn run_within(
 
     client.terminate(target_id.clone(), pcfg, cancel).await?;
     let _ = client.shutdown().await;
-    let _ = store.remove(target_id.as_str())?;
-    output::line(format_args!("terminated {target_id}"))?;
+    // Before the binding goes, which knows the other names of the machine.
+    let host_ids = binding.as_ref().map(same_machine);
+    let removed = store.remove(target_id.as_str());
+    let shown = output::line(format_args!("terminated {target_id}"));
+    let host_ids = host_ids.unwrap_or_else(|| vec![target_id.as_str().to_owned()]);
+    warn_of_deliveries(target_id.as_str(), &host_ids, Parting::Terminated);
+    removed?;
+    shown?;
     Ok(0)
 }
 

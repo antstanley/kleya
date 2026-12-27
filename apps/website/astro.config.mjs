@@ -53,6 +53,7 @@ export default defineConfig({
             { slug: "guides/capabilities" },
             { slug: "guides/networking" },
             { slug: "guides/credentials" },
+            { slug: "guides/aws-setup" },
           ],
         },
         {

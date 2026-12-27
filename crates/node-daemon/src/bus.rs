@@ -2,10 +2,12 @@
 //! and `kleyad-streams.sock` stream-claiming dispatcher for `kleya-noded`.
 
 use crate::{
+    credentials::RunCredentials,
     failure,
     programs::Programs,
     session::{
-        close_session_on_bus, serve_session, ControlChannel, SessionContext, SessionStreams,
+        close_session_on_bus, sanitize_reason, serve_session, ControlChannel, SessionContext,
+        SessionStreams,
     },
     storage::private_dir,
     LOCAL_REVISION,
@@ -16,7 +18,9 @@ use kleya_ipc::{
     BusClientKind, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy, CapabilityDescriptor,
     PrivateUnixListener, StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
-use node_core::{NodeReadinessProbe, OpReplayRing, StreamRole};
+use node_core::{
+    NodeControlReply, NodeControlRequest, NodeReadinessProbe, OpReplayRing, StreamRole, HEALTH_OK,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -29,6 +33,7 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 /// Minimum reconnect delay (`200 ms`).
 pub const RECONNECT_MIN: Duration = Duration::from_millis(200);
@@ -118,33 +123,56 @@ fn resolve_sockets(opts: &NodeDaemonOptions) -> Result<(PathBuf, PathBuf, PathBu
     Ok((run_dir, kleyad_sock, streams_sock))
 }
 
-/// Serve `<run>/caps/nodes/default.sock` for local health/control probes (`CoreFrame::CapabilityControl`).
-async fn serve_control_socket(listener: PrivateUnixListener, cancel: CancellationToken) {
+/// Serve `<run>/caps/nodes/default.sock`, which gets the payload of `CoreFrame::CapabilityControl`.
+async fn serve_control_socket(
+    listener: PrivateUnixListener,
+    credentials: Arc<RunCredentials>,
+    cancel: CancellationToken,
+) {
     loop {
         let stream = tokio::select! {
             () = cancel.cancelled() => return,
             stream = listener.accept() => stream,
         };
+        let credentials = Arc::clone(&credentials);
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, handle_local_control(stream)).await;
+            let answered = handle_local_control(stream, &credentials);
+            let _ = tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, answered).await;
         });
     }
 }
 
-async fn handle_local_control(mut stream: UnixStream) -> Result<()> {
+/// Answer one request. Neither the answer nor the log quotes it, because it can have secrets.
+fn answer_control(payload: &[u8], credentials: &RunCredentials) -> NodeControlReply {
+    let refused = |reason: String| NodeControlReply::Invalid { reason };
+    match serde_json::from_slice(payload) {
+        Err(_) => refused("not a request of this revision".into()),
+        Ok(NodeControlRequest::Health {}) => NodeControlReply::Health {
+            capability: CAPABILITY_NAME.into(),
+            instance: CAPABILITY_INSTANCE.into(),
+            revision: LOCAL_REVISION.into(),
+            status: HEALTH_OK.into(),
+        },
+        Ok(NodeControlRequest::RunCredentials { id, packet }) => {
+            match credentials.keep(id, packet) {
+                Ok(()) => NodeControlReply::Ok,
+                Err(error) => refused(sanitize_reason(&error)),
+            }
+        }
+    }
+}
+
+async fn handle_local_control(mut stream: UnixStream, credentials: &RunCredentials) -> Result<()> {
     let len = stream.read_u32().await? as usize;
     if len == 0 || len > kleya_ipc::FRAME_MAX {
         return Err(failure("invalid capability control payload length"));
     }
-    let mut payload = vec![0u8; len];
+    let mut payload = Zeroizing::new(vec![0u8; len]);
     stream.read_exact(&mut payload).await?;
-    let reply = serde_json::to_vec(&serde_json::json!({
-        "capability": CAPABILITY_NAME,
-        "instance": CAPABILITY_INSTANCE,
-        "revision": LOCAL_REVISION,
-        "status": "ok"
-    }))
-    .map_err(|_| failure("failed to encode capability status reply"))?;
+    let reply = answer_control(&payload, credentials);
+    drop(payload);
+    let reply = serde_json::to_vec(&reply)
+        .map_err(|_| failure("failed to encode capability status reply"))?;
     let reply_len = u32::try_from(reply.len()).map_err(|_| failure("reply length overflow"))?;
     stream.write_all(&reply_len.to_be_bytes()).await?;
     stream.write_all(&reply).await?;
@@ -166,7 +194,9 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
     let control_listener = PrivateUnixListener::bind(control_sock_path.clone())?;
 
     let ctrl_cancel = cancel.child_token();
-    let ctrl_task = tokio::spawn(serve_control_socket(control_listener, ctrl_cancel));
+    let credentials = Arc::new(RunCredentials::default());
+    let serve = serve_control_socket(control_listener, Arc::clone(&credentials), ctrl_cancel);
+    let ctrl_task = tokio::spawn(serve);
 
     let programs = Programs::prepare(opts.helper.clone(), &opts.state_dir);
     let ctx = Arc::new(SessionContext {
@@ -178,6 +208,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
         readiness: opts.readiness.clone(),
         replay_ring: Arc::new(Mutex::new(OpReplayRing::default())),
         programs,
+        credentials,
         last_refusal: Mutex::new(None),
     });
 

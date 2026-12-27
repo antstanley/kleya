@@ -117,9 +117,15 @@ impl Settings {
         self.env.get("PATH").map_or("", String::as_str)
     }
 
-    /// Apply clean `current_dir` and `env_clear` + `envs` to a `tokio::process::Command`.
-    pub fn configure(&self, cmd: &mut Command) {
-        cmd.current_dir(&self.cwd).env_clear().envs(&self.env);
+    /// The command that starts `program` with these settings and nothing of this daemon.
+    #[must_use]
+    pub fn command(&self, program: &Program) -> Command {
+        let mut cmd = Command::new(program.executable());
+        cmd.args(program.arguments())
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(program.environment(self));
+        cmd
     }
 }
 
@@ -265,9 +271,8 @@ fn spawn_piped(
     program: &Program,
     interactive: bool,
 ) -> Result<tokio::process::Child> {
-    let mut cmd = Command::new(program.executable());
-    settings.configure(&mut cmd);
-    cmd.args(program.arguments())
+    settings
+        .command(program)
         .process_group(0)
         .stdin(if interactive {
             Stdio::piped()
@@ -336,7 +341,7 @@ pub async fn run_pipes<W1, W2, R>(
     streams: PipeStreams<W1, W2, R>,
     control: &mut ControlChannel,
     settings: &Settings,
-    program: &Program,
+    mut program: Program,
     zstd: bool,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -351,7 +356,9 @@ where
         stdin: in_stream,
     } = streams;
     let interactive = in_stream.is_some();
-    let mut child = match begin().and_then(|()| spawn_piped(settings, program, interactive)) {
+    let spawned = begin().and_then(|()| spawn_piped(settings, &program, interactive));
+    program.forget_secrets();
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             let empty = tokio::io::empty;
@@ -468,7 +475,7 @@ fn spawn_pty(settings: &Settings, program: &Program, size: TerminalSize) -> Resu
     let mut cmd = CommandBuilder::new(program.executable());
     cmd.args(program.arguments());
     cmd.env_clear();
-    for (k, v) in &settings.env {
+    for (k, v) in program.environment(settings) {
         cmd.env(k, v);
     }
     cmd.cwd(&settings.cwd);
@@ -484,6 +491,19 @@ fn spawn_pty(settings: &Settings, program: &Program, size: TerminalSize) -> Resu
     })
 }
 
+/// Wait until `pid` ends, and return its status as a shell gives it.
+fn wait_for_exit(pid: nix::unistd::Pid) -> Result<i32> {
+    use nix::sys::wait::{waitpid, WaitStatus};
+    loop {
+        match waitpid(pid, None) {
+            Ok(WaitStatus::Exited(_, status)) => return Ok(status),
+            Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as i32),
+            Err(nix::errno::Errno::EINTR) | Ok(_) => (),
+            Err(e) => return Err(kleya_core::Error::from(io::Error::from(e))),
+        }
+    }
+}
+
 /// Supervise one PTY-mode child process over bridged `OUTPUT` and `INPUT` streams,
 /// handling `NodeFrame::Resize` and `Cancel`.
 ///
@@ -495,7 +515,7 @@ pub async fn run_pty<W, R>(
     in_stream: R,
     control: &mut ControlChannel,
     settings: Settings,
-    program: Program,
+    mut program: Program,
     size: TerminalSize,
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
@@ -504,7 +524,11 @@ where
     R: AsyncRead + Unpin,
 {
     begin()?;
-    let start = move || (spawn_pty(&settings, &program, size), settings, program);
+    let start = move || {
+        let started = spawn_pty(&settings, &program, size);
+        program.forget_secrets();
+        (started, settings, program)
+    };
     let start = tokio::task::spawn_blocking(start);
     let (started, settings, program) = start.await.map_err(channel_error)?;
     let PtyChild {
@@ -515,16 +539,8 @@ where
 
     let pid = group.0.ok_or_else(protocol)?;
     let wait = tokio::task::spawn_blocking(move || {
-        use nix::sys::wait::{waitpid, WaitStatus};
         let _child = child;
-        loop {
-            match waitpid(pid, None) {
-                Ok(WaitStatus::Exited(_, status)) => return Ok(status),
-                Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as i32),
-                Err(nix::errno::Errno::EINTR) | Ok(_) => (),
-                Err(e) => return Err(kleya_core::Error::from(io::Error::from(e))),
-            }
-        }
+        wait_for_exit(pid)
     });
 
     let reader = master.try_clone_reader().map_err(channel_error)?;
@@ -697,7 +713,7 @@ mod tests {
         let machine = RemoteMachine::parse(br#"{"version":1,"env":{"PATH":"/none"}}"#)?;
         let settings = Settings::resolve(home.path(), Path::new("/run/kleya"), &machine, None)?;
         let session = Programs::prepare(None, home.path()).begin(&"a".repeat(64), None)?;
-        let program = session.program(&["codex".to_owned(), "exec".to_owned()])?;
+        let program = session.program(&["codex".to_owned(), "exec".to_owned()], None)?;
         let size = TerminalSize { rows: 24, cols: 80 };
         let piped = spawn_piped(&settings, &program, false).err();
         let pty = spawn_pty(&settings, &program, size).err();
