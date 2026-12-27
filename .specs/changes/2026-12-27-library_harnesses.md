@@ -102,9 +102,9 @@ Becomes:
 
 After the sentence on the `cause` of a conflict:
 
-> For an attach, a comment, a trailing comma or a byte order mark in the `mcp.json` of OMP is also `syntax`, because OMP then ignores the whole file. One that somebody adds later does not stop `status` or `detach`.
+> For an attach, a comment, a trailing comma or a byte order mark in the `mcp.json` of OMP is also `syntax`. OMP ignores the whole file for the first two, and `disabledServers` and `enabledServers` for the third. One that somebody adds later does not stop `status` or `detach`.
 >
-> OMP also reads `~/.omp/agent/.mcp.json`, and takes a server that is in both files from `mcp.json`. A new server of the Library whose name is in that file is therefore the conflict `exists`, and the item names that file. OMP ignores a file that is not strict JSON, so nothing in it is a conflict.
+> OMP also reads `~/.omp/agent/.mcp.json`, and takes a server that is in both files from `mcp.json`. A new server of the Library whose name is in that file is therefore the conflict `exists`, and the item names that file. OMP ignores a file that is not strict JSON, so nothing in it is a conflict. It does read one with duplicate keys or a byte order mark, one behind a symlink and one above 1 MiB. Kleya reads the first two. For the others, a new server of the Library is a conflict with the cause `path` or `size`, and the item is the file, because nobody knows what would be hidden.
 
 ### `.specs/nodes/specs/06-library.md` → Status and drift (Add)
 
