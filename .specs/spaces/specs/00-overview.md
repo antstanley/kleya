@@ -1,6 +1,6 @@
 # Spaces (`kleya-spaced`) — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-27 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md).
 
@@ -23,11 +23,11 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 3. Support concurrent `jj` workspaces and `git` worktrees across geographies with 0 ms WAN write latency inside each machine's leased workspace.
 4. Keep build churn and private files (`target/`, `node_modules/`, `.venv/`, `*.local`) strictly local to the active host.
 5. Require no cloud infrastructure beyond one S3-compatible bucket supporting `If-Match`, `If-None-Match`, and byte-range `GET`.
-6. Encrypt all remote S3 payloads, identifying S3 key tokens, local `redb` metadata values, local chunk caches, and local workspace upper extents at rest using `ChaCha20-Poly1305` and `BLAKE3` key derivation (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) backed by local operator stores, with zero internal `SHA-256` or cloud KMS dependencies.
+6. Encrypt all remote S3 payloads, identifying S3 key tokens, local `redb` metadata values, local chunk caches, and local workspace upper extents at rest using `ChaCha20-Poly1305` and `BLAKE3` key derivation (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) backed by local operator stores, with zero internal `SHA-256` or cloud KMS dependencies. The one exception is a [local copy](08-local-copy.md#plaintext-on-the-disk), whose files are plaintext on the disk of its host.
 7. Authenticate root manifests, grants, leases, and peer sessions with hybrid post-quantum `ML-DSA-65 + Ed25519` signatures and an end-to-end `ML-KEM-768` + `k_wire_psk` tunnel inside `kleya/space/1` streams bridged from `kleyad`, keeping Space encryption keys completely out of `kleyad` memory.
 8. Attach expiring credentials, per-workspace VCS identities, and operator-attested per-workspace hybrid `mldsa65-ed25519` commit-signing subkeys without exposing secret files inside the mount.
 9. Recover deterministically from network partitions, `kleyad` / `kleya-noded` restarts, and spot terminations via S3 epoch fencing, quarantine snapshots, and divergent-ref preservation.
-10. Restrict each mount to the operating-system user running `kleya-spaced`, including on hosts shared with other users.
+10. Restrict each mount to the operating-system user running `kleya-spaced`, including on hosts shared with other users. A [local copy](08-local-copy.md) is open to root as well.
 11. Let the holder of the root key end a member's access before its grant expires, and keep content written afterwards from that member.
 
 ## Non-goals
@@ -86,6 +86,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 |---|---|---|
 | Platforms | `aarch64-apple-darwin`, `{x86_64,aarch64}-unknown-linux-gnu` | Same target matrix and glibc 2.34 floor as `kleya` |
 | OS mount | Loopback `NFSv3` + `MOUNTv3` over `127.0.0.1` (Linux) or a Unix socket (macOS) | Owner-only access, zero FUSE, zero kexts, `unsafe_code = "forbid"` across workspace |
+| Hosts without a mount | [Local copy](08-local-copy.md) of the repository and the leased workspaces (Linux) | On request only and for tests so far; plaintext on the disk, Git only, limited grants only |
 | Cloud storage | Any S3-compatible bucket (`If-Match`, `If-None-Match`, `Range`) | AWS S3, Cloudflare R2, Tigris, MinIO; direct from `kleya-spaced` |
 | Encryption & KDF | `aws-lc-rs` `ChaCha20-Poly1305` + `blake3` (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) | Zero internal `SHA-256`; covers S3 payloads/keys and local NVMe cache, `redb` values, and upper extents |
 | Post-quantum auth & KEX | Hybrid `mldsa65-ed25519` signatures + `ML-KEM-768` + `k_wire_psk` inner tunnel | `SpaceId = BLAKE3(root_pubkeys)`; `kleyad` never sees Space keys or plaintext |
@@ -109,6 +110,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 - *Headless `kleya-spaced` binary driven by `kleya space` CLI.* **Separate the Spaces daemon binary from the human/agent CLI and from Core networking (`kleyad`).** Prevents `kleya-noded` or `kleyad` restarts from dropping live NFSv3 mounts, keeps `space-nfs`/`redb`/`aws-sdk-s3` out of `kleya`, and lets laptops mount Spaces without installing `kleya-noded`.
 - *Skip FUSE.* **Use a single pure-Rust loopback NFSv3 server on both macOS and Linux.** Eliminates `libfuse` C bindings, preserves `unsafe_code = "forbid"` workspace-wide, and avoids macOS Recovery Mode kernel-extension installation.
 - *Zero cloud servers.* **Coordinate exclusively through S3 conditional writes and `kleyad`-bridged peer-to-peer streams.** Keeps idle infrastructure cost at zero beyond stored S3 bytes.
+- *Copy where nothing can be mounted.* **Ordinary files on the local disk, kept in step by `kleya-spaced`.** It works in every container and keeps the encryption of the bucket. FUSE, or an NFSv4 server, would work on Lambda MicroVMs, but not on Fargate, and each is a second file server to write and maintain. S3 Files encrypts on the server's side only, so AWS could read the content, and it knows neither leases nor epochs. Moving commits alone would lose the edits between them, and intercepting the system calls of programs fails with static ones.
 
 **Open questions**
 

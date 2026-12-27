@@ -792,8 +792,8 @@ async fn execute_program(
         None => Some(streams.open_uni(StreamRole::Stderr).await?),
     };
     let input = streams.accept_uni(StreamRole::Input).await?;
-    // These can refuse the secrets and the limit. The controller waits for the streams before it
-    // reads an answer.
+    // These can refuse the secrets and the limit. A controller of an earlier revision waits for
+    // the streams before it reads an answer.
     let secrets = start.secrets?;
     let session = ctx
         .programs

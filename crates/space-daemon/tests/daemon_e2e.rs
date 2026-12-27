@@ -88,6 +88,8 @@ async fn put_sealed_snapshot(store: &dyn ObjectStore, sealed: SealedSnapshot) ->
 
 mod collection;
 mod crashes;
+#[cfg(target_os = "linux")]
+mod disk_support;
 mod kernel_claims;
 mod last_writes;
 mod mounts;
@@ -274,6 +276,7 @@ impl SpaceAuthority {
             mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
             sealed_subkeys_b64: sealed.sealed_subkeys_b64,
             headless: mountpoint.is_none(),
+            copy: false,
             mountpoint,
             workspace: None,
             lease_mode: None,
@@ -1478,6 +1481,7 @@ fn build_attach_request_of(
         sealed_subkeys_b64: sealed.sealed_subkeys_b64,
         mountpoint: None,
         headless: true,
+        copy: false,
         workspace: None,
         lease_mode: None,
     }
