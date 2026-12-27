@@ -260,8 +260,8 @@ impl Recovery<'_> {
     }
 }
 
-/// Close the directories around the trees again. The daemon opens them for each step of its own, and
-/// an earlier one can have ended before it closed them.
+/// Close the directories around the trees again. The daemon opens them for each step of its own,
+/// and an earlier one can have ended before it closed them.
 fn close_dirs(disk: &Disk) -> Result<()> {
     let repository = DiskTree::Repository.path();
     for (dir, mode) in [
